@@ -2,8 +2,6 @@ use super::*;
 const MAX_OBJECT: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = 10_000;
 
-/// Cleanup owns the upload ID across cancellation. Runtime/process death still
-/// requires server lifecycle cleanup. Explicit failures await abort first.
 struct Cleanup {
     backend: S3Backend,
     key: String,
@@ -152,7 +150,6 @@ impl S3Backend {
             .await;
         Self::finish(cleanup, result).await
     }
-    /// The configured part size, raised so `length` fits in the part limit.
     fn part_size(&self, length: Option<u64>) -> Result<u64, StorageError> {
         let part_size = length
             .map(|n| n.div_ceil(MAX_PARTS as u64))
@@ -163,8 +160,7 @@ impl S3Backend {
         }
         Ok(part_size)
     }
-    /// Creates a multipart upload, never replayed: a lost response would
-    /// leave an upload no client cleanup can name.
+    // WHY: never replayed; a lost create response leaves an upload ID no client can abort.
     async fn create(&self, key: &str) -> Result<(String, Cleanup), StorageError> {
         let response = self
             .request(
@@ -188,7 +184,6 @@ impl S3Backend {
         };
         Ok((id, cleanup))
     }
-    /// Releases a completed upload from cleanup, or aborts a failed one.
     async fn finish(
         mut cleanup: Cleanup,
         result: Result<(), StorageError>,
@@ -254,7 +249,6 @@ impl S3Backend {
         input.validate(key, length)?;
         self.complete(key, id, &etags).await
     }
-    /// Completes an upload from its parts' ETags, never replayed.
     async fn complete(&self, key: &str, id: &str, etags: &[String]) -> Result<(), StorageError> {
         let mut body = String::from("<CompleteMultipartUpload>");
         for (index, etag) in etags.iter().enumerate() {
@@ -284,10 +278,6 @@ impl S3Backend {
         }
         xml::complete(&bytes).map_err(|_| StorageError::AmbiguousOutcome)
     }
-    /// A server-side copy within this bucket: one CopyObject up to
-    /// `copy_threshold`, UploadPartCopy parts above it. Both are idempotent
-    /// and replayed; the multipart create and complete are not. The bytes are
-    /// never read, so a content-key destination is not re-hashed.
     pub(super) async fn copy_object(&self, src: &str, dst: &str) -> Result<(), StorageError> {
         object_key(dst)?;
         self.url(dst, &[])?;
@@ -308,8 +298,6 @@ impl S3Backend {
             .await;
         Self::finish(cleanup, result).await
     }
-    /// The `x-amz-copy-source` naming `src` in this bucket; a copy never
-    /// reaches another bucket.
     pub(super) fn copy_source(&self, src: &str) -> Result<HeaderMap, StorageError> {
         object_key(src)?;
         let source =
@@ -323,8 +311,6 @@ impl S3Backend {
         );
         Ok(headers)
     }
-    /// One CopyObject. A source deleted since its HEAD answers 404
-    /// NoSuchKey, which `checked` reports as not-found.
     pub(super) async fn copy_whole(
         &self,
         dst: &str,
@@ -374,7 +360,6 @@ impl S3Backend {
             let bytes = self
                 .bounded(self.checked(response, StorageOperation::Put).await?)
                 .await?;
-            // The part's ETag is in the body, not a header as for UploadPart.
             etags.push(xml::copied(&bytes, b"CopyPartResult")?);
             start = end + 1;
         }

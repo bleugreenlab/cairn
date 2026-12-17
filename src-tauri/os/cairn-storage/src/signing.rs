@@ -1,22 +1,3 @@
-//! AWS Signature Version 4 for S3, without custody of credentials.
-//!
-//! Storage never owns an access key. A caller injects an [`S3RequestSigner`];
-//! the credential broker's `broker::slot::s3_signer` (in cairn-core)
-//! implements it by checking the exact request origin, resolving a secret slot
-//! through its standing grant, and calling the pure helpers here with borrowed
-//! [`SigningCredentials`] for the duration of one call. The grant check reads
-//! the database, so the trait is async. The only key-owning signer,
-//! `StaticCredentialsSigner`, exists under
-//! `cfg(any(test, feature = "test-utils"))`.
-//!
-//! The signed description is the request that is sent. Host comes from the URL
-//! (including a non-default port and a virtual-hosted bucket label), the
-//! canonical path is the URL's own already-encoded path, and the signer derives
-//! `host`, `x-amz-date`, `x-amz-content-sha256` and `x-amz-security-token`
-//! itself, refusing caller-supplied copies that could contradict them. Object
-//! paths are never re-encoded or normalized: S3 signs the path exactly once
-//! encoded, so a path holding anything other than unreserved bytes, `/` and
-//! uppercase `%XX` escapes is refused rather than guessed at.
 use crate::keys::percent_encode;
 use chrono::{DateTime, Datelike, Utc};
 use hmac::{Hmac, Mac};
@@ -28,12 +9,8 @@ use std::time::{Duration, SystemTime};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const SERVICE: &str = "s3";
-/// Payload hash for presigned URLs, whose body is unknown when signing.
-/// Header-signed requests always hash their exact body instead.
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
-/// Longest lifetime a [`PresignedUrl`] may carry.
 pub const MAX_PRESIGN_TTL: Duration = Duration::from_secs(900);
-/// Headers the signer derives from the request; a caller may not supply them.
 const DERIVED_HEADERS: [&str; 5] = [
     "host",
     "authorization",
@@ -42,12 +19,6 @@ const DERIVED_HEADERS: [&str; 5] = [
     "x-amz-security-token",
 ];
 
-/// Signing failures. Messages never carry URLs, header values or credentials.
-///
-/// `Unavailable` and `Denied` carry the signer's own sentence (the credential
-/// store's reason, or the broker's one refusal), so an operator can tell a
-/// refused grant from a remote 403. The signer authors it and never puts a
-/// URL, header or credential in it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SignerError {
     #[error("invalid signing request: {0}")]
@@ -62,8 +33,6 @@ pub enum SignerError {
     Denied(String),
 }
 
-/// Signs S3 requests on behalf of storage. Implementations decide whether the
-/// exact request may be signed; storage holds only this capability.
 #[async_trait::async_trait]
 pub trait S3RequestSigner: Send + Sync {
     async fn sign_request(
@@ -73,13 +42,6 @@ pub trait S3RequestSigner: Send + Sync {
     async fn presign_url(&self, request: &PresignS3Request) -> Result<PresignedUrl, SignerError>;
 }
 
-/// The final request as it will be transmitted.
-///
-/// `headers` holds every header to be sent besides those the signer derives;
-/// all of them are signed. `payload_sha256` is the lowercase hex SHA-256 of the
-/// exact body bytes; unsigned payloads are refused. `payload_len` is that
-/// body's length, which is not signed (`Content-Length` is added after
-/// signing) and is only reported to the signer for its accounting.
 pub struct SignableS3Request {
     pub method: Method,
     pub url: Url,
@@ -90,7 +52,6 @@ pub struct SignableS3Request {
     pub signing_time: SystemTime,
 }
 
-/// A presigning request for one exact object URL. Method is GET, PUT or HEAD.
 pub struct PresignS3Request {
     pub method: Method,
     pub url: Url,
@@ -99,30 +60,22 @@ pub struct PresignS3Request {
     pub ttl: Duration,
 }
 
-/// Headers that authorize one request. Not printable or serializable; the
-/// authorization and session-token values are marked sensitive.
 pub struct SignedS3Headers {
     headers: HeaderMap,
 }
 
 impl SignedS3Headers {
-    /// Hands the headers to the transport that sends the signed request.
     pub fn into_headers(self) -> HeaderMap {
         self.headers
     }
 }
 
-/// A short-lived bearer URL. Its query signature is the whole authorization
-/// for the object, so it has no `Debug`, `Display`, `Clone`, serde or
-/// conversion to a string; reaching the URL takes [`PresignedUrl::expose`].
 pub struct PresignedUrl {
     url: Url,
     expires_at: SystemTime,
 }
 
 impl PresignedUrl {
-    /// Validates a SigV4 query-signed URL whose `X-Amz-Date` is `signing_time`
-    /// (whole seconds) and whose `X-Amz-Expires` is `ttl`, at most 900 seconds.
     pub fn new(url: Url, signing_time: SystemTime, ttl: Duration) -> Result<Self, SignerError> {
         let ttl = validate_ttl(ttl)?;
         let signing_time = whole_seconds(signing_time)?;
@@ -154,13 +107,10 @@ impl PresignedUrl {
         self.expires_at
     }
 
-    /// The URL for sending, refused once expired.
     pub fn expose(&self) -> Result<&Url, SignerError> {
         self.expose_at(SystemTime::now())
     }
 
-    /// [`Self::expose`] against an explicit clock. Private so that no caller
-    /// can present a stale clock to reach an expired URL.
     fn expose_at(&self, now: SystemTime) -> Result<&Url, SignerError> {
         if now >= self.expires_at {
             return Err(SignerError::Expired);
@@ -169,7 +119,6 @@ impl PresignedUrl {
     }
 }
 
-/// Credentials borrowed for one signing call. Never stored by storage.
 pub struct SigningCredentials<'a> {
     access_key_id: &'a str,
     secret_access_key: &'a str,
@@ -199,7 +148,6 @@ impl<'a> SigningCredentials<'a> {
     }
 }
 
-/// Signs `request` with header-based authorization.
 pub fn sign_request_with(
     credentials: &SigningCredentials<'_>,
     request: &SignableS3Request,
@@ -220,7 +168,6 @@ pub fn sign_request_with(
     Ok(SignedS3Headers { headers })
 }
 
-/// Presigns `request`, enforcing the 1..=900 second lifetime.
 pub fn presign_url_with(
     credentials: &SigningCredentials<'_>,
     request: &PresignS3Request,
@@ -241,7 +188,6 @@ pub fn presign_url_with(
     PresignedUrl::new(url, signing_time, ttl)
 }
 
-/// Signing inputs and intermediates, kept separate so tests can pin each step.
 struct Prepared {
     amz_date: String,
     date: String,
@@ -322,8 +268,6 @@ fn prepare_headers(
     )
 }
 
-/// Presigns without the public lifetime bound, so the official 24-hour AWS
-/// example can be pinned. Returns the URL and its intermediates.
 fn presign_unchecked(
     credentials: &SigningCredentials<'_>,
     method: &Method,
@@ -427,7 +371,6 @@ fn validate_ttl(ttl: Duration) -> Result<Duration, SignerError> {
     Ok(ttl)
 }
 
-/// The URL's encoded path and the exact Host header the transport will send.
 fn target(url: &Url) -> Result<(&str, String), SignerError> {
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -464,8 +407,6 @@ fn target(url: &Url) -> Result<(&str, String), SignerError> {
     Ok((path, host))
 }
 
-/// Decodes each raw query pair strictly (`+` is refused, not read as space)
-/// and re-encodes it canonically. Pairs keep duplicates and empty values.
 fn canonical_query(raw: Option<&str>) -> Result<Vec<(String, String)>, SignerError> {
     let Some(raw) = raw.filter(|q| !q.is_empty()) else {
         return Ok(Vec::new());
@@ -527,7 +468,6 @@ fn percent_decode(raw: &str) -> Result<Vec<u8>, SignerError> {
     Ok(out)
 }
 
-/// Trims and collapses whitespace runs to one space, as SigV4 requires.
 fn header_value(value: &HeaderValue) -> Result<String, SignerError> {
     let text = std::str::from_utf8(value.as_bytes())
         .map_err(|_| SignerError::InvalidRequest("header value"))?;
@@ -545,7 +485,6 @@ fn whole_seconds(time: SystemTime) -> Result<SystemTime, SignerError> {
     Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(since.as_secs()))
 }
 
-/// `(YYYYMMDD'T'HHMMSS'Z', YYYYMMDD)` for the signing time, in UTC.
 fn timestamps(time: SystemTime) -> Result<(String, String), SignerError> {
     let seconds = time
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -594,8 +533,6 @@ fn is_lower_hex(b: u8) -> bool {
     b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }
 
-/// An in-memory key-owning signer for tests only. Production storage has no
-/// signer that holds keys; the broker signs with borrowed credentials.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct StaticCredentialsSigner {
     access_key_id: String,

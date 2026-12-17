@@ -1,4 +1,3 @@
-//! The behaviour every [`BlobBackend`] shares, run against each backend.
 use crate::backend::*;
 use crate::file::FileBackend;
 use crate::keys::blob_key;
@@ -24,10 +23,7 @@ async fn drain(stream: ByteStream) -> Result<Bytes, StorageError> {
     Ok(bytes.freeze())
 }
 
-/// `plant` stores bytes under a key past the backend's integrity check, as
-/// corruption at rest would.
 async fn contract(backend: &dyn BlobBackend, plant: &dyn Fn(&str, Bytes)) {
-    // Absent objects read as absent, and deleting one succeeds.
     assert!(backend.head("c/absent").await.unwrap().is_none());
     assert!(backend.get_bytes("c/absent").await.unwrap().is_none());
     assert!(backend.get_stream("c/absent").await.unwrap().is_none());
@@ -38,7 +34,6 @@ async fn contract(backend: &dyn BlobBackend, plant: &dyn Fn(&str, Bytes)) {
         .is_none());
     backend.delete("c/absent").await.unwrap();
 
-    // Round trip, ranges and overwrite.
     backend
         .put_bytes("c/a", Bytes::from_static(b"hello world"))
         .await
@@ -68,7 +63,6 @@ async fn contract(backend: &dyn BlobBackend, plant: &dyn Fn(&str, Bytes)) {
         .unwrap();
     assert_eq!(backend.get_bytes("c/a").await.unwrap().unwrap(), "replaced");
 
-    // A short stream against its declared length publishes nothing.
     let short: ByteStream = Box::pin(futures_util::stream::once(async {
         Ok(Bytes::from_static(b"abc"))
     }));
@@ -78,12 +72,10 @@ async fn contract(backend: &dyn BlobBackend, plant: &dyn Fn(&str, Bytes)) {
     ));
     assert!(backend.head("c/short").await.unwrap().is_none());
 
-    // Delete removes, and repeats.
     backend.delete("c/a").await.unwrap();
     assert!(backend.head("c/a").await.unwrap().is_none());
     backend.delete("c/a").await.unwrap();
 
-    // Listing pages in key order, scoped to the prefix.
     for n in [3, 1, 5, 2, 4] {
         backend
             .put_bytes(&format!("c/l/{n}"), Bytes::from(vec![0; n]))
@@ -119,7 +111,6 @@ async fn contract(backend: &dyn BlobBackend, plant: &dyn Fn(&str, Bytes)) {
             .collect::<Vec<_>>()
     );
 
-    // A content key refuses bytes that do not hash to it.
     let good = blob_key(&hash(b"content")).unwrap();
     assert!(matches!(
         backend.put_bytes(&good, Bytes::from_static(b"other")).await,
@@ -133,7 +124,6 @@ async fn contract(backend: &dyn BlobBackend, plant: &dyn Fn(&str, Bytes)) {
     let streamed = backend.get_stream(&good).await.unwrap().unwrap();
     assert_eq!(drain(streamed).await.unwrap(), "content");
 
-    // A content key corrupted at rest fails its stream at EOF.
     let rotten = blob_key(&hash(b"pristine")).unwrap();
     plant(&rotten, Bytes::from_static(b"pristinE"));
     let streamed = backend.get_stream(&rotten).await.unwrap().unwrap();
@@ -142,8 +132,6 @@ async fn contract(backend: &dyn BlobBackend, plant: &dyn Fn(&str, Bytes)) {
         Err(StorageError::Integrity)
     ));
 
-    // Copy: a missing source is not-found; a copy preserves bytes, keeps
-    // its source, and overwrites its destination.
     let missing = backend.copy("c/absent", "c/dst").await.unwrap_err();
     assert!(missing.is_not_found(), "{missing:?}");
     assert!(backend.head("c/dst").await.unwrap().is_none());

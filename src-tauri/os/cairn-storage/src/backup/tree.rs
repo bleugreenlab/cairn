@@ -1,33 +1,3 @@
-//! A content-addressed file tree in object storage, uploaded incrementally.
-//!
-//! Under one root (a jj-store backup's `backups/jj/<instance>/<project>/`):
-//!
-//! ```text
-//! blobs/sha256/<ab>/<sha256>             a large file, raw
-//! segments/sha256/<ab>/<sha256>.tar.zst  small files bundled, named by the
-//!                                        SHA-256 of the compressed object;
-//!                                        each member is named by its own
-//!                                        content's SHA-256
-//! snapshots/<id>/...                     what one snapshot adds (its index,
-//!                                        mutable state and manifest)
-//! ```
-//!
-//! Large files live under `blobs/sha256/`, so the backend itself verifies
-//! their hash on upload (a file that changed after it was hashed aborts the
-//! upload) and on every complete read.
-//!
-//! An [`Index`] maps each path to its size, modification time, content hash
-//! and [`Location`]. A pass given the previous index reuses every entry whose
-//! size and nanosecond mtime are unchanged without reading the file, hashes
-//! the rest, and uploads only content no earlier entry already stores: an
-//! unchanged tree costs no reads and no PUTs. Content is identified by its
-//! hash, so a file whose bytes are already stored under another path, or that
-//! a failed earlier pass already uploaded, costs a HEAD at most.
-//!
-//! A file that vanishes or changes size between its listing and its read
-//! fails the pass with [`BackupError::SourceChanged`] and no index; the caller
-//! decides whether to list again.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -44,14 +14,12 @@ use super::retention::ORPHAN_GRACE;
 use super::BackupError;
 use crate::backend::{BlobBackend, StorageError};
 
-/// The keys of one tree root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeKeys {
     root: String,
 }
 
 impl TreeKeys {
-    /// `root` must be a complete key prefix ending in `/`.
     pub fn new(root: impl Into<String>) -> Self {
         let root = root.into();
         assert!(root.ends_with('/'), "a tree root ends in '/'");
@@ -83,14 +51,12 @@ impl TreeKeys {
     }
 }
 
-/// Where a file's bytes are stored.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Location {
     Blob {
         key: String,
     },
-    /// A member of a segment, named by the file's own SHA-256.
     Segment {
         key: String,
         sha256_compressed: String,
@@ -113,14 +79,12 @@ pub struct IndexEntry {
     pub location: Location,
 }
 
-/// Every path of a tree snapshot and where its bytes are.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     pub entries: BTreeMap<String, IndexEntry>,
 }
 
 impl Index {
-    /// The stored form: zstd-compressed JSON.
     pub fn to_bytes(&self) -> Result<Vec<u8>, BackupError> {
         let json = serde_json::to_vec(self).map_err(|error| BackupError::Io(error.to_string()))?;
         Ok(zstd::encode_all(json.as_slice(), ZSTD_LEVEL)?)
@@ -132,7 +96,6 @@ impl Index {
             .map_err(|error| BackupError::Integrity(format!("unreadable index: {error}")))
     }
 
-    /// Every object key this index's files live in.
     pub fn referenced_keys(&self) -> BTreeSet<String> {
         self.entries
             .values()
@@ -141,10 +104,8 @@ impl Index {
     }
 }
 
-/// A file to back up, as listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedFile {
-    /// Relative, `/`-separated.
     pub path: String,
     pub abs: PathBuf,
     pub size: u64,
@@ -153,11 +114,8 @@ pub struct ListedFile {
 
 #[derive(Debug, Clone, Copy)]
 pub struct TreeOptions {
-    /// Files at least this large are stored raw.
     pub large_threshold: u64,
-    /// A segment closes once its members reach this many bytes.
     pub segment_target: u64,
-    /// Large files hashed at once.
     pub hash_threads: usize,
 }
 
@@ -174,13 +132,10 @@ impl Default for TreeOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreeReport {
     pub index: Index,
-    /// Files whose content this pass uploaded.
     pub new_files: u64,
-    /// Bytes this pass uploaded for them (segments counted compressed).
     pub new_bytes_uploaded: u64,
 }
 
-/// A file's modification time in nanoseconds since the epoch.
 pub fn mtime_ns(metadata: &std::fs::Metadata) -> i64 {
     metadata
         .modified()
@@ -193,7 +148,6 @@ fn changed(file: &ListedFile, why: &str) -> BackupError {
     BackupError::SourceChanged(format!("{} {why}", file.path))
 }
 
-/// The file still has the size and mtime it was listed with.
 fn still_listed(file: &ListedFile) -> Result<(), BackupError> {
     let metadata = std::fs::metadata(&file.abs).map_err(|_| changed(file, "vanished"))?;
     if metadata.len() != file.size || mtime_ns(&metadata) != file.mtime_ns {
@@ -227,7 +181,6 @@ fn hash_file(file: &ListedFile) -> Result<String, BackupError> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-/// Stream a file of known length to `key`.
 async fn upload_file(
     backend: &dyn BlobBackend,
     key: &str,
@@ -265,8 +218,6 @@ async fn upload_file(
         .map_err(|panic| BackupError::Io(format!("file reader panicked: {panic}")))?;
     match (put, read) {
         (Ok(()), Ok(())) => Ok(()),
-        // A blob key's hash or a declared length that no longer matches
-        // means the file changed after it was hashed.
         (Err(StorageError::Integrity), _)
         | (Err(StorageError::InvalidInput("declared length")), _) => Err(
             BackupError::SourceChanged(format!("{key} changed while it was uploaded")),
@@ -276,8 +227,6 @@ async fn upload_file(
     }
 }
 
-/// Upload `key` from `path` unless the backend already holds it. Returns
-/// whether it was uploaded.
 async fn put_absent(
     backend: &dyn BlobBackend,
     key: &str,
@@ -291,7 +240,6 @@ async fn put_absent(
     Ok(true)
 }
 
-/// A closed segment waiting to be uploaded.
 struct SegmentFile {
     path: PathBuf,
     sha256_compressed: String,
@@ -299,8 +247,6 @@ struct SegmentFile {
     members: u64,
 }
 
-/// Small files hashed and placed: each path's hash, and the segments that
-/// hold the content no earlier entry stored.
 struct SmallPass {
     placed: Vec<(ListedFile, String, Option<usize>)>,
     segments: Vec<SegmentFile>,
@@ -367,7 +313,6 @@ fn small_pass(
     let mut placed = Vec::with_capacity(files.len());
     let mut segments = Vec::new();
     let mut open: Option<OpenSegment> = None;
-    // Content placed in this pass, and the segment it went to.
     let mut fresh: BTreeMap<String, usize> = BTreeMap::new();
     for file in files {
         if cancelled(cancel) {
@@ -405,8 +350,6 @@ fn small_pass(
     Ok(SmallPass { placed, segments })
 }
 
-/// Upload `files` against `previous`, staging segments in `staging` (which
-/// must exist and is left empty). See the module docs.
 pub async fn upload_tree(
     backend: &dyn BlobBackend,
     keys: &TreeKeys,
@@ -417,7 +360,6 @@ pub async fn upload_tree(
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<TreeReport, BackupError> {
     let mut report = TreeReport::default();
-    // Content any earlier entry stores, and where.
     let mut stored: BTreeMap<String, Location> = BTreeMap::new();
     if let Some(previous) = previous {
         for entry in previous.entries.values() {
@@ -445,8 +387,6 @@ pub async fn upload_tree(
         }
     }
 
-    // Large files: hashed two at a time off the runtime, then stored raw
-    // unless their content is already stored.
     let hashed: Vec<Result<(ListedFile, String), BackupError>> =
         futures_util::stream::iter(large.into_iter().map(|file| async move {
             tokio::task::spawn_blocking(move || hash_file(&file).map(|sha| (file, sha)))
@@ -485,7 +425,6 @@ pub async fn upload_tree(
         );
     }
 
-    // Small files: bundled into segments in one blocking pass.
     let known: BTreeSet<String> = stored.keys().cloned().collect();
     let staging_dir = staging.to_path_buf();
     let pass_cancel = cancel.clone();
@@ -583,8 +522,6 @@ fn write_verified(target: &Path, content: &[u8], sha256: &str) -> Result<(), Bac
     Ok(())
 }
 
-/// Lay out every file of `index` under `into`, verifying each against the
-/// hash its entry records. The caller removes `into` on failure.
 pub async fn restore_tree(
     backend: &dyn BlobBackend,
     index: &Index,
@@ -682,9 +619,6 @@ pub async fn restore_tree(
     Ok(report)
 }
 
-/// Delete every blob and segment under `keys` that no key in `referenced`
-/// names and that is older than the orphan grace. Objects whose age the
-/// backend does not report are kept. Returns how many were deleted.
 pub async fn sweep_unreferenced(
     backend: &dyn BlobBackend,
     keys: &TreeKeys,

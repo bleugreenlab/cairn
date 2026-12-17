@@ -1,7 +1,3 @@
-//! The backup pipelines against [`MockS3`] through the real [`S3Backend`],
-//! with the multipart threshold at its minimum so a few megabytes exercise
-//! multipart.
-
 use std::path::Path;
 
 use bytes::Bytes;
@@ -56,7 +52,6 @@ async fn memory_s3_serves_the_backend_contract() {
     backend.delete("a/one").await.unwrap();
     assert!(s3.object("a/one").is_none());
 
-    // A failed part aborts: nothing published, no upload left open.
     s3.set_faults(Faults {
         fail_upload_part: Some(2),
         ..Faults::default()
@@ -69,9 +64,6 @@ async fn memory_s3_serves_the_backend_contract() {
     assert_eq!(s3.open_uploads(), 0);
 }
 
-/// A manifest whose read-back fails is withdrawn, so the failed commit
-/// leaves nothing a reader could count; and only a manifest that parses as a
-/// commit of its own snapshot counts.
 #[tokio::test]
 async fn an_unverified_manifest_is_withdrawn_and_a_malformed_one_never_counts() {
     use super::manifest::{self, committed_id, DbManifest};
@@ -112,9 +104,6 @@ async fn an_unverified_manifest_is_withdrawn_and_a_malformed_one_never_counts() 
     );
 }
 
-/// The compressed pipeline round-trips through multipart, both hashes agree
-/// end to end, a corrupted object fails the download's hash check, and a
-/// producer failure publishes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compressed_objects_round_trip_and_fail_closed() {
     let s3 = MockS3::start().await;
@@ -157,7 +146,6 @@ async fn compressed_objects_round_trip_and_fail_closed() {
     s3.corrupt("obj.zst");
     let error = pipeline::download_decompressed(&backend, "obj.zst", expected, |input| {
         let mut sink = Vec::new();
-        // A corrupt frame may fail to decode, or decode to other bytes.
         let _ = input.read_to_end(&mut sink);
         Ok(())
     })
@@ -222,10 +210,6 @@ fn options() -> TreeOptions {
     }
 }
 
-/// The tree engine uploads only what is new: an unchanged tree costs no
-/// PUTs, one new file costs its own object, renamed content costs nothing,
-/// and a restore lays out every byte. A file that changes between listing
-/// and reading fails the pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tree_engine_uploads_only_new_content() {
     let s3 = MockS3::start().await;
@@ -238,7 +222,6 @@ async fn the_tree_engine_uploads_only_new_content() {
         write(&source, &format!("ops/{n:02}"), &noise(3000, 2 * n + 10));
     }
     write(&source, "pack/big.pack", &noise(200 * 1024, 99));
-    // The same bytes under two names are stored once.
     write(&source, "dup/a", b"same");
     write(&source, "dup/b", b"same");
     let keys = TreeKeys::new("root/");
@@ -304,7 +287,6 @@ async fn the_tree_engine_uploads_only_new_content() {
         first.index.entries["ops/00"].location
     );
 
-    // The stored index round-trips, and restores every byte.
     let index = Index::from_bytes(&third.index.to_bytes().unwrap()).unwrap();
     let restored = temp.path().join("restored");
     let report = tree::restore_tree(&backend, &index, &restored)
@@ -320,8 +302,6 @@ async fn the_tree_engine_uploads_only_new_content() {
         );
     }
 
-    // A file that must be read, and changed after it was listed, fails the
-    // pass. (One whose listing matches the previous index is never read.)
     write(&source, "ops/01", &noise(4000, 77));
     let files = listed(&source);
     write(&source, "ops/01", &noise(5000, 78));
@@ -339,7 +319,6 @@ async fn the_tree_engine_uploads_only_new_content() {
     assert!(matches!(error, BackupError::SourceChanged(_)), "{error}");
     assert!(std::fs::read_dir(&staging).unwrap().next().is_none());
 
-    // A blob no index references is swept once it is past the grace.
     let referenced = third.index.referenced_keys();
     s3.insert(
         "root/blobs/sha256/ab/abandoned",

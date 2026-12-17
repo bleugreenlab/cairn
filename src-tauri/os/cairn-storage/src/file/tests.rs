@@ -7,7 +7,6 @@ fn backend() -> (tempfile::TempDir, FileBackend) {
     (dir, backend)
 }
 
-/// Every file under the root, staging included, relative to it.
 fn files(root: &Path) -> Vec<String> {
     fn visit(dir: &Path, root: &Path, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else {

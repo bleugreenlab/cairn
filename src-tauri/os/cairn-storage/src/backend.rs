@@ -1,12 +1,9 @@
-//! Object transport boundary. Streaming callers must consume through EOF before publishing.
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, pin::Pin};
 
-/// The byte type the trait moves, re-exported so callers need no `bytes`
-/// dependency of their own.
 pub use bytes::Bytes as Payload;
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>;
@@ -35,15 +32,10 @@ pub enum StorageError {
     AmbiguousOutcome,
     #[error("{primary}; multipart cleanup failed")]
     CleanupFailed { primary: Box<StorageError> },
-    /// The signer refused or could not answer, with its own sentence. Never
-    /// retried; distinct from [`Self::Authentication`], which is the remote's
-    /// refusal of a signed request.
     #[error("{0}")]
     Signing(crate::signing::SignerError),
 }
 impl StorageError {
-    /// An absent object a call needed, such as a copy's source: the shape S3
-    /// itself answers, so every backend reports it alike.
     pub fn not_found(operation: StorageOperation) -> Self {
         Self::RemoteStatus {
             operation,
@@ -62,7 +54,6 @@ impl StorageError {
         )
     }
 }
-/// Safe HTTP operation context; never contains a signed URL or object key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageOperation {
     Head,
@@ -72,7 +63,6 @@ pub enum StorageOperation {
     Delete,
 }
 
-/// Recognized remote codes. Unknown server text is deliberately discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteCode {
     NoSuchKey,
@@ -100,7 +90,6 @@ impl RemoteCode {
     }
 }
 
-/// Opaque server cursor: pass it back unchanged, never interpret it as a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContinuationToken(String);
 impl ContinuationToken {
@@ -150,7 +139,6 @@ impl ByteRange {
 pub struct ListEntry {
     pub key: String,
     pub meta: BlobMeta,
-    /// The listing's `LastModified`, when the server sent one.
     pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
 }
 #[derive(Clone, Debug)]
@@ -164,9 +152,7 @@ pub trait BlobBackend: Send + Sync {
     async fn head(&self, key: &str) -> Result<Option<BlobMeta>, StorageError>;
     async fn get_bytes(&self, key: &str) -> Result<Option<Bytes>, StorageError>;
     async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, StorageError>;
-    /// A range cannot establish the integrity of the complete object.
     async fn get_range(&self, key: &str, range: ByteRange) -> Result<Option<Bytes>, StorageError>;
-    /// Explicit overwrite semantics; no general compare-and-swap guarantee.
     async fn put_bytes(&self, key: &str, bytes: Bytes) -> Result<(), StorageError>;
     async fn put_stream(
         &self,
@@ -174,13 +160,9 @@ pub trait BlobBackend: Send + Sync {
         stream: ByteStream,
         length: Option<u64>,
     ) -> Result<(), StorageError>;
-    /// Deleting an absent key succeeds.
     async fn delete(&self, key: &str) -> Result<(), StorageError>;
-    /// Copies `src_key` to `dst_key` within this backend, overwriting
-    /// `dst_key`. An absent source is [`StorageError::not_found`] (test it with
-    /// [`StorageError::is_not_found`]). Not every backend re-hashes a
-    /// `blobs/sha256` destination (S3 copies server-side without reading the
-    /// bytes), so a caller copying into a content key verifies the source.
+    // WHY: S3 copies server-side without reading the bytes, so a caller copying
+    // into a content key verifies the source.
     async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError>;
     async fn list_prefix(
         &self,
@@ -198,7 +180,6 @@ pub fn verify_bytes(hash: &str, bytes: &[u8]) -> Result<(), StorageError> {
     Ok(())
 }
 pub(crate) fn blob_hash(key: &str) -> Option<&str> {
-    // A namespace changes placement, not the integrity contract of a CAS key.
     let tail = key
         .strip_prefix("blobs/sha256/")
         .or_else(|| key.rsplit_once("/blobs/sha256/").map(|(_, tail)| tail))?;

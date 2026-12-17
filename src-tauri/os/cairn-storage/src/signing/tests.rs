@@ -1,12 +1,3 @@
-//! Official vectors are copied verbatim from the AWS S3 API Reference pages
-//! "Examples: Signature Calculations" (sig-v4-header-based-auth.html) and
-//! "Authenticating Requests: Using Query Parameters" (sigv4-query-string-auth.html)
-//! under https://docs.aws.amazon.com/AmazonS3/latest/API/. Those URLs now
-//! redirect to the API Reference root, so the published text was read from the
-//! Internet Archive's unmodified captures of the official pages:
-//! web.archive.org/web/20250102090230id_/…/sig-v4-header-based-auth.html and
-//! web.archive.org/web/20250104061234id_/…/sigv4-query-string-auth.html.
-//! The credentials are AWS's published example keys, not real ones.
 use super::*;
 use reqwest::header::HeaderName;
 use static_assertions::assert_not_impl_any;
@@ -51,8 +42,6 @@ fn request(
     }
 }
 
-/// Checks every published step: canonical request, its hash in the string to
-/// sign, the signature, and the final Authorization header.
 fn assert_official(request: &SignableS3Request, canonical: &str, hash: &str, signature: &str) {
     let prepared = prepare_headers(&creds(), request).unwrap();
     assert_eq!(prepared.canonical_request, canonical);
@@ -79,7 +68,7 @@ fn assert_official(request: &SignableS3Request, canonical: &str, hash: &str, sig
 
 #[test]
 fn official_get_object_with_range() {
-    // The published request writes "Range: bytes=0-9 " with a trailing space.
+    // WHY: the published request has `Range: bytes=0-9 ` with a trailing space.
     let request = request(
         Method::GET,
         "https://examplebucket.s3.amazonaws.com/test.txt",
@@ -179,7 +168,6 @@ fn official_presigned_get_at_the_algorithm_layer() {
         signed.as_str(),
         "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
     );
-    // The public capability refuses the published 24-hour lifetime.
     let public = PresignS3Request {
         method: Method::GET,
         url,
@@ -195,7 +183,6 @@ fn official_presigned_get_at_the_algorithm_layer() {
 
 #[test]
 fn official_session_token_is_encoded_and_signed_in_the_query() {
-    // AWS publishes this token's query encoding but no signature for it.
     let published = "IQoJb3JpZ2luX2VjEMv%2F%2F%2F%2F%2F%2F%2F%2F%2F%2FwEaCXVzLWVhc3QtMSJGMEQCIBSUbVdj9YGs2g0HkHsOHFdkwOozjARSKHL987NhhOC8AiBPepRU1obMvIbGU0T%2BWphFPgK%2Fqpxaf5Snvm5M57XFkCqlAgjz%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F8BEAAaDDQ3MjM4NTU0NDY2MCIM83pULBe5%2F%2BNm1GZBKvkBVslSaJVgwSef7SsoZCJlfJ56weYl3QCwEGr2F4BmCZZyFpmWEYzWnhNK1AnHMj5nkfKlKBx30XAT5PZGVrmq4Vkn9ewlXQy1Iu3QJRi9Tdod8Ef9%2FyajTaUGh76%2BF5u5a4O115jwultOQiKomVwO318CO4l8lv%2F3HhMOkpdanMXn%2B4PY8lvM8RgnzSu90jOUpGXEOAo%2F6G8OqlMim3%2BZmaQmasn4VYRvESEd7O72QGZ3%2BvDnDVnss0lSYjlv8PP7IujnvhZRnj0WoeOyMe1lL0wTG%2Fa9usH5hE52w%2FYUJccOn0OaZuyROuVsRV4Q70sbWQhUvYUt%2B0tUMKzm8vsFOp4BaNZFqobbjtb36Y92v%2Bx5kY6i0s8QE886jJtUWMP5ldMziClGx3p0mN5dzsYlM3GyiJ%2FO1mWkPQDwg3mtSpOA9oeeuAMPTA7qMqy9RNuTKBDSx9EW27wvPzBum3SJhEfxv48euadKgrIX3Z79ruQFSQOc9LUrDjR%2B4SoWAJqK%2BGX8Q3vPSjsLxhqhEMWd6U4TXcM7ku3gxMbzqfT8NDg%3D";
     let token = String::from_utf8(percent_decode(published).unwrap()).unwrap();
     let creds = SigningCredentials::new(ACCESS_KEY, SECRET_KEY, Some(&token)).unwrap();
@@ -209,6 +196,7 @@ fn official_session_token_is_encoded_and_signed_in_the_query() {
         86400,
     )
     .unwrap();
+    // WHY: AWS publishes this token's query encoding but no signature for it.
     let canonical_query = prepared.canonical_request.lines().nth(2).unwrap();
     assert!(canonical_query.contains(&format!(
         "&X-Amz-Expires=86400&X-Amz-Security-Token={published}&X-Amz-SignedHeaders=host"
@@ -418,7 +406,6 @@ fn expiry_counts_from_the_signed_whole_second() {
         url.expose_at(signed_at + Duration::from_secs(60)).err(),
         Some(SignerError::Expired)
     );
-    // The X-Amz-Date the URL carries must match the claimed signing time.
     let raw = exposed.clone();
     assert!(PresignedUrl::new(raw.clone(), signed_at, Duration::from_secs(60)).is_ok());
     assert!(PresignedUrl::new(

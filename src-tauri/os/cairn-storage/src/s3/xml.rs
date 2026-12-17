@@ -94,8 +94,7 @@ pub(super) fn complete(bytes: &[u8]) -> Result<(), StorageError> {
     }
     parse::<Completed>(bytes, b"CompleteMultipartUploadResult").map(|_| ())
 }
-/// The ETag of a `<CopyObjectResult>` or `<CopyPartResult>` body. A copy can
-/// fail after S3 has answered 200, with an `<Error>` body in its place.
+// WHY: S3 can answer a copy with 200 and an `<Error>` body.
 pub(super) fn copied(bytes: &[u8], root: &[u8]) -> Result<String, StorageError> {
     #[derive(Deserialize)]
     struct Copied {

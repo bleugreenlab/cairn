@@ -1,21 +1,3 @@
-//! Streaming a tar-and-zstd producer into an upload, and an object back out
-//! through zstd into a consumer, in bounded memory.
-//!
-//! Upload: a blocking thread runs the producer against a writer chain that
-//! hashes the uncompressed bytes, compresses them (zstd level 3, one thread),
-//! hashes the compressed bytes and cuts them into [`CHUNK`]-sized pieces on a
-//! channel of [`CHANNEL_CHUNKS`]. The channel is the upload's byte stream, so
-//! memory is bounded by the channel plus the backend's own part buffers. A
-//! producer that fails, or a cancellation, sends an error down the stream
-//! instead of ending it, so the backend aborts a multipart upload rather than
-//! completing a truncated object.
-//!
-//! Download: the object's stream is pumped onto a channel that a blocking
-//! reader drains through the same hashes in reverse. The consumer runs as the
-//! bytes arrive; whatever it read, the rest of the stream is drained so both
-//! hashes cover the whole object, and only then are they compared. A consumer
-//! that wrote files must remove them when this returns an integrity error.
-
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -27,14 +9,10 @@ use tokio::sync::{mpsc, watch};
 use super::BackupError;
 use crate::backend::{BlobBackend, ByteStream, StorageError};
 
-/// Bytes per piece handed to the upload.
 pub const CHUNK: usize = 8 * 1024 * 1024;
-/// Pieces the upload channel holds.
 pub const CHANNEL_CHUNKS: usize = 4;
-/// zstd level for every backup object.
 pub const ZSTD_LEVEL: i32 = 3;
 
-/// What an upload or download carried.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamReport {
     pub uncompressed_bytes: u64,
@@ -43,7 +21,6 @@ pub struct StreamReport {
     pub sha256_compressed: String,
 }
 
-/// A writer that hashes and counts what passes through it.
 pub struct HashingWriter<W> {
     inner: W,
     digest: Sha256,
@@ -81,7 +58,6 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-/// A reader that hashes and counts what passes through it.
 pub struct HashingReader<R> {
     inner: R,
     digest: Sha256,
@@ -115,7 +91,6 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-/// Cuts written bytes into [`CHUNK`]s on the upload channel.
 struct ChunkSink {
     tx: mpsc::Sender<Result<Bytes, StorageError>>,
     buffer: BytesMut,
@@ -159,9 +134,6 @@ fn receiver_stream(rx: mpsc::Receiver<Result<Bytes, StorageError>>) -> ByteStrea
     }))
 }
 
-/// Run `produce` against a compressing, hashing writer and stream its output
-/// to `key` with `put_stream`. `cancel`, when it turns true, stops the
-/// producer at its next chunk and aborts the upload.
 pub async fn upload_compressed<F>(
     backend: &dyn BlobBackend,
     key: &str,
@@ -197,8 +169,8 @@ where
         };
         let result = run();
         if result.is_err() {
-            // An error item, not an ended stream: a stream that just ends
-            // would complete the upload with what was sent so far.
+            // WHY: send an error item, not an ended stream, which would complete the
+            // multipart upload short.
             let _ = failed.blocking_send(Err(StorageError::InputStream));
         }
         result
@@ -209,22 +181,18 @@ where
         .map_err(|panic| BackupError::Io(format!("the backup producer panicked: {panic}")))?;
     match (put, produced) {
         (Ok(()), Ok(report)) => Ok(report),
-        // The producer's own error names the cause; the upload's is only
-        // that its input failed.
         (_, Err(error)) if error.kind() != io::ErrorKind::BrokenPipe => Err(error.into()),
         (Err(error), _) => Err(error.into()),
         (Ok(()), Err(error)) => Err(error.into()),
     }
 }
 
-/// Expected hashes of an object read back; `None` skips that check.
 #[derive(Debug, Clone, Default)]
 pub struct Expected {
     pub sha256_compressed: Option<String>,
     pub sha256_uncompressed: Option<String>,
 }
 
-/// Reads a channel of byte chunks as one stream.
 struct ChannelReader {
     rx: mpsc::Receiver<Result<Bytes, StorageError>>,
     current: Bytes,
@@ -245,8 +213,6 @@ impl Read for ChannelReader {
     }
 }
 
-/// Stream `key` through zstd into `consume`, then check both hashes over the
-/// whole object. See the module docs for what a consumer must undo.
 pub async fn download_decompressed<T, F>(
     backend: &dyn BlobBackend,
     key: &str,
@@ -272,8 +238,8 @@ where
         let value = consume(&mut plain)?;
         io::copy(&mut plain, &mut io::sink())?;
         let (decoder, sha256_uncompressed, uncompressed_bytes) = plain.finish();
-        // Bytes the decoder's buffer read past the frame were hashed when
-        // they were read; draining the rest covers the whole object.
+        // WHY: the decoder's read-ahead past the frame was already hashed, so
+        // draining the rest covers the whole object.
         let mut compressed = decoder.finish().into_inner();
         io::copy(&mut compressed, &mut io::sink())?;
         let (_, sha256_compressed, compressed_bytes) = compressed.finish();
@@ -325,7 +291,6 @@ where
     Ok((value, report))
 }
 
-/// Append each `(name in the tar, file on disk)` as a regular file.
 pub fn write_tar(out: &mut dyn Write, files: &[(String, PathBuf)]) -> io::Result<()> {
     let mut builder = tar::Builder::new(out);
     builder.mode(tar::HeaderMode::Deterministic);
@@ -337,7 +302,6 @@ pub fn write_tar(out: &mut dyn Write, files: &[(String, PathBuf)]) -> io::Result
     builder.finish()
 }
 
-/// The relative path a tar entry may be written at, or why it may not.
 pub fn safe_relative(name: &Path) -> io::Result<PathBuf> {
     let mut out = PathBuf::new();
     for component in name.components() {
@@ -361,8 +325,6 @@ pub fn safe_relative(name: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-/// Read every entry of a tar to its end under the same name rules as
-/// [`unpack_tar`], writing nothing. Returns the entry count.
 pub fn walk_tar(input: &mut dyn Read) -> io::Result<u64> {
     let mut archive = tar::Archive::new(input);
     let mut entries = 0;
@@ -375,9 +337,6 @@ pub fn walk_tar(input: &mut dyn Read) -> io::Result<u64> {
     Ok(entries)
 }
 
-/// Unpack `input` into `into`, which must exist. Only regular files and
-/// directories are accepted; an absolute name, a `..` component or any link
-/// fails the whole unpack. Returns the files written, relative to `into`.
 pub fn unpack_tar(input: &mut dyn Read, into: &Path) -> io::Result<Vec<PathBuf>> {
     let mut archive = tar::Archive::new(input);
     let mut written = Vec::new();
@@ -417,7 +376,6 @@ pub fn unpack_tar(input: &mut dyn Read, into: &Path) -> io::Result<Vec<PathBuf>>
 mod tests {
     use super::*;
 
-    /// Bytes that compress poorly, so a large input stays large.
     fn noise(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed | 1;
         (0..len)
@@ -457,9 +415,6 @@ mod tests {
         assert!(!temp.path().join("link").exists());
     }
 
-    /// The upload's memory is the channel, not the input: a producer far
-    /// larger than the channel is never more than the channel ahead of a
-    /// consumer that reads slowly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_upload_channel_bounds_how_far_the_producer_runs_ahead() {
         let (tx, mut rx) = mpsc::channel::<Result<Bytes, StorageError>>(CHANNEL_CHUNKS);

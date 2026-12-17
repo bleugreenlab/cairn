@@ -1,9 +1,3 @@
-//! Object keys are not filesystem paths.
-//!
-//! Content blobs live at `blobs/sha256/<first-two>/<hash>`. Namespaces such as
-//! `backups/db/`, `backups/jj/` and `sccache/` sit beneath an optional relative
-//! prefix. A key is percent-encoded exactly once, by [`encode_key`], for both
-//! the request URL and its signature.
 #[derive(Debug, thiserror::Error)]
 #[error("invalid storage key")]
 pub struct KeyError;
@@ -25,11 +19,6 @@ pub fn blob_key(hash: &str) -> Result<String, KeyError> {
     Ok(format!("blobs/sha256/{}/{hash}", &hash[..2]))
 }
 
-/// Normalizes a relative namespace prefix to `""` or `"segment/.../"`.
-///
-/// One trailing slash is accepted. A leading slash (including `"/"` alone),
-/// empty interior segments, dot segments, backslashes and control characters
-/// are refused.
 pub fn normalize_prefix(prefix: &str) -> Result<String, KeyError> {
     if prefix.starts_with('/') {
         return Err(KeyError);
@@ -73,7 +62,6 @@ pub fn sccache_key(prefix: &str, name: &str) -> Result<String, KeyError> {
     namespaced(prefix, "sccache/", name)
 }
 
-/// Encode raw UTF-8 once. Refuse dot segments before URL normalization.
 pub fn encode_key(key: &str) -> Result<String, KeyError> {
     if key.is_empty()
         || key.starts_with('/')
@@ -85,8 +73,6 @@ pub fn encode_key(key: &str) -> Result<String, KeyError> {
     Ok(percent_encode(key.as_bytes(), true))
 }
 
-/// SigV4 `UriEncode`: every byte except unreserved characters becomes an
-/// uppercase `%XX`; `/` is kept only when `slash` is set (object paths).
 pub(crate) fn percent_encode(bytes: &[u8], slash: bool) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len());

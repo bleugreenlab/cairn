@@ -1,11 +1,3 @@
-//! Snapshot manifests and the commit that publishes them.
-//!
-//! [`commit`] writes a manifest under its snapshot-unique key with one PUT and
-//! reads it back; only a manifest that reads back byte for byte is committed.
-//! [`read`] refuses a manifest of another kind or a format version this build
-//! does not know before it tries to parse the rest, so an old binary never
-//! misreads a newer manifest.
-
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,22 +6,15 @@ use super::id::SnapshotId;
 use super::BackupError;
 use crate::backend::BlobBackend;
 
-/// The manifest format every manifest this build writes carries, and the only
-/// one it reads.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// The file name of every snapshot's commit point.
 pub const MANIFEST_NAME: &str = "manifest.json";
 
-/// A manifest kind: its `kind` field and how it is read.
 pub trait Manifest: Serialize + DeserializeOwned {
     const KIND: &'static str;
     fn snapshot_id(&self) -> &SnapshotId;
 }
 
-/// Where the archive directory's content lives for a restored database. Not
-/// backed up with the database: on `s3` it resolves from the same bucket, on
-/// `local` it must be carried over by hand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveLocation {
     pub backend: String,
@@ -39,29 +24,22 @@ pub struct ArchiveLocation {
     pub prefix: Option<String>,
 }
 
-/// What the compaction's verification found, in brief.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbVerifySummary {
     pub tables: u64,
     pub rows: u64,
-    /// SHA-256 over every table's name and row digest, in table order.
     pub digest: String,
 }
 
-/// A cairn.db snapshot: one compacted, tarred, zstd-compressed object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbManifest {
     pub format_version: u32,
     pub kind: String,
     pub snapshot_id: SnapshotId,
     pub instance_id: String,
-    /// When the manifest was written (RFC 3339).
     pub created_at: String,
-    /// When the live set was cloned (RFC 3339): the restored database holds
-    /// every write committed before this instant and none after.
     pub captured_at: String,
     pub cairn_version: String,
-    /// The largest version in the migration ledger.
     pub migration_head: Option<String>,
     pub compacted: bool,
     pub source_set_bytes: u64,
@@ -71,7 +49,6 @@ pub struct DbManifest {
     pub sha256_uncompressed: String,
     pub sha256_compressed: String,
     pub object_key: String,
-    /// The names in the tar.
     pub files: Vec<String>,
     pub verify: DbVerifySummary,
     pub archive: ArchiveLocation,
@@ -88,16 +65,13 @@ impl Manifest for DbManifest {
     }
 }
 
-/// The git side of a jj-store snapshot, for checking a restore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitSummary {
     pub head: String,
     pub ref_count: u64,
-    /// SHA-256 of the sorted `<sha> <ref>` lines of every ref.
     pub refs_sha256: String,
 }
 
-/// One snapshot-scoped object and its hashes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateObject {
     pub key: String,
@@ -109,7 +83,6 @@ pub struct StateObject {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexObject {
     pub key: String,
-    /// SHA-256 of the stored (compressed) index object.
     pub sha256: String,
     pub entries: u64,
 }
@@ -122,7 +95,6 @@ pub struct TreeTotals {
     pub new_bytes_uploaded: u64,
 }
 
-/// A jj-store snapshot: mutable state in one tar, immutable files by content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JjManifest {
     pub format_version: u32,
@@ -130,11 +102,9 @@ pub struct JjManifest {
     pub snapshot_id: SnapshotId,
     pub instance_id: String,
     pub project_id: String,
-    /// The project's key when the snapshot was taken; informational.
     pub project_key: String,
     pub created_at: String,
     pub jj_version: String,
-    /// The cheap fingerprint a later pass compares to skip an unchanged store.
     pub generation: String,
     pub op_heads: Vec<String>,
     pub git: GitSummary,
@@ -154,8 +124,6 @@ impl Manifest for JjManifest {
     }
 }
 
-/// Parse a manifest of kind `M`, refusing another kind or format version
-/// before reading the rest.
 pub fn parse<M: Manifest>(bytes: &[u8]) -> Result<M, BackupError> {
     #[derive(Deserialize)]
     struct Head {
@@ -181,11 +149,6 @@ pub fn parse<M: Manifest>(bytes: &[u8]) -> Result<M, BackupError> {
         .map_err(|error| BackupError::Manifest(format!("unreadable manifest: {error}")))
 }
 
-/// Write `manifest` to `key` and read it back. The snapshot exists once this
-/// returns `Ok`. When the read-back fails or differs, the key is deleted
-/// before the error returns, so a pass that reports failure leaves no
-/// manifest a reader could count; and readers count only a manifest that
-/// [`committed_id`] accepts, which covers a delete that failed too.
 pub async fn commit<M: Manifest>(
     backend: &dyn BlobBackend,
     key: &str,
@@ -210,9 +173,6 @@ pub async fn commit<M: Manifest>(
     Err(failure)
 }
 
-/// The snapshot a stored manifest commits, of any kind: `None` unless it
-/// parses with this build's format version and names a valid snapshot id.
-/// What listing and retention count as committed.
 pub fn committed_id(bytes: &[u8]) -> Option<SnapshotId> {
     #[derive(Deserialize)]
     struct Head {
@@ -225,7 +185,6 @@ pub fn committed_id(bytes: &[u8]) -> Option<SnapshotId> {
         .map(|head| head.snapshot_id)
 }
 
-/// The manifest at `key`, or `None` when there is none.
 pub async fn read<M: Manifest>(
     backend: &dyn BlobBackend,
     key: &str,

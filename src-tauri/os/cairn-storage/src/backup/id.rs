@@ -1,7 +1,3 @@
-//! Snapshot ids: `YYYYMMDDTHHMMSSZ-<6 hex>`, the UTC capture second and a
-//! random suffix, so ids sort lexically by time and two captures in one second
-//! still differ.
-
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +30,6 @@ impl SnapshotId {
         Ok(Self(text.to_string()))
     }
 
-    /// The second the id was minted in.
     pub fn created_at(&self) -> DateTime<Utc> {
         NaiveDateTime::parse_from_str(&self.0[..TIME_LEN], TIME_FORMAT)
             .expect("validated at construction")
