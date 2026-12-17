@@ -1,4 +1,3 @@
-//! Native filesystem, executable discovery, and process support shared by Cairn hosts.
 pub mod cpu;
 pub mod env;
 pub mod logging;

@@ -1,7 +1,3 @@
-//! Process spawning service for external command execution.
-//!
-//! Abstracts process spawning to enable testing without real subprocesses.
-
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ExitStatus, Stdio};
@@ -22,7 +18,6 @@ use cairn_sandbox::SandboxPolicy;
 
 pub use super::inherited_secret::InheritedSecret;
 
-/// Configuration for spawning a process.
 #[derive(Debug, Clone)]
 pub struct SpawnConfig {
     pub program: String,
@@ -32,22 +27,9 @@ pub struct SpawnConfig {
     pub capture_stdout: bool,
     pub capture_stderr: bool,
     pub(super) capture_stdin: bool,
-    /// What this spawn is wrapped in. Defaults to `Unconfined`, Cairn's own
-    /// process; an agent spawn states `CredentialFloor` or `Fenced`.
     pub confinement: Confinement,
-    /// Environment variables to explicitly REMOVE from the inherited process env
-    /// before spawn. Applied after the `env` overlay in `build_command`, so a
-    /// removal is unconditional (it wins over both inheritance and the overlay).
-    /// Used to strip a host dev-instance's build-target routing
-    /// (`crate::env::DEV_INSTANCE_ROUTING_ENV`) so a worktree command builds into
-    /// its own target dir rather than the shared one.
     pub env_remove: Vec<String>,
-    /// A secret the child reads from an inherited descriptor instead of its
-    /// environment. Only `spawn` delivers one, only on Unix, and only to an
-    /// unconfined spawn; anything else that carries one is refused.
     pub inherited_secret: Option<InheritedSecret>,
-    /// The CPU priority the process starts at. Only `spawn` applies one; a
-    /// run to completion that asks for one is refused.
     pub priority: SpawnPriority,
 }
 
@@ -68,19 +50,16 @@ impl SpawnConfig {
         }
     }
 
-    /// Start the process at `priority`.
     pub fn priority(mut self, priority: SpawnPriority) -> Self {
         self.priority = priority;
         self
     }
 
-    /// Hand the child `secret` on an inherited descriptor.
     pub fn inherited_secret(mut self, secret: InheritedSecret) -> Self {
         self.inherited_secret = Some(secret);
         self
     }
 
-    /// Say what this spawn is wrapped in.
     pub fn confinement(mut self, confinement: Confinement) -> Self {
         self.confinement = confinement;
         self
@@ -116,40 +95,25 @@ impl SpawnConfig {
         self
     }
 
-    /// Mark an environment variable for removal from the inherited env before
-    /// spawn. Applied after the `env` overlay in `build_command`, so the removal
-    /// is unconditional.
     pub fn env_remove(mut self, key: &str) -> Self {
         self.env_remove.push(key.to_string());
         self
     }
 }
 
-/// Trait for a running child process.
-///
-/// This abstraction allows tests to inject fake process behavior.
 pub trait ChildProcess: Send {
-    /// Get the process ID.
     fn id(&self) -> u32;
 
-    /// Take stdout for reading (can only be called once).
     fn take_stdout(&mut self) -> Option<Box<dyn BufRead + Send>>;
 
-    /// Take stderr for reading (can only be called once).
     fn take_stderr(&mut self) -> Option<Box<dyn BufRead + Send>>;
 
-    /// Take stdin for writing (can only be called once).
     fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>>;
 
-    /// Check if the process has exited without blocking.
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>>;
 
-    /// Kill the process.
     fn kill(&mut self) -> std::io::Result<()>;
 
-    /// Ask the process itself (not its group) to stop what it is doing, the
-    /// way Ctrl-C would: SIGINT on Unix. For a CLI whose only interrupt is the
-    /// signal. A process that cannot be signalled says so.
     fn interrupt(&mut self) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -158,9 +122,6 @@ pub trait ChildProcess: Send {
     }
 }
 
-/// Kill `child` and wait, at most `bound`, for the kernel to reap it. Answers
-/// whether it was reaped: only then is the process provably gone, rather than
-/// signalled and perhaps still holding what it had open.
 pub fn kill_and_reap(child: &mut dyn ChildProcess, bound: std::time::Duration) -> bool {
     let _ = child.kill();
     let deadline = std::time::Instant::now() + bound;
@@ -175,14 +136,6 @@ pub fn kill_and_reap(child: &mut dyn ChildProcess, bound: std::time::Duration) -
     }
 }
 
-/// RAII guard that SIGKILLs an inline command's process group if it is dropped
-/// while still armed.
-///
-/// This ties process lifetime to the awaiting request future: if the future is
-/// dropped mid-wait (client disconnect, MCP cancel, handler abort), `Drop`
-/// reaps the whole tree — the cancellation-propagation fix. Disarm on normal
-/// completion, on an explicit self-kill, or on promotion (when ownership of the
-/// process moves to a terminal session whose own kill path reaps it later).
 pub struct KillOnDrop {
     child: Arc<Mutex<Box<dyn ChildProcess>>>,
     armed: AtomicBool,
@@ -196,7 +149,6 @@ impl KillOnDrop {
         }
     }
 
-    /// Transfer ownership away from this guard so `Drop` does not reap.
     pub fn disarm(&self) {
         self.armed.store(false, Ordering::SeqCst);
     }
@@ -205,8 +157,6 @@ impl KillOnDrop {
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if self.armed.load(Ordering::SeqCst) {
-            // `kill()` SIGKILLs the whole process group; ESRCH on an
-            // already-dead group is harmless.
             if let Ok(mut c) = self.child.lock() {
                 let _ = c.kill();
             }
@@ -214,7 +164,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// Result of running a command to completion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandOutput {
     pub success: bool,
@@ -223,33 +172,18 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
-/// Trait for spawning processes.
-///
-/// This abstraction allows tests to mock process spawning.
 #[cfg_attr(any(test, feature = "test-utils"), automock)]
 pub trait ProcessSpawner: Send + Sync {
-    /// Spawn a process with the given configuration.
     fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String>;
 
-    /// Run a command to completion and return its output.
     fn run(&self, config: SpawnConfig) -> Result<CommandOutput, String>;
 }
 
-/// Production process spawner using std::process.
 pub struct RealProcessSpawner;
 
-/// Build a `Command` from a spawn config, applying the OS sandbox if present.
-///
-/// On macOS the argv is rewritten to run under `sandbox-exec`; on Linux a
-/// landlock `pre_exec` hook is installed. The cwd and env are applied after so
-/// they take effect inside the wrapped invocation. An `Err` is the sandbox's
-/// refusal to spawn under the config's confinement, with its reason.
 pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Command, String> {
     let (program, args) = config.confinement.wrap_argv(&config.program, &config.args);
 
-    // Resolve against the PATH the child will actually carry, so an overlay
-    // PATH (the agent shell's, with the Cairn bin dir first) picks the same
-    // program a forked lookup would have.
     let search_path = config
         .env
         .get("PATH")
@@ -266,19 +200,13 @@ pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Comman
         cmd.env(key, value);
     }
 
-    // Explicit removals are applied last so they win over both the inherited env
-    // and the overlay above — a spawned worktree command must not carry a host
-    // dev-instance's build-target routing (see `SpawnConfig::env_remove`).
     for key in &config.env_remove {
         cmd.env_remove(key);
     }
 
     if config.confinement.is_fenced() {
-        // Mark fenced spawns so client tooling (e.g. the rustc cache wrapper)
-        // never auto-starts a daemon that would inherit this confinement. Which
-        // daemon a spawn may USE is a separate question, answered by the
-        // build-service client env injected into `config.env` at the spawn seam
-        // (see `config::build_services::MANAGED_BUILD_ROOTS`).
+        // WHY: client tooling such as the rustc cache wrapper reads this so it
+        // never auto-starts a daemon that would inherit the confinement.
         cmd.env("CAIRN_SANDBOXED", "1");
     }
 
@@ -287,15 +215,13 @@ pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Comman
         .install_pre_exec(&mut cmd)
         .map_err(|e| format!("Failed to spawn process: {e}"))?;
 
-    // Windows takes a priority class at creation. Unix has no spawn attribute
-    // for a nice, so `spawn` applies it once the child exists
-    // (`priority::apply_to_spawned_group`).
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         let priority = crate::priority::creation_flags(config.priority);
         if priority != 0 {
-            // Replaces the flags `command_on_path` set, so they are restated.
+            // WHY: this replaces the `CREATE_NO_WINDOW` flag `command_on_path`
+            // set, so it is restated.
             cmd.creation_flags(crate::env::CREATE_NO_WINDOW | priority);
         }
     }
@@ -303,9 +229,6 @@ pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Comman
     Ok(cmd)
 }
 
-/// Lower the group a spawn just started to its configured priority. Best
-/// effort: a refusal leaves the child at this process's priority, which the
-/// session surface then shows, and is not worth failing a launch over.
 #[cfg(unix)]
 pub(super) fn apply_spawn_priority(pgid: u32, config: &SpawnConfig) {
     if let Err(error) = crate::priority::apply_to_spawned_group(pgid, config.priority) {
@@ -335,9 +258,6 @@ impl ProcessSpawner for RealProcessSpawner {
 
         #[cfg(unix)]
         {
-            // Put spawned commands in their own process group so `kill()` can
-            // cancel shell-launched descendants (e.g. `npm install`, `bun build`),
-            // not just the wrapper shell process.
             cmd.process_group(0);
         }
 
@@ -370,7 +290,6 @@ impl ProcessSpawner for RealProcessSpawner {
     }
 }
 
-/// Production child process wrapper.
 pub struct RealChildProcess {
     child: Child,
 }
@@ -419,10 +338,9 @@ impl ChildProcess for RealChildProcess {
         self.child.kill()
     }
 
-    /// SIGINT to the process alone. A child already reaped is not signalled:
-    /// its pid may since belong to another process.
     #[cfg(unix)]
     fn interrupt(&mut self) -> std::io::Result<()> {
+        // WHY: a reaped child's pid may already belong to another process.
         if self.child.try_wait()?.is_some() {
             return Ok(());
         }
@@ -431,9 +349,6 @@ impl ChildProcess for RealChildProcess {
     }
 }
 
-/// Mock child process for testing.
-///
-/// Provides fake stdout content and configurable exit behavior.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct MockChildProcess {
     id: u32,
@@ -446,7 +361,6 @@ pub struct MockChildProcess {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl MockChildProcess {
-    /// Create a mock process with given stdout lines.
     pub fn with_stdout(id: u32, lines: Vec<String>) -> Self {
         Self {
             id,
@@ -458,7 +372,6 @@ impl MockChildProcess {
         }
     }
 
-    /// Create a mock process that immediately exits with error.
     pub fn failing(id: u32, stderr: &str, exit_code: i32) -> Self {
         Self {
             id,
@@ -470,13 +383,11 @@ impl MockChildProcess {
         }
     }
 
-    /// Mark the process as exited.
     pub fn set_exited(&mut self) {
         self.exited = true;
     }
 }
 
-/// Mock stdin writer that captures data to a shared buffer.
 #[cfg(any(test, feature = "test-utils"))]
 struct MockStdinWriter {
     buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
@@ -545,13 +456,6 @@ impl ChildProcess for MockChildProcess {
     }
 }
 
-/// Test process spawner that records calls and returns inert success values.
-///
-/// Unlike the `mockall`-generated [`MockProcessSpawner`], this spawner has a
-/// permissive default: unexpected spawns become inspectable records rather than
-/// panics. Use it in higher-level harness tests where process startup is an
-/// incidental side effect and the assertion should live near the orchestration
-/// behavior under test.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Default)]
 pub struct RecordingProcessSpawner {
@@ -633,7 +537,6 @@ mod tests {
         let lines: Vec<String> = stdout.lines().map(|l| l.unwrap()).collect();
         assert_eq!(lines, vec!["line 1", "line 2"]);
 
-        // Second call returns None
         assert!(mock.take_stdout().is_none());
     }
 
@@ -641,10 +544,8 @@ mod tests {
     fn mock_child_process_try_wait() {
         let mut mock = MockChildProcess::with_stdout(1, vec![]);
 
-        // Not exited yet
         assert!(mock.try_wait().unwrap().is_none());
 
-        // Mark as exited
         mock.set_exited();
         assert!(mock.try_wait().unwrap().is_some());
     }
@@ -668,8 +569,6 @@ mod tests {
         assert!(mock.try_wait().unwrap().is_some());
     }
 
-    // The real spawner honors a SandboxPolicy end-to-end: an out-of-worktree
-    // write is blocked by the kernel. macOS-only (sandbox-exec present).
     #[cfg(target_os = "macos")]
     #[test]
     fn real_spawner_blocks_out_of_worktree_write() {
@@ -711,7 +610,6 @@ mod tests {
                 .collect()
         };
 
-        // Sandboxed spawn: CAIRN_SANDBOXED=1 plus the injected service env.
         let policy = SandboxPolicy {
             worktree: std::path::PathBuf::from("/work/wt"),
             writable_extra: vec![],
@@ -738,14 +636,10 @@ mod tests {
             Some("4226")
         );
 
-        // Unsandboxed spawn: CAIRN_SANDBOXED is absent.
         let plain = envs(&build_command(&SpawnConfig::new("echo")).unwrap());
         assert!(!plain.contains_key("CAIRN_SANDBOXED"));
     }
 
-    /// A spawn whose PATH carries a relative entry finds the program under the
-    /// working directory it was given, ahead of an absolute fallback later in
-    /// PATH, exactly as a lookup made by the child itself would.
     #[cfg(unix)]
     #[test]
     fn a_relative_path_entry_resolves_against_the_spawn_cwd() {
@@ -776,9 +670,6 @@ mod tests {
 
     #[test]
     fn build_command_applies_env_removals() {
-        // Removals are recorded on the Command as (key, None) and win over the
-        // additive overlay, so a spawned worktree command never carries an
-        // inherited var it explicitly dropped.
         let cfg = SpawnConfig::new("echo")
             .env("KEEP", "1")
             .env_remove("CARGO_TARGET_DIR")
@@ -847,7 +738,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(child));
         {
             let _guard = KillOnDrop::new(shared.clone());
-        } // dropped while armed -> SIGKILLs the group
+        }
         std::thread::sleep(std::time::Duration::from_millis(300));
         let mut c = shared.lock().unwrap();
         assert!(

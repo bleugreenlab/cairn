@@ -1,13 +1,8 @@
-//! Git client service for version control operations.
-//!
-//! Abstracts git CLI calls to enable testing without real git repositories.
-
 use std::path::Path;
 
 #[cfg(any(test, feature = "test-utils"))]
 use mockall::automock;
 
-/// Output from a git command.
 #[derive(Debug, Clone)]
 pub struct GitOutput {
     pub success: bool,
@@ -15,24 +10,16 @@ pub struct GitOutput {
     pub stderr: String,
 }
 
-/// Trait for git operations.
-///
-/// This abstraction allows tests to mock git behavior
-/// without requiring real repositories or the git CLI.
-///
-/// Note: Uses owned Strings to avoid lifetime complexity with mockall.
+// WHY: owned `String` and `Vec` arguments, because `automock` cannot mock these
+// methods with borrowed lifetimes.
 #[cfg_attr(any(test, feature = "test-utils"), automock)]
 pub trait GitClient: Send + Sync {
-    /// Run git rev-parse with the given arguments.
     fn rev_parse(&self, repo: &Path, args: Vec<String>) -> Result<String, String>;
 
-    /// Check if a branch exists in the repository.
     fn branch_exists(&self, repo: &Path, branch_name: &str) -> Result<bool, String>;
 
-    /// List worktrees in porcelain format.
     fn worktree_list(&self, repo: &Path) -> Result<String, String>;
 
-    /// Add a new worktree with a new branch.
     fn worktree_add_new_branch(
         &self,
         repo: &Path,
@@ -41,7 +28,6 @@ pub trait GitClient: Send + Sync {
         base_branch: &str,
     ) -> Result<(), String>;
 
-    /// Add a worktree for an existing branch.
     fn worktree_add_existing_branch(
         &self,
         repo: &Path,
@@ -49,35 +35,19 @@ pub trait GitClient: Send + Sync {
         branch_name: &str,
     ) -> Result<(), String>;
 
-    /// Remove a worktree.
     fn worktree_remove(&self, repo: &Path, worktree_path: &Path, force: bool)
         -> Result<(), String>;
 
-    /// Prune stale worktree administrative files.
     fn worktree_prune(&self, repo: &Path) -> Result<(), String>;
 
-    /// Push a branch to origin.
     fn push_branch(&self, repo: &Path, branch_name: &str) -> Result<(), String>;
 
-    /// Get untrimmed git status in porcelain format, preserving status columns.
     fn status(&self, repo: &Path) -> Result<String, String>;
 
-    /// Get the remote URL for origin.
     fn remote_get_url(&self, repo: &Path) -> Result<String, String>;
 
-    /// Fetch one branch from origin into the ordinary Git repository's
-    /// `refs/remotes/origin/<branch>`, and nothing else.
-    ///
-    /// Deliberately not a whole-remote fetch. Agent branches' tracking refs live
-    /// in the same repository, and a whole-remote fetch rewrites every one of
-    /// them from whatever origin advertises, including an advertisement that
-    /// lags a push this repository already made. That is how a branch was walked
-    /// backwards onto a commit its own store had already moved past.
     fn fetch_origin_branch(&self, repo: &Path, branch: &str) -> Result<(), String>;
 
-    /// Ask `remote` where each of `branches` points without fetching anything,
-    /// in one round-trip: `git ls-remote <remote> refs/heads/<branch>...`. A
-    /// branch the remote answered for but does not have is absent from the map.
     fn ls_remote_branches(
         &self,
         repo: &Path,
@@ -85,10 +55,6 @@ pub trait GitClient: Send + Sync {
         branches: &[String],
     ) -> Result<std::collections::HashMap<String, String>, String>;
 
-    /// Ask a read-only remote (a fork's `upstream`) where its default branch
-    /// and `branch` point, in one round-trip: `git ls-remote --symref <remote>
-    /// HEAD refs/heads/<branch>`. The child is killed at `timeout`, and git may
-    /// never prompt for a credential.
     fn ls_remote_symref(
         &self,
         repo: &Path,
@@ -97,28 +63,20 @@ pub trait GitClient: Send + Sync {
         timeout: std::time::Duration,
     ) -> Result<RemoteHeads, String>;
 
-    /// Clone a remote repository into the target directory.
     fn clone(&self, remote_url: &str, target_dir: &Path) -> Result<(), String>;
 
-    /// Add or update a named git remote.
     fn set_remote(&self, repo: &Path, name: &str, url: &str) -> Result<(), String>;
 
-    /// Run an arbitrary git command (for operations not covered above).
     fn run(&self, repo: &Path, args: Vec<String>) -> Result<GitOutput, String>;
 
-    /// Get the current branch name.
     fn current_branch(&self, repo: &Path) -> Result<String, String>;
 
-    /// Pull from a remote branch.
     fn pull(&self, repo: &Path, remote: &str, branch: &str) -> Result<(), String>;
 
-    /// Delete a local branch.
     fn delete_branch(&self, repo: &Path, branch_name: &str, force: bool) -> Result<(), String>;
 
-    /// Check if a branch exists on the remote (origin).
     fn remote_branch_exists(&self, repo: &Path, branch_name: &str) -> Result<bool, String>;
 
-    /// Add a worktree tracking a remote branch (creates local branch from origin/<branch>).
     fn worktree_add_tracking_branch(
         &self,
         repo: &Path,
@@ -126,40 +84,27 @@ pub trait GitClient: Send + Sync {
         branch_name: &str,
     ) -> Result<(), String>;
 
-    /// Check whether `path` is inside a git work tree.
     fn is_repo(&self, path: &Path) -> Result<bool, String>;
 
-    /// Initialize a git repository and set HEAD to the desired initial branch.
     fn init_repo(&self, path: &Path, initial_branch: &str) -> Result<(), String>;
 
-    /// Stage all changes in the repository.
     fn add_all(&self, repo: &Path) -> Result<(), String>;
 
-    /// Commit staged changes with Cairn's inline identity.
     fn commit(&self, repo: &Path, message: &str) -> Result<(), String>;
 
-    /// Create a branch at a specific start point.
     fn create_branch_at(&self, repo: &Path, name: &str, start_point: &str) -> Result<(), String>;
 
-    /// Return the root commit for a revision.
     fn root_commit(&self, repo: &Path, rev: &str) -> Result<String, String>;
 
-    /// Check whether `ancestor` is an ancestor of `descendant`.
     fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, String>;
 
-    /// Merge a ref with git's default merge message.
     fn merge_no_edit(&self, repo: &Path, merge_ref: &str) -> Result<GitOutput, String>;
 
-    /// List paths currently in an unmerged/conflicted state.
     fn list_unmerged(&self, repo: &Path) -> Result<Vec<String>, String>;
 
-    /// Resolve paths by checking out our side.
     fn checkout_ours(&self, repo: &Path, paths: Vec<String>) -> Result<(), String>;
 }
 
-/// The object id `ls-remote` reported for each of `branches`, by exact name. A
-/// pattern-matched `ls-remote` also lists refs that merely end in the same path
-/// (`refs/heads/x/main`), so only the exact `refs/heads/<branch>` counts.
 fn parse_ls_remote_tips(
     stdout: &str,
     branches: &[String],
@@ -175,19 +120,13 @@ fn parse_ls_remote_tips(
         .collect()
 }
 
-/// What one `ls-remote --symref` of a remote reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteHeads {
-    /// The branch the remote's `HEAD` names, when it advertised one.
     pub head_branch: Option<String>,
-    /// The commit `HEAD` names.
     pub head_tip: Option<String>,
-    /// The commit the asked-for branch names; `None` when the remote has no
-    /// such branch.
     pub branch_tip: Option<String>,
 }
 
-/// Parse `git ls-remote --symref <remote> HEAD refs/heads/<branch>`.
 fn parse_ls_remote_symref(stdout: &str, branch: &str) -> RemoteHeads {
     let mut heads = RemoteHeads::default();
     let wanted = format!("refs/heads/{branch}");
@@ -221,7 +160,6 @@ fn parse_ls_remote_symref(stdout: &str, branch: &str) -> RemoteHeads {
     heads
 }
 
-/// Production git client using the git CLI.
 pub struct RealGitClient;
 
 impl RealGitClient {
@@ -235,7 +173,6 @@ impl RealGitClient {
         Ok(output)
     }
 
-    /// Preserve stdout for formats whose leading columns carry meaning.
     fn run_git_raw_stdout(&self, repo: &Path, args: &[String]) -> Result<GitOutput, String> {
         let output = self
             .git_command()
@@ -270,23 +207,15 @@ impl GitClient for RealGitClient {
     }
 
     fn is_repo(&self, path: &Path) -> Result<bool, String> {
-        // Ask whether `path` IS a repository root, not whether it sits inside
-        // one. `--is-inside-work-tree` answers the containment question and so
-        // returns true for any directory nested under a repository, however far
-        // up the tree that repository lives. Every caller of this method uses the
-        // answer to decide whether to `git init` here or to operate on "the"
-        // repository at this path, so containment is the wrong question: a
-        // config directory sitting inside an unrelated enclosing repository (a
-        // home directory versioned as a dotfiles repo, say) would be reported as
-        // already initialized, and Cairn would then stage, commit, and re-point
-        // the remote of the user's repository instead of its own.
+        // WHY: `--show-toplevel`, not `--is-inside-work-tree`. Callers decide here
+        // whether to `git init`, and a directory inside an unrelated repository
+        // (a dotfiles home) must not read as initialized.
         let output = self.run_git_strs(path, &["rev-parse", "--show-toplevel"])?;
         if !output.success {
             return Ok(false);
         }
         let toplevel = Path::new(output.stdout.trim());
-        // Canonicalize both sides: git reports the resolved path, so on macOS a
-        // caller passing /var/... would otherwise never match /private/var/...
+        // WHY: git reports the resolved path, and macOS `/var` is `/private/var`.
         Ok(match (toplevel.canonicalize(), path.canonicalize()) {
             (Ok(reported), Ok(requested)) => reported == requested,
             _ => false,
@@ -294,8 +223,7 @@ impl GitClient for RealGitClient {
     }
 
     fn init_repo(&self, path: &Path, initial_branch: &str) -> Result<(), String> {
-        // host-default-branch: HEAD is pointed at `initial_branch` by the
-        // symbolic-ref below before anything is committed.
+        // host-default-branch: HEAD is repointed at initial_branch by the symbolic-ref below.
         let output = self.run_git_strs(path, &["init"])?;
         if !output.success {
             return Err(format!("git init failed: {}", output.stderr));
@@ -524,8 +452,8 @@ impl GitClient for RealGitClient {
     }
 
     fn status(&self, repo: &Path) -> Result<String, String> {
-        // Plain status takes `index.lock` to write back its refreshed stat cache,
-        // which would fail a user's concurrent `git commit` in that checkout.
+        // WHY: plain status takes `index.lock` to refresh its stat cache, which
+        // fails a user's concurrent `git commit`.
         let output = self.run_git_raw_stdout(
             repo,
             &[
@@ -763,10 +691,6 @@ mod tests {
         assert_eq!(git.status(repo.path()).unwrap(), " M tracked.txt\n");
     }
 
-    // =========================================================================
-    // GitOutput tests
-    // =========================================================================
-
     #[test]
     fn git_output_struct_success() {
         let output = GitOutput {
@@ -862,7 +786,6 @@ mod tests {
                 branch_tip: Some("bbb".into()),
             }
         );
-        // A server that omits HEAD, and a branch it does not have.
         assert_eq!(parse_ls_remote_symref("", "main"), RemoteHeads::default());
     }
 

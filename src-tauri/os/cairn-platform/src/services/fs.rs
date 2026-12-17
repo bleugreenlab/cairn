@@ -1,7 +1,3 @@
-//! File system service for I/O operations.
-//!
-//! Abstracts filesystem access to enable testing without real files.
-
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -59,8 +55,6 @@ pub fn guarded_copy_file(root: &Path, source: &Path, destination: &Path) -> Resu
     Ok(())
 }
 
-/// Enumerate regular files beneath 'root'. Links are allowed only when their
-/// resolved targets remain within the canonical root.
 pub fn guarded_tree_files(root: &Path) -> Result<Vec<GuardedTreeFile>, String> {
     let canonical_root = root
         .canonicalize()
@@ -209,58 +203,35 @@ pub fn guarded_copy_tree(root: &Path, destination: &Path) -> Result<(), String> 
 #[cfg(any(test, feature = "test-utils"))]
 use mockall::automock;
 
-/// Trait for file system operations.
-///
-/// This abstraction allows tests to mock file operations
-/// without touching the real filesystem.
 #[cfg_attr(any(test, feature = "test-utils"), automock)]
 pub trait FileSystem: Send + Sync {
-    /// Check if a path exists.
     fn exists(&self, path: &Path) -> bool;
 
-    /// Create a directory and all parent directories.
     fn create_dir_all(&self, path: &Path) -> Result<(), String>;
 
-    /// Read file contents as bytes.
     fn read(&self, path: &Path) -> Result<Vec<u8>, String>;
 
-    /// Read file contents as string.
     fn read_to_string(&self, path: &Path) -> Result<String, String>;
 
-    /// Write bytes to a file, creating it if needed.
     fn write(&self, path: &Path, contents: &[u8]) -> Result<(), String>;
 
-    /// Write string to a file, creating it if needed.
     fn write_str(&self, path: &Path, contents: &str) -> Result<(), String>;
 
-    /// Remove a file.
     fn remove_file(&self, path: &Path) -> Result<(), String>;
 
-    /// Remove a directory and all its contents.
     fn remove_dir_all(&self, path: &Path) -> Result<(), String>;
 
-    /// Copy a file from one location to another.
-    /// Creates parent directories of the destination if they don't exist.
     fn copy_file(&self, from: &Path, to: &Path) -> Result<(), String>;
 
-    /// Copy-on-write clone a file when the filesystem supports it, falling back
-    /// to a regular byte copy otherwise. Creates parent directories of the
-    /// destination if they don't exist.
     fn reflink_file(&self, from: &Path, to: &Path) -> Result<(), String>;
 
-    /// Create a symbolic link at `link` pointing to `target`.
-    /// On Windows, uses a directory junction for directories.
     fn symlink(&self, target: &Path, link: &Path) -> Result<(), String>;
 
-    /// Check if a path is a symbolic link (or junction on Windows).
     fn is_symlink(&self, path: &Path) -> bool;
 
-    /// Recursively copy a directory from one location to another.
-    /// Creates the destination directory and copies all contents.
     fn copy_dir_recursive(&self, from: &Path, to: &Path) -> Result<(), String>;
 }
 
-/// Production filesystem implementation using std::fs.
 pub struct RealFileSystem;
 
 impl FileSystem for RealFileSystem {
@@ -297,7 +268,6 @@ impl FileSystem for RealFileSystem {
     }
 
     fn copy_file(&self, from: &Path, to: &Path) -> Result<(), String> {
-        // Create parent directories if needed
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create parent directory: {}", e))?;
@@ -333,11 +303,11 @@ impl FileSystem for RealFileSystem {
         }
         #[cfg(windows)]
         {
-            // Use junction for directories (no admin required), symlink for files
+            // WHY: a directory symlink needs privilege on Windows, and a junction
+            // does not.
             if target.is_dir() {
                 std::os::windows::fs::symlink_dir(target, link)
                     .or_else(|_| {
-                        // Fall back to junction if symlink fails (requires privileges)
                         std::process::Command::new("cmd")
                             .args(["/c", "mklink", "/J"])
                             .arg(link.as_os_str())
@@ -522,15 +492,12 @@ mod tests {
     fn real_fs_copy_file() {
         let (temp, fs) = real_fs_fixture();
 
-        // Create source file
         let src = temp.path().join("source.txt");
         fs.write_str(&src, "hello world").unwrap();
 
-        // Copy to destination
         let dst = temp.path().join("dest.txt");
         fs.copy_file(&src, &dst).unwrap();
 
-        // Verify contents
         let contents = fs.read_to_string(&dst).unwrap();
         assert_eq!(contents, "hello world");
     }
@@ -539,15 +506,12 @@ mod tests {
     fn real_fs_copy_file_creates_parent_dirs() {
         let (temp, fs) = real_fs_fixture();
 
-        // Create source file
         let src = temp.path().join("source.txt");
         fs.write_str(&src, "content").unwrap();
 
-        // Copy to nested destination
         let dst = temp.path().join("nested").join("subdir").join("dest.txt");
         fs.copy_file(&src, &dst).unwrap();
 
-        // Verify file exists and has correct content
         assert!(fs.exists(&dst));
         let contents = fs.read_to_string(&dst).unwrap();
         assert_eq!(contents, "content");
@@ -585,24 +549,19 @@ mod tests {
     fn real_fs_symlink_and_is_symlink() {
         let (temp, fs) = real_fs_fixture();
 
-        // Create a target directory
         let target = temp.path().join("target_dir");
         fs.create_dir_all(&target).unwrap();
         fs.write_str(&target.join("file.txt"), "hello").unwrap();
 
-        // Create symlink
         let link = temp.path().join("link_dir");
         fs.symlink(&target, &link).unwrap();
 
-        // Verify it's a symlink
         assert!(fs.is_symlink(&link));
         assert!(fs.exists(&link));
 
-        // Verify content is accessible through symlink
         let content = fs.read_to_string(&link.join("file.txt")).unwrap();
         assert_eq!(content, "hello");
 
-        // Non-symlink path should return false
         assert!(!fs.is_symlink(&target));
     }
 
@@ -624,14 +583,12 @@ mod tests {
     fn real_fs_copy_file_overwrites_existing() {
         let (temp, fs) = real_fs_fixture();
 
-        // Create source and existing destination
         let src = temp.path().join("source.txt");
         fs.write_str(&src, "new content").unwrap();
 
         let dst = temp.path().join("dest.txt");
         fs.write_str(&dst, "old content").unwrap();
 
-        // Copy should overwrite
         fs.copy_file(&src, &dst).unwrap();
 
         let contents = fs.read_to_string(&dst).unwrap();
@@ -642,18 +599,15 @@ mod tests {
     fn real_fs_copy_dir_recursive() {
         let (temp, fs) = real_fs_fixture();
 
-        // Create a source directory with nested structure
         let src = temp.path().join("source_dir");
         fs.create_dir_all(&src.join("sub")).unwrap();
         fs.write_str(&src.join("root.txt"), "root file").unwrap();
         fs.write_str(&src.join("sub").join("nested.txt"), "nested file")
             .unwrap();
 
-        // Copy to destination
         let dst = temp.path().join("dest_dir");
         fs.copy_dir_recursive(&src, &dst).unwrap();
 
-        // Verify structure was reproduced
         assert!(fs.exists(&dst));
         assert!(fs.exists(&dst.join("sub")));
         assert_eq!(

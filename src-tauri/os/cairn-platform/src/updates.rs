@@ -1,6 +1,3 @@
-//! The desktop host reads its update channel straight from `settings.yaml` at
-//! each check: the updater runs in the desktop, which never waits on the runner
-//! to answer a settings read.
 use cairn_common::update_channel::{UpdateChannel, UpdatesSettings};
 use serde::Deserialize;
 use std::path::Path;
@@ -11,7 +8,6 @@ struct UpdatesOnly {
     updates: Option<UpdatesSettings>,
 }
 
-/// The configured channel; a missing or malformed setting is `stable`.
 pub fn load_update_channel(config_dir: &Path) -> UpdateChannel {
     std::fs::read_to_string(config_dir.join("settings.yaml"))
         .ok()

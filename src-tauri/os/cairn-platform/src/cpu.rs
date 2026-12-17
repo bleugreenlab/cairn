@@ -1,5 +1,3 @@
-//! Native CPU counters for executor telemetry and direct maintenance probes.
-
 use cairn_common::executor_protocol::{CpuCluster, CpuClusters, CpuPressure};
 use cairn_common::wire_vocabulary::{Measurement, MeasurementGap};
 
@@ -7,12 +5,6 @@ fn logical_cores() -> Option<usize> {
     std::thread::available_parallelism().ok().map(usize::from)
 }
 
-// ── I/O ─────────────────────────────────────────────────────────────────────
-
-/// Cumulative processor time, in whatever unit the platform counts in.
-///
-/// Only differences between two of these are ever used, so the unit cancels and
-/// the three platforms' counters become one measurement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CpuTicks {
     user: u64,
@@ -21,19 +13,14 @@ struct CpuTicks {
 }
 
 enum TicksError {
-    /// No implementation exists for this platform. Constructed only in the
-    /// fallback reader, so a build that supports every target never sees it.
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "constructed only by the fallback reader on unsupported targets"
+    )]
     Unsupported,
     Failed(String),
 }
 
-/// The utilisation between two cumulative readings, or `None` when no processor
-/// time elapsed between them and the ratio is undefined.
-///
-/// Platform-independent on purpose: the per-platform code does nothing but read
-/// counters, so the arithmetic every platform depends on is exercised by the
-/// tests on whichever platform runs them.
 fn cpu_pressure_between(
     previous: CpuTicks,
     current: CpuTicks,
@@ -58,10 +45,9 @@ fn cpu_pressure_between(
     })
 }
 
-/// A logical CPU's relative performance tier, validated on Apple silicon.
 #[cfg_attr(
     not(all(target_os = "macos", target_arch = "aarch64")),
-    allow(dead_code)
+    allow(dead_code, reason = "read only on Apple silicon")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CpuTier {
@@ -69,9 +55,6 @@ enum CpuTier {
     Highest,
 }
 
-/// The window's utilisation of each CPU tier, from per-CPU readings indexed
-/// as `kinds` is, or `None` when the readings and the map do not line up, a
-/// kind has no CPUs, or no time elapsed on one of them.
 fn cluster_pressure_between(
     previous: &[CpuTicks],
     current: &[CpuTicks],
@@ -109,7 +92,6 @@ fn cluster_pressure_between(
     })
 }
 
-/// Resolve registry tokens only for a known pair of kernel performance levels.
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn validated_cluster_map(
     named: &[(usize, Vec<u8>)],
@@ -122,8 +104,8 @@ fn validated_cluster_map(
             levels.len()
         ));
     };
-    // perflevel0 is the highest level. Counts alone can't identify the tiers:
-    // the two groups can have the same number of CPUs.
+    // WHY: perflevel0 is the highest level, and the two tiers can have equal CPU
+    // counts, so counts alone cannot name the tiers.
     let lower_token = match (highest_name, lower_name) {
         ("Performance", "Efficiency") => b"E",
         ("Super", "Performance") => b"M",
@@ -178,12 +160,8 @@ fn validated_cluster_map(
     Ok(tiers)
 }
 
-/// Per-CPU readings and the cluster map they are grouped by: Apple silicon
-/// only, where the kernel names each CPU's cluster.
 #[derive(Default)]
 struct ClusterProbe {
-    /// Read once, at the probe's first sample. The error is why there are no
-    /// clusters on this machine, said once in the journal.
     map: Option<Result<Vec<CpuTier>, String>>,
     previous: Option<Vec<CpuTicks>>,
 }
@@ -282,7 +260,6 @@ fn read_cluster_map() -> Result<Vec<CpuTier>, String> {
     Err("this platform does not name each CPU's cluster".into())
 }
 
-/// Each processor's cumulative ticks, indexed by processor number.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn read_per_cpu_ticks() -> Result<Vec<CpuTicks>, String> {
     let mut count: libc::natural_t = 0;
@@ -334,8 +311,6 @@ fn read_per_cpu_ticks() -> Result<Vec<CpuTicks>, String> {
     Err("no per-CPU reader on this platform".into())
 }
 
-/// The registry's own answer to which cluster each CPU is in: the
-/// `IODeviceTree:/cpus` children's `logical-cpu-id` and `cluster-type`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod apple_clusters {
     use std::ffi::c_char;
@@ -348,7 +323,7 @@ mod apple_clusters {
     type IoObject = u32;
     type KernReturn = i32;
     const KERN_SUCCESS: KernReturn = 0;
-    /// `kIOMainPortDefault`, which is `MACH_PORT_NULL`.
+    // WHY: `kIOMainPortDefault` is `MACH_PORT_NULL`.
     const MAIN_PORT_DEFAULT: u32 = 0;
 
     #[link(name = "IOKit", kind = "framework")]
@@ -395,8 +370,6 @@ mod apple_clusters {
         }
     }
 
-    /// Device-tree properties are bytes: a little-endian integer, or a
-    /// NUL-terminated string.
     fn bytes(entry: IoObject, key: &str) -> Option<Vec<u8>> {
         let value = property(entry, key)?;
         if let Some(number) = value.downcast::<CFNumber>() {
@@ -450,8 +423,6 @@ mod apple_clusters {
     }
 }
 
-/// Stateful because utilisation is a difference: a single reading of a
-/// cumulative counter says nothing about the present.
 #[derive(Default)]
 pub struct CpuProbe {
     previous: Option<CpuTicks>,
@@ -459,7 +430,6 @@ pub struct CpuProbe {
 }
 
 impl CpuProbe {
-    /// Read the next executor telemetry window, retaining the baseline for the next call.
     pub fn sample(&mut self, now_unix_ms: u64) -> Measurement<CpuPressure> {
         let Some(cores) = logical_cores() else {
             return Measurement::unavailable_with(
@@ -488,8 +458,8 @@ impl CpuProbe {
                 "first sample establishes the baseline the next difference is measured against",
             );
         };
-        // Read after the aggregate, so a cluster window never covers less
-        // time than the host window it is context for.
+        // WHY: read after the aggregate, so a cluster window never covers less
+        // time than the host window.
         let clusters = self.clusters.sample();
         match cpu_pressure_between(previous, ticks, cores) {
             Some(pressure) => Measurement::measured(
@@ -508,9 +478,6 @@ impl CpuProbe {
     }
 }
 
-/// Measure a fresh utilization window without using or mutating the executor's
-/// telemetry baselines. `None` means the host has no native tick reader.
-/// Apple Silicon must also supply a valid lower/highest tier breakdown.
 pub async fn probe_cpu_pressure() -> Result<Option<(f64, Option<CpuClusters>)>, String> {
     let read = |kinds: Option<Vec<CpuTier>>, prime| async move {
         tokio::task::spawn_blocking(move || {
@@ -555,8 +522,8 @@ pub async fn probe_cpu_pressure() -> Result<Option<(f64, Option<CpuClusters>)>, 
     Ok(Some((utilization, clusters)))
 }
 
-// Placement telemetry tolerates partial counter rewinds; maintenance must not
-// infer headroom from one. Validate its native deltas before using them.
+// WHY: placement telemetry tolerates partial counter rewinds, but maintenance
+// must not infer headroom from one.
 fn checked_cpu_delta(previous: CpuTicks, current: CpuTicks) -> Option<(u64, u64)> {
     let user = current.user.checked_sub(previous.user)?;
     let system = current.system.checked_sub(previous.system)?;
@@ -594,8 +561,6 @@ fn with_mach_host<T>(read: impl FnOnce(libc::mach_port_t) -> T) -> T {
     }
 }
 
-/// The mach host's aggregate tick counters — the same source Activity Monitor
-/// reads. Nice time folds into user, as every platform tool presents it.
 #[cfg(target_os = "macos")]
 fn read_cpu_ticks() -> Result<CpuTicks, TicksError> {
     let mut info: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
@@ -621,8 +586,6 @@ fn read_cpu_ticks() -> Result<CpuTicks, TicksError> {
     })
 }
 
-/// `/proc/stat`'s aggregate line. Waiting on I/O is not the processor working,
-/// so iowait joins idle; the interrupt and steal columns are kernel time.
 #[cfg(target_os = "linux")]
 fn read_cpu_ticks() -> Result<CpuTicks, TicksError> {
     let content = std::fs::read_to_string("/proc/stat")
@@ -653,8 +616,6 @@ fn read_cpu_ticks() -> Result<CpuTicks, TicksError> {
     })
 }
 
-/// `GetSystemTimes`. Windows folds idle into kernel time, so the kernel share is
-/// what is left after taking idle back out.
 #[cfg(windows)]
 fn read_cpu_ticks() -> Result<CpuTicks, TicksError> {
     use windows_sys::Win32::Foundation::FILETIME;
@@ -670,6 +631,7 @@ fn read_cpu_ticks() -> Result<CpuTicks, TicksError> {
         )));
     }
     let idle = filetime_ticks(idle);
+    // WHY: `GetSystemTimes`' kernel time includes idle.
     Ok(CpuTicks {
         user: filetime_ticks(user),
         system: filetime_ticks(kernel).saturating_sub(idle),
@@ -687,15 +649,10 @@ fn read_cpu_ticks() -> Result<CpuTicks, TicksError> {
     Err(TicksError::Unsupported)
 }
 
-// ── Executor process diagnostics ────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The arithmetic every platform's counters feed into, exercised wherever
-    /// the suite runs rather than only on the machine that produced the
-    /// counters.
     #[test]
     fn utilization_is_the_non_idle_share_of_elapsed_processor_time() {
         let previous = CpuTicks {
@@ -703,7 +660,6 @@ mod tests {
             system: 50,
             idle: 850,
         };
-        // 300 user, 100 system, 600 idle across the window.
         let current = CpuTicks {
             user: 400,
             system: 150,
@@ -715,8 +671,6 @@ mod tests {
         assert_eq!(pressure.utilization, 0.4);
         assert_eq!(pressure.logical_cores, 16);
 
-        // A fully loaded machine reads as exactly one machine's worth of work,
-        // never as a multiple of itself.
         let saturated = cpu_pressure_between(
             previous,
             CpuTicks {
@@ -729,12 +683,8 @@ mod tests {
         .unwrap();
         assert_eq!(saturated.utilization, 1.0);
 
-        // No elapsed time is undefined, not zero utilization.
         assert!(cpu_pressure_between(previous, previous, 16).is_none());
 
-        // Counters that went backwards — a reset, a wrapped field — cannot
-        // produce a negative share. A full rewind leaves no elapsed time at all,
-        // which is undefined rather than zero utilization.
         assert!(cpu_pressure_between(
             current,
             CpuTicks {
@@ -746,7 +696,6 @@ mod tests {
         )
         .is_none());
 
-        // A partial rewind still yields a share, and it stays in range.
         let partial = cpu_pressure_between(
             current,
             CpuTicks {
@@ -897,8 +846,6 @@ mod tests {
         eprintln!("native window: aggregate={utilization:.3}; clusters={clusters:?}");
     }
 
-    /// On Apple silicon the registry's map agrees with the kernel and a
-    /// second sample carries both clusters.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn apple_silicon_reports_its_clusters() {
@@ -933,20 +880,12 @@ mod tests {
         }
     }
 
-    /// This platform can read the counters at all, and the second reading is a
-    /// real utilisation rather than a gap.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn a_supported_platform_produces_a_second_reading_in_range() {
         let mut probe = CpuProbe::default();
         assert_eq!(probe.sample(1).gap(), Some(MeasurementGap::NotSampled));
 
-        // Sample until the machine's counters have actually moved, rather than
-        // for some wall-clock interval. The property under test is that this
-        // platform can produce a reading at all; how long its tick counters take
-        // to advance is the machine's business, and on a loaded one — a full test
-        // suite, say — an interval short enough to be quick is not reliably long
-        // enough to be true.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut second = probe.sample(2);
         while second.value().is_none() && std::time::Instant::now() < deadline {

@@ -1,4 +1,3 @@
-//! Logging startup reads only its own settings, before runtime configuration loads.
 use cairn_common::logging::{LogLevel, DEFAULT_LOG_RETENTION_DAYS};
 use serde::Deserialize;
 use std::path::Path;
@@ -17,12 +16,10 @@ fn read(config_dir: &Path) -> LoggingSettings {
         .unwrap_or_default()
 }
 
-/// File-log verbosity, loaded once at process startup.
 pub fn load_log_level(config_dir: &Path) -> LogLevel {
     read(config_dir).log_level.unwrap_or_default()
 }
 
-/// Retention defaults to seven days and clamps zero to one day.
 pub fn load_log_retention_days(config_dir: &Path) -> u64 {
     read(config_dir)
         .log_retention_days

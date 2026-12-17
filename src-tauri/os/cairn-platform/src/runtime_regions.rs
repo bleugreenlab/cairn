@@ -1,33 +1,3 @@
-//! What each thread is doing right now, readable from another thread.
-//!
-//! A stall watchdog observes a runtime from outside it, so it cannot read a
-//! thread-local to learn what a blocked worker is in the middle of. Each thread
-//! instead owns a slot in a process-wide registry: Tokio's park hooks keep the
-//! slot's running clock, and [`enter`] records named regions of synchronous
-//! work on it. The observer reads every slot of the runtime it watches and
-//! names the work that kept a worker from parking.
-//!
-//! Writes are a thread-local lookup plus an uncontended lock on the thread's
-//! own slot. The observer only ever `try_lock`s a slot, so it can neither block
-//! a worker nor be blocked by one.
-//!
-//! A worker that has not parked for a minute is either executing for a minute
-//! or was left off the CPU for most of one, and the two call for opposite
-//! responses: a task dump for the first, less load on the host for the second.
-//! Each slot therefore carries a handle to its thread's CPU clock, captured on
-//! the thread when it registers, and the observer samples it on its own tick
-//! ([`sample_cpu`]), keeping a baseline per unpark. A report then says how much
-//! of a worker's unparked time it actually spent on a CPU, at no cost to the
-//! worker's park and unpark path.
-//!
-//! `tokio::task::block_in_place` breaks the park hooks' bookkeeping: it hands
-//! the calling worker's core to a replacement thread, and the caller finishes
-//! its blocking section, drives its task to completion, and then waits in the
-//! blocking pool's idle loop, where no worker park hook fires. Its running
-//! clock would never stop. Every handoff therefore goes through
-//! [`hand_off_and_block`], which stops the clock first and marks the thread as
-//! handed off for the length of the section.
-
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,24 +7,15 @@ use std::time::{Duration, Instant};
 struct ThreadSlot {
     thread_name: String,
     runtime: OnceLock<&'static str>,
-    /// Nanoseconds since [`origin`] at which this worker last unparked; zero
-    /// while parked, and always zero on a thread that is not a runtime worker.
     running_since: AtomicU64,
-    /// Nanoseconds since [`origin`] at which this thread entered the
-    /// outermost [`hand_off_and_block`] it is inside; zero outside one.
     handed_off_since: AtomicU64,
     regions: Mutex<Vec<ActiveRegion>>,
     cpu_clock: ThreadCpuClock,
-    /// The interval [`sample_cpu`] last baselined: the `running_since` of a
-    /// worker, or the innermost region's entry for a thread that never parks.
     cpu_epoch: AtomicU64,
-    /// The thread's CPU time, in nanoseconds, when that interval was first
-    /// sampled. Accurate to one observer tick.
     cpu_baseline: AtomicU64,
 }
 
 impl ThreadSlot {
-    /// The start of whatever interval a report about this thread covers.
     fn epoch(&self) -> u64 {
         let running_since = self.running_since.load(Ordering::Acquire);
         if running_since != 0 {
@@ -72,11 +33,9 @@ impl ThreadSlot {
     }
 }
 
-/// A handle another thread can read this thread's CPU time through.
 struct ThreadCpuClock {
     #[cfg(target_os = "linux")]
     clock: Option<libc::clockid_t>,
-    /// The thread's mach port, or zero once the thread has released it.
     #[cfg(target_os = "macos")]
     port: std::sync::atomic::AtomicU32,
 }
@@ -115,7 +74,6 @@ mod mach {
 }
 
 impl ThreadCpuClock {
-    /// The calling thread's clock. Must run on the thread it describes.
     fn current() -> Self {
         #[cfg(target_os = "linux")]
         {
@@ -139,8 +97,6 @@ impl ThreadCpuClock {
         Self {}
     }
 
-    /// CPU time the thread has used, in nanoseconds, or `None` when this
-    /// platform has no reading or the thread is gone.
     fn read_ns(&self) -> Option<u64> {
         #[cfg(target_os = "linux")]
         {
@@ -183,8 +139,6 @@ impl ThreadCpuClock {
         None
     }
 
-    /// Give the handle back. Runs on the thread itself as it exits. A reader
-    /// racing this sees zero and takes no reading.
     fn release(&self) {
         #[cfg(target_os = "macos")]
         {
@@ -205,22 +159,12 @@ struct ActiveRegion {
     entered_at: u64,
 }
 
-/// One thread as the observer sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadReport {
     pub thread_name: String,
-    /// How long this worker has gone without parking; `None` while parked.
-    /// Not the duration of any one task: a worker that keeps finding ready
-    /// work never parks.
     pub running_for: Option<Duration>,
-    /// How long this thread has been inside [`hand_off_and_block`]; `None`
-    /// outside one. A handed-off thread holds no core and is not a worker.
     pub handed_off_for: Option<Duration>,
-    /// CPU time the thread used over the interval reported (since it
-    /// unparked, since it handed its core off, or since its region began),
-    /// when the platform can say.
     pub cpu: Option<Duration>,
-    /// The innermost region the thread is in, if any.
     pub region: Option<RegionReport>,
 }
 
@@ -238,7 +182,6 @@ fn origin() -> Instant {
     *ORIGIN.get_or_init(Instant::now)
 }
 
-/// Never zero, so zero can mean "not running".
 fn now_nanos() -> u64 {
     u64::try_from(origin().elapsed().as_nanos())
         .unwrap_or(u64::MAX)
@@ -249,8 +192,6 @@ fn since(nanos: u64) -> Duration {
     Duration::from_nanos(now_nanos().saturating_sub(nanos))
 }
 
-/// Removes the thread's slot from the registry when the thread exits, so the
-/// registry tracks live threads rather than every thread that ever ran.
 struct Registration(Arc<ThreadSlot>);
 
 impl Drop for Registration {
@@ -293,43 +234,25 @@ fn with_slot<R>(f: impl FnOnce(&ThreadSlot) -> R) -> Option<R> {
     .ok()
 }
 
-/// Claim the current thread for `runtime`. Install as a Tokio builder's
-/// `on_thread_start`, which runs on workers and blocking-pool threads alike.
 pub fn register_runtime_thread(runtime: &'static str) {
     with_slot(|slot| {
         let _ = slot.runtime.set(runtime);
     });
 }
 
-/// The current worker resumed. Install as `on_thread_unpark`.
 pub fn mark_running() {
     with_slot(|slot| slot.running_since.store(now_nanos(), Ordering::Release));
 }
 
-/// The current worker is about to park. Install as `on_thread_park`.
 pub fn mark_parked() {
     with_slot(|slot| slot.running_since.store(0, Ordering::Release));
 }
 
-/// Run `blocking` with `tokio::task::block_in_place`, the one way the tree
-/// hands a worker's core away. Must be called on a thread of a multi-thread
-/// runtime, as `block_in_place` itself requires.
-///
-/// The thread stops reading as a running worker before the handoff and reads
-/// as handed off until `blocking` returns. Afterwards it reads as neither: if
-/// the replacement took the core, the thread finishes its task and idles in the
-/// blocking pool, and if the core was still there to take back, the thread is
-/// a worker again and its clock restarts at its next unpark. Tokio's stable API
-/// cannot say which happened, so the second case reads as parked for the rest
-/// of that one run rather than the first reading as unparked forever.
 pub fn hand_off_and_block<R>(blocking: impl FnOnce() -> R) -> R {
     let _handoff = HandOff::begin();
     tokio::task::block_in_place(blocking)
 }
 
-/// The span of one [`hand_off_and_block`]. Restores the enclosing handoff's
-/// mark when dropped, unwinding included, so a nested handoff (a bridged call
-/// that reaches another bridge) keeps the outer section's start.
 struct HandOff {
     enclosing: Option<u64>,
 }
@@ -356,15 +279,11 @@ impl Drop for HandOff {
     }
 }
 
-/// Marks the current thread as inside a named region until dropped. Regions
-/// nest; dropping a guard restores whatever region enclosed it.
-///
-/// The guard is deliberately `!Send`: a region describes synchronous work on
-/// one thread, so holding one across an `.await` is a compile error rather than
-/// a report naming the wrong thread.
 #[must_use = "the region ends when the guard is dropped"]
 pub struct RegionGuard {
     depth: Option<usize>,
+    // WHY: deliberately `!Send`, so holding a region across `.await` is a compile
+    // error rather than a report that names the wrong thread.
     _not_send: PhantomData<*const ()>,
 }
 
@@ -384,16 +303,10 @@ pub fn enter(label: &'static str) -> RegionGuard {
     push_region(label, None)
 }
 
-/// [`enter`] with a detail naming the subject, such as the executor a frame
-/// came from. An `Arc<str>` so a hot path tags without allocating.
 pub fn enter_with(label: &'static str, detail: Arc<str>) -> RegionGuard {
     push_region(label, Some(detail))
 }
 
-/// Replace the detail of the current thread's innermost region, if that region
-/// is `label`. For a region entered once per poll whose subject changes inside
-/// the poll: a database call starts a new statement mid-poll, and that
-/// statement may then step for hours without the poll ever ending.
 pub fn set_innermost_detail(label: &'static str, detail: Arc<str>) {
     with_slot(|slot| {
         if let Ok(mut regions) = slot.regions.lock() {
@@ -433,8 +346,6 @@ fn slots_of(runtime: &str) -> Vec<Arc<ThreadSlot>> {
     }
 }
 
-/// CPU this whole process has used, user and system, from `getrusage`, or
-/// `None` where it cannot be read.
 pub fn process_cpu_time() -> Option<Duration> {
     #[cfg(unix)]
     {
@@ -453,9 +364,6 @@ pub fn process_cpu_time() -> Option<Duration> {
     None
 }
 
-/// Baseline the CPU clock of every thread of `runtime` whose reporting
-/// interval has started since the last call. The watchdog calls this on each
-/// of its ticks, which bounds a report's CPU error by one tick.
 pub fn sample_cpu(runtime: &str) {
     for slot in slots_of(runtime) {
         let epoch = slot.epoch();
@@ -468,9 +376,6 @@ pub fn sample_cpu(runtime: &str) {
     }
 }
 
-/// Every thread of `runtime` that is running, handed off, or inside a region,
-/// for a stall report. A slot whose lock is momentarily held by its own thread reports no
-/// region rather than waiting for it.
 pub fn runtime_threads(runtime: &str) -> Vec<ThreadReport> {
     slots_of(runtime)
         .iter()
@@ -508,8 +413,6 @@ pub fn runtime_threads(runtime: &str) -> Vec<ThreadReport> {
         .collect()
 }
 
-/// `reports` split into the runtime's workers and the threads handed off in
-/// [`hand_off_and_block`], which hold no core and belong in no worker list.
 pub fn split_handed_off(reports: &[ThreadReport]) -> (Vec<ThreadReport>, Vec<ThreadReport>) {
     reports
         .iter()
@@ -517,14 +420,6 @@ pub fn split_handed_off(reports: &[ThreadReport]) -> (Vec<ThreadReport>, Vec<Thr
         .partition(|report| report.handed_off_for.is_none())
 }
 
-/// `name(unparked_ms=N cpu_ms=N off_cpu_ms=N region=label[detail]
-/// region_ms=N)` per thread, joined by `; `, or `none`. One token-friendly field
-/// for a log line. A handed-off thread reads `handed_off_ms=N`, the time since
-/// it gave its core away, in place of `unparked_ms`.
-///
-/// `off_cpu_ms` is the part of the interval the thread was not on a CPU: near
-/// zero for a worker genuinely executing, near the whole interval for one the
-/// host left waiting. The CPU fields are absent where the platform cannot say.
 pub fn format_thread_reports(reports: &[ThreadReport]) -> String {
     if reports.is_empty() {
         return "none".to_string();
@@ -652,10 +547,6 @@ mod tests {
         thread.join().unwrap();
     }
 
-    /// A thread inside `hand_off_and_block` holds no core: from the handoff
-    /// until the outermost section returns it reads as handed off, apart from
-    /// the workers, and afterwards as nothing, not as a worker unparked since
-    /// before the handoff.
     #[test]
     fn a_thread_that_hands_its_core_off_reads_apart_from_the_workers() {
         const RUNTIME: &str = "regions-handoff";
@@ -673,8 +564,6 @@ mod tests {
                 .find(|report| report.thread_name == name)
         };
         let task = tokio.spawn(async move {
-            // A worker's clock runs from its last unpark; start one so the
-            // handoff has a clock to stop.
             mark_running();
             let before = own();
             let (outer, nested, after_nested) = hand_off_and_block(|| {
@@ -692,8 +581,6 @@ mod tests {
             before.running_for.is_some() && before.handed_off_for.is_none(),
             "{before:?}"
         );
-        // A nested handoff (a bridged call reaching another bridge) leaves the
-        // thread handed off once it returns.
         for inside in [&outer, &nested, &after_nested] {
             let inside = inside.as_ref().expect("a handed-off thread is reported");
             assert_eq!(inside.running_for, None, "{inside:?}");
