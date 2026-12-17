@@ -4,15 +4,12 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::{FactRegistry, RouteDefinition};
 use std::path::PathBuf;
 
-/// The roots a route write addresses: the explicit project's selected source,
-/// else the workspace alone.
 async fn write_roots(o: &Orchestrator, p: Option<&str>) -> Result<LibraryRoots, String> {
     Ok(crate::library_scope::LibraryScope::for_project(o, p)
         .await?
         .roots)
 }
 
-/// Where route `id` lives in the layer `roots` writes to.
 fn route_path(roots: &LibraryRoots, id: &str) -> Result<PathBuf, String> {
     let layer = roots.project_origin().unwrap_or(Origin::Workspace);
     Ok(roots
@@ -20,12 +17,6 @@ fn route_path(roots: &LibraryRoots, id: &str) -> Result<PathBuf, String> {
         .ok_or("a route layer has a directory")?
         .join(format!("{id}.yaml")))
 }
-/// Announce that a route file moved.
-///
-/// A route is a file, not a database row, so nothing else tells the settings
-/// surface that this list changed. The client already listens for this event and
-/// refetches on it; without the emit, a route an agent creates through
-/// `cairn://routes` stays invisible until the window is reloaded.
 fn emit_change(o: &Orchestrator, action: &str, id: &str) {
     cairn_core::routes::invalidate_trigger_index(o);
     let _ = o.services.emitter.emit(
@@ -33,8 +24,6 @@ fn emit_change(o: &Orchestrator, action: &str, id: &str) {
         serde_json::json!({"entity_type": "route", "action": action, "id": id}),
     );
 }
-/// The route id `cairn://routes/events` would collide with: the workspace view
-/// of the fact log lives there.
 const RESERVED_ROUTE_ID: &str = "events";
 
 fn reject(r: &McpCallbackRequest, id: &str, p: Option<&str>) -> Result<(), String> {
@@ -54,14 +43,9 @@ pub(super) fn definition(
         &serde_yaml::to_string(value).map_err(|e| e.to_string())?,
         &FactRegistry::default(),
     )?;
-    // The file is written from the parsed definition, not from what was sent, so
-    // a route submitted in the older linear form lands on disk as the graph it
-    // healed into rather than as a second serialization that lives on.
     let text = serde_yaml::to_string(&route).map_err(|e| e.to_string())?;
     Ok((cairn_core::config::slugify(&route.name), text, route))
 }
-/// Check the responses and recipes `route` names resolve in the write's
-/// context: the explicit project's library, else the calling run's.
 async fn validate_references(
     o: &Orchestrator,
     r: &McpCallbackRequest,
@@ -82,16 +66,11 @@ async fn validate_references(
     )
     .await
 }
-/// The settings canvas and this door hold a route to one standard: a decision
-/// nothing in scope can answer is refused when it is written, not discovered
-/// when it fires.
 pub(super) async fn refuse_unanswerable(
     o: &Orchestrator,
     route: &RouteDefinition,
     project_key: Option<&str>,
 ) -> Result<(), String> {
-    // An explicit project that does not resolve is refused, never checked
-    // against the no-project policy.
     let project_id = match project_key {
         Some(key) => {
             let db = o.db.for_project(key).await;
@@ -146,9 +125,6 @@ pub(super) async fn patch(
     refuse_unanswerable(o, &route, p).await?;
     let mut path = route_path(&write_roots(o, p).await?, id)?;
     if !path.exists() {
-        // Only a pack's own route may stand behind a missing local file, and
-        // it is never edited: naming the workspace layer defines one in
-        // front of it.
         let roots = cairn_config::library::LibraryRoots::workspace(&o.config_dir);
         match cairn_core::config::routes::resolve_route(&roots, id) {
             Ok(resolved) => match resolved.origin.pack_id() {
@@ -206,9 +182,6 @@ pub(super) async fn delete(
     if dry {
         return Ok(format!("Would delete route '{id}'"));
     }
-    // An explicit project deletes only the project's own file; otherwise the
-    // definition the id resolves to goes: a local file outright, or a pack's
-    // own route recorded as removed from its pack.
     let changed = cairn_core::config::routes::delete_route(&roots, id, layer.as_ref())?
         .ok_or_else(|| format!("Route not found: {id}"))?;
     cairn_core::config::commit_config_paths(&[changed], &format!("cairn: delete route {id}"));

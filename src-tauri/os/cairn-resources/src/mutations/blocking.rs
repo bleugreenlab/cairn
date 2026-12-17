@@ -14,8 +14,6 @@ use cairn_core::internal::resource_support::blocking::{
 use cairn_core_base::storage::LocalDb;
 use cairn_uri::{parse_uri, CairnResource};
 
-/// Map a task spawn onto the change indices its payloads came from, one task
-/// per index in order.
 fn task_spawn_group_outcome(indices: &[usize], outcome: TaskSpawnOutcome) -> BlockingGroupOutcome {
     let applied = outcome
         .spawned
@@ -49,18 +47,11 @@ fn task_spawn_group_outcome(indices: &[usize], outcome: TaskSpawnOutcome) -> Blo
     }
 }
 
-/// The provider `write` call this group's effects belong to: the identity the
-/// write handler selected once for the whole delivery and keyed its replay
-/// ledger by. A question's tool result and a spawned child's parent link must
-/// name that same call, so the group never correlates a call of its own. When
-/// the delivery settled on no identity, nothing it creates is linked to a call;
-/// a transcript event that arrives later cannot give it one.
 fn delivery_tool_use_id(request: &McpCallbackRequest) -> Option<&str> {
     request.run_id.as_ref()?;
     request.tool_use_id.as_deref()
 }
 
-/// Run the validated blocking group without discarding structured spawn metadata.
 pub(crate) async fn run_blocking_group(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -204,10 +195,6 @@ pub(crate) async fn run_blocking_group(
                     log::warn!("failed to journal question {uri}: {error}");
                 }
             }
-            // The question is a thing the write created, listed with its
-            // address so a transcript renders it from data, never from prose.
-            // A recorded question is applied even when its asker's home has no
-            // derivable address: the prompt id still names it.
             let applied = match outcome.prompt_id.clone() {
                 Some(prompt_id) => vec![BlockingApplied {
                     index: indices[0],
@@ -238,30 +225,19 @@ pub(crate) async fn run_blocking_group(
     }
 }
 
-/// The context length past which an asker is quoting rather than pointing at
-/// the canonical URIs. A longer one is stored and the reply says so.
 const QUESTION_CONTEXT_LIMIT: usize = 2000;
 
-/// How a questions append asks: blocking (the default) or not, the journal
-/// ordinal a workflow node keys a non-blocking ask by, its context, and the
-/// raw `moot_when` clauses (validated against live facts by the caller).
 #[derive(Debug, Clone, PartialEq)]
 struct QuestionAskMode {
     blocking: bool,
     ordinal: Option<i64>,
     context: Option<String>,
     moot_when: Option<serde_json::Value>,
-    /// The child thread question a parent's question forwards, as given.
     source: Option<String>,
-    /// What was read differently from how it was written.
     adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
 
 impl QuestionAskMode {
-    /// Read how a questions append asks. `background` is the run verb's word
-    /// for not waiting, so it is read as `blocking`'s negation, and an ordinal
-    /// (which only keys a non-blocking ask) implies `blocking: false`. Both
-    /// are refused only when they contradict an explicit `blocking`.
     fn of(payload: &mut serde_json::Value) -> Result<Self, String> {
         use cairn_common::adjustment::Adjustment;
         let mut adjustments = Vec::new();
@@ -369,7 +345,6 @@ impl QuestionAskMode {
     }
 }
 
-/// The journal key a workflow's non-blocking ask is recorded under.
 struct QuestionJournalKey {
     run_id: String,
     ordinal: i64,
@@ -377,16 +352,10 @@ struct QuestionJournalKey {
 }
 
 enum QuestionMemo {
-    /// The same questions were asked at this ordinal before: their URI.
     Replayed(String),
-    /// Not asked yet: ask, then journal under this key.
     Ask(QuestionJournalKey),
 }
 
-/// A workflow's ordinal-keyed ask, looked up in the journal its `agent()`
-/// calls share, so a replayed script gets the question it already asked
-/// (answered or not) instead of a second prompt. Only a workflow node keys
-/// asks by ordinal.
 async fn question_memo(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -443,14 +412,8 @@ async fn question_memo(
     }))
 }
 
-/// Tasks-collection URI coordinates:
-/// `(project_key, number, exec_seq, node_id, task_path)`. `task_path` is `Some`
-/// when the collection is a sub-agent task's own, which delegates the way its
-/// node does.
 type NodeTasksCoords = (String, i32, i32, String, Option<String>);
 
-/// Extract the owning job's coordinates from a tasks-collection append target.
-/// Returns `None` if the target is not a tasks collection.
 fn node_tasks_coords(target: &str) -> Option<NodeTasksCoords> {
     match cairn_uri::delegate_thread_descendant(parse_uri(target)?).ok()? {
         CairnResource::NodeTasks {
@@ -464,25 +427,13 @@ fn node_tasks_coords(target: &str) -> Option<NodeTasksCoords> {
     }
 }
 
-/// How a batch of tasks appends routes, decided by comparing each addressed
-/// node's job against the caller's own node job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskRoute {
-    /// Every append targets the caller's own node: the existing delegated
-    /// task-packet pipeline (batching, inline wait, durable suspend, background).
     SelfNode,
-    /// Every append targets a different node: each spawns a detached child task
-    /// under that node via `create_child_task`, inheriting its branch coordinate.
     CrossNode,
-    /// A mix of self and cross-node targets in one call — rejected, because self
-    /// may block/suspend while cross-node returns immediately (incompatible
-    /// result semantics).
     Mixed,
 }
 
-/// Decide routing from the caller's job and each append's resolved target job.
-/// Pure so it is unit-testable in isolation. An empty batch is `SelfNode`
-/// (the existing pipeline handles the no-op).
 fn classify_task_route(caller_job_id: &str, target_job_ids: &[String]) -> TaskRoute {
     let mut any_self = false;
     let mut any_cross = false;
@@ -500,19 +451,12 @@ fn classify_task_route(caller_job_id: &str, target_job_ids: &[String]) -> TaskRo
     }
 }
 
-/// Run a validated tasks-append group: parse every item, resolve the caller and
-/// each target node, then route to the self pipeline or the cross-node
-/// `create_child_task` path (or reject a mixed batch).
-///
-/// Anything that stops the group before a child exists is a failure of every
-/// task append in it, never blocking text.
 async fn run_tasks_group(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     changes: &[ChangeItem],
     indices: &[usize],
 ) -> BlockingGroupOutcome {
-    // Parse every item's payload and target coordinates up front.
     let mut tasks: Vec<TaskPayload> = Vec::with_capacity(indices.len());
     let mut coords: Vec<NodeTasksCoords> = Vec::with_capacity(indices.len());
     for &i in indices {
@@ -537,9 +481,6 @@ async fn run_tasks_group(
                 )
             }
         };
-        // Belt-and-suspenders: items only reach here after `blocking_append_kind`
-        // already matched `NodeTasks`, so re-parsing the same target always yields
-        // `Some`. Guard anyway rather than index into a wrong assumption.
         let Some(node_coords) = node_tasks_coords(&changes[i].target) else {
             return BlockingGroupOutcome::refuse_all(
                 indices,
@@ -553,14 +494,6 @@ async fn run_tasks_group(
         coords.push(node_coords);
     }
 
-    // Resolve the caller's node job and each append's addressed node job, then
-    // decide routing. The write handler resolves `cairn:~/tasks` from the
-    // authenticated run before blocking classification, so every item arrives as
-    // an explicit tasks URI, including self-targeted ones that resolve back to
-    // `caller_job_id`.
-    // A team run's job/run rows live in its replica (CAIRN-2182): resolve the
-    // caller's owning DB by run id so `lookup_caller_job_id` and the target-node
-    // lookups read the database the rows actually live in.
     let Some(run_id) = request.run_id.as_deref() else {
         return BlockingGroupOutcome::refuse_all(
             indices,
@@ -578,8 +511,6 @@ async fn run_tasks_group(
     };
     let routing = match resolve_task_routing(&routing_db, run_id, &coords).await {
         Ok(routing) => routing,
-        // Surface caller-resolution / "Node '…' not found" errors rather than
-        // spawning under the caller.
         Err(e) => return BlockingGroupOutcome::refuse_all(indices, e),
     };
 
@@ -595,10 +526,6 @@ async fn run_tasks_group(
     }
 }
 
-/// Run a validated calls-append group (CAIRN-2481). Calls are always self-spawned
-/// under the caller (never cross-node), so this parses each item, enforces a
-/// shared background disposition, and hands the batch to `spawn_call_packets` —
-/// the caller is resolved from its authenticated run ID, not the addressed node or process cwd.
 async fn run_calls_group(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -645,9 +572,6 @@ async fn run_calls_group(
     response.into()
 }
 
-/// Convert a wire `CallPayload` into the resolved `DelegatedCallPayload`,
-/// applying the `Explore` default worker and deriving a display title from the
-/// description, label, or a prompt prefix.
 fn delegated_call_payload(call: CallPayload) -> DelegatedCallPayload {
     let branch_policy = match call.branch.unwrap_or_default() {
         CallBranchMode::Inherit => CallBranchPolicy::Inherit,
@@ -682,19 +606,12 @@ fn delegated_call_payload(call: CallPayload) -> DelegatedCallPayload {
     }
 }
 
-/// The resolved routing decision for a tasks-append batch: the caller's own node
-/// job, the job each append addresses, and how the batch routes.
 #[derive(Debug)]
 struct TaskRouting {
     target_job_ids: Vec<String>,
     route: TaskRoute,
 }
 
-/// Resolve the caller's node job and each append's addressed node job from the
-/// database, then classify the route. Surfaces a caller-resolution error or a
-/// clear "Node '…' not found" error rather than silently falling back to the
-/// caller. Separated from `run_tasks_group` so the URI→target-job resolution —
-/// the core of the cross-node fix — is exercised against a real DB in tests.
 async fn resolve_task_routing(
     db: &LocalDb,
     run_id: &str,
@@ -725,8 +642,6 @@ async fn resolve_task_routing(
     })
 }
 
-/// Spawn tasks under the caller's own node via the canonical delegated
-/// task-packet pipeline (batching, inline wait, durable suspend, background).
 async fn run_self_task_spawn(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -748,8 +663,6 @@ async fn run_self_task_spawn(
         }
         payloads.push(delegated_task_payload(task.clone()));
     }
-    // The id the frontend links child jobs by, so the live task windows
-    // resolve under the call that spawned them.
     let parent_tool_use_id = delivery_tool_use_id(request);
     let outcome = cairn_core::internal::execution::delegation::spawn_task_packets(
         orch,
@@ -766,17 +679,6 @@ async fn run_self_task_spawn(
     task_spawn_group_outcome(indices, outcome)
 }
 
-/// Spawn each task as a detached child under its addressed node via
-/// `create_child_task`, inheriting that node's branch coordinate (the rescue/injection
-/// path). Cross-node spawns never suspend the caller, so they return
-/// immediately regardless of any `background` flag.
-/// Cross-node (rescue) task jobs are bare child jobs with no recipe node, so the
-/// artifact-write handler has no per-task schema to resolve and validates their
-/// return against the fixed `return` contract. Rather than silently drop a
-/// caller's `outputSchema` (or worse, tell the child to produce a shape whose
-/// write is then rejected against `return`), reject the append with a clear
-/// error. Per-task output schemas are honored only on the self route, which
-/// materializes the task as a recipe node carrying the schema.
 fn reject_cross_node_output_schema(tasks: &[TaskPayload]) -> Option<String> {
     tasks.iter().find(|t| t.output_schema.is_some()).map(|t| {
         format!(
@@ -791,8 +693,6 @@ async fn run_cross_node_task_spawn(
     tasks: &[TaskPayload],
     target_job_ids: &[String],
 ) -> String {
-    // Reject up front so a caller who attached a schema learns their contract
-    // cannot be honored here, instead of receiving a silent freeform result.
     if let Some(err) = reject_cross_node_output_schema(tasks) {
         return err;
     }
@@ -801,8 +701,6 @@ async fn run_cross_node_task_spawn(
     let mut ignored_fork = false;
     for (idx, task) in tasks.iter().enumerate() {
         let target_job_id = &target_job_ids[idx];
-        // Cross-node always starts a fresh session; forking another node's
-        // session is not meaningful for a rescue.
         if matches!(task.session, Some(TaskSessionMode::Fork)) {
             ignored_fork = true;
         }
@@ -825,8 +723,6 @@ async fn run_cross_node_task_spawn(
                 .unwrap_or_else(|| result.job_id.clone());
                 lines.push(format!("- {} ({})", uri, task.description));
             }
-            // Surface clear errors (e.g. target node has no branch coordinate) rather than
-            // silently spawning under the caller.
             Err(e) => {
                 return format!(
                     "Failed to spawn cross-node task '{}': {e}",
@@ -892,8 +788,6 @@ mod non_blocking_question_tests {
         (orch, local)
     }
 
-    /// A workflow node (`flow`, run `wf-run`) and an ordinary agent node
-    /// (`agent`, run `ag-run`) on issue 7.
     async fn seed(db: &LocalDb) {
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
@@ -1009,8 +903,6 @@ mod non_blocking_question_tests {
         assert_eq!(waited["state"], "answered");
         assert_eq!(waited["answers"][0]["answer"], "q8_0");
 
-        // A changed question at a new ordinal is a new prompt; withdrawn, the
-        // wait says so rather than waiting on.
         let second = ask(
             &orch,
             "wf-run",
@@ -1023,8 +915,6 @@ mod non_blocking_question_tests {
             Some("cairn://p/prj/7/1/flow/questions/q-2"),
             "the same form at another ordinal is a second question"
         );
-        // The memo is keyed by ordinal: a replay of each ask returns its own
-        // question, never the other's.
         for (ordinal, own) in [(3, "q-1"), (4, "q-2")] {
             let replay = ask(
                 &orch,
@@ -1039,8 +929,6 @@ mod non_blocking_question_tests {
             );
         }
         assert_eq!(prompt_count(&db).await, 2);
-        // A different form at an asked ordinal is a divergence: it is asked
-        // afresh, never answered from the memo.
         let diverged = ask(
             &orch,
             "wf-run",
@@ -1070,11 +958,6 @@ mod non_blocking_question_tests {
         );
     }
 
-    /// A sub-agent task asks through the real write path, at its explicit home
-    /// and at `cairn:~/questions`: each reply names the question nested under
-    /// the parent node, lists it as applied, and that exact URI reads it back.
-    /// The flat `.../{task}/questions/...` form names no node and resolves to
-    /// nothing.
     #[tokio::test]
     async fn a_task_asks_and_reads_its_question_back_at_the_nested_uri_it_was_given() {
         let (orch, db) = orch_with_db().await;
@@ -1151,8 +1034,6 @@ mod non_blocking_question_tests {
         }
     }
 
-    /// A thread `platform` (session job `j-th`, run `th-run` on an open turn)
-    /// and issues the conditions name: 8 merged, 9 closed, 10 still active.
     async fn seed_thread(db: &LocalDb) {
         for sql in [
             "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i8','p',8,'Merged','merged',1,1)",
@@ -1179,14 +1060,12 @@ mod non_blocking_question_tests {
         write_as(orch, run, None, target, mode, payload).await
     }
 
-    /// The `write` input a single-item delivery carries.
     fn one_change(target: &str, mode: &str, payload: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "changes": [{ "target": target, "mode": mode, "payload": payload }]
         })
     }
 
-    /// [`write_at`] as a delivery that carries the provider id `carried`.
     async fn write_as(
         orch: &Orchestrator,
         run: &str,
@@ -1212,8 +1091,6 @@ mod non_blocking_question_tests {
 
     const THREAD_QUESTIONS: &str = "cairn://p/prj/platform/questions";
 
-    /// Ask on the thread and pin the prompt to the thread's open turn, as the
-    /// live process state would.
     async fn thread_ask(
         orch: &Orchestrator,
         db: &LocalDb,
@@ -1596,9 +1473,6 @@ mod non_blocking_question_tests {
         assert!(stored.starts_with('['), "the answer stands: {stored}");
     }
 
-    /// A blocking ask whose `moot_when` comes true while its call waits: the
-    /// call returns the moot, framed with the question's URI, and its report
-    /// names the question as data.
     #[tokio::test]
     async fn a_blocking_question_moots_itself_and_the_waiting_call_returns_the_moot() {
         let (orch, db) = orch_with_db().await;
@@ -1618,7 +1492,6 @@ mod non_blocking_question_tests {
                 write_at(&orch, "th-run", THREAD_QUESTIONS, "append", payload).await
             })
         };
-        // The prompt row is on its turn, as the live process state puts it.
         for _ in 0..200 {
             if prompt_count(&db).await == 1 {
                 break;
@@ -1652,8 +1525,6 @@ mod non_blocking_question_tests {
         );
     }
 
-    /// A blocking question is applied as soon as it exists: while its call
-    /// still waits for the answer, the delivery's snapshot already says so.
     #[tokio::test]
     async fn a_blocking_question_is_applied_while_its_call_waits_for_the_answer() {
         use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, ItemState};
@@ -1715,7 +1586,6 @@ mod non_blocking_question_tests {
         assert!(snapshot.in_flight.is_empty());
     }
 
-    /// A `write` the thread run makes, carrying `carried` and `callback`.
     fn thread_write(
         carried: Option<&str>,
         callback: &str,
@@ -1735,7 +1605,6 @@ mod non_blocking_question_tests {
         }
     }
 
-    /// Every write-outcome notice: `(source_ref, content)`.
     async fn write_outcome_notices(db: &LocalDb) -> Vec<(String, String)> {
         db.read(|conn| {
             Box::pin(async move {
@@ -1756,11 +1625,6 @@ mod non_blocking_question_tests {
         .unwrap()
     }
 
-    /// A write parked on its question, whose transport drops once the
-    /// question exists, is left to finish. Released, it settles its row,
-    /// which reads settled at its callback id, and its served task reports it
-    /// late in exactly one notice naming that record, however often it is
-    /// finalized.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_write_dropped_then_released_settles_with_one_notice() {
         use cairn_core::internal::callback::delivery::{
@@ -1802,8 +1666,6 @@ mod non_blocking_question_tests {
         assert!(applied, "{:?}", delivery.snapshot());
         assert!(!asking.is_finished(), "the call is parked on its question");
 
-        // The transport gives up: the question already exists, so the write
-        // is left to finish rather than cut off.
         assert_eq!(delivery.on_unanswered_drop(), DropAction::Finish);
         db.execute(
             "UPDATE prompts SET turn_id = 'th-turn' WHERE job_id = 'j-th'",
@@ -1864,9 +1726,6 @@ mod non_blocking_question_tests {
         }
     }
 
-    /// Serve `request` as `delivery` the way the transport's core task does:
-    /// the handler, then the handoff that claims the answer inline or reports
-    /// it late.
     fn serve_like_transport(
         orch: &Orchestrator,
         request: &McpCallbackRequest,
@@ -1902,10 +1761,6 @@ mod non_blocking_question_tests {
         }
     }
 
-    /// A blocking question carrying a finite bound is held to it: parked on
-    /// its answer past the bound, the call is answered at the bound, applied
-    /// with its confirmed record. Released, it settles the record and the
-    /// work reports it in exactly one notice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_question_with_a_finite_bound_is_answered_at_it_then_noticed_once() {
         use cairn_core::internal::callback::delivery::{Delivery, DropAction};
@@ -1985,10 +1840,6 @@ mod non_blocking_question_tests {
         );
     }
 
-    /// A three-item write parked inside its second item past the bound
-    /// answers applied / running / will not run; released, it finishes the
-    /// second item and never runs the third, and its record and its one
-    /// notice say so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_multi_item_write_at_its_deadline_runs_no_later_item() {
         use cairn_core::internal::callback::delivery::{Delivery, DropAction};
@@ -2049,10 +1900,6 @@ mod non_blocking_question_tests {
         );
     }
 
-    /// The deadline fires while the database writer is held and the write is
-    /// still claiming: the answer arrives from memory on time, nothing of the
-    /// write ever runs, and a claim that completes once the writer frees
-    /// cannot restart it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deadline_while_the_writer_is_held_answers_from_memory_and_runs_nothing() {
         use cairn_core::internal::callback::delivery::Delivery;
@@ -2109,16 +1956,11 @@ mod non_blocking_question_tests {
 
         release.notify_one();
         holder.await.unwrap();
-        // Whether the work was cancelled (still preparing) or stopped at its
-        // first item (its claim had begun), it ends without an effect.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), work).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(todo_count(&db).await, "0");
     }
 
-    /// A correlated retransmission colliding with a row its first delivery
-    /// still holds waits no longer than what is left of its own bound, names
-    /// the record, and applies nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_correlated_retransmission_is_answered_inside_its_bound_and_applies_nothing() {
         let (orch, db) = orch_with_db().await;
@@ -2130,7 +1972,6 @@ mod non_blocking_question_tests {
             "cairn:~/todos",
             serde_json::json!({"todos": [{"content": "stuck", "status": "pending"}]}),
         );
-        // The same input digest, under the correlated key.
         let mut fallback_shaped = request.clone();
         fallback_shaped.tool_use_id = None;
         let (_, digest) = fallback_key(&orch, &fallback_shaped).await;
@@ -2159,9 +2000,6 @@ mod non_blocking_question_tests {
         assert_eq!(todo_count(&db).await, "0", "{answer}");
     }
 
-    /// A run-owned resource write with only a callback id, whose fallback
-    /// claim cannot be written within what is left of its answer bound, is
-    /// not gated by it: it applies, and its delivery confirms no record.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_whose_fallback_claim_expires_still_applies_unrecorded() {
         use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, ItemState};
@@ -2176,8 +2014,6 @@ mod non_blocking_question_tests {
         );
         request.answer_bound_ms = Some(0);
 
-        // Hold the database's exclusive writer slot, so the claim's insert
-        // waits past its (zero) bound.
         let (held, release) = (
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(tokio::sync::Notify::new()),
@@ -2225,8 +2061,6 @@ mod non_blocking_question_tests {
         );
         let snapshot = delivery.snapshot();
         assert_eq!(snapshot.items, [ItemState::Applied]);
-        // A row the dropped insert may have left is settled by the write with
-        // its own report, never left pending, and only then named as a record.
         let late = text(
             &db,
             "SELECT report FROM write_replay_ledger WHERE tool_use_id = 'cb:cb-proceeds'",
@@ -2245,7 +2079,6 @@ mod non_blocking_question_tests {
         );
     }
 
-    /// The `cb:` key and digest a turn-less thread write claims under.
     async fn fallback_key(
         orch: &Orchestrator,
         request: &McpCallbackRequest,
@@ -2255,8 +2088,6 @@ mod non_blocking_question_tests {
             .expect("a turn-less thread write takes the fallback key")
     }
 
-    /// Seed the thread run's fallback row `(key, digest)` for `request`, still
-    /// pending as its claim would have left it, stamped at `created_at`.
     async fn seed_fallback_row(
         db: &LocalDb,
         (key, digest): (String, Option<String>),
@@ -2285,9 +2116,6 @@ mod non_blocking_question_tests {
             .unwrap_or_default()
     }
 
-    /// A retransmission colliding with a row the first delivery holds pending
-    /// is answered inside its own short answer bound, names the record, and
-    /// applies nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fallback_retransmission_is_answered_inside_its_bound_and_applies_nothing() {
         let (orch, db) = orch_with_db().await;
@@ -2320,10 +2148,6 @@ mod non_blocking_question_tests {
         assert_eq!(todo_count(&db).await, "0", "{answer}");
     }
 
-    /// The late-commit case end to end: the fallback claim's bound expires,
-    /// the write applies unrecorded, and the row its dropped insert left lands
-    /// only afterwards. The write settles that row with its own report, so
-    /// the record reads true, and a retransmission replays it at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_row_its_expired_claim_left_late_is_settled_by_the_write() {
         use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, ItemState};
@@ -2339,11 +2163,8 @@ mod non_blocking_question_tests {
         );
         request.answer_bound_ms = Some(0);
         let fallback = fallback_key(&orch, &request).await;
-        // A real dropped insert is stamped when it starts, before its bound.
         let stamped = chrono::Utc::now().timestamp_millis() - 1;
 
-        // Hold the writer past the claim's (zero) bound; the row the dropped
-        // insert would leave lands only after the claim has given up.
         let (held, release) = (
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(tokio::sync::Notify::new()),
@@ -2372,8 +2193,6 @@ mod non_blocking_question_tests {
             }))
         };
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        // Queued for the writer before the write's own todo insert, as the
-        // dropped insert would have been.
         let landing = {
             let (db, request) = (db.clone(), request.clone());
             tokio::spawn(async move { seed_fallback_row(&db, fallback, &request, stamped).await })
@@ -2391,9 +2210,6 @@ mod non_blocking_question_tests {
         assert_eq!(todo_count(&db).await, "1", "{answer}");
         let snapshot = delivery.snapshot();
         assert_eq!(snapshot.items, [ItemState::Applied]);
-        // No answer time was left, so the seal was handed off rather than
-        // held the answer: the answer names no record, and the detached seal
-        // settles the row moments later.
         assert_eq!(snapshot.recorded_key, None, "{answer}");
         let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -2443,8 +2259,6 @@ mod non_blocking_question_tests {
         assert_eq!(todo_count(&db).await, "1", "replayed, not applied again");
     }
 
-    /// Put the thread run on its live turn `th-turn` and record that turn's
-    /// assistant `write` call `id` with `input`, as the provider stream would.
     async fn thread_write_call(
         orch: &Orchestrator,
         db: &LocalDb,
@@ -2470,9 +2284,6 @@ mod non_blocking_question_tests {
         .unwrap();
     }
 
-    /// Ask a blocking thread question, as a delivery carrying `carried`, and
-    /// settle it by mooting. Returns the call the question's tool result will
-    /// answer and the calls the write's replay ledger is keyed by.
     async fn blocking_thread_ask(
         orch: &Orchestrator,
         db: &LocalDb,
@@ -2543,8 +2354,6 @@ mod non_blocking_question_tests {
         payload
     }
 
-    /// When the carried id and the transcript disagree, the question's tool
-    /// result answers the call the write's ledger row is keyed by.
     #[tokio::test]
     async fn a_blocking_question_answers_the_call_its_write_is_recorded_under() {
         let (orch, db) = orch_with_db().await;
@@ -2561,9 +2370,6 @@ mod non_blocking_question_tests {
         assert_eq!(answers, ledger, "one delivery, one identity");
     }
 
-    /// A delivery that settled on no identity links its question to no call,
-    /// even though another open `write` in the turn appends to the same
-    /// collection and a looser match would have claimed it.
     #[tokio::test]
     async fn a_delivery_with_no_identity_links_its_question_to_no_call() {
         let (orch, db) = orch_with_db().await;
@@ -2581,8 +2387,6 @@ mod non_blocking_question_tests {
         assert_eq!(answers, None, "so its question answers no call");
     }
 
-    /// A condition on a question whose asker's work ended clears; nothing is
-    /// recorded or delivered to the ended job.
     #[tokio::test]
     async fn a_condition_clears_when_its_askers_job_has_ended() {
         let (orch, db) = orch_with_db().await;
@@ -2659,8 +2463,6 @@ mod non_blocking_question_tests {
         assert!(stored.contains(r#""form":"moot""#), "{stored}");
     }
 
-    /// Compact withdraws only what belonged to the killed session: a blocking
-    /// question, never a non-blocking one.
     #[tokio::test]
     async fn compact_counts_only_blocking_questions_as_the_sessions_live_work() {
         let (orch, db) = orch_with_db().await;
@@ -2681,8 +2483,6 @@ mod non_blocking_question_tests {
         assert_eq!(live.questions, vec!["p-blocking".to_string()]);
     }
 
-    /// Stopping the work withdraws the blocking question its turn raised, and
-    /// leaves a non-blocking one open for whoever continues the job.
     #[tokio::test]
     async fn stop_withdraws_blocking_questions_and_keeps_non_blocking_ones() {
         let (orch, db) = orch_with_db().await;
@@ -2874,15 +2674,6 @@ mod blocking_group_tests {
         }
     }
 
-    /// Every blocking collection classifies the same from a node's address and
-    /// from a thread's.
-    ///
-    /// Driven by one list per kind rather than a case per address. The thread
-    /// arms used to be written out by hand beside the node ones, and only
-    /// `tasks` and `questions` ever got one — a thread session's `calls` append
-    /// was silently not a blocking append, so it would have been applied as an
-    /// ordinary write and never suspended the caller. A hand-written pair list
-    /// cannot fail when half of it is missing; this one can.
     #[test]
     fn classifies_blocking_appends_at_node_and_thread_addresses() {
         for (segment, kind) in [
@@ -2902,7 +2693,6 @@ mod blocking_group_tests {
                 );
             }
         }
-        // Non-collection or non-append targets are not blocking.
         assert_eq!(
             blocking_append_kind(&append("cairn://p/cairn/1/messages")),
             None
@@ -2923,10 +2713,6 @@ mod blocking_group_tests {
         }
     }
 
-    /// A filing blocks only when its call waits: by default for
-    /// `fenced_command`, never for a `wait:false` filing (which returns at
-    /// once through the ordinary dispatcher), and never for a malformed flag,
-    /// which that dispatcher refuses by name.
     #[test]
     fn a_request_filing_blocks_only_when_its_call_waits() {
         use serde_json::json;
@@ -2998,8 +2784,6 @@ mod blocking_group_tests {
         }
     }
 
-    /// A task or call that still names a retired model key is refused with
-    /// what replaced it, and so is an empty allotment.
     #[test]
     fn retired_model_keys_in_a_payload_are_refused_with_the_instruction() {
         use cairn_core::internal::callback::types::model_keys_problem;
@@ -3039,7 +2823,6 @@ mod blocking_group_tests {
             Some(BlockingKind::Calls)
         );
 
-        // Mixing calls with tasks or questions is rejected.
         let call_task = vec![
             append("cairn://p/cairn/1/1/builder/calls"),
             append("cairn://p/cairn/1/1/builder/tasks"),
@@ -3049,11 +2832,8 @@ mod blocking_group_tests {
 
     #[test]
     fn cross_node_append_rejects_output_schema() {
-        // No schema -> no rejection.
         let mut task = task_payload("rescue", "finish it");
         assert!(reject_cross_node_output_schema(std::slice::from_ref(&task)).is_none());
-        // A schema on the cross-node route is rejected with a clear error naming
-        // the limitation, rather than silently dropped.
         task.output_schema = Some(cairn_core::models::OutputSchema::Preset(
             "review".to_string(),
         ));
@@ -3063,18 +2843,15 @@ mod blocking_group_tests {
 
     #[test]
     fn classify_task_route_partitions_self_cross_and_mixed() {
-        // An empty batch defers to the self pipeline (no-op).
         assert_eq!(classify_task_route("job-self", &[]), TaskRoute::SelfNode);
     }
 
     #[test]
     fn node_tasks_coords_extracts_addressed_node() {
-        // Query strings on the target do not break extraction.
         assert_eq!(
             node_tasks_coords("cairn://p/cairn/42/2/planner/tasks?limit=5"),
             Some(("cairn".to_string(), 42, 2, "planner".to_string(), None))
         );
-        // A task's own collection names the task path that owns it.
         assert_eq!(
             node_tasks_coords("cairn://p/cairn/42/2/planner/task/probe/task/deep/tasks"),
             Some((
@@ -3085,19 +2862,12 @@ mod blocking_group_tests {
                 Some("probe/task/deep".to_string())
             ))
         );
-        // Non-tasks targets yield no coordinates.
         assert_eq!(
             node_tasks_coords("cairn://p/cairn/1/1/builder/questions"),
             None
         );
     }
 
-    /// Seed a minimal project/issue/execution with two sibling node jobs
-    /// (`builder`, `coordinator`) and a live run on the coordinator (the caller),
-    /// then assert that resolving a tasks URI addressed to *another* node yields
-    /// that node's job — not the caller's. This is the behavioral pin for the
-    /// cross-node fix: the spawn lands under the addressed node, so it inherits
-    /// that node's worktree and lists in its tasks collection.
     #[tokio::test]
     async fn resolve_task_routing_addresses_target_node_not_caller() {
         async fn exec(db: &LocalDb, sql: &'static str) {
@@ -3134,14 +2904,12 @@ mod blocking_group_tests {
              VALUES ('exec-1', 'recipe', 'issue-1', 'proj-1', 'running', 1, 1)",
         )
         .await;
-        // Target node carries the durable branch the cross-node child inherits.
         exec(
             &db,
             "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch)
              VALUES ('job-builder', 'exec-1', 'issue-1', 'proj-1', 'Builder', 'running', 1, 1, 'builder', 'agent/builder')",
         )
         .await;
-        // Caller node.
         exec(
             &db,
             "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch)
@@ -3158,39 +2926,28 @@ mod blocking_group_tests {
         let builder = node_tasks_coords("cairn://p/mcp/1/1/builder/tasks").unwrap();
         let coordinator = node_tasks_coords("cairn://p/mcp/1/1/coordinator/tasks").unwrap();
 
-        // Cross-node: the builder URI, issued by the coordinator caller, resolves
-        // to the BUILDER's job (the fix) and routes cross-node — i.e. it would
-        // spawn under the builder, inheriting its branch coordinate, not the caller's.
         let cross = resolve_task_routing(&db, "run-coord", std::slice::from_ref(&builder))
             .await
             .unwrap();
         assert_eq!(cross.target_job_ids, vec!["job-builder".to_string()]);
         assert_eq!(cross.route, TaskRoute::CrossNode);
 
-        // Self: the coordinator URI resolves back to the caller's own job, so the
-        // existing delegated pipeline handles it unchanged.
         let self_route = resolve_task_routing(&db, "run-coord", std::slice::from_ref(&coordinator))
             .await
             .unwrap();
         assert_eq!(self_route.target_job_ids, vec!["job-coord".to_string()]);
         assert_eq!(self_route.route, TaskRoute::SelfNode);
 
-        // Mixed self + cross-node in one batch is rejected.
         let mixed = resolve_task_routing(&db, "run-coord", &[coordinator.clone(), builder.clone()])
             .await
             .unwrap();
         assert_eq!(mixed.route, TaskRoute::Mixed);
 
-        // A nonexistent target surfaces a clear error rather than a silent
-        // fallback to the caller's node.
         let ghost = node_tasks_coords("cairn://p/mcp/1/1/ghost/tasks").unwrap();
         resolve_task_routing(&db, "run-coord", std::slice::from_ref(&ghost))
             .await
             .unwrap_err();
 
-        // A thread session remains the caller after its mutable name changes. The
-        // write handler resolves `cairn:~/tasks` to this new canonical address;
-        // routing must then resolve that address back to the existing session job.
         for sql in [
             "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at) VALUES ('thread-1', 'proj-1', 'channels-old', 'active', 'none', 1, 1)",
             "INSERT INTO jobs(id, thread_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment) VALUES ('job-thread', 'thread-1', 'proj-1', 'thread', 'thread', 'running', 1, 1, 'thread')",
@@ -3206,10 +2963,6 @@ mod blocking_group_tests {
         assert_eq!(renamed_route.target_job_ids, vec!["job-thread".to_string()]);
         assert_eq!(renamed_route.route, TaskRoute::SelfNode);
 
-        // A sub-agent task's `cairn:~/tasks` is its own collection. Appended by
-        // the task's run it resolves to the TASK's job and routes self, so the
-        // grandchild spawns under the task through the canonical pipeline; a
-        // nested task resolves by its whole task path.
         for sql in [
             "INSERT INTO jobs(id, execution_id, issue_id, project_id, parent_job_id, node_name, status, created_at, updated_at, uri_segment) VALUES ('job-probe', 'exec-1', 'issue-1', 'proj-1', 'job-builder', 'probe', 'running', 1, 1, 'probe')",
             "INSERT INTO runs(id, job_id, issue_id, created_at, updated_at) VALUES ('run-probe', 'job-probe', 'issue-1', 1, 1)",
@@ -3231,7 +2984,6 @@ mod blocking_group_tests {
             .unwrap();
         assert_eq!(deep_route.target_job_ids, vec!["job-deep".to_string()]);
         assert_eq!(deep_route.route, TaskRoute::SelfNode);
-        // The same deep collection addressed by its parent task is cross-node.
         let parent_into_child = resolve_task_routing(&db, "run-probe", std::slice::from_ref(&deep))
             .await
             .unwrap();

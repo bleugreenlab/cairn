@@ -15,7 +15,6 @@ fn hash_json_value(value: &serde_json::Value) -> String {
     sha256_hex(serde_json::to_string(value).unwrap_or_default().as_bytes())
 }
 
-/// Hash a skill mutation target for optimistic concurrency. Returns None for non-skill resources.
 async fn hash_skill_target(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -24,7 +23,6 @@ async fn hash_skill_target(
 ) -> Result<Option<ResourceTargetHash>, String> {
     let (skill_id, explicit_project) = match resource {
         CairnResource::Skills | CairnResource::ProjectSkills { .. } => {
-            // Collections have no per-target prior state to guard.
             return Ok(Some(ResourceTargetHash {
                 target: item.target.clone(),
                 kind: "resource".to_string(),

@@ -1,14 +1,3 @@
-//! Resource-pack mutations: install, update, restore, uninstall, and removing
-//! one item without the pack around it.
-//!
-//! All of them run the same machinery the startup sync runs, so a pack
-//! installed from the catalog and a pack installed on a fresh run are the same
-//! thing afterwards — same destination layout, same ownership rules, same lock.
-//! Both callers reach these functions: the `cairn://packs/{id}` writes an agent
-//! makes, and the typed settings commands. That shared entry is what makes the
-//! registry event below unmissable rather than something each surface remembers
-//! to send.
-
 use cairn_core::internal::resource_support::values::PackMutationResult;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -26,8 +15,6 @@ fn commit_plugin_snapshot(
     commit_snapshot(&stage.keep(), destination)
 }
 
-/// Move a staged pack root into place as `destination`, keeping any previous
-/// snapshot aside as `source.previous` until the sync that follows succeeds.
 fn commit_snapshot(
     staged: &Path,
     destination: &Path,
@@ -154,8 +141,6 @@ fn stage_plugin_snapshot(
         .map_err(|e| e.to_string())?;
     cairn_core_base::services::guarded_copy_tree(&canonical, stage.path())?;
 
-    // Project the extension into the canonical flat source layout consumed by
-    // the existing synchronizer. The original portable tree remains intact.
     for dir in ["agents", "recipes", "responses", "routes", "workflows"] {
         let source = stage
             .path()
@@ -188,7 +173,6 @@ pub fn import_agent_plugin(orch: &Orchestrator, path: &Path) -> Result<PackMutat
     let (stage, plugin) = stage_plugin_snapshot(&orch.config_dir, &canonical)?;
     let id = plugin.manifest.id.clone();
     let source = pack::PackSource::local(canonical.to_string_lossy().into_owned());
-    // A re-import of the same directory is an update, which has its own path.
     if pack::lock::read_lock(&orch.config_dir, &id).is_some() {
         return Err(format!(
             "Pack `{id}` is already installed; update it with patch {{action:\"update\"}}"
@@ -326,15 +310,12 @@ pub fn export_agent_plugin(
     })
 }
 
-/// The refusal for the retired `reset-item` action, naming what replaced it.
 pub const RESET_ITEM_RETIRED: &str = "reset-item is retired: pack items are read where their pack installed them and never copied out, so there is no copy to reset. Delete your own definition (for example delete cairn://agents/<name>) and the pack's resolves again.";
 
-/// Ids of every pack the app bundle ships, for collision refusals.
 fn shipped_pack_ids(orch: &Orchestrator) -> Vec<String> {
     cairn_core::internal::library::shipped_ids(&orch.config_dir).unwrap_or_default()
 }
 
-/// Sync an installed pack again from what it shipped, without fetching.
 fn resync_from_shipped(
     orch: &Orchestrator,
     lock: &pack::PackLock,
@@ -358,13 +339,6 @@ fn resync_from_shipped(
     }
 }
 
-/// Install or update one entry of a verified library index.
-///
-/// Fetches the entry's origin at the commit the index pins, stages it under
-/// `packs/.library-stage-*`, and refuses unless every byte matches the index
-/// and nothing it installs collides with what is already here. Only then does
-/// the staged root become the pack's snapshot and run through the same sync as
-/// every other pack; a failed sync puts the snapshot, lock, and items back.
 pub(crate) fn install_library_entry(
     orch: &Orchestrator,
     source: &pack::library::LibrarySource,
@@ -432,7 +406,6 @@ pub(crate) fn install_library_entry(
     })
 }
 
-/// The configured source whose verified cache offers `pack_id`, if any.
 fn library_offer(
     orch: &Orchestrator,
     pack_id: &str,
@@ -455,12 +428,6 @@ fn library_offer(
     Ok(None)
 }
 
-/// Update a pack installed from a library source.
-///
-/// An update that changes what runs on this machine (an endpoint or a stdio
-/// server, a workflow) is the operator's to apply; for anyone else it is
-/// refused, naming Library › Browse. With nothing new in the index, the pack
-/// re-syncs from its snapshot without fetching.
 fn update_library_pack(
     orch: &Orchestrator,
     lock: &pack::PackLock,
@@ -531,13 +498,10 @@ fn update_library_pack(
     install_library_entry(orch, &source, &verified, &lock.id, Some(lock))
 }
 
-/// Restore removed items of a local or library pack from its snapshot.
 fn restore_snapshot_pack(
     orch: &Orchestrator,
     lock: &pack::PackLock,
 ) -> Result<PackMutationResult, String> {
-    // Resolve the snapshot before the removal records are discarded, so a
-    // pack that could never be restored keeps them.
     let manifest = cairn_core::internal::library::snapshot_manifest(&orch.config_dir, lock)?;
     let restored = pack::lock::restore_removed_items(&RealFileSystem, &orch.config_dir, &lock.id)?;
     let result = resync_from_shipped(orch, lock, manifest).inspect_err(|_| {
@@ -558,8 +522,6 @@ fn restore_snapshot_pack(
     })
 }
 
-/// The app resource directory this workspace syncs from, recorded by the last
-/// startup sync. Without it there is nothing to install FROM.
 fn source_dir(orch: &Orchestrator) -> Result<std::path::PathBuf, String> {
     pack::source_dir(&orch.config_dir).ok_or_else(|| {
         "This workspace has no recorded app resource directory yet, so no pack can be installed \
@@ -568,8 +530,6 @@ fn source_dir(orch: &Orchestrator) -> Result<std::path::PathBuf, String> {
     })
 }
 
-/// The refusal for an agent's act that would put a native machine service's
-/// declaration in force; `act` is the sentence's subject.
 fn machine_service_refusal(act: &str, pack_id: &str) -> String {
     format!(
         "{act} {OPERATOR_ONLY_PACK_ACT}: a machine service runs on a selected machine as a \
@@ -578,10 +538,6 @@ fn machine_service_refusal(act: &str, pack_id: &str) -> String {
     )
 }
 
-/// Refuse an install, update, or restore of a pack that ships a native machine
-/// service unless the operator asked. Only bundled packs can carry one (every
-/// other source drops services when its manifest resolves), so this asks what
-/// the pack would materialize from the bundle.
 fn require_operator_for_machine_services(
     manifest: &pack::PackManifest,
     action: &str,
@@ -619,11 +575,6 @@ fn require_operator_for_machine_services(
     ))
 }
 
-/// Install, update, or restore one pack, as an agent.
-///
-/// Emits the registry change only after the filesystem, lock, and Git work has
-/// succeeded, so a failed action never invalidates a caller's view of a
-/// workspace that did not move.
 pub fn apply_pack_action(
     orch: &Orchestrator,
     action: &str,
@@ -632,9 +583,6 @@ pub fn apply_pack_action(
     apply_pack_action_as(orch, action, pack_id, PackAuthority::Agent)
 }
 
-/// [`apply_pack_action`] for a caller whose authority the transport has
-/// established. A library update that changes what runs, and any act on a
-/// pack that ships a native machine service, needs the operator.
 pub fn apply_pack_action_as(
     orch: &Orchestrator,
     action: &str,
@@ -664,19 +612,14 @@ pub fn apply_pack_action_as(
         }
         _ => {}
     }
-    // Resolve what this action will sync FROM before touching any lock. A
-    // restore records its intent by rewriting the pack lock, so a source that
-    // could never have been synced from must be refused while that record is
-    // still intact — otherwise the reachable "installed pack whose shipped
-    // source is gone" case clears the user's removal markers and then fails.
+    // WHY: a restore rewrites the lock, so an unreachable source is refused while the removal
+    // records in it are still intact.
     let resource_dir = source_dir(orch)?;
     let Some(shipped) = pack::available_pack(&resource_dir, pack_id) else {
         return Err(format!(
             "No pack `{pack_id}` is shipped in {resource_dir:?}"
         ));
     };
-    // Ahead of the restore below for the same reason: a refusal must leave the
-    // lock, and the removal records in it, untouched.
     if matches!(action, "install" | "update" | "restore") {
         require_operator_for_machine_services(&shipped, action, authority)?;
     }
@@ -716,10 +659,6 @@ pub fn apply_pack_action_as(
     ) {
         Ok(result) => result,
         Err(error) => {
-            // The restore above already discarded the removal records; the sync
-            // that was to materialize those items did not run. Put the records
-            // back, so the failure leaves the workspace exactly as it was and
-            // the user keeps the way to try again.
             if let (false, Some(previous)) = (restored_items.is_empty(), previous_lock) {
                 if let Err(rollback) =
                     pack::lock::rewrite_lock(&RealFileSystem, &orch.config_dir, &previous)
@@ -758,10 +697,7 @@ pub fn apply_pack_action_as(
 pub fn apply_pack_delete(orch: &Orchestrator, pack_id: &str) -> Result<PackMutationResult, String> {
     let lock = pack::lock::read_lock(&orch.config_dir, pack_id)
         .ok_or_else(|| format!("Pack `{pack_id}` is not installed"))?;
-    // Evict before discarding the lock: a failed sidecar write must leave the
-    // names available for retry. A surviving user fork or another pack may
-    // need to refetch, but neither its configuration nor credentials are ours
-    // to delete. Project catalogs belong to a separate scope.
+    // WHY: evict before discarding the lock so a failed sidecar write leaves the names retryable.
     let servers: BTreeSet<_> = lock
         .items
         .iter()
@@ -786,8 +722,7 @@ pub fn apply_pack_delete(orch: &Orchestrator, pack_id: &str) -> Result<PackMutat
         orch,
         cairn_core::config::machine_services::service_keys(&lock),
     )?;
-    // Again after the registry no longer offers them: a capture published
-    // between the eviction above and the uninstall would otherwise survive it.
+    // WHY: a capture published between the eviction above and the uninstall would survive it.
     for server in &servers {
         cairn_core::config::mcp_tools::remove_server(
             &orch.config_dir,
@@ -810,14 +745,6 @@ pub fn apply_pack_delete(orch: &Orchestrator, pack_id: &str) -> Result<PackMutat
     })
 }
 
-/// Take ONE item out of an installed pack, leaving the pack installed and still
-/// updating around the gap.
-///
-/// A library item is read where its pack installed it, so its removal is the
-/// lock's record alone (tenet 1121); the item stays on disk and resolution
-/// skips it. An MCP server and a machine service run through their own
-/// deletes, which for an MCP server is the difference between dropping a
-/// connector and discarding the credential behind it.
 pub fn apply_pack_item_removal(
     orch: &Orchestrator,
     pack_id: &str,
@@ -864,8 +791,6 @@ pub fn apply_pack_item_removal(
 
     let config_dir = orch.config_dir.as_path();
     match kind {
-        // A library item is read in place, so removing it from its pack is
-        // only the record: the pack's file stays, and resolution skips it.
         PackItemKind::Agent
         | PackItemKind::Skill
         | PackItemKind::Recipe
@@ -874,7 +799,6 @@ pub fn apply_pack_item_removal(
         | PackItemKind::Workflow => {
             pack::lock::record_removal_from(&RealFileSystem, config_dir, pack_id, kind, item_id)?;
             if kind == PackItemKind::Agent {
-                // The user's pin for it goes with the decision to remove it.
                 let mut pins = cairn_config::agent_pins::load_pins(config_dir);
                 if pins.get(item_id).is_some() {
                     pins.set(item_id, cairn_config::agent_pins::AgentPin::default());
@@ -885,8 +809,6 @@ pub fn apply_pack_item_removal(
         PackItemKind::Service => {
             cairn_core::config::machine_services::delete_pack_service(orch, pack_id, item_id)?;
         }
-        // A provider and the credential it reads live in the pack's own layer
-        // and are one capability: they leave by uninstalling the pack.
         PackItemKind::Credential | PackItemKind::Provider => {
             return Err(format!(
                 "{} `{item_id}` cannot be removed on its own; uninstall pack '{pack_id}' to \
@@ -902,10 +824,6 @@ pub fn apply_pack_item_removal(
         )?,
     }
 
-    // The delete above records the removal against whichever installed pack
-    // claims the item. Re-reading the lock is how this reports the item as the
-    // catalog will show it, and how a silently dropped record becomes an error
-    // instead of a removal the next sync undoes.
     let removed = pack::lock::read_lock(config_dir, pack_id)
         .and_then(|lock| {
             lock.removed
@@ -934,10 +852,6 @@ pub fn apply_pack_item_removal(
     })
 }
 
-/// The `cairn://packs/{id}` patch arm: read the action off the payload and run
-/// the same function the settings command runs. A resource write carries no
-/// operator credential, so it always acts as an agent; an act that needs the
-/// operator is refused naming Library › Browse, where the operator makes it.
 pub(super) fn dispatch_pack_action(
     orch: &Orchestrator,
     payload: &serde_json::Value,
@@ -968,8 +882,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    /// A capturing emitter the test can keep a handle on after handing it to
-    /// the orchestrator.
     #[derive(Clone, Default)]
     struct RecordingEmitter {
         events: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
@@ -1006,15 +918,10 @@ mod tests {
         resources.join("packs").join(id)
     }
 
-    /// A loadable, enabled route, so the routing worker's cached route set
-    /// actually holds it.
     const PING_ROUTE: &str = "name: Ping\ndescription: fixture route\nenabled: true\nnodes:\n  - id: in\n    type: trigger\n    when: { fact: github_comment }\n  - id: out\n    type: sink\n    sink: { kind: issue, labels: [x] }\nedges:\n  - { from: in, to: out }\n";
 
     const PROBE_SERVICE: &str = "name: Probe\nruntime: native\nplacement: per-machine\ntransport: mcp-stdio\nargs: [serve]\nartifacts:\n  version: 1.2.3\n  prove: [--version]\n  targets:\n    x86_64-unknown-linux-gnu:\n      url: https://example.invalid/probe\n      sha256: eb5765e715747caccda94ba30266d6d8616861bc9893ca152700546db938df54\n      size: 10\n      executable: probe\nprobe:\n  args: [status]\n  every: 5m\n  ready: /ready\n";
 
-    /// A `core` pack carrying one of every file-backed kind, plus an optional
-    /// `matlab` pack whose only content is a connector — between them every
-    /// `PackItemKind` is represented.
     fn write_resources(resources: &Path) {
         write(
             &source_pack(resources, "core").join("cairn-pack.yaml"),
@@ -1084,8 +991,6 @@ mod tests {
         }
     }
 
-    // Legacy rows exercise physical removal without depending on the current
-    // binding schema or treating an unverifiable record as a cache hit.
     fn seed_catalogs(ws: &Workspace) -> serde_json::Value {
         let fixture = serde_json::json!({
             "workspace": {"matlab": [], "unrelated": []},
@@ -1167,8 +1072,6 @@ mod tests {
         assert_workspace_catalog_withdrawn(&ws, &before);
     }
 
-    /// The fixture's `core` ships the probe service, so acting on it is the
-    /// operator's.
     fn as_operator(
         ws: &Workspace,
         action: &str,
@@ -1200,10 +1103,6 @@ mod tests {
         .map(|item| item.state)
     }
 
-    /// Removing one item is a first-class operation for every kind a pack can
-    /// carry — not just the file-backed ones, and never at the cost of the pack
-    /// around it. The MCP arm is the one that would silently regress: its
-    /// deletion path is the only one that also touches a settings file.
     fn select_probe(ws: &Workspace, key: &cairn_config::fleet::MachineServiceKey) {
         cairn_core::internal::fleet::management::mutate_fleet(&ws.orch, |config| {
             config.machine_services.select(
@@ -1224,9 +1123,6 @@ mod tests {
             .collect()
     }
 
-    /// Which machines run a service is fleet state, but a removed service has
-    /// no business keeping it: the row must not outlive what it selects, and
-    /// bringing the service back starts with no machine selected.
     #[tokio::test]
     async fn removing_a_service_or_uninstalling_its_pack_clears_its_selections() {
         let ws = workspace().await;
@@ -1255,10 +1151,6 @@ mod tests {
         );
     }
 
-    /// A manifest shipping one service is that service: it lists under Machine
-    /// services, with a row for each machine it ships an artifact for and each
-    /// machine that selected it, and the agent's page says the same. An empty
-    /// section does not render at all.
     #[tokio::test]
     async fn a_single_service_manifest_lists_under_machine_services_with_its_machines() {
         use cairn_core::config::machine_services::{
@@ -1328,8 +1220,6 @@ mod tests {
         );
     }
 
-    /// A local or remote source's service never reaches the workspace, cannot be
-    /// selected because nothing declares it, and the pack's page says why.
     #[tokio::test]
     async fn a_local_pack_lists_no_service_and_carries_the_sentence() {
         use cairn_core::config::machine_services::MachineServiceSnapshot;
@@ -1423,8 +1313,6 @@ mod tests {
             "a removed connector stops being offered"
         );
 
-        // A restore per pack brings every one of them back, materialized.
-        // `core` ships the probe service, so its restore is the operator's.
         for restored in [
             as_operator(&ws, "restore", "core").unwrap(),
             apply_pack_action(&ws.orch, "restore", "matlab").unwrap(),
@@ -1432,7 +1320,6 @@ mod tests {
             assert!(!restored.restored_items.is_empty());
         }
         let roots = cairn_config::library::LibraryRoots::workspace(&ws.home);
-        // The fixture's agent body does not parse; it resolves all the same.
         assert!(!matches!(
             cairn_core::config::agents::resolve_agent(&roots, "explore"),
             Err(error) if error.is_not_found()
@@ -1452,7 +1339,6 @@ mod tests {
         }
     }
 
-    /// A provider pack shipped beside `core`, installed into `ws`.
     fn install_provider_fixture(ws: &Workspace) -> PathBuf {
         let root = source_pack(&ws.resources, "search-fixture");
         write(
@@ -1471,8 +1357,6 @@ mod tests {
         root
     }
 
-    /// A failed mutation's rollback covers the declarations in the pack layer,
-    /// not just the lock.
     #[tokio::test]
     async fn a_rollback_restores_installed_provider_declarations() {
         let ws = workspace().await;
@@ -1494,7 +1378,6 @@ mod tests {
         let snapshot =
             PackMutationSnapshot::capture(&ws.home, "search-fixture", Some(&lock), &manifest)
                 .unwrap();
-        // What a half-applied update leaves behind.
         std::fs::write(&provider, "label: half-written\n").unwrap();
         std::fs::remove_file(&credential).unwrap();
         std::fs::write(pack::lock::lock_path(&ws.home, "search-fixture"), "garbage").unwrap();
@@ -1508,9 +1391,6 @@ mod tests {
         );
     }
 
-    /// A definition of the user's at a pack item's name is in front of it the
-    /// moment it is written: the catalog says so, and the diff shows the
-    /// pack's version beside it.
     #[tokio::test]
     async fn your_definition_in_front_reads_as_shadowed_and_diffs_against_the_pack() {
         let ws = workspace().await;
@@ -1539,7 +1419,6 @@ mod tests {
         assert_eq!(diff.files[0].shipped.as_deref(), Some("bundle agent\n"));
         assert_eq!(diff.files[0].yours.as_deref(), Some("my agent\n"));
 
-        // Deleting your definition is plain deletion; the pack's is in use again.
         std::fs::remove_file(ws.home.join("agents/explore.md")).unwrap();
         assert_eq!(
             item_state(&ws, "core", "agent", "explore"),
@@ -1547,10 +1426,6 @@ mod tests {
         );
     }
 
-    /// The routing worker caches each scope's route set. A pack mutation must
-    /// drop that cache when it lands, not when the cache ages out: a removed
-    /// route that kept firing would still run its sinks, and a restored one
-    /// would leave facts unmatched in between.
     #[tokio::test]
     async fn pack_mutations_invalidate_the_cached_route_set_immediately() {
         let ws = workspace().await;
@@ -1572,8 +1447,6 @@ mod tests {
         assert_eq!(cached(&ws), 1, "a restored route must match at once");
     }
 
-    /// Deleting a shipped route or response through its `cairn://` resource is a
-    /// user removal like any other: the next pack sync must not copy it back.
     #[tokio::test]
     async fn a_resource_delete_of_a_shipped_item_survives_the_next_sync() {
         let ws = workspace().await;
@@ -1620,8 +1493,6 @@ mod tests {
         }
     }
 
-    /// An update applies in place and never reaches the user's own definition
-    /// in front of the pack's item.
     #[tokio::test]
     async fn an_update_applies_in_place_and_leaves_your_definition_in_front() {
         let ws = workspace().await;
@@ -1648,8 +1519,6 @@ mod tests {
         );
     }
 
-    /// An uninstall removes the pack's own directory; a definition of the
-    /// user's is a separate file and stays.
     #[tokio::test]
     async fn an_uninstall_removes_the_pack_and_keeps_your_definitions() {
         let ws = workspace().await;
@@ -1677,15 +1546,10 @@ mod tests {
         );
     }
 
-    /// The event is the whole point of the shared entry: it must fire exactly
-    /// once per successful mutation, and never for one that failed — an event
-    /// for a workspace that did not move is a refetch that can only confuse.
     #[tokio::test]
     async fn a_successful_mutation_emits_one_pack_change_and_a_failure_emits_none() {
         let ws = workspace().await;
 
-        // `matlab` ships no machine service, so an agent installs, updates,
-        // and restores it exactly as the operator would.
         apply_pack_action(&ws.orch, "install", "matlab").unwrap();
         assert_eq!(pack_events(&ws), 1);
         apply_pack_action(&ws.orch, "update", "matlab").unwrap();
@@ -1708,10 +1572,6 @@ mod tests {
         assert_eq!(pack_events(&ws), 5);
     }
 
-    /// A machine service runs on a selected machine as a resident outside any
-    /// fence, so putting its declaration in place is the operator's: an agent's
-    /// install, restore, update, or reset of it is refused with nothing
-    /// written and no event, and the operator's goes through.
     #[tokio::test]
     async fn a_pack_that_ships_a_machine_service_is_the_operators_to_put_in_place() {
         let ws = workspace().await;
@@ -1761,10 +1621,6 @@ mod tests {
         assert!(ships_solo(&ws));
     }
 
-    /// The shipped MATLAB pack carries a fleet-placed service, so it is gated
-    /// exactly like Axon: a fleet service downloads and runs a binary on every
-    /// matching machine with no further click, which is more reach than a
-    /// per-machine one, not less.
     #[test]
     fn installing_the_shipped_matlab_pack_is_the_operators_act() {
         let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1779,11 +1635,6 @@ mod tests {
         }
     }
 
-    /// A restore discards the removal records BEFORE the sync that materializes
-    /// the items runs. If that sync fails and the records stay discarded, the
-    /// items are absent, the catalog no longer reports them as removed, and the
-    /// only trace of a decision the user made is gone — with nothing on screen
-    /// saying so. The failure must leave the workspace exactly as it was.
     #[tokio::test]
     async fn a_restore_that_cannot_materialize_leaves_the_removal_recorded() {
         let ws = workspace().await;
@@ -1791,9 +1642,6 @@ mod tests {
         apply_pack_item_removal(&ws.orch, "matlab", PackItemKind::Mcp, "matlab").unwrap();
         let events_before = pack_events(&ws);
 
-        // Force the materializing sync to fail after the restore has run: every
-        // sync asserts the workspace's managed content directories exist, and a
-        // plain file cannot be created as a directory.
         std::fs::remove_dir_all(ws.home.join("skills")).unwrap();
         std::fs::write(ws.home.join("skills"), "not a directory\n").unwrap();
 
@@ -1814,9 +1662,6 @@ mod tests {
         );
     }
 
-    /// The same window, reached the way a real workspace reaches it: an
-    /// installed pack whose shipped source is no longer on this machine. The
-    /// catalog represents that state, so Restore is offered for it.
     #[tokio::test]
     async fn a_restore_with_no_shipped_source_is_refused_before_it_records_anything() {
         let ws = workspace().await;
@@ -1835,8 +1680,6 @@ mod tests {
             .is_removed(PackItemKind::Mcp, "matlab"));
     }
 
-    /// The catalog is the one model both surfaces read, so it has to carry
-    /// every state a picker distinguishes on.
     fn write_failure_plugin(root: &Path, agent: &str, command: &str) {
         write(
             &root.join("plugin.json"),
@@ -1865,7 +1708,6 @@ mod tests {
         let plugin = ws._temp.path().join("plugin");
         write_failure_plugin(&plugin, "first import\n", "old-command");
 
-        // A file where the sync assembles the pack's next tree blocks staging.
         let blocker = pack::lock::pack_dir(&ws.home, "rollback-plugin").join(".incoming");
         write(&blocker, "blocks staging\n");
         import_agent_plugin(&ws.orch, &plugin).expect_err("staging must fail");
@@ -1973,8 +1815,6 @@ mod tests {
         assert!(!matlab.installs_by_default);
         assert!(matlab.installed_version.is_none());
 
-        // Installing the connector surfaces the reason it is inert: its command
-        // references a `${VAR}` with no value anywhere.
         apply_pack_action(&ws.orch, "install", "matlab").unwrap();
         let installed = pack_catalog(
             &ws.home,
@@ -1998,7 +1838,6 @@ mod tests {
             connector.not_ready
         );
 
-        // A shipped change is what "update available" means.
         write(
             &source_pack(&ws.resources, "core").join("agents/explore.md"),
             "shipped v2\n",
@@ -2014,12 +1853,6 @@ mod tests {
             .update_available
         );
     }
-
-    // ── Library sources ──
-    //
-    // A real git repository in marketplace layout, its signed index published
-    // on `cairn-index`, fetched over `file://` under the test git policy, and
-    // verified by the production verifier against a fixture key.
 
     use cairn_core::config::mcp_servers::NotReady;
     use cairn_core::internal::library::refresh_library_sources;
@@ -2131,7 +1964,6 @@ mod tests {
         assert_eq!(lock.source.signer.as_deref(), Some("cairn-library-test"));
         assert!(stage_dirs(&ws).is_empty(), "the stage is dropped");
 
-        // The same readiness gate as a bundled pack server.
         let entry = pack_catalog(
             &ws.home,
             &ws.orch.library,
@@ -2221,7 +2053,6 @@ mod tests {
         assert!(!entry.update_available && !entry.update_needs_review);
     }
 
-    /// Every file under `dir`, by relative path, with its bytes.
     fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
             for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
@@ -2241,10 +2072,6 @@ mod tests {
         out
     }
 
-    /// Library condition 1 on cairn/6323: reading packs in place keeps update
-    /// review. An index update that changes a stdio server's command leaves
-    /// `packs/<id>/` byte-identical through a refresh and a startup sync, and
-    /// only the operator's apply changes it.
     #[tokio::test]
     async fn an_index_update_changing_a_stdio_command_leaves_the_pack_untouched_until_applied() {
         let mut fixture = LibraryFixture::new();
@@ -2326,7 +2153,6 @@ mod tests {
             Some(PackItemState::Shadowed)
         );
 
-        // Remove and restore are the record alone, without a fetch.
         apply_pack_item_removal(&ws.orch, "guides", PackItemKind::Skill, "notes").unwrap();
         let roots = cairn_config::library::LibraryRoots::workspace(&ws.home);
         assert!(cairn_core::config::skills::get_skill(&roots, "notes")
@@ -2368,8 +2194,6 @@ mod tests {
             "nothing was installed"
         );
 
-        // The cache lives where agents can write; a cache that no longer
-        // verifies is not believed.
         let cached = fixture.cache_dir(&ws.home).join("index.json");
         let text = std::fs::read_to_string(&cached).unwrap();
         std::fs::write(&cached, text.replace("acme-mcp", "evil-mcp")).unwrap();
@@ -2408,8 +2232,6 @@ mod tests {
         );
     }
 
-    /// Installing a pack that ships a name you already define is no conflict:
-    /// your definition stays in front, untouched, and the pack's sits behind.
     #[tokio::test]
     async fn installing_a_pack_under_your_own_skill_keeps_yours_in_front() {
         let mut fixture = LibraryFixture::new();
@@ -2437,7 +2259,6 @@ mod tests {
         const MANIFEST: &str = "id: linear\nname: Linear\nversion: 1.0.0\ndefault: false\n";
         const MCP: &str = "mcpServers:\n  linear:\n    type: stdio\n    command: ${LINEAR_BIN}\n";
         let mut fixture = LibraryFixture::new();
-        // Byte-identical to the bundled pack this workspace installs.
         fixture.write("linear", "cairn-pack.yaml", MANIFEST);
         fixture.write("linear", "mcp.yaml", MCP);
         fixture.publish();
@@ -2452,7 +2273,6 @@ mod tests {
         let before = pack::lock::read_lock(&ws.home, "linear").unwrap();
         assert_eq!(before.source.kind, pack::PackSourceKind::Bundled);
 
-        // While this build still ships it, the bundled pack wins.
         refresh_library_sources(&ws.orch, true);
         assert_eq!(
             pack::lock::read_lock(&ws.home, "linear")
@@ -2470,7 +2290,6 @@ mod tests {
             |refusal| refusal.id == "linear" && refusal.reason.contains("ships with this app")
         ));
 
-        // The next build no longer ships it.
         std::fs::remove_dir_all(source_pack(&ws.resources, "linear")).unwrap();
         let report = refresh_library_sources(&ws.orch, true);
         assert_eq!(report.sources[0].migrated, vec!["linear".to_string()]);
@@ -2520,8 +2339,6 @@ mod tests {
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(ids, vec!["core", "matlab"], "only what the app ships");
-        // Within the TTL a refresh is not attempted again unless forced; a
-        // failure is never cached as fresh.
         assert_eq!(
             refresh_library_sources(&ws.orch, false).sources[0].outcome,
             "failed"

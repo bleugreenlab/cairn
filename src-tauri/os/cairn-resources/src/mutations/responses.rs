@@ -2,8 +2,6 @@ use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 
-/// The roots a response write addresses: the explicit project's selected
-/// source, else the workspace alone.
 async fn scope_roots(o: &Orchestrator, p: Option<&str>) -> Result<LibraryRoots, String> {
     Ok(crate::library_scope::LibraryScope::for_project(o, p)
         .await?
@@ -122,9 +120,6 @@ pub(super) async fn delete(
 ) -> Result<String, String> {
     reject(r, id, p)?;
     let roots = scope_roots(o, p).await?;
-    // An explicit project deletes only the project's own file; otherwise the
-    // definition the id resolves to goes: a local file outright, or a pack's
-    // own response recorded as removed from its pack.
     let layer = p.and(roots.project_origin());
     let changed = cairn_core::config::responses::delete_response(&roots, id, layer.as_ref())?
         .ok_or_else(|| format!("Response not found: {id}"))?;

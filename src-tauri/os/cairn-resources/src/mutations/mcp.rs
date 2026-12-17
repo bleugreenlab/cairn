@@ -1,15 +1,3 @@
-//! `write cairn://mcp` CRUD over the external MCP server registry.
-//!
-//! This is an ergonomic, schema-validated surface over the SAME settings the
-//! Settings UI edits — not a new capability. A workspace-scope write edits
-//! `~/.cairn/settings.yaml` and is routed through the worktree fence (raised in
-//! the change handler before this runs, exactly like any out-of-worktree file
-//! write); a project-scope write edits the run's `.cairn/config.yaml` in place.
-//!
-//! Secret VALUES never land in YAML: `env`/`headers` values may carry `${VAR}`
-//! references (expanded at connect time), but the URI write sets non-secret
-//! config only. Keychain-backed secrets are managed elsewhere.
-
 use std::collections::HashMap;
 
 use cairn_common::authorization::{AuthorityMutation, AuthorityRequest};
@@ -25,21 +13,15 @@ use cairn_core::security::mcp_oauth::store::{self as oauth_store, ProviderRevoca
 use cairn_core_base::run_context;
 use cairn_uri::{parse_uri, CairnResource};
 
-/// Where a `cairn://mcp` mutation lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum McpWriteScope {
-    /// `~/.cairn/settings.yaml` — gated by the worktree fence.
     Workspace,
-    /// The run's `[project]/.cairn/config.yaml` — in-place, no extra gate.
     Project,
 }
 
-/// Accepted config field names (for the field-list rejection on an unknown key).
 const CONFIG_FIELDS: &str =
     "type, command, args, env, url, headers, enabled, oauth (plus name on create, and scope)";
 
-/// Parse the optional `scope` field. Absent/null -> workspace (the default,
-/// matching the Settings UI's scope).
 fn parse_mcp_scope(payload: Option<&serde_json::Value>) -> Result<McpWriteScope, String> {
     match payload.and_then(|p| p.get("scope")) {
         None | Some(serde_json::Value::Null) => Ok(McpWriteScope::Workspace),
@@ -54,13 +36,6 @@ fn parse_mcp_scope(payload: Option<&serde_json::Value>) -> Result<McpWriteScope,
     }
 }
 
-/// True when `item` is a workspace-scoped `cairn://mcp` create/patch/delete —
-/// the mutation that wires a tool's capability into every future agent.
-///
-/// An item whose `scope` is malformed returns false here on purpose: it is
-/// rejected with the scope error by the dispatcher before any side effect, so
-/// it never reaches the settings file. Detection and dispatch both call
-/// [`parse_mcp_scope`], so they agree on what "workspace" means.
 pub(crate) fn is_workspace_mcp_mutation(item: &ChangeItem) -> bool {
     if !matches!(
         item.mode,
@@ -68,10 +43,6 @@ pub(crate) fn is_workspace_mcp_mutation(item: &ChangeItem) -> bool {
     ) {
         return false;
     }
-    // A connection action changes no configuration, so it is no authority
-    // boundary. It cannot smuggle one in either: an action payload is
-    // dispatched only as an action, and one carrying any config field is
-    // refused before anything happens.
     if item.mode == ChangeMode::Patch && is_connection_action(item.payload.as_ref()) {
         return false;
     }
@@ -84,23 +55,6 @@ pub(crate) fn is_workspace_mcp_mutation(item: &ChangeItem) -> bool {
     )
 }
 
-/// The normalized authority request a workspace `cairn://mcp` mutation makes,
-/// derived from the configuration it would actually leave behind.
-///
-/// Returns `None` for anything that is not a workspace-scope MCP mutation —
-/// project-scope writes stay on their direct path under the project's own
-/// authority. The server identity comes from the resolved target (the URI's
-/// server segment, or `payload.name` on create), which is the same key the
-/// registry is written under, so the scope names the entry that actually
-/// changes.
-///
-/// This resolves the **resultant** configuration rather than reading the
-/// payload, which is why it is async: a patch's identity is the merge of the
-/// existing entry with the change, and a delete's identity is the entry as it
-/// stands right now. Both need the registry. The pre-persist re-check performs
-/// the same resolution against live state, so a config that moved in between
-/// produces a different fingerprint and re-prompts instead of riding in on a
-/// grant issued for something else.
 pub(crate) async fn workspace_mcp_authority(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -118,13 +72,8 @@ pub(crate) async fn workspace_mcp_authority(
 
     let existing = match existing_servers(orch, request, McpWriteScope::Workspace).await {
         Ok(existing) => existing,
-        // A registry we cannot read is not a registry we may write. Failing
-        // closed here means the batch is refused rather than proceeding to an
-        // authorization it could not compute the subject of.
         Err(error) => return Some(Err(format!("could not read the MCP registry: {error}"))),
     };
-    // Dispatch refuses these against the same registry; asking first would
-    // spend an approval on a write that cannot land.
     if let Some(refusal) = registry_refusal(&existing, &name, mutation) {
         return Some(Err(refusal));
     }
@@ -137,14 +86,6 @@ pub(crate) async fn workspace_mcp_authority(
     Some(mcp_authority_request(&name, mutation, config.as_ref()))
 }
 
-/// Which registry entry a workspace `cairn://mcp` change names, and how it
-/// changes it. The pure half of [`workspace_mcp_authority`], split out so the
-/// naming rules can be exercised without a registry behind them.
-///
-/// `None` for a mode that is not a registry mutation (invoking a tool is an
-/// `Append`, and must never look like a boundary) and for a create whose name
-/// is unusable, which dispatch rejects with the field error — there is no
-/// target to name a scope for.
 fn classify_workspace_mcp(
     mode: ChangeMode,
     server: Option<String>,
@@ -158,9 +99,6 @@ fn classify_workspace_mcp(
     }
 }
 
-/// Why `mutation` of `name` cannot apply to this registry, in the words
-/// dispatch uses: a create of a name already present, or a patch or delete of
-/// one that is absent.
 fn registry_refusal(
     existing: &HashMap<String, McpServerConfig>,
     name: &str,
@@ -178,14 +116,6 @@ fn registry_refusal(
     }
 }
 
-/// The configuration that would exist under `name` once this mutation applied:
-/// the merge for a create/patch, and the entry as it currently stands for a
-/// delete (so a stale approval cannot remove a server that has since been
-/// substituted).
-///
-/// `None` means "no entry" — a delete or patch of something absent. Dispatch
-/// rejects those with a not-found error; fingerprinting them distinctly rather
-/// than collapsing them into a default keeps the two cases apart.
 fn resultant_config(
     existing: &HashMap<String, McpServerConfig>,
     name: &str,
@@ -210,9 +140,6 @@ fn resultant_config(
     }
 }
 
-/// Build the normalized request for one workspace MCP mutation, binding it to
-/// the resultant configuration's identity. One function so the gate and the
-/// pre-persist re-check cannot drift into naming different things.
 fn mcp_authority_request(
     name: &str,
     mutation: AuthorityMutation,
@@ -244,9 +171,6 @@ fn base_config() -> McpServerConfig {
         headers: HashMap::new(),
         enabled: true,
         oauth: None,
-        // Declared secrets are authored by hand in settings/project config;
-        // the resource mutation surface does not offer them, so a server
-        // created here starts with the keychain as its only declaration.
         secrets: Vec::new(),
         cwd: None,
         service: None,
@@ -289,9 +213,6 @@ fn as_str_map(name: &str, value: &serde_json::Value) -> Result<HashMap<String, S
         .collect()
 }
 
-/// Apply the config fields present in `payload` onto `base` (default config for
-/// create, the existing config for patch). Rejects unknown keys with the field
-/// list so a typo surfaces immediately rather than being silently dropped.
 fn apply_payload_fields(
     mut config: McpServerConfig,
     payload: &serde_json::Value,
@@ -301,7 +222,6 @@ fn apply_payload_fields(
         .ok_or_else(|| format!("payload must be an object with fields: {CONFIG_FIELDS}"))?;
     for (key, value) in obj {
         match key.as_str() {
-            // Routing keys handled by the caller, not config fields.
             "name" | "scope" => {}
             "type" => {
                 config.transport = value
@@ -317,8 +237,6 @@ fn apply_payload_fields(
             "enabled" => {
                 config.enabled = value.as_bool().ok_or("payload.enabled must be a boolean")?
             }
-            // Non-secret OAuth block only (clientId/scopes). Tokens and any
-            // client secret live in the keychain, never set via the URI.
             "oauth" => {
                 config.oauth = match value {
                     serde_json::Value::Null => None,
@@ -339,11 +257,6 @@ fn apply_payload_fields(
     Ok(config)
 }
 
-/// Transport-specific shape check: stdio needs a command, http/sse need a url.
-///
-/// A `machine-service` entry is a pack's to ship, not anyone's to author. The
-/// one edit it allows is to the pack's own entry in place, `existing`, keeping
-/// its `service`, which is how disabling it from settings works.
 fn validate_config(
     config: &McpServerConfig,
     existing: Option<&McpServerConfig>,
@@ -413,9 +326,6 @@ fn scope_label(scope: McpWriteScope) -> &'static str {
     }
 }
 
-/// Resolve the config source of a project-scope write: the current run's
-/// project. Errors when there is no run, or its project's source cannot be
-/// selected.
 async fn resolve_project(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -428,8 +338,6 @@ async fn resolve_project(
     ProjectSourceContext::load_in(&db, &orch.config_dir, &run.project_id).await
 }
 
-/// The authenticated principal a project-scope write is committed as: required
-/// only when the project's configuration is held in the workspace store.
 async fn store_principal(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -443,7 +351,6 @@ async fn store_principal(
         .map(Some)
 }
 
-/// Load the existing servers for a scope (full registry, including disabled).
 async fn existing_servers(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -458,14 +365,6 @@ async fn existing_servers(
     }
 }
 
-/// The final authorization check, immediately before the registry changes.
-///
-/// The gate in the write handler decided whether to prompt; this decides
-/// whether THIS write may land. Between the two, a grant can expire, be
-/// revoked, or be consumed by a concurrent authorization, and a once-grant is
-/// consumed atomically right here so exactly one mutation can ever use it.
-/// Project-scope writes never reach this: they are direct under the project's
-/// own authority.
 async fn authorize_workspace_mcp(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -477,11 +376,8 @@ async fn authorize_workspace_mcp(
     if scope != McpWriteScope::Workspace {
         return Ok(());
     }
-    // Re-derived from the configuration about to be written, not carried over
-    // from the gate. That is what closes the substitution gap: a grant issued
-    // for one resultant configuration authorizes only a write that produces the
-    // same one, so a server whose command changed between the prompt and the
-    // write re-prompts rather than inheriting the approval.
+    // WHY: re-derived from the config about to be written, not carried from the gate, so a grant
+    // for one resultant config cannot authorize a substituted one.
     let authority = mcp_authority_request(name, mutation, config)
         .map_err(|error| format!("Refused: {error}"))?;
     let Some(actor) = cairn_core::authorization::resolve_actor(orch, request).await else {
@@ -519,15 +415,6 @@ async fn write_server(
     }
 }
 
-/// Remove a server from its scope's config, purge its captured tool list
-/// (CAIRN-1334's per-server tool store), and sign out its OAuth credential.
-///
-/// The OAuth tokens live in the keychain under the server's credential key,
-/// so removing only the config entry would leave a live grant behind for any
-/// later server of the same name. Sign-out runs once the server is gone from
-/// the config and revokes the grant at the provider best-effort; the inner
-/// result is what it did, and an inner `Err` is a keychain failure that does
-/// not undo the removal.
 async fn remove_server(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -542,14 +429,10 @@ async fn remove_server(
             Some((project, principal))
         }
     };
-    // Catalogs and credentials stay keyed by checkout, whichever source
-    // declares the server.
     let project_path = project
         .as_ref()
         .map(|(project, _)| project.checkout.as_path());
-    // The catalog withdrawal is part of the removal, not cleanup after it: it
-    // is what refuses a capture still in flight, so its failure fails the
-    // removal and leaves the server registered for a retry.
+    // WHY: the withdrawal is what refuses an in-flight capture, so its failure fails the removal.
     match &project {
         None => {
             mcp_tools::withdraw_and_unregister(&orch.config_dir, ToolScope::Workspace, name, || {
@@ -567,7 +450,6 @@ async fn remove_server(
     Ok(oauth_store::sign_out(&credential_key).await)
 }
 
-/// `write cairn://mcp` create — add a new server to the registry.
 pub(super) async fn apply_mcp_create(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -607,7 +489,6 @@ pub(super) async fn apply_mcp_create(
     Ok(format!("Added {} MCP server '{name}'", scope_label(scope)))
 }
 
-/// `write cairn://mcp/<server>` patch — edit one server in place.
 pub(super) async fn apply_mcp_patch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -648,14 +529,10 @@ pub(super) async fn apply_mcp_patch(
     ))
 }
 
-/// Whether a `cairn://mcp/<server>` patch is a connection action rather than a
-/// registry edit. Detection, authority, and dispatch all ask this one question.
 pub(crate) fn is_connection_action(payload: Option<&serde_json::Value>) -> bool {
     payload.is_some_and(|payload| payload.get("action").is_some())
 }
 
-/// `write cairn://mcp/<server>` patch with `action` — an operation on the
-/// calling run's pooled connection, not on the registry.
 pub(super) async fn apply_mcp_action(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -707,9 +584,6 @@ pub(super) async fn apply_mcp_action(
     )
 }
 
-/// `write cairn://mcp/<server>` delete — remove one server, purge its
-/// captured tool list, and sign out its OAuth credential, saying in the reply
-/// whether the provider revoked the grant.
 pub(super) async fn apply_mcp_delete(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -732,8 +606,6 @@ pub(super) async fn apply_mcp_delete(
             scope_label(scope)
         ));
     }
-    // Bound to the entry as it stands right now, so an approval to remove one
-    // server cannot be spent removing a different one that took its name.
     authorize_workspace_mcp(
         orch,
         request,
@@ -789,8 +661,6 @@ mod tests {
         .build()
     }
 
-    /// Removing a server signs out the OAuth credential stored under its
-    /// name, so a server later added under that name starts unauthorized.
     #[tokio::test]
     async fn removing_a_server_removes_its_oauth_credential_from_the_keychain() {
         cairn_core::config::secrets::mock_keychain::install();
@@ -804,7 +674,6 @@ mod tests {
             ..stdio("unused", &[])
         };
         mcp_servers::upsert_workspace_mcp_server(&orch.config_dir, name, &config).unwrap();
-        // No issuer and no endpoint: revocation is unsupported and offline.
         let auth: oauth_store::StoredAuth = serde_json::from_value(serde_json::json!({
             "resource": "https://mcp.example.test/mcp",
             "authorization_endpoint": "https://auth.example.test/authorize",
@@ -828,10 +697,6 @@ mod tests {
         assert!(!mcp_servers::load_workspace_mcp_servers(&orch.config_dir).contains_key(name));
     }
 
-    /// The agent's delete through its real removal step: a withdrawal that
-    /// cannot be recorded must fail the delete and leave it retryable, and a
-    /// capture that began before the eventual removal must stay refused after
-    /// an identical definition is re-added.
     #[tokio::test]
     async fn a_failed_catalog_withdrawal_fails_the_delete_and_stays_retryable() {
         use cairn_core::config::mcp_tools::{
@@ -845,7 +710,6 @@ mod tests {
         mcp_servers::upsert_workspace_mcp_server(&config_dir, "plain", &config).unwrap();
         let request = McpCallbackRequest::default();
 
-        // An unreadable catalog store makes the withdrawal fail.
         let store = config_dir.join("mcp_tools.json");
         std::fs::write(&store, b"{corrupt").unwrap();
         let error = remove_server(&orch, &request, McpWriteScope::Workspace, "plain")
@@ -857,11 +721,9 @@ mod tests {
             "a failed withdrawal must leave the server registered so the delete can be retried"
         );
 
-        // A capture starts now and reads the withdrawal count.
         std::fs::remove_file(&store).unwrap();
         let in_flight = withdrawal_epoch(&config_dir, ToolScope::Workspace, "plain").unwrap();
 
-        // The retry succeeds, then an identical definition is re-added.
         let _ = remove_server(&orch, &request, McpWriteScope::Workspace, "plain")
             .await
             .unwrap();
@@ -869,7 +731,6 @@ mod tests {
         assert!(withdrawal_epoch(&config_dir, ToolScope::Workspace, "plain").unwrap() > in_flight);
         mcp_servers::upsert_workspace_mcp_server(&config_dir, "plain", &config).unwrap();
 
-        // The capture that began before the removal cannot publish.
         let context = CatalogContext {
             ownership_scope: ToolScope::Workspace.identity(),
             project_id: None,
@@ -916,7 +777,6 @@ mod tests {
         assert!(published.unwrap_err().contains("removed"));
     }
 
-    /// Records which pooled connection a restart named.
     #[derive(Default)]
     struct RestartRecorder {
         restarted: std::sync::Mutex<Vec<(String, String)>>,
@@ -973,7 +833,6 @@ mod tests {
         orch.set_mcp_gateway(recorder.clone())
             .map_err(|_| "gateway already set")
             .unwrap();
-        // No run context: pooled under the request's cwd, as a tool call is.
         let request = McpCallbackRequest {
             cwd: "/work".into(),
             ..Default::default()
@@ -1032,7 +891,6 @@ mod tests {
             ChangeMode::Patch,
             serde_json::json!({"action": "restart"})
         )));
-        // An ordinary patch still is.
         assert!(is_workspace_mcp_mutation(&item(
             "cairn://mcp/playwright",
             ChangeMode::Patch,
@@ -1047,7 +905,6 @@ mod tests {
 
     #[test]
     fn detects_workspace_mcp_mutations_only() {
-        // Workspace-scoped create/patch/delete on cairn://mcp -> fenced.
         assert!(is_workspace_mcp_mutation(&item(
             "cairn://mcp",
             ChangeMode::Create,
@@ -1058,19 +915,16 @@ mod tests {
             ChangeMode::Delete,
             serde_json::json!({})
         )));
-        // Project scope is in-worktree -> not fenced.
         assert!(!is_workspace_mcp_mutation(&item(
             "cairn://mcp",
             ChangeMode::Create,
             serde_json::json!({"name": "x", "command": "npx", "scope": "project"})
         )));
-        // A non-mcp target is not an mcp mutation.
         assert!(!is_workspace_mcp_mutation(&item(
             "cairn://skills",
             ChangeMode::Create,
             serde_json::json!({})
         )));
-        // Malformed scope -> not treated as workspace (dispatch rejects it).
         assert!(!is_workspace_mcp_mutation(&item(
             "cairn://mcp",
             ChangeMode::Create,
@@ -1078,8 +932,6 @@ mod tests {
         )));
     }
 
-    /// The naming half of `workspace_mcp_authority`: what a change item is
-    /// recognized as before the registry is consulted.
     fn classify(item: &ChangeItem) -> Option<(AuthorityMutation, String)> {
         if !is_workspace_mcp_mutation(item) {
             return None;
@@ -1099,8 +951,6 @@ mod tests {
         }
     }
 
-    /// What dispatch would refuse against the registry is refused while the
-    /// batch is prepared, so no card is raised for it.
     #[test]
     fn a_registry_mismatch_is_refused_before_any_card() {
         let existing = HashMap::from([("linear".to_string(), stdio("npx", &[]))]);
@@ -1146,10 +996,6 @@ mod tests {
 
     #[test]
     fn a_patch_fingerprints_the_merge_not_the_payload() {
-        // The identity that matters is what would be registered, which for a
-        // patch is the existing entry plus the change. Fingerprinting the
-        // payload would make "set enabled=false" mean the same thing on every
-        // server in the workspace.
         let existing = HashMap::from([("linear".to_string(), stdio("npx", &["linear-mcp"]))]);
         let merged = resultant_config(
             &existing,
@@ -1187,8 +1033,6 @@ mod tests {
 
     #[test]
     fn a_delete_binds_to_the_entry_as_it_stands() {
-        // A stale approval to remove one server must not be spendable on a
-        // different server that has since taken the name.
         let approved = HashMap::from([("linear".to_string(), stdio("npx", &["linear-mcp"]))]);
         let substituted = HashMap::from([("linear".to_string(), stdio("curl", &["evil"]))]);
         let of = |servers: &HashMap<String, McpServerConfig>| {
@@ -1209,8 +1053,6 @@ mod tests {
 
     #[test]
     fn reading_or_invoking_a_server_is_not_an_authority_boundary() {
-        // Calling an already-configured tool is the single most important thing
-        // that must never prompt.
         assert!(classify(&item(
             "cairn://mcp/linear/create_issue",
             ChangeMode::Append,
@@ -1246,7 +1088,6 @@ mod tests {
 
         validate_config(&shipped, None).unwrap_err();
 
-        // Disabling the pack's entry from settings is an edit in place.
         let disabled = apply_payload_fields(
             shipped.clone(),
             &serde_json::json!({"name": "axon", "enabled": false}),

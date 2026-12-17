@@ -1,11 +1,3 @@
-//! Browser resource mutations.
-//!
-//! Each arm resolves the resource to its scope, applies the durable row
-//! mutation, and pushes a plain-data [`BrowserCommand`] over the orchestrator's
-//! channel so the app-side drain task drives the live native webview. On hosts
-//! without a webview layer (headless/server) the channel is `None` and only the
-//! row mutation applies.
-
 use std::time::Duration;
 
 use cairn_uri::CairnResource;
@@ -20,35 +12,22 @@ use cairn_core_base::browsers::{
     BrowserCommand, JobBrowser,
 };
 
-/// Default page-side budget for a `waitFor` poll when the caller omits one.
 const DEFAULT_WAIT_FOR_MS: u64 = 5000;
 
-/// Default budget for `waitForNavigation`/`waitForLoad` when the caller omits one.
 const DEFAULT_WAIT_NAV_MS: u64 = 10_000;
 
-/// How long the host watches for a navigation after a click (or submit-typing)
-/// before reporting "no navigation occurred". A heuristic window: long enough
-/// for a real navigation to start, short enough not to stall a no-op click.
+// WHY: long enough for a real navigation to start, short enough not to stall a no-op click.
 const NAV_CONFIRM_WINDOW: Duration = Duration::from_millis(1200);
 
-/// Parsed interaction arguments for a browser patch action. Bundled so the
-/// dispatch layer passes one value and `apply_browser_patch` stays under the
-/// argument-count lint.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct BrowserInteractionArgs {
     pub selector: Option<String>,
     pub text: Option<String>,
-    /// Element handle (ref e1..eN) from the last ?interactive read; a third
-    /// locator for click/type/scroll, resolved via the durable anchor.
     pub handle: Option<String>,
-    /// Destination locators for `drag`. The `to` prefix reuses the source
-    /// locator shapes verbatim, so neither end has a locator kind to guess.
     pub to_selector: Option<String>,
     pub to_text: Option<String>,
     pub to_handle: Option<String>,
-    /// Drag event family: `auto` (default), `pointer`, or `html5`.
     pub mode: Option<String>,
-    /// Interpolated move count and inter-move pause for `drag`.
     pub steps: Option<u32>,
     pub delay_ms: Option<u64>,
     pub value: Option<String>,
@@ -59,14 +38,11 @@ pub(crate) struct BrowserInteractionArgs {
     pub kinds: Option<Vec<String>>,
 }
 
-/// Default interpolated move count for `drag`, mirrored from the content script
-/// so the host's await budget covers the pacing the page will actually apply.
+// WHY: mirrors the content script default, so the host await budget covers the page pacing.
 const DEFAULT_DRAG_STEPS: u32 = 10;
 
-/// Default pause between interpolated moves (about one animation frame).
 const DEFAULT_DRAG_DELAY_MS: u64 = 16;
 
-/// Human name for one end of an interaction, for the result message.
 fn locator_label(
     handle: &Option<String>,
     selector: &Option<String>,
@@ -96,10 +72,6 @@ fn send_command(orch: &Orchestrator, command: BrowserCommand) {
     }
 }
 
-/// Zero-ceremony create/navigate: ensure an open browser row for the resource
-/// (idempotent, self-healing across restart) and drive the live webview to the
-/// effective url. Routed from BOTH `mode=create` and `mode=patch` with a url, so
-/// neither ever errors on an existing slug.
 pub(super) async fn apply_browser_ensure(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -111,10 +83,6 @@ pub(super) async fn apply_browser_ensure(
         ensure_open_browser(&orch.db.local, scope, &slug, url.clone(), now).await?;
     orch.browser_network
         .activate(&browser.id, &browser.webview_label);
-    // Open is create-or-rehydrate-or-reuse host-side: it recreates a webview a
-    // restart wiped (loading the stored url) and no-ops a live one. The follow-up
-    // Navigate drives a live webview to the requested url (a harmless reload on a
-    // freshly recreated one); both branches converge on the right page.
     send_command(
         orch,
         BrowserCommand::Open {
@@ -141,9 +109,6 @@ pub(super) async fn apply_browser_ensure(
     })
 }
 
-/// Drive a browser history/interaction action. Ensures the row is open and the
-/// live webview exists (rehydrating one a restart wiped) before driving it, so
-/// interactions work after a restart with zero ceremony too.
 pub(crate) async fn apply_browser_action(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -163,8 +128,6 @@ pub(crate) async fn apply_browser_action(
             url: browser.url.clone(),
         },
     );
-    // History actions are fire-and-forget host-native; interaction actions
-    // round-trip through the injected content script for a real result.
     match action.as_str() {
         "back" => {
             send_command(orch, BrowserCommand::Back { id: browser.id.clone() });
@@ -175,8 +138,6 @@ pub(crate) async fn apply_browser_action(
             Ok(format!("Browser '{slug}': forward"))
         }
         "reload" => {
-            // Carry the stored page so the host reloads the navigated url rather
-            // than whatever the live webview drifted to (e.g. the app shell `/`).
             send_command(
                 orch,
                 BrowserCommand::Reload {
@@ -189,7 +150,6 @@ pub(crate) async fn apply_browser_action(
         "click" | "type" | "select" | "drag" | "scroll" | "waitFor" => {
             run_browser_interaction(orch, &browser, &slug, &action, args).await
         }
-        // Host-observed waits: no content-script op, just await the nav channel.
         "waitForNavigation" => wait_for_navigation(orch, &browser, &slug, args, false).await,
         "waitForLoad" => wait_for_navigation(orch, &browser, &slug, args, true).await,
         "clearData" => {
@@ -208,10 +168,6 @@ pub(crate) async fn apply_browser_action(
     }
 }
 
-/// Translate an interaction action + args into a typed [`BridgeRequest`] and the
-/// host-side await budget. Pure (no orchestrator) so the arg validation is unit
-/// testable. The `waitFor` budget exceeds the page's own timeout so the host
-/// awaiter outlives the poll rather than reporting a false bridge timeout.
 fn build_interaction_request(
     action: &str,
     args: BrowserInteractionArgs,
@@ -285,8 +241,6 @@ fn build_interaction_request(
                     ));
                 }
             }
-            // A paced drag must not be cut off by its own pacing: the budget
-            // covers the page-side movement time on top of the bridge timeout.
             let steps = args.steps.unwrap_or(DEFAULT_DRAG_STEPS).clamp(1, 60);
             let delay_ms = args.delay_ms.unwrap_or(DEFAULT_DRAG_DELAY_MS).min(200);
             let budget = BRIDGE_TIMEOUT
@@ -359,14 +313,10 @@ async fn run_browser_interaction(
     action: &str,
     args: BrowserInteractionArgs,
 ) -> Result<String, String> {
-    // A click, or typing that submits, can trigger a navigation. Subscribe to
-    // the nav channel BEFORE the bridge round-trip so a fast navigation cannot
-    // race the awaiter; after the interaction lands we confirm (or deny) it.
+    // WHY: subscribe before the bridge round-trip so a fast navigation cannot race the awaiter.
     let expects_nav = action == "click" || (action == "type" && args.submit == Some(true));
     let mut nav_rx = expects_nav.then(|| orch.browser_nav_events.subscribe());
 
-    // Name both ends before the args are consumed, so a drag result can say what
-    // it moved where rather than just that something happened.
     let drag_ends = (action == "drag").then(|| {
         (
             locator_label(&args.handle, &args.selector, &args.text),
@@ -389,9 +339,6 @@ async fn run_browser_interaction(
             "drag" => {
                 let (from, to) = drag_ends.unwrap_or_default();
                 let mode = response.mode.as_deref().unwrap_or("pointer");
-                // `accepted` is the HTML5 signal that a drop handler took the
-                // payload. Reporting a rejected drop turns a silent no-op into a
-                // diagnosis, the same reason "no navigation occurred" exists.
                 let outcome = match response.accepted {
                     Some(true) => "drop accepted".to_string(),
                     Some(false) => {
@@ -427,12 +374,6 @@ async fn run_browser_interaction(
     }
 }
 
-/// Host-observed navigation wait. Subscribes to the orchestrator's nav channel
-/// and awaits the next navigation for this browser up to the caller's
-/// `timeoutMs` (default [`DEFAULT_WAIT_NAV_MS`]). `require_finished` scopes
-/// `waitForLoad` to a completed page load; `waitForNavigation` resolves on the
-/// first navigation start or finish. A clean timeout is a normal result, not an
-/// error — "the page didn't navigate" is a valid answer.
 async fn wait_for_navigation(
     orch: &Orchestrator,
     browser: &JobBrowser,
@@ -461,9 +402,6 @@ pub(super) async fn apply_browser_delete(
     orch: &Orchestrator,
     resource: &CairnResource,
 ) -> Result<String, String> {
-    // Focus-follow the bare/default form here too, so closing `cairn:~/browser`
-    // targets the same tab a bare read/action resolves to rather than a literal
-    // `default` row.
     let (scope, slug) = resolve_browser_target(&orch.db.local, resource).await?;
     let browser = find_browser_by_scope_and_slug(&orch.db.local, scope, &slug)
         .await?
@@ -557,8 +495,6 @@ mod tests {
 
     #[test]
     fn drag_budget_covers_its_own_pacing() {
-        // A paced drag must not be cut off by the pacing it asked for: the
-        // budget adds the page-side movement time to the bridge timeout.
         let (_, budget) = build_interaction_request(
             "drag",
             BrowserInteractionArgs {
@@ -574,7 +510,6 @@ mod tests {
             budget,
             BRIDGE_TIMEOUT + Duration::from_millis(2000) + Duration::from_secs(1)
         );
-        // Out-of-range pacing is clamped to what the page will actually apply.
         let (_, clamped) = build_interaction_request(
             "drag",
             BrowserInteractionArgs {
@@ -672,9 +607,6 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    /// Build an orchestrator wired to a real browser command channel so tests can
-    /// drain the `BrowserCommand`s the mutations emit. (The render-side harness
-    /// uses `tx == None`; here we need to observe the commands.)
     async fn orch_with_tx() -> (
         Orchestrator,
         UnboundedReceiver<BrowserCommand>,
@@ -740,7 +672,6 @@ mod tests {
             "create emits exactly one Open (the dead-webview rehydrate signal), got {cmds:?}"
         );
 
-        // A second ensure reuses the row (no error) and, with a url, navigates.
         apply_browser_ensure(&orch, &resource, Some("https://example.com".into()))
             .await
             .unwrap();
@@ -781,18 +712,9 @@ mod tests {
         );
     }
 
-    /// The advertised browser action vocabulary (cairn-common's `BROWSER_ACTIONS`,
-    /// surfaced in the structured affordance) must match the set
-    /// `apply_browser_action` actually handles — every advertised verb is
-    /// recognized, and an unadvertised verb is rejected. Pins the affordance so it
-    /// can't drift back to under-advertising the interaction actions.
     #[tokio::test]
     async fn advertised_actions_match_handled_set() {
         let (orch, mut rx, _dir) = orch_with_tx().await;
-        // clearData accepts empty args, so (unlike the interaction verbs) it
-        // round-trips to the host instead of failing fast at validation. Drain
-        // the command channel and auto-reply to its ClearData so the await
-        // resolves promptly rather than waiting out the full bridge timeout.
         let replies = orch.browser_bridge_responses.clone();
         cairn_common::task::spawn(async move {
             while let Some(command) = rx.recv().await {
@@ -802,11 +724,6 @@ mod tests {
             }
         });
         for action in cairn_common::contract::BROWSER_ACTIONS {
-            // Default (empty) args make interaction verbs fail fast at argument
-            // validation, before any bridge round-trip — a recognized verb never
-            // returns the "unknown browser action" error. The host-observed wait
-            // verbs have no fail-fast validation, so give them a tiny timeout to
-            // resolve the no-navigation case promptly instead of blocking.
             let args = if action.starts_with("waitForNav") || *action == "waitForLoad" {
                 BrowserInteractionArgs {
                     timeout_ms: Some(20),
@@ -841,14 +758,11 @@ mod tests {
     async fn reload_carries_the_stored_url_so_it_never_drifts_to_root() {
         let (orch, mut rx, _dir) = orch_with_tx().await;
         let resource = default_browser();
-        // Navigate the tab to a real page so the row stores that url.
         apply_browser_ensure(&orch, &resource, Some("https://example.com/login".into()))
             .await
             .unwrap();
         drain(&mut rx);
 
-        // A reload must carry the stored page, not an empty url that would let the
-        // live webview reload wherever it drifted (e.g. the app shell `/`).
         apply_browser_action(
             &orch,
             &resource,
@@ -881,7 +795,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // No nav published: a clean timeout is a normal Ok result, not an error.
         wait_for_navigation(
             &orch,
             &browser,
@@ -923,7 +836,6 @@ mod tests {
             )
             .await
         });
-        // Let the waiter subscribe before publishing so the event isn't missed.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _ = tx.send(BrowserNavEvent {
             browser_id: id,

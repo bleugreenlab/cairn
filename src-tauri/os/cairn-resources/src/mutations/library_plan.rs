@@ -1,4 +1,3 @@
-//! Plan library edits without reading or writing the project checkout.
 mod definitions;
 use cairn_config::library::{LibraryKind, LibraryKindLayout};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -217,8 +216,6 @@ pub(crate) async fn plan(
     for (index, kind, project, id) in addressed {
         for earlier in &changes[preceding..index] {
             if !context.is_workspace() && earlier.target.starts_with("file:") {
-                // Failed edits leave the view unchanged; the normal interpreter
-                // reports them at their original position during publication.
                 if cairn_mcp::handlers::write::advance_file_planning_bytes(
                     &request.cwd,
                     &mut bytes,
@@ -524,8 +521,6 @@ async fn plan_other(
     Ok(vec![edit(path, old.map(String::as_str), content)])
 }
 
-/// A direct resource dispatch cannot publish a logical project write. Refuse
-/// before persistence, including callers that bypass the engine's write handler.
 pub(super) async fn refuse_direct(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -703,8 +698,6 @@ fn file_carrier(effects: &[ResourceFileMutation]) -> ChangeItem {
     let mut patch = String::from("*** Begin Patch\n");
     for effect in effects {
         if effect.after.is_some() {
-            // This internal carrier enumerates authority and snapshot paths.
-            // Typed effects carry the actual bytes, including binary content.
             patch.push_str(&format!("*** Add File: {}\n+\n", effect.path));
         } else {
             patch.push_str(&format!("*** Delete File: {}\n", effect.path));

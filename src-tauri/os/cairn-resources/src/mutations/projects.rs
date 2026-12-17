@@ -1,14 +1,3 @@
-//! `write` over project lifecycle and project settings.
-//!
-//! - `cairn://projects` create registers a new project from a local git repo.
-//! - `cairn://p/PROJECT` patch renames, hides/unhides, or attaches a remote.
-//! - `cairn://p/PROJECT/settings` patch routes each field to its store:
-//!   the checkout's `.cairn/config.yaml` (setup/terminal commands, worktree
-//!   populate, default branch, references), the projects DB row (default branch,
-//!   name, hidden), and the per-project identity overrides store. Workspace
-//!   checks publish through the selected config store; InTree checks require a
-//!   committed tree edit: see [`checks_settings_refusal`].
-
 use cairn_core::internal::resource_support::values::ProjectCrossing;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -33,7 +22,6 @@ use cairn_core_base::services::RealClock;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_uri::{parse_uri, CairnResource};
 
-/// The declaration a `checks` refusal tells the caller to commit.
 const CHECKS_CONFIG_EXAMPLE: &str = "checks:
   typecheck:
     command: bunx tsc --noEmit
@@ -44,7 +32,6 @@ const CHECKS_CONFIG_EXAMPLE: &str = "checks:
     when: review
 ";
 
-/// Check keys the refusal names beyond its example.
 const CHECK_OPTIONAL_KEYS: &[&str] = &[
     "fullCommand",
     "impact",
@@ -54,13 +41,6 @@ const CHECK_OPTIONAL_KEYS: &[&str] = &[
     "timeout",
 ];
 
-/// The refusal for a project-settings patch carrying `checks`.
-///
-/// For InTree projects every cadence reads check declarations
-/// from the tree of the commit it evaluates. A settings patch can only edit the
-/// operator checkout's uncommitted `.cairn/config.yaml`, which no branch or
-/// merge carries, so accepting it would report success for a declaration that
-/// never takes effect.
 pub(crate) fn checks_settings_refusal(
     payload: Option<&Value>,
     source: &cairn_config::project_source::ProjectConfigSource<'_>,
@@ -141,9 +121,6 @@ fn string_array(value: &Value, key: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// The non-empty `repoPath` a `cairn://projects` create would init/git outside
-/// the worktree, if any. An empty/absent path means a pure DB insert (no fs
-/// write), so no fence crossing.
 fn project_create_repo_path(payload: Option<&Value>) -> Option<PathBuf> {
     payload
         .and_then(|p| first_value(p, &["repoPath", "repo_path"]))
@@ -153,7 +130,6 @@ fn project_create_repo_path(payload: Option<&Value>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The destination of a `cairn://p/PROJECT` patch with `action: "export"`.
 fn project_export_path(payload: Option<&Value>) -> Option<PathBuf> {
     let payload = payload?;
     if opt_trimmed(payload, &["action"]).as_deref() != Some("export") {
@@ -162,8 +138,6 @@ fn project_export_path(payload: Option<&Value>) -> Option<PathBuf> {
     opt_trimmed(payload, &["path"]).map(PathBuf::from)
 }
 
-/// True when a `cairn://p/PROJECT` patch carries a non-empty `remoteUrl` — the
-/// only project-patch field that runs git on the repo (rename/hide are pure DB).
 fn project_patch_has_remote(payload: Option<&Value>) -> bool {
     payload
         .and_then(|p| first_value(p, &["remoteUrl", "remote_url"]))
@@ -173,11 +147,6 @@ fn project_patch_has_remote(payload: Option<&Value>) -> bool {
         .unwrap_or(false)
 }
 
-/// If `item` is a project write that creates/inits or runs git on a repo outside
-/// the worktree, or exports the project to a local directory, return that path
-/// so the change handler can gate it through the same worktree fence as
-/// workspace settings/MCP writes. Pure-DB writes (rename/hide, or a create with
-/// an empty repoPath) return `None`.
 pub(crate) async fn project_write_crossing_path(
     orch: &Orchestrator,
     item: &ChangeItem,
@@ -211,13 +180,6 @@ pub(crate) async fn project_write_crossing_path(
     }
 }
 
-/// Resolve a project by key to `(owning_db, id, repo_path, default_branch)`.
-///
-/// Routes through `for_project(key)` so a team-only project (whose `projects` row
-/// lives only in its team replica) resolves to and is read from that replica; a
-/// local project resolves to the private database (a strict no-op). The returned
-/// handle is the one every project-patch seam must mutate, so a routed patch lands
-/// in the same database the row was read from.
 pub(super) async fn resolve_project(
     orch: &Orchestrator,
     project_key: &str,
@@ -246,11 +208,7 @@ pub(super) async fn resolve_project(
         .ok_or_else(|| format!("Project '{project_key}' not found"))
 }
 
-/// A create's explicit default must agree with the repository's declared one:
-/// the config's `defaultBranch` is the effective default, and the row mirrors it
-/// from creation. Refused before the route, the row, or any file is written.
 fn refuse_default_contradicting_config(repo_path: &Path, requested: &str) -> Result<(), String> {
-    // Only InTree creation consults checkout declarations.
     let effective =
         cairn_core::projects::crud::in_tree_creation_default(repo_path, Some(requested));
     if effective == requested {
@@ -313,7 +271,6 @@ pub(super) async fn apply_projects_create(
     } else {
         None
     };
-    // Resolved after the dry-run return, so a dry run never touches the network.
     let upstream =
         cairn_core::projects::inspection::resolve_upstream(PathBuf::from(&repo_path)).await;
     let input = CreateProject {
@@ -356,15 +313,12 @@ pub(super) async fn apply_projects_create(
         }
     };
     if project.is_err() {
-        // A failed creation can have deleted a project visible to other writers.
         if let Err(error) = cairn_core::execution::queue::settle(orch).await {
             log::warn!("Queue settlement after project creation rollback failed: {error}");
         }
     }
     let project = project.map_err(|error| error.to_string())?;
 
-    // The project was created by this call, so no job can reference its
-    // default yet and no installer can be reading it.
     if let Some(branch) = default_branch {
         cairn_core_base::projects::crud::seed_default_branch_db(
             &orch.db.local,
@@ -589,7 +543,6 @@ pub(super) async fn apply_project_patch(
     Ok(format!("{verb} project {project_key}: {}", ops.join(", ")))
 }
 
-/// A project patch that performs an action rather than setting fields.
 async fn apply_project_action(
     orch: &Orchestrator,
     project_key: &str,
@@ -623,10 +576,7 @@ async fn apply_project_action(
     if dry_run {
         return cairn_core_base::projects::export::plan_summary(project_key, &destination).await;
     }
-    // Detached so the export runs to its manifest even if the request that
-    // started it is dropped: an export of a large project outlives a socket
-    // more often than not, and a half-written archive with no manifest is
-    // exactly what this guards against.
+    // WHY: detached so an export outlives a dropped request rather than leaving no manifest.
     let key = project_key.to_string();
     let task = cairn_common::task::spawn(cairn_core_base::projects::export::export_project(
         orch.db.local.clone(),
@@ -1237,9 +1187,7 @@ async fn apply_workspace_settings_patch(
     ))
 }
 
-/// `held_store` is the store guard the calling write batch already holds. A
-/// `defaultBranch` change on that store runs under it; the guard is not
-/// reentrant, so acquiring it again would wait on the batch itself.
+// WHY: the store guard is not reentrant; a defaultBranch change runs under `held_store`.
 pub(super) async fn apply_project_settings_patch(
     orch: &Orchestrator,
     project_key: &str,
@@ -1505,8 +1453,6 @@ mod tests {
                 .unwrap(),
             principal
         );
-        // Only the operator adds a project, so an agent's create is refused
-        // at the door; the operator's own creation carries on below.
         let refused = super::super::dispatch::dispatch_resource_change(
             orch,
             &request,
@@ -1603,8 +1549,6 @@ mod tests {
         );
     }
 
-    /// Creating through the resource from a fork folder records its upstream;
-    /// a dry run of the same create asks GitHub nothing.
     #[tokio::test]
     async fn resource_creation_detects_a_fork_and_a_dry_run_looks_nothing_up() {
         use cairn_core::projects::default_branch::testing::git;
@@ -1744,7 +1688,6 @@ mod tests {
             .unwrap();
         let snapshot = store.snapshot().unwrap();
         assert_ne!(snapshot.sha(), before);
-        // A stale no-op follows the current publication without overwriting it.
         cairn_core::projects::default_branch::write_workspace_settings_document(
             orch,
             &orch.db.local,
@@ -2046,7 +1989,6 @@ mod tests {
             checks_settings_refusal(Some(&json!({"setupCommands": ["bun install"]})), &source),
             None
         );
-        // An empty map once meant "clear all"; it is just as unreachable.
         for checks in [json!({}), json!({"typecheck": {"command": "bunx tsc"}})] {
             checks_settings_refusal(Some(&json!({ "checks": checks })), &source).unwrap();
         }
@@ -2059,13 +2001,11 @@ mod tests {
             project_create_repo_path(Some(&with_path)),
             Some(PathBuf::from("/abs/repo"))
         );
-        // snake_case alias is accepted.
         let snake = json!({"repo_path": "/abs/repo2"});
         assert_eq!(
             project_create_repo_path(Some(&snake)),
             Some(PathBuf::from("/abs/repo2"))
         );
-        // Empty or absent path -> pure DB insert, no fence crossing.
         assert_eq!(
             project_create_repo_path(Some(&json!({"key": "DEMO", "repoPath": "  "}))),
             None
@@ -2084,13 +2024,11 @@ mod tests {
             project_export_path(Some(&export)),
             Some(PathBuf::from("/tmp/rs-export"))
         );
-        // A path on any other patch is not a destination.
         assert_eq!(project_export_path(Some(&json!({"path": "/tmp/x"}))), None);
         assert_eq!(
             project_export_path(Some(&json!({"action": "prune", "path": "/tmp/x"}))),
             None
         );
-        // An export with no path crosses nothing; the action itself rejects it.
         assert_eq!(
             project_export_path(Some(&json!({"action": "export"}))),
             None
@@ -2253,7 +2191,6 @@ mod tests {
         assert!(project_patch_has_remote(Some(&json!({
             "remoteUrl": "git@github.com:o/r.git"
         }))));
-        // rename/hide are pure DB -> no git, no fence.
         assert!(!project_patch_has_remote(Some(&json!({"name": "Renamed"}))));
         assert!(!project_patch_has_remote(Some(&json!({"hidden": true}))));
         assert!(!project_patch_has_remote(Some(&json!({"remoteUrl": "  "}))));
