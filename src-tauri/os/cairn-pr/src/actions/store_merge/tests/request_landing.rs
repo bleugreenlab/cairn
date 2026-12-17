@@ -1,9 +1,3 @@
-//! An operator request's commit, end to end on a store backed by a remote:
-//! sealed on `request/<attempt>` at the default branch's tip, landed through
-//! `exact_landing_source` with no job or merge request, discarded and sealed
-//! again when the tip moved, retired once landed, and recovered from the
-//! journal by its subject alone.
-
 use super::*;
 use crate::actions::default_landing::{land_request_commit, RequestCheckout, RequestLandingError};
 use crate::actions::landing_record::{
@@ -15,15 +9,10 @@ use cairn_core::internal::orchestrator::landing::request_branch::{
 
 const PROJECT: &str = "proj-1";
 
-/// The fixture with a real git client: a request landing reads and repairs
-/// the project checkout, and releases its pin, through it.
 async fn real_git_fixture(bin: &str) -> MergeFixture {
     setup_clean_merge_with_git(bin, cairn_core_base::services::RealGitClient).await
 }
 
-/// The command's result as an executor cell hands it back: a commit on `base`
-/// in the project repository changing `files`, and the routed request it
-/// answers. Built through a side index, never the working tree.
 fn request_delta(
     fx: &MergeFixture,
     request_id: &str,
@@ -95,7 +84,6 @@ fn request_delta(
         waiting_since_unix_ms: 0,
         timeout_ms: 1_000,
         mutation_policy: cairn_common::executor_protocol::MutationPolicy::AllowDelta,
-        // An operator act: no job parked it.
         requesting_job_id: None,
         affinity_key: None,
         executor: None,
@@ -166,9 +154,6 @@ async fn count(fx: &MergeFixture, sql: &str, value: &str) -> i64 {
         .unwrap_or_default()
 }
 
-/// The whole path: seal at the tip, refuse to land once the tip moved, discard
-/// and seal again, land exactly the sealed commit, run the default branch's
-/// follow-ups, and retire the branch. Nothing writes a job or merge request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_tip_moves() {
@@ -183,7 +168,6 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         count(&fx, "SELECT COUNT(*) FROM jobs WHERE ?1 = ?1", "").await,
     );
 
-    // An empty delta, and one outside `admits`, seal nothing.
     let empty = seal(
         &fx,
         "req-empty",
@@ -206,7 +190,6 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
     assert!(outside.contains("other.rs"), "{outside}");
     assert_eq!(bookmark(&branch), None, "a refused seal keeps no branch");
 
-    // Sealed at the tip: one managed commit whose only parent is the tip.
     let tip = bookmark("main").unwrap();
     let first = seal(
         &fx,
@@ -235,7 +218,6 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         ),
         cairn_vcs::MANAGED_IDENTITY_NAME
     );
-    // Preparation never advances it.
     let refused = cairn_core::internal::orchestrator::base_advance::preparation::prepare_branch(
         &fx.orch,
         cairn_core::internal::orchestrator::base_advance::preparation::PreparationRequest::new(
@@ -249,8 +231,6 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
     .unwrap_err();
     assert_eq!(refused.kind(), "request branch", "{refused}");
 
-    // Origin's main moves before the landing: nothing lands, and the refusal
-    // is BaseMoved, not a retried landing.
     let moved = push_main_outside_cairn(&fx, "outside.rs");
     let base_moved = land_request_commit(
         &fx.orch,
@@ -269,7 +249,6 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), moved);
     assert_eq!(bookmark("main").as_deref(), Some(moved.as_str()));
 
-    // Discarded only as this attempt's own sealed commit.
     let foreign = cairn_core_base::jj::discard_unlanded_bookmark_expecting(
         &fx.store,
         &fx.ctx.source_branch,
@@ -288,7 +267,6 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         None
     );
 
-    // Sealed again on the new tip, it lands as exactly that commit.
     let second = seal(
         &fx,
         "req-2",
@@ -323,8 +301,6 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         "the default branch's follow-ups ran for the request landing"
     );
 
-    // Every row the attempt journaled names no merge request and carries its
-    // subject; its publication intent still begins with `publication`.
     let rows = count(
         &fx,
         "SELECT COUNT(*) FROM merge_attempt_events WHERE job_id = ?1",
@@ -367,16 +343,12 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
     );
     assert!(!cairn_core::merge_requests::context::resolution_probe::asked_about(attempt));
 
-    // Retired once landed.
     retire_request_branch(&fx.orch, PROJECT, &branch, "main", &landed.landed_commit)
         .await
         .expect("the landed request branch retires");
     assert_eq!(bookmark(&branch), None);
 }
 
-/// A request publication whose outcome was never journaled is found by
-/// landing recovery with no merge request on its row, and settles from the
-/// publication evidence alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_unknown_request_publication_settles_through_the_request_arm() {
@@ -394,8 +366,6 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
     )
     .await
     .unwrap();
-    // The landing installed itself in the store and then the process ended
-    // before it journaled the outcome.
     fx.jj
         .run(
             &fx.store,
@@ -472,9 +442,6 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
     assert!(!cairn_core::merge_requests::context::resolution_probe::asked_about(attempt));
 }
 
-/// A request row whose `job_id` matches no job is excluded by subject from the
-/// approval reconciliation, never resolved as a job's merge request by either
-/// recovery pass, and kept by retention, which deletes nothing it owns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_ownerless_request_row_never_reaches_a_job_lookup_and_is_kept() {
@@ -491,8 +458,6 @@ async fn an_ownerless_request_row_never_reaches_a_job_lookup_and_is_kept() {
         source_ref: "request/att-spike-c-orphan",
         policy_json: "{}",
     };
-    // The shape that once reached the approval reconcile: latest event
-    // `executing`, no publication intent.
     crate::actions::merge::journal_merge_attempt_event(
         &db,
         &journal,
@@ -522,8 +487,6 @@ async fn an_ownerless_request_row_never_reaches_a_job_lookup_and_is_kept() {
         "no recovery pass resolved the attempt id as a job's merge request"
     );
 
-    // Retention: the table's rows are owned, not evicted, and an evictor pass
-    // leaves the row with no merge request in place.
     let rule = cairn_db::storage::retention::retention_for("merge_attempt_events").unwrap();
     assert_eq!(rule.rule.kind(), "owned");
     let mut state = cairn_db::storage::retention::EvictorState::default();
@@ -545,8 +508,6 @@ async fn an_ownerless_request_row_never_reaches_a_job_lookup_and_is_kept() {
         "the row outlives every eviction rule"
     );
 }
-
-// ── A declared `lands` act, through its consumer ──────────────────────────────────────────────────────
 
 mod declared_lands {
     use super::*;
@@ -589,7 +550,6 @@ mod declared_lands {
         fx
     }
 
-    /// The act a filing of `bump <asked>` freezes at the store's tip now.
     fn frozen(fx: &MergeFixture, asked: &str) -> FencedCommandAct {
         let tip = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
         let (settings, _) =
@@ -625,19 +585,12 @@ mod declared_lands {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Command {
-        /// Writes the resolved version, and main moves while the first run
-        /// is still running.
         RacesMain,
-        /// Writes the resolved version.
         Clean,
-        /// Writes the resolved version and exits 1.
         ExitsOne,
-        /// Exits 0 having written a version the card never showed.
         WritesAnother,
     }
 
-    /// The accepted command as the cell would run it: its tracked writes come
-    /// back as a delta on the base it ran at.
     struct FakeRun<'a> {
         fx: &'a MergeFixture,
         command: Command,
@@ -724,9 +677,6 @@ mod declared_lands {
         .unwrap();
     }
 
-    /// Main moving after the seal captured its exact coordinate, and before
-    /// the publication revalidated it, is the same bounded rerun as a move
-    /// the landing sees: the command runs again on the new tip and lands.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial(jj)]
     async fn main_moving_inside_the_seal_reruns_the_command_on_the_new_tip() {
@@ -735,8 +685,6 @@ mod declared_lands {
         let bookmark = |name: &str| cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, name);
         let sm = frozen(&fx, "sm");
         let before = bookmark("main").unwrap();
-        // Main really moves on origin and is fetched; the store's `main` is
-        // held back at `before` until the seal has captured it.
         let moved = push_main_outside_cairn(&fx, "moved-in-seal.rs");
         fx.jj
             .run(
@@ -765,13 +713,6 @@ mod declared_lands {
         );
     }
 
-    /// The whole consumer path on a remote-backed store: main moves under the
-    /// first run, so its sealed commit is discarded and the command runs once
-    /// more on the new tip; exactly that second sealed commit lands, with the
-    /// act's trailer, and the request branch is retired. A later attempt of
-    /// the same act adopts it without running; an act resolved from the old
-    /// version is refused as stale before running; a failed exit and a sealed
-    /// version the card never showed land nothing and leave no branch.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial(jj)]
     async fn a_declared_bump_lands_once_reruns_when_main_moves_and_is_adopted_after() {
@@ -830,8 +771,6 @@ mod declared_lands {
                 .is_err()
         );
 
-        // A later attempt of the same act adopts the landed commit and runs
-        // nothing.
         let again = FakeRun::new(&fx, Command::Clean, "1.2.4");
         let adopted = perform_lands(&fx.orch, "att-bump-2", &sm, &again).await;
         assert_eq!(
@@ -844,7 +783,6 @@ mod declared_lands {
         );
         assert_eq!(again.runs(), 0);
 
-        // An act resolved from 1.2.3 no longer starts from main's version.
         let stale_run = FakeRun::new(&fx, Command::Clean, "1.3.0");
         let stale = perform_lands(&fx.orch, "att-bump-3", &md, &stale_run).await;
         assert!(
@@ -853,8 +791,6 @@ mod declared_lands {
         );
         assert_eq!(stale_run.runs(), 0);
 
-        // A failed exit, and a sealed version the card never showed, land
-        // nothing and keep no branch.
         let next = frozen(&fx, "sm");
         for (attempt, command, refusal) in [
             ("att-bump-4", Command::ExitsOne, "exited 1"),

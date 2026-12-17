@@ -1,9 +1,3 @@
-//! The operator's own Settings save on a checkout of the project's default
-//! branch, end to end on a store backed by a remote: the save lands the way any
-//! change reaches `main` (published to origin, so the store's `main` never sits
-//! ahead of origin by a commit no landing produced), the operator's unrelated
-//! uncommitted work survives, and the next landing onto `main` lands.
-
 use super::*;
 use crate::actions::default_landing::land_on_default;
 use cairn_core::config::operator_save;
@@ -16,7 +10,6 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
-    // Work the operator has not committed, in a file the save does not touch.
     std::fs::write(repo.join("seed.rs"), "unsaved work\n").unwrap();
 
     let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
@@ -56,8 +49,6 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
         "the commit names who saved it"
     );
 
-    // The checkout is on `main` at the landed commit, with the saved file and
-    // the operator's unrelated edit both in place.
     assert_eq!(
         git_stdout(&repo, &["symbolic-ref", "--short", "HEAD"]),
         "main"
@@ -71,7 +62,6 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
         "unsaved work\n"
     );
 
-    // Nothing sits on `main` that no landing produced: base carry accepts it.
     cairn_core::internal::orchestrator::unlanded_default::refuse_base_carry(
         &fx.orch.db.local,
         "proj-1",
@@ -82,7 +72,6 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
     .await
     .expect("base carry onto the saved main is accepted");
 
-    // And the next landing onto `main` lands on top of the save.
     git(&repo, &["checkout", "--", "seed.rs"]);
     let ctx = remote_default_context(&fx).await;
     let landed = land_on_default(
@@ -100,8 +89,6 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
     assert_eq!(parents_of(&fx, &next), vec![commit]);
 }
 
-/// A save whose file is itself dirty in the checkout is refused in a person's
-/// words, naming the file, and nothing lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_operator_save_over_its_own_uncommitted_file_is_refused() {
@@ -150,7 +137,6 @@ fn operator() -> cairn_common::identity::PrincipalRef {
     }
 }
 
-/// One operator save that writes `file` under `.cairn/`.
 async fn save_file(
     fx: &MergeFixture,
     file: &str,
@@ -171,9 +157,6 @@ async fn save_file(
     save.finish(&fx.orch, "cairn: save").await
 }
 
-/// A save that landed but was cut off before the checkout moved left its
-/// branch and a checkout detached at that commit's parent. The next save
-/// finishes it, retires the branch, says so, and lands its own change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn the_next_save_finishes_a_save_interrupted_after_it_landed() {
@@ -187,7 +170,6 @@ async fn the_next_save_finishes_a_save_interrupted_after_it_landed() {
         .unwrap()
         .commit
         .unwrap();
-    // What an interruption between the landing and the checkout leaves.
     let marker = "request/operator-save-interrupted";
     cairn_core_base::jj::create_bookmark_expecting_absent(&fx.store, marker, &first).unwrap();
     git(&repo, &["checkout", "-q", "--detach", &base]);
@@ -218,8 +200,6 @@ async fn the_next_save_finishes_a_save_interrupted_after_it_landed() {
         .contains("[a]"));
 }
 
-/// A HEAD the operator detached himself, with no save branch behind it, keeps
-/// the plain refusal and is left exactly where it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_detached_head_no_save_left_is_refused_and_untouched() {
@@ -237,8 +217,6 @@ async fn a_detached_head_no_save_left_is_refused_and_untouched() {
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
 }
 
-/// A save branch whose commit never reached `main` is left alone and named in
-/// the refusal: nothing from it landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_save_branch_that_never_landed_is_left_alone_and_reported() {
@@ -277,8 +255,6 @@ async fn a_save_branch_that_never_landed_is_left_alone_and_reported() {
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
 }
 
-/// A change to the same file that lands on `main` between the save's staging
-/// and its landing refuses the save; that change survives and nothing lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_same_file_landing_between_stage_and_finish_refuses_the_save() {
@@ -328,8 +304,6 @@ async fn a_same_file_landing_between_stage_and_finish_refuses_the_save() {
     );
 }
 
-/// Two saves to one project at once run one after the other: the second
-/// starts from what the first landed, so neither reverts the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn two_saves_at_once_both_land_and_neither_reverts_the_other() {
@@ -364,7 +338,6 @@ async fn two_saves_at_once_both_land_and_neither_reverts_the_other() {
     assert!(config.contains("one") && config.contains("two"), "{config}");
 }
 
-/// One operator save that adds `command` to the project's setup commands.
 async fn save_setup(
     fx: &MergeFixture,
     command: &str,
@@ -387,9 +360,6 @@ async fn save_setup(
         .await
 }
 
-/// A project that has git ignore `.cairn/` (become-md): the save starts from
-/// the operator's own config, writes the result in place, commits nothing and
-/// publishes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_ignored_config_on_the_default_branch_is_written_in_place_and_never_committed() {
@@ -428,8 +398,6 @@ async fn an_ignored_config_on_the_default_branch_is_written_in_place_and_never_c
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
 }
 
-/// An ignored folder beside a versioned config: the config lands, the
-/// ignored definition is written in place and is not in the commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_ignored_folder_beside_a_versioned_config_is_written_and_kept_out_of_the_commit() {
@@ -475,9 +443,6 @@ async fn an_ignored_folder_beside_a_versioned_config_is_written_and_kept_out_of_
     );
 }
 
-/// An untracked config on the default branch (seven projects today) is not
-/// refused: its first commit carries it whole, the reply says so, and the
-/// checkout moves onto it even with other uncommitted work in place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_untracked_config_on_the_default_branch_is_committed_whole() {
@@ -486,8 +451,6 @@ async fn an_untracked_config_on_the_default_branch_is_committed_whole() {
     let repo = fx._proj.path().to_path_buf();
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
     std::fs::write(repo.join(".cairn/config.yaml"), "defaultBranch: main\n").unwrap();
-    // Other uncommitted work keeps the landing's own checkout repair from
-    // running, so the save moves the checkout itself.
     std::fs::write(repo.join("seed.rs"), "unsaved work\n").unwrap();
 
     let receipt = save_setup(&fx, "bun install").await.unwrap().unwrap();
@@ -521,8 +484,6 @@ async fn an_untracked_config_on_the_default_branch_is_committed_whole() {
     );
 }
 
-/// `main` moves between the save's commit and its landing: the landing comes
-/// back `BaseMoved`, the save rebuilds on the new tip, and lands there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_save_whose_tip_moves_before_landing_rebuilds_and_lands_on_the_new_tip() {
@@ -555,7 +516,6 @@ async fn a_save_whose_tip_moves_before_landing_rebuilds_and_lands_on_the_new_tip
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), landed);
 }
 
-/// A commit on `base` with `message`, dated two days ago.
 fn old_commit(repo: &Path, base: &str, message: &str) -> String {
     let output = cairn_core::internal::env::git()
         .args([
@@ -575,9 +535,6 @@ fn old_commit(repo: &Path, base: &str, message: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Save branches older than a day are swept by the next save, landed or not:
-/// a landed one is retired, an unlanded one whose publication nothing holds is
-/// discarded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_save_sweeps_day_old_save_branches_landed_or_not() {
@@ -622,10 +579,6 @@ async fn a_save_sweeps_day_old_save_branches_landed_or_not() {
     }
 }
 
-/// The common shape of an untracked config: nothing else uncommitted, so the
-/// landing's own checkout repair would run. It declines (the landed file is
-/// not the operator's bytes), and the save's checked switch takes the checkout
-/// onto the landed commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_untracked_config_on_a_clean_default_checkout_lands_and_is_checked_out() {
@@ -652,8 +605,6 @@ async fn an_untracked_config_on_a_clean_default_checkout_lands_and_is_checked_ou
     );
 }
 
-/// An untracked config the operator edits while the save is landing keeps his
-/// edit: the commit lands, his file is not replaced, and the reply says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_untracked_config_edited_during_the_landing_keeps_the_operators_bytes() {
@@ -685,8 +636,6 @@ async fn an_untracked_config_edited_during_the_landing_keeps_the_operators_bytes
             .any(|warning| warning.contains("changed while the save was landing")),
         "{receipt:?}"
     );
-    // The save's own landing raises no stranded-checkout hold: its receipt
-    // already says what happened.
     assert!(fx
         .orch
         .hold_sources()
@@ -695,8 +644,6 @@ async fn an_untracked_config_edited_during_the_landing_keeps_the_operators_bytes
         .all(|(source, _)| *source != "stranded_checkout"));
 }
 
-/// A file git ignores that appears while the save is landing is not
-/// overwritten by the save's version of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_ignored_file_written_during_the_landing_is_left_as_it_is() {
@@ -741,8 +688,6 @@ async fn an_ignored_file_written_during_the_landing_is_left_as_it_is() {
         .contains(&".cairn/agents/local.md".to_string()));
 }
 
-/// An ignored write that fails after the versioned files landed is a warning
-/// on the landed receipt, and the effects the save deferred still run.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -789,8 +734,6 @@ async fn an_ignored_write_failing_after_the_landing_is_a_warning_and_deferred_ef
     );
 }
 
-/// Deleting a file git does not track removes it in place and says so; there
-/// is nothing to commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn deleting_an_untracked_file_on_the_default_branch_removes_it() {
@@ -820,8 +763,6 @@ async fn deleting_an_untracked_file_on_the_default_branch_removes_it() {
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
 }
 
-/// A checkout whose `.gitignore` covers `.cairn/<kind>/`, with a config the
-/// project's git versions.
 async fn ignoring(bin: &str, folder: &str) -> MergeFixture {
     let fx = setup_clean_merge_seeded(
         bin,
@@ -838,9 +779,6 @@ async fn ignoring(bin: &str, folder: &str) -> MergeFixture {
 
 const AGENT: &str = "---\nname: Mine\ndescription: the operator's own\n---\n\nDo the thing.\n";
 
-/// An agent in a folder git ignores (complib ignores `.cairn/agents/`) is
-/// listed like any other, edited through the agent writer from the file on
-/// disk, written in place and not committed; then deleted the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_agent_in_an_ignored_folder_is_edited_and_deleted_in_place() {
@@ -924,10 +862,6 @@ async fn an_agent_in_an_ignored_folder_is_edited_and_deleted_in_place() {
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
 }
 
-/// An ignored skill package (bgsite ignores `.cairn/skills/`) is read and
-/// written by its own files only: not an 8 MB file or a link beside it in the
-/// same ignored folder, not its own `node_modules`. Deleting it removes the
-/// files it read and says the folder still holds what it did not.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -1006,8 +940,6 @@ async fn an_ignored_skill_package_is_read_and_written_alone() {
     );
 }
 
-/// A working file that changes after the save read it is not overwritten,
-/// and the reply says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_ignored_file_that_changed_after_it_was_read_is_kept() {
@@ -1036,9 +968,6 @@ async fn an_ignored_file_that_changed_after_it_was_read_is_kept() {
     );
 }
 
-/// An ignored definition bigger than one save reads is refused before any of
-/// it is read; a definition that is a link is refused, not followed; and a
-/// create over an ignored file the save never read is refused.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -1074,7 +1003,6 @@ async fn ignored_definitions_past_the_bound_or_behind_a_link_are_refused() {
         )
     })
     .await;
-    // Saves run one at a time: this one is over before the next begins.
     drop(save);
     let huge = asked.0.expect_err("past the bound");
     assert_eq!(
@@ -1103,10 +1031,6 @@ async fn ignored_definitions_past_the_bound_or_behind_a_link_are_refused() {
     );
 }
 
-/// Any landing onto the default branch, not only a Settings save: a pull
-/// request that adds a file the operator holds untracked in his checkout with
-/// other contents lands, and his file is not overwritten by the checkout
-/// repair.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_landing_that_adds_a_file_the_operator_holds_untracked_keeps_his_file() {
@@ -1141,8 +1065,6 @@ async fn a_landing_that_adds_a_file_the_operator_holds_untracked_keeps_his_file(
         "the operator's own\n"
     );
 
-    // The merge's post-merge reconciliation follows the landing, as the merge
-    // action runs it. He is told once, in his notification center, what to do.
     let reconcile = || {
         crate::actions::merge::reconcile_project_checkout(
             &fx.orch,
@@ -1171,11 +1093,9 @@ async fn a_landing_that_adds_a_file_the_operator_holds_untracked_keeps_his_file(
         "proj's checkout was left on the previous commit because main now adds files where you have added.rs, which git does not track. Move it aside, then run `git checkout main`."
     );
     assert_eq!(held[0].released_at, None);
-    // A later reconcile meets the same file and opens nothing new.
     reconcile().await;
     assert_eq!(stranded(&fx), held);
 
-    // A Settings save meanwhile says the same, not the generic detached HEAD.
     let refused = save_file(&fx, "config.yaml", "checks: {}\n")
         .await
         .expect_err("a stranded checkout refuses the save");
@@ -1186,8 +1106,6 @@ async fn a_landing_that_adds_a_file_the_operator_holds_untracked_keeps_his_file(
         "{refused}"
     );
 
-    // Once the file is out of the way, the next reconcile moves the checkout
-    // and releases the hold.
     std::fs::remove_file(repo.join("added.rs")).unwrap();
     reconcile().await;
     assert_eq!(
@@ -1199,7 +1117,6 @@ async fn a_landing_that_adds_a_file_the_operator_holds_untracked_keeps_his_file(
     assert!(released[0].released_at.is_some(), "{released:?}");
 }
 
-/// One operator save whose staged copy `stage` changes directly.
 async fn save_with(
     fx: &MergeFixture,
     stage: impl FnOnce(&Path),
@@ -1215,8 +1132,6 @@ async fn save_with(
     save.finish(&fx.orch, "cairn: save").await
 }
 
-/// Every entry in `dir`, by name: a link's target must hold exactly what it
-/// held, with no temporary file left beside it.
 #[cfg(unix)]
 fn entries(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(dir)
@@ -1229,9 +1144,6 @@ fn entries(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-/// A checkout whose `.cairn` is a link: a settings save on a branch other than
-/// the default one is refused naming the link, and the folder it points to is
-/// untouched (it used to be written through the link before the commit).
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -1241,11 +1153,9 @@ async fn a_settings_save_through_a_linked_cairn_folder_is_refused() {
     let repo = fx._proj.path().to_path_buf();
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("config.yaml"), "setupCommands: []\n").unwrap();
-    // What a save's temporary-file sweep would delete, were it to follow the link.
     std::fs::write(outside.path().join(".cairn-save-x"), "theirs\n").unwrap();
     std::os::unix::fs::symlink(outside.path(), repo.join(".cairn")).unwrap();
-    // Committed, as a cloned repository would carry it: git then answers
-    // "not tracked" for a path behind it rather than failing.
+    // WHY: with the link committed, git answers "not tracked" for a path behind it rather than failing.
     git_stdout(&repo, &["checkout", "-q", "-b", "side"]);
     git_stdout(&repo, &["add", ".cairn"]);
     git_stdout(&repo, &["commit", "-qm", "link .cairn"]);
@@ -1276,8 +1186,6 @@ async fn a_settings_save_through_a_linked_cairn_folder_is_refused() {
     assert_eq!(entries(outside.path()), untouched);
 }
 
-/// A new definition under a linked kind folder, on a branch other than the
-/// default one: refused naming the link, nothing written behind it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -1305,9 +1213,6 @@ async fn a_new_definition_under_a_linked_kind_folder_is_refused() {
     assert_eq!(entries(outside.path()), untouched);
 }
 
-/// The default branch, with the link untracked: the commit would build and
-/// land, and the checkout repair would then write behind the link. Refused
-/// before anything lands.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -1334,9 +1239,6 @@ async fn a_new_definition_under_an_untracked_link_on_the_default_branch_is_refus
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
 }
 
-/// A project folder that is not a git work tree, whose `.cairn` is a link:
-/// main's save copied everything behind the link and wrote back through it.
-/// Refused, naming the link; the folder it points to is untouched.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -1350,7 +1252,6 @@ async fn a_save_into_a_linked_cairn_folder_outside_git_is_refused() {
     std::os::unix::fs::symlink(outside.path(), repo.join(".cairn")).unwrap();
     let untouched = entries(outside.path());
 
-    // Refused when the save first stages the project, before any writer runs.
     let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
         .await
         .unwrap();
@@ -1372,9 +1273,6 @@ async fn a_save_into_a_linked_cairn_folder_outside_git_is_refused() {
     assert_eq!(entries(outside.path()), untouched);
 }
 
-/// An ignored agent behind a linked kind folder, through the agent writer:
-/// the edit and the delete are each refused naming the link, and nothing
-/// behind it changes.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -1421,7 +1319,6 @@ async fn an_agent_behind_a_linked_kind_folder_is_neither_edited_nor_deleted() {
     assert_eq!(entries(outside.path()), untouched);
 }
 
-/// Past the file bound (201 small files) is refused before anything is read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_ignored_package_of_more_than_200_files_is_refused() {
@@ -1452,8 +1349,6 @@ async fn an_ignored_package_of_more_than_200_files_is_refused() {
     assert!(!asked.1, "nothing of it was read");
 }
 
-/// When git cannot answer whether a changed path is ignored, the save is
-/// refused: the path is not written in place as if git ignored it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_path_git_cannot_classify_is_not_treated_as_ignored() {
@@ -1469,7 +1364,6 @@ async fn a_path_git_cannot_classify_is_not_treated_as_ignored() {
     let refused = save_with(&fx, |staged| {
         operator_save::stage_ignored(&agent).unwrap();
         std::fs::write(staged.join(".cairn/agents/mine.md"), "from settings\n").unwrap();
-        // git now fails on every command in this repository.
         std::fs::write(&config, "[core\n").unwrap();
     })
     .await

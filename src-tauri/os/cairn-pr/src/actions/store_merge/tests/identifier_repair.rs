@@ -1,7 +1,3 @@
-//! The identifier repair end to end on a store backed by a remote: a merge
-//! outside Cairn leaves a `NEXT_` migration and a `Version NEXT` heading on
-//! `main`, and the repair binds them in one landed commit.
-
 use super::*;
 use cairn_core::internal::orchestrator::landing::{bind::BIND_SUBJECT, repair};
 
@@ -22,8 +18,6 @@ fn protocol(headings: &[&str]) -> String {
     )
 }
 
-/// A project whose base declares the identifier rules and holds migration
-/// 0001 and protocol version 1.
 async fn fixture(bin: &str) -> MergeFixture {
     let first = format!("{DIR}/0001_first.sql");
     let base_protocol = protocol(&["1 a"]);
@@ -39,8 +33,6 @@ async fn fixture(bin: &str) -> MergeFixture {
     .await
 }
 
-/// Commit `files` onto origin's `main` from a clone of its own, as a merge on
-/// GitHub would. Returns the new commit.
 fn merge_on_github(fx: &MergeFixture, files: &[(&str, &str)]) -> String {
     let clone = tempfile::tempdir().unwrap();
     let checkout = clone.path().join("outside");
@@ -59,8 +51,6 @@ fn merge_on_github(fx: &MergeFixture, files: &[(&str, &str)]) -> String {
     git_stdout(&checkout, &["rev-parse", "HEAD"])
 }
 
-/// The store takes origin's `main`, as the base-branch poll does once it sees
-/// origin ahead.
 fn take_origin_main(fx: &MergeFixture, commit: &str) {
     git(fx._proj.path(), &["fetch", "-q", "origin", "main"]);
     let local = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
@@ -105,10 +95,6 @@ fn bind_commits(fx: &MergeFixture) -> Vec<String> {
         .collect()
 }
 
-/// An outside merge carrying a NEXT migration and a NEXT heading: the
-/// observation path binds both to the next free values in one commit on top
-/// of the merge, the migration byte-identical, and looking again (at the
-/// repaired tip, or the same tip twice) repairs nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_outside_merge_carrying_next_identifiers_is_bound_once() {
@@ -147,9 +133,6 @@ async fn an_outside_merge_carrying_next_identifiers_is_bound_once() {
     );
 }
 
-/// A landing already in flight takes migration 0002 and version 2 between the
-/// repair's seal and its landing: the sealed commit is stale, nothing of it
-/// lands, and the repair binds the next free values after that landing's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_repair_raced_by_a_landing_binds_past_its_numbers() {

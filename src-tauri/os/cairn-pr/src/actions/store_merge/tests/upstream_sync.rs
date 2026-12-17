@@ -1,20 +1,9 @@
-//! A fork's automatic sync with its upstream, end to end against a real store
-//! and origin: a fork only behind upstream fast-forwards to upstream's tip; a
-//! diverged fork takes one two-parent merge; a conflict leaves `main` alone and
-//! opens exactly one Sync with upstream issue and one thread post per
-//! episode, however often upstream advances; a pair is attempted once; and the
-//! switch is the only consent.
-
 use super::*;
 use cairn_core::internal::orchestrator::upstream_merge;
 use cairn_core_base::storage::RowExt as _;
 
 const PROJECT: &str = "proj-1";
 
-/// A commit on upstream: `parent` with `file` set to `content`, written into
-/// the project repository without touching its checkout, then published as
-/// `refs/remotes/upstream/main` and imported into the store untracked, as the
-/// poll's own fetch and import leave it.
 fn advance_upstream(fx: &MergeFixture, parent: &str, file: &str, content: &str) -> String {
     let commit = commit_on(
         fx,
@@ -26,8 +15,6 @@ fn advance_upstream(fx: &MergeFixture, parent: &str, file: &str, content: &str) 
     commit
 }
 
-/// Publish `commit` as upstream's main, imported untracked and observed by a
-/// successful check, as the poll leaves it.
 fn set_upstream(fx: &MergeFixture, commit: &str) {
     git(
         fx._proj.path(),
@@ -39,8 +26,6 @@ fn set_upstream(fx: &MergeFixture, commit: &str) {
     fx.orch.upstream_sync().observe_for_test(PROJECT, commit);
 }
 
-/// Move origin's main to `commit`, a descendant of it, from the project
-/// repository, which holds the commit.
 fn push_origin_main(fx: &MergeFixture, commit: &str) {
     git(
         fx._proj.path(),
@@ -48,8 +33,6 @@ fn push_origin_main(fx: &MergeFixture, commit: &str) {
     );
 }
 
-/// A commit with `parents`, whose tree is the first parent's with `files`
-/// set, written into the project repository without touching its checkout.
 fn commit_on(fx: &MergeFixture, parents: &[&str], files: &[(&str, &str)], message: &str) -> String {
     let repo = fx._proj.path();
     let index = tempfile::tempdir().unwrap();
@@ -125,8 +108,6 @@ async fn count(fx: &MergeFixture, sql: &str) -> i64 {
         .unwrap_or_default()
 }
 
-/// One attempt, after any the switch spawned has finished, so the two never
-/// race for the same pair.
 async fn sync(fx: &MergeFixture) {
     settled(fx).await;
     upstream_merge::attempt(&fx.orch, &fx.orch.db.local, PROJECT)
@@ -134,7 +115,6 @@ async fn sync(fx: &MergeFixture) {
         .unwrap();
 }
 
-/// Wait for a spawned attempt to finish.
 async fn settled(fx: &MergeFixture) {
     for _ in 0..600 {
         if !fx.orch.upstream_sync().sync_in_flight_for_test(PROJECT) {
@@ -145,7 +125,6 @@ async fn settled(fx: &MergeFixture) {
     panic!("a spawned upstream sync attempt never finished");
 }
 
-/// The store's `@upstream` bookmarks, and whether each is tracked.
 fn upstream_bookmarks(fx: &MergeFixture) -> String {
     fx.jj
         .run(
@@ -185,7 +164,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 cairn_core::models::CreateThread {
                     parent_thread_id: None,
                     project_id: PROJECT.to_string(),
-                    // Any name: the notice goes to the oldest open thread.
                     name: Some("release-train".to_string()),
                     jurisdiction: None,
                     definition: None,
@@ -196,14 +174,10 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
             .unwrap();
             let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
 
-            // Without the operator's consent nothing lands, however far behind.
             let first = advance_upstream(&fx, &base, "up1.rs", "one\n");
             sync(&fx).await;
             assert_eq!(origin_main(&fx), base, "auto-sync off lands nothing");
 
-            // A failed check (the remote removed, say) leaves the imported bookmark
-            // in the store; it is never synced, not even by the attempt turning the
-            // switch on starts, until a check succeeds again.
             fx.orch.upstream_sync().fail_for_test(PROJECT);
             cairn_core::internal::orchestrator::upstream_sync::set_auto_sync(
                 &fx.orch, PROJECT, true,
@@ -214,7 +188,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
             assert_eq!(origin_main(&fx), base, "an unobserved tip is not synced");
             fx.orch.upstream_sync().observe_for_test(PROJECT, &first);
 
-            // Only behind: upstream's tip itself, fast-forwarded, so main is upstream's.
             sync(&fx).await;
             assert_eq!(
                 origin_main(&fx),
@@ -228,9 +201,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 "syncing never tracks upstream or adds a bookmark"
             );
 
-            // Diverged and clean: one two-parent merge, published merge-shaped. The
-            // fork's push lands after the pair was read, so the first seal is on the
-            // old tip and the attempt seals again on the new one.
             let fork = push_main_outside_cairn(&fx, "fork1.rs");
             let second = advance_upstream(&fx, &first, "up2.rs", "two\n");
             sync(&fx).await;
@@ -263,12 +233,9 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 count(&fx, "SELECT COUNT(*) FROM upstream_sync_episodes").await,
                 0
             );
-            // Nothing moved: the pair is not attempted again.
             sync(&fx).await;
             assert_eq!(origin_main(&fx), merged);
 
-            // An issue someone else filed with the same label and title is never
-            // taken as the sync's own: only this installation's authorship counts.
             let sync_title = "Sync with upstream: merge up/repo@main into main";
             let planted = cairn_core::issues::mutations::create_issue_in_project(
                 &fx.orch,
@@ -289,7 +256,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
             .unwrap()
             .issue_id;
 
-            // A conflict: main is untouched, one episode, one issue, one post.
             let clash = push_main_outside_cairn(&fx, "clash.rs");
             let third = advance_upstream(&fx, &second, "clash.rs", "upstream\n");
             sync(&fx).await;
@@ -335,8 +301,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 "its pull request lands merge-shaped"
             );
 
-            // A project with no open thread has no one to tell: the episode keeps its
-            // claim, so no later pass retries, and no thread is created or reopened.
             let threads = "SELECT COUNT(*) FROM threads";
             let thread_count = count(&fx, threads).await;
             db.execute_script(
@@ -372,9 +336,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 .await
                 .unwrap();
 
-            // A pass that stopped after recording the episode, having filed the issue
-            // but before linking it and before posting: the next pass, in the same
-            // process, links that same issue and posts, and files nothing new.
             let titled = format!("SELECT COUNT(*) FROM issues WHERE title = '{sync_title}'");
             db.execute(
                 "UPDATE upstream_sync_episodes SET issue_id = NULL, posted_at = NULL",
@@ -404,8 +365,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
             );
             assert_eq!(count(&fx, posts).await, 1, "the owed post is made");
 
-            // Upstream advances twice more in the episode: comments, no new issue or
-            // post, and nothing landed. A restart attempts no settled pair again.
             let comments = format!("SELECT COUNT(*) FROM comments WHERE issue_id = '{issue}'");
             let comments_before = count(&fx, &comments).await;
             let fourth = advance_upstream(&fx, &third, "up4.rs", "four\n");
@@ -427,8 +386,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 1
             );
 
-            // The issue closed unmerged: one build per episode, so the next advance
-            // files no replacement.
             db.execute(
                 "UPDATE issues SET status = 'closed' WHERE id = ?1",
                 params![issue.as_str()],
@@ -440,8 +397,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
             assert_eq!(count(&fx, open_issues).await, 0);
             assert_eq!(count(&fx, &titled).await, 2, "no replacement build");
 
-            // Consent withdrawn: the episode's open issue is closed (its build
-            // stops), the episode closes, and its pull request loses the merge route.
             db.execute(
                 "UPDATE issues SET status = 'active' WHERE id = ?1",
                 params![issue.as_str()],
@@ -481,8 +436,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 "a closed episode's issue is an ordinary issue"
             );
 
-            // Turning tracking off withdraws consent too, so turning it back on never
-            // resumes merging.
             cairn_core::internal::orchestrator::upstream_sync::set_auto_sync(
                 &fx.orch, PROJECT, true,
             )
@@ -513,10 +466,6 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
     );
 }
 
-/// Histories that share nothing are refused with the reason and open no
-/// issue. A project whose base merges need the approval ceremony blocks even a
-/// conflicting sync quietly, before any conflict work: no issue, no post,
-/// nothing landed. Disabling the policy attempts the same pair again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn unrelated_histories_and_the_approval_policy_block_without_landing() {
@@ -532,7 +481,6 @@ async fn unrelated_histories_and_the_approval_policy_block_without_landing() {
     .unwrap();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
 
-    // An unrelated root commit as upstream's main.
     let repo = fx._proj.path();
     let empty = git_stdout(repo, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
     let root = git_stdout(
@@ -566,8 +514,6 @@ async fn unrelated_histories_and_the_approval_policy_block_without_landing() {
         .unwrap();
     assert_eq!((state.as_str(), issue), ("unrelated", None));
 
-    // Related again and conflicting, but the policy requires the approval
-    // ceremony.
     db.execute("UPDATE upstream_sync_episodes SET closed_at = 1", ())
         .await
         .unwrap();
@@ -615,8 +561,6 @@ async fn unrelated_histories_and_the_approval_policy_block_without_landing() {
         "no conflict work starts under the policy"
     );
 
-    // The policy disabled with neither tip moved: the pair is attempted again,
-    // and the conflict now opens its issue.
     db.execute(
         "UPDATE projects SET human_base_merge_policy = ?1 WHERE id = ?2",
         params![disabled.as_str(), PROJECT],
@@ -638,9 +582,6 @@ async fn unrelated_histories_and_the_approval_policy_block_without_landing() {
     assert_eq!(origin_main(&fx), clash);
 }
 
-/// A merge publication that origin took but whose outcome was never
-/// journaled is recovered by its parents and tree, its sync branch retired;
-/// one origin never took settles failed and its branch is discarded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
@@ -690,7 +631,6 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
             vec![target.clone(), upstream.clone()]
         );
         if lands {
-            // Landed in the store, and the process ended before journaling.
             fx.jj
                 .run(
                     &fx.store,
@@ -754,8 +694,6 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
                 .unwrap()
         );
 
-        // A newer upstream tip blocked meanwhile: its episode is not the one
-        // this older landing settles.
         let newer = commit_on(&fx, &[&upstream], &[("newer.rs", "n\n")], "newer");
         if lands {
             db.execute(
@@ -781,7 +719,6 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
                 1,
                 "recovering an older landing leaves the newer episode open"
             );
-            // The episode it does settle is closed.
             db.execute(
                 "UPDATE upstream_sync_episodes SET last_attempt_upstream = ?1",
                 params![upstream.as_str()],
@@ -807,12 +744,6 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
     }
 }
 
-/// The Sync with upstream issue's pull request lands as one commit whose
-/// parents are origin's `main` and the upstream commit its branch merged, with
-/// the branch's tree. A branch that merged nothing of upstream is refused with
-/// the `jj new` to run. (A branch that must first be carried onto a moved
-/// `main` is refused by preparation today, because upstream's commits are
-/// immutable in the store: cairn/8587's follow-up.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
@@ -852,7 +783,6 @@ async fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
         "{refused}"
     );
 
-    // The builder merges upstream into the branch, then main moves on origin.
     let head = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).unwrap();
     fx.jj
         .run(
@@ -918,7 +848,6 @@ async fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
     );
 }
 
-/// Consent on, upstream recorded and tracked, for the landing tests below.
 async fn consenting_fixture(bin: &str) -> MergeFixture {
     let fx = setup_clean_merge_with_git(bin, cairn_core_base::services::RealGitClient).await;
     fx.orch
@@ -934,8 +863,6 @@ async fn consenting_fixture(bin: &str) -> MergeFixture {
     fx
 }
 
-/// Seal the clean merge of `main` and `upstream` on `attempt`'s sync branch,
-/// as the driver does. The sealed commit.
 async fn seal_merge(fx: &MergeFixture, attempt: &str, upstream: &str) -> String {
     let message = format!(
         "merge\n\n{}",
@@ -981,10 +908,6 @@ async fn land_sync(
     .map_err(|error| format!("{error:?}"))
 }
 
-/// What the sync branch names is published only if it is exactly the commit
-/// the driver sealed: a look-alike with the same two parents and the attempt's
-/// trailer but another tree is refused whether the branch was repointed to it
-/// after the seal or it was presented as the sealed commit itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn only_the_sealed_merge_is_published() {
@@ -1025,9 +948,6 @@ async fn only_the_sealed_merge_is_published() {
     assert_eq!(origin_main(&fx), fork, "nothing was published");
 }
 
-/// A switch turned, or the approval policy enabled, after every earlier check
-/// of an attempt but before its publication intent: nothing is pushed. With
-/// both restored the same pair lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_switch_or_policy_change_before_publication_stops_the_push() {
@@ -1040,7 +960,6 @@ async fn a_switch_or_policy_change_before_publication_stops_the_push() {
     let intents = "SELECT COUNT(*) FROM merge_attempt_events WHERE state = 'executing'
                      AND detail LIKE '{\"publication\":%'";
 
-    // A switch change (its generation bump) at the last moment.
     let registry = fx.orch.upstream_sync().clone();
     admission_barrier::set(PROJECT, move || registry.bump_generation_for_test(PROJECT));
     sync(&fx).await;
@@ -1048,7 +967,6 @@ async fn a_switch_or_policy_change_before_publication_stops_the_push() {
     assert_eq!(origin_main(&fx), base, "a switch change stops the push");
     assert_eq!(count(&fx, intents).await, 0, "no publication began");
 
-    // The policy enabled at the last moment.
     let disabled = db
         .query_opt_text(
             "SELECT human_base_merge_policy FROM projects WHERE id = ?1",
@@ -1084,7 +1002,6 @@ async fn a_switch_or_policy_change_before_publication_stops_the_push() {
     assert_eq!(origin_main(&fx), base, "an enabled policy stops the push");
     assert_eq!(count(&fx, intents).await, 0, "no publication began");
 
-    // Both restored: the same pair lands.
     db.execute(
         "UPDATE projects SET human_base_merge_policy = ?1 WHERE id = ?2",
         params![disabled.as_str(), PROJECT],
@@ -1099,11 +1016,6 @@ async fn a_switch_or_policy_change_before_publication_stops_the_push() {
     assert_eq!(origin_main(&fx), upstream);
 }
 
-/// Histories a merge must handle as they are: a criss-cross (two merge bases)
-/// merges, a merge whose tree is the fork's own (upstream's change already
-/// taken) still lands two-parent, and upstream force-pushed back to a commit
-/// the fork holds is current, so nothing lands. A sync branch an attempt left
-/// behind without a publication is swept by the next attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn merges_follow_the_history_they_are_given() {
@@ -1111,7 +1023,6 @@ async fn merges_follow_the_history_they_are_given() {
     let fx = consenting_fixture(&bin).await;
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
 
-    // A leftover sync branch with no publication is ended.
     let orphan = cairn_core_base::jj::request_branch("sync-orphan");
     let upstream_base = commit_on(&fx, &[&base], &[("u0.rs", "u0\n")], "u0");
     set_upstream(&fx, &upstream_base);
@@ -1128,7 +1039,6 @@ async fn merges_follow_the_history_they_are_given() {
     let main = origin_main(&fx);
     assert_eq!(main, upstream_base, "a behind-only fork fast-forwarded");
 
-    // Criss-cross: the fork and upstream each merged the other's side.
     let a1 = commit_on(&fx, &[&main], &[("a.rs", "a\n")], "a1");
     let u1 = commit_on(&fx, &[&main], &[("u.rs", "u\n")], "u1");
     let fork = commit_on(
@@ -1149,7 +1059,6 @@ async fn merges_follow_the_history_they_are_given() {
     let merged = origin_main(&fx);
     assert_eq!(origin_parents(&fx, &merged), vec![fork.clone(), up.clone()]);
 
-    // Zero change: upstream's commit makes a change the fork already has.
     let mine = commit_on(&fx, &[&merged], &[("same.rs", "same\n")], "mine");
     push_origin_main(&fx, &mine);
     let theirs = commit_on(&fx, &[&up], &[("same.rs", "same\n")], "theirs");
@@ -1166,7 +1075,6 @@ async fn merges_follow_the_history_they_are_given() {
         "the merge's tree is the fork's own"
     );
 
-    // Upstream force-pushed back to a commit the fork already holds: current.
     set_upstream(&fx, &u1);
     sync(&fx).await;
     assert_eq!(origin_main(&fx), zero, "nothing rewinds or lands");
@@ -1176,8 +1084,6 @@ async fn merges_follow_the_history_they_are_given() {
     );
 }
 
-/// Turn auto-sync on or off through the switch, then let any attempt it
-/// started finish.
 async fn db_set_auto_sync(fx: &MergeFixture, on: bool) {
     cairn_core::internal::orchestrator::upstream_sync::set_auto_sync(&fx.orch, PROJECT, on)
         .await

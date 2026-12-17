@@ -1,8 +1,3 @@
-//! The merge queue's driver end to end on a store backed by a bare origin:
-//! real screening, sealing and publication, with execution, promotion, risk
-//! and the outcome sink scripted. Each test drives `driver::tick` with an
-//! explicit clock and asserts origin, the queue's rows and what was told.
-
 use std::sync::Arc;
 
 use super::*;
@@ -92,7 +87,6 @@ fn origin_main(fx: &MergeFixture) -> String {
     git_stdout(&fx.origin_path, &["rev-parse", "main"])
 }
 
-/// A head: `parent` with `files` set, as an agent's branch head would be.
 fn head_on(fx: &MergeFixture, parent: &str, files: &[(&str, &str)]) -> String {
     let repo = fx._proj.path();
     let index = tempfile::tempdir().unwrap();
@@ -138,7 +132,6 @@ fn head_on(fx: &MergeFixture, parent: &str, files: &[(&str, &str)]) -> String {
     plumb(&["commit-tree", &tree, "-p", parent, "-m", "member"], None)
 }
 
-/// Check a head on `parent` in for `issue`.
 async fn check_in_on(
     fx: &MergeFixture,
     issue: &str,
@@ -189,7 +182,6 @@ async fn entry(fx: &MergeFixture, id: &str) -> queue::QueueEntry {
     queue::get_entry(db(fx), id).await.unwrap().unwrap()
 }
 
-/// Settle every lane of `batch` with one observation at its candidate.
 async fn settle(
     fx: &MergeFixture,
     scripted: &Scripted,
@@ -242,9 +234,6 @@ fn lint_failure(test: &str) -> FailureIdentity {
     }
 }
 
-/// Land `issue`'s head on the current tip outside the driver's own ticks,
-/// as another batch of the queue would, leaving its batch publishing for
-/// the driver to finish. Returns the new tip.
 async fn land_beside(fx: &MergeFixture, issue: &str, files: &[(&str, &str)]) -> String {
     let tip = base(fx);
     let id = check_in_on(fx, issue, &tip, files, 5).await;
@@ -304,9 +293,6 @@ async fn land_beside(fx: &MergeFixture, issue: &str, files: &[(&str, &str)]) -> 
     base(fx)
 }
 
-/// Two heads form one batch, land as its exact candidate, and the landing's
-/// follow-ups deliver in phase order: promotion, then the base advance, then
-/// each head's receipt. A clean strict green grows the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn two_heads_land_as_one_batch_with_follow_ups_in_phase_order() {
@@ -358,9 +344,6 @@ async fn two_heads_land_as_one_batch_with_follow_ups_in_phase_order() {
     assert_eq!(scripted.outcomes().len(), 2);
 }
 
-/// Another batch lands while one runs: the driver finishes the landed batch,
-/// aborts the stale one, and reseals its head on the new tip in one tick,
-/// keeping the head's first check-in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_batch_on_a_moved_base_is_aborted_and_its_head_resealed_on_the_new_tip() {
@@ -398,8 +381,6 @@ async fn a_batch_on_a_moved_base_is_aborted_and_its_head_resealed_on_the_new_tip
     );
 }
 
-/// A head that conflicts with the base itself is ejected with a merge
-/// conflict at the tip, never batched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_head_conflicting_with_the_base_is_ejected_as_a_merge_conflict() {
@@ -424,8 +405,6 @@ async fn a_head_conflicting_with_the_base_is_ejected_as_a_merge_conflict() {
         )));
 }
 
-/// A red batch of one is its own witness: the head is ejected as a code
-/// failure, the batch ends ejected, and the cap halves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_solo_red_is_ejected_as_a_code_failure_and_halves_the_cap() {
@@ -466,8 +445,6 @@ async fn a_solo_red_is_ejected_as_a_code_failure_and_halves_the_cap() {
     assert_eq!(queue::batch_cap(db(&fx), PROJECT).await.unwrap(), Some(2));
 }
 
-/// A red the exact base already shows blames no one: the head waits for the
-/// base to move, across ticks at the same tip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_inherited_red_holds_its_head_until_the_base_moves() {
@@ -504,8 +481,6 @@ async fn an_inherited_red_holds_its_head_until_the_base_moves() {
     assert_eq!(assembled(&tick(&fx, 4_000).await), vec![vec![a]]);
 }
 
-/// A lane lost to infrastructure aborts the batch and backs its heads off
-/// before readmitting them; it is never red and never sizes the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_infrastructure_loss_backs_off_then_readmits() {
@@ -525,8 +500,6 @@ async fn an_infrastructure_loss_backs_off_then_readmits() {
     assert_eq!(queue::batch_cap(db(&fx), PROJECT).await.unwrap(), None);
 }
 
-/// Below its cap, a batch is held for the coalescing window from its oldest
-/// check-in, then dispatched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_batch_below_its_cap_coalesces_until_the_window_ends() {
@@ -547,7 +520,6 @@ async fn a_batch_below_its_cap_coalesces_until_the_window_ends() {
     assert_eq!(assembled(&tick(&fx, 60_001).await), vec![vec![a]]);
 }
 
-/// A closed base-merge policy blocks every head; nothing assembles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_closed_policy_blocks_heads_and_assembles_nothing() {
@@ -565,8 +537,6 @@ async fn a_closed_policy_blocks_heads_and_assembles_nothing() {
     assert_eq!(assembled(&tick(&fx, 2_000).await), vec![vec![a]]);
 }
 
-/// A lost acknowledgement leaves the batch publishing; once landing
-/// recovery records it, the next tick lands it and tells each head once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_lost_acknowledgement_lands_once_on_the_next_tick() {
@@ -600,8 +570,6 @@ async fn a_lost_acknowledgement_lands_once_on_the_next_tick() {
     assert_eq!(origin_main(&fx), batch.candidate_sha.unwrap());
 }
 
-/// Assemble a batch of `entry_id` on `tip` the way the driver does, and stop
-/// there, as a crash would.
 async fn assemble_on(fx: &MergeFixture, tip: &str, entry_id: &str) -> String {
     let queue::BatchAssembly::Created(batch) = queue::create_batch(
         db(fx),
@@ -623,16 +591,12 @@ async fn assemble_on(fx: &MergeFixture, tip: &str, entry_id: &str) -> String {
     batch
 }
 
-/// A batch a crash left `queued` before it ran is adopted on the next tick:
-/// one never sealed is sealed and filed, and one sealed with its lanes
-/// already filed joins them and runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_batch_a_crash_left_queued_is_adopted_and_runs() {
     let Some(bin) = jj_bin() else { return };
     let (fx, scripted) = fixture(&bin).await;
     let tip = base(&fx);
-    // Crashed after assembly, before sealing.
     let a = check_in(&fx, "issue-a", &[("a.rs", "a\n")]).await;
     let unsealed = assemble_on(&fx, &tip, &a).await;
     let report = tick(&fx, 1_000).await;
@@ -643,7 +607,6 @@ async fn a_batch_a_crash_left_queued_is_adopted_and_runs() {
     assert_eq!(row.state, queue::BatchState::Running);
     assert!(row.candidate_sha.is_some());
 
-    // Crashed after sealing and filing, before running.
     settle(&fx, &scripted, &row, &[]).await;
     tick(&fx, 2_000).await;
     let tip = base(&fx);
@@ -686,8 +649,6 @@ async fn a_batch_a_crash_left_queued_is_adopted_and_runs() {
     assert_eq!(origin_main(&fx), sealed.candidate_sha);
 }
 
-/// Two heads, a red the diff attributes to `b`: a survivor of `a` and a
-/// probe of `b` start together. Returns the parent and those children.
 async fn red_pair(
     fx: &MergeFixture,
     scripted: &Scripted,
@@ -750,9 +711,6 @@ fn ejected_at(scripted: &Scripted, entry_id: &str) -> Option<String> {
         })
 }
 
-/// The survivor lands first and moves the base; the red parent and its
-/// probe are not staled by that expected advance, and the suspect is
-/// ejected once its probe reproduces, witnessed by the landed survivor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_survivor_that_lands_first_lets_its_parent_finish_on_the_old_base() {
@@ -793,8 +751,6 @@ async fn a_survivor_that_lands_first_lets_its_parent_finish_on_the_old_base() {
     assert_eq!(origin_main(&fx), landed, "the suspect never reached main");
 }
 
-/// The probe reproduces first; the parent waits for its survivor, which
-/// lands and convicts the suspect in the same tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_probe_that_reproduces_first_waits_for_the_survivor_to_land() {
@@ -845,7 +801,6 @@ async fn request_state(fx: &MergeFixture, id: &str) -> Option<(String, String)> 
     row
 }
 
-/// Wait until request `id` is no longer open.
 async fn settled_request(fx: &MergeFixture, id: &str) -> String {
     for _ in 0..300 {
         let (_, state) = request_state(fx, id).await.expect("the request exists");
@@ -857,8 +812,6 @@ async fn settled_request(fx: &MergeFixture, id: &str) -> String {
     panic!("request {id} never settled");
 }
 
-/// The base's run is its project's: two projects sharing one database and
-/// one base commit file two requests, and asking again joins its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn the_exact_base_run_is_filed_per_project_and_joined() {
@@ -897,8 +850,6 @@ async fn the_exact_base_run_is_filed_per_project_and_joined() {
     assert_eq!(filed(PROJECT).await, one, "asking again joins");
 }
 
-/// A run lost without an observation is filed again, up to the bound; then
-/// filing answers that the attempts are spent, and files nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_lost_exact_base_run_is_retried_then_reported_spent() {
@@ -908,7 +859,6 @@ async fn a_lost_exact_base_run_is_retried_then_reported_spent() {
     let Some(bin) = jj_bin() else { return };
     let (fx, _scripted) = fixture(&bin).await;
     let tip = base(&fx);
-    // A suite the base does not configure ends without an observation.
     let mut ids = Vec::new();
     for _ in 0..EXACT_BASE_ATTEMPTS {
         let ExactBaseFiling::Filed(id) =
@@ -943,8 +893,6 @@ async fn a_lost_exact_base_run_is_retried_then_reported_spent() {
     );
 }
 
-/// An exact base whose attempts are spent cannot answer: recovery reads it
-/// as unusable and judges the red rather than holding on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_base_that_cannot_answer_is_judged_without_it() {

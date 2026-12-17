@@ -1,6 +1,3 @@
-//! Fixtures shared by the PR integration tests and the resource tests that
-//! exercise PR actions through callback writes.
-
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
@@ -25,8 +22,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 pub const TEST_KEY: &str = include_str!("../../../cairn-core/tests/fixtures/test_rsa_key.pem");
 
-/// A temp git repo whose `origin` remote points at github.com/octo/widget, so
-/// `get_owner_repo` (which shells out to git) resolves to (octo, widget).
 pub fn temp_git_repo() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
@@ -47,7 +42,6 @@ pub fn temp_git_repo() -> TempDir {
     dir
 }
 
-/// A completed `pr` action run under `parent_job_id`.
 pub async fn create_action_run(
     db: &LocalDb,
     project_id: &str,
@@ -68,8 +62,6 @@ pub async fn create_action_run(
     id
 }
 
-/// A local (no-remote) merge request: the jj store fold owns the merge, so there
-/// is no `github_pr_number` and `is_local` is set.
 pub async fn create_local_merge_request(
     db: &LocalDb,
     job_id: &str,
@@ -90,8 +82,6 @@ pub async fn create_local_merge_request(
     id
 }
 
-/// A throwaway git project with a committed `main`, suitable for backing a jj
-/// store (no remote: the local fold path never pushes).
 pub fn temp_jj_project() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
@@ -111,10 +101,6 @@ pub fn temp_jj_project() -> TempDir {
     dir
 }
 
-/// Provision a jj store for `repo` under `config_dir` with `feature` sealed one
-/// commit ahead of `main`, so a fold of feature→main is a real forward merge.
-/// `config_dir` matches the orchestrator's config dir so `merge_pr_for_job`
-/// resolves the same store.
 pub fn provision_jj_merge(config_dir: &Path, repo: &Path) {
     let ws = config_dir.join("feature-ws");
     common::provision_jj_workspace(config_dir, repo, &ws, "feature");
@@ -123,13 +109,9 @@ pub fn provision_jj_merge(config_dir: &Path, repo: &Path) {
     jj::seal(&jj, &ws, "feature work", None).unwrap();
 }
 
-/// Give `repo` an origin a landing can fetch: a local bare repository holding
-/// `main`, at a path ending `github.com/octo/widget.git` so the repository
-/// still reads as GitHub's `octo/widget` for the mocked API. Every landing
-/// judges against origin's actual target, so a remote-PR fixture needs one.
-/// Returns the directory holding it (keep it alive) and the bare repository.
 pub fn add_fetchable_github_origin(repo: &Path) -> (TempDir, PathBuf) {
     let host = tempfile::tempdir().unwrap();
+    // WHY: the path's tail is what makes `get_owner_repo` read this origin as `octo/widget` for the mocked API.
     let origin = host.path().join("github.com/octo/widget.git");
     std::fs::create_dir_all(&origin).unwrap();
     let origin_url = origin.to_string_lossy().into_owned();
@@ -151,7 +133,6 @@ pub fn add_fetchable_github_origin(repo: &Path) -> (TempDir, PathBuf) {
     (host, origin)
 }
 
-/// The commit `branch` names in a git repository.
 pub fn git_rev_parse(repo: &Path, branch: &str) -> String {
     let out = Command::new("git")
         .args(["rev-parse", branch])
@@ -162,10 +143,6 @@ pub fn git_rev_parse(repo: &Path, branch: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Run a jj template query against a project's shared store and return trimmed
-/// stdout. Wired exactly like the in-crate `JjEnv` (same managed config path and
-/// non-interactive env), with `--ignore-working-copy` so the scratch `@` is never
-/// snapshotted.
 pub fn jj_template(
     bin: &str,
     config_dir: &Path,
@@ -199,7 +176,6 @@ pub fn jj_template(
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Commit id a bookmark resolves to in a project's shared store.
 pub fn jj_bookmark_commit(bin: &str, config_dir: &Path, repo: &Path, bookmark: &str) -> String {
     jj_template(
         bin,
@@ -249,9 +225,6 @@ pub fn orchestrator_with_http_and_git_at(
 }
 
 pub async fn insert_execution(db: &LocalDb, id: &str, project_id: &str, issue_id: &str) {
-    // A real execution always carries a snapshot; resolving a PR recomputes the
-    // producing execution, which loads it. A minimal empty-graph snapshot is
-    // enough for these PR-resolution tests (the producing job has no node).
     let snapshot_json = ExecutionSnapshot::new(
         RecipeSnapshot {
             id: "recipe-1".to_string(),
@@ -461,12 +434,6 @@ pub fn pr_response(state: &str, merged: bool) -> HttpResponse {
     pr_response_with_heads(state, merged, "abc123", None)
 }
 
-/// A PR response whose head SHA is chosen by the caller.
-///
-/// The head matters wherever the branch store is real: the artifact compares
-/// GitHub's head against the branch's current commit, so a test that means to
-/// exercise something OTHER than head divergence has to hand GitHub the commit
-/// the branch actually holds.
 pub fn pr_response_with_heads(
     state: &str,
     merged: bool,
@@ -509,8 +476,6 @@ pub fn check_runs_response() -> HttpResponse {
     )
 }
 
-/// A GitHub PUT `/merge` response with the given status. 200 is the success
-/// shape; 405 is GitHub's "not mergeable" refusal.
 pub fn merge_response(status: u16) -> HttpResponse {
     HttpResponse::new(
         status,
@@ -538,7 +503,6 @@ pub async fn text_column(db: &LocalDb, sql: &'static str, id: &str) -> Option<St
     .unwrap()
 }
 
-/// Persist the live-work mix without supplying executor exit evidence.
 pub async fn attach_merge_live_work(
     db: &LocalDb,
     project: &str,

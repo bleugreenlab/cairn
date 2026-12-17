@@ -1,9 +1,3 @@
-//! The merge queue's supervisor over a real project and store: it starts one
-//! driver for a project that may run the queue, waits on what the project
-//! lacks, and picks up a change of configuration or a stopped driver on its
-//! next pass. Each test calls `Supervisor::scan` itself rather than waiting
-//! out the scan interval.
-
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -30,7 +24,6 @@ fn absent() -> String {
     queue_config("")
 }
 
-/// Move `main` to a commit carrying `config`, as a landing would.
 fn advance_main(fx: &MergeFixture, config: &str) -> String {
     let next = head_on(fx, &base(fx), &[(".cairn/config.yaml", config)]);
     git(fx._proj.path(), &["update-ref", "refs/heads/main", &next]);
@@ -132,7 +125,6 @@ async fn a_driver_that_exits_is_restarted() {
     assert_eq!(supervisor.scan(&fx.orch, &rx).await.started, vec![PROJECT]);
     until_running(&fx, true).await;
 
-    // The driver's own heartbeat sees the queue disabled and stops.
     advance_main(&fx, &disabled());
     until_running(&fx, false).await;
     let report = supervisor.scan(&fx.orch, &rx).await;
@@ -164,8 +156,6 @@ async fn a_config_that_does_not_load_starts_nothing() {
     assert!(!fx.orch.merge_queue_driver_running(PROJECT));
 }
 
-/// Git failing to read the config at the tip is retried at the same tip, so
-/// a repository that recovers starts its driver without main moving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_config_git_could_not_read_is_read_again_at_the_same_tip() {
