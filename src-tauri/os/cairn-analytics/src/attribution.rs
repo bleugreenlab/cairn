@@ -1,26 +1,8 @@
-//! Spend attribution: which thread a job's cost belongs to.
-//!
-//! A job's cost belongs to the thread reached by following parent edges upward
-//! from the issue or thread its run belongs to. An issue's parent is an issue
-//! (`parent_issue_id`, checked first so nesting is kept) or a thread
-//! (`parent_thread_id`); a job with neither an issue nor a thread inherits its
-//! spawner's placement through `parent_job_id`. An issue with no thread above
-//! it is `Unparented`; a job with no issue and no thread is `Other`, labelled by
-//! kind. The graph is read from the current edges at query time, so
-//! reparenting an issue moves its history with it.
-//!
-//! This is deliberately not `cairn-attention`'s coordinator resolution: that
-//! picks which live job to wake and skips closed threads, while spend still
-//! counts toward a closed thread.
-
 use std::collections::{HashMap, HashSet};
 
-/// Longest parent chain followed before the walk gives up. Nothing in the
-/// schema forbids a cycle or bounds depth, so both walks are capped.
+// WHY: The schema neither prevents parent cycles nor bounds chain depth.
 const MAX_DEPTH: usize = 64;
 
-/// Where a job sits: the placement columns on `jobs`, plus whether a
-/// `workflow_run` names it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JobPlacement {
     pub issue_id: Option<String>,
@@ -29,7 +11,6 @@ pub(crate) struct JobPlacement {
     pub is_workflow: bool,
 }
 
-/// An issue's identity and its two parent edges.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IssueEdge {
     pub project_id: String,
@@ -45,7 +26,6 @@ pub(crate) struct ThreadInfo {
     pub name: String,
 }
 
-/// The slice of the job/issue/thread graph attribution walks, keyed by id.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParentGraph {
     pub jobs: HashMap<String, JobPlacement>,
@@ -53,14 +33,10 @@ pub(crate) struct ParentGraph {
     pub threads: HashMap<String, ThreadInfo>,
 }
 
-/// Why a job's spend has no issue or thread to land on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum OtherKind {
-    /// The job, or one of its spawners, ran a workflow.
     Workflow,
-    /// A job with no issue, no thread, and no workflow (one-shots, responses).
     Unplaced,
-    /// A rollup row with no job at all.
     NoJob,
 }
 
@@ -71,8 +47,6 @@ pub(crate) enum Root {
     Other(OtherKind),
 }
 
-/// Where one job's spend lands: a root, and the issues between that root and
-/// the job, top-most first. The last issue is the job's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Attribution {
     pub root: Root,
@@ -123,22 +97,15 @@ pub(crate) fn attribute(job: Option<&str>, graph: &ParentGraph) -> Attribution {
     })
 }
 
-/// Walk up from the job's issue. `None` when the starting issue is not in the
-/// graph (a dangling `issue_id`), so the caller falls back to `Other`.
 fn walk_issue(start: &str, graph: &ParentGraph) -> Option<Attribution> {
-    // Bottom-up while walking; reversed to top-first on return.
     let mut path: Vec<String> = Vec::new();
     let mut current = start;
     loop {
         if let Some(at) = path.iter().position(|seen| seen == current) {
-            // A cycle: the first issue that repeats becomes the top, and the
-            // issues walked past it are dropped so the path still ends at the
-            // job's own issue.
             path.truncate(at + 1);
             return Some(unparented(path));
         }
         let Some(issue) = graph.issues.get(current) else {
-            // The previous issue's parent dangles; it is the top.
             return (!path.is_empty()).then(|| unparented(path));
         };
         path.push(current.to_string());
@@ -194,8 +161,6 @@ mod tests {
         }
     }
 
-    /// Thread `models` with child issue `i1`, grandchild `i2` under `i1`, an
-    /// unparented issue `u1`, and jobs placed at each level.
     fn graph() -> ParentGraph {
         let mut g = ParentGraph::default();
         g.threads.insert(
@@ -209,8 +174,6 @@ mod tests {
             .insert("i1".into(), issue(1, None, Some("t-models")));
         g.issues.insert("i2".into(), issue(2, Some("i1"), None));
         g.issues.insert("u1".into(), issue(3, None, None));
-        // The thread's own session, and a task it spawned (0167 copies the
-        // thread down).
         g.jobs
             .insert("thread-session".into(), job(None, Some("t-models"), None));
         g.jobs.insert(
@@ -221,12 +184,10 @@ mod tests {
             .insert("child-builder".into(), job(Some("i1"), None, None));
         g.jobs
             .insert("grandchild-builder".into(), job(Some("i2"), None, None));
-        // A sub-agent task under the child's builder, with copied placement…
         g.jobs.insert(
             "task-copied".into(),
             job(Some("i1"), None, Some("child-builder")),
         );
-        // …and a stale one that has to walk parent_job_id.
         g.jobs
             .insert("task-stale".into(), job(None, None, Some("child-builder")));
         g.jobs
@@ -267,7 +228,6 @@ mod tests {
             attribute(Some("workflow-call"), &g),
             Attribution::other(OtherKind::Workflow)
         );
-        // A job id the graph never loaded (deleted) is unplaced, not a panic.
         assert_eq!(
             attribute(Some("missing"), &g),
             Attribution::other(OtherKind::Unplaced)
@@ -277,7 +237,6 @@ mod tests {
     #[test]
     fn an_issue_parent_cycle_is_unparented_at_the_first_repeat() {
         let mut g = graph();
-        // leaf -> a -> b -> a
         g.issues.insert("a".into(), issue(10, Some("b"), None));
         g.issues.insert("b".into(), issue(11, Some("a"), None));
         g.issues.insert("leaf".into(), issue(12, Some("a"), None));
@@ -290,7 +249,6 @@ mod tests {
                 issue_path: vec!["a".into(), "leaf".into()],
             }
         );
-        // A job-parent cycle terminates too.
         g.jobs.insert("j1".into(), job(None, None, Some("j2")));
         g.jobs.insert("j2".into(), job(None, None, Some("j1")));
         assert_eq!(

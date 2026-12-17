@@ -1,37 +1,12 @@
-//! Analytics rollup backfill: the on-demand tool-invocation backfill and the
-//! startup historical repair passes with their completion markers.
-
 use cairn_db::storage::{DbResult, LocalDb, RowExt};
 
 use super::queries;
 use super::types::ToolBackfillSummary;
 
-/// Run the incremental tool-invocation backfill (Tier B). Off the hot path;
-/// safe to invoke on demand from the dashboard.
 pub async fn backfill_tool_invocations(db: &LocalDb) -> DbResult<ToolBackfillSummary> {
     queries::backfill_tool_invocations(db).await
 }
 
-/// Run startup analytics rollup repair passes. Spawn it on a background task at
-/// startup.
-///
-/// Live event inserts now maintain both rollups incrementally
-/// (`queries::maintain_rollups_on_insert`, hooked into the insert transaction),
-/// but events that predate that seam were never folded. The original historical
-/// pass populates both tiers — the Tier A token/cost fold and the Tier B
-/// reconstruct-based tool-invocation backfill — then records completion so it
-/// never re-scans the whole events table on later startups. Before folding, it
-/// fills `events.reported_model` for model-less jobs' events stored before that
-/// column existed, so the fold can attribute them. Both passes are resumable: a
-/// restart before completion continues the reported-model pass after its
-/// cursor and folds only the runs still past their watermark, in bounded write
-/// transactions, so live inserts never force the whole pass to start over.
-///
-/// A second marker versions the narrower result-timestamp repair added after `result_ts`
-/// existed: installs that already completed the original pass only revisit runs
-/// that have NULL-result tool_invocations rows. A third records the excerpt
-/// and shape of the last 30 days' failed calls, indexed before
-/// `tool_invocations` kept them.
 pub async fn run_historical_backfill(db: &LocalDb) -> DbResult<()> {
     let ran_full_backfill = if historical_backfill_complete(db).await? {
         false
@@ -70,7 +45,6 @@ pub async fn run_historical_backfill(db: &LocalDb) -> DbResult<()> {
     Ok(())
 }
 
-/// `analytics_rollup_backfill_state` columns marking one-time Tier B repairs.
 const TOOL_RESULTS_MARKER: &str = "tool_results_backfilled_at";
 const TOOL_ERROR_TEXT_MARKER: &str = "tool_error_text_backfilled_at";
 

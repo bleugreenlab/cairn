@@ -1,33 +1,13 @@
-//! What a failed tool call said, kept bounded and groupable.
-//!
-//! A failed call's `tool_invocations` row keeps an excerpt of its failure's
-//! message and that excerpt's [`error_shape`], so the refusals agents hit most
-//! can be counted with one `GROUP BY error_shape`. No DB, no I/O.
-//!
-//! The message of a batch `write` or `run` reply is its first failing item's
-//! own message, not the batch's count line, so one refusal reads the same
-//! whether it was sent alone or in a batch. The two count lines parsed here
-//! are produced by `cairn_common::delivery` (`N of M changes failed: [i]
-//! <target> <mode>: <error>`, followed by the JSON change report) and
-//! `cairn_common::read::run_failure_summary` (`N of M items failed: item K
-//! exited 1.`); a change there changes what this reads.
-
 use serde_json::Value;
 
-/// Most characters of a failure's message a row keeps.
 pub(crate) const MAX_EXCERPT_CHARS: usize = 300;
 
-/// Most characters of a normalised shape.
 pub(crate) const MAX_SHAPE_CHARS: usize = 160;
 
-/// The prefix the write handler gives a change it skipped because another
-/// item of an atomic batch was refused; that item's refusal is the message.
 const NOT_APPLIED_PREFIX: &str = "Not applied: item ";
 
-/// Where a URI ends besides whitespace: a closing quote, bracket or backtick.
 const URI_END: [char; 7] = ['"', '\'', '`', ')', ']', '}', '>'];
 
-/// The excerpt and shape a failed tool result is recorded with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolFailure {
     pub(crate) excerpt: String,
@@ -35,7 +15,6 @@ pub(crate) struct ToolFailure {
 }
 
 impl ToolFailure {
-    /// The failure recorded for a failed tool result's text.
     pub(crate) fn of(result_text: &str) -> Self {
         let excerpt: String = failure_message(result_text)
             .trim()
@@ -47,8 +26,6 @@ impl ToolFailure {
     }
 }
 
-/// The failure's own message: the first failing item's for a batch `write` or
-/// `run` reply, else the whole text.
 fn failure_message(text: &str) -> String {
     let text = text.trim();
     change_item_failure(text)
@@ -56,8 +33,6 @@ fn failure_message(text: &str) -> String {
         .unwrap_or_else(|| text.to_string())
 }
 
-/// The text after a leading `<n> of <m> <noun>`, or `None` when `text` does
-/// not open with that count.
 fn after_count<'a>(text: &'a str, noun: &str) -> Option<&'a str> {
     fn after_digits(s: &str) -> Option<&str> {
         let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -67,8 +42,7 @@ fn after_count<'a>(text: &'a str, noun: &str) -> Option<&'a str> {
     after_digits(rest)?.strip_prefix(' ')?.strip_prefix(noun)
 }
 
-/// A `write` reply's first failing change: read from the JSON change report
-/// when it is there, else from the count line's first listing.
+// WHY: Transcript replies embed the count line and change report rendered by cairn_common::delivery.
 fn change_item_failure(text: &str) -> Option<String> {
     let listed = after_count(text, "changes failed");
     let report_at = if text.starts_with('{') {
@@ -81,7 +55,6 @@ fn change_item_failure(text: &str) -> Option<String> {
     if let Some(error) = report_at.and_then(|at| report_failure(&text[at..])) {
         return Some(error);
     }
-    // `[i] <target> <mode>: <error>`; a target is one token and a mode a word.
     let item = listed?.strip_prefix(": [")?;
     let (_index, rest) = item.split_once("] ")?;
     let (_target, rest) = rest.split_once(' ')?;
@@ -94,8 +67,6 @@ fn change_item_failure(text: &str) -> Option<String> {
     Some(message[..end].to_string())
 }
 
-/// The first refused change's `error` in a JSON change report (the first
-/// value of `json`; anything after it is ignored).
 fn report_failure(json: &str) -> Option<String> {
     let report = serde_json::Deserializer::from_str(json)
         .into_iter::<Value>()
@@ -114,8 +85,7 @@ fn report_failure(json: &str) -> Option<String> {
         .map(|error| error.to_string())
 }
 
-/// A `run` reply's first failing item's ending (`exited 1`, `timed out`,
-/// `did not run`).
+// WHY: Transcript replies embed the failure summary rendered by cairn_common::read::run_failure_summary.
 fn run_item_failure(text: &str) -> Option<String> {
     let line = cairn_common::run_contract::without_batch_line(text)
         .lines()
@@ -124,8 +94,6 @@ fn run_item_failure(text: &str) -> Option<String> {
         .or_else(|| after_count(line, "item failed"))?
         .strip_prefix(": ")?;
     let listed = listed.strip_suffix('.').unwrap_or(listed);
-    // Failed items come first, then `; ` and the items that did not run; a
-    // batch with no failed item opens with `item 1, item 2 did not run`.
     let first = listed.split("; ").next()?;
     if first.ends_with(" did not run") {
         return Some("did not run".to_string());
@@ -137,7 +105,6 @@ fn run_item_failure(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod batch_line_tests {
-    /// A run result opens with its batch's handle; the failure line follows it.
     #[test]
     fn the_failing_item_is_read_past_the_batch_line() {
         let text = "Batch cairn:~/batches/6 (re-run of cairn:~/batches/5, 1 patch applied).\n1 of 2 items failed: item 2 exited 1.\nRan on **m**";
@@ -145,23 +112,6 @@ mod batch_line_tests {
     }
 }
 
-/// The shape of a failure message: the message with its particulars
-/// normalised away, so the same refusal about different things groups
-/// together. Applied in this order:
-///
-/// 1. every double-quoted span becomes `"…"`, together with an ellipsis that
-///    directly follows its closing quote (the mark of a quoted value cut
-///    short); an unclosed quote runs to the end;
-/// 2. every URI (`scheme://` up to whitespace or a closing quote, bracket or
-///    backtick) becomes `<uri>`;
-/// 3. every run of 8 or more hex characters becomes `<id>`, hyphens between
-///    hex characters belonging to the run so a UUID is one id;
-/// 4. every remaining run of digits becomes `N`;
-/// 5. whitespace collapses to single spaces;
-/// 6. the result is cut to [`MAX_SHAPE_CHARS`] characters.
-///
-/// Backticked names that hold no URI (`` `journal.refs` ``) and single-quoted
-/// words (`'append'`) are kept: they are the identity of the refusal.
 pub(crate) fn error_shape(message: &str) -> String {
     let shaped = digit_runs(&hex_ids(&uris(&quoted_spans(message))));
     shaped
@@ -200,7 +150,6 @@ fn uris(text: &str) -> String {
     let mut rest = text;
     while let Some(sep) = rest.find("://") {
         let head = &rest[..sep];
-        // Scheme characters are ASCII, so their count is their byte length.
         let scheme_len = head
             .chars()
             .rev()
@@ -330,7 +279,6 @@ mod tests {
         assert_eq!(failure.excerpt, REFS_B);
         assert_eq!(failure.shape, ToolFailure::of(REFS_A).shape);
 
-        // Without the report the count line's first listing is read.
         let cut = format!(
             "2 of 2 changes failed: [0] file:a.rs patch: {MODE}; [1] file:b.rs patch: other"
         );
