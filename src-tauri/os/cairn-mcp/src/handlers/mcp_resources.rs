@@ -1,14 +1,3 @@
-//! Read-side handler for the external MCP gateway family (`cairn://mcp/...`).
-//!
-//! Discovery and resource reads route here:
-//! - `cairn://mcp` — list configured servers with a one-line tool summary.
-//! - `cairn://mcp/<server>` — that server's tools (as compact `run`-style
-//!   invocation contracts) plus its resources.
-//! - `cairn://mcp/<server>/<resource-uri>` — proxied `resources/read`.
-//!
-//! Tool *invocation* never happens here — every `tools/call` goes through `run`
-//! (a tool may mutate). This handler is read-only by contract.
-
 use cairn_config::fleet::MachineServiceKey;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::mcp_servers::McpServerConfigExt;
@@ -26,14 +15,8 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::supervisor::machine::MachineServiceInstance;
 use std::collections::HashMap;
 
-/// The run behind a `cairn://mcp` request: the key its connections are pooled
-/// under and the servers it can see. A tool call resolves the same two things
-/// (`run::resolve`), which is what lets a read report on, and a restart drop,
-/// the very connection that run's calls use.
 pub struct McpCaller {
     session_key: String,
-    /// The run's project config source. Its checkout also scopes project
-    /// credentials and catalogs, which are keyed by checkout, not by source.
     project: Option<cairn_core::config::project_source_context::ProjectSourceContext>,
     project_id: Option<String>,
     project_servers: HashMap<String, McpServerConfig>,
@@ -42,8 +25,6 @@ pub struct McpCaller {
 }
 
 impl McpCaller {
-    /// Reads tolerate a missing run context (workspace-only servers, pooled
-    /// under the request's cwd), exactly as tool calls do.
     pub async fn resolve(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
         let run_context = cairn_core_base::run_context::lookup_run(&orch.db.local, request)
             .await
@@ -84,8 +65,6 @@ impl McpCaller {
         }
     }
 
-    /// `(session key, server key)` for this run's pooled connection to
-    /// `server`, or the unknown-server message.
     pub fn connection_key(
         &self,
         config_dir: &std::path::Path,
@@ -100,8 +79,6 @@ impl McpCaller {
     }
 }
 
-/// The run's project config source, or none when it cannot be resolved: the
-/// run then sees workspace servers only, never a guessed checkout's config.
 pub(crate) async fn run_project_source(
     orch: &Orchestrator,
     project_id: &str,
@@ -118,7 +95,6 @@ pub(crate) async fn run_project_source(
     .ok()
 }
 
-/// Handle `read cairn://mcp...`.
 pub async fn handle_mcp_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -127,8 +103,6 @@ pub async fn handle_mcp_read(
 ) -> Result<String, String> {
     let caller = McpCaller::resolve(orch, request).await;
 
-    // A machine service is described from its instance set, which needs no
-    // gateway connection and is shown whether or not a machine has it ready.
     if let Some(server) = server.as_deref() {
         let source = caller.project.as_ref().map(|project| project.source());
         if let Some(entry) = cairn_core::config::mcp_servers::machine_service_entry_named(
@@ -170,21 +144,18 @@ pub async fn handle_mcp_read(
     let read = caller.read_context(&orch.config_dir);
 
     match (server, resource) {
-        // List all configured servers (summary: names + one-line tool list).
         (None, _) => {
             let instances_for = |key: &MachineServiceKey| {
                 cairn_core::internal::project_services::supervisor::machine::instances(orch, key)
             };
             Ok(list_servers(gateway.as_ref(), &read, servers, &instances_for).await)
         }
-        // One server: full tool inputSchemas + resources.
         (Some(server), None) => {
             let Some(entry) = servers.get(&server) else {
                 return Err(unknown_server(&orch.config_dir, &server, servers));
             };
             Ok(describe_server(gateway.as_ref(), &read, &read.target(&server, entry)).await)
         }
-        // Proxied resources/read.
         (Some(server), Some(uri)) => {
             let Some(entry) = servers.get(&server) else {
                 return Err(unknown_server(&orch.config_dir, &server, servers));
@@ -215,7 +186,6 @@ pub async fn handle_mcp_read(
     }
 }
 
-/// What an authorized read knows about the run making it.
 struct ReadContext<'a> {
     config_dir: &'a std::path::Path,
     session_key: &'a str,
@@ -248,14 +218,11 @@ impl<'a> ReadContext<'a> {
     }
 }
 
-/// One server, as an authorized read binds its catalog.
 struct DiscoveryTarget<'a> {
     name: &'a str,
-    /// What the gateway connects.
     authored: &'a McpServerConfig,
-    /// The entry as written: what a recorded catalog is bound to. It differs
-    /// from `authored` only for a fleet service, whose launch the host
-    /// resolves and whose managed path moves with every pin bump.
+    // WHY: a fleet service's resolved launch path moves with each pin bump, so a
+    // recorded catalog binds to the entry as written.
     identity: &'a McpServerConfig,
     owner: String,
     scope: ToolScope<'a>,
@@ -351,8 +318,8 @@ impl RefreshLimiter {
             failures: 0,
         });
         entry.in_flight = true;
-        // Reserve the failure interval before awaiting: cancellation is a failed
-        // attempt too, not a way to bypass reconnect backoff.
+        // WHY: the slot is reserved before the fetch awaits, so a cancelled fetch still
+        // counts as a failed attempt.
         let multiplier = 1_u32 << entry.failures.min(4);
         entry.next_attempt = now + (REFRESH_INTERVAL * multiplier).min(MAX_REFRESH_BACKOFF);
         entry.failures = entry.failures.saturating_add(1);
@@ -381,8 +348,6 @@ fn refresh_limiter() -> &'static std::sync::Mutex<RefreshLimiter> {
     LIMITER.get_or_init(|| std::sync::Mutex::new(RefreshLimiter::default()))
 }
 
-/// A process-local attempt reservation, released even if the read is cancelled.
-/// The scoped credential key distinguishes workspace and project servers.
 struct RefreshPermit {
     key: (std::path::PathBuf, String),
     started: std::time::Instant,
@@ -413,13 +378,9 @@ impl Drop for RefreshPermit {
     }
 }
 
-/// Where a listing came from, for the reader of an untrusted result.
 enum CatalogSource {
-    /// A record that verified against the current request's binding.
     Cached(CatalogRecord),
-    /// Fetched just now and recorded.
     Captured(CatalogRecord),
-    /// Fetched just now and deliberately not recorded.
     Live { reason: String },
 }
 
@@ -438,12 +399,6 @@ fn now_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
-/// The binding inputs an authorized request can know before connecting.
-///
-/// `establish` creates a missing static witness under the mutation lock; it is
-/// false for the post-fetch read, which already holds that lock. An `Err` names
-/// why this server's catalog cannot be cached right now; it is a reason, not a
-/// failure, and the tools are still fetched live.
 fn catalog_context(
     target: &DiscoveryTarget<'_>,
     establish: bool,
@@ -515,8 +470,6 @@ fn catalog_context(
     })
 }
 
-/// A non-secret description of where the server is: the authored command for
-/// stdio, or the authored URL without userinfo, query or fragment.
 fn public_endpoint(authored: &McpServerConfig) -> String {
     if authored.transport == "stdio" {
         return authored.command.clone().unwrap_or_default();
@@ -539,17 +492,6 @@ fn public_endpoint(authored: &McpServerConfig) -> String {
     }
 }
 
-/// Re-read everything the record is bound to and publish, all under the
-/// mutation lock, so no credential change or removal can land between the check
-/// and the write.
-///
-/// The after-context is rebuilt from the registry as it is *now*, not from the
-/// definition the request started with: a server removed (or redefined) during
-/// the fetch must not be published. The withdrawal count additionally refuses a
-/// capture that began before a removal even if an identical definition has
-/// been re-added since. Removal paths withdraw and change the registry in one
-/// critical section under the same lock (`withdraw_and_unregister`), so no
-/// publication can land between the two.
 fn publish(
     read: &ReadContext<'_>,
     target: &DiscoveryTarget<'_>,
@@ -599,21 +541,11 @@ fn publish(
     )
 }
 
-/// The authorized discovery path: a verified cached record, else a fetch.
-///
-/// Ordering is what makes a recorded catalog honest. The witnesses are read
-/// before any credential is expanded, because content fetched with credentials
-/// read *before* the witness could be tagged with a later generation and then
-/// verify against it. The fetch uses a connection opened for it alone, and the
-/// witnesses must read the same again, under the lock, before anything is
-/// written. Every other interleaving yields a miss or no write.
 async fn discover_tools(
     gateway: &dyn McpGateway,
     read: &ReadContext<'_>,
     target: &DiscoveryTarget<'_>,
 ) -> Result<DiscoveredTools, String> {
-    // Each machine's resident is probed by its supervisor, which owns that
-    // catalog; no single connection could list one for the server.
     if target.authored.transport == cairn_core::config::mcp_servers::MACHINE_SERVICE_TRANSPORT {
         return Err(format!(
             "`{}` is a machine service; read cairn://mcp/{} for each machine's tools",
@@ -658,10 +590,6 @@ async fn discover_tools(
     let (before, withdrawal_epoch) = match before {
         Ok(before) => before,
         Err(reason) => {
-            // Uncached is not a licence to reuse the pool: a pooled connection
-            // opened before a credential change still answers as the old
-            // account. Discovery is always unpooled; failing to bind only
-            // means nothing is recorded.
             let catalog = gateway
                 .list_tools_fresh(&target.credential_key, &config)
                 .await?;
@@ -736,9 +664,6 @@ async fn describe_server(
 ) -> String {
     let server = target.name;
     let mut out = format!("# MCP server: {server} ({})\n", target.authored.transport);
-    // Taken before anything below touches the pool: listing resources goes
-    // through it and would repair a closed connection, hiding the very state
-    // this section exists to show.
     out.push_str(&render_connection(
         server,
         gateway.connection_status(read.session_key, &target.credential_key),
@@ -804,8 +729,6 @@ async fn describe_server(
     out
 }
 
-/// One line for a machine service in the server list: each selected machine
-/// with its state, and its tool count while it serves.
 fn machine_service_summary(server: &str, instances: &[MachineServiceInstance]) -> String {
     if instances.is_empty() {
         return format!("not installed on any machine — read cairn://mcp/{server}");
@@ -826,15 +749,6 @@ fn machine_service_summary(server: &str, instances: &[MachineServiceInstance]) -
     format!("{} — read cairn://mcp/{server}", machines.join("; "))
 }
 
-/// `read cairn://mcp/<server>` for a machine service: one section per machine
-/// it is selected on, each with that machine's state and its own probed
-/// catalog. Catalogs are never merged, because what a tool can do differs by
-/// platform, and a tool only one machine advertises must not read as the
-/// server's.
-///
-/// The catalog is the one each machine's supervisor probed. Nothing here
-/// connects, records a catalog, or binds a credential: a machine service has
-/// none to witness.
 fn describe_machine_service(
     server: &str,
     key: &MachineServiceKey,
@@ -927,9 +841,6 @@ fn describe_machine_service(
     out
 }
 
-/// The calling run's connection to `server`: whether one is pooled, whether it
-/// has closed, and how the last server process behind it ended. Rendered only
-/// when the host can observe its connections.
 fn render_connection(server: &str, status: Option<McpConnectionStatus>) -> String {
     let Some(status) = status else {
         return String::new();
@@ -970,20 +881,6 @@ fn render_connection(server: &str, status: Option<McpConnectionStatus>) -> Strin
     out
 }
 
-/// Render a tool as a compact, scannable `run`-style invocation contract:
-///
-/// ```text
-/// ### look — Observe Axon's current surface...
-/// run {target:"cairn://mcp/axon/look", payload:{args_json:{
-///   app?: string    — Bundle id, pid, app name...
-///   depth?: number  — Maximum tree depth...
-/// }}}
-/// ```
-///
-/// Each property renders as `name(?): type — description` (a trailing `?` marks
-/// an optional argument). The schema is flattened one level; a property whose
-/// type cannot be expressed simply (oneOf/anyOf, nested object) falls back to
-/// compact inline JSON while keeping its description.
 const MAX_DESCRIPTION_CHARS: usize = 2_048;
 const MAX_SCHEMA_BYTES: usize = 16 * 1_024;
 const MAX_TOOL_NAME_BYTES: usize = 256;
@@ -1001,9 +898,6 @@ fn render_tool_contract(server: &str, tool: &McpToolDef) -> String {
     render_tool_contract_on(server, tool, None)
 }
 
-/// [`render_tool_contract`], as a whole `run` call naming `executor` when the
-/// tool is one machine's of several: the selector is call-level, never inside
-/// an item, so the template carries the batch around the item.
 fn render_tool_contract_on(server: &str, tool: &McpToolDef, executor: Option<&str>) -> String {
     if tool.name.len() > MAX_TOOL_NAME_BYTES {
         return "\n(tool omitted: name exceeds local 256-byte limit)\n".to_string();
@@ -1047,8 +941,6 @@ fn render_tool_contract_on(server: &str, tool: &McpToolDef, executor: Option<&st
     match props {
         Some(props) if !props.is_empty() => {
             out.push_str(&format!("{open}\n"));
-            // Do not pad to the longest property: a hostile long key repeated
-            // across many rows would amplify a bounded schema quadratically.
             let rows: Vec<(String, String)> = props
                 .iter()
                 .map(|(name, spec)| {
@@ -1071,17 +963,12 @@ fn render_tool_contract_on(server: &str, tool: &McpToolDef, executor: Option<&st
             out.push_str(&format!("{close}\n"));
         }
         _ => {
-            // Argless tool.
             out.push_str(&format!("{open}{close}\n"));
         }
     }
     out
 }
 
-/// The displayed type for a schema property. A simple `type` (string or array of
-/// strings joined by `|`) is used directly; anything else (oneOf/anyOf, nested
-/// object, no declared type) falls back to compact inline JSON of the property
-/// with its description stripped.
 fn property_type(spec: &serde_json::Value) -> String {
     match spec.get("type") {
         Some(serde_json::Value::String(t)) => return t.clone(),
@@ -1093,8 +980,6 @@ fn property_type(spec: &serde_json::Value) -> String {
         }
         _ => {}
     }
-    // Fallback: compact JSON of the property, minus its (separately rendered)
-    // description.
     let mut compact = spec.clone();
     if let Some(obj) = compact.as_object_mut() {
         obj.remove("description");
@@ -1102,7 +987,6 @@ fn property_type(spec: &serde_json::Value) -> String {
     serde_json::to_string(&compact).unwrap_or_else(|_| spec.to_string())
 }
 
-/// A property's bounded description collapsed to one scannable line.
 fn property_desc(spec: &serde_json::Value) -> String {
     spec.get("description")
         .and_then(|v| v.as_str())
@@ -1159,13 +1043,11 @@ mod tests {
 
         type Hook = Box<dyn FnOnce() + Send>;
 
-        /// Counts which fetch path ran, and can change credentials mid-fetch.
         struct ScriptedGateway {
             pooled: AtomicUsize,
             fresh: AtomicUsize,
             during_fresh_fetch: Mutex<Option<Hook>>,
             protocols: Vec<String>,
-            /// What `connection_status` answers, and who asked.
             status: Option<McpConnectionStatus>,
             status_asked: Mutex<Vec<(String, String)>>,
         }
@@ -1235,8 +1117,6 @@ mod tests {
                 _: &str,
                 _: &cairn_core::internal::security::BrokeredMcpConfig,
             ) -> Result<Vec<McpResourceDef>, String> {
-                // Listing resources goes through the pool, which repairs a
-                // closed connection; the status must already be taken.
                 assert!(
                     self.status.is_none() || !self.status_asked.lock().unwrap().is_empty(),
                     "the connection was touched before its status was read"
@@ -1266,8 +1146,7 @@ mod tests {
             async fn close_session(&self, _: &str) {}
         }
 
-        /// A user-authored stdio server whose `${VAR}` is `var`, named
-        /// uniquely because the test keychain is shared by the process.
+        // WHY: the test keychain is process-wide, so each fixture needs a unique name.
         struct Fixture {
             dir: tempfile::TempDir,
             name: String,
@@ -1286,8 +1165,6 @@ mod tests {
                 )
             }
 
-            /// Registered in the fixture's own settings, because publication
-            /// re-reads the registry rather than trusting the request's copy.
             fn with_config(name: &str, config: serde_json::Value) -> Self {
                 secrets::mock_keychain::install();
                 let config: McpServerConfig = serde_json::from_value(config).unwrap();
@@ -1313,7 +1190,6 @@ mod tests {
                 }
             }
 
-            /// What a deletion path does: the registry first, then the catalog.
             fn remove(dir: &std::path::Path, name: &str) {
                 cairn_core::config::mcp_servers::delete_workspace_mcp_server(dir, name).unwrap();
                 mcp_tools::remove_server(dir, ToolScope::Workspace, name).unwrap();
@@ -1334,8 +1210,6 @@ mod tests {
                 }
             }
 
-            /// The refresh limiter is process-global; release this server's
-            /// reservation so one test can observe several refetches.
             fn allow_refetch(&self) {
                 refresh_limiter()
                     .lock()
@@ -1370,8 +1244,6 @@ mod tests {
         async fn unavailable_credentials_refuse_discovery_before_connecting() {
             let f = Fixture::new("discovery-unavailable");
             let mut gateway = ScriptedGateway::new();
-            // Even without catalog caching, expansion must not treat a store
-            // failure as permission to send empty credentials.
             gateway.protocols.clear();
             let service = format!("computer.cairn.mcp.{}", cairn_common::paths::env_str());
             let _gate = secrets::mock_keychain::block_reads(
@@ -1399,7 +1271,6 @@ mod tests {
             let first = fixture.discover(&gateway).await;
             assert!(matches!(first.source, CatalogSource::Captured(_)));
             assert_eq!(first.tools.len(), 1);
-            // A cacheable fetch never reuses a pooled connection.
             assert_eq!(gateway.counts(), (0, 1));
 
             let second = fixture.discover(&gateway).await;
@@ -1449,8 +1320,6 @@ mod tests {
             let store = fixture.dir.path().join("mcp_tools.json");
             let prior = std::fs::read(&store).unwrap();
 
-            // Account B makes the prior record miss; the refetch is then
-            // overtaken by account C before it can publish.
             secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-b").unwrap();
             let key = fixture.name.clone();
             *gateway.during_fresh_fetch.lock().unwrap() = Some(Box::new(move || {
@@ -1464,8 +1333,6 @@ mod tests {
         #[tokio::test]
         async fn a_removal_during_the_fetch_is_never_undone() {
             for readd in [false, true] {
-                // Credential-free, so no credential witness can catch it: only
-                // the registry and the withdrawal count stand in the way.
                 let raw = serde_json::json!({"command": "plain-tool"});
                 let fixture =
                     Fixture::with_config(&format!("discovery-removed-{readd}"), raw.clone());
@@ -1485,7 +1352,6 @@ mod tests {
                 live_reason(&discovered);
                 assert!(!fixture.recorded(), "re-added: {readd}");
                 if readd {
-                    // The identical re-add is captured afresh, never from before.
                     let next = fixture.discover(&gateway).await;
                     assert!(matches!(next.source, CatalogSource::Captured(_)));
                 }
@@ -1519,17 +1385,12 @@ mod tests {
             }
         }
 
-        /// Dispatch selection only: the scripted gateway has no real pool, so
-        /// this proves discovery never chooses the pooled API, not a two-account
-        /// transport exchange. The transport's unpooled path is covered by the
-        /// hostile stdio test.
         #[tokio::test]
         async fn an_uncached_listing_never_dispatches_to_the_pooled_api() {
             let fixture = Fixture::new("discovery-no-pool");
             secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-a").unwrap();
             let gateway = ScriptedGateway::new();
             fixture.discover(&gateway).await;
-            // Account B's save is interrupted: uncacheable from here on.
             secrets::interrupt_mutation_for_test(&fixture.name);
             fixture.discover(&gateway).await;
             assert_eq!(gateway.counts(), (0, 2), "the pooled path must not be used");
@@ -1557,7 +1418,6 @@ mod tests {
                 let discovered = fixture.discover(&gateway).await;
                 live_reason(&discovered);
                 assert_eq!(discovered.tools.len(), 1);
-                // Refetching cannot stabilize the witness or persist anything.
                 assert!(!fixture.recorded());
             }
             secrets::reconcile_static_witness(&fixture.name).unwrap();
@@ -1708,9 +1568,6 @@ mod tests {
         .collect()
     }
 
-    /// Each machine is its own section with its own catalog: a tool only the
-    /// macOS machine has appears under it alone, and a machine that serves
-    /// nothing is still named with its state.
     #[test]
     fn a_machine_service_reads_as_one_section_per_machine_never_merged() {
         use cairn_core::internal::project_services::supervisor::machine::InstanceState;

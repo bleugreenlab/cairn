@@ -1,7 +1,3 @@
-//! MCP resource handlers for terminal and issue resources.
-//!
-//! Provides the read_resource handler for terminal output.
-
 use serde::{Deserialize, Serialize};
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -12,46 +8,25 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
 
-/// Terminal read result for read_resource response.
-///
-/// `output` carries a one-line status banner followed by the rendered buffer.
-/// The structured status fields mirror the banner so callers can branch on them
-/// without parsing text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalReadResult {
-    /// Status banner plus rendered terminal output (the full buffer by default,
-    /// or only the bytes appended since the cursor when read with `?new=true`).
     output: String,
-    /// Terminal status: "running", "exited", or "error".
     status: String,
-    /// Exit code if the terminal has exited.
     exit_code: Option<i32>,
-    /// Why the terminal ended, present only when Cairn settled it after
-    /// proving its process gone ("process lost: ...").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_reason: Option<String>,
-    /// Bytes returned in this read.
     new_bytes: usize,
-    /// Total bytes in the terminal buffer.
     total_bytes: usize,
-    /// Seconds the terminal has been (or was) running, measured from spawn time.
     #[serde(default)]
     runtime_secs: Option<i64>,
-    /// Seconds since the most recent output byte; `None` when there has been no
-    /// output (or the live session is gone).
     #[serde(default)]
     idle_secs: Option<i64>,
-    /// For a recovering terminal: when it settles as lost unless an executor
-    /// re-advertises it (Unix seconds).
     #[serde(default, rename = "settlesAt", skip_serializing_if = "Option::is_none")]
     settles_at: Option<i64>,
-    /// When Cairn lost sight of the terminal's process (Unix seconds), where
-    /// its run clock stops.
     #[serde(default, rename = "lostAt", skip_serializing_if = "Option::is_none")]
     lost_at: Option<i64>,
 }
 
-/// Explain why a database cannot be addressed beneath an execution node.
 pub(crate) fn thread_db_hint(uri: &str) -> Option<String> {
     let identity = split_target_query(uri)
         .map(|split| split.identity)
@@ -76,10 +51,6 @@ pub(crate) fn thread_db_hint(uri: &str) -> Option<String> {
     )
 }
 
-/// The refusal for a `cairn://` address the grammar does not accept: a retired
-/// address's named replacement when there is one, otherwise the grammar's own
-/// account of whether the address is garbled or names something this runner
-/// does not have.
 pub fn unparsed_uri_refusal(uri: &str, refusal: &cairn_uri::UriRefusal) -> String {
     resource_uri_hint(uri)
         .unwrap_or_else(|| cairn_common::uri_refusal::refusal_message(uri, refusal))
@@ -111,9 +82,6 @@ fn node_buckets_hint(uri: &str) -> Option<String> {
     ))
 }
 
-/// Name the address inference recipes moved to when they became profiles, so
-/// the retired `cairn://inference/recipes` is refused with its replacement
-/// rather than as an unknown URI. Workflow recipes keep `cairn://recipes`.
 fn inference_recipes_hint(uri: &str) -> Option<String> {
     let identity = split_target_query(uri)
         .map(|split| split.identity)
@@ -128,20 +96,11 @@ fn inference_recipes_hint(uri: &str) -> Option<String> {
     ))
 }
 
-/// Payload for read_resource request. Terminal-specific params (`new`, `full`,
-/// `annotations`) ride in the URI query string and are parsed there; any extra
-/// JSON fields are ignored, so an older client sending `full` still deserializes.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReadResourcePayload {
     uri: String,
 }
 
-/// Handle read_resource request - returns terminal output for a given URI.
-///
-/// Reads are idempotent by default: a plain read returns the full buffer and
-/// does NOT advance the per-terminal cursor, so repeated reads are stable.
-/// `?new=true` switches to incremental mode, returning only the bytes appended
-/// since the last `new=true` read and advancing the cursor.
 pub(crate) async fn handle_read_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -171,9 +130,6 @@ pub(super) async fn read_terminal_resource(
     let info = match lookup_terminal_info(&orch.db.local, &parsed).await {
         Ok(Some(info)) => info,
         Ok(None) => {
-            // A dormant thread has no session job, so listing its slugs would
-            // report an empty scope rather than the reason it is empty. Every
-            // other owner keeps the terminal-shaped answer below.
             if let Some(reason) = thread_without_session_reason(&orch.db.local, &parsed).await {
                 return terminal_error_json(reason);
             }
@@ -190,19 +146,12 @@ pub(super) async fn read_terminal_resource(
         }
     };
 
-    // Every terminal tees its output into a retained capture. Post-exit reads
-    // serve it over the truncated `output_tail`, and the banner names its
-    // retained URI, which stays readable after this terminal is replaced or
-    // released. A terminal from before retained capture has its scratch log
-    // instead, whose path the banner shows while it exists.
     let record =
         cairn_core_base::execution_outputs::load_for_terminal(&orch.db.local, &info.terminal_id)
             .await
             .ok()
             .flatten();
     let (log_path, banner_log_path) = match record.as_ref() {
-        // A capture on a volume that is not mounted has no path; the read then
-        // falls back to the row's `output_tail` as it does for a missing file.
         Some(record) => (
             cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir)
                 .record_path(record)
@@ -259,7 +208,6 @@ pub(super) async fn read_terminal_resource(
         restart_never: info.restart_policy == "never",
         retained: record.as_ref().map(retained_clause),
         output_gap: (dropped > 0).then(|| {
-            // If this was already a transcript read, the attempt above failed.
             let remedy = if !wants_transcript
                 && log_path
                     .as_ref()
@@ -318,16 +266,6 @@ pub(super) async fn read_terminal_resource(
     .unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Why a THREAD's terminal lookup found nothing, when the reason is that the
-/// thread has never run rather than that the slug is unknown.
-///
-/// Scoped to threads deliberately. For a node, "Terminal 'ci' not found" plus
-/// the slugs in scope is the established and more useful answer even when the
-/// node job itself is missing — a terminal read should report about terminals.
-/// A dormant thread is the case that answer cannot serve: it has no session job,
-/// so the slug list is empty and says nothing about why.
-///
-/// `None` means the URI is not thread-owned, or the thread has a session.
 async fn thread_without_session_reason(db: &LocalDb, parsed: &ParsedTerminalUri) -> Option<String> {
     let (number, exec_seq, node_id) = (
         parsed.issue_number?,
@@ -361,7 +299,6 @@ async fn thread_without_session_reason(db: &LocalDb, parsed: &ParsedTerminalUri)
     })
 }
 
-/// How a banner names a terminal's retained record.
 fn retained_clause(record: &cairn_core_base::execution_outputs::OutputRecord) -> String {
     let mut clause = format!(
         "retained output: {} ({})",
@@ -397,18 +334,12 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// What a banner says about a terminal's place in recovery.
 #[derive(Debug, Default)]
 struct BannerLifecycle {
-    /// When Cairn lost sight of the process (Unix seconds).
     lost_at: Option<i64>,
-    /// When a recovering terminal settles as lost (Unix seconds).
     settles_at: Option<i64>,
-    /// The terminal carries `restart: never`. The default is not shown.
     restart_never: bool,
-    /// How the terminal's retained record is named, when it has one.
     retained: Option<String>,
-    /// Bytes omitted by the live ring, with the way to recover them.
     output_gap: Option<String>,
 }
 
@@ -416,11 +347,6 @@ fn describe_unix_clock(unix_secs: i64) -> String {
     cairn_common::executor_protocol::describe_clock((unix_secs.max(0) as u64) * 1000)
 }
 
-/// Human-readable status banner shown as the first line of a terminal read.
-/// Distinguishes "running but quiet" (running + age of last output) from "dead"
-/// (exited + code, or the reason Cairn recorded when no code exists) so a
-/// polling agent has something actionable. A recovering terminal names the
-/// moment it settles, and its clock stops where Cairn lost it.
 #[allow(clippy::too_many_arguments)]
 fn format_status_banner(
     slug: &str,
@@ -490,15 +416,12 @@ fn format_status_banner(
     if let Some(gap) = lifecycle.output_gap.as_deref() {
         parts.push(gap.to_string());
     }
-    // A terminal from before retained capture names its scratch log, only
-    // while the file actually exists.
     if let Some(path) = log_path.filter(|p| p.exists()) {
         parts.push(format!("log: {}", path.display()));
     }
     format!("[terminal {slug}: {}]", parts.join(", "))
 }
 
-/// Compact duration: `45s`, `2m05s`, `1h03m`.
 fn fmt_duration(secs: i64) -> String {
     let s = secs.max(0);
     if s < 60 {
@@ -526,18 +449,13 @@ fn not_found_message(slug: &str, slugs: &[String]) -> String {
 
 #[derive(Debug, Clone)]
 struct TerminalInfo {
-    /// The row's id, which its retained capture record is found by.
     terminal_id: String,
     session_id: String,
     status: String,
     exit_code: Option<i32>,
     created_at: i64,
     exited_at: Option<i64>,
-    /// Retained tail of the buffer for an exited terminal whose live PTY session
-    /// is gone, so a post-exit read still returns its final output.
     output_tail: Option<String>,
-    /// Owning job id, used to locate the persisted scratch log for a job-scoped
-    /// agent terminal. `None` for a project terminal (no log file).
     job_id: Option<String>,
     exit_reason: Option<String>,
     lost_at: Option<i64>,
@@ -603,9 +521,6 @@ async fn lookup_terminal_info(
     .await
 }
 
-/// List the terminal slugs that exist in the same scope as `parsed`, for a
-/// helpful "not found" message. Project scope lists project-level terminals;
-/// node scope lists the node job's terminals.
 async fn list_terminal_slugs_in_scope(
     db: &LocalDb,
     parsed: &ParsedTerminalUri,
@@ -623,7 +538,6 @@ async fn list_terminal_slugs_in_scope(
     cairn_core::internal::execution::terminal_refs::owner_slugs(db, &owner).await
 }
 
-/// Parsed terminal URI components
 #[derive(Debug)]
 struct ParsedTerminalUri {
     project_key: String,
@@ -631,7 +545,6 @@ struct ParsedTerminalUri {
     exec_seq: Option<i32>,
     node_id: Option<String>,
     slug: String,
-    /// `?new=true`: incremental cursor read instead of the idempotent full buffer.
     new: bool,
     annotations_suppressed: bool,
     anchor_uri: String,
@@ -639,7 +552,6 @@ struct ParsedTerminalUri {
 
 const VIEW_GRAMMAR_KEYS: &[&str] = &["offset", "limit", "char_offset"];
 
-/// Detect malformed task terminal-like shapes and return a targeted hint.
 pub(crate) fn task_terminal_hint(uri: &str) -> Option<String> {
     let identity = split_target_query(uri)
         .map(|split| split.identity)
@@ -668,11 +580,6 @@ fn terminal_shape_error(identity: &str) -> String {
     )
 }
 
-/// Parse a terminal URI into components, applying the terminal-specific query
-/// params (`new`, `full`, `annotations`) and ignoring the universal read grammar
-/// (`offset`/`limit`/`grep`...), which the batch view layer owns. Any other param
-/// is an error that names the offending key; a non-terminal URI shape returns an
-/// error that names the expected shape.
 fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
     let split =
         split_target_query(uri).map_err(|error| format!("Malformed URI '{uri}': {error}"))?;
@@ -719,17 +626,10 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
         }
     }
 
-    // Normalize a thread descendant onto its node family FIRST, so this surface
-    // reads the same map the read and write dispatchers do. Without it the
-    // terminal route carried its own thread-path interpreter, which knew only
-    // the session-level `terminal/<slug>` shape — so a thread TASK could create
-    // a terminal (the write path resolves it) and then not read it back.
     let resource =
         cairn_core::internal::execution::terminal_refs::terminal_resource(&split.identity)
             .ok_or_else(|| terminal_shape_error(&split.identity))?;
     let anchor_uri = resource.to_uri();
-    // A capture is addressed by its owner, never by a private id: refuse the id
-    // rather than read whatever terminal holds the slug now.
     if output_id {
         return Err(format!(
             "Terminal output is read at {anchor_uri}/output, not by an `output` id."
@@ -785,13 +685,6 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
 
 async fn append_inline_annotations(_orch: &Orchestrator, _output: &mut String, _anchor_uri: &str) {}
 
-/// Read the live buffer for `session_id` and render it via the cursor model.
-/// Returns (output, new_bytes, total_bytes, idle_secs, dropped_bytes). Idempotent reads
-/// (`consume == false`) return the whole buffer and leave the cursor untouched;
-/// incremental reads (`consume == true`) return bytes since the cursor and
-/// advance it. The cursor is the terminal's own (see `OutputRing`), shared by
-/// every reader and gone with the session. Plain reads count all bytes the
-/// ring has overwritten; incremental reads count only those since the cursor.
 #[allow(clippy::too_many_arguments)]
 fn get_buffer_content(
     orch: &Orchestrator,
@@ -806,8 +699,6 @@ fn get_buffer_content(
         let session_arc = sessions.get(session_id)?;
         let session = session_arc.lock().ok()?;
         let buffer = session.output_buffer.as_ref()?;
-        // Snapshot and claim under one acquisition, so two concurrent
-        // `?new=true` reads of one terminal claim disjoint ranges.
         let (bytes, start, dropped) = {
             let mut ring = buffer.lock().ok()?;
             let bytes = ring.to_vec();
@@ -831,10 +722,6 @@ fn get_buffer_content(
     let (bytes, start, dropped, idle) = match snapshot {
         Some(value) => value,
         None => {
-            // No live PTY session. For an exited terminal, serve the full
-            // persisted log if present; the retained `output_tail` is only the
-            // last-resort fallback for when the scratch file is gone (e.g. a
-            // reboot reaped the OS temp root).
             if status != "running" {
                 if let Some(rendered) = log_path.and_then(read_terminal_log) {
                     let len = rendered.len();
@@ -859,9 +746,6 @@ fn get_buffer_content(
     (output, new_bytes, total_bytes, idle_secs, dropped)
 }
 
-/// Read a terminal's persisted scratch log and render it the same way a live
-/// read does (strip raw ANSI). Returns `None` when the file is absent or empty,
-/// so the caller falls back to the retained `output_tail`.
 fn read_terminal_log(path: &std::path::Path) -> Option<String> {
     let raw = std::fs::read(path).ok()?;
     if raw.is_empty() {
@@ -870,7 +754,6 @@ fn read_terminal_log(path: &std::path::Path) -> Option<String> {
     Some(strip_ansi_sequences(&String::from_utf8_lossy(&raw)))
 }
 
-/// Render `bytes[start..]`. Returns (output, new_bytes, total_bytes).
 fn render_buffer_slice(bytes: &[u8], start: usize) -> (String, usize, usize) {
     let total = bytes.len();
     let start = start.min(total);
@@ -885,30 +768,19 @@ fn render_buffer_slice(bytes: &[u8], start: usize) -> (String, usize, usize) {
     (output, new_bytes, total)
 }
 
-/// Strip ANSI escape sequences from terminal output for cleaner agent consumption.
-/// Removes color codes, cursor movement, and other control sequences.
-/// Process raw PTY output into clean text by emulating basic terminal semantics.
-///
-/// Handles: ANSI escape sequences, carriage return (line overwrite),
-/// backspace, and other control characters. Produces the "screen content"
-/// an interactive terminal would display, not the raw byte stream.
 pub fn strip_ansi_sequences(input: &str) -> String {
-    // We emulate a simple terminal: a list of completed lines plus a current line buffer.
     let mut lines: Vec<String> = Vec::new();
     let mut line: Vec<char> = Vec::new();
-    let mut cursor: usize = 0; // cursor position within current line
+    let mut cursor: usize = 0;
     let mut chars = input.chars().peekable();
 
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => {
-                // ESC - start of escape sequence
                 if let Some(&next) = chars.peek() {
                     match next {
                         '[' => {
-                            // CSI sequence: ESC [ (params) final_byte
-                            chars.next(); // consume '['
-                                          // Collect parameter bytes
+                            chars.next();
                             let mut params = String::new();
                             while let Some(&ch) = chars.peek() {
                                 if ch.is_ascii_alphabetic() || ch == '@' || ch == '`' {
@@ -917,17 +789,13 @@ pub fn strip_ansi_sequences(input: &str) -> String {
                                 params.push(ch);
                                 chars.next();
                             }
-                            // Consume final byte
                             let final_byte = chars.next();
-                            // Handle cursor movement CSI sequences
                             match final_byte {
                                 Some('K') => {
-                                    // Erase in Line
                                     let n: usize = params.parse().unwrap_or(0);
                                     match n {
-                                        0 => line.truncate(cursor), // erase to end
+                                        0 => line.truncate(cursor),
                                         1 => {
-                                            // erase to start
                                             for i in 0..cursor.min(line.len()) {
                                                 line[i] = ' ';
                                             }
@@ -940,22 +808,17 @@ pub fn strip_ansi_sequences(input: &str) -> String {
                                     }
                                 }
                                 Some('C') => {
-                                    // Cursor Forward
                                     let n: usize = params.parse().unwrap_or(1).max(1);
                                     cursor = (cursor + n).min(line.len());
                                 }
                                 Some('D') => {
-                                    // Cursor Back
                                     let n: usize = params.parse().unwrap_or(1).max(1);
                                     cursor = cursor.saturating_sub(n);
                                 }
-                                _ => {
-                                    // Other CSI sequences (colors, etc.) — skip
-                                }
+                                _ => {}
                             }
                         }
                         ']' => {
-                            // OSC sequence: ESC ] ... (ST or BEL)
                             chars.next();
                             while let Some(ch) = chars.next() {
                                 if ch == '\x07' {
@@ -978,16 +841,11 @@ pub fn strip_ansi_sequences(input: &str) -> String {
                 }
             }
             '\n' => {
-                // Newline — commit current line and start fresh
                 lines.push(line.iter().collect());
                 line.clear();
                 cursor = 0;
             }
             '\r' => {
-                // Carriage return: if followed by \n it's a line ending (cursor to 0,
-                // \n will commit). Otherwise it's a line rewrite — clear the old content
-                // so only the new text remains (matches user intent for progress bars,
-                // prompt rewrites, etc.)
                 if chars.peek() == Some(&'\n') {
                     cursor = 0;
                 } else {
@@ -996,11 +854,9 @@ pub fn strip_ansi_sequences(input: &str) -> String {
                 }
             }
             '\x08' => {
-                // Backspace — move cursor back one position
                 cursor = cursor.saturating_sub(1);
             }
             '\x7f' => {
-                // DEL — backspace + delete character
                 if cursor > 0 {
                     cursor -= 1;
                     if cursor < line.len() {
@@ -1008,15 +864,11 @@ pub fn strip_ansi_sequences(input: &str) -> String {
                     }
                 }
             }
-            _ if c.is_control() && c != '\t' => {
-                // Skip other control characters (except tab)
-            }
+            _ if c.is_control() && c != '\t' => {}
             _ => {
-                // Printable character — write at cursor position
                 if cursor < line.len() {
                     line[cursor] = c;
                 } else {
-                    // Extend line to cursor position if needed
                     while line.len() < cursor {
                         line.push(' ');
                     }
@@ -1027,15 +879,12 @@ pub fn strip_ansi_sequences(input: &str) -> String {
         }
     }
 
-    // Don't forget the last line if non-empty
     if !line.is_empty() {
         lines.push(line.iter().collect());
     }
 
-    // Clean up: trim trailing whitespace per line, collapse consecutive blank lines
     let cleaned: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
 
-    // Collapse runs of blank lines into a single blank line
     let mut result = String::new();
     let mut prev_blank = false;
     for line in &cleaned {
@@ -1062,8 +911,6 @@ mod tests {
 
     #[test]
     fn parse_accepts_universal_grammar_and_terminal_params() {
-        // The CAIRN-1489 repro set: bare, the universal grammar, and the
-        // terminal-specific params — all must parse instead of being rejected.
         for uri in [
             "cairn://p/cairn/terminal/ci?head_limit=10&grep=foo",
             "cairn://p/cairn/terminal/ci?full=true",
@@ -1102,8 +949,6 @@ mod tests {
         parse_terminal_uri("cairn://p/cairn/1/1/builder/task/Explore/terminal").unwrap_err();
     }
 
-    /// A plain read is repeatable and leaves the cursor alone; `?new=true`
-    /// takes everything once, then reports nothing new.
     #[tokio::test]
     async fn plain_reads_are_idempotent_and_new_reads_consume() {
         let orch = seeded_orch().await;
@@ -1124,9 +969,6 @@ mod tests {
         assert_eq!(read(false).0, plain);
     }
 
-    /// A piece of terminal output `len` bytes long, made of newline-ended lines
-    /// that each name the piece, so a read that returns the wrong range says
-    /// which piece it came from.
     fn output_piece(piece: usize, len: usize) -> String {
         let mut text = String::new();
         let mut line = 0;
@@ -1142,9 +984,6 @@ mod tests {
         text
     }
 
-    /// Following a terminal with `?new=true` past the 64 KB ring: every read
-    /// returns exactly the bytes written since the previous one, however much
-    /// the terminal wrote before it.
     #[tokio::test]
     async fn incremental_reads_keep_following_past_the_ring() {
         let orch = seeded_orch().await;
@@ -1167,9 +1006,6 @@ mod tests {
         }
     }
 
-    /// More than a ring's worth arriving between two `?new=true` reads: the
-    /// read returns the surviving tail under one line counting what was lost,
-    /// and following resumes normally after it.
     #[tokio::test]
     async fn a_read_the_ring_overtook_returns_the_tail_and_counts_the_loss() {
         let orch = seeded_orch().await;
@@ -1199,9 +1035,6 @@ mod tests {
         assert_eq!(read().0, "after the burst");
     }
 
-    /// The cursor belongs to the terminal's session, so a terminal that ends
-    /// takes its cursor with it: the next session under the same id starts
-    /// reading from its own first byte.
     #[tokio::test]
     async fn a_cursor_goes_away_with_its_terminal() {
         let orch = seeded_orch().await;
@@ -1232,7 +1065,6 @@ mod tests {
         let orch = seeded_orch().await;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("dev.log");
-        // More than the 64KB ring window, with a marker only the full log holds.
         let mut content = "A".repeat(70_000);
         content.push_str("UNIQUE_TAIL_MARKER\n");
         std::fs::write(&log, content.as_bytes()).unwrap();
@@ -1270,8 +1102,6 @@ mod tests {
         );
         assert!(output.contains("retained-tail"), "{output}");
     }
-
-    // ---- integration: real orchestrator + seeded job_terminals row ----
 
     async fn seeded_orch() -> Orchestrator {
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
@@ -1401,8 +1231,6 @@ mod tests {
         .await;
     }
 
-    /// A thread with a live session owning a terminal at each level, plus a
-    /// second, dormant thread that has never run.
     async fn seed_thread_terminals(orch: &Orchestrator) {
         exec(
             orch,
@@ -1422,8 +1250,6 @@ mod tests {
              VALUES ('thr-quiet', 'proj-th', 'dormant', 'active', 'none', 1, 1)",
         )
         .await;
-        // The session job's shape is what makes it a session: no parent, the
-        // reserved 'thread' segment, and no issue at all.
         exec(
             orch,
             "INSERT INTO jobs (id, project_id, thread_id, uri_segment, status, created_at, updated_at)
@@ -1452,11 +1278,6 @@ mod tests {
         .await;
     }
 
-    /// Regression for CAIRN-3805: a terminal a thread session creates read back
-    /// as not-found, because this surface resolved the coordinate with its own
-    /// issue-shaped copy of the resolver and the reserved thread coordinate
-    /// `(0, 0, name)` has no issue row to walk. Creation used the shared
-    /// owner-aware resolver all along, so write and read disagreed.
     #[tokio::test]
     async fn a_threads_terminal_reads_back_at_both_levels() {
         let orch = seeded_orch().await;
@@ -1512,8 +1333,6 @@ mod tests {
         let orch = seeded_orch().await;
         seed_project_terminal(&orch).await;
 
-        // Bare, the universal grammar, the canonical form, and `new=true` all
-        // resolve — never the old "Invalid terminal URI" rejection.
         for uri in [
             "cairn://p/TM/terminal/ci",
             "cairn://p/TM/terminal/ci?limit=50",
@@ -1571,13 +1390,8 @@ mod task_home_coverage_tests {
         }
     }
 
-    /// The node every resource sample is minted under (`samples.rs`).
     const SAMPLE_NODE: &str = "cairn://p/cairn/42/2/builder";
 
-    /// Every sub-resource a node home answers for, as the `cairn:~/` suffix that
-    /// reaches it: the node-level resource samples, which are exhaustive over
-    /// `CairnResource` by construction, plus each reserved segment that parses
-    /// bare under a node.
     fn node_suffixes() -> BTreeSet<String> {
         let prefix = format!("{SAMPLE_NODE}/");
         let mut suffixes: BTreeSet<String> = cairn_uri::samples::every_resource_variant()
@@ -1597,8 +1411,6 @@ mod task_home_coverage_tests {
         suffixes
     }
 
-    /// What a task home makes of one node sub-resource: `Ok` when it names a
-    /// real resource or is refused on purpose, `Err` with why when it is neither.
     fn answer(home: &str, suffix: &str) -> Result<(), String> {
         let resolved = resolve_home_relative_against(home, &format!("cairn:~/{suffix}"))
             .expect("a task home is a canonical home URI");
@@ -1610,30 +1422,19 @@ mod task_home_coverage_tests {
         };
         let node_kind = parse_uri(&format!("{SAMPLE_NODE}/{suffix}")).map(|r| r.kind());
         match delegate_thread_descendant(resource) {
-            // A thread path the one thread reader does not name.
             Ok(CairnResource::Thread { path, .. }) if !path.is_empty() => {
                 Err(format!("{resolved} names nothing under the thread"))
             }
-            // The artifact catch-all swallowing a node collection: a type-name
-            // only stands for an artifact when it did under the node too.
             Ok(resource)
                 if resource.kind() == ResourceKind::TaskArtifact
                     && node_kind != Some(ResourceKind::NodeArtifact) =>
             {
                 Err(format!("{resolved} silently reads as a task artifact"))
             }
-            // A real resource, or a thread's deliberate refusal.
             Ok(_) | Err(_) => Ok(()),
         }
     }
 
-    /// `cairn:~/<segment>` is advertised as resolving against the caller's own
-    /// home, and a sub-agent task's home is a task. Every node sub-resource must
-    /// therefore either have a task form or be refused from a task with what to
-    /// do instead (`cairn_uri::task_home_refusal`). A node collection added
-    /// without either fails here, which is how task questions (cairn/4772),
-    /// task `tasks` (cairn/8063) and task wakes (cairn/8462) were each found by
-    /// an agent hitting them instead.
     #[test]
     fn every_node_sub_resource_answers_from_a_task_home() {
         let suffixes = node_suffixes();
@@ -1671,7 +1472,6 @@ mod task_home_coverage_tests {
         );
         assert!(!refusal.starts_with("Malformed"), "{refusal}");
         assert!(refusal.contains("run waitFor"), "{refusal}");
-        // The node's own wakes are untouched.
         assert_eq!(
             parse_uri("cairn://p/cairn/8430/1/builder/wakes").map(|r| r.kind()),
             Some(ResourceKind::NodeWakes)

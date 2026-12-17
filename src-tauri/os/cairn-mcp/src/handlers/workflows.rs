@@ -1,11 +1,3 @@
-//! Workflow run-target invocation (CAIRN-2487).
-//!
-//! A `run` item whose `target` is a workflow URI is a delegation, not a
-//! subprocess: `handle_run` detects it here, resolves the workflow package,
-//! validates the named args against the manifest's declared schema, and hands
-//! off to [`cairn_core::internal::execution::delegation::spawn_workflow_packets`], which starts
-//! the workflow node under the caller and suspends the caller until it finalizes.
-
 use crate::handlers::run::claim_batch_tool_use_id;
 use crate::handlers::skills_resources::{current_run_source, project_source_by_key};
 use cairn_core::artifacts::writes::validate_against_schema;
@@ -20,8 +12,6 @@ use cairn_core::internal::runs::batches::types::RunItem;
 use cairn_core::internal::runs::tool_use_correlation::Claim;
 use cairn_uri::CairnResource;
 
-/// If any run item targets a workflow URI, return its `(project, workflow_id)`.
-/// `project` is `Some` only for an explicit `cairn://p/<project>/workflows/<id>`.
 pub(crate) fn detect_workflow_target(commands: &[RunItem]) -> Option<(Option<String>, String)> {
     for item in commands {
         if let Some(target) = item.target.as_deref() {
@@ -38,8 +28,6 @@ pub(crate) fn detect_workflow_target(commands: &[RunItem]) -> Option<(Option<Str
     None
 }
 
-/// Resolve, validate, and invoke a workflow run target. Returns the callback
-/// result text (a suspend acknowledgement, a background URI, or an error).
 pub(crate) async fn invoke_workflow(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -65,8 +53,6 @@ pub(crate) async fn invoke_workflow(
         Err(e) => return format!("Error loading workflow `{workflow_id}`: {e}"),
     };
 
-    // Validate the named args against the manifest's declared schema, at
-    // invocation time, before the workflow node is created.
     let args_value = item
         .payload
         .as_ref()
@@ -94,8 +80,6 @@ pub(crate) async fn invoke_workflow(
             script_path: workflow.script_path.clone(),
             output_schema: workflow.output.clone(),
             args_json,
-            // The manifest declares whether this workflow inherits the caller's
-            // durable branch coordinate. Neither mode creates a checkout.
             branch_policy: match workflow.branch {
                 WorkflowBranchMode::None => CallBranchPolicy::None,
                 WorkflowBranchMode::Inherit => CallBranchPolicy::Inherit,
@@ -109,23 +93,6 @@ pub(crate) async fn invoke_workflow(
     response.result
 }
 
-/// The provider `run` call this workflow invocation came from, which the
-/// completion resume binds the workflow's synthetic `tool_result` to.
-///
-/// A carried provider tool-use id is taken as given: the Cairn-native tool loop
-/// (`backends::http_loop`) sets its own, and the MCP shim carries the provider's
-/// from `tools/call` `_meta` (`claudecode/toolUseId` or Codex's `callId`).
-/// Without one the id is correlated from the current turn's transcript, exactly
-/// as a suspending run batch, a `waitFor`, and a blocking task/question append
-/// do.
-///
-/// `None` is a real answer, not a failure to paper over. Inventing an id is
-/// strictly worse than having none: the resume writes an answer addressed to a
-/// call that does not exist, and — because a delivery was produced — suppresses
-/// the visible transcript event that would otherwise have carried the result, so
-/// the workflow's output disappears from the rendered transcript entirely
-/// (CAIRN-3230). With `None` the caller still resumes with the result, rendered
-/// as a visible continuation event.
 async fn invoking_run_call(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
     if let Some(id) = request.tool_use_id.clone() {
         return Some(id);
@@ -134,10 +101,6 @@ async fn invoking_run_call(orch: &Orchestrator, request: &McpCallbackRequest) ->
         .await
         .ok()?;
     let turn_id = orch.process_state.get_current_turn_id(&ctx.run_id)?;
-    // A workflow target is enforced to be the sole item in its batch, so the
-    // recorded call's identity is as crisp as a `waitFor`'s. The claim is still
-    // exclusive and refuses a tie: this id will be used to WRITE a tool result,
-    // and two indistinguishable calls cannot be told apart at this boundary.
     match claim_batch_tool_use_id(&db, &ctx.run_id, &turn_id, &request.payload).await {
         Claim::One(id) => Some(id),
         Claim::None => {
@@ -170,8 +133,6 @@ mod tests {
     const RUN_ID: &str = "wf-caller-run";
     const TURN_ID: &str = "wf-caller-turn";
 
-    /// A live caller node with an open turn: the state a workflow invocation
-    /// arrives in, and the minimum a transcript claim needs to resolve.
     async fn seeded_caller() -> (Orchestrator, Arc<LocalDb>) {
         let local = Arc::new(
             LocalDb::open_migrated_for_test(
@@ -222,10 +183,6 @@ mod tests {
         )
         .build();
 
-        // The live process carrying the turn. `get_current_turn_id` reads it, and
-        // without it the correlation bails before ever consulting the transcript
-        // — which would make every "refuses to claim" assertion below pass for
-        // the wrong reason.
         {
             let mut processes = orch.process_state.processes.lock().unwrap();
             processes.register(
@@ -249,8 +206,6 @@ mod tests {
         (orch, local)
     }
 
-    /// The batch an agent sends to start a workflow. The recorded tool call and
-    /// the callback carry the same one — that is what makes them correlatable.
     fn workflow_batch() -> Value {
         json!({
             "commands": [{
@@ -261,8 +216,6 @@ mod tests {
         })
     }
 
-    /// Record the assistant event carrying this turn's `run` tool call(s), the
-    /// way a live transcript does.
     async fn record_run_calls(db: &LocalDb, calls: &[(&str, Value)]) {
         let tool_uses: Vec<Value> = calls
             .iter()
@@ -281,9 +234,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A callback exactly as the MCP transport delivers one: `tool_use_id: None`,
-    /// because `tools/call` carries no provider tool-use id. This is the only
-    /// shape production ever produces for an MCP-hosted agent.
     fn mcp_request(payload: Value) -> McpCallbackRequest {
         McpCallbackRequest {
             callback_id: None,
@@ -298,8 +248,6 @@ mod tests {
         }
     }
 
-    /// A sibling `run` call in the same assistant event is not this invocation's,
-    /// so the claim must pick by contents rather than by recency.
     #[tokio::test]
     async fn a_sibling_run_call_in_the_same_event_is_not_claimed() {
         let (orch, db) = seeded_caller().await;
@@ -321,9 +269,6 @@ mod tests {
         );
     }
 
-    /// When no recorded call matches, the honest answer is `None`. A synthetic id
-    /// would be delivered to a call that does not exist and would suppress the
-    /// visible event carrying the result; `None` keeps the result visible.
     #[tokio::test]
     async fn an_uncorrelatable_invocation_yields_no_id_rather_than_a_synthetic_one() {
         let (orch, db) = seeded_caller().await;
@@ -342,9 +287,6 @@ mod tests {
         );
     }
 
-    /// The other transport: the Cairn-native tool loop dispatches tools itself, so
-    /// it knows the provider id and supplies it. That id is authoritative and is
-    /// used without consulting the transcript at all.
     #[tokio::test]
     async fn the_native_tool_loops_own_id_is_used_verbatim() {
         let (orch, _db) = seeded_caller().await;

@@ -1,24 +1,11 @@
-//! Translating an `rg` or `grep` argv into the read grep it asks for.
-//!
-//! The shell has already been read by [`cairn_common::shell_words`], so this sees only
-//! the program and the argument words that would reach it. Every flag accepted
-//! here maps onto a read `?grep=` modifier or folds into the pattern (`-F`,
-//! `-w`, basic-regex conversion); any other flag declines naming itself, and
-//! `run::read_equivalent` reports it as the reason the item needs a machine.
-
 use regex::escape;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SearchTranslationError {
-    /// The search reads stdin, which no read target names.
     StdinInput,
     UnsupportedProgram,
-    /// A flag with no read equivalent, as written.
     UnsupportedFlag(String),
-    /// A basic-regex construct RE2 cannot express faithfully: a backreference,
-    /// or a GNU word-boundary or letter escape.
     UnsupportedPattern,
-    /// No pattern, a flag missing its value, or a count that is not a number.
     UnsupportedInvocation,
 }
 
@@ -33,7 +20,6 @@ pub(crate) enum TranslatedSearch {
         after_context: usize,
         show_line_numbers: bool,
         max_per_file: Option<usize>,
-        /// Zero or more search-path arguments. Empty searches the whole tree.
         paths: Vec<String>,
     },
     Files {
@@ -55,8 +41,6 @@ fn type_glob(file_type: &str) -> Option<&'static str> {
     }
 }
 
-/// Translate one search invocation: `program` and the argument words the
-/// shell would hand it.
 pub(crate) fn translate_search_invocation(
     program: &str,
     argv: &[String],
@@ -265,13 +249,9 @@ fn translate_grep(argv: &[String]) -> Result<TranslatedSearch, SearchTranslation
     if positionals.is_empty() {
         return Err(SearchTranslationError::UnsupportedInvocation);
     }
-    // Without `-r` and without a file, grep reads stdin.
     if !recursive && positionals.len() == 1 {
         return Err(SearchTranslationError::StdinInput);
     }
-    // The first positional is the pattern; the rest are search paths. Basic
-    // grep patterns are converted to the index's ERE dialect unless `-E`
-    // (already ERE) or `-F` (literal).
     let raw_pattern = positionals.remove(0);
     let pattern = if extended || parsed.fixed_strings {
         raw_pattern
@@ -353,22 +333,14 @@ fn apply_context(parsed: &mut ParsedGrepLike, flag: &str, value: usize) {
     }
 }
 
-/// Convert a POSIX basic-regex (BRE) pattern to the ERE/RE2 dialect the read
-/// grep uses. BRE gives `\|`/`\(`/`\)`/`\{`/`\}`/`\+`/`\?` their special meaning
-/// and treats the bare forms as literals, the exact inverse of ERE, so each is
-/// toggled. `.`/`*`/`^`/`$` and bracket expressions mean the same in both and
-/// pass through untouched. Returns `None` for constructs RE2 cannot model
-/// faithfully (backreferences, and the GNU word-boundary and letter escapes
-/// whose semantics diverge), rather than silently changing the match set.
 fn bre_to_ere(pattern: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
             '[' => {
-                // A bracket expression means the same in BRE and ERE; copy it
-                // verbatim, honoring the POSIX rule that a `]` immediately after
-                // `[` or `[^` is a literal member rather than the close.
+                // WHY: POSIX reads a `]` right after `[` or `[^` as a literal member, and
+                // the verbatim copy keeps that rule.
                 out.push('[');
                 if chars.peek() == Some(&'^') {
                     out.push(chars.next().unwrap());
@@ -393,19 +365,15 @@ fn bre_to_ere(pattern: &str) -> Option<String> {
                     '}' => out.push('}'),
                     '+' => out.push('+'),
                     '?' => out.push('?'),
-                    // Backreferences (`\1`..`\9`), GNU word-boundary escapes
-                    // (`\<`/`\>`), and letter escapes (`\b`/`\w`/`\s`/...) mean
-                    // something different, or nothing, in RE2 than in GNU BRE.
+                    // WHY: RE2 lacks backreferences, and GNU `\<` `\>` and letter escapes mean
+                    // something else there, so they decline rather than change the match set.
                     c if c.is_ascii_alphanumeric() || c == '<' || c == '>' => return None,
-                    // Any other escaped punctuation (`\.`, `\*`, `\\`, ...) is a
-                    // literal in both dialects; copy it through verbatim.
                     other => {
                         out.push('\\');
                         out.push(other);
                     }
                 }
             }
-            // Bare ERE metacharacters that are literals in BRE are escaped.
             '|' | '(' | ')' | '{' | '}' | '+' | '?' => {
                 out.push('\\');
                 out.push(ch);
@@ -421,7 +389,6 @@ mod tests {
     use super::*;
     use cairn_common::shell_words::{simple_commands, Piece};
 
-    /// The invocation a one-command shell line hands its program.
     fn translate(command: &str) -> Result<TranslatedSearch, SearchTranslationError> {
         let Some(Piece::Command(words)) = simple_commands(command).unwrap().pop() else {
             panic!("{command} is one simple command");
@@ -436,7 +403,6 @@ mod tests {
 
     #[test]
     fn declines_name_what_has_no_read_equivalent() {
-        // Without `-r` and without a file, grep reads stdin.
         assert_eq!(
             translate("grep needle"),
             Err(SearchTranslationError::StdinInput)
@@ -572,7 +538,6 @@ mod tests {
             grep("grep -rF 'a+b?' src"),
             TranslatedSearch::Grep { pattern, .. } if pattern == "a\\+b\\?"
         ));
-        // A file argument makes a non-recursive grep a read of that file.
         assert!(matches!(
             grep("grep -n needle README.md"),
             TranslatedSearch::Grep { paths, .. } if paths == ["README.md"]
@@ -595,12 +560,9 @@ mod tests {
 
     #[test]
     fn basic_grep_patterns_convert_bre_metacharacters() {
-        // Bare ERE metacharacters are literals in BRE.
         for (command, expected) in [
             ("grep -r 'a+b' src", "a\\+b"),
-            // `.` is any-char in both dialects.
             ("grep -r 'a.b' src", "a.b"),
-            // BRE escapes toggle to their ERE special meaning.
             ("grep -r 'a\\|b' src", "a|b"),
         ] {
             assert!(
@@ -626,7 +588,6 @@ mod tests {
     fn bre_to_ere_round_trips_and_bails_on_unfaithful_constructs() {
         assert_eq!(bre_to_ere("[a|b]+").as_deref(), Some("[a|b]\\+"));
         assert_eq!(bre_to_ere("\\.").as_deref(), Some("\\."));
-        // Backreferences and word-boundary / letter escapes cannot be served.
         assert_eq!(bre_to_ere("\\<word\\>"), None);
     }
 }

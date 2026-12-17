@@ -1,7 +1,3 @@
-//! MCP request handlers organized by domain.
-//!
-//! Framework-agnostic handler logic. Both Tauri and cairn-server dispatch to these.
-
 pub mod comments_artifacts;
 pub mod fetch_web;
 pub mod issue_resources;

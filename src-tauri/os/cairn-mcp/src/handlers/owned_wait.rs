@@ -1,8 +1,3 @@
-//! The `waitFor` condition vocabulary: duration, terminal exit, terminal output
-//! phrase, node check lanes settling. Suspension itself -- the `agent_waits` row, the park, the single
-//! synthetic result and single continuation -- belongs to
-//! [`cairn_core::internal::runs::durable_suspend`], which this shares with long-running `run` batches.
-
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::checks_settlement::{
     node_checks_settlement_for_waiter, resolve_checks_target,
@@ -29,31 +24,14 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::time::Duration;
 
-/// How long a wait stays inline before it arms its durable row.
-///
-/// The `run` client's verdict for a lost `waitFor` answer depends on this: a
-/// callback that failed sooner than this budget cannot have armed anything
-/// (`cairn_mcp_server::output::wait_arming`), because a dropped connection
-/// aborts this handler with it. Arming earlier would make that verdict wrong.
-/// The one wait that arms sooner is one whose turn ended first
-/// ([`keep_past_turn_end`]), and no turn reads that call's verdict.
 const INLINE_BUDGET: Duration = cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
 const MAX_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// What a reissued wait is told when its identical predecessor is still armed
-/// for the same turn: the reissue arms nothing, and the turn resumes once.
 pub(crate) const WAIT_ALREADY_ARMED: &str = "This wait is already armed for this turn: an identical waitFor recorded earlier is still pending, and its result resumes this turn when it fires. Nothing new was armed.";
 
-/// What the agent reads for a `waitFor` that outlived the inline budget.
-///
-/// This is the whole agent-visible surface of a durable wait, so it says what
-/// actually happened -- the call is continuing -- and never implies anyone
-/// declined it. `crate::handlers::suspension_markers` pins that property.
 pub(crate) const WAIT_SUSPENDED_MARKER: &str =
     "Wait suspended; the same run call will resume when its condition fires.";
 
-/// The suspension reply: the hand-off marker, and for a terminal that is
-/// recovering, when the wait resolves at the latest.
 fn suspension_reply(note: Option<&str>) -> String {
     match note {
         Some(note) => format!("{WAIT_SUSPENDED_MARKER} {note}"),
@@ -61,38 +39,10 @@ fn suspension_reply(note: Option<&str>) -> String {
     }
 }
 
-/// What a wait is told when nothing in its turn's transcript is the call it came
-/// from. Correlation is the only identity an MCP-hosted agent has, so this is a
-/// dead end for the suspension rather than a degraded mode.
 const WAIT_CALL_UNRESOLVED: &str = "Could not correlate waitFor with its originating run tool call, so it could not be suspended and nothing is waiting on it now. Reissue it from the active assistant turn if the work still matters.";
 
-/// What a wait is told when several open calls of its turn are indistinguishable
-/// from one another. Answering one of them would risk answering another, and a
-/// clean refusal is strictly better than a wrong answer.
 const WAIT_CALL_AMBIGUOUS: &str = "Could not correlate waitFor with its originating run tool call: this turn has several identical open waits, and nothing distinguishes them, so answering one would risk answering another. This wait could not be suspended; reissue it as the only wait of its turn if the work still matters.";
 
-/// Claim the `run` tool call this wait came from, by finding it in the current
-/// turn's transcript.
-///
-/// This is the identity whenever the request carries no provider tool-use id,
-/// not a fallback. The Cairn-native tool loop (`backends::http_loop`) sets its
-/// own id, and the MCP shim carries the provider's from `tools/call` `_meta`
-/// (`claudecode/toolUseId` or Codex's `callId`); a wait that arrives with
-/// neither is bound through this lookup, the sole bridge from its callback back
-/// to the provider tool call whose result the resolved wait must complete. Blocking task/question
-/// appends correlate the same way.
-///
-/// The match is semantic: the recorded item's `waitFor` is parsed back into a
-/// `WaitFor` and compared as a value. Comparing raw JSON against a re-serialized
-/// expectation made identity depend on incidental encoding — an omitted optional,
-/// key order, any field added later — under which no terminal exit wait could
-/// ever correlate (CAIRN-3115).
-///
-/// It CLAIMS rather than resolving by recency, because a resolved wait writes a
-/// synthetic tool result to whatever id it is handed. Two identical waits in one
-/// assistant event both match on contents, and taking the newest would answer one
-/// of them with the other's result; the exclusive claim narrows to unanswered,
-/// unclaimed invocations and refuses a tie instead (CAIRN-3232).
 async fn claim_wait_tool_use_id(
     db: &LocalDb,
     run_id: &str,
@@ -109,9 +59,6 @@ async fn claim_wait_tool_use_id(
         let Some(commands) = input.get("commands").and_then(|value| value.as_array()) else {
             return false;
         };
-        // A wait item is always the sole item in its batch, but it may carry
-        // keys of its own (`description`), so identity rests on the parsed wait
-        // rather than on the item's key count.
         let [item] = commands.as_slice() else {
             return false;
         };
@@ -122,10 +69,6 @@ async fn claim_wait_tool_use_id(
     .await
 }
 
-/// Serve a `waitFor`. A wait with one nearest correct reading is carried out as
-/// that reading and the answer says so: a duration outside 1ms..7d waits the
-/// nearest bound, and a settled checks wait naming a suite waits on that
-/// suite's verdict.
 pub async fn handle_owned_wait(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -138,27 +81,15 @@ pub async fn handle_owned_wait(
     with_wait_adjustments(answer, &own)
 }
 
-/// What a `waitFor` a JavaScript cell made came to. None of them is a
-/// suspension: nothing is armed, so nothing resumes later.
 #[derive(Debug, PartialEq, Eq)]
 pub enum InlineChildWait {
-    /// The condition fired inside the cell's time: the wait's own answer.
     Fired(String),
-    /// Refused before anything was armed or watched.
     Refused(String),
-    /// The cell's time ran out first; nothing was armed.
     Expired(String),
 }
 
-/// Where an inline wait that cannot finish in its cell sends the agent.
 const INLINE_WAIT_ALTERNATIVE: &str = "Wait with a top-level `run` waitFor item instead, which suspends the turn until the condition fires.";
 
-/// Serve `wait` for a JavaScript cell's child call: the same normalization,
-/// condition and trigger as [`handle_owned_wait`]'s inline phase, held to the
-/// cell's deadline. It never arms an `agent_waits` row, never claims a tool
-/// use, and never registers as a steerable call: the cell's own call is the
-/// one its turn sees. A duration that cannot end inside the cell's time is
-/// refused before anything is watched.
 pub async fn handle_inline_child_wait(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -216,10 +147,6 @@ pub async fn handle_inline_child_wait(
     }
 }
 
-/// `answer` carrying the adjustments made to its wait: an `adjusted` field on a
-/// JSON answer, `Adjusted:` lines after any other. A suspension hand-off is
-/// left whole, because the transcript recognises it only by its exact text;
-/// the resumed result carries the adjustments instead.
 fn with_wait_adjustments(
     answer: String,
     adjustments: &[cairn_common::adjustment::Adjustment],
@@ -237,8 +164,6 @@ fn with_wait_adjustments(
     }
 }
 
-/// A duration wait's length brought inside 1ms..7d, with the adjustment that
-/// names it; any other wait, or a duration that does not parse, unchanged.
 fn clamp_wait_duration(wait: &WaitFor) -> (WaitFor, Option<cairn_common::adjustment::Adjustment>) {
     let WaitFor::Duration { duration } = wait else {
         return (wait.clone(), None);
@@ -272,9 +197,6 @@ fn clamp_wait_duration(wait: &WaitFor) -> (WaitFor, Option<cairn_common::adjustm
     )
 }
 
-/// `asked` is the wait as the agent wrote it, which is what its tool call
-/// records and so what the call is claimed by; `wait` is the one served.
-/// Adjustments made while normalizing land in `own`.
 async fn serve_owned_wait(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -287,9 +209,6 @@ async fn serve_owned_wait(
         Ok(value) => value,
         Err(error) => return error,
     };
-    // The transport's own id when there is one. Otherwise the record stays
-    // unbound until the durable path below actually needs a call to answer —
-    // see [`bind_call`].
     let tool_use_id = request.tool_use_id.clone().unwrap_or_default();
     let created = chrono::Utc::now().timestamp_millis();
     let (condition, deadline, adjustment) =
@@ -299,9 +218,8 @@ async fn serve_owned_wait(
         };
     own.extend(adjustment);
     let resume_adjustments: Vec<_> = adjustments.iter().chain(own.iter()).cloned().collect();
-    // A reissue of a wait whose answer was lost after it armed. Its turn is
-    // already yielded (so the process reports no live turn), which is why the
-    // turn is the one its active suspension belongs to.
+    // WHY: a reissue's turn is already yielded, so the process reports no live turn and
+    // the turn comes from its active suspension rather than `get_current_turn_id`.
     if let Some(turn_id) = durable_suspend::suspending_turn_id(orch, &db, &ctx.run_id).await {
         let requested_ms = deadline.map(|deadline| deadline - created);
         if already_armed(&db, &ctx.run_id, &turn_id, &condition, requested_ms).await {
@@ -333,9 +251,6 @@ async fn serve_owned_wait(
         created,
     };
 
-    // A steered message ends the wait inside its inline budget too (tenet
-    // 1439), when the call is one its turn issued itself rather than one a
-    // script nested in a shell item waits on.
     let steerable = super::run::known_own_call(orch, request).then(|| {
         orch.steerable_calls().open_wait(
             &record.run_id,
@@ -354,9 +269,6 @@ async fn serve_owned_wait(
     };
     #[cfg(test)]
     durable_suspend::test_holds::reach("inline_select", &record.tool_use_id).await;
-    // The fast path remains wholly inside the live predecessor turn. Only a
-    // budget expiry establishes durable suspension; the slow trigger reuses the
-    // absolute deadline or level-triggered terminal state.
     let inline = tokio::select! {
         biased;
         triggered = tokio::time::timeout(
@@ -365,15 +277,6 @@ async fn serve_owned_wait(
         ) => Ok(triggered),
         cause = steered => Err(cause),
     };
-    // The registry entry outlives a turn-end set-aside until its row has
-    // committed: the end-of-turn settlement and the idle sweep both read its
-    // presence as "this call is still being decided", so neither answers it
-    // as lost nor tears its process down while the row is being written.
-    //
-    // A turn-end set-aside already accepted outranks an inline outcome that
-    // was ready on the same poll: the select is biased toward the trigger, and
-    // its result returned here would go to a socket nobody reads. The outcome
-    // is handed to the set-aside wait instead, which reports it by notice.
     let turn_ended = steerable
         .as_ref()
         .and_then(|open| open.set_aside_cause())
@@ -412,9 +315,6 @@ async fn serve_owned_wait(
         }
         inline => inline,
     };
-    // `None` leaves the inline phase for the durable path: the budget ran
-    // out, or a waking notice cut a duration short. Parking is what delivers
-    // a notice, so the park ends for it as it lands.
     let inline = match inline {
         Ok(triggered) => triggered.ok(),
         Err(SetAside::Message(message)) => {
@@ -441,11 +341,8 @@ async fn serve_owned_wait(
         Some(Ok(result)) => result,
         Some(Err(error)) => error,
         None => {
-            // Durable path. Suspension is established BEFORE the trigger is
-            // armed; see `durable_suspend` for why that order is load-bearing.
-            // A refusal is already a complete, agent-facing sentence: it says
-            // what happened to this wait and what to do next, so it is returned
-            // as the call's own result rather than wrapped in another prefix.
+            // WHY: claimed by the wait as the model wrote it: the transcript records that
+            // item, and the clamped wait (0ms served as 1ms) would never match it.
             let record = match bind_call(&db, record, asked).await {
                 Ok(record) => record,
                 Err(refusal) => return refusal,
@@ -489,22 +386,6 @@ async fn serve_owned_wait(
     }
 }
 
-/// Keep a wait whose turn ended inside its inline budget: the provider closed
-/// the turn without taking the call's answer, so no reply on this socket
-/// reaches the agent. The wait becomes a set-aside durable wait
-/// ([`durable_suspend::set_aside`]): there is no turn left to yield, and its
-/// result reaches the job as a notice, which starts a turn when the job is at
-/// rest. `known` is an outcome the wait already reached as its turn ended; it
-/// resolves the row at once instead of the trigger.
-///
-/// The order is the contract. The call's registry entry (`steerable`) is held
-/// until the row has committed or failed, so neither the end-of-turn
-/// settlement nor the idle sweep acts on a call still being decided. It is
-/// then released and the call's transcript answer persisted
-/// ([`cairn_core::internal::orchestrator::lifecycle::settle_late_set_aside`], a no-op when
-/// the end of the turn already answered it), and only then is the resolver
-/// armed, so the result can never wake the job before the answer exists. The
-/// reply returned here goes to a socket nobody reads.
 async fn keep_past_turn_end(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -563,10 +444,6 @@ async fn keep_past_turn_end(
     durable_suspend::kept_at_turn_end_answer(&record)
 }
 
-/// Whether this run's turn already holds an active wait identical to the one
-/// arriving: the same condition, and for a duration wait the same requested
-/// length. A legitimate sequential re-run never matches, because the first
-/// wait's row is resolved once it answers.
 async fn already_armed(
     db: &LocalDb,
     run_id: &str,
@@ -605,14 +482,6 @@ async fn already_armed(
     .unwrap_or(false)
 }
 
-/// Bind a wait to the provider call it must answer, on the way to suspending it.
-///
-/// Correlation happens HERE and not at handler entry, because binding a call is
-/// only meaningful for a suspension: a wait that finishes inside its inline
-/// budget returns its result as the tool call's own return value and never
-/// writes a synthetic one. Claiming eagerly would refuse a pair of identical
-/// short waits that would both have finished inline perfectly well, and would
-/// make every wait pay for a transcript lookup it usually does not need.
 async fn bind_call(db: &LocalDb, record: Record, wait: &WaitFor) -> Result<Record, String> {
     if !record.tool_use_id.is_empty() {
         return Ok(record);
@@ -685,8 +554,6 @@ async fn normalize(
                 project_key: &project_key,
             };
             let target = resolve_terminal_ref(db, &caller, reference).await?;
-            // Refused now, naming the scope searched, rather than parking a turn
-            // on a terminal the poller can never find.
             let present = lookup_terminal_for_wake(db, &target.owner, &target.slug)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -724,10 +591,6 @@ async fn normalize(
             if target.job_id == caller_job_id {
                 return own_checks_condition(orch, target, suite, adjustment).await;
             }
-            // Arm-time validation, so a target that can never settle is refused
-            // now rather than parking a turn on it. Past this point the poller
-            // treats the same errors as transients, because a momentarily
-            // unreadable repository says nothing about the lanes.
             let (snapshot, _) = node_checks_settlement_for_waiter(
                 orch,
                 &target.job_id,
@@ -735,9 +598,6 @@ async fn normalize(
                 caller_job_id,
             )
             .await?;
-            // A dormant node's head can carry review lanes no wave is going to
-            // produce (a base advance rebased it and armed nothing). Waiting on
-            // it is the moment its verdict matters, so the wait arms the wave.
             cairn_core::internal::execution::checks_settlement::arm_wave_for_waiter(
                 orch,
                 &target.job_id,
@@ -770,12 +630,6 @@ async fn normalize(
     }
 }
 
-/// The lane set a checks wait watches, from the `on`/`suite` pair, with the
-/// adjustment that names any reading of the pair other than as written.
-///
-/// A settled wait that names a suite can mean only that suite's verdict, so it
-/// is carried out as one and the reply says so. A verdict wait that names no
-/// suite could mean any lane, so it is refused.
 fn checks_suite(
     on: &ChecksWaitEvent,
     suite: Option<&str>,
@@ -872,16 +726,6 @@ mod tests {
         .unwrap();
     }
 
-    /// The predicate must accept a run item exactly as the model emits it: with
-    /// optional fields omitted rather than sent as null, and with any incidental
-    /// key the run schema permits on a wait item (`description`).
-    ///
-    /// Every fixture here is literal model-shaped JSON, never
-    /// `serde_json::to_value(&wait)`. Building the expectation from the same
-    /// serializer the predicate uses is what let CAIRN-3115 ship: a serialized
-    /// `phrase: null` can never equal an input that omitted the key, so no
-    /// terminal exit wait could correlate, while the test asserting otherwise
-    /// stayed green.
     #[tokio::test]
     async fn correlates_wait_input_exactly_as_the_model_emits_it() {
         let cases = [
@@ -911,7 +755,6 @@ mod tests {
         ];
         for (label, item) in cases {
             let orch = test_orchestrator().await;
-            // What the handler itself holds: the wait parsed out of that input.
             let wait: WaitFor = serde_json::from_value(item["waitFor"].clone()).unwrap();
             let mut input = serde_json::json!({"commands":[item]});
             if label == "agy duration wait" {
@@ -939,8 +782,6 @@ mod tests {
         }
     }
 
-    /// Correlation stays an identity, not a category: a wait item in the current
-    /// turn that names a different terminal is not this callback's origin.
     #[tokio::test]
     async fn a_different_wait_in_the_same_turn_does_not_correlate() {
         let orch = test_orchestrator().await;
@@ -1036,9 +877,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A waitFor whose answer was lost after it armed is reissued in the same
-    /// (now parked) turn. The reissue must arm nothing, or the turn would
-    /// resume twice; a different wait, or one from an earlier turn, arms.
     #[tokio::test]
     async fn an_identical_wait_reissued_in_its_turn_is_already_armed() {
         let orch = test_orchestrator().await;
@@ -1090,7 +928,6 @@ mod tests {
             )
             .await
         );
-        // A different duration is a different wait.
         assert!(
             !already_armed(
                 db,
@@ -1101,7 +938,6 @@ mod tests {
             )
             .await
         );
-        // A different target is a different wait.
         let other = Condition::Checks {
             uri: "cairn://p/prj/3/1/builder/checks".into(),
             job_id: "job-3".into(),
@@ -1109,7 +945,6 @@ mod tests {
             own: false,
         };
         assert!(!already_armed(db, "run-1", "current-turn", &other, None).await);
-        // A row from an earlier turn does not refuse this turn's wait.
         let old = Condition::Terminal {
             uri: "cairn://p/prj/1/1/builder/terminal/t".into(),
             slug: "t".into(),
@@ -1118,7 +953,6 @@ mod tests {
             phrase: None,
         };
         assert!(!already_armed(db, "run-1", "current-turn", &old, None).await);
-        // Once the wait answers, an identical re-run arms normally.
         db.execute(
             "UPDATE agent_waits SET state='resolved' WHERE id='wait-checks'",
             (),
@@ -1282,7 +1116,6 @@ mod tests {
             (),
         ).await.unwrap();
         let suites = vec!["migrations".to_string(), "lockfile".to_string()];
-        // The write attempt has no observation and no in-memory review id.
         assert_eq!(
             unrequested_checks(db, "job-1", "head-b", &suites)
                 .await
@@ -1297,12 +1130,6 @@ mod tests {
         );
     }
 
-    /// A child node whose issue has resolved, the way a merge or close leaves
-    /// it. Its project's repository path does not exist, so nothing here can
-    /// resolve a branch, a worktree, or a contract at a head: whatever the wait
-    /// answers, it answers from the database. `lanes` is the plan its last review
-    /// wave recorded (`None` for a node that retired before any wave recorded
-    /// one), and `answered` the lanes that wrote a verdict for it.
     async fn seed_retired_child(
         orch: &Orchestrator,
         outcome: &str,
@@ -1396,10 +1223,6 @@ mod tests {
         serde_json::from_str(&result).unwrap()
     }
 
-    /// cairn/5282. The operator merged while the wait was armed, judging on lanes
-    /// that had answered. The wait resolves with those verdicts and names the
-    /// head they were for, and `/checks` shows the same lanes, rather than the
-    /// wait dying as unreadable and the page claiming nothing ever ran.
     #[tokio::test]
     async fn a_wait_on_a_merged_node_resolves_with_the_verdicts_recorded_for_its_last_head() {
         let orch = test_orchestrator().await;
@@ -1438,8 +1261,6 @@ mod tests {
         assert!(section.contains("rust-tests"), "{section}");
     }
 
-    /// A merge that lands while a lane still owes its verdict abandons it. The
-    /// wait says so in its outcome and lists every lane at its last state.
     #[tokio::test]
     async fn a_wait_on_a_node_merged_mid_wave_resolves_merged_before_settlement() {
         let orch = test_orchestrator().await;
@@ -1458,7 +1279,6 @@ mod tests {
         assert_eq!(value["verdictless"], serde_json::json!(["lint"]), "{value}");
         assert_eq!(value["retired"]["head"], "feedfacecafe0123", "{value}");
 
-        // Cancellation may not yet have marked the attempt terminal.
         orch.db
             .local
             .execute(
@@ -1490,7 +1310,6 @@ mod tests {
             "{section}"
         );
 
-        // A suite the head declared and the wave did not plan has no reading.
         let json = orch
             .db
             .local
@@ -1521,8 +1340,6 @@ mod tests {
         );
     }
 
-    /// A node that retired before any review wave recorded a plan has no lanes
-    /// on record. It still resolves, typed, and never reads as a pass.
     #[tokio::test]
     async fn a_node_closed_before_any_plan_was_recorded_resolves_without_lanes() {
         let orch = test_orchestrator().await;
@@ -1542,8 +1359,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Retirement is not a way around the arming refusal: a node that never had
-    /// a branch never had a contract, resolved issue or not.
     #[tokio::test]
     async fn a_node_that_never_had_a_branch_is_still_refused() {
         let orch = test_orchestrator().await;
@@ -1553,10 +1368,6 @@ mod tests {
             .unwrap_err();
     }
 
-    /// The wait's half of CAIRN-3153. An exit wait reads its answer off the
-    /// terminal row, so it carries whatever status finalization recorded — which,
-    /// now that an agent terminal's command *is* its lifetime process, is the
-    /// command's own exit code rather than a shell's.
     #[tokio::test]
     async fn exit_wait_resolves_with_the_terminals_recorded_status() {
         let orch = test_orchestrator().await;
@@ -1596,19 +1407,9 @@ mod tests {
         assert_eq!(value["excerpt"], "1 test failed");
     }
 
-    /// The upgrade window, and the reason an exit wait armed under the old
-    /// semantics is not stranded by this change. Startup re-arms every pending
-    /// wait, and a terminal orphaned by that same restart is `recovering`: the
-    /// wait must not resolve falsely then (nothing has exited), and must resolve
-    /// as soon as recovery settles the terminal — whether by re-spawning the
-    /// command as its lifetime process and letting it exit, or by proving the
-    /// owning executor gone and marking the row exited. The condition is
-    /// level-triggered against the row, so it needs nothing the crashed host held.
     #[tokio::test]
     async fn exit_wait_survives_the_recovery_window_then_resolves_when_it_settles() {
         let orch = test_orchestrator().await;
-        // A terminal shaped exactly like a pre-upgrade agent command terminal that
-        // a host restart orphaned: a command, no operator title, recovering.
         orch.db
             .local
             .execute(
@@ -1656,10 +1457,6 @@ mod tests {
         assert_eq!(value["exitCode"], 7);
     }
 
-    /// The poller's half of the scope contract. The waiting node owns a running
-    /// `dev` and the project owns an exited `dev` that printed its readiness
-    /// line: a wait armed on the project terminal answers from the project row,
-    /// and one armed on the node's own keeps waiting on its running process.
     #[tokio::test]
     async fn a_project_terminal_wait_polls_the_project_row_not_a_same_slug_node_terminal() {
         let orch = test_orchestrator().await;
@@ -1786,9 +1583,6 @@ mod tests {
         );
     }
 
-    /// A waking notice cuts a duration's inline budget short, whether it was
-    /// already pending when the wait opened or arrives while it waits: the
-    /// call parks at once rather than after the budget.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_waking_notice_parks_an_inline_duration_at_once() {
         use crate::handlers::run::host_batch_testing;
@@ -1851,7 +1645,6 @@ mod tests {
                 Some(1),
                 "pending at open {pending_at_open}: the wait parked"
             );
-            // The park ends for the notice as it lands.
             let mut answer = None;
             for _ in 0..400 {
                 answer = orch
@@ -1876,10 +1669,6 @@ mod tests {
         }
     }
 
-    /// Two duration waits issued in parallel with a notice already pending:
-    /// the first opens while its sibling is still unregistered and keeps
-    /// waiting, and the second, finding both durations, parks both. The turn
-    /// resumes for the notice without sitting out the first's inline budget.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_notice_pending_at_open_parks_every_parallel_duration() {
         use crate::handlers::run::host_batch_testing;
@@ -1953,9 +1742,6 @@ mod tests {
         );
     }
 
-    /// A duration beside another call of the same turn still in flight keeps
-    /// its inline phase for a notice: parking would interrupt the turn while
-    /// the sibling still owes its answer.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_notice_leaves_an_inline_duration_beside_an_outstanding_sibling() {
         use crate::handlers::run::host_batch_testing;
@@ -2026,14 +1812,6 @@ mod tests {
         call.abort();
     }
 
-    /// A provider can end a turn while its `waitFor` is still inside the
-    /// inline budget (Codex did, on a handed-off builder). Through the real
-    /// completion entry, with the wait's insert held past the end of turn's
-    /// drain: the turn is released without answering the still-deciding call
-    /// (nothing false is written), and the idle sweep cannot retire the
-    /// process while it decides. Once the row commits, the call is answered
-    /// `turn_ended` exactly once, and the wait's result later reaches the job
-    /// as a notice, never as an answer into the ended call or a resumed turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_wait_open_when_its_turn_ends_is_kept_and_reports_by_notice() {
         use crate::handlers::run::host_batch_testing;
@@ -2141,8 +1919,6 @@ mod tests {
             .await
             .unwrap()
         };
-        // The handler persists the call's answer before it arms the wait's
-        // resolver, so the answer exists before any notice can.
         let answered = answers().await;
         assert_eq!(answered.len(), 1, "{answered:?}");
         assert_eq!(answered[0].0.as_deref(), Some("turn_ended"));
@@ -2190,11 +1966,6 @@ mod tests {
         );
     }
 
-    /// A wait whose outcome is ready on the very poll its turn's end reaches
-    /// it: the set-aside, already accepted, outranks the inline outcome, so the
-    /// result is not returned to the unread socket but kept and reported by
-    /// notice. The wait is held registered until its deadline has passed and
-    /// the turn's end has signalled it, so both outcomes are ready together.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_wait_that_fires_as_its_turn_ends_still_reports_by_notice() {
         use crate::handlers::run::host_batch_testing;
@@ -2387,8 +2158,6 @@ mod tests {
 
     use cairn_core::internal::runs::batches::detached;
 
-    /// A detached batch of `job`, unsettled, as a call that answered with its
-    /// handle leaves it.
     async fn running_batch(orch: &Orchestrator, request_id: &str, job: &str) {
         let batch = detached::DetachedBatch {
             job_id: job.into(),
@@ -2421,9 +2190,6 @@ mod tests {
             .unwrap()
     }
 
-    /// A batch that settled before anyone waited answers on the first pass,
-    /// with the output its row stores, and the waiter's own result notice is
-    /// marked delivered so the result does not arrive a second time.
     #[tokio::test]
     async fn a_batch_wait_on_a_settled_batch_answers_with_its_output_once() {
         let orch = test_orchestrator().await;
@@ -2457,8 +2223,6 @@ mod tests {
         assert_eq!(notice_delivered(&orch, "req-a").await, Some(true));
     }
 
-    /// A parked batch wait is woken by the settlement itself, not by its
-    /// heartbeat, so it resumes within moments of the batch settling.
     #[tokio::test]
     async fn a_batch_wait_resumes_when_its_batch_settles() {
         let orch = test_orchestrator().await;
@@ -2512,8 +2276,6 @@ mod tests {
         );
     }
 
-    /// A batch another job owns (a sub-agent's) may be waited on, and its
-    /// notice stays that job's to read.
     #[tokio::test]
     async fn a_wait_on_another_jobs_batch_leaves_its_notice_queued() {
         let orch = test_orchestrator().await;
@@ -2552,8 +2314,6 @@ mod tests {
         }
     }
 
-    /// A batch wait arms against a batch it can find, by its node handle, and
-    /// refuses one it cannot before anything is armed.
     #[tokio::test]
     async fn a_batch_wait_resolves_its_handle_or_refuses_an_unknown_one() {
         let orch = test_orchestrator().await;
@@ -2612,10 +2372,6 @@ mod tests {
         assert!(not_a_batch.contains("is not a run batch"), "{not_a_batch}");
     }
 
-    /// An elapsed timer names the batch an event wait would have woken it for,
-    /// whether that batch is still running or settled while the timer ran, and
-    /// a timer with nothing in flight beside it carries no note. The note comes
-    /// from the trigger, so every path that resolves the timer carries it.
     #[tokio::test]
     async fn an_elapsed_timer_names_the_batch_wait_it_could_have_used() {
         let orch = test_orchestrator().await;
@@ -2642,7 +2398,6 @@ mod tests {
             "{note}"
         );
 
-        // Settled after the next timer started: it ran beside that timer.
         let timer = record(
             Condition::Duration,
             Some(chrono::Utc::now().timestamp_millis()),
@@ -2665,11 +2420,8 @@ mod tests {
                 .is_some_and(|note| note.contains("settled while this timer ran")),
             "{answer}"
         );
-        // A timer that starts after the batch settled has nothing to name.
         assert!(elapse().await.get("note").is_none());
 
-        // A check request open when a timer starts and settled before it fires
-        // is named; one filed after the timer started is not.
         let timer = record(
             Condition::Duration,
             Some(chrono::Utc::now().timestamp_millis()),
@@ -2697,9 +2449,6 @@ mod tests {
         assert!(!note.contains("(lint)"), "{answer}");
     }
 
-    /// A batch wait reads only the caller's own project: a handle under
-    /// another project's prefix is refused, and so is a request address under
-    /// the caller's prefix whose batch belongs to another project.
     #[tokio::test]
     async fn a_batch_wait_refuses_a_batch_outside_the_callers_project() {
         let orch = test_orchestrator().await;

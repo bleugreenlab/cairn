@@ -1,28 +1,3 @@
-//! `watch` — block until an issue needs attention or is done, without polling.
-//!
-//! The external driving loop calls `watch <issue-uri> [--since <updated_at>]`.
-//! The handler:
-//! 1. Resolves the issue and reads its attention + status projection +
-//!    `updated_at`.
-//! 2. Current-state check: if already actionable and newer than `since`, or in
-//!    a terminal status, returns immediately, synthesizing an event from the
-//!    live projection (this closes the gap between successive calls).
-//! 3. Otherwise subscribes to `orch.attention_changed` and awaits a typed
-//!    `AttentionEvent` for this issue, returning when a matching one arrives.
-//!    The response is built from the event content — no follow-up `read`
-//!    round-trip and no projection re-derivation on the wake.
-//!
-//! Two return shapes end the loop. `actionable` means the issue needs the
-//! driver (a question, a gated artifact, a review). `resolved` means the issue
-//! reached a terminal status (merged/closed/failed) — there is no more work, so
-//! the driver stops rather than waiting forever on a done issue. Terminal
-//! short-circuits the `--since` cursor: a finished issue should never block.
-//!
-//! The `--since` cursor (the last-seen `updated_at`) plus the step-1
-//! current-state check is the non-polling keystone: a change that fires between
-//! calls is caught by the next call's check rather than missed, so the harness
-//! never needs a timed poll to stay correct.
-
 use cairn_db::turso::params;
 use serde_json::json;
 
@@ -35,10 +10,6 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{IssueAttention, IssueStatus};
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
-/// Server-side long-poll budget. Comfortably under the CLI's 600s client
-/// timeout (mirrors the permission-prompt await convention). On expiry the
-/// handler returns a `pending` sentinel and the CLI re-issues with an updated
-/// cursor — one continuous `cairn watch` to the caller.
 const SERVER_WATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(290);
 
 struct IssueRef {
@@ -51,30 +22,13 @@ fn error_json(message: &str) -> String {
     json!({ "status": "error", "error": message }).to_string()
 }
 
-/// `watch` returns iff the issue is actionable (attention != None) and that
-/// state is newer than the caller's cursor.
 fn is_actionable(attention: &IssueAttention, updated_at: i64, since: Option<i64>) -> bool {
     *attention != IssueAttention::None && since.is_none_or(|s| updated_at > s)
 }
 
-/// Whether a typed broadcast event should end the watch, given the caller's
-/// cursor. This is distinct from [`is_actionable`], which gates on the
-/// *attention projection*: a typed fact can be actionable even when attention
-/// is `None`.
-///
-/// - `Resolved` always wins (a terminal issue must never block).
-/// - `AgentIdleWithWork` is actionable on a fresh-vs-cursor `updated_at` even
-///   when `attention` is `None` — the agent went idle leaving an open PR the
-///   driver must act on, which the attention projection deliberately leaves as
-///   `None` (no desktop badge for a fresh PR with unknown GitHub state).
-/// - All other facts gate on the attention projection as before.
 fn event_is_actionable(event: &AttentionEvent, since: Option<i64>) -> bool {
     match &event.fact {
         AttentionFact::Resolved { .. } => true,
-        // A fresh-vs-cursor idle-with-work fact is actionable regardless of the
-        // attention projection: the agent went idle leaving an open PR the driver
-        // must act on, which the projection deliberately leaves as `None` (no
-        // desktop badge for a fresh PR with unknown GitHub state).
         AttentionFact::AgentIdleWithWork { .. } | AttentionFact::ExternalMessageReply { .. } => {
             since.is_none_or(|s| event.updated_at > s)
         }
@@ -82,22 +36,12 @@ fn event_is_actionable(event: &AttentionEvent, since: Option<i64>) -> bool {
     }
 }
 
-/// What a single look at the issue's projection tells `watch` to do.
-/// The actionable/resolved fields are not retained on the outcome itself;
-/// callers synthesize the response from the live projection passed alongside.
 enum WatchOutcome {
-    /// Terminal status — the issue is done; stop the loop. Checked first and
-    /// unconditional of `since`: blocking on a finished issue is never right.
     Resolved,
-    /// Needs the driver now (a fresh, newer-than-cursor attention state).
     Actionable,
-    /// Nothing yet — keep waiting.
     NotYet,
 }
 
-/// Decide from one `(attention, status, updated_at)` read. Terminal status wins
-/// over attention: a merged issue with a stray attention value should still end
-/// the watch as resolved, not loop on the (now moot) attention.
 fn evaluate(
     attention: IssueAttention,
     status: IssueStatus,
@@ -146,7 +90,6 @@ async fn resolve_issue_ref(
     })
 }
 
-/// Read `(attention, status, updated_at)` for an issue.
 async fn read_issue_state(
     db: &LocalDb,
     issue_id: &str,
@@ -181,10 +124,6 @@ async fn read_issue_state(
     .map_err(|e| e.to_string())
 }
 
-/// Non-blocking drain: if a typed event for `target` is already buffered on
-/// the subscriber and passes the cursor gate, render it. Returns `None` when
-/// nothing matches; the caller then synthesizes from the live projection.
-/// Drops other-issue events so they don't block a relevant one further back.
 fn try_pop_actionable_for(
     rx: &mut tokio::sync::broadcast::Receiver<AttentionEvent>,
     target: &str,
@@ -208,13 +147,8 @@ fn try_pop_actionable_for(
     }
 }
 
-/// Build a synthetic event from the live projection — used by the step-1
-/// catch-up read when no typed event is buffered, and by the `Lagged` recovery
-/// path. Routes through the shared [`idle_fact_for_issue`] so the synthesized
-/// fact's detail URI matches the live broadcast exactly (PR-state attention
-/// resolves to the `/pr` resource, not the bare issue URI). Only reached when
-/// `evaluate` is Resolved/Actionable (terminal or attention != none), so the
-/// helper yields `Some`; the fallback keeps the function total.
+// WHY: built through `idle_fact_for_issue`, the live broadcast's helper, so
+// `detail_uri` matches the broadcast's.
 async fn synthesize_event(
     db: &LocalDb,
     issue_ref: &IssueRef,
@@ -322,14 +256,12 @@ async fn latest_external_reply_event(
     }))
 }
 
-/// Handle a `watch` tool call. Long-polls until the issue is actionable.
 pub async fn handle_watch(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
     let Some(issue_uri) = request.payload.get("issue_uri").and_then(|v| v.as_str()) else {
         return error_json("watch requires payload.issue_uri");
     };
     let since = request.payload.get("since").and_then(|v| v.as_i64());
 
-    // A client's inbox: an enrolled outside agent waits here for a reply.
     if let Some(cairn_uri::CairnResource::ModelsClientMessages { id }) =
         cairn_uri::parse_uri(issue_uri)
     {
@@ -354,28 +286,16 @@ pub async fn handle_watch(orch: &Orchestrator, request: &McpCallbackRequest) -> 
         Err(e) => return error_json(&e),
     };
 
-    // Subscribe BEFORE the catch-up read. The read has awaits after its SELECT
-    // runs, and `watch` is the one broadcast-await handler whose event source
-    // is fully concurrent (agents, webhooks, terminal resolve). Subscribing
-    // first means an emit that fires during the read is buffered and delivered
-    // to the loop below rather than dropped — closing the within-call twin of
-    // the between-calls gap the cursor handles.
+    // WHY: subscribe before the catch-up read, so an event during the read is
+    // buffered and not lost.
     let mut rx = orch.attention_changed.subscribe();
 
-    // Step 1: current-state check (catch-up between calls). Distinguish a real
-    // read error here, before committing to the long-poll.
     match read_issue_state(&orch.db.local, &issue_ref.issue_id).await {
         Ok((attention, status, updated_at)) => {
             match evaluate(attention.clone(), status.clone(), updated_at, since) {
                 WatchOutcome::Resolved | WatchOutcome::Actionable => {
-                    // Prefer a buffered typed event over a synthesized one:
-                    // the buffered event carries inline content (question
-                    // text, artifact title/summary, PR state, ...) that the
-                    // projection-based synthesis cannot reconstruct. Drain
-                    // the broadcast non-blockingly for a matching, on-cursor
-                    // event; fall back to `synthesize_event` only when none
-                    // is queued. This preserves the no-follow-up-read promise
-                    // across the between-calls gap that the cursor handles.
+                    // WHY: a buffered typed event carries content that
+                    // `synthesize_event` cannot rebuild from the projection.
                     if let Some(json) = try_pop_actionable_for(&mut rx, &issue_ref.issue_id, since)
                     {
                         return json;
@@ -398,12 +318,8 @@ pub async fn handle_watch(orch: &Orchestrator, request: &McpCallbackRequest) -> 
                             return event_to_watch_json(&event).to_string();
                         }
                     }
-                    // The issue projection isn't actionable, but a freshly-opened
-                    // PR (GitHub state unknown, so attention is deliberately None)
-                    // is actionable work. Consult the shared idle path directly —
-                    // not `synthesize_event`, whose issue-URI fallback would
-                    // fabricate a spurious wake for a plain idle bump. Return only
-                    // a real fact (an open PR) that clears the caller's cursor.
+                    // WHY: not `synthesize_event`, whose issue-URI fallback would
+                    // fabricate a wake for a plain idle bump.
                     let ctx = IssueAttentionContext {
                         project_key: issue_ref.project_key.clone(),
                         number: issue_ref.number,
@@ -438,8 +354,6 @@ pub async fn handle_watch(orch: &Orchestrator, request: &McpCallbackRequest) -> 
         Err(e) => return error_json(&e),
     }
 
-    // Step 2: await typed events for this issue — no polling. On match, render
-    // the response directly from the event content (no follow-up DB read).
     let target = issue_ref.issue_id.clone();
     let db = &orch.db.local;
     let result = tokio::time::timeout(SERVER_WATCH_BUDGET, async {
@@ -449,17 +363,11 @@ pub async fn handle_watch(orch: &Orchestrator, request: &McpCallbackRequest) -> 
                     if event.issue_id != target {
                         continue;
                     }
-                    // Filter by cursor: a stale-vs-cursor event (no newer
-                    // updated_at) is not what the caller is waiting for.
-                    // Terminal facts always win; other facts follow the shared
-                    // attention projection.
                     if event_is_actionable(&event, since) {
                         return Some(event_to_watch_json(&event).to_string());
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Missed events; re-read once rather than assume nothing
-                    // changed and synthesize an event from the live projection.
                     if let Ok(Some(event)) =
                         latest_external_reply_event(db, &issue_ref, since).await
                     {
@@ -487,8 +395,6 @@ pub async fn handle_watch(orch: &Orchestrator, request: &McpCallbackRequest) -> 
     match result {
         Ok(Some(json)) => json,
         Ok(None) | Err(_) => {
-            // Budget expired or channel closed: pending sentinel carrying the
-            // current cursor so the CLI can re-issue with an accurate --since.
             let updated_at = read_issue_state(&orch.db.local, &issue_ref.issue_id)
                 .await
                 .map(|(_, _, u)| u)
@@ -578,10 +484,6 @@ mod tests {
         }
     }
 
-    /// Seed a project, issue, execution and one top-level blocked job whose
-    /// single unconfirmed artifact waits on its approver: named when
-    /// `artifact_name` is given, otherwise a legacy chain with a NULL
-    /// `output_name`.
     async fn seed_blocked_node(db: &LocalDb, artifact_name: Option<&str>) {
         let artifact_name = artifact_name.map(str::to_string);
         db.write(move |conn| {
@@ -661,7 +563,6 @@ mod tests {
                     params![marker],
                 )
                 .await?;
-                // The external reply's catch-up cursor is its own created_at.
                 conn.execute(
                     "INSERT INTO messages (id, channel_type, channel_id, sender_run_id, sender_name, content, created_at)
                      VALUES ('m-external', 'issue', 'cairn/1181', 'run-builder', 'cairn://p/cairn/1181/1/builder', 'done', ?1)",
@@ -711,9 +612,6 @@ mod tests {
         assert_waiting_approval_detail_uri(&db, "cairn://p/cairn/1181/1/builder/artifact").await;
     }
 
-    /// Seed a project + issue + execution + a single blocked `pr` action_run
-    /// (no blocked job). The detail URI must be the bare pr node, with no
-    /// artifact name (CAIRN-1222).
     async fn seed_blocked_action_run(db: &LocalDb) {
         db.write(move |conn| {
             Box::pin(async move {
