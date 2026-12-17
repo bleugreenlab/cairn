@@ -1,8 +1,5 @@
-//! Moved from cairn-core `fleet/models/tests.rs`.
-
 use cairn_core::internal::fleet::models::testing::*;
 
-/// The host: one pass against a real store and a fake fleet.
 mod host {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Mutex;
@@ -184,8 +181,6 @@ mod host {
                 view.routes[DSV4F][&VerbKind::Complete],
                 DeploymentId::from(DSV4F)
             );
-            // Only the fleet boundary is fake: the pass built this book from
-            // stored inventory, phase, load history and lease records.
             *orch.fleet.models.book.lock().await = host.models.book.lock().await.clone();
 
             let before = cairn_core::internal::fleet::unix_time_ms() as i64;
@@ -282,10 +277,6 @@ mod host {
         );
     }
 
-    /// A profile a generation names as its draft is governed by the promotion
-    /// gate: until a pass of exactly what it is now promotes it, placement's
-    /// catalog refuses it, so no warm model, model pin or deployment pin
-    /// outside the operator-approved verification claim acquires it.
     #[tokio::test]
     async fn an_unpromoted_generated_profile_is_not_acquired_until_a_pass_promotes_it() {
         use cairn_core::internal::orchestrator::inference::load_inventory;
@@ -298,7 +289,6 @@ mod host {
         let host = sparks();
         host.heads.attach(SP1, 110, 0);
         host.heads.attach(SP2, 110, 0);
-        // A preference written before the generation is re-evaluated on every pass.
         store::save_preference(
             &db,
             &SPARKS.into(),
@@ -412,10 +402,6 @@ mod host {
         );
     }
 
-    /// A request acquires the gang in one decision: both Sparks carry the
-    /// reservation from the same pass. The start waits while the work on sp1
-    /// may finish, then only the check in the way is preempted (never the
-    /// agent turn), and the start goes once the room is back.
     #[tokio::test]
     async fn a_request_reserves_the_gang_drains_it_and_launches_once_it_fits() {
         let db = sparks_db("models-host-drain").await;
@@ -491,9 +477,6 @@ mod host {
         .unwrap();
     }
 
-    /// dsv4f-tp2 (60 GiB a Spark) and qwen36-fast (40 GiB on sp1), each
-    /// started by hand, on Sparks whose models may take `usable` GiB and
-    /// which read 95 GiB free.
     async fn side_by_side(name: &str, usable: u64) -> (LocalDb, FakeHost) {
         let db = sparks_db(name).await;
         settled_footprint(&db, DSV4F, &[SP1, SP2], 60).await;
@@ -510,9 +493,6 @@ mod host {
         (db, host)
     }
 
-    /// Two models that fit in sp1's memory together are both resident there.
-    /// The second's start waits for the room the first, still loading, has
-    /// yet to take from what sp1 reads free, and goes once the first is in.
     #[tokio::test]
     async fn two_models_that_fit_together_run_on_one_machine() {
         let (db, host) = side_by_side("models-host-side-by-side", 110).await;
@@ -574,9 +554,6 @@ mod host {
         );
     }
 
-    /// The operator's pin revokes another holder's pin in its way rather than
-    /// being refused, and unloading takes a model down whoever pinned it and
-    /// whatever waits for it.
     #[tokio::test]
     async fn the_operator_outranks_another_pin_and_unload_takes_a_model_down() {
         let db = sparks_db("models-host-operator").await;
@@ -622,8 +599,6 @@ mod host {
         assert!(host.models.book.lock().await.state.residents.is_empty());
     }
 
-    /// A pinned model whose load failed stands, and starting it by hand
-    /// starts it again rather than answering that it is already resident.
     #[tokio::test]
     async fn start_by_hand_starts_a_failed_pinned_resident_again() {
         let db = sparks_db("models-host-restart").await;
@@ -670,10 +645,6 @@ mod host {
         assert_eq!(restart.failed_at, 2_000);
     }
 
-    /// A pin acquires its model at once and displaces what is idle there;
-    /// another holder's pin on the same machines is refused by name, the same
-    /// holder may move its pin, only the holder releases it (anyone may
-    /// revoke), and released residency counts from the pin.
     #[tokio::test]
     async fn pins_are_standing_leases_held_by_one_holder() {
         let db = sparks_db("models-host-pins").await;
@@ -720,8 +691,6 @@ mod host {
         .await
         .unwrap_err();
 
-        // The same holder moves its pin to qwen36-fast, which displaces the
-        // unpinned dsv4f-tp2 on sp1.
         pin_with(
             &db,
             &host,
@@ -745,8 +714,6 @@ mod host {
         );
         drop(book);
 
-        // Healthy, then revoked by someone else: it stays, residency from
-        // the pin.
         db.execute(
             "INSERT INTO inference_deployment_state (deployment_id, phase_json, command_id, updated_at)
              VALUES (?1, ?2, NULL, 90000)
@@ -772,10 +739,6 @@ mod host {
         assert!(!host.published.lock().unwrap()[SP1][0].pinned);
     }
 
-    /// A running verification's pin is ended only by cancelling the
-    /// verification: a stop, a release, a revocation and another holder's pin
-    /// are each refused naming the verification and its cancel action, never
-    /// advising a release or revocation that cannot free the pool.
     #[tokio::test]
     async fn a_verification_s_pin_is_refused_naming_its_cancel_action() {
         let db = sparks_db("models-host-verification-pin").await;
@@ -841,7 +804,6 @@ mod host {
             "verify:v1",
             "nothing took it"
         );
-        // The verification releases its own pin.
         release_with(
             &db,
             &host,
@@ -896,11 +858,6 @@ mod host {
         );
     }
 
-    /// A model left running is adopted on the first pass, a request for it is
-    /// ready at once, and nothing is started or stopped for it. It reads as
-    /// loaded, and each answered request moves its last use, which is what the
-    /// served API's `/v1/models` reports: a served-API request is one of these
-    /// requests (`inference_route::ask`).
     #[tokio::test]
     async fn a_running_model_is_adopted_and_answers_at_once() {
         let db = sparks_db("models-host-adopt").await;
@@ -938,8 +895,6 @@ mod host {
         let uses = deployment_use_with(&db, &host).await.unwrap();
         assert_eq!(uses[&DeploymentId::from(DSV4F)], used(5_000));
 
-        // A week of another deployment's answered calls: its last use is its
-        // newest answer, and the view carries only the newest of them.
         let week: Vec<String> = (0..2_000)
             .map(|i| format!("('{SPARKS}', 'other', 'm', 'a decision', {i}, 'ready', {i})"))
             .collect();
@@ -967,10 +922,6 @@ mod host {
         assert_eq!(status.request.state, RequestState::Ready { at: 1_000 });
     }
 
-    /// The fixture's profiles state no memory and only their description
-    /// names vLLM's pre-0.34 image, as the bginf-era ones do: the need is that
-    /// release's default share, 0.90 of each Spark's 122 GiB, and a request drains only the checks
-    /// covering it, never waiting for the Sparks to run nothing.
     #[tokio::test]
     async fn a_predicted_need_drains_only_the_checks_covering_it() {
         let db = sparks_db("models-host-predicted").await;
@@ -1027,8 +978,6 @@ mod host {
         );
     }
 
-    /// A profile giving nothing to predict from is refused with what is
-    /// missing: no wait for an empty machine, and nothing preempted.
     #[tokio::test]
     async fn a_profile_with_nothing_to_predict_from_is_refused_and_preempts_nothing() {
         let db = sparks_db("models-host-refused").await;

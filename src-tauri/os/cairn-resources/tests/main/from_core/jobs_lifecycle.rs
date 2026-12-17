@@ -1,5 +1,3 @@
-//! Moved from cairn-core `execution/jobs/lifecycle.rs` (`tests`).
-
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::execution::jobs::lifecycle::drain_resume_pushes;
 use cairn_core::internal::execution::jobs::lifecycle::testing::*;
@@ -15,10 +13,6 @@ use cairn_models::continuation::{
 };
 use std::sync::{Arc, Mutex};
 
-/// A thread's session outlives its runs. A passive system direct, raised
-/// against a run that then crashed and under a coalescing key of its own,
-/// must ride along with the next resume, on the replacement run, as its own
-/// words rather than as a pointer to the thread's home.
 #[tokio::test(flavor = "current_thread")]
 async fn a_passive_push_to_a_crashed_thread_run_rides_the_next_resume_inline() {
     let orch = test_orchestrator(migrated_test_db("passive-push-crashed-run").await);
@@ -70,8 +64,6 @@ async fn a_passive_push_to_a_crashed_thread_run_rides_the_next_resume_inline() {
     );
 }
 
-/// Resume `j` cold, woken by whatever the test queued for it, and return
-/// the one line its new process was sent.
 async fn cold_opening_line(orch: &Orchestrator) -> serde_json::Value {
     let stdin = Arc::new(Mutex::new(Vec::new()));
     let _backend = {
@@ -106,10 +98,6 @@ async fn cold_opening_line(orch: &Orchestrator) -> serde_json::Value {
     serde_json::from_str(lines[0]).unwrap()
 }
 
-/// A cold start's opening line is marked as not the operator's exactly
-/// when a warm resume carrying the same content would be: woken only by a
-/// peer or by a Cairn notice it is, and once operator text rides in the
-/// same line it is not, because one line is one CLI turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
     const BATCH_NOTICE: &str = "Your run batch finished.";
@@ -142,8 +130,6 @@ async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
                             "j",
                             "req-1",
                             BATCH_NOTICE,
-                            // Notices older than the delivery horizon are
-                            // never claimed.
                             chrono::Utc::now().timestamp(),
                         )
                         .await
@@ -168,18 +154,11 @@ async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
     }
 }
 
-/// cairn/5050: a warm process for the same session that overtakes a queued
-/// cold wake takes the wake, and what it is sent is the prompt admission
-/// prepared. That prompt is assembled from several durable events on the
-/// turn plus the resume stamp, so no one event holds it: a bare passive
-/// wake's newest event is its session boundary, which carries no prompt, and
-/// a passive wake carrying a push has the briefing's wake card as its newest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_warm_process_overtaking_a_queued_cold_wake_receives_the_prepared_prompt() {
     use cairn_core_base::storage::RowExt as _;
     for with_push in [false, true] {
         let mut orch = idle_cold_job(&format!("warm-overtakes-cold-wake-{with_push}")).await;
-        // Held before readiness, the launch waits durably in the queue.
         orch.startup_readiness = cairn_core::internal::orchestrator::StartupReadiness::pending();
         if with_push {
             direct_message(&orch, "m-peer", Some("peer-run")).await;
@@ -249,8 +228,6 @@ async fn a_warm_process_overtaking_a_queued_cold_wake_receives_the_prepared_prom
             ),
             "with_push={with_push}: the warm process takes the wake"
         );
-        // The race closes the lease before it delivers; settling the unused
-        // cold run is its last step.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let cold_outcome = loop {
             let outcome = orch
@@ -333,12 +310,6 @@ async fn manual_compaction_carries_channel_cursor_through_rotation() {
     assert_eq!(cursor, Some(42));
 }
 
-/// A thread with history worth folding: eight turns, the earlier ones
-/// carrying heavy tool output and naming a child that has since settled.
-///
-/// `RECENCY_FLOOR_TURNS` keeps the last three verbatim, so turns 0..4 are
-/// foldable — which is what gives the composition a real `source_bytes` to
-/// price a compaction against.
 async fn thread_with_foldable_history(
     name: &str,
 ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
@@ -352,7 +323,6 @@ async fn thread_with_foldable_history(
     .unwrap();
 
     let child_uri = "cairn://p/p/41";
-    // Heavy enough that the whole prefix clears `COLD_RESEED_MIN_PREFIX_BYTES`.
     let body = "tool output a resumed conversation would re-send verbatim\n".repeat(480);
     for turn in 0..8i64 {
         let turn_id = format!("turn-{turn}");
@@ -363,8 +333,6 @@ async fn thread_with_foldable_history(
         )
         .await
         .unwrap();
-        // The user turn names the child, so the fold reads as that child's
-        // chapter rather than undifferentiated interstitial conversation.
         db.execute(
             "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp,
                                 event_type, data, parent_tool_use_id, created_at)
@@ -393,7 +361,6 @@ async fn thread_with_foldable_history(
         .unwrap();
     }
 
-    // The child settled, which is what made those turns compactable.
     cairn_core::threads::compaction::mark_child_terminal(
         &db,
         "j",
@@ -411,7 +378,6 @@ async fn thread_with_foldable_history(
     (orch, db)
 }
 
-/// The trigger the most recent compaction generation recorded.
 async fn compaction_trigger(db: &Arc<cairn_core_base::storage::LocalDb>) -> Option<String> {
     db.query_opt(
         "SELECT trigger FROM thread_compactions WHERE job_id = 'j'
@@ -423,13 +389,6 @@ async fn compaction_trigger(db: &Arc<cairn_core_base::storage::LocalDb>) -> Opti
     .unwrap()
 }
 
-/// Acceptance 2 on the thread path, end to end.
-///
-/// This is the branch nothing else reaches: `attempt_thread_compaction`
-/// computes its own `prefix_bytes` from the seed's construction, selects
-/// `CompactionTrigger::Expiry`, persists a generation, and rotates with
-/// `RotationReason::CacheExpiry`. The digest path shares the guard but none
-/// of those effects.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_thread_with_foldable_chapters_compacts() {
     use cairn_core::sessions::queries::get as get_session;
@@ -444,8 +403,6 @@ async fn a_cold_thread_with_foldable_chapters_compacts() {
     .unwrap();
     let session = get_session(&db, "s1").await.unwrap();
 
-    // The window is measured and nowhere near full, so capacity cannot be
-    // what fires this — only the cold prefix can.
     let occupancy =
         cairn_core::internal::execution::jobs::lifecycle::session_occupancy(&orch, "s1");
     assert!(
@@ -471,18 +428,13 @@ async fn a_cold_thread_with_foldable_chapters_compacts() {
         panic!("a cold thread with settled history to fold must compact, and say why");
     };
 
-    // The seed replaced the folded turns rather than carrying them.
     assert!(outcome.seed_content.contains(THREAD_SEED_HEADER));
     assert_eq!(decision.decision, "digest_reseed");
     assert_eq!(decision.cache_state, "cold");
     assert!(decision.reseed_skipped.is_none());
 
-    // A generation was persisted, and it names expiry — the trigger whose
-    // production writer CAIRN-4618 removed and this restores.
     assert_eq!(compaction_trigger(&db).await.as_deref(), Some("expiry"));
 
-    // The thread moved to a successor session, and the predecessor names the
-    // cause separably from a capacity compaction.
     assert_ne!(outcome.new_session_id, "s1");
     let replaced = get_session(&db, "s1").await.unwrap();
     assert_eq!(
@@ -501,7 +453,6 @@ async fn a_cold_thread_with_foldable_chapters_compacts() {
         Some(outcome.new_session_id.as_str())
     );
 
-    // Acceptance 6: the boundary says a rebuild happened, with a real size.
     let raw = SessionBoundary::digest_reseed("claude".into(), outcome.seed_content.len())
         .with_cache(Some(decision))
         .raw();
@@ -511,31 +462,6 @@ async fn a_cold_thread_with_foldable_chapters_compacts() {
     assert!(raw["reseedSkipped"].is_null());
 }
 
-/// The standing-thread canary (CAIRN-4618).
-///
-/// A long-lived node takes turn after turn over days, going quiet between
-/// them. This drives the one function on the continuation path that is
-/// allowed to replace a session, thirty times, across a clock that advances
-/// two hours per cycle and a transcript that grows every cycle — and asserts
-/// that after all of it there is still exactly one session row, still open,
-/// still the job's current one, still carrying the same native `backend_id`.
-///
-/// Each cycle records the wake's own provider request and then goes quiet for
-/// half an hour, which is what an ordinary standing thread does: it keeps
-/// talking to the provider, so its prefix never leaves the cache-readable
-/// window and there is nothing to price. Under the old staleness rule every
-/// one of those cycles was a rotation anyway — that is how the reference
-/// install's outlier reached 78 sessions on one job. The number to watch here
-/// is not that the assertions pass but that `sessions` stays at 1.
-///
-/// Its sibling, `a_cold_prefix_is_priced_before_it_replaces_a_conversation`,
-/// covers the other half: what happens once the thread does go quiet past the
-/// horizon.
-///
-/// The rotation that IS supposed to happen is the last step, written out
-/// explicitly: once the provider reports the window nearly full, the session
-/// is rebuilt. Expected rotations are test steps; there is no tolerated
-/// background churn for an idle session to hide in.
 #[tokio::test(flavor = "current_thread")]
 async fn a_standing_session_takes_thirty_continuations_without_rotating() {
     use cairn_core::sessions::queries::get as get_session;
@@ -558,10 +484,7 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
     .await
     .unwrap();
 
-    // A warm process bound to this session, so each continuation reuses it
-    // instead of spawning a provider the test environment has no account for.
-    // Reuse is the ordinary warm path, and it is the path a standing thread
-    // actually takes between wakes.
+    // WHY: a cold spawn would need a provider account the test environment lacks.
     {
         let mut processes = orch.process_state.processes.lock().unwrap();
         let mut handle = RunHandle::new(
@@ -583,9 +506,6 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
         (session.id.clone(), session.backend_id.clone())
     };
 
-    // A reading the provider actually took, comfortably below the threshold.
-    // Without one, "no rebuild" would be the absence of evidence rather than a
-    // decision, and the canary would pass on a session nobody could measure.
     let occupancy = |used: i64| cairn_core::models::ContextTokenState {
         run_id: "r1".to_string(),
         session_id: Some("s1".to_string()),
@@ -616,10 +536,6 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
 
     let mut now = 1_000_000_i64;
     for cycle in 0..30 {
-        // The wake's own provider request, carrying the usage the provider
-        // reported for it. Token columns are what mark it as provider
-        // traffic, and provider traffic is the only thing that refreshes a
-        // prompt cache.
         db.execute(
             "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at, input_tokens, output_tokens)
              VALUES(?1, 'r1', 's1', ?2, ?3, 'assistant', '{}', ?3, 1200, 300)",
@@ -642,7 +558,6 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
             PrefixCacheState::Warm,
             "cycle {cycle} let a thread that just talked to the provider read as cold"
         );
-        // How this session continues.
         assert_eq!(
             decide_continue_action(
                 &session.backend,
@@ -654,7 +569,6 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
             ContinueAction::MaybeReseed,
             "cycle {cycle} changed how this session continues"
         );
-        // And the only step on that path that can replace it.
         assert!(
             matches!(
                 cairn_core::internal::execution::jobs::lifecycle::attempt_session_reseed(
@@ -677,8 +591,6 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
             "cycle {cycle} moved the session or its native thread"
         );
 
-        // The node goes quiet for half an hour between turns — well inside
-        // the hour Claude keeps the prefix cache-readable.
         now += 30 * 60;
     }
 
@@ -707,9 +619,6 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
         Some("s1")
     );
 
-    // The expected rotation, as an explicit step. Nothing about the session
-    // changed except the one thing that is allowed to move it: the provider
-    // now reports the window nearly full.
     orch.store_context_token_snapshot(occupancy(190_000));
     let session = get_session(&db, "s1").await.unwrap();
     let ReseedDecision::Rebuilt(rebuilt, decision) =
@@ -726,10 +635,6 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
         panic!("a session at 95% of its window must give something up");
     };
     assert_ne!(rebuilt.new_session_id, "s1");
-    // Window pressure chose this, so no cache reading is recorded on it. The
-    // boundary a capacity rebuild emits is byte-identical to what it has
-    // always been — a `cacheState` here would attribute the rebuild to an
-    // economic decision that never happened.
     assert!(
         decision.is_none(),
         "a window-pressure rebuild recorded a cache decision: {decision:?}"
@@ -765,13 +670,6 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
     );
 }
 
-/// A cold prefix on a session with almost nothing behind it. The rebuild
-/// would send MORE than the conversation it replaces — the framing header
-/// alone outweighs the transcript — so the conversation is kept, and the
-/// refusal is recorded with the numbers that produced it.
-///
-/// This is the case CAIRN-4618 was right about, reached now by measurement
-/// rather than by refusing to look.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
     use cairn_core::sessions::queries::get as get_session;
@@ -787,11 +685,9 @@ async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
     .unwrap();
     let session = get_session(&db, "s1").await.unwrap();
 
-    // Two hours on, with no provider request since the first.
     let now = 2 * 60 * 60;
     let prefix_cache = cache_state_at(&db, now).await;
     assert_eq!(prefix_cache, PrefixCacheState::Cold);
-    // A cold Claude session is sent to be priced rather than resumed blind.
     assert_eq!(
         decide_continue_action(
             &session.backend,
@@ -825,7 +721,6 @@ async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
         "the refusal must carry the measurement it refused on: {decision:?}"
     );
 
-    // Nothing moved. Same session, same native handle, one row.
     let after = get_session(&db, "s1").await.unwrap();
     assert_eq!(after.backend_id.as_deref(), Some("native-thread-1"));
     assert_eq!(
@@ -850,8 +745,6 @@ async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
         Some("s1")
     );
 
-    // Acceptance 6: the boundary the caller builds from this decision says
-    // native resume, and carries the refusal as detail rather than as a kind.
     let raw = SessionBoundary::native_resume(Some("opus"), Some("claude"))
         .with_cache(Some(decision))
         .raw();
@@ -863,9 +756,6 @@ async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
     assert_eq!(raw["savingsThreshold"], 0.5);
 }
 
-/// A coordinator on issue 7 whose `turns` turns each weigh about 1,300
-/// tokens, on a Claude session `s1` with run `r1`. The newest reply carries
-/// `NEWEST_TURN_MARKER`.
 async fn long_running_node(
     name: &str,
     turns: i64,
@@ -954,16 +844,11 @@ async fn session_count(db: &Arc<cairn_core_base::storage::LocalDb>) -> i64 {
     .unwrap()
 }
 
-/// A window rotation whose seed would open the successor at or above the
-/// trigger only buys the next rotation, so it is refused: no rotation, the
-/// session untouched, and a visible record naming both sizes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_window_rotation_that_would_not_relieve_pressure_is_refused() {
     use cairn_core::sessions::queries::get as get_session;
 
     let (orch, db) = long_running_node("node-window-refused", 40).await;
-    // A window far smaller than the seed budget: the misconfiguration the
-    // guard exists for.
     let window = 5_000;
     orch.store_context_token_snapshot(occupancy_of("s1", 4_500, window));
     let job = cairn_core::internal::execution::jobs::persistence::load_job(
@@ -1011,9 +896,6 @@ async fn a_window_rotation_that_would_not_relieve_pressure_is_refused() {
     assert!(record.contains("\"seedTokens\":"), "{record}");
 }
 
-/// A thread whose window is running out compacts for capacity, and records
-/// no cache reading for it — the same rule the ordinary node follows, on the
-/// path that has its own trigger and rotation reason.
 #[tokio::test(flavor = "current_thread")]
 async fn a_thread_compacting_for_capacity_records_no_cache_decision() {
     use cairn_core::sessions::queries::get as get_session;
@@ -1042,7 +924,6 @@ async fn a_thread_compacting_for_capacity_records_no_cache_decision() {
     .unwrap();
     let session = get_session(&db, "s1").await.unwrap();
 
-    // Warm prefix, full window: capacity is the only thing choosing this.
     let ReseedDecision::Rebuilt(outcome, decision) =
         cairn_core::internal::execution::jobs::lifecycle::attempt_session_reseed(
             &orch,
@@ -1062,7 +943,6 @@ async fn a_thread_compacting_for_capacity_records_no_cache_decision() {
         "a capacity compaction recorded a cache decision: {decision:?}"
     );
 
-    // And it is still a capacity compaction end to end, not an expiry one.
     assert_eq!(
         compaction_trigger(&db).await.as_deref(),
         Some("capacity"),
@@ -1078,21 +958,11 @@ async fn a_thread_compacting_for_capacity_records_no_cache_decision() {
     );
 }
 
-/// A thread pays for a rebuild in its own reasoning, and a thread with
-/// nothing settled to fold has nothing to show for it.
-///
-/// This is refused on continuity rather than on price, and the distinction
-/// matters: on a tool-heavy transcript the seed's digest projection can be
-/// under half the verbatim prefix even when the composition folds *nothing*,
-/// so the ratio test alone would have rotated a thread that reclaimed no
-/// history at all. Hence a separate reason, and a separate assertion.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_thread_with_nothing_foldable_keeps_its_conversation() {
     use cairn_core::sessions::queries::get as get_session;
 
     let (orch, db) = node_with_a_provider_request("cold-thread-nothing-foldable").await;
-    // Make this session a thread's, which is what routes it to compaction
-    // rather than the whole-transcript digest.
     db.execute_script(
         "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
            VALUES('t','p','general','active','none',1,1);
@@ -1140,8 +1010,6 @@ async fn a_cold_thread_with_nothing_foldable_keeps_its_conversation() {
         "a continuity refusal carried a price it was not decided on: {decision:?}"
     );
 
-    // The thread stayed where it was, and no compaction generation was
-    // written for an attempt that never rotated.
     assert!(compaction_trigger(&db).await.is_none());
     assert_eq!(
         get_session(&db, "s1").await.unwrap().status,
@@ -1163,8 +1031,6 @@ async fn a_cold_thread_with_nothing_foldable_keeps_its_conversation() {
 #[tokio::test(flavor = "current_thread")]
 async fn next_delivery_after_the_lifetime_sweep_takes_the_cold_reseed_path() {
     let (orch, db) = node_with_a_rebuildable_prefix("cold-after-lifetime-sweep").await;
-    // The injected fixture clock is zero; the provider last saw this prefix
-    // two hours earlier, independent of wall-clock execution time.
     db.execute(
         "UPDATE events SET created_at=-7200 WHERE id='e-request'",
         (),
@@ -1239,11 +1105,6 @@ async fn next_delivery_after_the_lifetime_sweep_takes_the_cold_reseed_path() {
     );
 }
 
-/// Acceptance 1. The account moved seconds after the last request, so the
-/// prefix reads cold on the new organization, the resolution of the hold
-/// takes the digest, and exactly one boundary names why. With the account
-/// comparison removed, or with the blanket owned-wait guard restored, this
-/// resumes natively instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failover_resume_reseeds_from_the_digest_when_it_pays() {
     let (orch, db) = failed_over_node("failover-reseeds", true).await;
@@ -1264,7 +1125,6 @@ async fn a_failover_resume_reseeds_from_the_digest_when_it_pays() {
     assert_eq!(boundaries[0]["kind"], "digest_reseed");
     assert_eq!(boundaries[0]["cacheState"], "cold");
     assert_eq!(boundaries[0]["coldCause"], "account_changed");
-    // The preclaimed successor moved onto the rebuilt session with the job.
     assert_eq!(
         db.query_opt_text("SELECT session_id FROM turns WHERE id = 'successor'", ())
             .await
@@ -1272,10 +1132,6 @@ async fn a_failover_resume_reseeds_from_the_digest_when_it_pays() {
             .as_deref(),
         Some(successor_session.as_str())
     );
-    // The seed carries the held turn's tool call paired with its result, so
-    // the yielded work is not lost to the rebuild. Result bodies are elided
-    // as in every digest; the pairing shows as the result's figure, where an
-    // unpaired call would read `[pending]`.
     let seed = db
         .query_opt_text(
             "SELECT data FROM events WHERE session_id = ?1 AND event_type = 'user:seed'",
@@ -1308,9 +1164,6 @@ async fn a_failover_resume_keeps_native_when_the_seed_would_not_pay() {
     assert_eq!(boundaries[0]["coldCause"], "account_changed");
 }
 
-/// An idle process still holding the refused account's credential is no
-/// warm cache for a launch on another account: it is restarted, and the
-/// restart is priced as the cold launch it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_process_on_the_old_account_does_not_read_warm() {
     let (orch, db) = failed_over_node("idle-old-account", false).await;
@@ -1346,11 +1199,6 @@ async fn an_idle_process_on_the_old_account_does_not_read_warm() {
     assert_eq!(boundaries[0]["coldCause"], "account_changed");
 }
 
-/// cairn/4978: a Claude session whose first launch was rejected at init
-/// after the CLI had already created its conversation. Retrying under the
-/// same id is refused by the CLI forever ("Session ID ... is already in
-/// use"), so the next continuation must rotate to a fresh id and carry the
-/// pending input there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unconfirmed_spawned_session_rotates_on_its_next_continuation() {
     let orch = test_orchestrator(migrated_test_db("unconfirmed-start-rotation").await);
@@ -1460,9 +1308,6 @@ async fn an_unconfirmed_spawned_session_rotates_on_its_next_continuation() {
     assert_eq!(carried, Some(1), "the pending input reached the successor");
 }
 
-/// A launch that spawned and crashed before writing a single event leaves
-/// nothing to carry: the successor launches unseeded under a fresh id, which
-/// is exactly what a same-id retry would have sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unconfirmed_session_with_no_events_rotates_unseeded() {
     let orch = test_orchestrator(migrated_test_db("unconfirmed-start-unseeded").await);
@@ -1528,8 +1373,6 @@ async fn an_unconfirmed_session_with_no_events_rotates_unseeded() {
     );
 }
 
-/// An operator's thread message arrives as a direct push keyed with the
-/// operator-message marker; that typed fact, not its urgency, makes it urgent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_operator_thread_message_enqueues_urgent() {
     let orch = idle_cold_job("origin-operator-thread").await;
@@ -1540,9 +1383,6 @@ async fn an_operator_thread_message_enqueues_urgent() {
     );
 }
 
-/// A rebuild priced worth its bytes still never rotates under a launch that
-/// durable admission holds queued; promotion then starts that launch on the
-/// open session.
 #[tokio::test(flavor = "current_thread")]
 async fn rotation_refuses_a_durable_queued_launch_and_promotion_uses_the_open_session() {
     let (orch, db) = node_with_a_rebuildable_prefix("rotation-queued-launch").await;
@@ -1696,8 +1536,6 @@ async fn rotation_refuses_a_durable_queued_launch_and_promotion_uses_the_open_se
     );
 }
 
-/// A cold prefix whose transcript cannot be read is not rebuilt: there is no
-/// baseline to price against, so the session stays open and nothing rotates.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unreadable_transcript_refuses_a_cold_rebuild_and_keeps_the_session() {
     use cairn_core::sessions::queries::get as get_session;
@@ -1715,7 +1553,6 @@ async fn an_unreadable_transcript_refuses_a_cold_rebuild_and_keeps_the_session()
     let prefix_cache = cache_state_at(&db, now).await;
     assert_eq!(prefix_cache, PrefixCacheState::Cold);
 
-    // Every later read of the transcript fails rather than returning rows.
     db.exclusive(|conn| {
         Box::pin(async move {
             conn.execute("ALTER TABLE events RENAME TO events_gone", ())
@@ -1758,9 +1595,6 @@ async fn an_unreadable_transcript_refuses_a_cold_rebuild_and_keeps_the_session()
 const PARENT_MARKER: &str = "MARKER-9394-parent-conversation";
 const FORK_SOURCE: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
-/// Job `j` after a reopen: its merged Claude session `s-parent` (whose
-/// conversation carries [`PARENT_MARKER`]) replaced by an open successor
-/// `s-new` that has not launched, the shape both fork sites see.
 async fn reopened_claude_successor(db: &cairn_core_base::storage::LocalDb) {
     db.execute_script(format!(
         "INSERT INTO sessions(id,job_id,backend,backend_id,status,terminal_reason,sequence,created_at,updated_at,closed_at)
@@ -1781,7 +1615,6 @@ async fn reopened_claude_successor(db: &cairn_core_base::storage::LocalDb) {
     .unwrap();
 }
 
-/// Put [`FORK_SOURCE`]'s record in the managed transcript store.
 fn place_fork_source(orch: &Orchestrator) {
     let root = orch.credential_store_handle().config_dir().to_path_buf();
     let project = cairn_common::claude_stores::claude_transcript_stores(&root)[0].join("-work");
@@ -1789,7 +1622,6 @@ fn place_fork_source(orch: &Orchestrator) {
     std::fs::write(project.join(format!("{FORK_SOURCE}.jsonl")), "{}\n").unwrap();
 }
 
-/// Stored seeds that carry the parent's conversation.
 async fn seeds_carrying_the_parent(db: &cairn_core_base::storage::LocalDb) -> i64 {
     db.query_opt_i64(
         "SELECT COUNT(*) FROM events WHERE event_type = 'user:seed' AND data LIKE ?1",
@@ -1810,8 +1642,6 @@ async fn transcript_missing_boundaries(
         .collect()
 }
 
-/// A job about to make its first launch in a real project store, as core's
-/// own `prepare_job` tests set one up. `None` without a jj binary.
 async fn job_about_to_prepare(name: &str) -> Option<(tempfile::TempDir, Orchestrator)> {
     use cairn_vcs::jj::testing::{init_project, jj_bin};
     jj_bin()?;
@@ -1861,9 +1691,6 @@ async fn job_about_to_prepare(name: &str) -> Option<(tempfile::TempDir, Orchestr
     ))
 }
 
-/// A first launch forks a Claude source whose record is on disk, and starts
-/// a missing one fresh on a seed of the parent's conversation, marked
-/// `transcript_missing`.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_first_launch_forks_a_present_claude_transcript_and_reseeds_a_missing_one() {
@@ -1928,8 +1755,6 @@ async fn a_first_launch_forks_a_present_claude_transcript_and_reseeds_a_missing_
     }
 }
 
-/// The reopen's own retry of a handle-less successor forks a present Claude
-/// source and reseeds a missing one from the parent's conversation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reopen_forks_a_present_claude_transcript_and_reseeds_a_missing_one() {
     for present in [true, false] {

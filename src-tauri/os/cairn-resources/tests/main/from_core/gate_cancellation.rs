@@ -1,5 +1,3 @@
-//! Moved from cairn-core `execution/gates/cancellation.rs` (`cancellation_api_tests`).
-
 use cairn_common::protocol::{CallbackRequest, DispatchOrigin};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::internal::execution::gates::sweep::testing::{count, env, execution};

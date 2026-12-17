@@ -1,12 +1,7 @@
-//! Moved from cairn-core `orchestrator/lifecycle/warm_completion_tests.rs`.
-
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::*;
 use std::sync::{Arc, Mutex};
 
-/// Drive the publication boundary, not a fabricated unowned database head.
-/// The emitter runs after the predecessor settles but before its occupancy is
-/// released. A launch admitted there must not be erased by that release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completion_publication_cannot_erase_an_attention_successors_occupancy() {
     let db = test_db().await;
@@ -85,9 +80,7 @@ async fn completion_publication_cannot_erase_an_attention_successors_occupancy()
             lock.try_lock().is_ok(),
             "publication callbacks must run after releasing launch authority"
         );
-        // Synchronously force the previously legal ordering:
-        // settlement -> successor attach -> predecessor clear. No timing or
-        // scheduler luck is involved, and a lock regression fails, not hangs.
+        // WHY: the ordering is forced synchronously so a lock regression fails rather than hangs.
         *callback_launch.lock().unwrap() =
             Some(cairn_core::internal::execution::jobs::continue_job_impl(
                 cairn_core::internal::execution::jobs::WakeCause::Addressed,
@@ -227,14 +220,6 @@ async fn completion_publication_cannot_erase_an_attention_successors_occupancy()
     );
 }
 
-/// cairn/9404, through the real Codex app-server reader: the model issues
-/// `run {waitFor}` (an `mcpToolCall` item that never completes), the callback
-/// reaches the real handler, and Codex sends `turn/completed` while the wait
-/// is still inside its inline budget. The wait must survive the turn: a
-/// durable wait row exists for the call, the call is answered in the
-/// transcript, and when the duration elapses its result reaches the job as
-/// a notice and a turn starts to carry it. Before the fix none of that
-/// happened: no row, no answer, no wake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn codex_completing_a_turn_over_an_inline_wait_keeps_the_wait_and_wakes_the_job() {
     use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -312,7 +297,6 @@ async fn codex_completing_a_turn_over_an_inline_wait_keeps_the_wait_and_wakes_th
     .await
     .expect("the reader starts P under t");
 
-    // The model's call, as Codex reports it: started, never completed.
     let arguments = serde_json::json!({"commands": [{"waitFor": {"duration": "2s"}}]});
     tx.send(
         serde_json::json!({"method":"item/started","params":{"turnId":"P","item":{
@@ -345,7 +329,6 @@ async fn codex_completing_a_turn_over_an_inline_wait_keeps_the_wait_and_wakes_th
     .await
     .expect("the call is in the transcript");
 
-    // Its callback reaches the real handler and waits inline.
     let request: McpCallbackRequest = serde_json::from_value(serde_json::json!({
         "cwd":"/tmp/prj","run_id":"r","tool":"run","payload": arguments,
         "tool_use_id":"exec-wait"
@@ -363,7 +346,6 @@ async fn codex_completing_a_turn_over_an_inline_wait_keeps_the_wait_and_wakes_th
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!call.is_finished(), "the wait is inside its inline budget");
 
-    // Codex completes the turn without completing the call.
     tx.send(serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"P","status":"completed"}}}))
         .unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -393,8 +375,6 @@ async fn codex_completing_a_turn_over_an_inline_wait_keeps_the_wait_and_wakes_th
         .expect("the handler returns once the wait is kept")
         .unwrap();
 
-    // The duration elapses: the result reaches the job as one notice, and a
-    // turn starts to carry it.
     tokio::time::timeout(Duration::from_secs(15), async {
         while call_count(
             "SELECT COUNT(*) FROM suppressed_wakes WHERE job_id='j' AND source_kind='durable_wait' AND content LIKE '%elapsed%'",

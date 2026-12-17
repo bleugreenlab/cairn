@@ -1,5 +1,3 @@
-//! Moved from cairn-core `pr_data/actions/seal_tests.rs`.
-
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::services::testing::MockHttpClient;
 use cairn_core_base::services::HttpMethod;
@@ -26,9 +24,6 @@ fn assert_route(report: &str, outcome: &str, consequence: &str) {
     }
 }
 
-/// A recorded merge or close seals the record. Neither a create nor a body
-/// patch lands, GitHub is not asked anything, and nothing reaches the pull
-/// request; the refusal names the route a follow-up takes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_patch_of_a_merged_prs_create_pr_body_is_refused_with_the_route() {
     for (status, mode, outcome) in [
@@ -64,8 +59,6 @@ async fn a_patch_of_a_merged_prs_create_pr_body_is_refused_with_the_route() {
     }
 }
 
-/// The record says open and a cached snapshot agrees, but GitHub says merged.
-/// The write reads GitHub anyway, records the merge, and refuses.
 #[tokio::test(flavor = "current_thread")]
 async fn an_edit_of_a_stale_open_pr_refreshes_first_and_refuses_when_github_says_merged() {
     let fixture = fixture("seal-stale-open.db").await;
@@ -94,10 +87,6 @@ async fn an_edit_of_a_stale_open_pr_refreshes_first_and_refuses_when_github_says
     assert!(edits.probes().is_empty());
 }
 
-/// The builder's terminal contract is the `pr` node's `create-pr`, so the
-/// generic `cairn:~/artifact` alias resolves to the create-pr record. That
-/// address skips the dispatch's own live read, and the write must read GitHub
-/// itself before it stores a version and syncs prose into the pull request.
 #[tokio::test(flavor = "current_thread")]
 async fn a_create_pr_written_through_the_artifact_alias_reads_github_and_refuses_when_merged() {
     const PR_TERMINAL: &str = r#"{"recipe":{"id":"recipe-1","name":"R","description":null,"trigger":"manual","nodes":[{"id":"builder","nodeType":"agent","name":"builder","position":{"x":0,"y":0},"agentConfig":{"agentConfigId":"builder"}},{"id":"pr","nodeType":"pr","name":"pr","position":{"x":200,"y":0},"actionConfig":{"inputSchema":{"name":"create-pr","schema":{"type":"object","required":["title","body"],"properties":{"title":{"type":"string"},"body":{"type":"string"}},"additionalProperties":false}}}}],"edges":[{"id":"context","edgeType":"context","sourceNodeId":"builder","sourceHandle":"context-out","targetNodeId":"pr","targetHandle":"context-in"}]},"agents":{},"skills":{},"triggerContext":{"issueId":"issue-seal","projectId":"proj-seal","triggerType":"manual"},"createdAt":1}"#;
@@ -136,9 +125,6 @@ async fn a_create_pr_written_through_the_artifact_alias_reads_github_and_refuses
     assert!(edits.probes().is_empty(), "{report}");
 }
 
-/// The gate fails closed when it cannot read GitHub, and says which cause
-/// stopped it. With no installation to read with, nothing is asked of GitHub,
-/// and the remedy is installing the app, not retrying.
 #[tokio::test(flavor = "current_thread")]
 async fn an_open_pr_with_no_installation_is_refused_naming_the_installation() {
     let fixture = fixture("seal-no-installation.db").await;
@@ -159,8 +145,6 @@ async fn an_open_pr_with_no_installation_is_refused_naming_the_installation() {
     assert!(edits.probes().is_empty());
 }
 
-/// The other cause: the read was attempted and GitHub did not answer it, so the
-/// remedy is a retry.
 #[tokio::test(flavor = "current_thread")]
 async fn an_open_pr_github_does_not_answer_for_is_refused_naming_the_read() {
     let fixture = fixture("seal-github-down.db").await;
@@ -189,8 +173,6 @@ async fn an_open_pr_github_does_not_answer_for_is_refused_naming_the_read() {
     assert!(edits.probes().is_empty());
 }
 
-/// The companion: GitHub confirms the pull request is open, so the edit lands,
-/// and GitHub was still read first.
 #[tokio::test(flavor = "current_thread")]
 async fn an_edit_of_an_open_pr_reads_github_and_lands() {
     let fixture = fixture("seal-live-open.db").await;
@@ -202,9 +184,7 @@ async fn an_edit_of_an_open_pr_reads_github_and_lands() {
         .await
         .unwrap();
 
-    // The sync after the store publishes the branch, which this fixture has no
-    // store for, so the write reports the sync's failure; the gate is what is
-    // under test, and it let the version through.
+    // WHY: the fixture has no store, so the sync after it fails; the gate let the version through.
     let report = write_create_pr(&orch, "patch", serde_json::json!({"body": "An edit"})).await;
 
     assert_eq!(github.pull_fetches(), 2, "the gate read GitHub: {report}");
@@ -214,9 +194,6 @@ async fn an_edit_of_an_open_pr_reads_github_and_lands() {
     assert_eq!(fixture.row("status").await.as_deref(), Some("open"));
 }
 
-/// A version stored under a held store lock is checked against the record
-/// only, with no network call. Its deferred sync reads GitHub, finds the merge,
-/// and edits nothing; the late discovery then restores the record.
 #[tokio::test(flavor = "current_thread")]
 async fn a_deferred_sync_refuses_when_the_pr_merged_meanwhile() {
     let fixture = fixture("seal-deferred.db").await;
@@ -265,7 +242,6 @@ async fn a_deferred_sync_refuses_when_the_pr_merged_meanwhile() {
     assert_eq!(drafts[0].2, "Written under the lock");
 }
 
-/// A body patch of create-pr through the write verb's own path.
 async fn write_body(orch: &Orchestrator, body: &str) -> Result<String, String> {
     cairn_mcp::handlers::comments_artifacts::write_artifact_change(
         orch,
@@ -285,10 +261,6 @@ async fn write_body(orch: &Orchestrator, body: &str) -> Result<String, String> {
     .map(|written| written.summary)
 }
 
-/// GitHub cannot be reached: the body patch is stored as a new version, the
-/// reply says so in the typed sentence, nothing is sent to GitHub but the
-/// failed read, and the artifact read says publication is pending. Publishing
-/// the branch acts on GitHub at once, so it is still refused.
 #[tokio::test(flavor = "current_thread")]
 async fn an_outage_stores_the_version_and_holds_its_publication() {
     let fixture = fixture("forge-outage-write.db").await;
@@ -352,8 +324,6 @@ async fn an_outage_stores_the_version_and_holds_its_publication() {
     );
 }
 
-/// GitHub answers that the pull request is open: the held version is
-/// published once, and the pending line is gone.
 #[tokio::test(flavor = "current_thread")]
 async fn an_answer_that_says_open_publishes_the_held_version_once() {
     let fixture = fixture("forge-outage-open.db").await;
@@ -364,8 +334,6 @@ async fn an_answer_that_says_open_publishes_the_held_version_once() {
         .unwrap();
 
     let orch = fixture.orch(&github(vec![Pull::open()], &[]));
-    // The branch is published before the prose; this repository has no
-    // origin, so publishing it only needs the project's store to exist.
     std::fs::create_dir_all(cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         fixture.repo.path(),
@@ -388,9 +356,6 @@ async fn an_answer_that_says_open_publishes_the_held_version_once() {
     assert_eq!(forge_wait::prose_hold_line(&orch, "job-seal").await, None);
 }
 
-/// GitHub answers that the pull request merged meanwhile: nothing is
-/// published, the hold is moot, and the writer and the reviewing parent are
-/// each told once.
 #[tokio::test(flavor = "current_thread")]
 async fn an_answer_that_says_merged_publishes_nothing_and_tells_each_once() {
     let fixture = fixture("forge-outage-merged.db").await;
@@ -432,8 +397,6 @@ async fn an_answer_that_says_merged_publishes_nothing_and_tells_each_once() {
     );
 }
 
-/// GitHub answers at write time that the pull request closed: a real answer,
-/// so the write is refused exactly as before and nothing is held.
 #[tokio::test(flavor = "current_thread")]
 async fn an_answer_that_says_closed_at_write_time_refuses_as_before() {
     let fixture = fixture("forge-closed-at-write.db").await;
@@ -454,9 +417,6 @@ async fn an_answer_that_says_closed_at_write_time_refuses_as_before() {
     assert_eq!(fixture.row("prose_hold_state").await, None);
 }
 
-/// A certificate failure or a proxy's refusal is not GitHub being
-/// unreachable: no wait fixes it, so the write is refused as it always was
-/// and nothing is held.
 #[tokio::test(flavor = "current_thread")]
 async fn a_tls_or_proxy_failure_is_not_an_outage() {
     for (case, detail) in [
@@ -486,8 +446,6 @@ async fn a_tls_or_proxy_failure_is_not_an_outage() {
     }
 }
 
-/// Two settlement passes started together publish the held version once:
-/// only the pass whose claim lands makes any network call.
 #[tokio::test(flavor = "current_thread")]
 async fn two_settlement_passes_together_publish_once() {
     let fixture = fixture("forge-two-passes.db").await;
@@ -518,9 +476,6 @@ async fn two_settlement_passes_together_publish_once() {
     assert_eq!(fixture.row("prose_hold_state").await, None);
 }
 
-/// Cairn recording its own merge moots the hold in the same statement, and a
-/// settlement that stopped after telling only the writer tells the parent
-/// on the next pass, each exactly once.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cairn_merge_moots_the_hold_and_a_stopped_pass_still_tells_each_once() {
     let fixture = fixture("forge-cairn-merge.db").await;
@@ -537,7 +492,6 @@ async fn a_cairn_merge_moots_the_hold_and_a_stopped_pass_still_tells_each_once()
         "the merge's own statement ended the hold"
     );
 
-    // A pass that queued the writer's notice and stopped.
     let artifact = fixture.row("prose_hold_artifact_id").await.unwrap();
     queue_writer_moot_notice(&orch, &artifact);
 
@@ -553,10 +507,6 @@ async fn a_cairn_merge_moots_the_hold_and_a_stopped_pass_still_tells_each_once()
     assert!(edits.probes().is_empty(), "nothing published");
 }
 
-/// Claimant A is held mid-attempt past the stale threshold; B reclaims and
-/// publishes. When A resumes, its claim is fenced out: it makes no edit, and
-/// its release and clear change nothing, not even a newer hold written after
-/// B's publish.
 #[tokio::test(flavor = "current_thread")]
 async fn a_reclaimed_claimant_is_fenced_out_of_every_write() {
     let fixture = fixture("forge-fenced-claim.db").await;
@@ -573,7 +523,6 @@ async fn a_reclaimed_claimant_is_fenced_out_of_every_write() {
     .unwrap();
 
     let a = claim_held_prose(&fixture.db).await;
-    // A is held mid-attempt while time passes the stale threshold.
     fixture
         .db
         .execute(

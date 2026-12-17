@@ -1,13 +1,9 @@
-//! Moved from cairn-core `orchestrator/base_advance/dismissal_tests.rs`.
-
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::base_advance::preparation::journal_store_key;
 use cairn_core::internal::orchestrator::base_advance::preparation::testing::{
     git, Harness, BRANCH, JOB, MAIN_LINE,
 };
 
-/// The preparation harness over a scratch repository, or an early return when
-/// this machine has no `jj`.
 macro_rules! harness_or_skip {
     ($name:literal) => {{
         let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
@@ -25,14 +21,10 @@ const FOREIGN_RUN: &str = "run-foreign";
 
 const REASON: &str = "the owner rewrote past this install; its drops are not needed";
 
-/// An install's resulting head that no bookmark names.
 const LOST_HEAD: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
-/// A drop claim that must never reach a publication's proof.
 const CLAIM: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
-/// Make the harness's job addressable as `builder`, and add a second node with
-/// its own branch and live run.
 async fn address(h: &Harness) {
     h.db.execute_script(format!(
         "UPDATE jobs SET uri_segment = 'builder' WHERE id = '{JOB}';
@@ -70,7 +62,6 @@ async fn owe(h: &Harness, branch: &str, status: &str, head_before: &str) -> Stri
     id
 }
 
-/// `(status, repair_head, repair_reason, dismissed_at is set)`.
 async fn row(h: &Harness, id: &str) -> (String, Option<String>, Option<String>, bool) {
     let id = id.to_string();
     h.db.read(move |conn| {
@@ -140,8 +131,6 @@ async fn send(
     .map_err(|failure| failure.error)
 }
 
-/// Everything a dismissal must leave alone: both bookmarks, every Git ref in
-/// the repository, the store's operation, and every message and wake.
 #[derive(Debug, PartialEq)]
 struct World {
     branch: String,
@@ -180,7 +169,6 @@ async fn a_foreign_node_or_a_request_from_no_run_cannot_dismiss() {
         send(&h, TARGET, run, payload(&id, &tip, REASON), false)
             .await
             .unwrap_err();
-        // The preview answers exactly what the apply would.
         send(&h, TARGET, run, payload(&id, &tip, REASON), true)
             .await
             .unwrap_err();

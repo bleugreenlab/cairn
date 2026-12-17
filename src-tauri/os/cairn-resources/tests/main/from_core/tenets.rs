@@ -1,5 +1,3 @@
-//! Moved from cairn-core `tenets/tests.rs`.
-
 use cairn_core::tenets::testing::*;
 
 #[tokio::test]
@@ -74,9 +72,6 @@ mod amendments {
             .unwrap()
     }
 
-    /// A rationale amended after the verdict reads as the text in force, with
-    /// what the operator answered and a diff that shows the line taken out;
-    /// the answered revision stays readable whole.
     #[tokio::test]
     async fn an_amended_rationale_reads_against_what_was_answered() {
         let db = fixture("tenets-amended-read.db").await;
@@ -151,8 +146,6 @@ mod amendments {
         .unwrap_err()
     }
 
-    /// A rewording of an approved tenet reads beside the wording in force,
-    /// which the page keeps as the statement until the operator answers.
     #[tokio::test]
     async fn an_open_rewording_reads_beside_the_wording_in_force() {
         let db = fixture("tenets-rewording-read.db").await;

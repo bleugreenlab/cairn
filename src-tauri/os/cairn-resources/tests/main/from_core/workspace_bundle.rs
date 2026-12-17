@@ -1,5 +1,3 @@
-//! Moved from cairn-core `workspace/bundle.rs` (`tests`).
-
 use cairn_config::library::{LibraryRoots, Origin};
 use cairn_core::config::pack;
 use cairn_core::config::pack::lock as pack_lock;
@@ -9,10 +7,6 @@ use cairn_core::internal::workspace::bundle::*;
 use cairn_core_base::services::{RealFileSystem, RealGitClient};
 use tempfile::TempDir;
 
-/// The acceptance path, exercised against the packs this repository actually
-/// ships rather than a fixture: a fresh workspace installs `core` only, read
-/// in place under `packs/core/`, while `axon`, `matlab`, and `linear` wait
-/// in the catalog. Fixtures can drift from the shipped tree; this cannot.
 #[test]
 fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
     cairn_core::config::secrets::mock_keychain::install();
@@ -61,7 +55,6 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
         Origin::Pack { id: "core".into() }
     );
 
-    // The optional packs are offered, not installed.
     assert!(pack_lock::read_lock(&repo, "matlab").is_none());
     assert!(pack_lock::read_lock(&repo, "linear").is_none());
     assert!(pack_lock::read_lock(&repo, "axon").is_none());
@@ -84,7 +77,6 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
         "only core is installed on a fresh workspace"
     );
 
-    // Installing matlab lands its skill AND its MCP definition.
     sync_one_pack(&git, &fs, src_tauri, &repo, "matlab").unwrap();
     assert!(repo.join("packs/matlab/skills/matlab/SKILL.md").exists());
     assert!(repo
@@ -92,7 +84,6 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
         .exists());
     assert!(repo.join("packs/matlab/mcp.yaml").exists());
 
-    // Installing linear lands nothing but a connector and its OAuth config.
     sync_one_pack(&git, &fs, src_tauri, &repo, "linear").unwrap();
     let layer = pack::mcp::load_pack_mcp_servers(&repo);
     let linear = &layer["linear"];
@@ -108,7 +99,6 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
     assert_eq!(entries["matlab"].origin, "pack:matlab");
     assert!(entries["linear"].not_ready.is_some());
 
-    // Uninstalling gives the workspace back exactly what it had.
     uninstall_pack(&git, &fs, &repo, "matlab").unwrap();
     assert!(!repo.join("packs/matlab/skills").exists());
     assert!(pack_lock::read_lock(&repo, "matlab").is_none());

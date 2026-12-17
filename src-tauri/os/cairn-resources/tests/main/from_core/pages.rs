@@ -1,5 +1,3 @@
-//! Moved from cairn-core `pages/tests.rs`.
-
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::pages::read::envelope_or_error;
@@ -17,12 +15,10 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The seeded workspace, answering resources through this crate's host.
 pub(crate) async fn seeded() -> (Orchestrator, Arc<CapturingEmitter>) {
     seeded_with(cairn_core::surface_testing::surface_ports()).await
 }
 
-/// The run that owns `target`'s page: the thread's own, or the issue node's.
 fn owner_run(target: &str) -> &'static str {
     if target.starts_with("cairn://p/prj/roadmap/") {
         "roadmap-run"
@@ -47,7 +43,6 @@ fn request() -> McpCallbackRequest {
     }
 }
 
-/// Write `target` as its owner would.
 async fn write(
     orch: &Orchestrator,
     target: &str,
@@ -90,9 +85,6 @@ async fn write_as(
         .map_err(|failure| failure.error)
 }
 
-/// The words agents reach for when writing a thread's starter tables are
-/// carried out through the whole write handler on the first call: the rows
-/// are stored, and the reply names every adjustment.
 #[tokio::test]
 async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
     let (orch, _) = seeded().await;
@@ -109,7 +101,6 @@ async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
             {"target": "cairn://p/prj/roadmap/db/headlines", "mode": "append",
              "payload": {"line": format!("{}Padded headline", "\n".repeat(300)),
                          "ref": "cairn://p/prj/7"}},
-            // A dotted key as a Gemini function call delivers it, quotes and all.
             {"target": "cairn://p/prj/roadmap/pages/board", "mode": "create",
              "payload": page(json!({"\"index.js\"": "export default () => null;"}))}
         ]}),
@@ -204,8 +195,6 @@ async fn actor_rows(orch: &Orchestrator, uri: &str) -> Vec<(String, String, Stri
         .unwrap()
 }
 
-/// A page reads only rows (tenet #1312): declaring network egress is refused
-/// at write, and the refusal names the service pattern that replaces it.
 #[tokio::test]
 async fn a_page_declaring_manifest_network_is_refused_at_write_naming_services() {
     let (orch, _) = seeded().await;
@@ -219,13 +208,11 @@ async fn a_page_declaring_manifest_network_is_refused_at_write_naming_services()
     )
     .await
     .unwrap_err();
-    // Nothing was stored, so a later patch has nothing to compose onto.
     assert!(write(&orch, uri, ChangeMode::Patch, json!({"title": "x"}))
         .await
         .is_err());
 }
 
-/// A page reads with its owner's authority, so only the owner writes it.
 #[tokio::test]
 async fn only_the_owning_thread_or_the_drafts_own_node_writes_a_page() {
     let (orch, _) = seeded().await;
@@ -275,8 +262,6 @@ async fn only_the_owning_thread_or_the_drafts_own_node_writes_a_page() {
         .expect_err("a run that does not resolve is refused, not treated as the operator");
 }
 
-/// The thread pane asks its CURRENT session for a page by name; a page last
-/// written under an earlier session must still resolve to its newest version.
 #[tokio::test]
 async fn a_named_lookup_on_the_current_session_finds_a_page_an_earlier_session_wrote() {
     let (orch, _) = seeded().await;
@@ -297,7 +282,6 @@ async fn a_named_lookup_on_the_current_session_finds_a_page_an_earlier_session_w
         )
         .await
         .unwrap();
-    // Another page mints the next session without touching `board`.
     write(
         &orch,
         "cairn://p/prj/roadmap/pages/other",
@@ -347,7 +331,6 @@ async fn a_thread_page_continues_its_chain_across_a_new_session_job() {
         "a page write announces itself the way an artifact write does"
     );
 
-    // The session ends; the next write mints a fresh one.
     orch.db
         .local
         .execute(
@@ -395,8 +378,6 @@ async fn a_thread_page_continues_its_chain_across_a_new_session_job() {
 #[tokio::test]
 async fn an_invalid_write_stores_nothing_and_mints_no_session() {
     let (orch, _) = seeded().await;
-    // Creating a thread establishes its session; close it so a write that got
-    // as far as storing would have to mint a new one.
     let sessions = session_jobs(&orch, "devops").await;
     for session in &sessions {
         orch.db
@@ -458,7 +439,6 @@ async fn a_draft_renders_on_its_node_and_only_promoted_thread_pages_are_indexed(
     )
     .await
     .unwrap();
-    // Promoted once, then un-promoted: the newest version decides.
     write(
         &orch,
         "cairn://p/prj/roadmap/pages/retired",
@@ -585,7 +565,6 @@ async fn page_read_answers_rows_as_the_owner_with_scopes_and_logs_each_call() {
     assert!(bodies[0].trim_start().starts_with('{'), "{}", bodies[0]);
     assert!(bodies[1].contains("\"Draft work\""), "{}", bodies[1]);
 
-    // A subscription's refreshes are covered by its opening row.
     page_read(
         &orch,
         &read_request(&["cairn:~/db/attempts"], PageReadPurpose::SubscribeOpen),
@@ -651,9 +630,6 @@ async fn page_read_answers_rows_as_the_owner_with_scopes_and_logs_each_call() {
     assert!(matches!(missing, PageCallError::BadRequest(_)));
 }
 
-/// A SQL read follows exactly the tables its statement reads, derived from the
-/// store's catalog; one over the application database that reaches a table
-/// outside the announced set is refused, so it can never sit stale.
 #[tokio::test]
 async fn a_sql_read_is_scoped_to_the_tables_it_reads() {
     let (orch, _) = seeded_for_writes().await;
@@ -695,7 +671,6 @@ async fn a_sql_read_is_scoped_to_the_tables_it_reads() {
     );
 }
 
-/// Give the seeded issue a description far larger than an agent's read budget.
 async fn seed_large_issue(orch: &Orchestrator) -> String {
     let description = (0..20_000)
         .map(|index| format!("word{index}"))
@@ -725,7 +700,6 @@ async fn a_page_read_carries_a_body_past_the_agent_budget_whole() {
     .unwrap();
     let description = seed_large_issue(&orch).await;
 
-    // An agent's read of the same target is windowed under its context budget.
     let agent = cairn_mcp::handlers::read::handle_read_batch(
         &orch,
         &McpCallbackRequest {
@@ -852,7 +826,6 @@ pub(crate) fn operator() -> PageOperator {
     }
 }
 
-/// The roadmap thread with an `attempts` table, and a page declaring it.
 pub(crate) async fn seeded_for_writes() -> (Orchestrator, Arc<CapturingEmitter>) {
     let (orch, emitter) = seeded().await;
     write(
@@ -890,7 +863,6 @@ fn insert(table: &str, row: Value) -> Value {
 
 pub(crate) async fn attempt_count(orch: &Orchestrator) -> usize {
     let rows = read(orch, &format!("{ATTEMPTS}?format=json")).await;
-    // The JSON document leads the read; its affordance block follows it.
     let parsed: Value = serde_json::Deserializer::from_str(&rows)
         .into_iter::<Value>()
         .next()
@@ -996,7 +968,6 @@ async fn a_page_write_inserts_a_row_attributed_to_the_operator_through_the_page(
         .unwrap()
         .contains("authenticated_desktop"));
 
-    // patch and delete address the row the insert returned.
     for change in [
         json!({"target": "cairn:~/db/attempts/1", "mode": "patch", "payload": {"result": "fail"}}),
         json!({"target": "cairn:~/db/attempts/1", "mode": "delete"}),
@@ -1091,7 +1062,6 @@ async fn a_page_appends_many_rows_and_deletes_the_rows_a_where_names() {
         "{report}"
     );
     assert_eq!(attempt_count(&orch).await, 3);
-    // The call log names every row the bulk append wrote.
     let (_, targets, _) = write_log(&orch).await.pop().unwrap();
     assert_eq!(
         targets,
@@ -1175,8 +1145,6 @@ async fn a_superseded_version_and_a_draft_cannot_write() {
     .unwrap_err();
 }
 
-/// The write path's own floor, below the page gate: a request carrying a page
-/// origin reaches nothing but its owner's rows, however it was built.
 #[tokio::test]
 async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
     let (orch, _) = seeded_for_writes().await;
@@ -1215,15 +1183,12 @@ async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
         }
     };
     for change in [
-        // Operator-only: a tenet verdict, a settings section, a recipe.
         json!({"target": "cairn://p/prj/tenets/1", "mode": "patch", "payload": {"verdict": "approved"}}),
         json!({"target": "cairn://settings", "mode": "patch", "payload": {"models": {}}}),
         json!({"target": "cairn://recipes/build", "mode": "patch", "payload": {"description": "x"}}),
-        // Raw SQL, a deictic that would need a run, a file.
         json!({"target": "cairn://p/prj/roadmap/db", "mode": "patch", "payload": {"sql": "DELETE FROM attempts"}}),
         json!({"target": "cairn:~/db/attempts", "mode": "append", "payload": {"problem": "p"}}),
         json!({"target": "file:x", "mode": "create", "payload": {"content": ""}}),
-        // Another thread's rows.
         json!({"target": "cairn://p/prj/devops/db/attempts", "mode": "append", "payload": {"problem": "p"}}),
     ] {
         let report = dispatch(json!({"changes": [change.clone()]})).await;
@@ -1237,7 +1202,6 @@ async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
         dispatch(json!({"changes": [insert("attempts", json!({}))], "commit_msg": "x"})).await;
     assert_eq!(committed["applied"], json!([]), "{committed}");
 
-    // And it does reach its owner's rows.
     let owned = dispatch(
         json!({"changes": [{"target": ATTEMPTS, "mode": "append", "payload": {"problem": "p"}}]}),
     )
@@ -1249,9 +1213,6 @@ async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
     );
 }
 
-/// The instrument is the door's, never the caller's: a page write naming
-/// another instrument, in its input or in a change, is refused whole, and an
-/// admitted page write is journaled through the page.
 #[tokio::test]
 async fn a_page_write_cannot_name_its_own_instrument() {
     let (orch, _) = seeded_for_writes().await;
@@ -1271,9 +1232,6 @@ async fn a_page_write_cannot_name_its_own_instrument() {
     assert_eq!(attempt_count(&orch).await, 0);
 }
 
-/// Without an origin, a run-less row write is still refused: the origin is
-/// the only thing that lends a request owner standing, and JSON cannot carry
-/// one (see `cairn_common::protocol`'s tests).
 #[tokio::test]
 async fn a_runless_row_write_without_an_origin_is_refused() {
     let (orch, _) = seeded_for_writes().await;
@@ -1325,8 +1283,6 @@ async fn a_page_reaches_only_the_services_its_manifest_declares_and_every_call_i
     assert_eq!(answered["ok"], true, "{answered}");
     assert_eq!(answered["value"]["params"], json!({"hi": 1}));
 
-    // The service sees a page caller: the owning thread as context, the page
-    // as the instrument, and only the viewer's classification.
     let frame = &host.frames_of("call")[0];
     assert_eq!(frame["caller"]["kind"], "page");
     assert_eq!(frame["caller"]["actingFor"], "cairn://p/prj/roadmap");
@@ -1372,7 +1328,6 @@ async fn a_page_reaches_only_the_services_its_manifest_declares_and_every_call_i
     assert_eq!(shape(actor_rows(&orch, plain).await), vec![service_refused]);
 }
 
-/// The absence of a representable grant never selects the owner's authority.
 #[tokio::test]
 async fn a_reader_whose_grants_cannot_be_represented_is_refused_every_read() {
     let (orch, _) = seeded().await;
@@ -1445,11 +1400,6 @@ async fn an_agent_reader_is_recorded_as_the_viewer() {
     );
 }
 
-/// A missing run never makes a page's reader the operator (cairn/8763, tenet
-/// 1407). The reader comes from the request's verified origin, and each is
-/// narrowed by the rule its own direct reads meet: an enrolled client is
-/// refused the owner's databases as its own `cairn://db` read is, and a caller
-/// that names no one reaches exactly what its run-less read reaches.
 #[tokio::test]
 async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
     use cairn_common::protocol::{DispatchOrigin, RelayedProcess};
@@ -1465,8 +1415,6 @@ async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
         async move { PageReader::for_request(orch, &request).await }
     };
 
-    // The runner's session token is the machine credential at the callback,
-    // held there to the run-less allowlist: attribution, never authority.
     let mut session_token = McpCallbackRequest {
         tool: "read_batch".into(),
         ..request()
@@ -1538,9 +1486,6 @@ async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
             .await
         }
     };
-    // Unattributed callers already read the application database directly
-    // (the Read pane, the database browser, the machine secret), so a page
-    // shows them the same rows, and the operator likewise.
     for reader in [no_origin, session_token, relayed, PageReader::Operator] {
         let response = read_as(reader.clone(), &["cairn://db/issues"])
             .await
@@ -1550,8 +1495,6 @@ async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
             "{reader:?}: {response}"
         );
     }
-    // A client's grant covers rendered resources, never storage: the owner's
-    // rows that its own read of cairn://db would be refused are refused here.
     for paths in [&["cairn://db/issues"][..], &["cairn:~/db/attempts"][..]] {
         let refused = read_as(client.clone(), paths).await.unwrap_err();
         assert!(
@@ -1574,11 +1517,6 @@ async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
     assert!(!log.contains("viewer: anonymous"), "{log}");
 }
 
-/// Whether this host can confine the render child. A process that cannot nest
-/// a Seatbelt profile is the declared `nested-sandbox-exec` gap, recorded as a
-/// skip. Any other host that cannot confine fails the test: a Linux lane
-/// without Landlock and seccomp is broken, not exempt, and no declarable reason
-/// describes it.
 fn renders_here(test: &str) -> bool {
     let here = cairn_sandbox::nested_sandbox_here();
     if here.declines() {
@@ -1669,9 +1607,6 @@ async fn a_version_renders_as_it_was() {
     );
 }
 
-/// A rendered read never writes: a page that writes on mount renders as a
-/// failure naming the refused write, the table stays empty, and the log has
-/// the refused write with the reading agent as its actor.
 #[tokio::test]
 async fn a_headless_render_of_a_page_that_writes_fails_with_the_write_refused() {
     if !renders_here("a_headless_render_of_a_page_that_writes_fails_with_the_write_refused") {
@@ -1738,9 +1673,6 @@ async fn render_page(
     .await
 }
 
-/// A one-shot read of anything but rows (here another page, which would also
-/// start a render inside a render) is refused, and the rendered body lists the
-/// refusal with the pattern that replaces it.
 #[tokio::test]
 async fn a_rendered_page_reading_anything_but_rows_lists_the_refusal() {
     if !renders_here("a_rendered_page_reading_anything_but_rows_lists_the_refusal") {
@@ -1772,14 +1704,7 @@ export default function Board() {
     );
 }
 
-/// A page that probes the OS directly, past the host's lockdown: bun's own
-/// module reads a file, connects over TCP and over a unix socket, and spawns a
-/// process. It renders what each attempt got as one JSON line.
-///
-/// The probes run at the module's top level, after `delay_ms`, so they finish
-/// before the component exists: the host awaits the entry's import before it
-/// renders. Probes started from an effect would register no pending work, and
-/// the renderer could settle on a tree that has no result yet.
+// WHY: probes run at module top level because the host awaits the entry's import before it renders; probes started from an effect register no pending work.
 #[cfg(unix)]
 fn os_probe_page(canary: &Path, port: u16, socket: &str, bun: &Path, delay_ms: u64) -> String {
     format!(
@@ -1812,7 +1737,6 @@ export default function Probe() {{
     )
 }
 
-/// The attempts an [`os_probe_page`] rendered, parsed from its JSON line.
 #[cfg(unix)]
 fn probe_attempts(markdown: &str) -> Value {
     let line = markdown
@@ -1824,8 +1748,6 @@ fn probe_attempts(markdown: &str) -> Value {
     serde_json::from_str(line.trim()).unwrap_or_else(|error| panic!("{error}: {line}"))
 }
 
-/// Run the render host with no confinement at all and return what it rendered:
-/// the negative control proving a probe CAN reach what the sandbox refuses.
 #[cfg(unix)]
 async fn render_unconfined(files: Value) -> String {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1882,7 +1804,6 @@ async fn render_unconfined(files: Value) -> String {
     rendered
 }
 
-/// Connections waiting on a listener, accepted and counted without blocking.
 #[cfg(unix)]
 fn pending_connections<S>(accept: impl Fn() -> std::io::Result<S>) -> usize {
     let mut count = 0;
@@ -1892,12 +1813,7 @@ fn pending_connections<S>(accept: impl Fn() -> std::io::Result<S>) -> usize {
     count
 }
 
-/// The confinement, measured from inside a page at the OS: a file read and a
-/// spawn fail with an OS error, neither listener receives a connection, and
-/// the canary never reaches the body. The same page with no confinement
-/// reaches all four, so the test fails if the sandbox does nothing. The
-/// connects are judged at the listeners because bun names any failed connect
-/// ECONNREFUSED, even when the kernel refused the socket itself.
+// WHY: bun names every failed connect ECONNREFUSED, even a kernel refusal, so connects are judged at the listeners.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list() {
@@ -1910,9 +1826,7 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
     let canary = canary.canonicalize().unwrap();
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = tcp.local_addr().unwrap().port();
-    // A unix listener the unconfined control can reach. On Linux it is an
-    // abstract socket: the worktree fence a check lane runs in refuses making
-    // a socket file, and an abstract name needs none.
+    // WHY: a check lane's worktree fence refuses making a socket file, so Linux uses an abstract socket.
     #[cfg(target_os = "linux")]
     let (socket, _unix) = {
         use std::os::linux::net::SocketAddrExt;
@@ -1921,7 +1835,7 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
         let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
         (format!("\0{name}"), listener)
     };
-    // Elsewhere a short path: a socket path is capped near 104 bytes.
+    // WHY: a socket path is capped near 104 bytes.
     #[cfg(all(unix, not(target_os = "linux")))]
     let short = tempfile::Builder::new()
         .prefix("pg")
@@ -1959,8 +1873,6 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
         "the control's unix connect reached the listener"
     );
 
-    // Probes held back ten times past the renderer's quiet window still render
-    // their result, so the render waits on the probes rather than on time.
     let delayed = json!({ "index.js": os_probe_page(&canary, port, &socket, &bun, 500) });
     let started = std::time::Instant::now();
     let late = probe_attempts(&render_unconfined(delayed).await);
@@ -2013,8 +1925,6 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
     );
 }
 
-/// Answers every read, after the page has stopped listening, with a body far
-/// larger than a pipe buffer.
 struct LateAndLarge;
 
 impl PageCallAnswerer for LateAndLarge {
@@ -2031,9 +1941,6 @@ impl PageCallAnswerer for LateAndLarge {
     }
 }
 
-/// A page that blocks its own main thread without spending CPU never drains
-/// its stdin; the render is still stopped at a bound instead of pinning the
-/// runner on a write to the child.
 #[tokio::test]
 async fn a_page_that_stops_reading_its_results_is_stopped_not_waited_on() {
     if !renders_here("a_page_that_stops_reading_its_results_is_stopped_not_waited_on") {
@@ -2080,8 +1987,6 @@ export default function Stuck() {
     );
 }
 
-/// A reader whose grants cannot be represented sees the refusal in the body,
-/// never the owner's content.
 #[tokio::test]
 async fn an_unrepresentable_reader_sees_refusals_not_the_owners_content() {
     if !renders_here("an_unrepresentable_reader_sees_refusals_not_the_owners_content") {
@@ -2114,11 +2019,6 @@ async fn an_unrepresentable_reader_sees_refusals_not_the_owners_content() {
     assert!(body.contains("does not resolve to an agent"), "{body}");
 }
 
-/// cairn/5524, through the resource surface: a thread writes a service and
-/// the write deploys it; a page on the same thread declares it by address and
-/// renders its reply; another thread neither calls nor writes it; a patch of
-/// `main.ts` is generation 2; and reading the service says whether it runs
-/// and what it last said.
 #[tokio::test]
 async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     let (orch, _) = seeded().await;
@@ -2239,8 +2139,6 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
         "cairn://p/prj/roadmap"
     );
 
-    // Another thread's page may name it, but the service answers its own
-    // thread only; and only its own thread writes it.
     let foreign = "cairn://p/prj/devops/pages/peek";
     write(
         &orch,
@@ -2273,7 +2171,6 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     assert_eq!(answered["value"]["generation"], 2, "{answered}");
 }
 
-/// Delete `target` as `run_id`, or as a request with no run.
 async fn delete_as(
     orch: &Orchestrator,
     run_id: Option<&str>,
@@ -2302,10 +2199,6 @@ async fn count_rows(orch: &Orchestrator, sql: &str) -> i64 {
         .unwrap()[0]
 }
 
-/// Deleting a running, scheduled thread service stops it once its calls
-/// drain, cancels its schedule, and removes it with its versions and log,
-/// naming the page that still declares it; that page's next call is
-/// `unknown_service`, and the name is then written afresh from version 1.
 #[tokio::test]
 async fn a_thread_deletes_its_scheduled_service_and_the_name_starts_again() {
     let (orch, _) = seeded().await;
@@ -2396,9 +2289,6 @@ async fn a_thread_deletes_its_scheduled_service_and_the_name_starts_again() {
     assert_eq!(answered["value"]["generation"], 3, "a fresh generation");
 }
 
-/// Deleting a page removes every version across sessions and its call log and
-/// announces the removal; only its owner deletes it, and the name is then
-/// written afresh from version 1.
 #[tokio::test]
 async fn a_thread_deletes_its_page_with_every_version_and_its_log() {
     let (orch, emitter) = seeded().await;
@@ -2506,8 +2396,6 @@ async fn diag_rows(orch: &Orchestrator) -> Vec<String> {
         .unwrap()
 }
 
-/// The count covers every matching row, past the 200-row window a page's own
-/// read delivers, under exactly the row grammar's filter semantics.
 #[tokio::test]
 async fn a_badge_counts_every_matching_row_of_its_own_threads_table() {
     let (orch, _) = seeded().await;
@@ -2518,7 +2406,6 @@ async fn a_badge_counts_every_matching_row_of_its_own_threads_table() {
         (json!({}), 253),
         (json!({"status": "open", "owner": null}), 125),
         (json!({"owner": {"not": null}}), 128),
-        // `!=` keeps rows whose column is null, unlike SQL's bare `!=`.
         (json!({"owner": {"not": "ann"}}), 128),
         (json!({"status": "none"}), 0),
     ] {
@@ -2557,9 +2444,6 @@ async fn a_badge_counts_every_matching_row_of_its_own_threads_table() {
     assert_eq!(badge_of(&orch, version + 1).await, None);
 }
 
-/// A count that cannot be taken hides the badge, is never a zero, keeps its
-/// scope so the next write recovers it, and is logged once per version and
-/// reason rather than once per recount.
 #[tokio::test]
 async fn a_badge_that_cannot_be_counted_hides_logs_once_and_recovers() {
     let (orch, _) = seeded().await;
@@ -2588,7 +2472,6 @@ async fn a_badge_that_cannot_be_counted_hides_logs_once_and_recovers() {
     let recovered = badge_of(&orch, 1).await.unwrap();
     assert_eq!((recovered.count, recovered.error), (Some(2), None));
 
-    // A column the table lacks is a failure too, never a zero.
     write(
         &orch,
         ASKS_PAGE,
@@ -2619,9 +2502,6 @@ async fn a_draft_declares_no_badge() {
     assert!(refused.contains("its thread adopts it first"), "{refused}");
 }
 
-/// Both listings show the count beside the title, and name a failure rather
-/// than showing it as zero. A reader whose grants cannot be represented sees
-/// no count at all.
 #[tokio::test]
 async fn the_page_listings_show_the_same_badge_counts() {
     let (orch, _) = seeded().await;
@@ -2697,7 +2577,6 @@ async fn the_page_listings_show_the_same_badge_counts() {
     );
     assert_eq!(asks["badgeState"]["count"], 2);
 
-    // The page's own source stays exactly what was stored.
     let source = read(&orch, &format!("{ASKS_PAGE}?format=json")).await;
     assert!(!source.contains("count"), "{source}");
 
@@ -2717,8 +2596,6 @@ async fn the_page_listings_show_the_same_badge_counts() {
     );
 }
 
-/// The page's own read names its badge in the host-owned footer, whether or
-/// not the page's render succeeds.
 #[tokio::test]
 async fn a_page_read_names_its_badge_beside_its_title() {
     if !renders_here("a_page_read_names_its_badge_beside_its_title") {

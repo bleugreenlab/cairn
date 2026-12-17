@@ -1,12 +1,8 @@
-//! Moved from cairn-core `runs/restart_resume_tests.rs`.
-
 use cairn_core::internal::agent_process::orphan::RecordingProcessTable;
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::runs::queries::restart_resume_tests::*;
 use std::sync::{Arc, Mutex};
 
-/// Codex's app-server reports a different terminal frame. Neither an aborted
-/// turn nor a success racing teardown can overwrite the host's restart cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_codex_terminal_frames_preserve_restart_and_resume_once() {
     for terminal in [
@@ -36,8 +32,6 @@ async fn shutdown_codex_terminal_frames_preserve_restart_and_resume_once() {
         orch.process_state
             .register_process("r-j".into(), handle)
             .unwrap();
-        // As in production, the reader binds the turn while its process is
-        // registered; shutdown then removes the handle before frames drain.
         let (tx, rx) = crossbeam_channel::unbounded();
         let reader_orch = orch.clone();
         let reader_db = db.clone();
@@ -83,8 +77,7 @@ async fn shutdown_codex_terminal_frames_preserve_restart_and_resume_once() {
         )
         .await;
         assert_eq!(stopped.stopped, 1);
-        // Aborts with no usage intentionally omit their result event. Supply
-        // usage so both terminal shapes exercise late result attribution.
+        // WHY: aborts with no usage omit their result event, so usage is supplied here.
         let counts = serde_json::json!({"totalTokens":12,"inputTokens":10,"cachedInputTokens":0,"outputTokens":2,"reasoningOutputTokens":0});
         tx.send(serde_json::json!({"method":"thread/tokenUsage/updated","params":{"threadId":"native-thread","tokenUsage":{"total":counts,"last":counts}}})).unwrap();
         tx.send(terminal).unwrap();

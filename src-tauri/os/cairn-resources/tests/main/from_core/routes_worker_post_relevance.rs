@@ -1,5 +1,3 @@
-//! Moved from cairn-core `routes/worker_post_relevance_tests.rs`.
-
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::decide_fixtures::{self};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -11,7 +9,6 @@ use cairn_uri::build_thread_uri;
 use serde_json::json;
 use serde_json::Value;
 
-/// `(recipient job, sender)` of every direct message the route did not write.
 async fn other_directs(orch: &Orchestrator) -> Vec<(String, String)> {
     orch.db
         .local
@@ -31,9 +28,6 @@ async fn read_post(orch: &Orchestrator, post: &Post) -> String {
         .unwrap()
 }
 
-/// Acceptance 2, 3 (attribution) and 6: one admitted pick hears the post as
-/// the route, queued, with the decision cited; nobody else hears anything the
-/// route did not cause; and the post renders the attribution by reference.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unaddressed_post_reaches_the_thread_it_concerns_as_the_route_queued() {
     let (orch, server) = workspace(vec![choice_reply("devops", &[("devops", 0.82)])]).await;
@@ -85,8 +79,6 @@ async fn an_unaddressed_post_reaches_the_thread_it_concerns_as_the_route_queued(
     assert_eq!(answers["measuredBy"], "native");
     assert_eq!(answers["citations"], json!([devops]));
 
-    // Everyone else is reached exactly as they would be with no route: the
-    // feed reader by its standing trigger, and nobody by anything new.
     let (without, _, _) = decide_fixtures::workspace_with_server(
         cairn_core::credentials::CustomProtocol::Decisions,
         Some("gateway-key"),
@@ -106,7 +98,6 @@ async fn an_unaddressed_post_reaches_the_thread_it_concerns_as_the_route_queued(
     );
     assert_eq!(other_directs(&orch).await, other_directs(&without).await);
 
-    // The post renders the attribution by reference to the firing.
     let event = published.event();
     let rendered = read_post(&orch, &published.post).await;
     assert!(
@@ -132,8 +123,6 @@ async fn an_unaddressed_post_reaches_the_thread_it_concerns_as_the_route_queued(
         "a post no route delivered renders no attribution"
     );
 
-    // The receiving thread declines through the decision-route feedback
-    // surface, against this route's event.
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
@@ -159,8 +148,6 @@ async fn an_unaddressed_post_reaches_the_thread_it_concerns_as_the_route_queued(
     assert!(labelled.contains("not_mine"), "{labelled}");
 }
 
-/// Acceptance 2, the trigger clause: the same post naming the thread reaches
-/// it by its mention, and the route is never asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_post_naming_the_thread_wakes_it_by_mention_and_asks_no_decision() {
     let (orch, server) = workspace(vec![]).await;
@@ -190,13 +177,10 @@ async fn a_post_naming_the_thread_wakes_it_by_mention_and_asks_no_decision() {
         .contains("Routed by"));
 }
 
-/// Acceptance 3: below threshold, refusal and provider error each deliver
-/// nothing and journal one unrouted row, and the three rows differ.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_non_admitted_outcome_journals_its_own_unrouted_row_and_delivers_nothing() {
     let mut journaled = Vec::new();
     for reply in [
-        // devops at 0.4 normalizes to 0.33, under the native floor.
         choice_reply("devops", &[("devops", 0.4), ("docs", 0.3)]),
         json!({
             "model": "typesafe-ai/jev",
@@ -241,11 +225,6 @@ async fn dispatch(
         .into_inner()
 }
 
-/// The acceptance criterion for enrolled outside agents: a client's message
-/// to a live thread is stored under the client's address with its verified
-/// appearance, wakes the thread as a peer (never as the operator, whatever
-/// the client calls itself), and the write reports it item by item; an item
-/// outside the profile fails alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clients_message_wakes_the_thread_as_a_client_and_a_stray_item_fails_alone() {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
@@ -283,8 +262,6 @@ async fn a_clients_message_wakes_the_thread_as_a_client_and_a_stray_item_fails_a
         "{error}"
     );
 
-    // A thread's /messages is its session's inbox: each append is a direct
-    // message to the session, as an agent's would be.
     assert!(thread_messages(&orch).await.is_empty());
     assert_eq!(
         directs_from(&orch, &uri).await.len(),
@@ -323,9 +300,6 @@ async fn a_clients_message_wakes_the_thread_as_a_client_and_a_stray_item_fails_a
     assert!(!appearance.contains("cak-"), "no key material");
 }
 
-/// A reply to a client lands in its inbox without waking anything; the
-/// client reads it there and a watch on the inbox returns it. Neither a
-/// client nor any cc may ride on an inbox append.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_to_a_client_is_read_and_watched_from_its_inbox() {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
@@ -499,8 +473,6 @@ async fn issue_parent_facts_route_without_deciding_and_other_parents_classify() 
     );
 }
 
-/// Whatever spelling a client gives `cc`, `urgency` or `escalate`, no variant
-/// reaches delivery: the item fails and nothing is sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_spelling_of_a_forbidden_message_key_reaches_delivery() {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
@@ -535,9 +507,6 @@ async fn no_spelling_of_a_forbidden_message_key_reaches_delivery() {
         assert!(directs_from(&orch, &uri).await.is_empty(), "{written}");
     }
 }
-/// A client that holds only what it was minted with cannot post, and no
-/// client may run, claim a run, or read storage; each is told why as a tool
-/// result, not a 401.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
@@ -638,7 +607,6 @@ async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
         "each refused read target is journaled with the client's appearance"
     );
 
-    // The single-resource read is held to the same targets as the batch read.
     for (n, target) in ["cairn://mcp/turso/tables", "cairn://search/web?q=cairn"]
         .into_iter()
         .enumerate()

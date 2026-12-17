@@ -1,5 +1,3 @@
-//! Moved from cairn-core `orchestrator/model_defaults.rs` (`tests`).
-
 use cairn_core::internal::orchestrator::model_defaults::testing::*;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::UpdateSettings;
@@ -70,7 +68,6 @@ async fn a_stored_decision_model_whose_provider_goes_away_still_loads_and_says_s
     assert!(preview.contains("Refused: "), "{preview}");
     assert!(preview.contains("openrouter is not installed"), "{preview}");
 
-    // Saving it unchanged, or anything else, is never blocked by it.
     orch.update_settings(decision_model(Some("openrouter/typesafe/jev-1.14")))
         .unwrap();
     orch.update_settings(UpdateSettings {

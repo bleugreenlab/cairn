@@ -1,5 +1,3 @@
-//! Moved from cairn-core `orchestrator/wakes/conditions.rs` (`integration_tests`).
-
 use cairn_core::internal::orchestrator::wakes::conditions::*;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;

@@ -1,12 +1,7 @@
-//! Moved from cairn-core `security/remediation/inventory.rs` (`tests`).
-
 use cairn_core::security::remediation::inventory::testing::*;
 use cairn_core::security::remediation::inventory::*;
 use cairn_core::security::remediation::sink::SinkKind;
 
-/// A packed copy of a leaked event is a second record, found by event id,
-/// and a quarantine under the pack's key alone withholds it from a
-/// pack-sourced read.
 #[tokio::test]
 async fn a_secret_in_a_history_pack_is_found_by_event_id_and_withheld() {
     use cairn_db::storage::events::history::HistorySource;

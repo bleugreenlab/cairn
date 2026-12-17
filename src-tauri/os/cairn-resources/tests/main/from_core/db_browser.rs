@@ -1,12 +1,9 @@
-//! Moved from cairn-core `db_browser/tests.rs`.
-
 use crate::from_core::pages::{attempt_count, operator, read, seeded_for_writes, ATTEMPTS};
 use cairn_core::db_browser::*;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 use serde_json::{json, Value};
 
-/// The read envelope's segment bodies, in target order.
 fn bodies(response: &Value) -> Vec<String> {
     let envelope: Value = serde_json::from_str(response["result"].as_str().unwrap())
         .unwrap_or_else(|_| {
@@ -32,7 +29,6 @@ fn report(response: &Value) -> Value {
     serde_json::from_str(response["result"].as_str().unwrap()).unwrap()
 }
 
-/// A change report leaves `failures` out when there are none.
 fn failed(report: &Value) -> bool {
     report["failures"]
         .as_array()
@@ -91,7 +87,6 @@ async fn a_browser_read_admits_only_database_uris_in_its_own_project() {
             "{target}: {refused:?}"
         );
     }
-    // One refused URI refuses the whole read.
     let mixed = read_db(
         &orch,
         "p",
@@ -105,9 +100,6 @@ async fn a_browser_read_admits_only_database_uris_in_its_own_project() {
     ));
 }
 
-/// The browser parses what it reads, so the agent read budget does not apply:
-/// a page of rows far past it comes back as one whole document, not a window
-/// cut mid-JSON.
 #[tokio::test]
 async fn a_browser_read_of_a_page_past_the_agent_budget_is_one_whole_document() {
     let (orch, _) = seeded_for_writes().await;
@@ -149,8 +141,6 @@ async fn a_browser_read_of_a_page_past_the_agent_budget_is_one_whole_document() 
     assert_eq!(document["rows"][99]["code"], json!(wide));
 }
 
-/// A browser read crosses the same final-response guard a model-visible read
-/// does, so a registered secret stored in a row comes back redacted.
 #[tokio::test]
 async fn a_browser_read_is_scrubbed_like_a_model_visible_read() {
     use cairn_core::security::{registry, SecretCategory, SecretId, SecretMaterial};
@@ -208,8 +198,6 @@ async fn a_browser_write_round_trips_rows_and_is_journaled_through_the_browser()
     let rows = read(&orch, &format!("{row}?format=json")).await;
     assert!(rows.contains("\"result\":\"failed\""), "{rows}");
 
-    // The resource validates, the browser does not: a NOT NULL column set to
-    // null comes back as the resource's own refusal, and nothing changes.
     let refused = write(&orch, vec![change(&row, "patch", json!({"problem": null}))])
         .await
         .unwrap();
@@ -228,7 +216,6 @@ async fn a_browser_write_round_trips_rows_and_is_journaled_through_the_browser()
     assert!(!failed(&report(&deleted)), "{}", report(&deleted));
     assert_eq!(attempt_count(&orch).await, 0);
 
-    // Every write announced its table, as every other row write does.
     let changes: Vec<Value> = emitter
         .events_named("db-change")
         .into_iter()
@@ -309,7 +296,6 @@ async fn a_browser_write_reaches_only_one_threads_rows_in_its_own_project() {
         );
     }
 
-    // Two threads in one batch: refused whole, nothing written.
     let refused = write(
         &orch,
         vec![
@@ -330,8 +316,6 @@ async fn a_browser_write_reaches_only_one_threads_rows_in_its_own_project() {
     assert_eq!(attempt_count(&orch).await, 0);
 }
 
-/// The instrument is the door's: input naming one is refused, and so is a
-/// change carrying any key past target, mode and payload.
 #[tokio::test]
 async fn a_browser_write_cannot_name_its_own_instrument() {
     let (orch, _) = seeded_for_writes().await;

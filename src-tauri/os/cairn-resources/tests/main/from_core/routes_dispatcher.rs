@@ -1,11 +1,6 @@
-//! Moved from cairn-core `routes/dispatcher.rs`.
-
 use cairn_core::routes::dispatcher::testing::*;
 use cairn_core::routes::Presence;
 
-/// Fixture B (4896's shape): two chartered threads admitted by top-k, so
-/// the deliver sink fans out to both thread URIs while the bound
-/// acknowledgement goes to its conversation exactly once.
 #[tokio::test(flavor = "multi_thread")]
 async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
     let (orch, server) = deciding_workspace(
@@ -28,8 +23,6 @@ async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
         )
         .await
         .unwrap();
-    // Merged into the settings the provider was saved in, not written
-    // over them, so the decision offer survives.
     let mut settings = cairn_core::config::settings::load_settings(&orch.config_dir);
     settings.channels.discord.enabled = true;
     cairn_core::config::settings::save_settings(&orch.config_dir, &settings).unwrap();
@@ -117,9 +110,6 @@ async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
     assert_eq!(thread_messages, Some(2));
 }
 
-/// A top-k fan-out delivers one body to each admitted thread, and every
-/// copy names the same row: the event is the correlation key, not the
-/// per-address firing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fan_out_carries_one_event_to_every_address() {
     let route = FIXTURE_B.replace(

@@ -1,5 +1,3 @@
-//! Moved from cairn-core `execution/delegation/runtime/spawn.rs` (`unstarted_child_tests`).
-
 use cairn_core::internal::execution::delegation::runtime::spawn::journal_replay_testing::*;
 use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_testing::*;
 use cairn_core::internal::execution::delegation::runtime::spawn::*;
@@ -25,10 +23,6 @@ mod replaced_task {
     };
 }
 
-/// A sub-agent task delegates through the same pipeline its node does. The
-/// grandchild is the TASK's child, starts on the branch the task works on,
-/// and is addressed beneath the task by task path — the address the task is
-/// handed, the grandchild's own `cairn:~`, and what resolves back to it.
 #[tokio::test]
 async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
     let (orch, executor) = parent_fixture("nested-delegation.db").await;
@@ -116,8 +110,6 @@ async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
         Some(task.job_id.clone())
     );
 
-    // From the task's own run, `cairn:~/tasks` is the task's collection (the
-    // address once refused as malformed), and reading it lists the child.
     let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         cwd: String::new(),
@@ -243,9 +235,6 @@ async fn write_tasks(
         .unwrap_or_else(|error| panic!("{error}: {result}"))
 }
 
-/// A background task whose child is created but not started is an applied
-/// change carrying its URI and launch state; a redelivery of the same write
-/// call replays that report and creates nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn background_spawn_report_lists_waiting_task_and_redelivery_replays_it() {
     let (orch, _executor) = parent_fixture("background-waiting-report.db").await;
@@ -276,8 +265,6 @@ async fn background_spawn_report_lists_waiting_task_and_redelivery_replays_it() 
     );
     let jobs = "SELECT COUNT(*) FROM jobs WHERE parent_job_id = 'j-parent'";
     assert_eq!(count(&orch, jobs).await, 1);
-    // The ledger row a parked parent's resumed tool result is completed
-    // from, and a redelivery replays, names the task this call created.
     let ledger = text(
         &orch,
         "SELECT report FROM write_replay_ledger WHERE run_id = 'run-parent' AND tool_use_id = 'tool-bg'",
@@ -292,8 +279,6 @@ async fn background_spawn_report_lists_waiting_task_and_redelivery_replays_it() 
     assert_eq!(count(&orch, jobs).await, 1, "a redelivery creates nothing");
 }
 
-/// When the carried id and the transcript disagree, the spawned task is linked
-/// to the call the write's ledger row is keyed by, never to the carried one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spawned_task_is_linked_to_the_call_its_write_is_recorded_under() {
     let (orch, _executor) = parent_fixture("task-parent-identity.db").await;
@@ -352,8 +337,6 @@ async fn a_spawned_task_is_linked_to_the_call_its_write_is_recorded_under() {
     );
 }
 
-/// A task append that creates no child is a failure of that append, not
-/// blocking text, and leaves no packet or job behind.
 #[tokio::test]
 async fn a_task_append_that_creates_no_child_is_a_failure() {
     let (orch, _executor) = parent_fixture("append-no-child.db").await;
@@ -388,8 +371,6 @@ async fn a_task_append_that_creates_no_child_is_a_failure() {
     );
 }
 
-/// Every resume of the parked parent so far: provider turns started on its warm
-/// process, plus cold launches that carried the task's result.
 fn parent_resumes(
     requests: &std::sync::Mutex<Vec<serde_json::Value>>,
     prompts: &std::sync::Mutex<Vec<String>>,
@@ -406,12 +387,6 @@ fn parent_resumes(
     )
 }
 
-/// A blocking task whose latest operator message is replaced while its parent
-/// is parked on it. Stopping the task's head and installing the correction
-/// neither settles the task nor wakes the parent; the successor's completion
-/// delivers the result once, to the same packet's spawning call, and a repeated
-/// completion delivers nothing more. Bounded: the provider is the recording
-/// fixture and the successor's turn end is applied directly, not a live CLI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_task_message_resumes_the_parked_parent_once() {
     use replaced_task::*;
@@ -428,7 +403,6 @@ async fn a_replaced_task_message_resumes_the_parked_parent_once() {
         .unwrap()
         .expect("the task's address");
 
-    // A runner started the task, and its turn answered the operator's message.
     seed_session_and_run(&db, &child).await;
     let (run, session, turn) = (
         format!("r-{child}"),
@@ -497,7 +471,6 @@ async fn a_replaced_task_message_resumes_the_parked_parent_once() {
     assert_eq!(count(&orch, spawning_call_results).await, 0);
     assert_eq!(parent_resumes(&requests, &prompts), resumes_before);
 
-    // The successor answers the correction and returns.
     write_return(&orch, &child, RETURNED).await;
     let (ending_run, ending_session) = (new_run.clone(), new_session.clone());
     on_blocking_thread(&orch, move |orch| {
@@ -520,7 +493,6 @@ async fn a_replaced_task_message_resumes_the_parked_parent_once() {
         .expect("the spawning call is answered");
     assert!(result.contains(RETURNED), "{result}");
 
-    // A repeated completion of the same task delivers nothing more.
     let (again, again_run) = (child.clone(), new_run.clone());
     on_blocking_thread(&orch, move |orch| {
         cairn_core::internal::resume_parent_after_task_completion(orch, &again).unwrap();
@@ -562,7 +534,6 @@ mod restart_park {
     use cairn_core::internal::runs::queries::resume_owed_restart_turns;
 
     async fn await_park_delivery(orch: &Orchestrator) {
-        // The tool result is visible before the detached launch records delivery.
         tokio::time::timeout(Duration::from_secs(10), async {
             while text(
                 orch,
@@ -578,11 +549,6 @@ mod restart_park {
         .expect("the answer is recorded as delivered");
     }
 
-    /// cairn/9067: a host restart cut this task's turn and its resume gave up.
-    /// The host committed the task's park and died before the detached wake
-    /// told the spawner, so the park stands unreported. The next restart-resume
-    /// pass answers the parked parent from the park, exactly once, and records
-    /// the delivery only after the park's report.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restart_park_whose_wake_was_lost_answers_the_parked_parent_once() {
         let (orch, child, _requests) = spawn_and_park("restart-park-lost-wake.db").await;
@@ -648,24 +614,16 @@ mod restart_park {
             "the park is reported"
         );
 
-        // The delivery is recorded once the detached launch persists the
-        // answer; the next pass then records the park's report as told.
         await_park_delivery(&orch).await;
         pass(1_030).await;
         assert_eq!(count(&orch, told).await, 1, "the delivery is told");
 
-        // A repeat pass tells nobody again and reaches the parent no more.
         pass(1_060).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(count(&orch, told).await, 1, "told exactly once");
         assert_eq!(successor_count(&orch).await, 1, "one answer");
     }
 
-    /// cairn/9139: a delivery path claimed the park's report and its process
-    /// died before the answer was persisted: `reported_at` is set by another
-    /// process, nothing is delivered, no push, no tool result. The next pass
-    /// releases the dead claim and answers the parked parent exactly once,
-    /// and records the delivery.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_park_claimed_by_a_dead_process_is_answered_once() {
         let (orch, child, _requests) = spawn_and_park("park-dead-claim.db").await;
@@ -713,13 +671,6 @@ mod restart_park {
         assert_eq!(successor_count(&orch).await, 1, "exactly one answer");
     }
 
-    /// cairn/9139: the parked-parent path claimed the parent's resume marker
-    /// and the park's report, then its process died before the tool result or
-    /// the launch, in the same second the next host booted. The marker heads
-    /// the parent, so no claim can be taken again and an owed notice defers to
-    /// it. Boot adopts the marker: the spawning call is answered with the park
-    /// exactly once, the park is recorded delivered, and a second boot finds
-    /// nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resume_marker_a_dead_process_committed_is_answered_once() {
         let (orch, child, _requests) = spawn_and_park("park-dead-marker.db").await;
@@ -759,10 +710,6 @@ mod restart_park {
             "exactly one answer"
         );
     }
-    /// A delivery whose preparation fails once (a read error after the marker
-    /// and the park claim) keeps the marker owed and gives the park back. The
-    /// next process sweep adopts it and answers the parent once, with no
-    /// operator message.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resume_that_fails_to_prepare_once_is_answered_by_the_next_sweep() {
         let (orch, child, _requests) = spawn_and_park("park-prepare-fails.db").await;
@@ -831,19 +778,12 @@ mod launch_failure {
     };
     use cairn_core::internal::execution::jobs::mark_job_start_failed;
 
-    /// A child that fails before it ever had a run reaches the parent that
-    /// spawned it, with the failure: through the resume of the turn parked on
-    /// it, or, when the provider ended the spawning turn and a later turn
-    /// became the head while the call was still waiting, as a `tasks:` notice
-    /// that wakes the parent onto its real head. The notice comes whether the
-    /// inline budget then ran out or the child settled inside it (cairn/7764).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_failure_of_a_never_started_child_reaches_its_parent() {
         for settles_inside_budget in [false, true] {
             outlived_spawning_turn_delivers_by_notice(settles_inside_budget).await;
         }
 
-        // The parent parked on its task.
         let (orch, child, _requests) = spawn_and_park("unstarted-child-start-failure.db").await;
         assert_eq!(
             count(
@@ -903,8 +843,6 @@ mod launch_failure {
                 && reason.contains("this launch waited 30 s"),
             "{reason}"
         );
-        // cairn/6099 comment 1: the parent is told that reason, as Cairn's
-        // failure rather than the task's.
         assert!(
             delivered.contains("infrastructure failure, not a failure of the task's own work")
                 && delivered.contains("its launch was never admitted: 1 attempts were refused")

@@ -1,7 +1,3 @@
-//! Moved from cairn-core `execution/advancement/recompute.rs`: the create-PR
-//! half of its warm-provider-run tests, which writes the artifact through the
-//! MCP host and so composes above the engine.
-
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::advancement::find_ready_action_nodes;
 use cairn_core::internal::execution::advancement::warm_provider_run_testing::*;
@@ -13,13 +9,8 @@ use cairn_core::internal::execution::queue::testing::{
 };
 use cairn_core_base::storage::RowExt;
 
-/// A warm Codex run never holds an auto-confirmed create-PR open: the builder
-/// rests Idle after its handoff turn, the PR node becomes ready, and a claim on
-/// a full line never reads the execution as waiting at any step between.
 #[tokio::test]
 async fn warm_run_does_not_hold_an_auto_confirmed_create_pr_open() {
-    // The PR action is owed once the handoff is auto-confirmed. The delivery
-    // builder itself rests Idle after its turn, with its Codex run still live.
     let temp = tempfile::tempdir().unwrap();
     let fx = fixture();
     let db = test_db(temp.path()).await;
@@ -55,9 +46,6 @@ async fn warm_run_does_not_hold_an_auto_confirmed_create_pr_open() {
     seed_stored_status(&db).await;
 
     let (orch, _effects) = orchestrator(db, temp.path());
-    // The turn end requests its checks before the recompute, as both
-    // turn-end callers do. A claim on a full line, taken at each step from
-    // there to the owed PR action, never reads the execution as waiting.
     admit(&orch, "j-builder").await;
     let spares = |step: &'static str| assert_a_claim_spares(&orch, "e-1", step);
     spares("while the builder's create-PR turn ends").await;
@@ -79,8 +67,6 @@ async fn warm_run_does_not_hold_an_auto_confirmed_create_pr_open() {
         origin: None,
         callback_id: None,
     };
-    // Exercise the local write and its recompute without sending the
-    // deferred prose sync to a forge.
     cairn_mcp::handlers::comments_artifacts::write_artifact_change(
         &orch,
         &request,

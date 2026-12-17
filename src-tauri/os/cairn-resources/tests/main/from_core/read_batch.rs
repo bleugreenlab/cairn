@@ -1,20 +1,8 @@
-//! Moved from cairn-core `mcp/handlers/read/batch.rs` (`tests`).
-
 use cairn_common::read::{NaturalUnit, SegmentKind};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_mcp::handlers::read::batch::testing::*;
 use cairn_uri::CairnResource;
 
-/// End-to-end proof of the fix through the real batch dispatch: an image read
-/// composes a durable reference into the text the transcript keeps, while
-/// still handing the agent its inline block. Before this, an image read's
-/// section was empty and the user saw nothing at all.
-///
-/// A stored-image target is the one image read that needs no repository:
-/// `file:` reads under an authenticated run are object-backed from the
-/// project's logical head, which a unit test cannot stand up. Everything from
-/// the producer's image block onward — promotion, the composer's trailer, the
-/// envelope — is one shared path for every image read.
 #[tokio::test]
 async fn read_batch_references_a_read_image_in_the_text_it_records() {
     let orch = seeded_orch().await;
@@ -32,19 +20,14 @@ async fn read_batch_references_a_read_image_in_the_text_it_records() {
     let envelope =
         read_batch_envelope_for_run(&orch, serde_json::json!([target]), Some("run-rb")).await;
 
-    // The agent's inline block is untouched, and now names its durable copy.
     let image = envelope
         .images
         .first()
         .unwrap_or_else(|| panic!("no image block; text was:\n{}", envelope.text));
     assert_eq!(image.mime_type, "image/png");
     assert!(!image.data.is_empty());
-    // Reading an image by its address cites that address; it does not mint
-    // a second reference to the blob it just resolved.
     assert_eq!(image.uri.as_deref(), Some(target.as_str()));
 
-    // The text half — the only half a transcript keeps — now carries it,
-    // exactly once: the renderer's labeled reference, and no second one.
     let label = target.rsplit('/').next().unwrap();
     assert!(
         envelope.text.contains(&format!("![{label}]({target})")),
@@ -58,7 +41,6 @@ async fn read_batch_references_a_read_image_in_the_text_it_records() {
         envelope.text
     );
 
-    // The address contains no content hash, and still resolves to the bytes.
     assert!(
         !regex::Regex::new(r"[0-9a-f]{64}")
             .unwrap()
@@ -81,9 +63,6 @@ async fn read_batch_references_a_read_image_in_the_text_it_records() {
     assert_eq!(stored.bytes, bytes);
 }
 
-/// A failed read is its error, whole: `offset`/`limit` page a body, and an
-/// error is not one. Before, blame's one-line refusal was windowed past its
-/// end and the reply was an empty body under `[lines 2–1 of 1]`.
 #[tokio::test]
 async fn a_failed_blame_returns_its_error_whole_under_an_offset() {
     let orch = seeded_orch().await;
@@ -103,7 +82,6 @@ async fn a_failed_blame_returns_its_error_whole_under_an_offset() {
         "{}",
         envelope.text
     );
-    // The refusal keeps the resource's filters, after the error itself.
     let error = envelope.text.find("Unable to resolve rev='main'").unwrap();
     let filters = envelope
         .text
@@ -112,8 +90,6 @@ async fn a_failed_blame_returns_its_error_whole_under_an_offset() {
     assert!(error < filters, "{}", envelope.text);
 }
 
-/// `uri`'s failure and its affordance block's first line, as the producer
-/// reports them with nothing projected over the read.
 async fn failure_of(orch: &Orchestrator, uri: &str) -> (String, String) {
     let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
@@ -140,10 +116,6 @@ async fn failure_of(orch: &Orchestrator, uri: &str) -> (String, String) {
     (rendered.content.trim().to_string(), first)
 }
 
-/// One failing read from each family whose renderers once flattened a
-/// failure into body text. Under every projection the failure makes moot
-/// (a line window, a grep, a grep count) the read is an error segment
-/// carrying the error whole, then the resource's affordance block.
 #[tokio::test]
 async fn a_failed_read_is_its_error_whole_under_any_projection_with_its_affordances() {
     let orch = seeded_orch().await;
@@ -214,8 +186,6 @@ async fn a_failed_read_is_its_error_whole_under_any_projection_with_its_affordan
     }
 }
 
-/// A failed target is its own error segment; the targets beside it read as
-/// they would alone.
 #[tokio::test]
 async fn a_failed_target_leaves_the_others_in_its_batch_unaffected() {
     let orch = seeded_orch().await;
@@ -313,7 +283,6 @@ async fn read_batch_project_relative_targets_resolve_against_the_run_project() {
     for segment in &envelope.segments {
         assert_eq!(segment.kind, SegmentKind::Resource, "{}", envelope.text);
     }
-    // The collection is the run's project's: its seeded issue is listed.
     assert!(envelope.text.contains("First"), "{}", envelope.text);
     let envelope = read_batch_envelope_for_run(
         &orch,
@@ -367,9 +336,6 @@ async fn seed_eras(orch: &Orchestrator, count: i64) {
     }
 }
 
-/// A resource that pages its own records receives its `offset`/`limit`
-/// rather than having them taken as a line window, and its page continues
-/// in its own unit. Eras list newest first, so skipping one leaves 4 and 3.
 #[tokio::test]
 async fn read_batch_self_paging_resource_pages_and_continues_in_records() {
     let orch = seeded_orch().await;
@@ -422,8 +388,6 @@ async fn grep_composes_with_a_self_paging_resources_offset() {
 
     let seg = &envelope.segments[0];
     assert_eq!(seg.kind, SegmentKind::Grep, "{}", envelope.text);
-    // Only the eras past the offset are searched.
-    // Eras list newest first: past an offset of 3 only eras 2 and 1 remain.
     assert_eq!(seg.match_count, Some(2), "{}", envelope.text);
     assert!(
         envelope.text.contains("Era summary 1."),
@@ -434,10 +398,6 @@ async fn grep_composes_with_a_self_paging_resources_offset() {
 
 #[tokio::test]
 async fn grep_over_issues_greps_full_filtered_set() {
-    // Under grep, `/issues` must render the entire filtered set rather than
-    // the default 20-issue page, so matches in issues that would fall on a
-    // later page are still found. The five `RareNeedle` issues are the
-    // oldest (page 2+), so a paged render would miss them entirely.
     let orch = seeded_orch().await;
     seed_project(&orch).await;
     for number in 1..=25 {
@@ -469,16 +429,6 @@ async fn grep_over_issues_greps_full_filtered_set() {
     assert_eq!(seg.match_count, Some(5), "{}", envelope.text);
 }
 
-/// A `cairn://` resource grep is where this defect bites hardest: a
-/// materialized body cannot be re-queried with `output_mode=count`, so the
-/// header count is the only number on offer and there is no second query to
-/// check it against. With `-C=1` a match costs three rendered lines, so the
-/// old line-counting window kept one match per three of the limit and
-/// reported that fragment as the total.
-///
-/// The assertions are on the composed text, not just the metadata: a
-/// truncated read and a complete one must be different documents to the
-/// agent reading them.
 #[tokio::test]
 async fn grep_over_a_resource_body_marks_its_head_limit_window() {
     let orch = seeded_orch().await;
@@ -501,8 +451,6 @@ async fn grep_over_a_resource_body_marks_its_head_limit_window() {
          VALUES ('job-rb', 'exec-rb', 'issue-rb-1', 'proj-rb', 'Planner', 'complete', 1, 1, 'planner', 'agent/planner')",
     )
     .await;
-    // Eight matches, each padded so rendered lines and match count diverge:
-    // with -C=1 the complete body runs 24 lines for 8 matches.
     exec(
         &orch,
         "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at)
@@ -517,11 +465,9 @@ async fn grep_over_a_resource_body_marks_its_head_limit_window() {
     .await;
     let seg = &capped.segments[0];
     assert_eq!(seg.kind, SegmentKind::Grep);
-    // The count answers "how many are there", not "how many did I print".
     assert_eq!(seg.match_count, Some(8), "{}", capped.text);
     assert_eq!(seg.grep_shown, Some(3), "{}", capped.text);
     assert!(seg.truncated, "{}", capped.text);
-    // Three matches with their context, not three rendered lines.
     for index in 1..=3 {
         assert!(
             capped.text.contains(&format!("NEEDLE {index}")),
@@ -530,7 +476,6 @@ async fn grep_over_a_resource_body_marks_its_head_limit_window() {
         );
     }
     assert!(!capped.text.contains("NEEDLE 4"), "{}", capped.text);
-    // Visible at the surface it is read from: header and continue footer.
     assert!(
         capped
             .text
@@ -539,7 +484,6 @@ async fn grep_over_a_resource_body_marks_its_head_limit_window() {
         capped.text
     );
 
-    // The complete read of the same body is a different document.
     let complete = read_batch_envelope(
         &orch,
         serde_json::json!(["cairn://p/RB/1/1/planner/result?grep=NEEDLE&-C=1"]),
@@ -563,7 +507,6 @@ async fn grep_over_changed_composes_with_glob_pushdown() {
 
     let seg = &envelope.segments[0];
     assert_eq!(seg.kind, SegmentKind::Grep);
-    // glob pushdown keeps change-70..72 before grep; only change-70 matches `0`.
     assert_eq!(seg.match_count, Some(1), "{}", envelope.text);
     assert!(envelope.text.contains("change-70.txt"), "{}", envelope.text);
     assert!(
@@ -573,7 +516,6 @@ async fn grep_over_changed_composes_with_glob_pushdown() {
     );
 }
 
-/// Run `git` in `repo` and return its trimmed stdout.
 fn git(repo: &std::path::Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args([
@@ -595,11 +537,6 @@ fn git(repo: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
-/// `job-rb`'s run (node `cairn://p/rb/1/1/builder`) over a repository whose
-/// `base..tip` is core's wide diff fixture: 73 files, a binary at index 36,
-/// and `wide-diff-last-needle` in the last. The range is recorded as execution
-/// `exec-rb`'s archived history, so every node-range reader resolves it from
-/// the repository's objects with no branch store.
 async fn seed_wide_change(orch: &Orchestrator) {
     let repo = tempfile::tempdir().unwrap().keep();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -646,9 +583,6 @@ fn fixture_paths(text: &str) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// The issue's `/changed` (bare and projected) and its change node's `/diff`
-/// are one set of rows: every file of a change wider than a GitHub page, and
-/// nothing from the per-write log.
 #[tokio::test]
 async fn changed_and_the_node_diff_list_the_same_files() {
     let orch = seeded_orch().await;
@@ -703,10 +637,6 @@ async fn changed_and_the_node_diff_list_the_same_files() {
     assert_eq!(fixture_paths(&artifact), expected, "{artifact}");
 }
 
-/// The change node is the job presenting the latest merge request, resolved
-/// through a legacy `pr` action run to its parent job, even when that job no
-/// longer records a branch and a newer node has one: its archived range
-/// resolves through its execution.
 #[tokio::test]
 async fn changed_follows_the_merge_request_to_its_presenting_job() {
     let orch = seeded_orch().await;
@@ -739,8 +669,6 @@ async fn changed_follows_the_merge_request_to_its_presenting_job() {
     assert!(changed.contains("**73 files"), "{changed}");
 }
 
-/// A grep over the whole patch searches every file's patch, past the binary
-/// in the middle, and finds the line in the last file.
 #[tokio::test]
 async fn whole_patch_grep_finds_the_last_files_line() {
     let orch = seeded_orch().await;
@@ -765,8 +693,6 @@ async fn whole_patch_grep_finds_the_last_files_line() {
     );
 }
 
-/// A patch longer than one read is paged, and following each `continue:`
-/// footer reaches the last file.
 #[tokio::test]
 async fn following_the_patch_continuation_reaches_the_last_file() {
     let orch = seeded_orch().await;
@@ -828,8 +754,6 @@ async fn grep_beside_offset_searches_the_window_and_an_unread_key_is_set_aside()
         "{text}"
     );
 
-    // The issues collection does not read `bogus`: it reads the rest and
-    // names the key it set aside, with the keys it does read.
     let text = read_batch_text(
         &orch,
         serde_json::json!(["cairn://p/RB/issues?bogus=1&status=active"]),
@@ -843,9 +767,6 @@ async fn grep_beside_offset_searches_the_window_and_an_unread_key_is_set_aside()
     );
 }
 
-/// Tenet 1517: a read at a renamed thread's former address is carried out at
-/// the current one, under a header naming the current address, with one
-/// Adjusted line naming both.
 #[tokio::test]
 async fn a_read_at_a_former_thread_address_is_read_at_the_current_one() {
     let orch = seeded_orch().await;
@@ -895,7 +816,6 @@ async fn a_legacy_web_search_teaches_the_new_address_and_keeps_its_redirect() {
     seed_home_run(&orch).await;
     let db = &orch.db.local;
     let mut ready = false;
-    // The first ranked read starts the asynchronous reservation in this fixture.
     for _ in 0..100 {
         read_batch_envelope_for_run(
             &orch,

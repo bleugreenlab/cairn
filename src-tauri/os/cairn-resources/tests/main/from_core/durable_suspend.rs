@@ -1,5 +1,3 @@
-//! Moved from cairn-core `mcp/handlers/durable_suspend.rs` (`tests`).
-
 use cairn_common::executor_protocol::CellOutcome;
 use cairn_common::executor_protocol::ExecutorMessage;
 use cairn_common::executor_protocol::ReauthorizedTransfer;
@@ -47,11 +45,6 @@ async fn a_steered_direct_ends_a_waitfor_duration_park_and_resumes_once() {
     );
 }
 
-/// Tenet 1439: an escalation to a turn parked on a routed `run` batch
-/// resumes it with the message and leaves the batch running. The call is
-/// answered with the batch's handle, the batch becomes a running detached
-/// row in the same write, and when the batch finishes its own resolver
-/// settles that row instead of answering the call a second time.
 #[tokio::test]
 async fn an_escalated_direct_detaches_a_parked_run_and_its_result_still_reaches_the_job() {
     let (orch, base, _) = durable_env().await;
@@ -96,8 +89,6 @@ async fn an_escalated_direct_detaches_a_parked_run_and_its_result_still_reaches_
     assert_eq!(detached.reason, STEERED_WHILE_RUNNING);
     assert!(detached.holds_branch, "a committing batch keeps its hold");
 
-    // The batch finishes: its resolver finds the wait already answered and
-    // hands the result to the detached row, which reaches the job.
     resolve(&orch, &orch.db.local, &record, "batch passed", false)
         .await
         .unwrap();
@@ -128,10 +119,6 @@ async fn an_escalated_direct_detaches_a_parked_run_and_its_result_still_reaches_
     assert_eq!(settled.verdict.as_deref(), Some("passed"));
 }
 
-/// A steered message that reached the turn while it was in the call that then
-/// parked was left for that call's return. A park is not a return, so the
-/// park's completion delivers it, exactly as a steered message to an
-/// already-parked turn would be.
 #[tokio::test]
 async fn a_steered_message_waiting_when_a_run_parks_is_delivered_once_the_park_lands() {
     let (orch, base, _) = durable_env().await;
@@ -155,7 +142,6 @@ async fn a_steered_message_waiting_when_a_run_parks_is_delivered_once_the_park_l
     );
     assert!(direct_push_delivered(&orch).await);
 
-    // A message sent at `queue` is not steered, so the next park is left alone.
     let (orch, base, _) = durable_env().await;
     insert(&orch.db.local, &run_batch_record(&base, false))
         .await
@@ -167,17 +153,6 @@ async fn a_steered_message_waiting_when_a_run_parks_is_delivered_once_the_park_l
     assert!(!direct_push_delivered(&orch).await);
 }
 
-/// Tenet 1437, end to end. A commit_msg batch finishes while its host
-/// is down, so the upload its machine made died with that process and
-/// nothing here holds it staged. The restarted runner adopts the
-/// result, asks the machine to upload the delta again, and publishes
-/// what comes back through `settle_run_batch`: exactly one commit on
-/// the agent branch, the check-on-write wave opened for it, the call
-/// answered once, the row delivered, and the result acknowledged.
-///
-/// The machine is modeled by the executor's rule that an
-/// acknowledgement ends the delta's pin: acknowledged before it is
-/// asked, it has nothing left to upload and says so.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again() {
@@ -190,10 +165,6 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
         return;
     };
     let (seeded, base, _) = durable_env().await;
-    // Publication resolves the project's store from its row under the
-    // orchestrator's config directory, so this orchestrator shares the
-    // seed's database and the fixture's store, and the seed's project
-    // and job are the fixture's.
     let orch = Orchestrator::builder(
         seeded.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
@@ -216,12 +187,8 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
         .execute("UPDATE jobs SET branch='feature' WHERE id='job-1'", ())
         .await
         .unwrap();
-    // The placement template the suspended batch persisted, in this
-    // seed's project.
     fx.request.request_id = "request-1".into();
     fx.request.project_id = "p".into();
-    // The parked job's own request: its sealed delta is exempt from the
-    // hold its still-pending wait makes on the branch.
     fx.request.requesting_job_id = Some("job-1".into());
     fx.request.repository = RepositoryLocator::ColocatedPath {
         project_id: "p".into(),
@@ -331,9 +298,6 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
         "acknowledged only after the delta was asked for"
     );
 
-    // Reuse the real store: the next result was captured at A before
-    // the publication above moved its branch to B. Settlement must
-    // compare the live bookmark, not substitute B for its input.
     let snapshot = PersistedSettlement::for_test(None, Some(fx.request.clone()), None)
         .publishing_to_for_test("p", &fx.repository, fx.store(), "feature", &fx.base);
     let (text, verdict) = settle_adopted_result(

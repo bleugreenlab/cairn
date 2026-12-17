@@ -1,5 +1,3 @@
-//! Moved from cairn-core `orchestrator/typesafe_tests.rs`.
-
 use cairn_core::internal::backends::typesafe::{CONTEXT_LIMITS, TYPESAFE_BACKEND_KEY};
 use cairn_core::internal::orchestrator::typesafe_testing::*;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -22,10 +20,6 @@ async fn read(orch: &Orchestrator, uri: &str) -> String {
     cairn_resources::testing::read_cairn_resource(orch, &request, uri).await
 }
 
-/// With a key, the four ids are offered for `decide` and listed with their
-/// price, and `typesafe/jev-1.14.0` answers over System One at
-/// `api.typesafe.ai/v1/systemone` on the workspace key, without the
-/// long-context header, with typed answers and confidence.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_typesafe_key_offers_jev_for_decide_and_answers_over_system_one() {
     let (orch, server) = workspace(true, false).await;

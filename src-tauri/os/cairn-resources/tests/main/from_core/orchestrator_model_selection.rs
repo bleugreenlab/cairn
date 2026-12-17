@@ -1,5 +1,3 @@
-//! Moved from cairn-core `orchestrator/model_selection.rs` (`tests`).
-
 use cairn_config::allotment::model_ref;
 use cairn_config::allotment::parse_allotment;
 use cairn_config::allotment::AllotmentEntry;
@@ -214,7 +212,6 @@ fn the_ladder_view_lists_bands_highest_first_with_their_members() {
     let unplaced: Vec<&str> = view.unplaced.iter().map(|u| u.model.as_str()).collect();
     assert!(unplaced.contains(&"codex/gpt-5.6-terra"));
     assert!(!unplaced.contains(&"codex/gpt-5.6-sol"));
-    // Nothing in a band is benchmarked, so nothing is suggested.
     assert!(view.unplaced.iter().all(|u| u.suggested_band.is_none()));
     assert!(view.benchmark_note.is_some());
     assert!(!view.benchmark_attribution.is_empty());
@@ -257,7 +254,6 @@ fn approved_openrouter_variants_show_benchmark_hints_in_a_ladder_read() {
     catalog.providers.push(provider);
 
     let mut models = models();
-    // Benchmarked members of two bands calibrate suggestions.
     models
         .ladder
         .push(rung("openrouter/meta-llama/llama-3.2-1b-instruct", "sm"));
@@ -294,9 +290,6 @@ fn approved_openrouter_variants_show_benchmark_hints_in_a_ladder_read() {
     assert_eq!(models, original);
 }
 
-/// A model no band holds carries the band the benchmarks suggest from
-/// the bands' own members, and is never put in it; a floor calibrates
-/// nothing.
 #[test]
 fn unplaced_models_carry_a_suggested_band_and_are_not_placed() {
     let mut catalog = catalog();
@@ -338,7 +331,6 @@ fn unplaced_models_carry_a_suggested_band_and_are_not_placed() {
             .unwrap()
     };
 
-    // No band has a benchmarked member: a hint, but no suggestion.
     let mut models = models();
     let alone = ladder_view(&models, &catalog);
     let gpt = gpt_of(&alone);
@@ -346,7 +338,6 @@ fn unplaced_models_carry_a_suggested_band_and_are_not_placed() {
     assert_eq!(gpt.suggested_band, None);
     assert!(alone.benchmark_note.is_some());
 
-    // Opus 4.6 in lg and kimi in md calibrate.
     models
         .ladder
         .push(rung("openrouter/anthropic/claude-opus-4.6", "lg"));
@@ -365,7 +356,6 @@ fn unplaced_models_carry_a_suggested_band_and_are_not_placed() {
         .flat_map(|band| &band.members)
         .all(|member| member.model != "openrouter/openai/gpt-5.5"));
 
-    // An older member names the newest release of its line.
     catalog
         .providers
         .retain(|p| p.descriptor.key != "openrouter");
@@ -384,8 +374,6 @@ fn unplaced_models_carry_a_suggested_band_and_are_not_placed() {
         opus.superseded_by.as_deref(),
         Some("openrouter/anthropic/claude-opus-5.5")
     );
-    // A floor (a release with too few results of its own) calibrates
-    // nothing: a band holding only it suggests nothing.
     let mut floored = cairn_core::internal::execution::model_selection::testing::models();
     floored
         .ladder
@@ -524,7 +512,6 @@ async fn every_definition_naming_an_allotment_is_reported_with_what_it_names() {
         named("Summarize X"),
         Some((DefinitionKind::Response, None, vec!["sm".to_string()]))
     );
-    // Naming no allotment of its own is not a reference.
     assert_eq!(named("Plain X"), None);
     assert_eq!(named("Review X › Builder"), None);
     let json = serde_json::to_value(&references).unwrap();
@@ -539,7 +526,6 @@ async fn every_definition_naming_an_allotment_is_reported_with_what_it_names() {
 async fn a_tier_overlay_converts_against_the_archived_grid_and_is_never_written() {
     use cairn_config::allotment::{model_ref, AllotmentEntry};
     let orch = cairn_resources::testing::bare_orchestrator().await;
-    // A workspace grid of its own: a fourth tier the shipped grid lacks.
     std::fs::write(
         orch.config_dir.join("settings.yaml"),
         "enabledProviders: [claude, codex]\ntiers: [sm, md, lg, xl]\nbackends:\n  claude:\n    xl: {model: fable}\n",
@@ -553,7 +539,6 @@ async fn a_tier_overlay_converts_against_the_archived_grid_and_is_never_written(
         .join(cairn_config::settings::RETIRED_GRID_FILE)
         .exists());
 
-    // A project checked out afterwards still says what its xl cell holds.
     let repo = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(repo.path().join(".cairn")).unwrap();
     let config = repo.path().join(".cairn/config.yaml");
@@ -587,14 +572,10 @@ async fn a_tier_overlay_converts_against_the_archived_grid_and_is_never_written(
         ["claude/opus"]
     );
 
-    // Startup reads the project and leaves its file as written.
     orch.migrate_models().unwrap();
     assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
 }
 
-/// A project overlay that moved models by level, written against a
-/// workspace with its own band ids and thresholds, places them in the
-/// workspace's bands as they stood before levels were retired.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_project_overlays_levels_resolve_against_the_workspaces_archived_bands() {
     use cairn_config::allotment::{model_ref, AllotmentEntry};
@@ -640,7 +621,6 @@ async fn a_project_overlays_levels_resolve_against_the_workspaces_archived_bands
             .map(|candidate| model_ref(&candidate.model))
             .collect()
     };
-    // 0.55 is below the workspace's own 0.6 threshold, so routine.
     assert_eq!(band("expert"), ["claude/opus"]);
     assert_eq!(band("routine"), ["claude/haiku", "claude/sonnet"]);
     models.validate().unwrap();
@@ -659,8 +639,7 @@ async fn effective_models_rereads_only_after_a_file_changes() {
     std::fs::create_dir_all(repo.path().join(".cairn")).unwrap();
     let config = repo.path().join(".cairn/config.yaml");
     let settings = orch.config_dir.join("settings.yaml");
-    // Written files are trusted only once they are a moment old, so each
-    // write is dated an hour back.
+    // WHY: written files are trusted only once they are a moment old, so each write is dated an hour back.
     let settle = |path: &std::path::Path| {
         std::fs::OpenOptions::new()
             .write(true)
@@ -706,14 +685,12 @@ async fn effective_models_rereads_only_after_a_file_changes() {
         "an unchanged checkout is not read again"
     );
 
-    // The project's overlay changes on disk, with no settings write.
     std::fs::write(&config, "backends:\n  claude:\n    xl: {model: sonnet}\n").unwrap();
     settle(&config);
     let edited = orch.effective_models(Some("p")).unwrap();
     assert_eq!(xl(&edited), ["claude/sonnet"]);
     assert_eq!(fills(), start + 2);
 
-    // The workspace's ladder changes, with no project write.
     let mut workspace = orch.get_settings().models.unwrap();
     workspace.default_models = vec![AllotmentEntry::Pool("xl".into())];
     cairn_config::settings::mutate_workspace_settings(&orch.config_dir, "test", |root| {
@@ -721,7 +698,6 @@ async fn effective_models_rereads_only_after_a_file_changes() {
         Ok(())
     })
     .unwrap();
-    // Until it settles, the fresh file is read on every call.
     for _ in 0..2 {
         let fresh = orch.effective_models(Some("p")).unwrap();
         assert_eq!(fresh.default_models, workspace.default_models);
@@ -739,7 +715,6 @@ async fn effective_models_rereads_only_after_a_file_changes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_converts_once_and_previews_read_its_pools() {
     let orch = cairn_resources::testing::bare_orchestrator().await;
-    // Before the conversion runs, the ladder is the in-memory conversion.
     let before = orch.effective_models(None).unwrap();
     assert!(before.pool("md").is_some());
     let notes = orch.migrate_models().unwrap();

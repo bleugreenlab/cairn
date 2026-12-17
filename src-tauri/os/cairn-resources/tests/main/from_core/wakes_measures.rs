@@ -1,6 +1,3 @@
-//! Moved from cairn-core `orchestrator/wakes/measures.rs` (`tests`): a fired
-//! measurement renders its read through the resource surface.
-
 use cairn_core::internal::orchestrator::wakes::measures::*;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core_base::db::DbState;
@@ -19,8 +16,6 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
     .build()
 }
 
-/// A project `p` with issue 7, an active thread with a session and a run,
-/// and a `samples` table for measurements to count.
 async fn fixture(name: &str) -> (Arc<DbState>, String) {
     let local = cairn_core_base::storage::migrated_test_db(name).await;
     local
@@ -87,7 +82,6 @@ async fn file_as(
     .unwrap()
 }
 
-/// The system messages delivered to `job_id`, one per `measure:` push.
 async fn delivered(db: &LocalDb, job_id: &str) -> Vec<String> {
     let pushes = db
         .query_opt_i64(
@@ -127,10 +121,6 @@ async fn comments(db: &LocalDb) -> Vec<String> {
     .unwrap()
 }
 
-/// Filed with `in:"1s"`, measurements survive a restart (a fresh
-/// orchestrator over the same database finds them through the due index)
-/// and each fires once: one delivers its rows and records them on its
-/// issue, and one whose table was dropped meanwhile delivers its error.
 #[tokio::test]
 async fn due_measures_deliver_rows_or_their_error_and_fire_once() {
     let (db, job_id) = fixture("measure-fire.db").await;
@@ -204,9 +194,6 @@ async fn due_measures_deliver_rows_or_their_error_and_fire_once() {
     assert_eq!(next_measure_due(&db.local).await.unwrap(), None);
 }
 
-/// A measurement filed ahead of its issue's deployment whose due time comes
-/// before any boot validates it runs anyway: the rows when the schema has
-/// arrived, the error when it has not.
 #[tokio::test]
 async fn a_due_unvalidated_measure_runs_and_delivers_its_rows_or_error() {
     let (db, job_id) = fixture("measure-unvalidated-fire.db").await;

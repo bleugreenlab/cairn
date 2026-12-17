@@ -1,4 +1,3 @@
-//! Public filing responses across the engine's resource port.
 use cairn_core::internal::execution::gates::sweep::testing::{env, execution, RECIPE};
 use cairn_core::internal::execution::placement::filing::FilingSnapshot;
 use serde_json::json;
@@ -9,10 +8,6 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
     env.orch
         .fleet
         .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
-    // The public write door: one batch files an issue with its execution
-    // and starts another, sharing one enrichment scope; each resolved
-    // line is the one its placement record carries. The issue target is
-    // project-relative, canonicalized against the caller's home first.
     env.db
         .execute(
             "UPDATE projects SET next_issue_number = 10 WHERE id = 'p'",
@@ -64,8 +59,6 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
             .expect("the reply snapshot is persisted");
         let snapshot: FilingSnapshot = serde_json::from_str(&persisted).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
-        // The issue create answers with the short rendering, the executions
-        // append with the full one; each is the resolved enriched text.
         let line = if number == created as i32 {
             snapshot.filing_line()
         } else {
@@ -100,8 +93,6 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
     }
 }
 
-/// The issue-filing door answers in one sentence plus a record: the address,
-/// the recipe and where the execution stands, never the title back.
 mod issue_filing_reply {
     use cairn_core::internal::execution::gates::sweep::testing::{env, Env, RECIPE};
     use serde_json::{json, Value};
@@ -149,7 +140,6 @@ mod issue_filing_reply {
         report["applied"][0].clone()
     }
 
-    /// Sentences outside the `Adjusted:` lines, which keep their own wording.
     fn sentences(summary: &str) -> usize {
         summary
             .lines()
@@ -231,7 +221,6 @@ mod issue_filing_reply {
         assert_eq!(summary.matches("Adjusted:").count(), 2, "{summary}");
     }
 
-    /// A lifted key keeps its `Adjusted:` line, unshortened, after the reply.
     #[tokio::test(flavor = "multi_thread")]
     async fn filed_with_an_adjusted_key() {
         let env = filed("filing-reply-adjusted.db").await;

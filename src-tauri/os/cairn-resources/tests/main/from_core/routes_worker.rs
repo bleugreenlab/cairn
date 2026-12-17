@@ -1,5 +1,3 @@
-//! Moved from cairn-core `routes/worker.rs` (`tests`).
-
 use cairn_attention::wakes::DeferUntil;
 use cairn_attention::wakes::StableRecipient;
 use cairn_core::internal::resource_support::paging::ReadLimits;
@@ -180,16 +178,12 @@ async fn a_project_less_fact_is_a_workspace_event_only() {
     );
 }
 
-/// Coalesced thread wakes, driven on synthetic mint times so the settle
-/// window and cap are exact.
 mod coalescing {
     use super::*;
 
-    /// Mint time of the first row; any value far from 0 works.
     const T0: i64 = 1_000_000_000;
     const SECOND: i64 = 1000;
 
-    /// A second thread, `watcher2`, beside the fixture's `watcher`.
     async fn second_thread(db: &cairn_core_base::storage::LocalDb) {
         db.execute_batch(
             "INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('t2','p','other','active',1,1);
@@ -200,7 +194,6 @@ mod coalescing {
         .unwrap();
     }
 
-    /// Insert one `github_comment` row minted at `at`, by `actor`.
     async fn row_at(
         db: &cairn_core_base::storage::LocalDb,
         n: i64,
@@ -232,7 +225,6 @@ mod coalescing {
         .unwrap()
     }
 
-    /// The `[Event]` messages a thread's session received, oldest first.
     async fn events_received(db: &cairn_core_base::storage::LocalDb, run: &str) -> Vec<String> {
         db.query_all(
             "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = ?1) AND content LIKE '[Event]%' ORDER BY rowid",
@@ -253,9 +245,6 @@ mod coalescing {
         .unwrap()
     }
 
-    /// B2: a crash after a wake's receipts were bound to their message
-    /// re-settles exactly that message, and a receipt that arrived before
-    /// the retry goes in a later message alone. No receipt is carried twice.
     #[tokio::test]
     async fn a_bound_wake_resettles_its_message_and_a_late_receipt_goes_alone() {
         let temp = tempfile::tempdir().unwrap();
@@ -283,7 +272,6 @@ mod coalescing {
         cairn_attention::wakes::bind_receipts(&db, &ids, &message_id)
             .await
             .unwrap();
-        // The runner stops here, before the settlement transaction.
         cairn_core_base::storage::recover_fact_log(&db, T0 + 120 * SECOND, 0)
             .await
             .unwrap();
@@ -312,8 +300,6 @@ mod coalescing {
         );
     }
 
-    /// A thread that rotates sessions between indexing and delivery is told
-    /// on its new session.
     #[tokio::test]
     async fn a_rotated_session_receives_the_wake_owed_to_its_thread() {
         let temp = tempfile::tempdir().unwrap();
@@ -332,8 +318,6 @@ mod coalescing {
         assert!(events_received(&db, "watcher-run").await.is_empty());
     }
 
-    /// A deferral holds a wake at its stored level until its deadline, and
-    /// a predicate that never clears still admits once the deadline passes.
     #[tokio::test]
     async fn a_deferred_wake_keeps_its_level_and_admits_at_its_deadline() {
         let temp = tempfile::tempdir().unwrap();
@@ -569,8 +553,6 @@ mod coalescing {
             ids.push(row_at(&db, n, T0 + n * SECOND, None).await);
         }
         index_pass(&orch, &policy).await.unwrap();
-        // The runner stops after claiming watcher's wake for delivery and
-        // before recording what became of it; watcher2's is still pending.
         let claimed =
             cairn_core_base::storage::claim_due_fact_wake(&db, i64::MAX, T0 + 60 * SECOND)
                 .await

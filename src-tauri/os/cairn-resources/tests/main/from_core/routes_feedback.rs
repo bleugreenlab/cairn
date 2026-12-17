@@ -1,5 +1,3 @@
-//! Moved from cairn-core `routes/feedback_tests.rs`.
-
 use cairn_common::protocol::DispatchOrigin;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -84,8 +82,6 @@ async fn orchestrator() -> Orchestrator {
     orch
 }
 
-/// A routed fact as the route leaves it: one message firing per delivered
-/// thread, then the acknowledgement's channel firing.
 async fn routed(orch: &Orchestrator, n: i64, at: i64, outcome: &str, picks: &[(&str, f64)]) -> i64 {
     let id = fact(orch, n, at, route_state::DONE, "ambient").await;
     let journal = journal(outcome, picks);
@@ -135,7 +131,6 @@ fn request(run_id: Option<&str>, origin: Option<DispatchOrigin>) -> McpCallbackR
     }
 }
 
-/// A label written by `run_id`'s agent.
 async fn write(
     orch: &Orchestrator,
     run_id: Option<&str>,
@@ -181,7 +176,6 @@ async fn refusal_as(
     error
 }
 
-/// `(sender_run_id, content)` of every message in `thread_id`.
 async fn thread_messages(orch: &Orchestrator, thread_id: &str) -> Vec<(Option<String>, String)> {
     orch.db
         .local
@@ -229,7 +223,6 @@ async fn one_pass_records_each_delivery_and_each_refused_event_once() {
         };
         refused_side.push((routed(&orch, n, T0, outcome, picks).await, outcome));
     }
-    // A structural binding's message is not the ambient route's to label.
     fact(&orch, 7, T0, route_state::DONE, "structural").await;
 
     let report = sweep_once(&orch, T0 + 60).await.unwrap();
@@ -330,7 +323,6 @@ async fn a_dispatched_event_with_no_firing_yet_holds_the_cursor_until_it_settles
         "nothing behind the held fact is swept"
     );
 
-    // Its acknowledgement journals; the next pass takes both.
     firing(
         &orch,
         waiting,
@@ -363,7 +355,6 @@ async fn a_recipients_not_mine_and_reroute_label_its_own_row_and_deliver_once() 
     let orch = orchestrator().await;
     let id = routed(&orch, 1, T0, "admitted", &[("devops", 0.9)]).await;
 
-    // (a) Labelled before the sweep: the row is made from its firing.
     write(
         &orch,
         Some("r-devops"),
@@ -388,8 +379,6 @@ async fn a_recipients_not_mine_and_reroute_label_its_own_row_and_deliver_once() 
         "the sweep keeps the labelled row"
     );
 
-    // (b) A second write replaces the verdict, keeps the first time, and
-    // delivers the original message once.
     let outbound_before = outbound_count(&orch).await;
     let applied = write(
         &orch,
@@ -462,8 +451,6 @@ async fn only_a_chartered_thread_or_the_operator_labels() {
         "{error}"
     );
 
-    // A run-less write without the operator's stamp speaks for nobody, whether
-    // it carries no origin or only the machine credential's.
     for origin in [None, Some(DispatchOrigin::UnverifiedLocal)] {
         let error = refusal_as(&orch, None, origin.clone(), payload.clone()).await;
         assert!(
@@ -472,8 +459,6 @@ async fn only_a_chartered_thread_or_the_operator_labels() {
         );
     }
 
-    // The verified desktop operator, through the channels door, labels the
-    // refused side under its installation principal.
     cairn_resources::testing::channels::operator_write(
         &orch,
         "cairn://p/cairn/events/feedback",
@@ -488,8 +473,6 @@ async fn only_a_chartered_thread_or_the_operator_labels() {
     assert_eq!(principal["kind"], "machine", "{principal}");
 }
 
-/// The operator's labelling branch is reached through the desktop channels
-/// door, which both reads the label set and writes a label.
 #[tokio::test]
 async fn the_operator_labels_project_event_feedback_through_the_desktop_door() {
     let orch = orchestrator().await;
@@ -616,7 +599,6 @@ async fn a_non_recipients_reroute_lands_on_the_refused_side_and_delivers_nothing
     .await;
     assert!(error.contains("Nothing to disown"), "{error}");
 
-    // Labelled before the sweep reaches it: the refused-side row is made now.
     write(
         &orch,
         Some("r-docs"),
@@ -662,8 +644,6 @@ async fn engagement_is_judged_once_at_the_horizon_from_citations_and_sends() {
     let fresh = routed(&orch, 4, T0 + HORIZON, "admitted", &[("devops", 0.9)]).await;
     sweep_once(&orch, T0 + 60).await.unwrap();
 
-    // devops cites the first event; a longer id that starts with the second's
-    // does not count.
     message(
         &orch,
         "r-devops",
@@ -678,7 +658,6 @@ async fn engagement_is_judged_once_at_the_horizon_from_citations_and_sends() {
         &format!("see {}0", event(fanned)),
     )
     .await;
-    // docs answers the second event's conversation as agent text.
     cairn_core::channels::agent_message::enqueue(
         &orch.db.local,
         &CONVERSATION
@@ -699,7 +678,6 @@ async fn engagement_is_judged_once_at_the_horizon_from_citations_and_sends() {
         )
         .await
         .unwrap();
-    // docs cites the refused event in prose; a citation after the horizon is late.
     message(
         &orch,
         "r-docs",
@@ -830,8 +808,6 @@ async fn the_read_filters_and_refuses_unknown_values() {
         .starts_with("Unsupported query parameter 'bogus'"));
 }
 
-/// A second registered source, route, node and question exercise every generic
-/// boundary, rather than merely renaming an ambient fixture.
 #[tokio::test]
 async fn non_channel_decisions_are_labelled_engaged_and_dropped_deliveries_are_not_recipients() {
     let (orch, server, _) = cairn_core::internal::orchestrator::decide_fixtures::workspace_with_server(

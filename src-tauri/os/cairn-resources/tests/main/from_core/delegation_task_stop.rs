@@ -1,5 +1,3 @@
-//! `patch {action:"stop"}` on a task's address, through the real write handler.
-
 use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_testing::*;
 use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_tests::{
     delivered_tool_result, register_live_task_process, spawn_and_park,
@@ -33,12 +31,6 @@ async fn patch_task(
         .unwrap_or_else(|error| panic!("{error}: {result}"))
 }
 
-/// A parent parked on a blocking task stops it. An unrelated node is refused
-/// and changes nothing; an unknown action refuses naming the valid one;
-/// `cancel` is taken as stop with an Adjusted line. The task's job ends
-/// cancelled with its stop recorded, the parked call returns saying its
-/// spawner stopped it (not as an error, not as a result), and a second stop
-/// says the task had already finished.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spawner_stops_its_blocking_task_and_its_parked_call_returns() {
     let (orch, child, _requests) = spawn_and_park("spawner-stops-task.db").await;
@@ -137,12 +129,6 @@ async fn a_spawner_stops_its_blocking_task_and_its_parked_call_returns() {
     assert!(summary.contains("had already finished"), "{again}");
 }
 
-/// The interrupt of a stop reaches live provider processes even though the
-/// stop has already cancelled their jobs and closed their sessions: a task
-/// mid-turn and its sub-task mid-turn each receive `turn/interrupt`, their
-/// processes are then killed and their runs end, a later tool call from the
-/// task's process is refused before any handler, and the parked call returns
-/// saying its spawner stopped it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_interrupts_and_ends_the_live_processes_of_a_task_and_its_sub_task() {
     let (orch, child, _requests) = spawn_and_park("spawner-stops-live-task.db").await;

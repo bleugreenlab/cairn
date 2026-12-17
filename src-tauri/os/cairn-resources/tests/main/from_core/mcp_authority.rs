@@ -1,11 +1,5 @@
-//! Moved from cairn-core `authorization/authority_prompt.rs` (`tests`).
-
 use cairn_core::internal::callback::types::McpCallbackRequest;
 
-/// Two items of one `write` that each cross an authority boundary raise a
-/// card each under the one tool call, in turn, and both are reported once
-/// the operator has answered both. The second card used to collide with the
-/// first on `(run_id, tool_use_id)` and fail to store.
 #[tokio::test]
 async fn two_items_needing_approval_in_one_write_each_raise_a_card() {
     use cairn_core::internal::authorization::permission::{
@@ -105,8 +99,6 @@ async fn two_items_needing_approval_in_one_write_each_raise_a_card() {
     assert_eq!(applied, [0, 1], "{result}");
 }
 
-/// The prompt the write raises next, once it is filed. Panics if the write
-/// ends first or no card appears.
 async fn next_card(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     write: &tokio::task::JoinHandle<String>,
@@ -155,18 +147,6 @@ fn two_mcp_servers(tool_use_id: &str) -> McpCallbackRequest {
     }
 }
 
-/// A focused state-shape test, not an end-to-end one: it seeds by hand what a
-/// slow-path resume leaves behind (the yielded asking turn, the first answer's
-/// pending successor, an idle warm process whose accounting was retired) and
-/// drives the re-dispatched write from there. No test drives a real suspend,
-/// answer, re-dispatch chain end to end.
-///
-/// A slow-path resume re-dispatches the write after the first answer, and the
-/// next item's card is answered inside the inline budget. That card's turn is
-/// the first answer's still-pending successor, which no process serves; the
-/// re-dispatch takes the answer and finishes the batch, and the successor is
-/// left for the resume to drive. It used to fail the ownership check, so the
-/// approved batch applied nothing (rs, 8 Dec: two operator allows dropped).
 #[tokio::test]
 async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() {
     use cairn_core::internal::agent_process::process::RunHandle;
@@ -195,8 +175,6 @@ async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() 
         )
         .await
         .unwrap();
-    // The warm process the asking turn ran on: that turn's accounting was
-    // retired when it durably suspended, and the process is idle.
     let mut handle = RunHandle::test_handle(Some("session-a"), Some("job-1"));
     handle.begin_turn("turn-pred");
     orch.process_state
@@ -228,8 +206,6 @@ async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() 
         .unwrap();
     }
     let result = write.await.unwrap();
-    // The reply is the write's report as its client renders it: no failure
-    // line, not an error.
     let shown = cairn_common::delivery::change_result_text(&result);
     assert!(!shown.is_error, "{}", shown.text);
     assert_eq!(shown.text, result);
@@ -241,8 +217,6 @@ async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() 
         Some(2),
         "{result}"
     );
-    // Each item's effect exists exactly once: the workspace registry holds
-    // each server's command once.
     let settings =
         std::fs::read_to_string(orch.config_dir_for_test().join("settings.yaml")).unwrap();
     for server in ["axon-mcp", "linear-mcp"] {
@@ -272,12 +246,6 @@ async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() 
     assert_eq!(errors, 0);
 }
 
-/// The turn that raised a card is durably settled (its accounting retired, as
-/// a Stop or a suspension does) while its process still awaits the answer, so
-/// the resolver leaves the act to the inline call, and that call no longer owns
-/// its continuation. Its reply is an error led by the standard count line, and
-/// the job is told exactly once which act was answered how and that it was not
-/// performed.
 #[tokio::test]
 async fn an_answer_whose_call_lost_its_process_fails_the_write_and_tells_the_job_once() {
     use cairn_core::internal::agent_process::process::RunHandle;
@@ -339,7 +307,6 @@ async fn an_answer_whose_call_lost_its_process_fails_the_write_and_tells_the_job
         shown.text
     );
 
-    // A second delivery of the same answer adds nothing.
     let _ = resolve_permission_request(&orch, &pending, allow()).await;
     let notices: Vec<String> = {
         let rows = orch

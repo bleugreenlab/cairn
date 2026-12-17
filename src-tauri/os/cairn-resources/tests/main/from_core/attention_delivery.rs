@@ -1,5 +1,3 @@
-//! Moved from cairn-core `orchestrator/attention_delivery.rs` (`tests`).
-
 use cairn_core::internal::orchestrator::attention_delivery::testing::*;
 use cairn_core::internal::orchestrator::attention_delivery::*;
 use cairn_core::internal::orchestrator::attention_push::Boundary;
@@ -146,9 +144,6 @@ async fn superseded_schedule_push_carries_the_newest_reason_inline() {
     assert!(!rendered.contains("old scheduled reason"), "{rendered}");
 }
 
-/// A system direct push names its message by fingerprint whatever key it
-/// coalesces under. Recognizing these by a prefix list let every producer
-/// added after the list reach its recipient as a bare pointer home.
 #[tokio::test]
 async fn every_keyed_system_direct_carries_its_message_inline() {
     let db = migrated_db().await;

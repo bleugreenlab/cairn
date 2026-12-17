@@ -1,15 +1,7 @@
-//! Message replacements that install, against a real orchestrator. Installing
-//! composes the cold seed through the resource surface, so these run here; the
-//! fixtures and the tests that never install are cairn-core's
-//! `messages::replacement_lifecycle_tests`.
-
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::messages::replacement_lifecycle_tests::*;
 use cairn_core::runs::queries::restart_resume_tests::{host_recording, resume};
 
-/// The common case end to end: an answered message is edited, the warm head is
-/// stopped, the correction installs once and the launch adopts its run. The
-/// same request again, and a later recovery pass, deliver nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answered_message_is_replaced_once_and_the_launch_adopts_the_installed_run() {
     let job = "edit-done";
@@ -181,8 +173,6 @@ async fn editing_an_opening_message_keeps_the_late_boundary_and_seed() {
         assert!(!rows.iter().any(|event| event.id == original));
     }
 
-    // The digest omits boundary prose and collapses seeds to markers. The
-    // projection assertions distinguish the retained seed from the launch seed.
     let chat = read_batch_envelope(
         &orch,
         serde_json::json!(["cairn://p/p/1/1/builder/chat?messages=full"]),
@@ -205,10 +195,6 @@ async fn editing_an_opening_message_keeps_the_late_boundary_and_seed() {
     assert!(!opening.text.contains(TYPO), "{}", opening.text);
 }
 
-/// The host dies after the install transaction commits and before the installed
-/// turn is admitted. The next boot leaves the pre-allocated run to its claim and
-/// launches the installed turn exactly once: no rewind replay, no second
-/// corrected event, no second operation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_after_install_before_admission_launches_the_installed_turn_once_on_boot() {
     let job = "edit-crash-installed";
@@ -224,17 +210,6 @@ async fn a_crash_after_install_before_admission_launches_the_installed_turn_once
     assert_adopted_once(&db, &prompts, job, &installed).await;
 }
 
-/// Admission withdraws the installed turn's launch before any process exists
-/// (here: a busy process took the successor session after the launch was
-/// queued). The run exits, but the correction's turn stays pending instead of
-/// being cancelled; its one automatic relaunch finds the session busy and
-/// leaves it pending again, with nothing delivered. Once the session is free,
-/// the next launch delivers the correction exactly once, with no second
-/// corrected event.
-///
-/// The occupant arrives only after the launch is queued, as in production: a
-/// same-session process the launch funnel finds first is its own to reuse or
-/// (idle, on another model) to stop before launching, which is no concurrency.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawn_replacement_launch_keeps_the_correction_and_delivers_it_once_later() {
     let job = "edit-withdrawn";
@@ -249,7 +224,6 @@ async fn a_withdrawn_replacement_launch_keeps_the_correction_and_delivers_it_onc
     let turn = installed.new_turn_id.clone().unwrap();
     let preallocated = installed.new_run_id.clone().unwrap();
 
-    // The next host queues the correction's launch until readiness.
     let (booted, _rebooted_backend) =
         cairn_core::runs::queries::restart_resume_tests::reboot_in_recovery(&orch, prompts.clone());
     drop(orch);
@@ -269,7 +243,6 @@ async fn a_withdrawn_replacement_launch_keeps_the_correction_and_delivers_it_onc
     .unwrap();
     assert!(queued.is_ok(), "{queued:?}");
 
-    // A busy process takes the successor session while the launch waits.
     let mut occupant = RunHandle::test_handle(Some(&session), Some(job));
     occupant.begin_turn("occupant-turn");
     booted
@@ -284,8 +257,6 @@ async fn a_withdrawn_replacement_launch_keeps_the_correction_and_delivers_it_onc
     .await
     .unwrap();
     let withdrawn = prompts_with(&prompts, CORRECTED, 1).await;
-    // Which launch carried it, should one have: every run of the job and every
-    // admission decision, in creation order.
     let launches = db
         .read(|conn| {
             Box::pin(async move {
@@ -348,12 +319,6 @@ async fn a_withdrawn_replacement_launch_keeps_the_correction_and_delivers_it_onc
     assert_delivered_once(&db, &prompts, job, &installed).await;
 }
 
-/// A second edit is reserved while the first correction's launch waits in
-/// admission. The promoter's final recheck finds the correction blocked by the
-/// reservation: it withdraws the launch without delivering anything and keeps
-/// the turn. The edit, whose captured launch is gone, fails with its draft, and
-/// lifting its fence relaunches the kept correction: delivered exactly once,
-/// with no second corrected event and nothing of the failed draft.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_correction_queued_behind_a_reserved_edit_is_withheld_then_delivered_once() {
     const AGAIN: &str = "fix the bug and the test";
@@ -368,13 +333,10 @@ async fn a_correction_queued_behind_a_reserved_edit_is_withheld_then_delivered_o
     let turn = installed.new_turn_id.clone().unwrap();
     let preallocated = installed.new_run_id.clone().unwrap();
 
-    // The next host queues the correction's launch until readiness.
     let (mut booted, _rebooted_backend) =
         cairn_core::runs::queries::restart_resume_tests::reboot_in_recovery(&orch, prompts.clone());
     drop(orch);
     boot_sweep(&booted, chrono::Utc::now().timestamp() + 1).await;
-    // The restart pass waits for readiness; an addressed wake does not, and
-    // its launch of the installed turn waits in admission instead.
     let (waker, job_id) = (booted.clone(), job.to_string());
     let queued = tokio::task::spawn_blocking(move || {
         cairn_core::execution::jobs::continue_job_impl(
@@ -401,7 +363,6 @@ async fn a_correction_queued_behind_a_reserved_edit_is_withheld_then_delivered_o
     );
     assert_eq!(occurrences(&prompts.lock().unwrap(), CORRECTED), 0);
 
-    // Edit the correction again; promotion runs inside the reservation.
     let (reader, job_id) = (booted.clone(), job.to_string());
     let editable = tokio::task::spawn_blocking(move || {
         cairn_core::messages::replacement::get_editable_operator_delivery(
@@ -464,8 +425,7 @@ async fn a_correction_queued_behind_a_reserved_edit_is_withheld_then_delivered_o
     );
     assert_eq!(user_events_with(&db, job, CORRECTED).await, 1);
     assert_eq!(user_events_with(&db, job, AGAIN).await, 0);
-    // Both operations can share a creation second, so their journal order is
-    // not asserted: one installed correction and one failed edit.
+    // WHY: both operations can share a creation second, so their journal order is not asserted.
     let stages: Vec<_> = operations(&db, job)
         .await
         .into_iter()
@@ -478,11 +438,8 @@ async fn a_correction_queued_behind_a_reserved_edit_is_withheld_then_delivered_o
     );
 }
 
-/// A second edit's text. It shares no words with the typo or the first
-/// correction, so every count tells the three apart.
 const SUPERSEDING: &str = "revert the parser change instead";
 
-/// The installed operation `outcome` names.
 async fn operation_of(
     db: &cairn_core_base::storage::LocalDb,
     job: &str,
@@ -496,11 +453,6 @@ async fn operation_of(
         .expect("the outcome's operation is journaled")
 }
 
-/// A second installed edit supersedes the first correction, whether that one
-/// was already running or still waiting in admission: the newest is the only
-/// correction ever delivered after it. The first correction's queued launch
-/// never escapes at readiness, and a restart that cuts the newest off before
-/// any answer recovers it alone, never the correction it replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_installed_edit_supersedes_the_first_and_only_the_newest_is_recovered() {
     let job = "edit-supersede-running";
@@ -585,9 +537,6 @@ async fn a_second_installed_edit_supersedes_the_first_and_only_the_newest_is_rec
     .await;
 }
 
-/// An operator Stop while the correction's launch waits in admission ends the
-/// correction for good: readiness promotes nothing of it, and the next restart
-/// neither recovers it nor resumes the job. The corrected bubble stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_of_a_queued_correction_holds_through_readiness_and_restart() {
     let job = "edit-queued-stopped";
@@ -641,8 +590,6 @@ async fn a_stop_of_a_queued_correction_holds_through_readiness_and_restart() {
     assert_eq!(stages, vec![ReplacementStage::Installed]);
 }
 
-/// `prompt` is a complete fresh context: each of `ordered` exactly once, in
-/// that order, and none of the abandoned exchange.
 fn assert_effective_context(prompt: &str, ordered: &[&str]) {
     let mut from = 0;
     for text in ordered {
@@ -660,12 +607,6 @@ fn assert_effective_context(prompt: &str, ordered: &[&str]) {
 
 const LATER: &str = "and add a regression test";
 
-/// The correction's launch is cut off before its provider received anything,
-/// with the provider's handle claimed as Claude claims it on start. The next
-/// host, still inside startup recovery, takes an operator send before its
-/// restart pass runs; the send is held, then readiness promotes it. That
-/// host's provider swallows its first `swallowed_starts` starts. Returns the
-/// host, its backend guard and starts, and the installed operation.
 async fn later_send_in_the_recovery_window(
     name: &str,
     job: &str,
@@ -706,16 +647,6 @@ async fn later_send_in_the_recovery_window(
     (booted, db, backend, prompts, starts, installed)
 }
 
-/// Operator input sent after the correction's launch was cut off before its
-/// provider received anything, and delivered in its own ordinary turn before
-/// the restart pass ran, moves history past the correction: the pass stands
-/// down and no recovery turn is created. No model answered on the context the
-/// correction was installed into, so the send must not resume it: it starts
-/// fresh from active history, the safe prefix, the correction once, then the
-/// later input, with none of the abandoned exchange and no second bubble.
-/// That fresh context is unproven too until a model answers on it: a crash
-/// after it was sent, or before its input reached the provider, rebuilds the
-/// same context on the next restart and resends nothing as new input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn later_input_delivered_in_its_own_turn_ends_recovery_of_the_correction() {
     let job = "edit-later-delivered";
@@ -772,8 +703,6 @@ async fn later_input_delivered_in_its_own_turn_ends_recovery_of_the_correction()
     assert_eq!(user_events_with(&db, job, LATER).await, 1);
     assert_eq!(operations(&db, job).await.len(), 1);
 
-    // The operator's resume from digest rebuilds through the same safe
-    // history, never a generic seed of live state.
     operator_stop(&restarted, job).await;
     let forced = correction_control_digest_resume(&restarted, job).await;
     assert!(forced.is_ok(), "{forced:?}");
@@ -788,7 +717,6 @@ async fn later_input_delivered_in_its_own_turn_ends_recovery_of_the_correction()
     assert_eq!(user_events_with(&db, job, CORRECTED).await, 1);
     assert_eq!(user_events_with(&db, job, LATER).await, 1);
 
-    // The fresh later start itself dies before its input reaches the provider.
     let job = "edit-later-swallowed";
     let (booted, db, _booted_backend, prompts, _starts, _installed) =
         later_send_in_the_recovery_window("replacement-later-swallowed", job, 1).await;
@@ -823,13 +751,6 @@ async fn later_input_delivered_in_its_own_turn_ends_recovery_of_the_correction()
     assert_eq!(operations(&db, job).await.len(), 1);
 }
 
-/// Wakes without restart authority, an Addressed nudge and a System notice,
-/// never replay or duplicate a correction cut off before any answer. Arriving
-/// inside startup recovery, before the restart pass (which follows
-/// readiness), they hold one ordinary launch between them and gain no restart
-/// authority; readiness sends that launch, which carries the correction once,
-/// fresh, and the restart pass then admits nothing more. Arriving while that
-/// run serves, they attach to it or are refused, and nothing is sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wakes_during_and_after_a_recovery_never_replay_or_duplicate_the_correction() {
     const TURNS: &str = "SELECT COUNT(*) FROM turns WHERE job_id = ?1";
@@ -867,7 +788,6 @@ async fn wakes_during_and_after_a_recovery_never_replay_or_duplicate_the_correct
     );
     assert!(prompts.lock().unwrap().is_empty());
 
-    // The runner's order: readiness, then the restart pass.
     correction_control_ready(&recovering).await;
     let summary = resume(&recovering).await;
     let delivered = prompts_with(&prompts, CORRECTED, 1).await;
@@ -912,15 +832,6 @@ async fn wakes_during_and_after_a_recovery_never_replay_or_duplicate_the_correct
     assert_eq!(operations(&db, job).await.len(), 1);
 }
 
-/// The host dies after the correction's launch is running and its provider
-/// process exists, before that process received any input. The successor
-/// session's provider handle is already claimed, and its run holds only rows
-/// that prove nothing reached the model (host-written results and errors, an
-/// API error, a subagent's message); the typo's own run still holds the
-/// abandoned answer. The restart pass recovers the correction on a fresh
-/// conversation, once. The host then dies again after that recovery's
-/// rotation committed and its prompt was sent, with no answer: whether it
-/// arrived is unknown, so the next restart recovers it again the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_correction_cut_off_before_any_answer_is_recovered_fresh_after_each_restart() {
     let job = "edit-recover-twice";
@@ -943,10 +854,6 @@ async fn a_correction_cut_off_before_any_answer_is_recovered_fresh_after_each_re
         .await
         .unwrap();
     host_only_rows(&db, &first_run).await;
-    // Every turn of the job in one second, and the earlier sessions' turns
-    // carrying higher sequences than the recovery turn on its fresh session:
-    // the restart still resumes the job's canonical head, never an ancestor
-    // that timestamps or session-local sequences would put first.
     db.execute(
         "UPDATE turns
             SET created_at = (SELECT MAX(created_at) FROM turns WHERE job_id = ?1),
@@ -969,10 +876,6 @@ async fn a_correction_cut_off_before_any_answer_is_recovered_fresh_after_each_re
     assert_eq!(recovery_turns(&db, job).await, 2);
 }
 
-/// A model answer on a run of the chain is the one proof the correction
-/// reached the provider, on the run installation launched and equally on the
-/// second recovered run: the restart then continues that conversation
-/// ordinarily and never sends the correction again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_model_answer_on_the_installed_or_a_recovered_run_ends_recovery() {
     let job = "edit-answered-installed";
@@ -1034,9 +937,6 @@ async fn a_model_answer_on_the_installed_or_a_recovered_run_ends_recovery() {
     assert_eq!(recovery_turns(&db, job).await, 2);
 }
 
-/// Operator input queued behind the interrupted correction travels after it in
-/// the recovered launch, under its own event, while the correction keeps its
-/// one event from installation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_input_rides_after_the_recovered_correction_with_its_own_event() {
     const LATER: &str = "and add a regression test";
@@ -1067,14 +967,6 @@ async fn queued_input_rides_after_the_recovered_correction_with_its_own_event() 
     assert_eq!(user_events_with(&db, job, CORRECTED).await, 1);
 }
 
-/// The host dies twice inside the recovery itself. First the restart pass
-/// commits the correction-recovery turn and dies before its launch rotates the
-/// session: the turn is left pending, unbound, on the installed session, and
-/// the rotation that would adopt it refuses to adopt anything but the job's
-/// pending head, rolling back whole. The next boot's recovery launch then dies
-/// after its process spawned and before any input was written. Each link is an
-/// unanswered interruption, so the boot after that still owes the correction
-/// and delivers it exactly once, fresh, from the safe prefix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_cut_before_its_rotation_or_its_input_is_recovered_once_later() {
     let job = "edit-recover-cut";
@@ -1116,10 +1008,6 @@ async fn a_recovery_cut_before_its_rotation_or_its_input_is_recovered_once_later
     assert_eq!(recovery_turns(&db, job).await, 3);
 }
 
-/// The provider refuses the recovery launch's start. That is an ordinary
-/// failed launch: the recovery turn fails visibly on its run, the corrected
-/// message keeps its one event, and nothing retries it, not even the next
-/// boot. The operator resends through the ordinary surfaces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_recovery_launch_fails_visibly_and_is_never_retried() {
     let job = "edit-recover-refused";
@@ -1169,14 +1057,6 @@ async fn a_refused_recovery_launch_fails_visibly_and_is_never_retried() {
     assert_eq!(user_events_with(&db, job, CORRECTED).await, 1);
 }
 
-/// What ends or bounds a recovery. An operator Stop of the running correction
-/// ends the chain: the restart sends nothing of it again. The walk visits at
-/// most `CORRECTION_CHAIN_LIMIT` turns, the installed one included: one link
-/// fewer still binds the correction, and a chain past the bound, or one that
-/// cycles, is an error. The restart over the overlong chain is refused
-/// visibly, before creating any turn, so nothing continues ordinarily over a
-/// conversation that may hold the correction, and the obligation is left
-/// exactly as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_ends_recovery_and_an_overlong_chain_is_refused_before_any_turn() {
     let job = "edit-recover-stopped";
@@ -1196,9 +1076,6 @@ async fn a_stop_ends_recovery_and_an_overlong_chain_is_refused_before_any_turn()
     job_with_answered_message(&orch, &db, job, 1).await;
     let (running, _running_backend, installed) = crash_after_install_running(orch, &db, job).await;
     let turn = installed.new_turn_id.clone().unwrap();
-    // The sweep interrupts the running installed turn `host_restart` before
-    // the links are built on it; the restart pass then runs with no second
-    // sweep.
     let (swept, _swept_backend, prompts) = recovery_control_reboot_swept(running).await;
     assert_eq!(
         one_text(
@@ -1225,7 +1102,6 @@ async fn a_stop_ends_recovery_and_an_overlong_chain_is_refused_before_any_turn()
         "{overlong:?}"
     );
 
-    // Everything the refusal must leave as it was.
     const OBLIGATION: &str = "SELECT
         (SELECT COUNT(*) FROM turns WHERE job_id = ?1) || '|' ||
         (SELECT group_concat(id || ':' || state || ':' || COALESCE(end_reason, '-') || ':' || COALESCE(run_id, '-') || ':' || COALESCE(predecessor_id, '-'), ',')
@@ -1248,7 +1124,6 @@ async fn a_stop_ends_recovery_and_an_overlong_chain_is_refused_before_any_turn()
         "the refusal consumed nothing of the correction"
     );
 
-    // A predecessor cycle fails the walk the same way instead of looping.
     db.execute(
         "UPDATE turns SET predecessor_id = ?1 WHERE id = ?2",
         (links[1].clone(), links[0].clone()),
@@ -1262,10 +1137,6 @@ async fn a_stop_ends_recovery_and_an_overlong_chain_is_refused_before_any_turn()
     );
 }
 
-/// A correction installed just before a crash stays pending while the next
-/// host is still inside startup recovery, with no edit in flight: the restart
-/// pass admits nothing before readiness, and the pass that follows readiness
-/// delivers it exactly once on the run installation pre-allocated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_correction_held_until_readiness_is_delivered_once_on_its_run() {
     let job = "edit-held-ready";
@@ -1282,8 +1153,6 @@ async fn a_correction_held_until_readiness_is_delivered_once_on_its_run() {
         cairn_core::runs::queries::restart_resume_tests::reboot_in_recovery(&orch, prompts.clone());
     drop(orch);
     boot_sweep(&booted, chrono::Utc::now().timestamp() + 1).await;
-    // The restart pass launches nothing before readiness: a resumed agent calls
-    // back through the gateway readiness opens.
     resume(&booted).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(
@@ -1311,17 +1180,11 @@ async fn a_correction_held_until_readiness_is_delivered_once_on_its_run() {
         Some("pending")
     );
 
-    // The runner's order: readiness, then the restart pass.
     correction_control_ready(&booted).await;
     resume(&booted).await;
     assert_adopted_once(&db, &prompts, job, &installed).await;
 }
 
-/// A thread's opening reaches a session that has never run on the launch itself,
-/// not a push, and its carrying `user` event records the operator's delivery.
-/// The opening is then editable and replaced cold from an empty prefix: the
-/// successor carries the correction once, and neither the original text nor the
-/// abandoned answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thread_opening_launched_without_a_run_is_editable_and_replaced_cold() {
     let job = "edit-opening";
