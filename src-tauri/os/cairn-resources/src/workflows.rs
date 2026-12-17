@@ -1,11 +1,3 @@
-//! Workflow read surface (CAIRN-2487).
-//!
-//! Mirrors the recipes/agents read surface, file-backed via
-//! `config::workflows`. The contextual collection lists workspace +
-//! current-project workflows (project shadows workspace by id); an explicit
-//! project collection is project-only. Read-only: workflows are invoked as a
-//! `run` target, not mutated through resource writes.
-
 use std::collections::BTreeMap;
 
 use cairn_db::models::OutputSchema;
@@ -25,7 +17,6 @@ fn scope_label(workflow: &FileWorkflow) -> &'static str {
     }
 }
 
-/// Canonical URI for a workflow: project-scoped when it lives in a project.
 fn workflow_link(workflow: &FileWorkflow, project_key: Option<&str>) -> String {
     if workflow.is_project_scoped() {
         match project_key {
@@ -37,7 +28,6 @@ fn workflow_link(workflow: &FileWorkflow, project_key: Option<&str>) -> String {
     }
 }
 
-/// Render the workflows collection (project shadows workspace by id).
 pub(crate) async fn read_workflows_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -53,8 +43,6 @@ pub(crate) async fn read_workflows_collection(
     let mut by_id: BTreeMap<String, FileWorkflow> = BTreeMap::new();
     for result in workflows {
         if let ConfigResult::Ok(workflow) = result {
-            // Library resolution yields project first, so keep the first
-            // occurrence for each id to let project workflows shadow workspace.
             by_id.entry(workflow.id.clone()).or_insert(workflow);
         }
     }
@@ -84,7 +72,6 @@ pub(crate) async fn read_workflows_collection(
     Ok(out)
 }
 
-/// Render a single workflow: id, name, description, script, args, output.
 pub(crate) async fn read_workflow(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -98,8 +85,6 @@ pub(crate) async fn read_workflow(
         Err(e) => return Err(format!("Error loading workflow: {e}")),
     };
 
-    // Explicit project scope is project-only: never resolve a shared workspace
-    // workflow behind an explicit project URI.
     if explicit_project.is_some() && !workflow.is_project_scoped() {
         return Err(not_found(workflow_id, explicit_project));
     }

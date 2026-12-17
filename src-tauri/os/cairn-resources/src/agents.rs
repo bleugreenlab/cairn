@@ -1,12 +1,3 @@
-//! Agent resource reads: the `cairn://agents` collection and single agents.
-//!
-//! Mirrors the recipes read surface, file-backed via `config::agents`. The
-//! contextual collection lists every agent the resolver sees across the
-//! current project, the workspace and installed packs, each with the layer it
-//! resolves from and what it shadows; a project definition that is skipped
-//! (the project is untrusted) is listed with why. An explicit project
-//! collection is project-only.
-
 use cairn_config::library::{self, LibraryKind, Listed};
 
 use crate::library_scope::LibraryScope;
@@ -17,7 +8,6 @@ use cairn_core::internal::resource_support::library_listing::{
     links, origin_lines, render_collection,
 };
 
-/// Render the agents collection (workspace + project, project shadows workspace by id).
 pub(crate) async fn read_agents_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -52,7 +42,6 @@ fn render_rows(
     )
 }
 
-/// Render a single agent: id, name, description, tier, tools, and actions.
 pub(crate) async fn read_agent(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -63,13 +52,9 @@ pub(crate) async fn read_agent(
     let resolved = match config_agents::resolve_agent(&scope.roots, agent_id) {
         Ok(resolved) => resolved,
         Err(error) if error.is_not_found() => return Err(not_found(agent_id, explicit_project)),
-        // Untrusted, colliding or unreadable: the refusal names
-        // the definition and what the operator does about it.
         Err(error) => return Err(format!("{error}\n")),
     };
 
-    // Explicit project scope is project-only: never resolve a shared workspace
-    // agent behind an explicit project URI.
     if explicit_project.is_some() && !resolved.origin.is_project() {
         return Err(not_found(agent_id, explicit_project));
     }

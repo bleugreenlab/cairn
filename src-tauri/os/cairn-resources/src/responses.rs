@@ -98,7 +98,6 @@ pub(crate) async fn collection(
     }
     Ok(out)
 }
-/// A response's allotment as one line.
 fn allotment_text(models: Option<&[cairn_config::allotment::AllotmentEntry]>) -> String {
     match models {
         Some(models) => format!(

@@ -1,14 +1,3 @@
-//! `cairn://packs/<pack>/<kind>/<name>`: one pack's own version of a library
-//! item, read whether or not a nearer layer shadows it.
-//!
-//! Nothing here loads a definition. The pack address goes to the kind's own
-//! resolver, which already accepts it because launches and configs use it to
-//! pin a pack's version, and the kind's own renderer draws the result. The
-//! bare name is then resolved once more, through the same layers a plain
-//! reference uses, to say whether this version is in force or what shadows it.
-//! A pack the app ships but this workspace has not installed is read from the
-//! shipped tree, offered to the resolver as one more pack layer.
-
 use std::path::{Path, PathBuf};
 
 use cairn_config::library::{
@@ -57,7 +46,6 @@ pub(crate) async fn read_pack_item(
     })
 }
 
-/// Where the app's bundle keeps pack `pack_id`, when it ships one.
 fn shipped_root(config_dir: &Path, pack_id: &str) -> Option<PathBuf> {
     let resource_dir = pack::source_dir(config_dir)?;
     pack::discover_available_packs(&resource_dir)
@@ -66,12 +54,9 @@ fn shipped_root(config_dir: &Path, pack_id: &str) -> Option<PathBuf> {
         .map(|manifest| manifest.root)
 }
 
-/// Everything one read needs, with the orchestrator already taken out.
 struct PackItemRead<'a> {
-    /// The layers a bare reference resolves through in the reader's context.
     roots: &'a LibraryRoots,
     catalog: &'a PackCatalog,
-    /// The bundle's copy of the pack, read when the pack is not installed.
     shipped_root: Option<PathBuf>,
     project_key: Option<&'a str>,
     pack_id: &'a str,
@@ -132,8 +117,6 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, 
             installed,
             config_skills::resolve_skill(&pinned_roots, &address),
             || config_skills::resolve_skill(bare, name),
-            // In force, this version is what `cairn://skills/<id>` reads, so
-            // it renders exactly as that address does, package links included.
             |resolved, in_force| {
                 Ok(render_skill(
                     &resolved.item,
@@ -192,8 +175,6 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, 
     }
 }
 
-/// The pack's version rendered by its kind's renderer, with a resolution line
-/// under the heading. `render` is told whether this version is in force.
 fn compose<T>(
     read: &PackItemRead,
     entry: &PackCatalogEntry,
@@ -263,8 +244,6 @@ fn insert_after_heading(rendered: &str, line: &str) -> String {
     }
 }
 
-/// A definition file shown verbatim, for the kinds whose own read mixes the
-/// definition with history from the database.
 fn render_source<T>(
     kind: LibraryKind,
     id: &str,
@@ -336,7 +315,6 @@ fn item_not_found(entry: &PackCatalogEntry, read: &PackItemRead) -> String {
     )
 }
 
-/// The pack's library items, each at its pack item address.
 fn item_list(entry: &PackCatalogEntry) -> String {
     let rows: Vec<String> = entry
         .items

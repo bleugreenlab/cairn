@@ -1,10 +1,3 @@
-//! Reads of services: a project's (`cairn://p/<project>/services`,
-//! `/services/<id>`, `/status`, `/log`) and a thread's
-//! (`cairn://p/<project>/<thread>/services`, `/services/<name>`, `/status`,
-//! `/log`). The declaration comes from the owner's service source (the base
-//! tip, or the thread's newest version); the state comes from this runner's
-//! supervisor.
-
 use cairn_common::query::QueryParam;
 use cairn_uri::{
     build_project_service_log_uri, build_project_service_status_uri, build_project_service_uri,
@@ -21,7 +14,6 @@ use cairn_core::internal::project_services::{
 
 const DEFAULT_LOG_LIMIT: usize = 100;
 const MAX_LOG_LIMIT: usize = 1_000;
-/// The newest log lines a service read shows: what it last said.
 const LAST_SAID: usize = 8;
 
 fn short(hash: &str) -> &str {
@@ -50,7 +42,6 @@ fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
-/// The service a URI names, resolved to its project and owner.
 async fn resolve(
     orch: &Orchestrator,
     project: &str,
@@ -93,7 +84,6 @@ fn status_uri(target: &ServiceRef) -> String {
         ServiceOwner::Thread { home, .. } => {
             build_thread_service_status_uri(&target.project_key, home, &target.service)
         }
-        // A machine service has no service URI; its status is its machine's.
         ServiceOwner::Pack { machine, .. } => format!("cairn://executors/{machine}"),
     }
 }
@@ -164,7 +154,6 @@ pub(crate) async fn read_index(orch: &Orchestrator, project: &str) -> Result<Str
     Ok(out)
 }
 
-/// The services a thread has written, newest version of each.
 pub(crate) async fn read_thread_index(
     orch: &Orchestrator,
     project: &str,
@@ -222,7 +211,6 @@ pub(crate) async fn read_thread_index(
     Ok(out)
 }
 
-/// The newest stored version whose package is the one the service serves.
 async fn serving_version(
     db: &cairn_core_base::storage::LocalDb,
     owner: &ServiceOwner,
@@ -285,9 +273,6 @@ fn utc_seconds(at: i64) -> String {
         .unwrap_or_else(|| at.to_string())
 }
 
-/// The idle stop and the schedule: when each scheduled method next runs and
-/// what its last run did. Read from the persisted cadence, so it holds across
-/// runner restarts and for a service with no process.
 async fn schedule_block(
     orch: &Orchestrator,
     target: &ServiceRef,
@@ -324,8 +309,6 @@ async fn schedule_block(
             .map(|_| "due now".to_string())
             .or_else(|| row.next_due_at(now).map(utc_seconds))
             .unwrap_or_else(|| "-".into());
-        // A refused placement is not an outcome yet: the occurrence is still
-        // due, and the last settled outcome stays what it was.
         let outcome = match retry_of(row) {
             Some(retry) => format!(
                 "retrying ({} of {})",
@@ -358,8 +341,6 @@ async fn schedule_block(
     }
     let source = status.and_then(|status| status.source_hash.as_deref());
     for row in &rows {
-        // One streak is what its notice already said; more is what the window
-        // kept quiet, and the owner reads the count here.
         let Some(window) = row
             .notice_window
             .as_ref()
@@ -391,8 +372,6 @@ fn log_line(row: &LogRow) -> String {
     format!("- {when} [{}] g{} {}\n", row.kind, row.generation, row.text)
 }
 
-/// The recent calls, newest first. Waiting to be served and running are
-/// separate columns: only running counts against the call's deadline.
 fn recent_calls(calls: &[supervisor::CallRecord]) -> String {
     if calls.is_empty() {
         return "None since this runner started.\n".to_string();
@@ -417,8 +396,6 @@ fn recent_calls(calls: &[supervisor::CallRecord]) -> String {
     out
 }
 
-/// The status, recent calls, newest log lines, and links every service read
-/// ends with, whoever owns it.
 async fn live_sections(
     orch: &Orchestrator,
     target: &ServiceRef,
@@ -508,8 +485,6 @@ pub(crate) async fn read_service(
     Ok(out)
 }
 
-/// A thread's service: what the thread wrote, which version is serving, and
-/// what the process last said. `?format=json` answers the stored package.
 pub(crate) async fn read_thread_service(
     orch: &Orchestrator,
     project: &str,
@@ -659,10 +634,6 @@ pub(crate) async fn read_log(
         .map(|page| page.body)
 }
 
-/// One page of a service's log, oldest first, which the read view continues
-/// in rows. Without `since` or `offset` it is the newest `limit` rows (every
-/// row when the read takes no `limit`), and the page says where they sit among
-/// every row the service still keeps.
 pub(crate) async fn log_page(
     orch: &Orchestrator,
     project: &str,
@@ -721,7 +692,6 @@ pub(crate) async fn log_page(
         }
     }
     let limit = limits.limit(limit, DEFAULT_LOG_LIMIT, Some(MAX_LOG_LIMIT));
-    // `since` reads forward from its point, as the newer-rows pointer does.
     let newest_window = since.is_none() && offset.is_none();
     if since.is_some() && offset.is_none() {
         offset = Some(0);

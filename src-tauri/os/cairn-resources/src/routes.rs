@@ -28,8 +28,6 @@ fn sink_kind(s: &RouteSink) -> &'static str {
         RouteSink::Label { .. } => "label",
     }
 }
-/// A route delivers to every sink it declares, so its rendered identity names
-/// each one rather than pretending the first is the whole story.
 fn sink_kinds(definition: &RouteDefinition) -> String {
     definition
         .sinks()
@@ -115,9 +113,6 @@ async fn graph(
         let count = cairn_db::storage::count_route_firings(&o.db.local, &sk, &v.id)
             .await
             .unwrap_or(0);
-        // The route's own graph, prefixed so several routes share one picture,
-        // hung off a shared fact node per source so the overview still reads as
-        // "which facts drive which routes".
         let route_node = format!("route:{}", v.id);
         nodes.insert(
             route_node.clone(),

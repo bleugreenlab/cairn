@@ -1,11 +1,3 @@
-//! Action resource reads: the `cairn://actions` collection and single actions.
-//!
-//! Action definitions are DB-backed (`action_configs`), unlike the
-//! file-backed recipes/agents. The
-//! contextual collection lists user-defined workspace + current-project actions
-//! (built-in PR/issue actions are internal and excluded). Workspace actions use
-//! the `default` workspace id, matching what `change create` writes.
-
 use cairn_core::action_configs::queries as action_queries;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -13,7 +5,6 @@ use cairn_core::models::ActionConfig;
 use cairn_core_base::run_context;
 use cairn_uri::{build_action_uri, build_project_action_uri};
 
-/// Workspace id used for workspace-scoped action definitions.
 const WORKSPACE_ID: &str = "default";
 
 fn scope_label(action: &ActionConfig) -> &'static str {
@@ -31,7 +22,6 @@ fn action_link(action: &ActionConfig, project_key: Option<&str>) -> String {
     }
 }
 
-/// Render the actions collection (workspace + current/explicit project).
 pub(crate) async fn read_actions_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -39,8 +29,6 @@ pub(crate) async fn read_actions_collection(
 ) -> Result<String, String> {
     let (project_id, project_key): (Option<String>, Option<String>) = match explicit_project {
         Some(project) => {
-            // A team project's `projects` row lives in its replica; resolve the
-            // owning db by key first so the id (and its team prefix) is found.
             let project_db = orch.db.for_project(project).await;
             match run_context::project_id_by_key(&project_db, project).await {
                 Ok(id) => (Some(id), Some(cairn_uri::canonical_project(project))),
@@ -48,22 +36,13 @@ pub(crate) async fn read_actions_collection(
             }
         }
         None => match run_context::lookup_run_routed(&orch.db, request).await {
-            // A team run's row lives in its replica, so resolve the run context
-            // through the routed lookup (mirroring recipes/agents' current_run_project)
-            // rather than the private DB — otherwise a team run falls back to the
-            // workspace-only list instead of its project-context action set.
             Ok((ctx, _db)) => (Some(ctx.project_id), Some(ctx.project_key)),
             Err(_) => (None, None),
         },
     };
 
-    // Agent-facing effective set: workspace actions inherited, project actions
-    // shadowing by name, per-project disabled names removed. Without a project
-    // context, only workspace actions are visible.
     let actions: Vec<ActionConfig> = match project_id.as_deref() {
         Some(project_id) => {
-            // A team project's own actions live in its replica; workspace actions
-            // and disable overrides stay private (see list_action_configs_for_context).
             let project_db =
                 match cairn_core_base::projects::crud::owning_db(&orch.db, project_id).await {
                     Ok(db) => db,
@@ -119,14 +98,11 @@ pub(crate) async fn read_actions_collection(
     Ok(out)
 }
 
-/// Render a single action: name, description, command template, schemas, actions.
 pub(crate) async fn read_action(
     orch: &Orchestrator,
     action_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    // Route by the action id (team-prefixed for a team project's action); a bare
-    // id is a strict no-op onto the private DB.
     let db = match cairn_core_base::projects::crud::owning_db(&orch.db, action_id).await {
         Ok(db) => db,
         Err(e) => return Err(format!("Error loading action: {e}")),
@@ -137,7 +113,6 @@ pub(crate) async fn read_action(
         Err(e) => return Err(format!("Error loading action: {e}")),
     };
 
-    // Explicit project scope is project-only.
     if explicit_project.is_some() && action.project_id.is_none() {
         return Err(not_found(action_id, explicit_project));
     }

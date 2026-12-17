@@ -1,12 +1,3 @@
-//! Recipe resource reads: the `cairn://recipes` collection and single recipes.
-//!
-//! Mirrors the skills read surface but file-backed via `config::recipes`. Recipes
-//! are read-only here: authoring (`change create`) is intentionally out of scope
-//! until recipe definition is reworked. The collection advertises the start path
-//! (append to `cairn://p/PROJECT/NUMBER/executions` with `payload.recipe`) as an
-//! informational note rather than a mutation, because recipes own no mutation and
-//! the collection is not tied to a specific issue.
-
 use cairn_config::library::{self, LibraryKind, Listed};
 
 use crate::library_scope::LibraryScope;
@@ -18,7 +9,6 @@ use cairn_core::internal::resource_support::library_listing::{
     links, origin_lines, render_collection,
 };
 
-/// The rows a project's contextual-package policy selects, rendered.
 fn render_rows(
     rows: Vec<Listed<FileRecipe>>,
     project_key: Option<&str>,
@@ -48,7 +38,6 @@ fn render_rows(
     )
 }
 
-/// Render the recipes collection (workspace + project, project shadows workspace by id).
 pub(crate) async fn read_recipes_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -68,11 +57,6 @@ pub(crate) async fn read_recipes_collection(
     ))
 }
 
-/// Render a single recipe as its full editable YAML source.
-///
-/// Mirrors how `cairn://agents/{id}` / `cairn://skills/{id}` serve their full
-/// source body: the read returns the exact document a `patch` edits (the YAML's
-/// `cairnVersion`, `name`, `trigger`, `nodes`, `edges`), not a metadata summary.
 pub(crate) async fn read_recipe(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -83,13 +67,9 @@ pub(crate) async fn read_recipe(
     let resolved = match config_recipes::resolve_recipe(&scope.roots, recipe_id) {
         Ok(resolved) => resolved,
         Err(error) if error.is_not_found() => return Err(not_found(recipe_id, explicit_project)),
-        // Untrusted, colliding or unreadable: the refusal names
-        // the definition and what the operator does about it.
         Err(error) => return Err(format!("{error}\n")),
     };
 
-    // Explicit project scope is project-only: never silently resolve a shared
-    // workspace recipe behind an explicit project URI.
     if explicit_project.is_some() && !resolved.origin.is_project() {
         return Err(not_found(recipe_id, explicit_project));
     }
@@ -111,11 +91,6 @@ pub(crate) async fn read_recipe(
     Ok(render_recipe_full_source(&resolved, &source, &diagnostics))
 }
 
-/// Render the recipe header, what its decision nodes need, and its verbatim
-/// YAML source. Factored out so the pure rendering is unit-testable without a
-/// DB-backed `Orchestrator`. The source is shown exactly as it lives on disk
-/// so a targeted `patch` (`old_string`/`new_string`) can match against what
-/// the reader sees.
 pub(crate) fn render_recipe_full_source(
     resolved: &library::Resolved<FileRecipe>,
     source: &str,
@@ -187,7 +162,6 @@ mod tests {
             config_recipes::resolve_recipe(&LibraryRoots::workspace(temp.path()), "build").unwrap();
         let source = std::fs::read_to_string(&recipe.item.file_path).unwrap();
         let rendered = render_recipe_full_source(&recipe, &source, &[]);
-        // The full editable YAML document is present, not a metadata summary.
         assert!(rendered.contains("type: trigger"));
     }
 }
