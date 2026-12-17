@@ -1,16 +1,3 @@
-//! The seam between the public facet and subscription mechanics.
-//!
-//! Subscription mechanics — CLI sign-in, where a managed Claude account's home
-//! lives, renewing a Codex subscription's rotating token, probing a
-//! subscription's usage — are not part of the public facet. The runtime reaches
-//! them only through [`Subscriptions`], which the private
-//! `cairn-models-subscriptions` crate implements. [`ModelHost`] is the reverse
-//! direction: the host services that implementation needs, provided by the
-//! runtime without the private crate depending on it.
-//!
-//! A build without the private crate installs [`Unsubscribed`], which answers
-//! every subscription question honestly: there is no support for it here.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -29,136 +16,75 @@ pub use crate::sign_in::{
 use crate::types::usage::{ProviderUsageResetResult, ProviderUsageSnapshot};
 use serde_json::Value;
 
-/// What a build without subscription mechanics says when asked for them.
 pub const NO_SUBSCRIPTION_SUPPORT: &str = "this build of Cairn has no subscription support";
 
-/// Host services subscription mechanics run against. Implemented by the
-/// runtime (core's `Orchestrator`), and by any host outside Cairn that installs
-/// subscription support.
-///
-/// Every method is required, so a host states each answer rather than
-/// inheriting a silent one.
 pub trait ModelHost: Send + Sync {
-    /// The credential store this process routes from. Its `config_dir` is
-    /// also where sign-in keeps its scratch homes.
     fn store(&self) -> &CredentialStoreHandle;
-    /// How child processes (the provider CLIs) are started.
     fn process_spawner(&self) -> &dyn ProcessSpawner;
-    /// The Claude CLI this host signs in and checks sign-in state with: the
-    /// managed copy sessions launch (see `cairn_models::managed`). An `Err`
-    /// is the install refusal's own text.
     fn claude_path(&self) -> Result<String, String>;
-    /// The Codex CLI this host signs in and probes usage with: the managed
-    /// copy sessions launch (see `cairn_models::managed`). An `Err` is the
-    /// install refusal's own text.
     fn codex_path(&self) -> Result<String, String>;
-    /// A credential was published to the store; surfaces that show accounts
-    /// should re-read.
     fn credentials_published(&self);
-    /// Register a credential value so it is scrubbed wherever it is echoed.
-    ///
-    /// Sign-in and refresh call this with every token they handle. A host
-    /// that drops these leaves those tokens readable in anything it echoes
-    /// (logs, tool output, a UI), which is why there is no default.
     fn register_secret(&self, provider: &str, key: &str, value: &str);
 
-    // The account rows a sign-in creates, completes, or discards.
-
-    /// Whether `id` is a managed Claude account visible to `project_id`.
     fn is_managed_claude_account(&self, id: &str, project_id: Option<&str>) -> bool;
-    /// Create the provisional account row a new Claude sign-in fills in.
     fn add_claude_profile_account(&self, project_id: Option<String>)
         -> Result<AccountInfo, String>;
-    /// Remove an account, releasing its home. Best effort: a sign-in that is
-    /// discarding its own provisional row has nothing to report if it fails.
     fn remove_account(&self, id: &str);
-    /// Record a completed Claude sign-in's metadata, and start a usage capture.
     fn record_claude_sign_in(
         &self,
         id: &str,
         email: Option<String>,
         plan: Option<String>,
     ) -> Result<AccountInfo, String>;
-    /// Store a completed Codex sign-in's `auth.json` under `target`, and start
-    /// a usage capture. A completion `target` does not admit
-    /// ([`SignInTarget::admits`]) is refused and nothing is stored.
     fn record_codex_sign_in(
         &self,
         auth_json: String,
         project_id: Option<String>,
         target: &SignInTarget,
     ) -> Result<AccountInfo, SignInRecordError>;
-    /// A sign-in reached its terminal outcome. Called exactly once per sign-in
-    /// reference, whichever path ended it: completion, failure, cancellation,
-    /// timeout, or abandonment, including a start that failed outright.
     fn sign_in_settled(&self, sign_in_ref: &str, provider: RoutedProvider, outcome: SignInOutcome);
 }
 
-/// Subscription mechanics, as the runtime asks for them.
 pub trait Subscriptions: Send + Sync {
-    /// Where a managed Claude account's CLI home lives, if this build places
-    /// one. Resolving never creates it.
     fn claude_home(&self, host: &dyn ModelHost, account_id: &str) -> Option<PathBuf>;
-    /// Create (or repair) a managed Claude account's home, ready to sign in or
-    /// to run a session in.
     fn prepare_claude_home(
         &self,
         host: &dyn ModelHost,
         account_id: &str,
     ) -> Result<PathBuf, String>;
-    /// Whether the store holds a credential for that account Cairn can renew.
     fn claude_home_signed_in(&self, host: &dyn ModelHost, account_id: &str) -> bool;
-    /// Sign the account out (revoking its refresh token) and remove its home,
-    /// before its row is removed.
+    // WHY: callers release before removing the account row, because revoking the
+    // refresh token needs the credential the row removal deletes.
     fn release_claude_home(&self, host: &dyn ModelHost, account_id: &str) -> Result<(), String>;
-    /// What a Claude process launched on this managed account receives in its
-    /// environment to authenticate as it — an access token with enough life
-    /// left that the process never needs to refresh, never a refresh token —
-    /// and which generation of the credential that is.
     fn claude_session_credential(
         &self,
         host: &dyn ModelHost,
         account_id: &str,
     ) -> Result<ClaudeSessionCredential, String>;
-    /// Renew every managed Claude account close to expiry. Answers with the
-    /// accounts whose generation advanced; the runtime pushes each one's new
-    /// token into its live processes.
     fn renew_claude_credentials(&self, host: &dyn ModelHost) -> Vec<String>;
-    /// Renew every managed ChatGPT login idle long enough that its refresh
-    /// token could lapse unspent. Answers with the accounts renewed.
     fn renew_codex_credentials(&self, host: &dyn ModelHost) -> Vec<String>;
-    /// A process on `account_id`, fed `generation`, was refused with a 401.
-    /// Answers with the credential to push to it: the current one if the
-    /// account has moved on, a renewed one if `generation` is still current.
     fn claude_credential_rejected(
         &self,
         host: &dyn ModelHost,
         account_id: &str,
         generation: u64,
     ) -> Result<ClaudeSessionCredential, String>;
-    /// Take over every managed Claude home signed in before Cairn held its
-    /// tokens, scrubbing the CLI's copy. Answers with the accounts taken over.
     fn migrate_claude_homes(&self, host: &dyn ModelHost) -> Vec<String>;
 
-    /// Probe a subscription's usage. `None` names the default account. The
-    /// second value fingerprints the credential generation the probe read, so
-    /// a result that crossed a credential rewrite can be discarded.
     fn probe_usage(
         &self,
         host: &dyn ModelHost,
         provider: RoutedProvider,
         account_id: Option<&str>,
     ) -> (ProviderUsageSnapshot, Option<String>);
-    /// The credential generation a probe of this account would read now.
     fn credential_generation(
         &self,
         host: &dyn ModelHost,
         provider: RoutedProvider,
         account_id: &str,
     ) -> Option<String>;
-    /// Spend one of `account_id`'s usage-reset credits. There is no default
-    /// account here: a credit cannot be refunded, so it is only ever spent
-    /// from the account the caller names.
+    // WHY: a usage-reset credit cannot be refunded, so it is spent only on the
+    // account the caller names; there is no default account.
     fn consume_usage_reset(
         &self,
         host: &dyn ModelHost,
@@ -166,52 +92,34 @@ pub trait Subscriptions: Send + Sync {
         account_id: &str,
     ) -> Result<ProviderUsageResetResult, String>;
 
-    /// The `account/login/start` params that sign a Codex app-server in as
-    /// the subscription `auth` holds.
     fn codex_session_login(
         &self,
         host: &dyn ModelHost,
         auth: &CodexAuthState,
     ) -> Result<Secret<Value>, String>;
 
-    /// Renew a managed Codex account's credential under the machine-wide
-    /// single-spender contract, answering with the credential as it is now
-    /// durable and the account it belongs to. The caller's
-    /// [`crate::codex::tokens::CodexAuthState`] adopts the JSON.
     fn refresh_codex(
         &self,
         host: &dyn ModelHost,
         request: CodexRefreshRequest,
     ) -> Result<(String, CodexAccountRef), CodexRefreshFailure>;
 
-    /// Start signing a subscription account in, under `request.sign_in_ref`.
-    /// Opens the user's browser on this machine. Every terminal outcome,
-    /// including a start that fails here, reaches
-    /// [`ModelHost::sign_in_settled`] exactly once.
     fn start_sign_in(
         &self,
         host: Arc<dyn ModelHost>,
         request: SignInRequest,
     ) -> SignInFuture<Result<SignInStart, SignInError>>;
-    /// Has a pending sign-in finished? A finished one is handed out once, and
-    /// asking retires it; a failed one answers with its error.
     fn sign_in_status(&self, sign_in_ref: &str) -> Result<SignInStatus, SignInError>;
-    /// Hand a pasted code to a pending Claude sign-in.
     fn submit_sign_in_code(
         &self,
         host: Arc<dyn ModelHost>,
         sign_in_ref: String,
         code: String,
     ) -> SignInFuture<Result<SubmitCodeResult, SignInError>>;
-    /// End a pending sign-in, discarding a new account's provisional row.
-    /// Answers whether the cancel ended it: a sign-in already publishing its
-    /// credential finishes, and is reported as it ends, not as cancelled.
     fn cancel_sign_in(&self, host: &dyn ModelHost, sign_in_ref: &str) -> bool;
-    /// Sign-ins still in the user's hands, oldest first.
     fn pending_sign_ins(&self) -> Vec<PendingSignIn>;
 }
 
-/// The subscription answer of a build without the private crate.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unsubscribed;
 
@@ -243,7 +151,6 @@ impl Subscriptions for Unsubscribed {
     }
 
     fn release_claude_home(&self, _host: &dyn ModelHost, _account_id: &str) -> Result<(), String> {
-        // Nothing was ever placed, so there is nothing to sign out.
         Ok(())
     }
 
@@ -338,7 +245,6 @@ impl Subscriptions for Unsubscribed {
         request: SignInRequest,
     ) -> SignInFuture<Result<SignInStart, SignInError>> {
         Box::pin(async move {
-            // The door recorded a start, so the attempt still gets its end.
             host.sign_in_settled(
                 &request.sign_in_ref,
                 request.provider,
@@ -375,13 +281,10 @@ impl Subscriptions for Unsubscribed {
     }
 }
 
-/// What every sign-in call says about a reference it does not hold.
 pub fn no_pending_sign_in() -> SignInError {
     SignInError::BadRequest("That sign-in session has expired. Start signing in again.".to_string())
 }
 
-/// Test doubles for hosts that exercise account homes, or keep live Claude
-/// sessions fed, without the private crate.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -393,17 +296,6 @@ pub mod testing {
     use crate::claude::tokens::{stored_claude_oauth, ClaudeOAuth};
     use crate::codex::tokens::CodexRefreshFailureKind;
 
-    /// Places managed Claude homes anywhere under `root`, and answers
-    /// "signed in" from a marker file [`TempHomes::sign_in`] writes.
-    ///
-    /// Sign-in is scripted the way the real flows behave. A Claude sign-in
-    /// parks pending (creating a provisional row for a new account) until a
-    /// code arrives: one containing `#` completes it, as a `code#state` paste
-    /// does, and any other is refused in place. A Codex sign-in parks pending
-    /// until [`TempHomes::complete_codex`]. Each holds [`SIGN_IN_VERIFIER`],
-    /// registered as a secret the way a PKCE verifier would be, so a test can
-    /// prove no surface ever shows it. Every other subscription question gets
-    /// [`Unsubscribed`]'s answer.
     #[derive(Debug, Clone)]
     pub struct TempHomes {
         pub root: PathBuf,
@@ -415,8 +307,6 @@ pub mod testing {
         resets_spent: Arc<Mutex<Vec<String>>>,
     }
 
-    /// A scripted probe's answer: the snapshot, and the credential generation
-    /// it reports having read.
     type ScriptedUsage = (ProviderUsageSnapshot, Option<String>);
 
     #[derive(Debug, Clone)]
@@ -429,21 +319,12 @@ pub mod testing {
         started_at: i64,
     }
 
-    /// Stands in for the refresh authority over managed Claude accounts:
-    /// every renewal publishes the next generation (token `at-<generation>`)
-    /// and announces it through [`ModelHost::credentials_published`], the
-    /// way the real one does. A launch renews first, as one below the launch
-    /// floor does; the accounts in `due` are what a sweep finds close to
-    /// expiry; a 401 on the current generation renews, and one on a
-    /// superseded generation is answered with the current one. Every other
-    /// subscription question gets [`Unsubscribed`]'s answer.
     #[derive(Debug, Clone, Default)]
     pub struct RotatingClaude {
         pub due: Vec<String>,
     }
 
     impl RotatingClaude {
-        /// Publish the next generation of `account_id`'s stored credential.
         pub fn rotate(host: &dyn ModelHost, account_id: &str) -> ClaudeOAuth {
             let now = chrono::Utc::now().timestamp_millis();
             let next = host
@@ -623,16 +504,6 @@ pub mod testing {
         }
     }
 
-    /// Stands in for the refresh authority over a managed Codex account. Each
-    /// renewal is recorded ([`RenewingCodex::asked`]) and answered with the
-    /// next credential for the ChatGPT account the request names: the n-th
-    /// renewal answers access token `at-<n+1>`, as for a session that started
-    /// on `at-1`. One built [`RenewingCodex::refusing`] answers every renewal
-    /// as unrecoverable instead, and one built [`RenewingCodex::refusing_as`]
-    /// as the failure kind it names. A session login presents the session's
-    /// current tokens, and only them, so a test sees which tokens a launch
-    /// signs in on; the real login's shape is built only by the private crate.
-    /// Every other subscription question gets [`Unsubscribed`]'s answer.
     #[derive(Debug, Clone, Default)]
     pub struct RenewingCodex {
         asked: Arc<Mutex<Vec<CodexRefreshRequest>>>,
@@ -640,12 +511,10 @@ pub mod testing {
     }
 
     impl RenewingCodex {
-        /// An authority that can no longer renew the account.
         pub fn refusing() -> Self {
             Self::refusing_as(CodexRefreshFailureKind::Unrecoverable)
         }
 
-        /// An authority whose every renewal fails as `kind`.
         pub fn refusing_as(kind: CodexRefreshFailureKind) -> Self {
             Self {
                 refuse: Some(kind),
@@ -653,7 +522,6 @@ pub mod testing {
             }
         }
 
-        /// Every renewal this authority was asked for, in order.
         pub fn asked(&self) -> Vec<CodexRefreshRequest> {
             self.asked.lock().unwrap().clone()
         }
@@ -816,9 +684,7 @@ pub mod testing {
         }
     }
 
-    /// The stand-in PKCE verifier every scripted sign-in holds.
     pub const SIGN_IN_VERIFIER: &str = "pkce-verifier-never-shown";
-    /// What a scripted Claude sign-in reports on completion.
     pub const SIGNED_IN_EMAIL: &str = "op@example.com";
     pub const SIGNED_IN_PLAN: &str = "max";
 
@@ -837,13 +703,10 @@ pub mod testing {
             }
         }
 
-        /// Answer every usage-reset consume with `outcome` and the scripted
-        /// usage, recording which account it was asked to spend from.
         pub fn script_reset(&self, outcome: &str) {
             *self.reset_outcome.lock().unwrap() = Some(outcome.to_string());
         }
 
-        /// The accounts each usage-reset consume was asked to spend from.
         pub fn resets_spent(&self) -> Vec<String> {
             self.resets_spent.lock().unwrap().clone()
         }
@@ -852,16 +715,12 @@ pub mod testing {
             self.root.join(account_id)
         }
 
-        /// Mark an account's home signed in.
         pub fn sign_in(&self, account_id: &str) {
             let home = self.home(account_id);
             std::fs::create_dir_all(&home).expect("create test home");
             std::fs::write(home.join(SIGNED_IN_MARKER), "").expect("mark test home");
         }
 
-        /// The open URL a scripted sign-in hands back: the provider's own
-        /// `state` and PKCE challenge, never the verifier or the sign-in's
-        /// reference.
         pub fn open_url(provider: RoutedProvider) -> String {
             format!(
                 "https://{}.invalid/sign-in?state=scripted-state&code_challenge=scripted-challenge",
@@ -869,23 +728,18 @@ pub mod testing {
             )
         }
 
-        /// Answer every usage probe with `snapshot`, reporting it read
-        /// credential `generation`.
         pub fn script_usage(&self, snapshot: ProviderUsageSnapshot, generation: Option<String>) {
             *self.usage.lock().unwrap() = Some((snapshot, generation));
         }
 
-        /// The credential generation a probe of any account would read now.
         pub fn set_generation(&self, generation: Option<String>) {
             *self.generation.lock().unwrap() = generation;
         }
 
-        /// How many usage probes have run.
         pub fn probe_count(&self) -> usize {
             self.probes.load(std::sync::atomic::Ordering::SeqCst)
         }
 
-        /// Finish a pending Codex sign-in as the browser would.
         pub fn complete_codex(
             &self,
             host: &dyn ModelHost,
@@ -964,7 +818,6 @@ pub mod testing {
             Ok(())
         }
 
-        /// The test home, presented the way a managed home is.
         fn claude_session_credential(
             &self,
             host: &dyn ModelHost,

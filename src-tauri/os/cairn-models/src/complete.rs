@@ -1,5 +1,3 @@
-//! The facet's HTTP completion: the one caller of the protocol families' POSTs.
-
 use crate::interface::complete::{
     Complete, CompletionCall, CompletionError, CompletionReply, CompletionWire, Delivery,
 };
@@ -11,15 +9,10 @@ use crate::wire::{
     anthropic_messages, decisions, embeddings, openai_compat, openai_responses, systemone,
 };
 
-/// Sends each completion straight to its provider over the wire it names.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HttpComplete;
 
 impl Complete for HttpComplete {
-    /// A call that fails after its endpoint was withdrawn fails as
-    /// [`CompletionError::Withdrawn`], whatever the cut connection looked like
-    /// to the wire (a read error, a truncated stream), so its caller can tell
-    /// a stopping deployment from a failing one.
     fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
         let withdrawal = call
             .wire
@@ -113,13 +106,12 @@ fn send(call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
     }
 }
 
-/// How long a relayed call may run in all, a stream included.
 const RELAY_ABSOLUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const RELAY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Headers that describe one hop, not the reply, plus `content-length`, which
-/// the tap may make untrue by removing a chunk.
-const HOP_BY_HOP: &[&str] = &[
+// WHY: the usage tap may remove a chunk, so a forwarded content-length would
+// misstate the body.
+const UNFORWARDED_HEADERS: &[&str] = &[
     "connection",
     "keep-alive",
     "transfer-encoding",
@@ -162,8 +154,6 @@ impl Relay for HttpComplete {
             }
         }
         let request = request.body(prepared.body.to_string());
-        // A relay cut off after its reply began reaches the client as a
-        // broken body: its status has already been sent.
         let response = withdrawal::send(request, route.withdrawal.as_ref()).map_err(|error| {
             match error {
                 SendError::Withdrawn => RelayError::Withdrawn(format!(
@@ -189,7 +179,7 @@ impl Relay for HttpComplete {
             if upstream_request_id.is_none() && REQUEST_ID_HEADERS.contains(&name.as_str()) {
                 upstream_request_id = Some(value.to_string());
             }
-            if !HOP_BY_HOP.contains(&name.as_str()) {
+            if !UNFORWARDED_HEADERS.contains(&name.as_str()) {
                 headers.push((name, value.to_string()));
             }
         }
@@ -269,8 +259,6 @@ mod tests {
         }
     }
 
-    /// A streamed failure reaches the caller with the transport's own text,
-    /// byte for byte, so the transcript reads what it read before the seam.
     #[test]
     fn a_streaming_error_keeps_the_transport_text_verbatim() {
         let endpoint = endpoint(refusing_server());
@@ -299,8 +287,6 @@ mod tests {
 
     use crate::interface::relay::{RelayDoor, RelayRoute};
 
-    /// One fake upstream: answers `status`, `content_type`, `body`, and hands
-    /// back the request it received.
     fn upstream(
         status: &str,
         content_type: &str,

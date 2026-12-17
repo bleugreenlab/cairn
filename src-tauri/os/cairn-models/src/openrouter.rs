@@ -1,18 +1,6 @@
-//! How a request identifies itself to OpenRouter: its key, and the app it is
-//! attributed to on OpenRouter's rankings. Every OpenRouter call the facet or
-//! its hosts make (chat completions, images) sends these headers.
-//!
-//! It also holds OpenRouter's zero-data-retention list ([`ZdrDirectory`]),
-//! which admits a call that requires zero retention only when the model it
-//! names has a strictly zero-retention endpoint.
-
-/// The app a request is attributed to. A host that is not Cairn names
-/// itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribution {
-    /// Sent as `http-referer`.
     pub referer: String,
-    /// Sent as `x-openrouter-title`.
     pub title: String,
 }
 
@@ -25,7 +13,6 @@ impl Attribution {
     }
 }
 
-/// The headers an OpenRouter request carries.
 pub fn headers(api_key: &str, attribution: &Attribution) -> Vec<(String, String)> {
     vec![
         ("authorization".to_string(), format!("Bearer {api_key}")),
@@ -35,44 +22,29 @@ pub fn headers(api_key: &str, attribution: &Attribution) -> Vec<(String, String)
     ]
 }
 
-/// OpenRouter's public list of every endpoint it routes as zero data
-/// retention, one row per (model, provider, tag).
 pub const ZDR_ENDPOINTS_URL: &str = "https://openrouter.ai/api/v1/endpoints/zdr";
 
-/// How long a fetched ZDR list stands. A call older than this refetches it
-/// before it is admitted, so an endpoint OpenRouter drops from the list stops
-/// admitting calls within ten minutes.
 pub const ZDR_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// Bounds the list's fetch, which runs before a call is admitted.
 const ZDR_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// One row of OpenRouter's ZDR list.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct ZdrEndpoint {
-    /// The model id OpenRouter is sent (`typesafe/jev-1.14`).
     pub model_id: String,
     pub provider_name: String,
     #[serde(default)]
     pub tag: Option<String>,
-    /// The endpoint may keep prompts to detect abuse. OpenRouter lists it
-    /// beside the strict ones, and `provider.zdr` routes to it when the
-    /// account allows Safety Retention, so it never counts as zero retention.
     #[serde(default)]
     pub safety_retention: bool,
 }
 
-/// OpenRouter's ZDR list as fetched, and when.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZdrList {
     pub endpoints: Vec<ZdrEndpoint>,
-    /// Unix seconds.
     pub fetched_at: i64,
 }
 
 impl ZdrList {
-    /// The strictly zero-retention endpoints serving `model`: Safety
-    /// Retention endpoints are left out.
     pub fn serving(&self, model: &str) -> Vec<&ZdrEndpoint> {
         self.endpoints
             .iter()
@@ -81,19 +53,17 @@ impl ZdrList {
     }
 }
 
-/// Where the ZDR list is read from: OpenRouter itself, or a test's script.
 pub trait ZdrSource: Send + Sync {
     fn fetch(&self) -> Result<Vec<ZdrEndpoint>, String>;
 }
 
-/// OpenRouter's public endpoint, which takes no key.
 pub struct HttpZdrSource;
 
 impl ZdrSource for HttpZdrSource {
     fn fetch(&self) -> Result<Vec<ZdrEndpoint>, String> {
-        // Model selection can run inside an async resource handler. Keep the
-        // blocking client's private runtime off that worker.
         use tokio::runtime::{Handle, RuntimeFlavor};
+        // WHY: a reqwest::blocking client must never be built or dropped on a tokio
+        // worker.
         let on_thread = || {
             std::thread::spawn(Self::fetch_blocking)
                 .join()
@@ -137,8 +107,6 @@ impl HttpZdrSource {
     }
 }
 
-/// A failed fetch is held briefly so a selection does not retry the same
-/// unavailable endpoint for each candidate.
 const ZDR_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct ZdrRead {
@@ -146,8 +114,6 @@ struct ZdrRead {
     result: Result<std::sync::Arc<ZdrList>, String>,
 }
 
-/// OpenRouter's ZDR list, fetched when needed. A failed fetch stays an
-/// error, not an empty list or permission to use an older list.
 pub struct ZdrDirectory {
     source: std::sync::Arc<dyn ZdrSource>,
     cached: std::sync::Mutex<Option<ZdrRead>>,
@@ -161,13 +127,10 @@ impl ZdrDirectory {
         }
     }
 
-    /// The directory reading OpenRouter's public list.
     pub fn http() -> Self {
         Self::new(std::sync::Arc::new(HttpZdrSource))
     }
 
-    /// The list or the latest fetch error. Blocking: a stale read makes one
-    /// HTTP request, shared by callers waiting for the same directory.
     pub fn list(&self) -> Result<std::sync::Arc<ZdrList>, String> {
         let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(read) = cached.as_ref() {
@@ -194,15 +157,8 @@ impl ZdrDirectory {
     }
 }
 
-/// A cost-policy cutoff, not a tokenizer claim: below this many text characters
-/// no explicit cache is requested, even if tools or images make the wire large.
-/// Roughly 4K tokens of ordinary English; the provider enforces its own minimum.
 const CACHE_MIN_TEXT_CHARS: usize = 16_384;
 
-/// Makers/routes documented as needing explicit breakpoints. Keep this small:
-/// unknown and implicit-cache routes must not acquire a cache-write premium.
-/// Source: https://openrouter.ai/docs/guides/best-practices/prompt-caching
-/// (Anthropic Claude / Alibaba Qwen, checked 2026-11-07).
 fn explicit_cache_route(model: &str) -> bool {
     let model = model.split(':').next().unwrap_or(model);
     model.starts_with("anthropic/claude-")
@@ -216,10 +172,6 @@ fn explicit_cache_route(model: &str) -> bool {
         )
 }
 
-/// Preserve a cacheable static system prefix before the changing orientation.
-/// Unknown/implicit routes retain their original wire shape. Keep a known
-/// boundary even below the cutoff so a large dynamic tail cannot qualify the
-/// entire system message as a stable cache prefix.
 pub fn system_content(
     model: &str,
     system: &str,
@@ -243,9 +195,6 @@ pub fn system_content(
     ChatContent::Text(system.to_string())
 }
 
-/// Put stable and rolling breakpoints on the *outgoing* body, never transcript
-/// messages. Five-minute writes cost 1.25x input on these routes; one read at
-/// 0.1x amortizes the premium, but a never-reused large prefix still costs more.
 pub(crate) fn apply_prompt_caching(body: &mut serde_json::Value, session: bool) {
     use serde_json::Value;
     if !body
@@ -270,8 +219,6 @@ pub(crate) fn apply_prompt_caching(body: &mut serde_json::Value, session: bool) 
             continue;
         }
         match message.get("role").and_then(Value::as_str) {
-            // The adapter splits static instructions from dynamic orientation.
-            // Cache only the first text block, leaving its suffix uncached.
             Some("system" | "developer") if stable_text_chars(content) >= CACHE_MIN_TEXT_CHARS => {
                 stable = Some(index)
             }
@@ -282,9 +229,6 @@ pub(crate) fn apply_prompt_caching(body: &mut serde_json::Value, session: bool) 
     if let Some(index) = stable {
         mark_text(&mut messages[index]["content"], true);
     }
-    // A completion can also have a large reusable user prefix without a system
-    // prompt. With a stable system prefix, avoid paying to cache its unique
-    // question. Sessions advance the tail each generation, including tool loops.
     if session || stable.is_none() {
         if let Some(index) = rolling {
             mark_text(&mut messages[index]["content"], false);
@@ -373,7 +317,6 @@ mod cache_tests {
         }
     }
 
-    // Capture the actual HTTP bytes, not just an intermediate typed message.
     fn sent_body(model: &str, system: &str, session: bool, backend: &str) -> Value {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -424,8 +367,6 @@ mod cache_tests {
         } else {
             family.request_body(&family.dialect, model, &conversation, &config, false)
         };
-        // The server returns a whole reply for inspection of either request
-        // shape; delivery decoding is covered by the transport's stream tests.
         crate::complete::HttpComplete
             .complete(CompletionCall::whole(
                 CompletionWire::Chat(&family.endpoint),
@@ -510,7 +451,6 @@ mod cache_tests {
         );
         assert_eq!(body["messages"][1]["content"][1], image);
         let first = body["messages"][1].clone();
-        // Rebuild from stored history (without wire annotations), as the loop does.
         body["messages"][1]["content"][0]
             .as_object_mut()
             .unwrap()
@@ -690,7 +630,6 @@ mod orientation_boundary_tests {
 
     #[test]
     fn the_adapter_composition_never_marks_a_changing_tail_as_stable() {
-        // Together these cross the cutoff; the static head alone does not.
         let head = "x".repeat(CACHE_MIN_TEXT_CHARS - 1);
         for tail in ["\norientation one", "\norientation two"] {
             let system = format!("{head}{tail}");
