@@ -1,5 +1,5 @@
-//! Fixtures for reading through history packs, shared with the crates above
-//! this one so each reader's parity test packs an execution the same way.
+// WHY: compiled under test-utils so the crates above cairn-db pack an
+// execution the same way for their hot-versus-pack parity tests.
 
 use std::sync::Arc;
 
@@ -13,14 +13,10 @@ use crate::storage::events::history::{HistoryRow, HistorySource};
 use crate::storage::events::CODEC_ZSTD_V1;
 use crate::storage::LocalDb;
 
-/// Pack `execution_id` and catalog it, installing an in-memory store if the
-/// database has none. Hot rows and `evicted_at` are left alone, so reads stay
-/// hot until the source is forced.
 pub async fn publish_for_test(db: &LocalDb, execution_id: &str) -> BuiltPack {
     publish_unit_for_test(db, &PackUnit::Execution(execution_id.to_string())).await
 }
 
-/// [`publish_for_test`] for any unit, a thread range included.
 pub async fn publish_unit_for_test(db: &LocalDb, unit: &PackUnit) -> BuiltPack {
     if db.content_store().is_none() {
         let _ = db.set_private_content_store(Arc::new(InMemoryContentStore::new()));
@@ -40,7 +36,6 @@ pub async fn publish_unit_for_test(db: &LocalDb, unit: &PackUnit) -> BuiltPack {
     built
 }
 
-/// Run `read` hot and then pack-sourced, and return both results.
 pub async fn read_both<T, F, Fut>(db: &LocalDb, read: F) -> (T, T)
 where
     F: Fn() -> Fut,
@@ -54,9 +49,6 @@ where
     (hot, pack)
 }
 
-/// Mark every catalogued execution evicted and delete the hot rows, as eviction
-/// will. A read that still answers from here on can only have come from a pack,
-/// so comparing it with an earlier hot read proves the pack path served it.
 pub async fn evict_all(db: &LocalDb) {
     db.execute_script(
         "UPDATE history_tier SET evicted_at = 5;
@@ -68,9 +60,6 @@ pub async fn evict_all(db: &LocalDb) {
     db.set_history_source_override(None);
 }
 
-/// Give the fixture execution an issue, resolved at `completed_at`. A
-/// [`publish_for_test`] pack is catalogued as resolved at 1, so resolving at 1
-/// or earlier is what lets the evictor archive it.
 pub async fn resolve_fixture_issue(db: &LocalDb, completed_at: i64) {
     db.execute(
         "INSERT INTO issues(id, project_id, number, title, status, completed_at, created_at, updated_at)
@@ -87,17 +76,12 @@ pub async fn resolve_fixture_issue(db: &LocalDb, completed_at: i64) {
     .unwrap();
 }
 
-/// When [`archive_for_test`] archives: far past any pack's `resolved_at`.
 pub const ARCHIVE_NOW: i64 = 1_000_000_000;
 
-/// Run the evictor's packed-history rule as production does, over two passes:
-/// one that proves and marks, and one past the drain grace that drains.
-/// Returns each pass's tally.
 pub async fn archive_for_test(db: &LocalDb) -> Vec<super::evict::ArchiveTally> {
     archive_at(db, ARCHIVE_NOW, 30 * 86_400).await
 }
 
-/// [`archive_for_test`] at `now`, with the history window `window_secs`.
 pub async fn archive_at(
     db: &LocalDb,
     now: i64,
@@ -119,13 +103,10 @@ pub async fn archive_at(
     tallies
 }
 
-/// Every field of a row, for comparing a hot read with a pack read. `Event` has
-/// no `PartialEq`, and its `Debug` covers the fields serialization skips.
 pub fn fingerprint(rows: &[HistoryRow]) -> Vec<String> {
     rows.iter().map(|row| format!("{row:?}")).collect()
 }
 
-/// One event row of the fixture.
 struct Row<'a> {
     id: &'a str,
     run: &'a str,
@@ -140,7 +121,6 @@ struct Row<'a> {
     codec: Option<&'a str>,
 }
 
-/// Event ids of the fixture execution, each named for what it exercises.
 pub struct FixtureEvents {
     pub plain: String,
     pub tied: String,
@@ -152,12 +132,8 @@ pub struct FixtureEvents {
     pub second_session: String,
 }
 
-/// Seed an execution with two jobs' worth of history that exercises every
-/// outcome: plain rows, same-second ties, a zstd row, a blobbed row whose blob
-/// is gone (degraded), a zstd row with a corrupt blob (undecodable), token and
-/// model columns, change-preview columns, and a row in each of the sidecar
-/// tables. Event ids are prefixed so a test can quarantine its own rows: the
-/// quarantine set is process-wide.
+// WHY: the disclosure quarantine set is process-wide, so event ids carry
+// `prefix` and a test quarantines only its own rows.
 pub async fn seed_fixture_execution(db: &LocalDb, prefix: &str) -> FixtureEvents {
     db.execute_script(
         "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -218,8 +194,6 @@ pub async fn seed_fixture_execution(db: &LocalDb, prefix: &str) -> FixtureEvents
             data_blob: None,
             codec: None,
         },
-        // Same second as the row before it, and inserted out of sequence order,
-        // so rowid and sequence disagree on purpose.
         Row {
             id: &names.tied,
             run: "run-1",
@@ -314,7 +288,6 @@ pub async fn seed_fixture_execution(db: &LocalDb, prefix: &str) -> FixtureEvents
             data_blob: None,
             codec: None,
         },
-        // A heavy body a transcript list never renders.
         Row {
             id: &names.second_session,
             run: "run-2",
@@ -395,7 +368,6 @@ pub async fn seed_fixture_execution(db: &LocalDb, prefix: &str) -> FixtureEvents
     names
 }
 
-/// Insert one plain `assistant` event whose content is its id.
 pub async fn insert_event(
     db: &LocalDb,
     id: &str,
@@ -417,10 +389,6 @@ pub async fn insert_event(
     .unwrap();
 }
 
-/// A third session of the fixture's `job-1`, after its two: `sess-3`, with
-/// `run-3` and its turn `turn-3`, and `turn-runless`, a turn with no run, each
-/// with one event. What a thread's live tail looks like beside its packed
-/// sessions.
 pub async fn seed_hot_tail(db: &LocalDb, prefix: &str) {
     db.execute_script(
         "INSERT INTO sessions(id, job_id, status, created_at, updated_at)
@@ -456,7 +424,6 @@ pub async fn seed_hot_tail(db: &LocalDb, prefix: &str) {
     .await;
 }
 
-/// A store wrapper that counts actual object fetches in bounded-work tests.
 pub struct ReadCountingStore {
     inner: Arc<dyn crate::storage::ContentStore>,
     reads: std::sync::atomic::AtomicUsize,

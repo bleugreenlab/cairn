@@ -1,31 +1,3 @@
-//! Writing a history pack.
-//!
-//! Two halves. [`PackWriter`] is pure and synchronous: it takes rows section by
-//! section, cuts them into frames ([`super::FRAME_ROWS`] rows or
-//! [`super::FRAME_RAW_BYTES`] of JSONL, never across keys), and assembles the
-//! object. [`HistoryPacker`] reads one [`PackUnit`] out of the database for it,
-//! one keyset page at a time:
-//!
-//! - [`HistoryPacker::start`] reads the manifest skeleton (jobs, runs,
-//!   sessions, turns) and the live column lists, in one short read. Only this
-//!   differs by unit: an execution's skeleton is everything its jobs hold, and
-//!   a thread range's is the explicit jobs, sessions and runs it names, with
-//!   the turns of those sessions and runs.
-//! - [`HistoryPacker::read_next`] reads the next page in its own short read
-//!   and, for an `events` page, gathers what reconstruction needs (its own
-//!   short read, then any store fetch). It holds nothing open when it returns.
-//! - [`HistoryPacker::absorb`] does the CPU work for that page: reconstruct,
-//!   apply the quarantine gate, encode each row as the export does, compress
-//!   the frames it fills. It is synchronous and touches no database, so a
-//!   caller can run it on a blocking thread.
-//! - [`HistoryPacker::finish`] completes the manifest and the object.
-//!
-//! Turn embeddings stay keyed by job and are read for the skeleton's turns
-//! only, so two thread ranges can each hold a frame for the same job.
-//!
-//! No statement here writes. [`pack_unit`] drives the loop with no pacing
-//! between pages, for tests and tools; the maintenance pass drives it itself.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Map, Value as Json};
@@ -46,44 +18,27 @@ use crate::storage::events::reconstruct::{finish_gathered, gather, Gathered};
 use crate::storage::events::{compress, RECONSTRUCT_BATCH_BYTES, RECONSTRUCT_BATCH_ROWS};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 
-/// A finished pack and what went into it.
 #[derive(Debug, Clone)]
 pub struct BuiltPack {
     pub bytes: Vec<u8>,
-    /// The object's key: the sha256 of `bytes`.
     pub content_hash: String,
     pub manifest: Manifest,
-    /// The catalog row this pack is published under, from the unit it was
-    /// built for, so a pack cannot be catalogued as some other scope.
     pub scope: TierScope,
     pub stats: PackStats,
 }
 
-/// Whole closed sessions of one thread session job, with the task jobs that
-/// ran in them: one thread-range pack.
-///
-/// The caller states the range; nothing here decides eligibility. It must be
-/// closed: every run naming one of `sessions` is in `runs`, and every session a
-/// run in `runs` names is in `sessions`, so a session read from the pack is
-/// whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRange {
-    /// The thread's session job, which owns the range.
     pub owner_job_id: String,
-    /// The `sessions.sequence` of the range's first and last session.
     pub first_sequence: i64,
     pub last_sequence: i64,
-    /// The compaction generation the range was cut at.
     pub through_generation: i64,
-    /// The session job, then the task jobs packed with it.
     pub jobs: Vec<String>,
     pub sessions: Vec<String>,
     pub runs: Vec<String>,
 }
 
 impl ThreadRange {
-    /// `history_tier.scope_id`: deterministic, so a rebuilt range replaces its
-    /// own row.
     pub fn scope_id(&self) -> String {
         format!(
             "{}/{}-{}",
@@ -92,7 +47,6 @@ impl ThreadRange {
     }
 }
 
-/// What one pack covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackUnit {
     Execution(String),
@@ -100,7 +54,6 @@ pub enum PackUnit {
 }
 
 impl PackUnit {
-    /// The catalog row the unit is published under.
     pub fn scope(&self) -> TierScope {
         match self {
             PackUnit::Execution(id) => TierScope::execution(id),
@@ -113,7 +66,6 @@ impl PackUnit {
         }
     }
 
-    /// What the unit is, for messages.
     fn describe(&self) -> String {
         match self {
             PackUnit::Execution(id) => format!("execution {id}"),
@@ -122,20 +74,12 @@ impl PackUnit {
     }
 }
 
-/// Counts gathered while packing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackStats {
-    /// Pages read, across every section.
     pub pages: u64,
-    /// Rows written per section table.
     pub rows: BTreeMap<String, u64>,
-    /// The summed length of the stored `data` and `data_blob` of every event
-    /// read: what the execution's events hold hot.
     pub hot_event_bytes: u64,
-    /// Frames written.
     pub frames: u64,
-    /// What reconstruction made of the events, beyond plain success. Not a
-    /// section, so it stays out of [`Self::rows`] and the catalog's row counts.
     pub reconstruction: ReconstructionTally,
 }
 
@@ -154,7 +98,6 @@ struct OpenFrame {
 
 struct SectionFrames {
     columns: Vec<ColumnDecl>,
-    /// Compressed frames, back to back; entry offsets are relative to this.
     bytes: Vec<u8>,
     entries: Vec<IndexEntry>,
     open: Option<OpenFrame>,
@@ -183,13 +126,11 @@ impl SectionFrames {
     }
 }
 
-/// Rows in, a pack object out.
 pub struct PackWriter {
     sections: BTreeMap<Section, SectionFrames>,
 }
 
 impl PackWriter {
-    /// A writer for the given sections, each with its columns in row order.
     pub fn new(columns: BTreeMap<Section, Vec<ColumnDecl>>) -> PackWriter {
         PackWriter {
             sections: columns
@@ -211,9 +152,6 @@ impl PackWriter {
         }
     }
 
-    /// Append one row under `key`. `rowid` is added to the row as `rowid`.
-    /// A serialized row, including its newline, over [`FRAME_RAW_BYTES`] is
-    /// rejected without changing the writer; rows are never truncated.
     pub fn push(
         &mut self,
         section: Section,
@@ -256,9 +194,6 @@ impl PackWriter {
         Ok(())
     }
 
-    /// The bytes the writer holds so far: compressed frames, plus the raw
-    /// rows of each section's open frame. What [`Self::finish`] assembles is
-    /// this, less the open frames' compression, plus the manifest and index.
     pub fn held_bytes(&self) -> u64 {
         self.sections
             .values()
@@ -268,8 +203,6 @@ impl PackWriter {
             .sum()
     }
 
-    /// Close every frame and assemble the object. The manifest's `sections`
-    /// are filled here, from what was written.
     pub fn finish(mut self, mut manifest: Manifest) -> Result<(Vec<u8>, Manifest, u64), PackError> {
         let mut bytes = MAGIC.to_vec();
         let mut index = Vec::new();
@@ -328,9 +261,6 @@ impl PackWriter {
     }
 }
 
-/// The order the pack (and the export) select `events` columns in: the
-/// canonical [`EVENT_COLUMNS`] projection first, so the prefix parses as an
-/// [`Event`], then every other live column in table order.
 pub fn event_column_order<'a>(table_columns: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut columns: Vec<String> = EVENT_COLUMNS
         .split(',')
@@ -377,8 +307,6 @@ struct Skeleton {
     execution_id: Option<String>,
     migration_high_water: Option<String>,
     jobs: Vec<String>,
-    /// `(run_id, job_id, run's own session_id)`, in job order then creation
-    /// order.
     runs: Vec<(String, Option<String>, Option<String>)>,
     sessions: Vec<(String, Option<String>)>,
     turns: Vec<ManifestTurn>,
@@ -458,12 +386,6 @@ async fn read_skeleton(conn: &TrackedConnection, execution_id: &str) -> DbResult
     Ok(Some(skeleton))
 }
 
-/// A thread range's skeleton: its owner's project, issue and execution, and
-/// exactly the jobs, sessions and runs it names, with the turns of those
-/// sessions and runs. Runs and sessions are ordered as an execution's are: by
-/// their job's place in `range.jobs`, then creation. Each is read by its own
-/// key, so no bound id list reaches the planner. Rows that are gone are left
-/// out.
 async fn read_range_skeleton(
     conn: &TrackedConnection,
     range: &ThreadRange,
@@ -568,7 +490,6 @@ async fn read_high_water(conn: &TrackedConnection) -> DbResult<Option<String>> {
     })
 }
 
-/// Every section's live columns, `events` in [`event_column_order`].
 async fn read_columns(conn: &TrackedConnection) -> DbResult<BTreeMap<Section, Vec<ColumnDecl>>> {
     let mut all = BTreeMap::new();
     for section in Section::ALL {
@@ -587,15 +508,12 @@ async fn read_columns(conn: &TrackedConnection) -> DbResult<BTreeMap<Section, Ve
     Ok(all)
 }
 
-/// One `events` row as read: its output object (less `data`), the stored
-/// event, and its rowid.
 struct StoredRow {
     rowid: i64,
     object: Map<String, Json>,
     event: Event,
 }
 
-/// One page, read and gathered, waiting to be absorbed.
 pub struct PackPage {
     body: PageBody,
 }
@@ -616,7 +534,6 @@ enum PageBody {
 }
 
 impl PackPage {
-    /// Rows the page carries, across its sections.
     pub fn rows(&self) -> usize {
         match &self.body {
             PageBody::Events {
@@ -646,7 +563,6 @@ struct RunTally {
     max_rowid: Option<i64>,
 }
 
-/// Packs one unit, a page at a time. See the module docs.
 pub struct HistoryPacker {
     scope: TierScope,
     skeleton: Skeleton,
@@ -657,10 +573,8 @@ pub struct HistoryPacker {
     stats: PackStats,
 }
 
-/// Why packing a unit failed.
 #[derive(Debug, thiserror::Error)]
 pub enum PackBuildError {
-    /// The unit's execution, or a thread range's owning job, is gone.
     #[error("{0} not found")]
     NotFound(String),
     #[error(transparent)]
@@ -670,7 +584,6 @@ pub enum PackBuildError {
 }
 
 impl HistoryPacker {
-    /// Read the unit's manifest skeleton and live columns.
     pub async fn start(db: &LocalDb, unit: &PackUnit) -> Result<HistoryPacker, PackBuildError> {
         let read = unit.clone();
         let skeleton = db
@@ -700,7 +613,6 @@ impl HistoryPacker {
         })
     }
 
-    /// The catalog row the pack will be published under.
     pub fn scope(&self) -> &TierScope {
         &self.scope
     }
@@ -709,14 +621,10 @@ impl HistoryPacker {
         &self.stats
     }
 
-    /// The runs the manifest skeleton lists.
     pub fn run_count(&self) -> usize {
         self.skeleton.runs.len()
     }
 
-    /// What the object holds so far; see [`PackWriter::held_bytes`]. A caller
-    /// bounding a pack's size checks this between pages, so an oversized
-    /// unit stops before it is assembled.
     pub fn held_bytes(&self) -> u64 {
         self.writer.held_bytes()
     }
@@ -729,7 +637,6 @@ impl HistoryPacker {
             .unwrap_or_default()
     }
 
-    /// Read the next non-empty page, or `None` once every section is read.
     pub async fn read_next(&mut self, db: &LocalDb) -> DbResult<Option<PackPage>> {
         loop {
             match self.step.clone() {
@@ -874,8 +781,6 @@ impl HistoryPacker {
         }
     }
 
-    /// Reconstruct, gate, encode and frame one page. Synchronous and
-    /// database-free.
     pub fn absorb(&mut self, page: PackPage) -> Result<(), PackError> {
         match page.body {
             PageBody::Events {
@@ -941,7 +846,6 @@ impl HistoryPacker {
             .or_default() += rows;
     }
 
-    /// Complete the manifest and assemble the object.
     pub fn finish(self) -> Result<BuiltPack, PackError> {
         let HistoryPacker {
             scope,
@@ -1026,7 +930,6 @@ impl HistoryPacker {
     }
 }
 
-/// Pack one unit with no pacing between pages.
 pub async fn pack_unit(db: &LocalDb, unit: &PackUnit) -> Result<BuiltPack, PackBuildError> {
     let mut packer = HistoryPacker::start(db, unit).await?;
     while let Some(page) = packer.read_next(db).await? {
@@ -1035,7 +938,6 @@ pub async fn pack_unit(db: &LocalDb, unit: &PackUnit) -> Result<BuiltPack, PackB
     Ok(packer.finish()?)
 }
 
-/// Pack one execution with no pacing between pages.
 pub async fn pack_execution(db: &LocalDb, execution_id: &str) -> Result<BuiltPack, PackBuildError> {
     pack_unit(db, &PackUnit::Execution(execution_id.to_string())).await
 }
@@ -1044,7 +946,6 @@ fn placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")
 }
 
-/// A row's columns as a JSON object.
 fn row_object(row: &turso::Row, columns: &[ColumnDecl]) -> DbResult<Map<String, Json>> {
     let mut object = Map::with_capacity(columns.len() + 1);
     for (index, column) in columns.iter().enumerate() {
@@ -1053,7 +954,6 @@ fn row_object(row: &turso::Row, columns: &[ColumnDecl]) -> DbResult<Map<String, 
     Ok(object)
 }
 
-/// Put rows selected by an owner id back in the order of `owners`.
 fn order_by_owner(rows: &mut [(i64, Map<String, Json>)], column: &str, owners: &[String]) {
     let position: HashMap<&str, usize> = owners
         .iter()
@@ -1090,10 +990,6 @@ async fn read_plain(
     .await
 }
 
-/// One keyset page of a run's events, at most [`RECONSTRUCT_BATCH_ROWS`] rows
-/// or [`RECONSTRUCT_BATCH_BYTES`] of stored body, with the page's
-/// `event_vibes` and `event_read_tokens` rows, in one short read. The flag is
-/// whether the run is exhausted.
 async fn read_events_page(
     db: &LocalDb,
     run_id: &str,

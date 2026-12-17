@@ -1,79 +1,3 @@
-//! History packs: one scope's transcript history as a single
-//! content-addressed object in the archive's file store.
-//!
-//! A pack is what lets a scope's rows leave `cairn.db` (cairn/5545): it is
-//! written while the hot rows are still authoritative, verified against them,
-//! and catalogued in `history_tier`, and from then on the read seam
-//! ([`crate::storage::events::history`]) can answer every transcript read from
-//! it instead. Writing one never changes a hot row, and nothing reads a pack
-//! in production until an eviction sets `history_tier.evicted_at`.
-//!
-//! A scope ([`ScopeKind`]) is one resolved execution, or one thread range: a
-//! run of whole closed sessions of a thread's session job, with the task jobs
-//! that ran in them (cairn/5587). The catalog maps each packed run and session
-//! to its scope explicitly, so a read never reaches a pack through
-//! `jobs.execution_id`.
-//!
-//! # Format v1
-//!
-//! ```text
-//! magic "CAIRNHP\x01"            8 bytes
-//! frame*                        independent zstd frames, each JSONL rows
-//! manifest frame                zstd JSON: Manifest
-//! index frame                   zstd JSON: [IndexEntry]
-//! footer                        40 bytes: manifest_off u64, manifest_len u64,
-//!                                         index_off u64, index_len u64 (all LE),
-//!                                         magic "CAIRNHPE"
-//! ```
-//!
-//! - A **frame** holds at most [`FRAME_ROWS`] rows or [`FRAME_RAW_BYTES`] of raw
-//!   JSONL, so one frame is one read batch, and never spans two keys. The key
-//!   is the run id for `events`, `event_vibes`, `event_read_tokens` and
-//!   `tool_invocations`, and the job id for `turn_embeddings`. A reader
-//!   decompresses only the frames of the key it wants. The byte limit includes
-//!   JSON encoding, `rowid`, and the trailing newline. A single row exceeding
-//!   it is rejected with [`PackError::Corrupt`], identifying its section, key,
-//!   rowid and encoded size; no row is truncated.
-//! - Frames are grouped by section in [`Section::ALL`] order, then by key in
-//!   the order the writer met them (the manifest's run order), and rows within
-//!   a key are in the source table's rowid order, except `event_vibes`,
-//!   `event_read_tokens` and `turn_embeddings`, which follow the order of the
-//!   events or turns they belong to.
-//! - Every row is a JSON object of the row's columns encoded by
-//!   [`encode::json_value`], plus `rowid`. An `events` row is exactly the
-//!   project export's event row ([`encode::finish_event_object`]): `data` is the
-//!   reconstructed text, `data_blob` is null, `reconstruction` labels the
-//!   outcome, and an unresolved row carries `unresolved` and its `stored` form.
-//!   A restored git-coordinate read that verified only under an older read
-//!   composition, or under none, keeps the `restored` label and adds
-//!   `verification` (`restored_legacy` or `unverified`); the manifest's
-//!   `reconstruction` tally counts both, and the unresolved rows.
-//!   A row the disclosure quarantine withheld at pack time is written as its
-//!   withholding notice with no stored form, so a quarantined credential is
-//!   never copied into the archive.
-//! - The **object key** is the sha256 of the whole object. The manifest
-//!   carries no timestamp (`packed_at` lives only in the catalog), the zstd
-//!   level and the column order are fixed, so the same history always packs to
-//!   the same bytes and a re-pack is idempotent.
-//! - The **manifest** names the scope, the scope's jobs, runs (with each
-//!   run's sessions, turns, event count and highest event rowid), sessions and
-//!   turns, so a turn or session read resolves to runs inside the pack, and
-//!   every candidate table's section: packed (with its row count, the sha256
-//!   of its concatenated raw JSONL, and its columns' declared types, so a blob
-//!   column decodes back from base64) or not packed, with the reason.
-//!
-//! A pack decodes from its bytes alone: nothing here opens a database
-//! ([`HistoryPack::open`], [`HistoryPack::verify`], [`HistoryPack::run_events`]).
-//!
-//! # Token rollup
-//!
-//! The `events` section carries every live column, the token columns,
-//! `cost_usd`, the model columns, `reported_model` and `account_id` among them, frozen as of
-//! pack time. The `token_rollup` fold reads those columns from hot rows, so once
-//! an execution is evicted its runs cannot be re-folded: before C2 evicts, it
-//! must mark tiered runs as not re-foldable and keep their rollups, or a
-//! re-fold shrinks them or drops them to `unknown`.
-
 pub mod budget;
 pub mod catalog;
 pub mod encode;
@@ -101,24 +25,15 @@ use crate::storage::events::{
     decompress, CODEC_ZSTD_V1, RECONSTRUCT_BATCH_BYTES, RECONSTRUCT_BATCH_ROWS,
 };
 
-/// The bytes every pack starts with: the name and format version 1.
 pub const MAGIC: &[u8; 8] = b"CAIRNHP\x01";
-/// The bytes every pack ends with.
 pub const FOOTER_MAGIC: &[u8; 8] = b"CAIRNHPE";
-/// The format this module writes and the only one it reads.
 pub const FORMAT: u32 = 1;
-/// The fixed footer: four little-endian `u64`s and [`FOOTER_MAGIC`].
 pub const FOOTER_LEN: usize = 40;
-/// Rows per frame at most: one reconstruct batch.
 pub const FRAME_ROWS: usize = RECONSTRUCT_BATCH_ROWS;
-/// Hard maximum raw JSONL bytes per frame: one reconstruct batch's byte bound.
-/// Rows whose encoded JSONL exceeds this are rejected, never truncated.
 pub const FRAME_RAW_BYTES: usize = RECONSTRUCT_BATCH_BYTES;
 
-/// The note every manifest carries on what eviction costs the token rollup.
 pub const TOKEN_ROLLUP_NOTE: &str = "the events section carries every token column, cost_usd, the model columns, reported_model and account_id as of pack time; once evicted these runs cannot be re-folded, so their token_rollup rows must be kept";
 
-/// A packed table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Section {
@@ -130,7 +45,6 @@ pub enum Section {
 }
 
 impl Section {
-    /// Every packed section, in the order a pack's frames are grouped.
     pub const ALL: [Section; 5] = [
         Section::Events,
         Section::EventVibes,
@@ -139,7 +53,6 @@ impl Section {
         Section::TurnEmbeddings,
     ];
 
-    /// The table the section's rows come from.
     pub fn table(self) -> &'static str {
         match self {
             Section::Events => "events",
@@ -150,7 +63,6 @@ impl Section {
         }
     }
 
-    /// Why the section is packed, as the manifest states it.
     pub fn reason(self) -> &'static str {
         match self {
             Section::Events => "the transcript itself, reconstructed",
@@ -164,8 +76,6 @@ impl Section {
     }
 }
 
-/// Candidate tables a pack deliberately leaves out, and why. Stated in every
-/// manifest so a reader of the pack knows they were considered.
 pub const NOT_PACKED: [(&str, &str); 4] = [
     ("session_skyline_cache", "a rebuildable cache"),
     ("session_skyline_cache_chunks", "a rebuildable cache"),
@@ -179,7 +89,6 @@ pub const NOT_PACKED: [(&str, &str); 4] = [
     ),
 ];
 
-/// Where one frame sits in the pack and what it holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexEntry {
     pub section: Section,
@@ -191,15 +100,10 @@ pub struct IndexEntry {
     pub raw_len: u64,
 }
 
-/// The kinds of history a pack can cover. Serialized as `history_tier.kind`
-/// spells it, so the catalog and the manifest agree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScopeKind {
-    /// One execution, resolved: every job, run, session and turn it hosts.
     Execution,
-    /// Whole closed sessions of one thread session job, up to a compaction
-    /// boundary, with the task jobs that ran in them.
     ThreadRange,
 }
 
@@ -211,7 +115,6 @@ impl ScopeKind {
         }
     }
 
-    /// The kind `history_tier.kind` names; the column's CHECK admits no other.
     pub fn parse(kind: &str) -> Option<ScopeKind> {
         match kind {
             "execution" => Some(ScopeKind::Execution),
@@ -227,7 +130,6 @@ impl std::fmt::Display for ScopeKind {
     }
 }
 
-/// What a pack covers: its catalog key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     pub kind: ScopeKind,
@@ -243,9 +145,7 @@ pub struct ManifestJob {
 pub struct ManifestRun {
     pub id: String,
     pub job_id: Option<String>,
-    /// Every session an event of the run names, and the run's own.
     pub session_ids: Vec<String>,
-    /// Every turn an event of the run names.
     pub turn_ids: Vec<String>,
     pub event_rows: u64,
     pub max_rowid: Option<i64>,
@@ -274,32 +174,19 @@ pub struct ColumnDecl {
     pub decl_type: String,
 }
 
-/// One candidate table's place in the pack.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectionEntry {
     pub table: String,
     pub packed: bool,
     pub reason: String,
-    /// For a packed section: its row count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u64>,
-    /// For a packed section: the sha256 of its frames' raw JSONL, concatenated
-    /// in index order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// For a packed section: its columns, in row order, with declared types.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<ColumnDecl>>,
 }
 
-/// What reconstruction made of the events a pack froze, beyond plain success.
-///
-/// A restored row and a stored row need no count: they are the content. These
-/// are the rows that are not, or not provably: `degraded` and `undecodable`
-/// rows carry their stored form in the pack (see
-/// [`encode::finish_event_object`]), `unverified` rows carry a complete render
-/// that matches no recorded sha, and `restored_legacy` rows verified only under
-/// an older read composition.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconstructionTally {
     pub degraded: u64,
@@ -309,7 +196,6 @@ pub struct ReconstructionTally {
 }
 
 impl ReconstructionTally {
-    /// Count one event's outcome.
     pub fn record(&mut self, outcome: Reconstruction) {
         match outcome {
             Reconstruction::Degraded => self.degraded += 1,
@@ -320,7 +206,6 @@ impl ReconstructionTally {
         }
     }
 
-    /// Rows the pack keeps in their stored form.
     pub fn unresolved(&self) -> u64 {
         self.degraded + self.undecodable
     }
@@ -333,17 +218,13 @@ impl ReconstructionTally {
     }
 }
 
-/// Everything a pack says about itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub format: u32,
-    /// The newest migration applied to the database the rows came from.
     pub migration_high_water: Option<String>,
     pub scope: Scope,
     pub project_id: Option<String>,
     pub issue_id: Option<String>,
-    /// The execution the scope's jobs belong to. An execution scope's own id;
-    /// a thread range's execution when the thread has one, which it can lack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
     pub jobs: Vec<ManifestJob>,
@@ -352,21 +233,17 @@ pub struct Manifest {
     pub turns: Vec<ManifestTurn>,
     pub sections: Vec<SectionEntry>,
     pub token_rollup: String,
-    /// What reconstruction made of the pack's events. Absent from a pack
-    /// written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconstruction: Option<ReconstructionTally>,
 }
 
 impl Manifest {
-    /// A packed section's entry.
     pub fn section(&self, section: Section) -> Option<&SectionEntry> {
         self.sections
             .iter()
             .find(|entry| entry.packed && entry.table == section.table())
     }
 
-    /// The runs whose events name `session_id`, in pack order.
     pub fn runs_of_session<'a>(
         &'a self,
         session_id: &'a str,
@@ -376,7 +253,6 @@ impl Manifest {
             .filter(move |run| run.session_ids.iter().any(|id| id == session_id))
     }
 
-    /// The runs whose events name `turn_id`, in pack order.
     pub fn runs_of_turn<'a>(&'a self, turn_id: &'a str) -> impl Iterator<Item = &'a ManifestRun> {
         self.runs
             .iter()
@@ -384,7 +260,6 @@ impl Manifest {
     }
 }
 
-/// Why a pack could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PackError {
     #[error("history pack truncated")]
@@ -395,7 +270,6 @@ pub enum PackError {
     UnsupportedFormat(u32),
     #[error("history pack corrupt: {0}")]
     Corrupt(String),
-    /// The archive the pack lives in is not there.
     #[error("archive offline: {}", path.display())]
     Offline { path: PathBuf },
 }
@@ -413,12 +287,10 @@ fn corrupt(what: impl std::fmt::Display) -> PackError {
     PackError::Corrupt(what.to_string())
 }
 
-/// One opened pack.
 pub struct HistoryPack {
     bytes: Vec<u8>,
     manifest: Manifest,
     index: Vec<IndexEntry>,
-    /// `(section, key)` -> positions in `index`, in index order.
     frames_of: HashMap<(Section, String), Vec<usize>>,
 }
 
@@ -433,8 +305,6 @@ impl std::fmt::Debug for HistoryPack {
 }
 
 impl HistoryPack {
-    /// Validate the magic, the footer, the manifest and the index. Frames are
-    /// decompressed only when read; [`Self::verify`] reads them all.
     pub fn open(bytes: Vec<u8>) -> Result<HistoryPack, PackError> {
         if bytes.len() < MAGIC.len() + FOOTER_LEN {
             return Err(PackError::Truncated);
@@ -489,7 +359,6 @@ impl HistoryPack {
         &self.index
     }
 
-    /// The pack's size in bytes.
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -498,7 +367,6 @@ impl HistoryPack {
         self.bytes.is_empty()
     }
 
-    /// The raw JSONL of one frame.
     fn frame_raw(&self, entry: &IndexEntry) -> Result<Vec<u8>, PackError> {
         let slice = frame_slice(
             &self.bytes,
@@ -519,8 +387,6 @@ impl HistoryPack {
         Ok(raw)
     }
 
-    /// Every row of `section` under `key`, in pack order, decompressing one
-    /// frame at a time.
     pub fn rows<'a>(
         &'a self,
         section: Section,
@@ -541,11 +407,9 @@ impl HistoryPack {
         })
     }
 
-    /// [`Self::rows`], skipping every frame whose rows all sit at or below
-    /// `after_rowid`: a frame ends before the next one's `first_rowid`, so it
-    /// can be skipped without inflating it. Rows at or below `after_rowid` in
-    /// the first frame kept are the caller's to drop. Only meaningful for a
-    /// section in rowid order within a key.
+    // WHY: a frame is skipped on the next frame's first_rowid, which is sound only
+    // for a section in rowid order within a key: not event_vibes,
+    // event_read_tokens or turn_embeddings.
     pub fn rows_after<'a>(
         &'a self,
         section: Section,
@@ -577,16 +441,12 @@ impl HistoryPack {
         })
     }
 
-    /// One run's events, decoded, in rowid order.
     pub fn run_events(&self, run_id: &str) -> Result<Vec<HistoryRow>, PackError> {
         self.rows(Section::Events, run_id)
             .map(|row| decode_event_row(&row?))
             .collect()
     }
 
-    /// Check every packed section against the manifest: each frame inflates to
-    /// the length and row count its index entry states, and each section's row
-    /// count and raw sha256 match.
     pub fn verify(&self) -> Result<(), PackError> {
         let mut seen: BTreeMap<Section, (u64, Sha256)> = BTreeMap::new();
         for entry in &self.index {
@@ -633,7 +493,6 @@ impl HistoryPack {
     }
 }
 
-/// The bytes `[offset, offset + len)`, which must end at or before `end`.
 fn frame_slice(bytes: &[u8], offset: u64, len: u64, end: u64) -> Result<&[u8], PackError> {
     let stop = offset.checked_add(len).ok_or(PackError::Truncated)?;
     if (offset as usize) < MAGIC.len() || stop > end || stop > bytes.len() as u64 {
@@ -660,12 +519,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// An `events` section row back as the [`HistoryRow`] it was written from.
-///
-/// The row was reconstructed at pack time, so this does no reconstruction: the
-/// event's archival columns are as stored, `data` is what reconstruction made
-/// of it, and `data_blob` is null unless the row was unresolved, in which case
-/// it is the stored blob again, exactly as a hot read leaves it.
 pub fn decode_event_row(object: &Map<String, Json>) -> Result<HistoryRow, PackError> {
     let text = |name: &str| -> Result<String, PackError> {
         object

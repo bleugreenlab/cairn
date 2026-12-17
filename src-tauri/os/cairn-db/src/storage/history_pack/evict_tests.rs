@@ -28,7 +28,6 @@ async fn hot_rows(db: &LocalDb) -> [i64; 4] {
     ]
 }
 
-/// Every run's whole transcript, as the read seam answers it.
 async fn transcript(db: &LocalDb) -> Vec<String> {
     let mut reader = HistoryReader::new(db);
     let mut rows = Vec::new();
@@ -77,14 +76,12 @@ async fn a_proven_execution_leaves_the_database_and_reads_the_same_from_its_pack
     );
     assert!(passed(&tallies).is_empty(), "{tallies:?}");
 
-    // Tool invocations stay: time composition reads their spans.
     assert_eq!(hot_rows(&db).await, [0, 0, 0, 1]);
     assert_eq!(
         transcript(&db).await,
         before,
         "every read answers from the pack"
     );
-    // Kept: semantic search's vectors, and the catalog's run metadata.
     assert_eq!(count(&db, "SELECT COUNT(*) FROM turn_embeddings").await, 1);
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM history_tier WHERE evicted_at IS NOT NULL AND hot_drained_at IS NOT NULL").await,
@@ -100,7 +97,6 @@ async fn a_proven_execution_leaves_the_database_and_reads_the_same_from_its_pack
         .unwrap(),
         vec![("run-1".to_string(), 6, 13), ("run-2".to_string(), 2, 20)]
     );
-    // An archived event keeps its search document: no delete is queued.
     assert_eq!(
         count(
             &db,
@@ -210,8 +206,6 @@ async fn a_reopened_issue_a_live_run_or_a_held_pack_keeps_the_scope_hot() {
             "UPDATE runs SET status = 'live' WHERE id = 'run-2'",
             "still open",
         ),
-        // The durable-wait readers (`result_already_delivered`,
-        // `stuck_resolutions`) read a wait's run hot, and only for these states.
         (
             "pending-wait",
             "INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id,
@@ -248,9 +242,6 @@ async fn a_reopened_issue_a_live_run_or_a_held_pack_keeps_the_scope_hot() {
     }
 }
 
-/// The window the storage budget narrows is what decides: an execution
-/// resolved ten days ago stays under the configured month, and leaves under
-/// pressure's week.
 #[tokio::test]
 async fn a_narrowed_window_archives_sooner() {
     let (_temp, db) = packed_and_resolved("window").await;
@@ -261,20 +252,16 @@ async fn a_narrowed_window_archives_sooner() {
     assert_eq!(hot_rows(&db).await, [0, 0, 0, 1]);
 }
 
-/// A pass that ends mid-scope leaves it evicted and undrained; the next pass
-/// finds it first and finishes it, whatever the window says by then.
 #[tokio::test]
 async fn an_evicted_scope_left_mid_drain_is_finished_by_a_later_pass() {
     let (_temp, db) = packed_and_resolved("resume").await;
     let mut walk = PackedWalk::default();
     let cutoff = ARCHIVE_NOW - 30 * DAY;
-    // Prove and mark.
     while !page(&db, ARCHIVE_NOW, cutoff, &mut walk)
         .await
         .unwrap()
         .done
     {}
-    // Past the grace: one drain page, then stop as a spent budget would.
     let later = ARCHIVE_NOW + DRAIN_GRACE_SECS + 1;
     let mut walk = PackedWalk::default();
     let mut deleted = 0;
@@ -282,8 +269,6 @@ async fn an_evicted_scope_left_mid_drain_is_finished_by_a_later_pass() {
         deleted = page(&db, later, cutoff, &mut walk).await.unwrap().rows;
     }
     assert!(hot_rows(&db).await[0] < 8);
-    // A narrower window would exclude nothing here, but a wider one must not
-    // strand the evicted scope either.
     let mut walk = PackedWalk::default();
     while !page(&db, later, i64::MIN, &mut walk).await.unwrap().done {}
     assert_eq!(hot_rows(&db).await, [0, 0, 0, 1]);

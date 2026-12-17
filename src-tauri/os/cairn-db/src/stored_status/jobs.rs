@@ -1,50 +1,13 @@
-//! Per-job stored facts on the `jobs` row, and the run queue's reading of
-//! them.
-//!
-//! | column | value | written by |
-//! |---|---|---|
-//! | `head_turn` | what the current turn is doing ([`HeadTurn`]); the sidebar's running state | every turn-state, turn `run_id`/`end_reason` and `current_turn_id` writer |
-//! | `activity_at` | when `head_turn` last changed | [`set_head_turn`] |
-//! | `turn_end_attempt_state` | the state of the attempt `turn_end_check_attempt_id` names | every attempt-state and pointer writer |
-//! | `open_cairn_waits` | waits resolving, or pending on anything but a person | every `agent_waits` state, kind and row writer |
-//! | `hold_standing` | the job's active hold: queue, timer, other, or none | every active-hold writer |
-//! | `open_check_requests` | unsettled check requests the job filed | check request accept and settle |
-//!
-//! The run queue's activity is [`QUEUE_ACTIVITY_SQL`], a `CASE` over those
-//! columns and `status`/`current_turn_id` of the same row: a job's turn,
-//! waits and timed hold count only while it is open (pending or running);
-//! its turn-end attempt, check requests and a queue hold count whatever its
-//! status, since a handed-off node's checks still wake it and a queue hold is
-//! work the queue owes. `idx_jobs_queue_activity` is a partial index on
-//! [`QUEUE_LISTED_SQL`], so the queue reads only active and wanting jobs, and
-//! a status or pointer change re-evaluates the row with no setter of its own.
-//!
-//! Counts are deltas with no reconciler. Each writer derives its delta from
-//! the rows its own statement changed (a compare-and-set's row count, its own
-//! row read in the same transaction, or `RETURNING`), so a repeated settle or
-//! a cancel after resolution changes nothing. A cascade delete is a writer
-//! too: waits and holds cascade from runs, sessions and turns, and check
-//! requests from observations. Production deletes those parents only with
-//! their job (whose counts go with its row); the `source_structure` scan
-//! fails on any other such delete. The columns' `CHECK (>= 0)` turns a
-//! miscounted decrement into a failed write rather than a silent drift.
-
 use crate::storage::{DbResult, TrackedConnection};
 use crate::turso::params;
 
 use super::StatusWritten;
 
-/// What a run-queue entry is doing. Position alone decides seats; this decides
-/// what the queue does about an entry's seat or its lack of one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Activity {
-    /// Agent work is in flight: a turn running or due, or a wait on something
-    /// Cairn is doing now. Below the line, it is displaced.
     Active,
-    /// Work is due and the queue holds it: above the line, it is resumed.
     Wanting,
-    /// Nothing it waits on is moving: nothing to resume or displace.
     Dormant,
 }
 
@@ -73,7 +36,6 @@ impl Activity {
         }
     }
 
-    /// The greater of two: active over wanting over dormant.
     pub fn max(self, other: Self) -> Self {
         if other.rank() > self.rank() {
             other
@@ -93,28 +55,21 @@ macro_rules! queue_active_sql {
     };
 }
 
-/// A job row the run queue counts as active.
 pub const QUEUE_ACTIVE_SQL: &str = queue_active_sql!();
 
-/// A job row the run queue counts as active or wanting: the predicate of
-/// `idx_jobs_queue_activity`, verbatim.
+// WHY: the predicate of idx_jobs_queue_activity, verbatim: Turso substitutes a
+// partial index only when the query's terms imply it.
 pub const QUEUE_LISTED_SQL: &str =
     concat!("(", queue_active_sql!(), " OR hold_standing = 'queue')");
 
-/// A job row's run-queue activity.
 pub const QUEUE_ACTIVITY_SQL: &str = concat!(
     "CASE WHEN ",
     queue_active_sql!(),
     " THEN 'active' WHEN hold_standing = 'queue' THEN 'wanting' ELSE 'dormant' END"
 );
 
-/// The `agent_waits` kinds a person answers: an operator request, and a resume
-/// gate's parked `write` waiting on its gate owner. A pending wait of any other
-/// kind is on something Cairn is doing (check lanes or requests, a run batch, a
-/// terminal, a tool call, a `waitFor` duration), which its resolver ends.
 pub const PERSON_WAIT_KINDS: &[&str] = &["operator_request", "artifact_gate"];
 
-/// Turn-end attempt states in which its checks are still running.
 pub const TURN_END_ATTEMPT_ACTIVE_STATES: &[&str] = &[
     "requested",
     "claimed",
@@ -130,40 +85,27 @@ macro_rules! sidebar_live_sql {
     };
 }
 
-/// A job row the sidebar reads: awaiting the operator, running, or with
-/// turn-end checks in flight. The predicate of `idx_jobs_sidebar_live`,
-/// verbatim; columns unqualified, so a read binds `jobs` without an alias.
+// WHY: the predicate of idx_jobs_sidebar_live, verbatim, with unqualified
+// columns, so a read binds `jobs` without an alias.
 pub const SIDEBAR_LIVE_SQL: &str = sidebar_live_sql!();
 
-/// A job row's sidebar activity, awaiting input over running over idle, as
-/// a rank (2, 1, 0) so a thread or issue rolls its jobs up with `MAX`. The
-/// one place the precedence is written.
 pub const SIDEBAR_ACTIVITY_RANK_SQL: &str =
     "CASE WHEN open_questions > 0 OR open_permissions > 0 THEN 2 \
      WHEN head_turn IN ('running', 'resume_owed') THEN 1 ELSE 0 END";
 
-/// Whether a job row's turn-end checks are in flight, as 1 or 0.
 pub const SIDEBAR_CHECKS_RUNNING_SQL: &str = "CASE WHEN turn_end_attempt_state IN \
      ('requested', 'claimed', 'runtime_started', 'deferred', 'submitted') THEN 1 ELSE 0 END";
 
-/// Check request states before settlement.
 pub const CHECK_REQUEST_OPEN_STATES: &[&str] = &["accepted", "queued", "granted", "running"];
 
-/// What a job's current turn is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadTurn {
-    /// Pending or running.
     Running,
-    /// A claimed `dependency_unblock` marker whose resume has not launched
-    /// (no run, no `end_reason`): the parent's resume is owed.
     ResumeOwed,
-    /// Anything else, or no current turn.
     Idle,
 }
 
 impl HeadTurn {
-    /// A turn in `state`, by its state alone: for writers that know no
-    /// marker can be involved.
     pub fn of_state(state: &str) -> Self {
         if matches!(state, "pending" | "running") {
             Self::Running
@@ -172,7 +114,6 @@ impl HeadTurn {
         }
     }
 
-    /// A turn with these columns.
     pub fn of(
         state: &str,
         start_reason: &str,
@@ -201,7 +142,6 @@ impl HeadTurn {
     }
 }
 
-/// Whether a wait in `state` of `kind` counts in `open_cairn_waits`.
 pub fn wait_counts(state: &str, kind: Option<&str>) -> bool {
     match state {
         "resolving" => true,
@@ -210,8 +150,6 @@ pub fn wait_counts(state: &str, kind: Option<&str>) -> bool {
     }
 }
 
-/// `open_cairn_waits`'s change when one wait moves from `before` to `after`,
-/// each `(state, kind)`, or `None` for no row.
 pub fn wait_delta(
     before: Option<(&str, Option<&str>)>,
     after: Option<(&str, Option<&str>)>,
@@ -222,21 +160,15 @@ pub fn wait_delta(
     counted(after) - counted(before)
 }
 
-/// The standing of a job's active hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldStanding {
-    /// No active hold.
     None,
-    /// The run queue owes the work.
     Queue,
-    /// A known reset and no gate: a timer Cairn is running.
     Timer,
-    /// Any other active hold: no known reset, or a gate on it.
     Other,
 }
 
 impl HoldStanding {
-    /// The standing of an active hold with these columns.
     pub fn of_active(
         boundary_source: &str,
         retry_not_before: Option<i64>,
@@ -261,29 +193,22 @@ impl HoldStanding {
     }
 }
 
-/// Which sidebar rollups a job column feeds: the thread row of a job under a
-/// thread, the issue row of a job under an issue.
 #[derive(Clone, Copy)]
 struct Feeds {
     thread_status: bool,
     issue_status: bool,
 }
 
-/// `head_turn` is both rollups' activity.
 const HEAD_TURN_FEEDS: Feeds = Feeds {
     thread_status: true,
     issue_status: true,
 };
 
-/// `turn_end_attempt_state` is the issue row's checks glyph only.
 const TURN_END_ATTEMPT_FEEDS: Feeds = Feeds {
     thread_status: false,
     issue_status: true,
 };
 
-/// Run a compare-and-set `UPDATE jobs ... RETURNING project_id, thread_id,
-/// issue_id`, and announce on commit the rollups `feeds` names for every job
-/// it changed. A job that changed nothing announces nothing.
 async fn update_announcing(
     conn: &TrackedConnection,
     sql: &str,
@@ -298,7 +223,6 @@ async fn update_announcing(
     }
     drop(rows);
     for (project_id, thread_id, issue_id) in &moved {
-        // A job with no project has no sidebar row to announce.
         let Some(project_id) = project_id else {
             continue;
         };
@@ -314,8 +238,6 @@ async fn update_announcing(
     })
 }
 
-/// Set `job_id`'s `head_turn` after the caller moved its pointer or changed
-/// its current turn, stamping `activity_at` when it changes.
 pub async fn set_head_turn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -332,9 +254,6 @@ pub async fn set_head_turn(
     .await
 }
 
-/// [`set_head_turn`] for the job whose current turn is `turn_id`, if any: for
-/// a writer that changed one turn and does not know whether it is its job's
-/// head. A turn that is no job's head changes nothing.
 pub async fn set_head_turn_at(
     conn: &TrackedConnection,
     turn_id: &str,
@@ -352,9 +271,6 @@ pub async fn set_head_turn_at(
     .await
 }
 
-/// Record that `job_id` has no pending or running turn left, for a writer
-/// that just ended every one of them: a running head becomes idle, and any
-/// other head (an owed resume, an idle one) is left as it is.
 pub async fn set_no_turn_running(
     conn: &TrackedConnection,
     job_id: &str,
@@ -371,8 +287,6 @@ pub async fn set_no_turn_running(
     .await
 }
 
-/// Set `job_id`'s `turn_end_attempt_state`: the state of the attempt its
-/// pointer now names, after the caller moved the pointer.
 pub async fn set_turn_end_attempt_state(
     conn: &TrackedConnection,
     job_id: &str,
@@ -389,9 +303,6 @@ pub async fn set_turn_end_attempt_state(
     .await
 }
 
-/// [`set_turn_end_attempt_state`] for a writer that moved `attempt_id` to
-/// `state` without moving the pointer: it changes the job only while the
-/// pointer names that attempt.
 pub async fn set_turn_end_attempt_state_if_pointed(
     conn: &TrackedConnection,
     job_id: &str,
@@ -410,7 +321,6 @@ pub async fn set_turn_end_attempt_state_if_pointed(
     .await
 }
 
-/// Add `delta` to `job_id`'s `open_cairn_waits`.
 pub async fn add_open_cairn_waits(
     conn: &TrackedConnection,
     job_id: &str,
@@ -428,7 +338,6 @@ pub async fn add_open_cairn_waits(
     Ok(StatusWritten::from_rows(rows))
 }
 
-/// Set `job_id`'s `hold_standing`.
 pub async fn set_hold_standing(
     conn: &TrackedConnection,
     job_id: &str,
@@ -443,9 +352,6 @@ pub async fn set_hold_standing(
     Ok(StatusWritten::from_rows(rows))
 }
 
-/// Add `delta` to `job_id`'s `open_check_requests`. A requester this database
-/// does not hold changes nothing: the queue has only ever counted a request
-/// beside its requester.
 pub async fn add_open_check_requests(
     conn: &TrackedConnection,
     job_id: &str,
@@ -463,10 +369,8 @@ pub async fn add_open_check_requests(
     Ok(StatusWritten::from_rows(rows))
 }
 
-/// Every execution in this database some job is not dormant in, with the
-/// greatest activity among its jobs. Reads listed jobs through the activity
-/// index, and active hold rows to distinguish ungated supply rechecks from
-/// operator-gated holds that share the same stored standing.
+// WHY: `hold_standing = 'other'` covers both ungated supply rechecks and
+// operator-gated holds, so the hold rows tell them apart.
 pub async fn non_dormant_executions(
     conn: &TrackedConnection,
 ) -> DbResult<std::collections::HashMap<String, Activity>> {
@@ -500,10 +404,6 @@ pub async fn non_dormant_executions(
     Ok(out)
 }
 
-/// Give rows a test seeded with raw inserts their stored facts, by replaying
-/// the migration's own backfill over the whole database. Fixtures only: a raw
-/// insert is not a writer, and no production path derives a fact from its
-/// source rows.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn seed_from_sources_for_test(db: &crate::storage::LocalDb) -> DbResult<()> {
     let migration = crate::storage::TURSO_MIGRATIONS
