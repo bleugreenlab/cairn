@@ -3728,7 +3728,7 @@ fn pool_the_run(orch: &Orchestrator) -> Arc<Mutex<Vec<serde_json::Value>>> {
         crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
     std::mem::forget(stream);
     let (attachment, notifications) = server
-        .attach(
+        .attach_for_test(
             "native-thread",
             crate::backends::codex::pool::AttachmentKind::Session,
             Some("run"),

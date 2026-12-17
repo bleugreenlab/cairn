@@ -1082,6 +1082,14 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
             )?;
             continue;
         };
+        let (mut lease, mut snapshot) = (lease, snapshot);
+        // A launch admitted onto a shared server takes its slot here, inside
+        // the pass, and its claim names that server before the next lease is
+        // decided: one joining a running server adds no process, and only
+        // one that starts a new shard is charged one.
+        let Some(slot) = pin_shared_slot(orch, &mut lease, &mut snapshot)? else {
+            continue;
+        };
         let request_id = lease.request_id.clone();
         let run_id = snapshot.run_id.clone();
         let warms = spawn_window.is_some() && lease.resource_claim.spawns_dedicated_process();
@@ -1090,11 +1098,143 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
                 .begin_warming(&run_id, lane, &request_id, lease.urgent);
         }
         drop(ramp_admission);
-        spawn_leased_start(orch, lane, lease, snapshot, warms);
+        spawn_leased_start(orch, lane, lease, snapshot, warms, slot);
         // Continue until the capacity-aware repository declines another lease.
         // The start just spawned is charged to this lease through its
         // `leased`/`starting` row, so the next lease decides against it.
     }
+}
+
+/// Take the slot a leased launch admitted onto a shared server starts on, and
+/// pin its claim (row and prepared launch) to that server. `Some(None)` for a
+/// launch that is not pooled or is already pinned; `None` when the lease was
+/// replaced before the pin held, so the pass moves on and the slot goes back.
+fn pin_shared_slot(
+    orch: &Orchestrator,
+    lease: &mut crate::storage::AdmissionRequest,
+    snapshot: &mut crate::storage::PreparedOrdinaryLaunch,
+) -> Result<Option<Option<crate::backends::codex::pool::SlotTicket>>, String> {
+    let Some(key) = lease.resource_claim.server_instance_key.clone() else {
+        return Ok(Some(None));
+    };
+    if crate::backends::codex::pool::split_concrete_key(&key)
+        .1
+        .is_some()
+    {
+        return Ok(Some(None));
+    }
+    let slot = orch.codex_pool.reserve_slot(&key);
+    let concrete = slot.concrete_key();
+    let pinned = run_db({
+        let db = orch.db.local.clone();
+        let request_id = lease.request_id.clone();
+        let generation = lease.lease_generation;
+        let concrete = concrete.clone();
+        async move {
+            crate::storage::pin_leased_claim(&db, &request_id, generation, &concrete)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    })?;
+    if !pinned {
+        log::info!(
+            "ordinary admission {} was replaced before its shared-server slot was pinned",
+            lease.request_id
+        );
+        return Ok(None);
+    }
+    lease.resource_claim.server_instance_key = Some(concrete.clone());
+    snapshot.runtime_capability.claim.server_instance_key = Some(concrete);
+    Ok(Some(Some(slot)))
+}
+
+/// Whether a leased launch would now start somewhere other than where it was
+/// admitted: pooled against dedicated, another pool key (account, release,
+/// home or attachment), or a slot on a server that is gone or retiring. A
+/// pooled claim that reached its start without a slot counts as changed too.
+fn admission_drifted(
+    lease: &crate::storage::AdmissionRequest,
+    slot: Option<&crate::backends::codex::pool::SlotTicket>,
+    now: &crate::backends::OrdinaryPlacement,
+) -> bool {
+    let admitted = lease
+        .resource_claim
+        .server_instance_key
+        .as_deref()
+        .map(|key| crate::backends::codex::pool::split_concrete_key(key).0);
+    if admitted != now.server_instance_key.as_deref() {
+        return true;
+    }
+    match (admitted, slot) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(_), Some(slot)) => slot.is_stale(),
+    }
+}
+
+/// Send a leased launch back to the queue in its place, re-admitted to
+/// `placement`: `Ok(false)`, nothing started and nothing failed.
+fn readmit(
+    orch: &Orchestrator,
+    lease: &crate::storage::AdmissionRequest,
+    admitted: &crate::storage::PreparedRuntimeCapability,
+    backend_name: &str,
+    placement: crate::backends::OrdinaryPlacement,
+    launch_guard: std::sync::MutexGuard<'_, ()>,
+) -> Result<bool, String> {
+    let backend = crate::backends::backend_for_name(Some(backend_name));
+    let capability = backend.runtime_launch_capability(&crate::backends::RuntimeLaunch {
+        is_ephemeral_call: false,
+        server_instance_key: placement.server_instance_key.clone(),
+    })?;
+    let mut capability: crate::storage::PreparedRuntimeCapability = serde_json::from_value(
+        serde_json::to_value(&capability)
+            .map_err(|error| format!("serialize ordinary runtime capability: {error}"))?,
+    )
+    .map_err(|error| format!("convert ordinary runtime capability: {error}"))?;
+    capability.provider = admitted.provider.clone();
+    let route = if placement.server_instance_key.is_some() {
+        "pooled"
+    } else {
+        "dedicated"
+    };
+    let readmitted = run_db({
+        let db = orch.db.local.clone();
+        let request_id = lease.request_id.clone();
+        let generation = lease.lease_generation;
+        let requires_network = lease.resource_claim.requires_network;
+        let reason = placement.pool_ineligible_reason;
+        async move {
+            crate::storage::readmit_ordinary_launch(
+                &db,
+                &request_id,
+                generation,
+                &capability,
+                requires_network,
+                route,
+                reason,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    })?;
+    drop(launch_guard);
+    if !readmitted {
+        return Err(format!(
+            "ordinary admission {} lease was replaced before its re-admission",
+            lease.request_id
+        ));
+    }
+    log::info!(
+        "ordinary admission {} re-admitted before its start: it now runs {route}{}",
+        lease.request_id,
+        placement
+            .pool_ineligible_reason
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default()
+    );
+    Ok(false)
 }
 
 /// `leased` or `starting` rows on the private `lane`: starts in flight there.
@@ -1124,6 +1264,7 @@ fn spawn_leased_start(
     lease: crate::storage::AdmissionRequest,
     snapshot: crate::storage::PreparedOrdinaryLaunch,
     warms: bool,
+    slot: Option<crate::backends::codex::pool::SlotTicket>,
 ) {
     let in_flight = orch.private_lanes.start_in_flight();
     let starter = orch.clone();
@@ -1132,7 +1273,7 @@ fn spawn_leased_start(
         let orch = starter;
         let request_id = lease.request_id.clone();
         let run_id = snapshot.run_id.clone();
-        let started = start_leased(&orch, OrdinaryLease::Private(lease), snapshot);
+        let started = start_leased_on(&orch, OrdinaryLease::Private(lease), snapshot, slot);
         if warms {
             super::private_lane::settle_warming_start(&orch, &run_id, &started);
         }
@@ -1150,10 +1291,33 @@ fn spawn_leased_start(
     });
 }
 
+/// [`start_leased_on`] for a test outside this module.
+#[cfg(test)]
+pub(crate) fn start_leased_for_test(
+    orch: &Orchestrator,
+    lease: crate::storage::AdmissionRequest,
+    snapshot: crate::storage::PreparedOrdinaryLaunch,
+    slot: Option<crate::backends::codex::pool::SlotTicket>,
+) -> Result<bool, String> {
+    start_leased_on(orch, OrdinaryLease::Private(lease), snapshot, slot)
+}
+
+#[cfg(test)]
 fn start_leased(
     orch: &Orchestrator,
     lease: OrdinaryLease,
     snapshot: crate::storage::PreparedOrdinaryLaunch,
+) -> Result<bool, String> {
+    start_leased_on(orch, lease, snapshot, None)
+}
+
+/// [`start_leased`], with the shared-server slot the lease's pass pinned it
+/// to, if any.
+fn start_leased_on(
+    orch: &Orchestrator,
+    lease: OrdinaryLease,
+    snapshot: crate::storage::PreparedOrdinaryLaunch,
+    slot: Option<crate::backends::codex::pool::SlotTicket>,
 ) -> Result<bool, String> {
     let run_id = snapshot.run_id.clone();
     let session_id = snapshot.session_id.clone();
@@ -1165,7 +1329,14 @@ fn start_leased(
     let mut registration = None;
     let mut delivery = TurnDelivery::Unknown;
     orch.start_attempts.open(&run_id);
-    let result = start_leased_inner(orch, &lease, snapshot, &mut registration, &mut delivery);
+    let result = start_leased_inner(
+        orch,
+        &lease,
+        snapshot,
+        slot,
+        &mut registration,
+        &mut delivery,
+    );
     let attempt = orch.start_attempts.take(&run_id);
     if let Err(error) = &result {
         let launch_lock = orch.job_launch_lock(&job_id);
@@ -1457,6 +1628,7 @@ fn start_leased_inner(
     orch: &Orchestrator,
     lease: &OrdinaryLease,
     snapshot: crate::storage::PreparedOrdinaryLaunch,
+    slot: Option<crate::backends::codex::pool::SlotTicket>,
     registration: &mut Option<crate::agent_process::process::ProcessIdentity>,
     delivery: &mut TurnDelivery,
 ) -> Result<bool, String> {
@@ -1594,27 +1766,6 @@ fn start_leased_inner(
             return Ok(false);
         }
     }
-    // The claim itself, while the queue's admission of the launch stands: a
-    // park, lost seat or revoked grant that landed since the checks above
-    // returns the row to `queued` with nothing claimed.
-    let claim = || transition(orch, lease, "leased", "starting");
-    let claimed = if snapshot.origin.is_urgent() || snapshot.execution_id.is_empty() {
-        Some(claim()?)
-    } else {
-        crate::execution::queue::claim_under_queue(
-            orch,
-            &snapshot.execution_id,
-            &snapshot.job_id,
-            &snapshot.turn_id,
-            snapshot.provider_account_id.as_deref(),
-            claim,
-        )?
-    };
-    if claimed.is_none() {
-        transition(orch, lease, "leased", "queued")?;
-        drop(launch_guard);
-        return Ok(false);
-    }
     let prompt = snapshot.prompt.clone();
     let session_start = session_start_of(snapshot.session_start);
     let agent_config: Option<AgentConfig> = serde_json::from_value(snapshot.agent_config)
@@ -1706,6 +1857,47 @@ fn start_leased_inner(
         });
         apply_prepared_identity_metadata(identity, metadata);
     }
+    // The last check before anything is claimed or spawned: where the launch
+    // would start now, decided from the identity it resolved to, must be
+    // exactly what it was admitted to, on a server that still takes it. Any
+    // difference sends it back to the queue in its place, re-admitted as it
+    // now stands; nothing starts outside what admission reserved.
+    if let Some(placement) = crate::backends::backend_for_name(Some(&backend_name))
+        .ordinary_placement(orch, identity_override.as_ref())
+    {
+        if admission_drifted(private, slot.as_ref(), &placement) {
+            drop(slot);
+            return readmit(
+                orch,
+                private,
+                &snapshot.runtime_capability,
+                &backend_name,
+                placement,
+                launch_guard,
+            );
+        }
+    }
+    // The claim itself, while the queue's admission of the launch stands: a
+    // park, lost seat or revoked grant that landed since the checks above
+    // returns the row to `queued` with nothing claimed.
+    let claim = || transition(orch, lease, "leased", "starting");
+    let claimed = if snapshot.origin.is_urgent() || snapshot.execution_id.is_empty() {
+        Some(claim()?)
+    } else {
+        crate::execution::queue::claim_under_queue(
+            orch,
+            &snapshot.execution_id,
+            &snapshot.job_id,
+            &snapshot.turn_id,
+            snapshot.provider_account_id.as_deref(),
+            claim,
+        )?
+    };
+    if claimed.is_none() {
+        transition(orch, lease, "leased", "queued")?;
+        drop(launch_guard);
+        return Ok(false);
+    }
     let admission_claim = crate::agent_process::process::ProcessAdmissionClaim {
         request_id: lease.request_id().to_string(),
         workspace_key: lease.workspace_key(),
@@ -1732,6 +1924,9 @@ fn start_leased_inner(
             still_current: Some(snapshot.run_id.clone()),
         });
     let claim = orch.claim_job_launch(&snapshot.job_id, &snapshot.run_id);
+    // The backend takes the slot for the thread it opens; whatever it leaves
+    // is given back when this guard drops, on every exit.
+    let _admitted_slot = slot.map(|slot| orch.codex_pool.admit(&snapshot.run_id, slot));
     let result = start_ordinary_session(
         orch,
         &snapshot.run_id,
@@ -2229,6 +2424,91 @@ fn finish(
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
+}
+
+#[cfg(test)]
+mod drift_tests {
+    use super::admission_drifted;
+    use crate::backends::OrdinaryPlacement;
+
+    fn leased(key: Option<&str>) -> crate::storage::AdmissionRequest {
+        crate::storage::AdmissionRequest {
+            request_id: "r".into(),
+            workspace_key: "w".into(),
+            resource_lane: "codex-session-process".into(),
+            launch_key: "ordinary:run".into(),
+            resource_claim: crate::storage::RuntimeResourceClaim {
+                resident_process_units: 1,
+                server_instance_key: key.map(str::to_string),
+                logical_stream_units: 1,
+                estimated_memory_bytes: None,
+                requires_network: false,
+            },
+            urgent: false,
+            enqueue_seq: 1,
+            state: "leased".into(),
+            lease_owner: None,
+            lease_generation: 1,
+            lease_expires_at: None,
+            failure_detail: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn now(key: Option<&str>) -> OrdinaryPlacement {
+        OrdinaryPlacement {
+            server_instance_key: key.map(str::to_string),
+            pool_ineligible_reason: key.is_none().then_some("no_lineage_socket"),
+        }
+    }
+
+    /// A start goes ahead only on exactly what was admitted: the same class,
+    /// the whole pool key (release included), and for a pooled launch a slot
+    /// on a live server. Every other combination is a drift.
+    #[test]
+    fn only_exactly_what_was_admitted_starts() {
+        let pool = std::sync::Arc::new(crate::backends::codex::pool::CodexAppServerPool::default());
+        let slot = pool.reserve_slot(&"codex:a@codex-2".to_string());
+        let pinned = slot.concrete_key();
+        assert!(!admission_drifted(&leased(None), None, &now(None)));
+        assert!(!admission_drifted(
+            &leased(Some(&pinned)),
+            Some(&slot),
+            &now(Some("codex:a@codex-2"))
+        ));
+        // The release changed while it waited.
+        assert!(admission_drifted(
+            &leased(Some(&pinned)),
+            Some(&slot),
+            &now(Some("codex:a@codex-3"))
+        ));
+        // Pooling became impossible, or possible.
+        assert!(admission_drifted(
+            &leased(Some(&pinned)),
+            Some(&slot),
+            &now(None)
+        ));
+        assert!(admission_drifted(
+            &leased(None),
+            None,
+            &now(Some("codex:a@codex-2"))
+        ));
+        // Admitted pooled, but the start holds no slot.
+        assert!(admission_drifted(
+            &leased(Some(&pinned)),
+            None,
+            &now(Some("codex:a@codex-2"))
+        ));
+        // The slot's server left lookup.
+        pool.retire_versions_except("3");
+        drop(pool);
+        assert!(admission_drifted(
+            &leased(Some(&pinned)),
+            Some(&slot),
+            &now(Some("codex:a@codex-2"))
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -4276,6 +4556,7 @@ mod tests {
             &orch,
             &super::OrdinaryLease::Private(request),
             reloaded,
+            None,
             &mut registration,
             &mut delivery,
         )

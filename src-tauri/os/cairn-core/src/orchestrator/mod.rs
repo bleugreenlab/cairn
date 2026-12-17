@@ -969,7 +969,9 @@ impl OrchestratorBuilder {
             invoke_authority: Arc::new(std::sync::Mutex::new(Some(
                 crate::operator_requests::InvokeAuthority::new(),
             ))),
-            codex_pool: Arc::new(crate::backends::codex::pool::CodexAppServerPool::default()),
+            codex_pool: Arc::new(crate::backends::codex::pool::CodexAppServerPool::new(
+                self.boot_at,
+            )),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // The sidebar caches rebuild on the runner's own runtime, whatever

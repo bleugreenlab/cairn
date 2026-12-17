@@ -37,12 +37,20 @@
 //! registered (a call session belongs to one run and is never resumed). Calling
 //! it anywhere else would risk signalling a live agent and is not supported.
 //!
+//! ## Shared Codex app-servers
+//!
+//! A shared `codex app-server` carries no session id in its argv. The pool
+//! records each one durably instead (`codex_pool_servers`: pid, the process's
+//! start token, and the machine's boot id), and [`reap_pool_servers`] stops
+//! one a predecessor left running only when its pid AND start token still
+//! match on the same machine boot: a pid reused by any other process is
+//! never signalled.
+//!
 //! ## Known gap
 //!
-//! A Codex backend spawns `codex app-server` with no session id in its argv, so
-//! its processes are not reachable this way and are left to the fence. Closing
-//! that needs a durable process identity the app-server pool does not record.
-//! An Antigravity process carries only Antigravity's own conversation id
+//! A dedicated Codex session's own `codex app-server` has neither a session id
+//! in its argv nor a durable record, so it is left to the fence. An
+//! Antigravity process carries only Antigravity's own conversation id
 //! (`--conversation`), never Cairn's session id, so it is left to the fence
 //! for the same reason.
 
@@ -73,6 +81,85 @@ pub trait ProcessTable: Send + Sync {
     /// was already gone before the first signal (which is dead, but not by our
     /// hand). Only a process observed to disappear after a signal we sent counts.
     fn stop(&self, pid: u32) -> bool;
+
+    /// Whether the process recorded as (`pid`, `start_token`) still runs.
+    /// A table that cannot tell says so, and nothing is signalled on its
+    /// word.
+    fn presence(&self, _pid: u32, _start_token: &str) -> ProcessPresence {
+        ProcessPresence::Unverifiable
+    }
+
+    /// Stop the process recorded as (`pid`, `start_token`), checking that
+    /// identity before each signal, and answer whether it is confirmed gone.
+    fn stop_verified(&self, _pid: u32, _start_token: &str) -> bool {
+        false
+    }
+}
+
+pub use cairn_common::process_identity::ProcessPresence;
+
+/// A shared Codex app-server a predecessor boot recorded, as reconciliation
+/// reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedPoolServer {
+    pub server_id: String,
+    pub pid: Option<u32>,
+    pub start_token: Option<String>,
+    pub boot_id: Option<String>,
+    /// Whether its exit was already confirmed.
+    pub exited: bool,
+}
+
+/// What [`reap_pool_servers`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PoolServerSweep {
+    /// Servers signalled because they were provably still running.
+    pub signalled: Vec<String>,
+    /// Of those, the ones not confirmed gone afterwards: still running as far
+    /// as anyone knows, so still charged, and retried at the next boot.
+    pub unconfirmed: Vec<String>,
+}
+
+/// Stop every recorded shared server that is provably still the process it
+/// was: same machine boot, same pid, same start token. Every other row
+/// (another machine boot, a pid gone or reused, an identity this platform
+/// cannot verify, an exit already confirmed) is settled without a signal.
+/// The caller forgets every row except the unconfirmed ones.
+pub fn reap_pool_servers(
+    table: &dyn ProcessTable,
+    servers: &[RecordedPoolServer],
+    this_boot: Option<&str>,
+) -> PoolServerSweep {
+    let mut sweep = PoolServerSweep::default();
+    for server in servers {
+        if server.exited {
+            continue;
+        }
+        if matches!((server.boot_id.as_deref(), this_boot), (Some(then), Some(now)) if then != now)
+        {
+            continue;
+        }
+        let (Some(pid), Some(token)) = (server.pid, server.start_token.as_deref()) else {
+            continue;
+        };
+        if table.presence(pid, token) != ProcessPresence::Present {
+            continue;
+        }
+        if table.stop_verified(pid, token) {
+            log::info!(
+                "orphan_reap: stopped shared Codex server {} (pid {pid})",
+                server.server_id
+            );
+        } else {
+            log::warn!(
+                "orphan_reap: shared Codex server {} (pid {pid}) could not be confirmed stopped; it stays charged",
+                server.server_id
+            );
+            sweep.unconfirmed.push(server.server_id.clone());
+        }
+        sweep.signalled.push(server.server_id.clone());
+    }
+    sweep
 }
 
 /// The `(pid, session_id)` pairs among `entries` whose command line carries one
@@ -209,6 +296,38 @@ impl ProcessTable for OsProcessTable {
         }
         false
     }
+
+    fn presence(&self, pid: u32, start_token: &str) -> ProcessPresence {
+        cairn_common::process_identity::process_presence(pid, start_token)
+    }
+
+    fn stop_verified(&self, pid: u32, start_token: &str) -> bool {
+        use cairn_common::process_identity::{process_presence, signal_verified, SignalOutcome};
+        let gone_within = |polls: u32, every: std::time::Duration| {
+            (0..polls).any(|_| {
+                std::thread::sleep(every);
+                process_presence(pid, start_token).is_gone()
+            })
+        };
+        for (signal, polls, every) in [
+            (libc::SIGTERM, 10, std::time::Duration::from_millis(100)),
+            (libc::SIGKILL, 10, std::time::Duration::from_millis(50)),
+        ] {
+            match signal_verified(pid, start_token, None, signal) {
+                Ok(SignalOutcome::Delivered { .. }) => {
+                    if gone_within(polls, every) {
+                        return true;
+                    }
+                }
+                Ok(SignalOutcome::Gone | SignalOutcome::Reused) => return true,
+                Err(error) => {
+                    log::warn!("orphan_reap: could not signal pid={pid}: {error}");
+                    return false;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[cfg(not(unix))]
@@ -234,6 +353,8 @@ pub struct RecordingProcessTable {
     entries: Vec<ProcessEntry>,
     stopped: std::sync::Mutex<Vec<u32>>,
     stop_confirms: bool,
+    /// The start token each listed pid's process has now.
+    tokens: Vec<(u32, String)>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -244,7 +365,14 @@ impl RecordingProcessTable {
             entries,
             stopped: std::sync::Mutex::new(Vec::new()),
             stop_confirms: true,
+            tokens: Vec::new(),
         }
+    }
+
+    /// This table, whose processes have these start tokens.
+    pub fn with_start_tokens(mut self, tokens: Vec<(u32, String)>) -> Self {
+        self.tokens = tokens;
+        self
     }
 
     /// A table that is asked to stop processes and cannot — a signal it has no
@@ -272,11 +400,78 @@ impl ProcessTable for RecordingProcessTable {
         self.stopped.lock().unwrap().push(pid);
         self.stop_confirms
     }
+
+    fn presence(&self, pid: u32, start_token: &str) -> ProcessPresence {
+        match self.tokens.iter().find(|(listed, _)| *listed == pid) {
+            Some((_, token)) if token == start_token => ProcessPresence::Present,
+            Some(_) => ProcessPresence::Reused,
+            None => ProcessPresence::Gone,
+        }
+    }
+
+    fn stop_verified(&self, pid: u32, start_token: &str) -> bool {
+        if self.presence(pid, start_token) != ProcessPresence::Present {
+            return true;
+        }
+        self.stop(pid)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recorded(server_id: &str, pid: u32, token: &str, boot: &str) -> RecordedPoolServer {
+        RecordedPoolServer {
+            server_id: server_id.to_string(),
+            pid: Some(pid),
+            start_token: Some(token.to_string()),
+            boot_id: Some(boot.to_string()),
+            exited: false,
+        }
+    }
+
+    /// A shared server is signalled only while its pid still names the same
+    /// process (start token) on the same machine boot; a reused pid, a pid
+    /// from another machine boot, and an exit already confirmed are each
+    /// settled without a signal.
+    #[test]
+    fn a_pool_server_is_signalled_only_while_pid_and_start_token_match() {
+        let table = RecordingProcessTable::new(Vec::new()).with_start_tokens(vec![
+            (100, "started-at-1".to_string()),
+            (200, "someone-else".to_string()),
+            (300, "started-at-3".to_string()),
+            (400, "started-at-4".to_string()),
+        ]);
+        let mut exited = recorded("codex-pool-1-3", 400, "started-at-4", "boot-a");
+        exited.exited = true;
+        let servers = [
+            recorded("codex-pool-1-0", 100, "started-at-1", "boot-a"),
+            recorded("codex-pool-1-1", 200, "started-at-2", "boot-a"),
+            recorded("codex-pool-1-2", 300, "started-at-3", "boot-before-reboot"),
+            exited,
+        ];
+
+        let sweep = reap_pool_servers(&table, &servers, Some("boot-a"));
+
+        assert_eq!(sweep.signalled, ["codex-pool-1-0"]);
+        assert!(sweep.unconfirmed.is_empty());
+        assert_eq!(table.stopped(), [100], "only the matching process");
+    }
+
+    /// A matching server that could not be confirmed stopped is reported
+    /// unconfirmed, so its row stays and it stays charged.
+    #[test]
+    fn a_pool_server_not_confirmed_stopped_stays_unconfirmed() {
+        let table = RecordingProcessTable::unable_to_stop(Vec::new())
+            .with_start_tokens(vec![(100, "started-at-1".to_string())]);
+        let sweep = reap_pool_servers(
+            &table,
+            &[recorded("codex-pool-1-0", 100, "started-at-1", "boot-a")],
+            Some("boot-a"),
+        );
+        assert_eq!(sweep.unconfirmed, ["codex-pool-1-0"]);
+    }
 
     fn entries() -> Vec<ProcessEntry> {
         vec![

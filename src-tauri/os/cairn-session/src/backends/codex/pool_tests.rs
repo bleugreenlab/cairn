@@ -23,7 +23,7 @@ fn call(
     run: &str,
 ) -> (PooledAttachment, Receiver<Value>) {
     server
-        .attach(thread, AttachmentKind::OneShot, Some(run), None, no_turn())
+        .attach_for_test(thread, AttachmentKind::OneShot, Some(run), None, no_turn())
         .unwrap()
 }
 
@@ -82,21 +82,30 @@ fn sent_turns(requests: &Mutex<Vec<Value>>) -> Vec<(String, Option<String>)> {
 }
 
 /// A build that panics under its key's init lock must not leave the key
-/// unusable, nor the lock behind once nobody holds it.
+/// unusable, nor the lock behind once nobody holds it; a refused build frees
+/// its shard's id once its last ticket is gone, never to be reused.
 #[test]
 fn a_panicking_build_does_not_wedge_its_key() {
     let pool = Arc::new(CodexAppServerPool::default());
     let key = versioned_key("a", Some("1.0.0"));
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = pool.ensure(&key, |_| panic!("build panicked"));
+        let mut ticket = pool.reserve_slot(&key);
+        let _ = pool.start_shard(&mut ticket, |_| panic!("build panicked"));
     }));
     assert!(panicked.is_err());
+    assert!(
+        lock(&pool.pools).is_empty(),
+        "the panicked shard's ticket gave it back"
+    );
 
-    let refused = pool.ensure(&key, |_| Err("refused".to_string()));
+    let mut ticket = pool.reserve_slot(&key);
+    let refused_id = ticket.server_id().to_string();
+    let refused = pool.start_shard(&mut ticket, |_| Err("refused".to_string()));
     assert_eq!(refused.err().as_deref(), Some("refused"));
-    let _ = pool.ensure(&versioned_key("b", Some("1.0.0")), |_| {
-        Err("refused".to_string())
-    });
+    drop(ticket);
+    assert_ne!(pool.reserve_slot(&key).server_id(), refused_id);
+    let mut other = pool.reserve_slot(&versioned_key("b", Some("1.0.0")));
+    let _ = pool.start_shard(&mut other, |_| Err("refused".to_string()));
     assert!(
         lock(&pool.init_locks).len() <= 1,
         "unheld init locks are pruned"
@@ -108,17 +117,8 @@ fn a_panicking_build_does_not_wedge_its_key() {
 #[test]
 fn a_binding_maps_its_run_and_ends_with_its_release() {
     let pool = CodexAppServerPool::default();
-    assert_eq!(
-        pool.additional_resident_process_units(&"identity-a".to_string()),
-        1
-    );
     let server = PooledAppServer::for_test(scripted_client());
     pool.insert_test_server("identity-a".to_string(), server.clone());
-    assert_eq!(
-        pool.additional_resident_process_units(&"identity-a".to_string()),
-        0,
-        "reusing an existing app-server must not charge another process"
-    );
 
     let (one, _rx) = call(&server, "thread-1", "run-1");
     let (_two, _rx2) = call(&server, "thread-2", "run-2");
@@ -172,7 +172,7 @@ fn a_completion_routes_without_a_run_binding_and_cleans_up_on_drop() {
     pool.insert_test_server("identity-a".to_string(), server.clone());
 
     let (completion, rx) = server
-        .attach("thread-c", AttachmentKind::OneShot, None, None, no_turn())
+        .attach_for_test("thread-c", AttachmentKind::OneShot, None, None, no_turn())
         .unwrap();
     assert!(pool.binding_for_thread("thread-c").is_none());
     server.deliver(notification("thread-c", "turn/completed"));
@@ -314,7 +314,7 @@ fn retiring_closes_old_servers_once_drained_and_keeps_the_current_one() {
     assert!(busy_old.settle_releases(Duration::from_secs(5)));
     assert!(busy_old.is_closed(), "shut down once its last release ran");
     assert_eq!(
-        busy_old.reserve("thread-late").err(),
+        busy_old.reserve_for_test("thread-late").err(),
         Some(AttachRefused::ServerGone),
         "a thread that reaches a closed server is refused"
     );
@@ -365,7 +365,7 @@ fn release_pauses_interrupts_then_unsubscribes_once_with_the_binding_ended() {
     let pool = CodexAppServerPool::default();
     pool.insert_test_server("codex-oauth:secret-account".to_string(), server.clone());
     let (busy, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-busy",
             AttachmentKind::Session,
             Some("run-busy"),
@@ -484,7 +484,7 @@ fn release_interrupts_a_goal_turn_that_appears_after_the_pause() {
     };
     let server = PooledAppServer::for_test(client.clone());
     let (session, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-goal",
             AttachmentKind::Session,
             Some("run-goal"),
@@ -528,7 +528,7 @@ fn a_thread_is_fenced_until_its_release_is_confirmed_and_a_stale_attachment_cann
     let (old, _rx) = call(&server, "thread-x", "run-old");
     old.release_within(Duration::from_millis(50));
     assert!(matches!(
-        server.reserve("thread-x").err(),
+        server.reserve_for_test("thread-x").err(),
         Some(AttachRefused::ReleasePending { .. })
     ));
     assert!(server.settle_releases(Duration::from_secs(5)));
@@ -538,7 +538,7 @@ fn a_thread_is_fenced_until_its_release_is_confirmed_and_a_stale_attachment_cann
     );
     assert!(
         matches!(
-            server.reserve("thread-x").err(),
+            server.reserve_for_test("thread-x").err(),
             Some(AttachRefused::ReleasePending { .. })
         ),
         "an unconfirmed release still fences the thread"
@@ -550,7 +550,7 @@ fn a_thread_is_fenced_until_its_release_is_confirmed_and_a_stale_attachment_cann
     old.release();
     assert!(server.settle_releases(Duration::from_secs(5)));
     let (new, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-y",
             AttachmentKind::Session,
             Some("run-new"),
@@ -584,12 +584,12 @@ fn a_reservation_dropped_unattached_releases_only_what_it_opened() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let server = PooledAppServer::for_test(releasing_client(requests.clone(), Arc::default()));
 
-    drop(server.reserve("thread-unopened").unwrap());
-    assert!(server.reserve("thread-unopened").is_ok());
+    drop(server.reserve_for_test("thread-unopened").unwrap());
+    assert!(server.reserve_for_test("thread-unopened").is_ok());
 
-    let mut opened = server.reserve("thread-opened").unwrap();
+    let mut opened = server.reserve_for_test("thread-opened").unwrap();
     assert!(matches!(
-        server.reserve("thread-opened").err(),
+        server.reserve_for_test("thread-opened").err(),
         Some(AttachRefused::Held(_))
     ));
     opened.opened();
@@ -601,7 +601,7 @@ fn a_reservation_dropped_unattached_releases_only_what_it_opened() {
         "only the opened thread is released"
     );
     assert_eq!(lock(&requests)[1]["params"]["threadId"], "thread-opened");
-    assert!(server.reserve("thread-opened").is_ok());
+    assert!(server.reserve_for_test("thread-opened").is_ok());
 }
 
 // A silent server bounds every request of a release: the binding still ends,
@@ -613,7 +613,7 @@ fn a_silent_server_bounds_the_release_and_leaves_it_retryable() {
     let server =
         PooledAppServer::for_test(Arc::new(AppServerClient::for_test_silent(requests.clone())));
     let (stuck, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-stuck",
             AttachmentKind::OneShot,
             Some("run-stuck"),
@@ -653,7 +653,7 @@ fn a_server_that_stops_reading_cannot_hold_up_a_release() {
         .into_iter()
         .map(|thread| {
             let (attachment, _rx) = server
-                .attach(
+                .attach_for_test(
                     thread,
                     AttachmentKind::Session,
                     Some(&format!("run-{thread}")),
@@ -750,7 +750,7 @@ fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fence
     };
     let server = PooledAppServer::for_test(client);
     let (session, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-hot",
             AttachmentKind::Session,
             Some("run-hot"),
@@ -772,7 +772,7 @@ fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fence
     );
     assert!(server.snapshot(false).awaiting_unload.is_empty());
     assert!(matches!(
-        server.reserve("thread-hot").err(),
+        server.reserve_for_test("thread-hot").err(),
         Some(AttachRefused::ReleasePending { .. })
     ));
 
@@ -791,7 +791,7 @@ fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fence
     );
     assert!(
         matches!(
-            server.reserve("thread-hot").err(),
+            server.reserve_for_test("thread-hot").err(),
             Some(AttachRefused::ReleasePending { .. })
         ),
         "still fenced: the turn may still be running"
@@ -801,7 +801,7 @@ fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fence
     server.retry_uncertain_releases();
     assert!(server.settle_releases(Duration::from_secs(5)));
     assert!(server.snapshot(false).release_uncertain.is_empty());
-    assert!(server.reserve("thread-hot").is_ok());
+    assert!(server.reserve_for_test("thread-hot").is_ok());
     std::mem::forget(session);
 }
 
@@ -851,7 +851,7 @@ fn a_pause_whose_reply_was_lost_keeps_the_spawned_turn_search_owed() {
     };
     let server = PooledAppServer::for_test(client);
     let (session, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-goal",
             AttachmentKind::Session,
             Some("run-goal"),
@@ -864,7 +864,7 @@ fn a_pause_whose_reply_was_lost_keeps_the_spawned_turn_search_owed() {
     assert!(server.settle_releases(Duration::from_secs(15)));
     assert!(
         matches!(
-            server.reserve("thread-goal").err(),
+            server.reserve_for_test("thread-goal").err(),
             Some(AttachRefused::ReleasePending { .. })
         ),
         "an unanswered pause leaves the thread fenced"
@@ -879,7 +879,7 @@ fn a_pause_whose_reply_was_lost_keeps_the_spawned_turn_search_owed() {
             .contains(&("turn/interrupt".to_string(), Some("turn-goal".to_string()))),
         "the retry still searched, though the goal read paused, and stopped the spawned turn"
     );
-    assert!(server.reserve("thread-goal").is_ok());
+    assert!(server.reserve_for_test("thread-goal").is_ok());
     std::mem::forget(session);
 }
 
@@ -913,7 +913,7 @@ fn two_unanswered_probes_in_a_row_lose_the_server_once() {
     pool.insert_test_server("identity-a".to_string(), server.clone());
     let (_call, _rx) = call(&server, "thread-call", "run-call");
     let (_session, session_rx) = server
-        .attach(
+        .attach_for_test(
             "thread-session",
             AttachmentKind::Session,
             Some("run-session"),
@@ -1084,7 +1084,7 @@ fn a_probe_blocked_on_an_unread_pipe_still_times_out() {
         host.clone(),
     );
     let (_session, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-s",
             AttachmentKind::Session,
             Some("run-s"),
@@ -1116,7 +1116,7 @@ fn recurring_unconfirmed_releases_drain_the_server_without_touching_neighbours()
     );
     pool.insert_test_server("identity-a".to_string(), server.clone());
     let (neighbour, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-neighbour",
             AttachmentKind::Session,
             Some("run-neighbour"),
@@ -1153,7 +1153,7 @@ fn recurring_unconfirmed_releases_drain_the_server_without_touching_neighbours()
 fn a_session_attachment_outlives_its_turns() {
     let server = PooledAppServer::for_test(scripted_client());
     let (session, rx) = server
-        .attach(
+        .attach_for_test(
             "thread-s",
             AttachmentKind::Session,
             Some("run-s"),
@@ -1171,4 +1171,309 @@ fn a_session_attachment_outlives_its_turns() {
     assert_eq!(session.kind(), AttachmentKind::Session);
     assert_eq!(session.identity().session_id.as_deref(), Some("session-s"));
     std::mem::forget(session);
+}
+
+/// A client whose notification stream stays open while the returned sender
+/// lives, answering a release as Codex does and anything else with `{}`.
+fn streaming_client() -> (Arc<AppServerClient>, crossbeam_channel::Sender<Value>) {
+    let (client, stream) = AppServerClient::for_test_with_notifications(
+        |request| match request["method"].as_str() {
+            Some("thread/goal/get") => Ok(serde_json::json!({ "result": { "goal": null } })),
+            Some("thread/unsubscribe") => {
+                Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
+            }
+            _ => Ok(serde_json::json!({ "result": {} })),
+        },
+        Arc::default(),
+    );
+    (Arc::new(client), stream)
+}
+
+/// Start `ticket`'s shard on a streaming client, keeping its stream open in
+/// `streams`.
+fn start_on(
+    pool: &Arc<CodexAppServerPool>,
+    ticket: &mut SlotTicket,
+    streams: &mut Vec<crossbeam_channel::Sender<Value>>,
+) -> Arc<PooledAppServer> {
+    let (client, stream) = streaming_client();
+    streams.push(stream);
+    pool.start_shard(ticket, |_| {
+        Ok((
+            client,
+            Arc::new(TestPoolHost::default()) as Arc<dyn PoolHost>,
+        ))
+    })
+    .unwrap()
+}
+
+/// The 64th slot on a key lands on its first server; the 65th mints a second
+/// shard, which later tickets join before it has started. A thread whose
+/// release is running or unconfirmed still counts toward the bound, and a
+/// ticket given back makes room again.
+#[test]
+fn the_sixty_fifth_slot_on_a_key_opens_a_second_shard() {
+    let pool = Arc::new(CodexAppServerPool::new(7));
+    let key = versioned_key("a", Some("1.0.0"));
+    let mut streams = Vec::new();
+    let mut first = pool.reserve_slot(&key);
+    assert!(first.new_shard());
+    assert!(first.server_id().starts_with("codex-pool-7-"));
+    let server = start_on(&pool, &mut first, &mut streams);
+    assert_eq!(server.id(), first.server_id());
+    {
+        let mut slots = lock(&server.threads);
+        for n in 0..31 {
+            slots.insert(
+                format!("releasing-{n}"),
+                ThreadSlot::Releasing { generation: 1 },
+            );
+            slots.insert(
+                format!("uncertain-{n}"),
+                ThreadSlot::Uncertain {
+                    generation: 1,
+                    owed: Owed::default(),
+                },
+            );
+        }
+    }
+    // 62 slots and one ticket: 63.
+    let sixty_fourth = pool.reserve_slot(&key);
+    assert!(!sixty_fourth.new_shard());
+    assert_eq!(sixty_fourth.server_id(), server.id());
+    assert_eq!(server.snapshot(false).tickets, 2);
+
+    let sixty_fifth = pool.reserve_slot(&key);
+    assert!(sixty_fifth.new_shard());
+    assert_ne!(sixty_fifth.server_id(), server.id());
+    let sixty_sixth = pool.reserve_slot(&key);
+    assert_eq!(
+        sixty_sixth.server_id(),
+        sixty_fifth.server_id(),
+        "a shard not started yet takes tickets too"
+    );
+
+    drop(sixty_fourth);
+    assert_eq!(server.snapshot(false).tickets, 1);
+    assert_eq!(
+        pool.reserve_slot(&key).server_id(),
+        server.id(),
+        "a ticket given back makes room on the first server"
+    );
+    drop((sixty_fifth, sixty_sixth));
+    assert_eq!(
+        lock(&pool.pools)[&key].len(),
+        1,
+        "a minted shard whose every ticket is gone leaves lookup"
+    );
+}
+
+/// A ticket becomes its thread's slot when the thread is reserved, so one
+/// thread is never charged twice; refused, or dropped unused, it gives the
+/// slot back.
+#[test]
+fn a_ticket_becomes_its_thread_s_slot_and_a_dropped_one_returns_it() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let key = "identity-a".to_string();
+    let mut streams = Vec::new();
+    let mut ticket = pool.reserve_slot(&key);
+    let server = start_on(&pool, &mut ticket, &mut streams);
+    let occupancy = |server: &PooledAppServer| {
+        let threads = lock(&server.threads).len();
+        threads + server.snapshot(false).tickets
+    };
+    assert_eq!(occupancy(&server), 1);
+
+    let (attachment, _rx) = server
+        .attach(
+            "thread-1",
+            ticket,
+            AttachmentKind::Session,
+            Some("run-1"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            server.snapshot(false).live_threads,
+            server.snapshot(false).tickets
+        ),
+        (1, 0)
+    );
+
+    let held = pool.reserve_slot(&key);
+    assert_eq!(
+        server.reserve("thread-1", held).err(),
+        Some(AttachRefused::Held(RouteTaken {
+            thread_id: "thread-1".to_string()
+        }))
+    );
+    assert_eq!(
+        occupancy(&server),
+        1,
+        "the refused ticket gave its slot back"
+    );
+
+    let unused = pool.reserve_slot(&key);
+    assert_eq!(occupancy(&server), 2);
+    drop(unused);
+    assert_eq!(occupancy(&server), 1);
+
+    // An open that came back under another thread keeps its slot.
+    let reservation = server
+        .reserve("thread-stale", pool.reserve_slot(&key))
+        .unwrap();
+    let ticket = reservation.into_ticket();
+    assert!(!lock(&server.threads).contains_key("thread-stale"));
+    assert_eq!(occupancy(&server), 2);
+    let (_fresh, _rx2) = server
+        .attach(
+            "thread-fresh",
+            ticket,
+            AttachmentKind::Session,
+            Some("run-2"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+    assert_eq!(occupancy(&server), 2);
+    drop(attachment);
+}
+
+/// Across a release swap, no ticket lands on a retiring server; shards of the
+/// old release each close once their last thread is let go, a shard minted on
+/// the old key is never started, and the new release fills shards of its own.
+#[test]
+fn a_release_swap_retires_every_old_shard_and_fills_new_ones() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let old = versioned_key("a", Some("1"));
+    let new = versioned_key("a", Some("2"));
+    let mut streams = Vec::new();
+    let mut held = Vec::new();
+    let mut old_servers = Vec::new();
+    for thread in ["thread-1", "thread-2"] {
+        let mut ticket = pool.reserve_slot(&old);
+        let server = start_on(&pool, &mut ticket, &mut streams);
+        // Fill the shard, so the next ticket opens another.
+        {
+            let mut slots = lock(&server.threads);
+            for n in 0..SHARD_THREADS - 1 {
+                slots.insert(
+                    format!("filler-{n}"),
+                    ThreadSlot::Releasing { generation: 1 },
+                );
+            }
+        }
+        held.push(
+            server
+                .attach(
+                    thread,
+                    ticket,
+                    AttachmentKind::Session,
+                    Some("run"),
+                    None,
+                    no_turn(),
+                )
+                .unwrap(),
+        );
+        old_servers.push(server);
+    }
+    assert_ne!(old_servers[0].id(), old_servers[1].id());
+    for server in &old_servers {
+        lock(&server.threads).retain(|thread, _| !thread.starts_with("filler-"));
+    }
+
+    pool.retire_versions_except("2");
+    for server in &old_servers {
+        assert!(!server.is_closed(), "a busy old shard keeps serving");
+    }
+    let mut late = pool.reserve_slot(&old);
+    assert!(late.new_shard(), "no ticket lands on a retiring shard");
+    assert!(
+        pool.start_shard(&mut late, |_| panic!("never built"))
+            .is_err(),
+        "a shard on a retired release is never started"
+    );
+    let mut fresh = pool.reserve_slot(&new);
+    let current = start_on(&pool, &mut fresh, &mut streams);
+    assert_eq!(pool.reserve_slot(&new).server_id(), current.id());
+
+    for ((attachment, _rx), server) in held.into_iter().zip(&old_servers) {
+        drop(attachment);
+        assert!(server.settle_releases(Duration::from_secs(5)));
+        assert!(
+            server.is_closed(),
+            "each old shard closes after its last thread"
+        );
+    }
+    assert!(!current.is_closed());
+}
+
+/// A shard drained for recurring unconfirmed releases takes no new ticket.
+#[test]
+fn a_drained_shard_takes_no_ticket() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let key = "identity-a".to_string();
+    let mut streams = Vec::new();
+    let mut ticket = pool.reserve_slot(&key);
+    let server = start_on(&pool, &mut ticket, &mut streams);
+    let (_held, _rx) = server
+        .attach(
+            "thread-1",
+            ticket,
+            AttachmentKind::Session,
+            Some("run"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+    server.drain("test");
+    let next = pool.reserve_slot(&key);
+    assert!(next.new_shard());
+    assert_ne!(next.server_id(), server.id());
+    assert_eq!(
+        pool.snapshot().servers.len(),
+        1,
+        "the drained shard is listed, retiring"
+    );
+    assert!(pool.snapshot().servers[0].retiring);
+}
+
+/// A release retired while a new shard's handshake is in flight: the shard
+/// is never published in lookup, it is retiring, and it closes through the
+/// ordinary path once its last ticket is given back.
+#[test]
+fn a_shard_whose_release_is_retired_mid_start_is_never_published() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let old = versioned_key("a", Some("1"));
+    let mut ticket = pool.reserve_slot(&old);
+    let joined = pool.reserve_slot(&old);
+    let (client, _stream) = streaming_client();
+    let refused = pool.start_shard(&mut ticket, |_| {
+        // The swap lands while this server is being started.
+        pool.retire_versions_except("2");
+        Ok((
+            client,
+            Arc::new(TestPoolHost::default()) as Arc<dyn PoolHost>,
+        ))
+    });
+    assert!(refused.is_err(), "the opener is refused");
+    assert!(lock(&pool.pools).get(&old).is_none(), "never in lookup");
+    let snapshot = pool.snapshot();
+    assert_eq!(snapshot.servers.len(), 1);
+    assert!(snapshot.servers[0].retiring);
+    assert_ne!(
+        pool.reserve_slot(&old).server_id(),
+        ticket.server_id(),
+        "no ticket lands on it"
+    );
+    let server = lock(&pool.retiring)[0].clone();
+    drop(ticket);
+    assert!(!server.is_closed(), "another ticket still holds it");
+    drop(joined);
+    assert!(
+        server.is_closed(),
+        "closed once its last ticket is given back"
+    );
 }

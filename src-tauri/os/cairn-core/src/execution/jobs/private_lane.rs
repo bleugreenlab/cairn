@@ -130,11 +130,17 @@ pub(crate) struct PrivateLaneBudget {
     pub measured_at: i64,
 }
 
+/// Sessions one private lane runs at once, processes and shared-server
+/// threads alike. Far above any count of dedicated processes a host sustains,
+/// so only sessions sharing servers, which cost no process each, ever meet
+/// it.
+pub const PRIVATE_LANE_STREAMS: u32 = 128;
+
 impl PrivateLaneBudget {
     pub fn capacity(&self) -> RuntimeResourceCapacity {
         RuntimeResourceCapacity {
             resident_process_units: self.ceiling.unwrap_or(u32::MAX),
-            logical_stream_units: u32::MAX,
+            logical_stream_units: PRIVATE_LANE_STREAMS,
         }
     }
 }

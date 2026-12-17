@@ -390,6 +390,291 @@ pub async fn record_launch_route(
     Ok(())
 }
 
+/// The lane every shared Codex app-server is charged to while it runs.
+pub const CODEX_POOL_SERVER_LANE: &str = "codex-session-process";
+
+/// One shared Codex app-server as its durable row records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolServerRecord {
+    pub server_id: String,
+    pub pool_key: String,
+    pub pid: Option<u32>,
+    pub start_token: Option<String>,
+    pub boot_id: Option<String>,
+    pub started_at: i64,
+    pub exited_at: Option<i64>,
+}
+
+/// Record a shared server as started: charged to [`CODEX_POOL_SERVER_LANE`]
+/// from now until [`close_pool_server`].
+pub async fn record_pool_server(db: &LocalDb, record: &PoolServerRecord) -> DbResult<()> {
+    db.execute(
+        "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,pid,start_token,boot_id,started_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(server_id) DO UPDATE SET pool_key=?2,pid=?4,start_token=?5,boot_id=?6,started_at=?7,exited_at=NULL",
+        params![
+            record.server_id.clone(),
+            record.pool_key.clone(),
+            CODEX_POOL_SERVER_LANE,
+            record.pid.map(i64::from),
+            record.start_token.clone(),
+            record.boot_id.clone(),
+            record.started_at
+        ],
+    )
+    .await?;
+    db.provider_admission_changed();
+    Ok(())
+}
+
+/// Record a shared server's exit as confirmed: it is charged no more.
+pub async fn close_pool_server(db: &LocalDb, server_id: &str, now: i64) -> DbResult<()> {
+    db.execute(
+        "UPDATE codex_pool_servers SET exited_at=?2 WHERE server_id=?1 AND exited_at IS NULL",
+        params![server_id.to_string(), now],
+    )
+    .await?;
+    db.provider_admission_changed();
+    Ok(())
+}
+
+fn pool_server_from_row(row: &crate::turso::Row) -> DbResult<PoolServerRecord> {
+    Ok(PoolServerRecord {
+        server_id: row.text(0)?,
+        pool_key: row.text(1)?,
+        pid: row.opt_i64(2)?.and_then(|pid| u32::try_from(pid).ok()),
+        start_token: row.opt_text(3)?,
+        boot_id: row.opt_text(4)?,
+        started_at: row.i64(5)?,
+        exited_at: row.opt_i64(6)?,
+    })
+}
+
+const POOL_SERVER_COLUMNS: &str = "server_id,pool_key,pid,start_token,boot_id,started_at,exited_at";
+
+/// One shared server's row.
+pub async fn pool_server(db: &LocalDb, server_id: &str) -> DbResult<Option<PoolServerRecord>> {
+    db.query_opt(
+        format!("SELECT {POOL_SERVER_COLUMNS} FROM codex_pool_servers WHERE server_id=?1"),
+        (server_id.to_string(),),
+        pool_server_from_row,
+    )
+    .await
+}
+
+/// Every shared server's row, open or closed.
+pub async fn pool_servers(db: &LocalDb) -> DbResult<Vec<PoolServerRecord>> {
+    db.query_all(
+        format!("SELECT {POOL_SERVER_COLUMNS} FROM codex_pool_servers ORDER BY started_at"),
+        (),
+        pool_server_from_row,
+    )
+    .await
+}
+
+/// Forget the rows of servers reconciliation has settled.
+pub async fn delete_pool_servers(db: &LocalDb, server_ids: &[String]) -> DbResult<()> {
+    for server_id in server_ids {
+        db.execute(
+            "DELETE FROM codex_pool_servers WHERE server_id=?1",
+            (server_id.clone(),),
+        )
+        .await?;
+    }
+    if !server_ids.is_empty() {
+        db.provider_admission_changed();
+    }
+    Ok(())
+}
+
+/// Point `request_id`'s claim, on its admission row and its prepared launch
+/// alike, at the shared server `server_instance_key`. Inside the caller's
+/// transaction.
+async fn write_claim_server(
+    conn: &crate::storage::TrackedConnection,
+    request_id: &str,
+    server_instance_key: &str,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT r.claim_json,p.runtime_capability_json FROM runtime_admission_requests r
+               JOIN prepared_ordinary_launches p ON p.request_id=r.request_id
+              WHERE r.request_id=?1",
+            params![request_id.to_string()],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(());
+    };
+    let mut claim: RuntimeResourceClaim = decode_json(&row.text(0)?, "runtime resource claim")?;
+    let mut capability: PreparedRuntimeCapability =
+        decode_json(&row.text(1)?, "ordinary runtime capability")?;
+    drop(rows);
+    claim.server_instance_key = Some(server_instance_key.to_string());
+    capability.claim.server_instance_key = Some(server_instance_key.to_string());
+    conn.execute(
+        "UPDATE runtime_admission_requests SET claim_json=?2 WHERE request_id=?1",
+        params![
+            request_id.to_string(),
+            encode_json(&claim, "runtime resource claim")?
+        ],
+    )
+    .await?;
+    conn.execute(
+        "UPDATE prepared_ordinary_launches SET runtime_capability_json=?2 WHERE request_id=?1",
+        params![
+            request_id.to_string(),
+            encode_json(&capability, "ordinary runtime capability")?
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Pin a leased launch's claim to the one shared server it was given a slot
+/// on: `concrete_key` is `pool_key#server_id`. Written by the lease's pass
+/// before its start runs, so the next lease decides against that server: a
+/// launch joining a running one adds no process, and one that starts a new
+/// shard is charged one. Fenced on the lease generation; answers whether it
+/// held.
+pub async fn pin_leased_claim(
+    db: &LocalDb,
+    request_id: &str,
+    generation: i64,
+    concrete_key: &str,
+) -> DbResult<bool> {
+    let (request_id, concrete_key) = (request_id.to_string(), concrete_key.to_string());
+    let pinned = db
+        .write(move |conn| {
+            let (request_id, concrete_key) = (request_id.clone(), concrete_key.clone());
+            Box::pin(async move {
+                let mut fence = conn
+                    .query(
+                        "SELECT 1 FROM runtime_admission_requests WHERE request_id=?1 AND lease_generation=?2 AND state='leased'",
+                        params![request_id.clone(), generation],
+                    )
+                    .await?;
+                if fence.next().await?.is_none() {
+                    return Ok(false);
+                }
+                drop(fence);
+                write_claim_server(conn, &request_id, &concrete_key).await?;
+                Ok(true)
+            })
+        })
+        .await?;
+    if pinned {
+        db.provider_admission_changed();
+    }
+    Ok(pinned)
+}
+
+/// Repoint a running pooled session's claim at the server its thread now
+/// lives on, after its own was lost and the thread was resumed on another.
+/// Only a live (`starting` or `active`) claim on a shared server moves.
+pub async fn repoint_pooled_claim(
+    db: &LocalDb,
+    run_id: &str,
+    concrete_key: &str,
+) -> DbResult<bool> {
+    let (launch_key, concrete_key) = (ordinary_launch_key(run_id), concrete_key.to_string());
+    let moved = db
+        .write(move |conn| {
+            let (launch_key, concrete_key) = (launch_key.clone(), concrete_key.clone());
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT request_id,claim_json FROM runtime_admission_requests
+                          WHERE launch_key=?1 AND state IN ('starting','active')",
+                        params![launch_key],
+                    )
+                    .await?;
+                let mut live = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    let claim: RuntimeResourceClaim =
+                        decode_json(&row.text(1)?, "runtime resource claim")?;
+                    if claim.server_instance_key.is_some() {
+                        live.push(row.text(0)?);
+                    }
+                }
+                drop(rows);
+                for request_id in &live {
+                    write_claim_server(conn, request_id, &concrete_key).await?;
+                }
+                Ok(!live.is_empty())
+            })
+        })
+        .await?;
+    if moved {
+        db.provider_admission_changed();
+    }
+    Ok(moved)
+}
+
+/// Return a leased launch to the queue, keeping its place (`enqueue_seq`),
+/// because where it would start changed while it waited: its claim and
+/// prepared capability become `capability`'s, and its recorded route
+/// becomes `route` and `pool_ineligible_reason`. Nothing has started. Fenced
+/// on the lease generation; answers whether it held.
+#[allow(clippy::too_many_arguments)]
+pub async fn readmit_ordinary_launch(
+    db: &LocalDb,
+    request_id: &str,
+    generation: i64,
+    capability: &PreparedRuntimeCapability,
+    requires_network: bool,
+    route: &str,
+    pool_ineligible_reason: Option<&str>,
+    now: i64,
+) -> DbResult<bool> {
+    let mut claim = capability.claim.clone();
+    claim.requires_network = requires_network;
+    let claim_json = encode_json(&claim, "runtime resource claim")?;
+    let mut capability = capability.clone();
+    capability.claim = claim;
+    let capability_json = encode_json(&capability, "ordinary runtime capability")?;
+    let (request_id, route, reason) = (
+        request_id.to_string(),
+        route.to_string(),
+        pool_ineligible_reason.map(str::to_string),
+    );
+    let readmitted = db
+        .write(move |conn| {
+            let (request_id, route, reason, claim_json, capability_json) = (
+                request_id.clone(),
+                route.clone(),
+                reason.clone(),
+                claim_json.clone(),
+                capability_json.clone(),
+            );
+            Box::pin(async move {
+                let changed = conn
+                    .execute(
+                        "UPDATE runtime_admission_requests SET state='queued',claim_json=?3,updated_at=?4
+                          WHERE request_id=?1 AND lease_generation=?2 AND state='leased'",
+                        params![request_id.clone(), generation, claim_json, now],
+                    )
+                    .await?;
+                if changed != 1 {
+                    return Ok(false);
+                }
+                conn.execute(
+                    "UPDATE prepared_ordinary_launches
+                        SET runtime_capability_json=?2,route=?3,pool_ineligible_reason=?4
+                      WHERE request_id=?1",
+                    params![request_id, capability_json, route, reason],
+                )
+                .await?;
+                Ok(true)
+            })
+        })
+        .await?;
+    if readmitted {
+        db.provider_admission_changed();
+    }
+    Ok(readmitted)
+}
+
 /// Requeue leases owned by a runner process which is being reconstructed after
 /// restart. The old process and heartbeat tasks are gone, so retaining an
 /// apparently unexpired generation would make recovery timing-dependent.
@@ -1193,6 +1478,16 @@ pub async fn lease_next_admission_within(
         let mut active_process_units = 0_u64;
         let mut active_stream_units = 0_u64;
         let mut resident_servers = HashSet::new();
+        // A shared server is charged to its lane from its start until its exit
+        // is confirmed, once, whatever claims name it: a claim naming it below
+        // finds it resident and adds no process.
+        let mut open_servers = conn.query("SELECT pool_key,server_id FROM codex_pool_servers WHERE resource_lane=?1 AND exited_at IS NULL", params![lane.clone()]).await?;
+        while let Some(server) = open_servers.next().await? {
+            if resident_servers.insert(format!("{}#{}", server.text(0)?, server.text(1)?)) {
+                active_process_units += 1;
+            }
+        }
+        drop(open_servers);
         while let Some(active_row) = active_rows.next().await? {
             let claim: RuntimeResourceClaim = serde_json::from_str(&active_row.text(0)?)
                 .map_err(|error| DbError::internal(format!("invalid active runtime resource claim: {error}")))?;
@@ -1217,15 +1512,16 @@ pub async fn lease_next_admission_within(
         // any other lane (another private lane, an ephemeral call, a team
         // launch) spends the same headroom the probe has not seen yet.
         let mut other_rows = conn.query("SELECT workspace_key,resource_lane,claim_json FROM runtime_admission_requests WHERE NOT (workspace_key=?1 AND resource_lane=?2) AND state IN ('leased','starting')", params![workspace.clone(),lane.clone()]).await?;
-        let mut other_servers = HashSet::new();
+        // A server is one process on this host whichever lane's claim names
+        // it, so in-flight memory is charged once per server, across lanes.
+        let mut other_servers = resident_servers.clone();
         while let Some(other_row) = other_rows.next().await? {
-            let other_lane = (other_row.text(0)?, other_row.text(1)?);
             let claim: RuntimeResourceClaim = serde_json::from_str(&other_row.text(2)?)
                 .map_err(|error| DbError::internal(format!("invalid in-flight runtime resource claim: {error}")))?;
             let new_process = claim.resident_process_units > 0
                 && match &claim.server_instance_key {
                     None => true,
-                    Some(key) => other_servers.insert((other_lane, key.clone())),
+                    Some(key) => other_servers.insert(key.clone()),
                 };
             if new_process {
                 in_flight_bytes = in_flight_bytes
@@ -3914,6 +4210,118 @@ mod tests {
         .await
         .unwrap()
         .is_none());
+    }
+
+    /// A shared server's row on the `process` lane of workspace `w`, open.
+    async fn open_server(db: &LocalDb, server_id: &str, pool_key: &str) {
+        db.execute(
+            "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,started_at) VALUES(?1,?2,'process',1)",
+            (server_id.to_string(), pool_key.to_string()),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn ceiling(units: u32) -> RuntimeResourceCapacity {
+        RuntimeResourceCapacity {
+            resident_process_units: units,
+            logical_stream_units: u32::MAX,
+        }
+    }
+
+    fn units_blocked(decision: &LeaseDecision, active: u64) -> bool {
+        matches!(
+            decision,
+            LeaseDecision::Blocked {
+                shortfall: LaneShortfall::Units { active: a, .. },
+                ..
+            } if *a == active
+        )
+    }
+
+    /// An open shared server is one process unit on its lane however many
+    /// claims name it, on that lane or another, and its spawn is not charged
+    /// to host memory again by a claim in flight on either lane.
+    #[tokio::test]
+    async fn an_open_shared_server_is_charged_once_across_lanes() {
+        let db = crate::storage::migrated_test_db("admission-open-server.db").await;
+        open_server(&db, "s1", "codex:k@codex-1").await;
+        let concrete = "codex:k@codex-1#s1";
+        enqueue_admission_request(&db, claimed_request("here", false, 1, 1, Some(concrete), 1))
+            .await
+            .unwrap();
+        let mut elsewhere = claimed_request("elsewhere", false, 2, 1, Some(concrete), 1);
+        elsewhere.resource_lane = "other".into();
+        enqueue_admission_request(&db, elsewhere).await.unwrap();
+        assert_eq!(leased_id(lease_within(&db, ceiling(1), None).await), "here");
+        lease_next_admission_within(
+            &db,
+            "w",
+            "other",
+            "runner",
+            10,
+            300,
+            unbounded(),
+            None,
+            None,
+            MemoryPriority::Interactive,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Room for exactly one unmeasured claim above the reserve.
+        enqueue_admission_request(&db, claimed_request("dedicated", false, 3, 1, None, 1))
+            .await
+            .unwrap();
+        let decision = lease_within(&db, ceiling(2), envelope(1024 + 1024, 1024)).await;
+        assert_eq!(
+            leased_id(decision),
+            "dedicated",
+            "the server and both claims on it cost one unit and no in-flight memory"
+        );
+    }
+
+    /// A server's unit is freed once its exit is confirmed.
+    #[tokio::test]
+    async fn a_closed_shared_server_frees_its_unit() {
+        let db = crate::storage::migrated_test_db("admission-closed-server.db").await;
+        open_server(&db, "s1", "codex:k@codex-1").await;
+        enqueue_admission_request(&db, claimed_request("dedicated", false, 1, 1, None, 1))
+            .await
+            .unwrap();
+        assert!(units_blocked(&lease_within(&db, ceiling(1), None).await, 1));
+        close_pool_server(&db, "s1", 5).await.unwrap();
+        assert_eq!(
+            leased_id(lease_within(&db, ceiling(1), None).await),
+            "dedicated"
+        );
+    }
+
+    /// A launch queued on a pool key alone is charged a unit, since it may
+    /// start a server; pinned onto a running server it is charged none.
+    #[tokio::test]
+    async fn a_bare_pool_key_is_charged_a_unit_and_a_pinned_one_is_not() {
+        let db = crate::storage::migrated_test_db("admission-pinned-server.db").await;
+        open_server(&db, "s1", "codex:k@codex-1").await;
+        enqueue_admission_request(
+            &db,
+            claimed_request("bare", false, 1, 1, Some("codex:k@codex-1"), 1),
+        )
+        .await
+        .unwrap();
+        assert!(units_blocked(&lease_within(&db, ceiling(1), None).await, 1));
+        cancel_queued_admission(&db, "bare", None, 2).await.unwrap();
+        enqueue_admission_request(
+            &db,
+            claimed_request("pinned", false, 3, 1, Some("codex:k@codex-1#s1"), 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            leased_id(lease_within(&db, ceiling(1), None).await),
+            "pinned"
+        );
     }
 
     #[tokio::test]

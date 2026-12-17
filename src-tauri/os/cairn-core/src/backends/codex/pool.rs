@@ -36,6 +36,41 @@ impl PoolHost for CorePoolHost {
             .run_bearers
             .revoke_pool(server_id, "closed (pooled Codex server exited)");
     }
+    /// The server stays charged until its process is confirmed gone: reaped
+    /// here, or found gone (or its pid reused) by its recorded start token.
+    /// A process that could not be confirmed gone keeps its row open for the
+    /// next boot's orphan reconciliation.
+    fn server_exited(&self, server_id: &str, reaped: bool) {
+        let db = self.orch.db.local.clone();
+        let server_id = server_id.to_string();
+        let closed = crate::storage::run_db_blocking(move || async move {
+            let gone = reaped
+                || crate::storage::pool_server(&db, &server_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .and_then(|row| Some((row.pid?, row.start_token?)))
+                    .is_some_and(|(pid, token)| {
+                        cairn_common::process_identity::process_presence(pid, &token).is_gone()
+                    });
+            if gone {
+                crate::storage::close_pool_server(&db, &server_id, chrono::Utc::now().timestamp())
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(gone)
+        });
+        match closed {
+            Ok(true) => {}
+            Ok(false) => log::warn!(
+                "codex pool: server's exit was not confirmed; it stays charged until the next boot reconciles it"
+            ),
+            Err(error) => log::warn!("codex pool: could not record a server's exit: {error}"),
+        }
+        crate::execution::jobs::promote_private_lane(
+            &self.orch,
+            crate::storage::CODEX_POOL_SERVER_LANE,
+        );
+    }
     /// A call on a lost server fails closed, as it always has, so a parked
     /// workflow await resolves. A session is recovered on a successor, off
     /// the dispatcher thread that reported the loss.
@@ -102,7 +137,7 @@ pub mod testing {
         turn: Option<&str>,
     ) -> (Arc<PooledAttachment>, crossbeam_channel::Receiver<Value>) {
         let (attachment, notifications) = server
-            .attach(
+            .attach_for_test(
                 thread,
                 AttachmentKind::OneShot,
                 Some(run),
@@ -137,8 +172,9 @@ pub mod testing {
             },
             requests.clone(),
         );
+        let mut ticket = pools.reserve_slot(&"identity".to_string());
         let server = pools
-            .ensure(&"identity".to_string(), |_| {
+            .start_shard(&mut ticket, |_| {
                 Ok((
                     Arc::new(client),
                     Arc::new(QuietPoolHost) as Arc<dyn PoolHost>,

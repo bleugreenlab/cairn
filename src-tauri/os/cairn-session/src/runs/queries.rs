@@ -2303,6 +2303,56 @@ async fn load_pending_prompt_for_job(
     .map_err(CairnError::from)
 }
 
+/// Settle every shared Codex app-server an earlier boot recorded: stop the ones
+/// still provably running ([`crate::agent_process::orphan::reap_pool_servers`]),
+/// then forget every one whose end is settled, so nothing a predecessor started
+/// stays charged once it is gone. One that could not be confirmed stopped
+/// keeps its open row and its charge. A server this boot started (its id names
+/// `boot_at`) is never touched.
+pub(crate) async fn reconcile_pool_servers(
+    db: &LocalDb,
+    processes: &dyn crate::agent_process::orphan::ProcessTable,
+    boot_at: i64,
+) -> Result<(), CairnError> {
+    let ours = format!("codex-pool-{boot_at}-");
+    let earlier: Vec<crate::agent_process::orphan::RecordedPoolServer> =
+        cairn_db::storage::pool_servers(db)
+            .await
+            .map_err(CairnError::from)?
+            .into_iter()
+            .filter(|server| !server.server_id.starts_with(&ours))
+            .map(|server| crate::agent_process::orphan::RecordedPoolServer {
+                exited: server.exited_at.is_some(),
+                server_id: server.server_id,
+                pid: server.pid,
+                start_token: server.start_token,
+                boot_id: server.boot_id,
+            })
+            .collect();
+    if earlier.is_empty() {
+        return Ok(());
+    }
+    let this_boot = cairn_common::process_identity::boot_id();
+    let sweep =
+        crate::agent_process::orphan::reap_pool_servers(processes, &earlier, this_boot.as_deref());
+    log::info!(
+        "startup recovery: {} shared Codex server(s) from earlier boots, {} signalled, {} not confirmed stopped",
+        earlier.len(),
+        sweep.signalled.len(),
+        sweep.unconfirmed.len()
+    );
+    // A server not confirmed stopped may still be running: its row stays open,
+    // charged, and the next boot tries again with the identity it records.
+    let ids: Vec<String> = earlier
+        .into_iter()
+        .map(|server| server.server_id)
+        .filter(|id| !sweep.unconfirmed.contains(id))
+        .collect();
+    cairn_db::storage::delete_pool_servers(db, &ids)
+        .await
+        .map_err(CairnError::from)
+}
+
 /// Mark every run left non-terminal by a PREDECESSOR host as crashed, and stop any
 /// of their processes that outlived it.
 ///
@@ -2362,6 +2412,7 @@ async fn reconcile_stale_runs_db(
         })
         .await
         .map_err(CairnError::from)?;
+    reconcile_pool_servers(&db, processes, boot_at).await?;
     // Signalling happens BEFORE the rows are written, so each row records the
     // outcome it actually had rather than being corrected afterwards.
     let session_ids: Vec<String> = stale.iter().filter_map(|(_, s, _)| s.clone()).collect();
@@ -3249,6 +3300,40 @@ fn prompt_from_row(row: &Row) -> DbResult<Prompt> {
 
 #[cfg(test)]
 mod tests {
+    /// A predecessor's server that could not be confirmed stopped keeps its
+    /// open row, so its lane stays charged; one that was stopped, and one this
+    /// boot started, are handled apart.
+    #[tokio::test]
+    async fn a_predecessor_server_not_confirmed_stopped_stays_charged() {
+        let db = cairn_db::storage::migrated_test_db("pool-server-reconcile.db").await;
+        for (id, pid, token) in [
+            ("codex-pool-5-0", 100, "t-100"),
+            ("codex-pool-5-1", 200, "t-200"),
+            ("codex-pool-9-0", 300, "t-300"),
+        ] {
+            db.execute(
+                "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,pid,start_token,started_at)
+                 VALUES(?1,'k','codex-session-process',?2,?3,1)",
+                (id.to_string(), pid, token.to_string()),
+            )
+            .await
+            .unwrap();
+        }
+        // pid 100 is still its process and will not stop; pid 200 is gone.
+        let table = crate::agent_process::orphan::RecordingProcessTable::unable_to_stop(Vec::new())
+            .with_start_tokens(vec![(100, "t-100".to_string())]);
+        super::reconcile_pool_servers(&db, &table, 9).await.unwrap();
+        let mut left: Vec<String> = cairn_db::storage::pool_servers(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|server| server.server_id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["codex-pool-5-0", "codex-pool-9-0"]);
+        assert_eq!(table.stopped(), [100]);
+    }
+
     use super::*;
     use crate::agent_process::stream::ToolUseInfo;
     use serde_json::json;

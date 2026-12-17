@@ -45,6 +45,8 @@ pub mod liveness;
 pub(crate) mod node_selection;
 pub(crate) use node_selection::{pinned, probe_launch};
 mod ordinary_admission;
+#[cfg(test)]
+pub(crate) use ordinary_admission::start_leased_for_test;
 pub mod persistence;
 mod private_lane;
 pub(crate) mod replacement;

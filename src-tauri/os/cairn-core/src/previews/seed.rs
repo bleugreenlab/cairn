@@ -283,6 +283,7 @@ const OPERATIONAL: &[&str] = &[
     "checkpoint_runs",
     "ci_logs_cache",
     "codemap_cache",
+    "codex_pool_servers",
     "codex_watchdog_leases",
     "codex_watchdog_lifecycle",
     "command_contention_profiles",

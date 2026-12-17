@@ -483,6 +483,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "channel_cursor",
             "channel_state_card",
             "checkpoint_runs",
+            "codex_pool_servers",
             "codex_watchdog_leases",
             "codex_watchdog_lifecycle",
             "command_contention_profiles",

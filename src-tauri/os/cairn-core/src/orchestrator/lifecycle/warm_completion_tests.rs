@@ -978,7 +978,7 @@ fn register_pooled_session(
     thread: &str,
 ) -> crate::backends::codex::pool::AttachmentIdentity {
     let (attachment, _notifications) = server
-        .attach(
+        .attach_for_test(
             thread,
             crate::backends::codex::pool::AttachmentKind::Session,
             Some(run),
@@ -1008,7 +1008,7 @@ async fn a_lost_server_leaves_a_session_its_run_no_longer_holds_alone() {
     let (server, _stream, _requests) =
         crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
     let (old, _rx) = server
-        .attach(
+        .attach_for_test(
             "thread-old",
             crate::backends::codex::pool::AttachmentKind::Session,
             Some("run-pooled"),

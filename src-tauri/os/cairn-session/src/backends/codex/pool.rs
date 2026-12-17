@@ -54,7 +54,7 @@
 //!   loss.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,9 @@ use cairn_models::wire::codex_app_server::Notification;
 /// timeout.
 const RELEASE_STEP: Duration = Duration::from_secs(3);
 
+/// How long a closed server's process is waited for after it is stopped.
+const REAP_BOUND: Duration = Duration::from_secs(5);
+
 /// How long a liveness probe waits for `thread/loaded/list`.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -87,6 +90,12 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// of lookup and shut down once its other threads are let go.
 const UNCERTAIN_DRAIN_AT: usize = 3;
 
+/// Threads one shared server hosts at most. A key whose servers are all full
+/// opens another server (a shard) on the same key; what counts toward this is
+/// every thread slot the server holds, released and unconfirmed ones
+/// included, plus every outstanding [`SlotTicket`] on it.
+pub const SHARD_THREADS: usize = 64;
+
 /// Upper bounds, in milliseconds, of the `thread/start` latency buckets; the
 /// last bucket counts everything slower.
 pub const THREAD_START_BUCKETS_MS: [u64; 7] = [5, 25, 100, 500, 2_000, 10_000, 60_000];
@@ -100,6 +109,11 @@ pub trait PoolHost: Send + Sync {
     /// The server with this id has closed, planned or not: whatever was
     /// issued to it for its lifetime alone ends here.
     fn server_closed(&self, server_id: &str);
+    /// After [`Self::server_closed`], off every pool thread: the server's
+    /// process was stopped and waited for, and `reaped` says whether it was
+    /// confirmed gone. Until its exit is confirmed it still costs the host a
+    /// process.
+    fn server_exited(&self, _server_id: &str, _reaped: bool) {}
     /// The server was lost while attachments still held threads on it. Called
     /// once per server, after it has left lookup and [`Self::server_closed`]
     /// has run, outside every pool lock.
@@ -137,12 +151,31 @@ fn key_version(key: &str) -> Option<&str> {
 /// across successive servers on one key.
 static SERVER_SERIAL: AtomicU64 = AtomicU64::new(0);
 
-fn next_server_id() -> String {
+/// A server id unique across boots as well as within one: the boot names the
+/// process that started it, so a durable record of a server from an earlier
+/// boot is never mistaken for a server of this one.
+fn next_server_id(boot: i64) -> String {
     format!(
-        "codex-pool-{}",
+        "codex-pool-{boot}-{}",
         SERVER_SERIAL.fetch_add(1, Ordering::Relaxed)
     )
 }
+
+/// The pool key a concrete key (`pool_key#server_id`) names, and its server.
+pub fn split_concrete_key(key: &str) -> (&str, Option<&str>) {
+    match key.split_once(CONCRETE_SEPARATOR) {
+        Some((pool_key, server_id)) => (pool_key, Some(server_id)),
+        None => (key, None),
+    }
+}
+
+/// The key a claim pinned onto one server carries: its pool key and the
+/// server's id.
+pub fn concrete_key(pool_key: &str, server_id: &str) -> String {
+    format!("{pool_key}{CONCRETE_SEPARATOR}{server_id}")
+}
+
+const CONCRETE_SEPARATOR: char = '#';
 
 /// How long an attachment holds its thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -487,6 +520,10 @@ pub struct PooledAppServer {
     router: Arc<ThreadRouter>,
     /// Every thread this server holds or is letting go, by thread id.
     threads: Threads,
+    /// Slots reserved here by [`SlotTicket`]s not yet turned into threads.
+    /// Changed only under the `threads` lock, so a ticket's slot becomes its
+    /// thread's slot in one step.
+    tickets: AtomicUsize,
     next_reservation: AtomicU64,
     /// Out of lookup: shut down when its last thread is let go.
     retiring: AtomicBool,
@@ -523,6 +560,7 @@ impl PooledAppServer {
             key: key.to_string(),
             router,
             threads: Arc::default(),
+            tickets: AtomicUsize::new(0),
             next_reservation: AtomicU64::new(1),
             retiring: AtomicBool::new(false),
             lost: AtomicBool::new(false),
@@ -651,10 +689,77 @@ impl PooledAppServer {
         guard.as_ref().map(|child| child.id())
     }
 
+    /// Whether a new ticket may land here: live, in lookup, and not full.
+    /// Called with the server's thread slots locked.
+    fn has_room(&self, slots: &HashMap<String, ThreadSlot>) -> bool {
+        !self.is_lost()
+            && !self.is_closed()
+            && !self.retiring.load(Ordering::SeqCst)
+            && slots.len() + self.tickets.load(Ordering::SeqCst) < SHARD_THREADS
+    }
+
+    /// Give back one ticket's slot, and shut a retiring server down if that
+    /// was the last thing it held.
+    fn return_ticket(&self) {
+        {
+            let _slots = lock(&self.threads);
+            let held = self.tickets.load(Ordering::SeqCst);
+            self.tickets.store(held.saturating_sub(1), Ordering::SeqCst);
+        }
+        self.close_if_drained();
+    }
+
+    /// A ticket on this server, outside the pool's lookup: for tests that
+    /// drive one server directly.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn ticket(self: &Arc<Self>) -> SlotTicket {
+        {
+            let _slots = lock(&self.threads);
+            self.tickets.fetch_add(1, Ordering::SeqCst);
+        }
+        SlotTicket {
+            pool: self.pool.clone(),
+            key: self.key.clone(),
+            server_id: self.id.clone(),
+            server: Arc::downgrade(self),
+            new_shard: false,
+            held: true,
+        }
+    }
+
+    /// [`Self::reserve`] on a ticket of its own, for tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn reserve_for_test(
+        self: &Arc<Self>,
+        thread_id: &str,
+    ) -> Result<ThreadReservation, AttachRefused> {
+        self.reserve(thread_id, self.ticket())
+    }
+
+    /// [`Self::attach`] on a ticket of its own, for tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn attach_for_test(
+        self: &Arc<Self>,
+        thread_id: &str,
+        kind: AttachmentKind,
+        run_id: Option<&str>,
+        session_id: Option<&str>,
+        current_turn: Arc<Mutex<Option<String>>>,
+    ) -> Result<(PooledAttachment, Receiver<Value>), AttachRefused> {
+        self.attach(
+            thread_id,
+            self.ticket(),
+            kind,
+            run_id,
+            session_id,
+            current_turn,
+        )
+    }
+
     /// What this server looks like now.
     fn snapshot(&self, retiring: bool) -> PooledServerSnapshot {
         let now = Instant::now();
-        let (live_threads, sessions, releasing) = {
+        let (live_threads, sessions, releasing, tickets) = {
             let slots = lock(&self.threads);
             let attached = || {
                 slots.values().filter_map(|slot| match slot {
@@ -671,6 +776,7 @@ impl PooledAppServer {
                     .values()
                     .filter(|slot| matches!(slot, ThreadSlot::Releasing { .. }))
                     .count(),
+                self.tickets.load(Ordering::SeqCst),
             )
         };
         let stats = lock(&self.stats);
@@ -697,6 +803,7 @@ impl PooledAppServer {
             live_threads,
             sessions,
             releasing,
+            tickets,
             awaiting_unload,
             release_uncertain,
             confirmed_unloads: stats.confirmed_unloads,
@@ -716,6 +823,11 @@ impl PooledAppServer {
         &self.id
     }
 
+    /// The pool key this server serves.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     /// The server's router: a thread opened on it is `CodexServer::Shared`
     /// with this, and its reader answers through the router's client.
     pub fn router(&self) -> Arc<ThreadRouter> {
@@ -732,10 +844,17 @@ impl PooledAppServer {
 
     /// Hold `thread_id` on this server across the protocol calls that open
     /// it, so no release of it can run and no other owner can take it
-    /// meanwhile. Refused while another attachment holds it, while its
-    /// release is pending or unconfirmed, and on a lost server.
-    pub fn reserve(self: &Arc<Self>, thread_id: &str) -> Result<ThreadReservation, AttachRefused> {
-        if self.is_lost() || self.is_closed() {
+    /// meanwhile. The slot `ticket` reserved here becomes the thread's slot,
+    /// so the server is never charged twice for one thread. Refused while
+    /// another attachment holds it, while its release is pending or
+    /// unconfirmed, on a lost server, and for a ticket on another server;
+    /// a refused ticket is dropped, which gives its slot back.
+    pub fn reserve(
+        self: &Arc<Self>,
+        thread_id: &str,
+        mut ticket: SlotTicket,
+    ) -> Result<ThreadReservation, AttachRefused> {
+        if self.is_lost() || self.is_closed() || ticket.server_id != self.id {
             return Err(AttachRefused::ServerGone);
         }
         let reservation = self.next_reservation.fetch_add(1, Ordering::Relaxed);
@@ -754,6 +873,10 @@ impl PooledAppServer {
             }
         }
         slots.insert(thread_id.to_string(), ThreadSlot::Reserved { reservation });
+        ticket.held = false;
+        let held = self.tickets.load(Ordering::SeqCst);
+        self.tickets.store(held.saturating_sub(1), Ordering::SeqCst);
+        drop(slots);
         Ok(ThreadReservation {
             server: self.clone(),
             thread_id: thread_id.to_string(),
@@ -768,12 +891,13 @@ impl PooledAppServer {
     pub fn attach(
         self: &Arc<Self>,
         thread_id: &str,
+        ticket: SlotTicket,
         kind: AttachmentKind,
         run_id: Option<&str>,
         session_id: Option<&str>,
         current_turn: Arc<Mutex<Option<String>>>,
     ) -> Result<(PooledAttachment, Receiver<Value>), AttachRefused> {
-        let mut reservation = self.reserve(thread_id)?;
+        let mut reservation = self.reserve(thread_id, ticket)?;
         reservation.opened();
         reservation.attach(kind, run_id, session_id, current_turn)
     }
@@ -794,7 +918,8 @@ impl PooledAppServer {
     }
 
     /// Shut the process down if it is retiring and nothing is in progress on
-    /// it: no thread reserved, attached or being released. The thread slots
+    /// it: no ticket outstanding, no thread reserved, attached or being
+    /// released. The thread slots
     /// are held while the router decides "none routed" under the lock a route
     /// takes, so an open racing the retirement is refused or keeps the server
     /// up, and a release queued before the last route went finishes its
@@ -806,9 +931,10 @@ impl PooledAppServer {
             return;
         }
         let slots = lock(&self.threads);
-        let busy = slots
-            .values()
-            .any(|slot| !matches!(slot, ThreadSlot::Uncertain { .. }));
+        let busy = self.tickets.load(Ordering::SeqCst) > 0
+            || slots
+                .values()
+                .any(|slot| !matches!(slot, ThreadSlot::Uncertain { .. }));
         if !busy && self.router.close_if_idle() {
             drop(slots);
             self.router.client().shutdown();
@@ -1043,6 +1169,7 @@ impl PooledAppServer {
         };
         self.router.close();
         self.host.server_closed(&self.id);
+        self.reap_off_thread();
         if let Some(pool) = self.pool.upgrade() {
             pool.remove_server(self);
         }
@@ -1064,6 +1191,26 @@ impl PooledAppServer {
             cause,
             attachments,
         });
+    }
+
+    /// Stop the process and wait for it, on a thread of its own (never the
+    /// router's), then tell the host whether its exit is confirmed.
+    fn reap_off_thread(&self) {
+        let client = self.router.client();
+        let host = self.host.clone();
+        let id = self.id.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("{id}-reap"))
+            .spawn(move || {
+                let reaped = client.shutdown_and_reap(REAP_BOUND);
+                host.server_exited(&id, reaped);
+            });
+        if let Err(error) = spawned {
+            log::warn!(
+                "codex pool: could not wait for server {} to exit: {error}",
+                self.id
+            );
+        }
     }
 
     /// The one resume of a lost server's thread this server serves at a
@@ -1122,7 +1269,7 @@ impl PooledAppServer {
     ) -> Arc<Self> {
         let scoped_host = host.clone();
         Arc::new(Self::new(
-            next_server_id(),
+            next_server_id(0),
             key,
             ThreadRouter::new(client, move |client, message| {
                 Self::scoped(scoped_host.as_ref(), client, message)
@@ -1149,6 +1296,29 @@ impl ThreadReservation {
     /// an open that fails from here must let it go there.
     pub fn opened(&mut self) {
         self.opened = true;
+    }
+
+    /// Give this reservation's thread up and keep its slot on the server as
+    /// a ticket: for an open that came back under another thread id than the
+    /// one it reserved, which attaches that thread on the same slot. A thread
+    /// the server had opened is released, as on drop.
+    pub fn into_ticket(mut self) -> SlotTicket {
+        let server = self.server.clone();
+        {
+            let _slots = lock(&server.threads);
+            server.tickets.fetch_add(1, Ordering::SeqCst);
+        }
+        let ticket = SlotTicket {
+            pool: server.pool.clone(),
+            key: server.key.clone(),
+            server_id: server.id.clone(),
+            server: Arc::downgrade(&server),
+            new_shard: false,
+            held: true,
+        };
+        // Frees (or releases) the reserved thread; the slot is the ticket's.
+        self.let_go();
+        ticket
     }
 
     /// Publish the thread's route and run binding, before its first turn, so
@@ -1208,9 +1378,18 @@ impl ThreadReservation {
 
 impl Drop for ThreadReservation {
     fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+impl ThreadReservation {
+    /// Free the reserved thread, releasing it on the server if it had been
+    /// opened there. Once only.
+    fn let_go(&mut self) {
         if self.settled {
             return;
         }
+        self.settled = true;
         let server = &self.server;
         let release = {
             let mut slots = lock(&server.threads);
@@ -1400,6 +1579,8 @@ pub struct PooledServerSnapshot {
     pub sessions: usize,
     /// Threads whose release is queued or running.
     pub releasing: usize,
+    /// Slots reserved here by tickets not yet attached.
+    pub tickets: usize,
     /// Released threads (unsubscribe confirmed) the server has not yet been
     /// seen to unload.
     pub awaiting_unload: Vec<ReleasedThread>,
@@ -1437,41 +1618,420 @@ fn key_digest(key: &str) -> String {
         .collect()
 }
 
+/// One server on a key: running, or named by a ticket and not started yet.
+enum Shard {
+    Live(Arc<PooledAppServer>),
+    /// Minted by [`CodexAppServerPool::reserve_slot`]; its tickets are
+    /// counted here until one of their holders starts it, when the count
+    /// moves onto the server.
+    Pending {
+        id: String,
+        tickets: usize,
+    },
+}
+
+impl Shard {
+    fn id(&self) -> &str {
+        match self {
+            Self::Live(server) => &server.id,
+            Self::Pending { id, .. } => id,
+        }
+    }
+}
+
+/// One slot reserved on one server of a key, before the thread that will
+/// use it exists. Admission takes it when it leases a launch, so the lease
+/// knows which server the launch joins, or that it must start one; every
+/// other pooled open takes one inline. Never blocks. Its slot counts toward
+/// [`SHARD_THREADS`] until it is turned into a thread slot
+/// ([`PooledAppServer::reserve`]) or dropped, which gives it back.
+pub struct SlotTicket {
+    pool: Weak<CodexAppServerPool>,
+    key: PoolKey,
+    server_id: String,
+    /// The server the slot is counted on, once it runs.
+    server: Weak<PooledAppServer>,
+    new_shard: bool,
+    /// Whether the slot is still this ticket's to give back.
+    held: bool,
+}
+
+impl SlotTicket {
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The id of the server the slot is on, started or not.
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    /// `pool_key#server_id`: what a claim pinned to this slot carries.
+    pub fn concrete_key(&self) -> String {
+        concrete_key(&self.key, &self.server_id)
+    }
+
+    /// Whether the server was not running when the slot was taken, so
+    /// opening on it may start a process.
+    pub fn new_shard(&self) -> bool {
+        self.new_shard
+    }
+
+    /// Whether the slot is on a server that is gone or out of lookup:
+    /// lost, closed or retiring. A slot on a server not started yet is live.
+    pub fn is_stale(&self) -> bool {
+        match self.server.upgrade() {
+            Some(server) => {
+                server.is_lost() || server.is_closed() || server.retiring.load(Ordering::SeqCst)
+            }
+            None => self.pool.upgrade().is_none_or(|pool| {
+                !lock(&pool.pools)
+                    .get(&self.key)
+                    .is_some_and(|shards| shards.iter().any(|shard| shard.id() == self.server_id))
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for SlotTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotTicket")
+            .field("server_id", &self.server_id)
+            .field("new_shard", &self.new_shard)
+            .field("held", &self.held)
+            .finish()
+    }
+}
+
+impl Drop for SlotTicket {
+    fn drop(&mut self) {
+        if !std::mem::take(&mut self.held) {
+            return;
+        }
+        if let Some(server) = self.server.upgrade() {
+            server.return_ticket();
+        } else if let Some(pool) = self.pool.upgrade() {
+            pool.return_ticket(&self.key, &self.server_id);
+        }
+    }
+}
+
 /// Per-key pool of long-lived app-servers, owned by the `Orchestrator`.
 #[derive(Default)]
 pub struct CodexAppServerPool {
-    pools: Mutex<HashMap<PoolKey, Arc<PooledAppServer>>>,
-    /// Per-key init lock so two simultaneous first-callers don't double-spawn or
-    /// double-login the same app-server. Entries nobody holds are dropped at
+    /// Each key's servers, oldest first.
+    pools: Mutex<HashMap<PoolKey, Vec<Shard>>>,
+    /// Per-key init lock so two holders of one new shard's tickets don't
+    /// double-spawn or double-login it. Entries nobody holds are dropped at
     /// the next acquisition; a lock someone holds or waits on never is.
     init_locks: Mutex<HashMap<PoolKey, Arc<Mutex<()>>>>,
     /// Out of lookup, still serving the threads that started on them.
     retiring: Mutex<Vec<Arc<PooledAppServer>>>,
     /// Whether the background sweep has been started.
     sweeping: AtomicBool,
+    /// When this process began owning runs, which every server id names.
+    boot: i64,
+    /// The Codex release servers are started on, once a retirement named it:
+    /// a shard minted on any other is never started.
+    current_release: Mutex<Option<String>>,
+    /// Tickets admission took for runs whose start is in progress, by run:
+    /// handed from the start that holds the lease to the backend that opens
+    /// the run's thread ([`Self::admit`], [`Self::take_admitted`]).
+    admitted: Mutex<HashMap<String, SlotTicket>>,
+}
+
+/// A run's admitted ticket, deposited for the length of its start. Whatever
+/// the backend did not take is given back when this drops, so no exit from a
+/// start leaves a slot held.
+pub struct AdmittedSlot {
+    pool: Arc<CodexAppServerPool>,
+    run_id: String,
+}
+
+impl Drop for AdmittedSlot {
+    fn drop(&mut self) {
+        let unused = lock(&self.pool.admitted).remove(&self.run_id);
+        drop(unused);
+    }
 }
 
 impl CodexAppServerPool {
-    #[cfg(test)]
-    fn additional_resident_process_units(&self, key: &PoolKey) -> u32 {
-        u32::from(!lock(&self.pools).contains_key(key))
+    /// A pool whose server ids name `boot`, the time this process began
+    /// owning runs.
+    pub fn new(boot: i64) -> Self {
+        Self {
+            boot,
+            ..Self::default()
+        }
+    }
+
+    /// Hold `ticket` for `run_id`'s start, until the backend takes it or the
+    /// returned guard drops.
+    pub fn admit(self: &Arc<Self>, run_id: &str, ticket: SlotTicket) -> AdmittedSlot {
+        let replaced = lock(&self.admitted).insert(run_id.to_string(), ticket);
+        drop(replaced);
+        AdmittedSlot {
+            pool: self.clone(),
+            run_id: run_id.to_string(),
+        }
+    }
+
+    /// The ticket admission took for `run_id`'s start, once.
+    pub fn take_admitted(&self, run_id: &str) -> Option<SlotTicket> {
+        lock(&self.admitted).remove(run_id)
     }
 
     #[cfg(test)]
     fn insert_test_server(&self, key: PoolKey, server: Arc<PooledAppServer>) {
-        lock(&self.pools).insert(key, server);
+        lock(&self.pools)
+            .entry(key)
+            .or_default()
+            .push(Shard::Live(server));
+    }
+
+    fn live_shards(pools: &HashMap<PoolKey, Vec<Shard>>) -> Vec<Arc<PooledAppServer>> {
+        pools
+            .values()
+            .flatten()
+            .filter_map(|shard| match shard {
+                Shard::Live(server) => Some(server.clone()),
+                Shard::Pending { .. } => None,
+            })
+            .collect()
     }
 
     /// Every server, in lookup and retiring.
     fn servers(&self) -> Vec<Arc<PooledAppServer>> {
-        let mut servers: Vec<Arc<PooledAppServer>> = lock(&self.pools).values().cloned().collect();
+        let mut servers = Self::live_shards(&lock(&self.pools));
         servers.extend(lock(&self.retiring).iter().cloned());
         servers
     }
 
+    /// Reserve one slot on `key`: on its oldest server that is live, in
+    /// lookup and below [`SHARD_THREADS`], or on a shard minted for it, whose
+    /// first opener starts it ([`Self::start_shard`]) under exactly the id
+    /// the ticket names. Never blocks, so an open nested inside another can
+    /// never wait on a slot its parent holds.
+    pub fn reserve_slot(self: &Arc<Self>, key: &PoolKey) -> SlotTicket {
+        let mut pools = lock(&self.pools);
+        let shards = pools.entry(key.clone()).or_default();
+        for shard in shards.iter_mut() {
+            match shard {
+                Shard::Live(server) => {
+                    let slots = lock(&server.threads);
+                    if server.has_room(&slots) {
+                        server.tickets.fetch_add(1, Ordering::SeqCst);
+                        return SlotTicket {
+                            pool: Arc::downgrade(self),
+                            key: key.clone(),
+                            server_id: server.id.clone(),
+                            server: Arc::downgrade(server),
+                            new_shard: false,
+                            held: true,
+                        };
+                    }
+                }
+                Shard::Pending { id, tickets } if *tickets < SHARD_THREADS => {
+                    *tickets += 1;
+                    return SlotTicket {
+                        pool: Arc::downgrade(self),
+                        key: key.clone(),
+                        server_id: id.clone(),
+                        server: Weak::new(),
+                        new_shard: true,
+                        held: true,
+                    };
+                }
+                Shard::Pending { .. } => {}
+            }
+        }
+        let id = next_server_id(self.boot);
+        shards.push(Shard::Pending {
+            id: id.clone(),
+            tickets: 1,
+        });
+        SlotTicket {
+            pool: Arc::downgrade(self),
+            key: key.clone(),
+            server_id: id,
+            server: Weak::new(),
+            new_shard: true,
+            held: true,
+        }
+    }
+
+    /// Give back a ticket's slot whose server it never saw running.
+    fn return_ticket(&self, key: &str, server_id: &str) {
+        // In lookup: the server, or a shard not started yet whose count this
+        // gives back. Not in lookup: a server since retired or lost.
+        let live = {
+            let mut pools = lock(&self.pools);
+            let found = pools.get_mut(key).and_then(|shards| {
+                let at = shards.iter().position(|shard| shard.id() == server_id)?;
+                Some(match &mut shards[at] {
+                    Shard::Live(server) => Some(server.clone()),
+                    Shard::Pending { tickets, .. } => {
+                        *tickets = tickets.saturating_sub(1);
+                        if *tickets == 0 {
+                            shards.remove(at);
+                        }
+                        None
+                    }
+                })
+            });
+            if pools.get(key).is_some_and(Vec::is_empty) {
+                pools.remove(key);
+            }
+            match found {
+                Some(found) => found,
+                None => lock(&self.retiring)
+                    .iter()
+                    .find(|server| server.id == server_id)
+                    .cloned(),
+            }
+        };
+        let live = live.or_else(|| {
+            lock(&self.retiring)
+                .iter()
+                .find(|server| server.id == server_id)
+                .cloned()
+        });
+        if let Some(server) = live {
+            server.return_ticket();
+        }
+    }
+
+    /// The running server `ticket`'s slot is on, started now if it is the
+    /// first opener of a new shard. `build` performs the full spawn +
+    /// `initialize`/`initialized` + `account/login/start` handshake under
+    /// the key's init lock, given the id the server will have so anything it
+    /// issues the process can be scoped to that one server, and is called at
+    /// most once per shard while it succeeds. A failed build leaves the
+    /// shard to the ticket's other holders; once every ticket on it is gone
+    /// its id goes with them, never reused. Refused for a slot whose server
+    /// is gone, and for a shard on a Codex release since retired.
+    pub fn start_shard(
+        self: &Arc<Self>,
+        ticket: &mut SlotTicket,
+        build: impl FnOnce(&str) -> Result<(Arc<AppServerClient>, Arc<dyn PoolHost>), String>,
+    ) -> Result<Arc<PooledAppServer>, String> {
+        if let Some(server) = ticket.server.upgrade() {
+            return Ok(server);
+        }
+        // Serialize construction for this key. The lock guards no data, so a
+        // `build` that panicked under it leaves nothing to distrust: poison
+        // is ignored rather than wedging the key for good.
+        let init_lock = {
+            let mut locks = lock(&self.init_locks);
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(ticket.key.clone()).or_default().clone()
+        };
+        let _guard = lock(&init_lock);
+        let gone = || "the pooled Codex server this open was admitted onto is gone".to_string();
+        {
+            let pools = lock(&self.pools);
+            let shard = pools
+                .get(&ticket.key)
+                .and_then(|shards| shards.iter().find(|shard| shard.id() == ticket.server_id));
+            match shard {
+                // Another holder started it while this one waited.
+                Some(Shard::Live(server)) => {
+                    ticket.server = Arc::downgrade(server);
+                    return Ok(server.clone());
+                }
+                Some(Shard::Pending { .. }) => {}
+                None => return Err(gone()),
+            }
+        }
+        if let Some(current) = lock(&self.current_release).as_deref() {
+            if key_version(&ticket.key) != Some(current) {
+                return Err(format!(
+                    "not starting a Codex app-server on a release since replaced by {current}"
+                ));
+            }
+        }
+        let (client, host) = build(&ticket.server_id)?;
+        let server = PooledAppServer::start(
+            ticket.server_id.clone(),
+            &ticket.key,
+            client,
+            host,
+            Arc::downgrade(self),
+        );
+        enum Placed {
+            Live,
+            Retired,
+            Missing,
+        }
+        // Published under the lookup lock, judged against the current
+        // release read under it. A retirement records the release before it
+        // scans lookup, so either this sees the new release or the scan sees
+        // this server live and retires it: a server on a retired release is
+        // never left in lookup.
+        let placed = {
+            let mut pools = lock(&self.pools);
+            let retired = lock(&self.current_release)
+                .as_deref()
+                .is_some_and(|current| key_version(&ticket.key) != Some(current));
+            let shards = pools.get_mut(&ticket.key);
+            let at = shards.as_ref().and_then(|shards| {
+                shards
+                    .iter()
+                    .position(|shard| shard.id() == ticket.server_id)
+            });
+            match (shards, at) {
+                (Some(shards), Some(at)) => {
+                    if let Shard::Pending { tickets, .. } = &shards[at] {
+                        let _slots = lock(&server.threads);
+                        server.tickets.store(*tickets, Ordering::SeqCst);
+                    }
+                    if retired {
+                        shards.remove(at);
+                        if shards.is_empty() {
+                            pools.remove(&ticket.key);
+                        }
+                        server.retiring.store(true, Ordering::SeqCst);
+                        // Into retiring before lookup is released, so a
+                        // ticket given back meanwhile finds it in one or
+                        // the other.
+                        lock(&self.retiring).push(server.clone());
+                        Placed::Retired
+                    } else {
+                        shards[at] = Shard::Live(server.clone());
+                        Placed::Live
+                    }
+                }
+                _ => Placed::Missing,
+            }
+        };
+        match placed {
+            Placed::Live => {}
+            Placed::Retired => {
+                // Out of lookup and retiring: it shuts down through the
+                // ordinary close once its tickets are given back, and its
+                // end is reaped and recorded like any server's.
+                ticket.server = Arc::downgrade(&server);
+                return Err(
+                    "the Codex release changed while this app-server started; it is retired unused"
+                        .to_string(),
+                );
+            }
+            Placed::Missing => {
+                // Every ticket on it, this one included, holds it in lookup,
+                // so this is unreachable; a server nobody can find is shut
+                // down rather than left running.
+                server.router.client().shutdown();
+                return Err(gone());
+            }
+        }
+        ticket.server = Arc::downgrade(&server);
+        self.start_sweeper();
+        Ok(server)
+    }
+
     /// Every server this pool holds, in lookup and retiring.
     pub fn snapshot(&self) -> PoolSnapshot {
-        let in_lookup: Vec<Arc<PooledAppServer>> = lock(&self.pools).values().cloned().collect();
+        let in_lookup = Self::live_shards(&lock(&self.pools));
         let retiring: Vec<Arc<PooledAppServer>> = lock(&self.retiring).clone();
         let mut servers: Vec<PooledServerSnapshot> = in_lookup
             .iter()
@@ -1533,52 +2093,78 @@ impl CodexAppServerPool {
     /// thread starts one on `current`. Each retired server is shut down now if
     /// it is idle, else when its last thread is let go.
     pub fn retire_versions_except(&self, current: &str) {
+        *lock(&self.current_release) = Some(current.to_string());
         let retired: Vec<Arc<PooledAppServer>> = {
             let mut pools = lock(&self.pools);
-            let stale: Vec<PoolKey> = pools
-                .keys()
-                .filter(|key| key_version(key) != Some(current))
-                .cloned()
-                .collect();
-            stale.iter().filter_map(|key| pools.remove(key)).collect()
+            let mut retired = Vec::new();
+            for (key, shards) in pools.iter_mut() {
+                if key_version(key) == Some(current) {
+                    continue;
+                }
+                // A shard not started yet stays for its tickets to give
+                // back; it is never started on a retired release.
+                shards.retain(|shard| match shard {
+                    Shard::Live(server) => {
+                        retired.push(server.clone());
+                        false
+                    }
+                    Shard::Pending { .. } => true,
+                });
+            }
+            pools.retain(|_, shards| !shards.is_empty());
+            // Into retiring before lookup is released (lookup, then
+            // retiring, as a returned ticket takes them), so a ticket given
+            // back meanwhile finds each server in one or the other.
+            let mut retiring = lock(&self.retiring);
+            for server in &retired {
+                server.retiring.store(true, Ordering::SeqCst);
+                retiring.push(server.clone());
+            }
+            retired
         };
         for server in retired {
             log::info!("codex pool: retiring a server not on Codex {current}");
-            server.retiring.store(true, Ordering::SeqCst);
             server.close_if_drained();
-            if !server.is_closed() {
-                lock(&self.retiring).push(server);
-            }
         }
         lock(&self.retiring).retain(|server| !server.is_closed());
     }
 
     /// Move `server` from lookup to retiring, if it is in lookup.
+    /// Atomically for a ticket given back meanwhile: it finds the server in
+    /// lookup or in retiring, never in neither.
     fn move_to_retiring(&self, server: &Arc<PooledAppServer>) {
-        let removed = {
-            let mut pools = lock(&self.pools);
-            let ours = pools
-                .get(&server.key)
-                .is_some_and(|current| Arc::ptr_eq(current, server));
-            ours.then(|| pools.remove(&server.key)).flatten()
-        };
-        if let Some(server) = removed {
-            lock(&self.retiring).push(server);
+        let mut pools = lock(&self.pools);
+        if Self::take_from(&mut pools, server) {
+            lock(&self.retiring).push(server.clone());
         }
     }
 
-    /// Forget `server`, whether it is still in lookup or retiring. Matched by
-    /// identity, so a lost server's late report never removes a newer server
-    /// that took its key.
-    fn remove_server(&self, server: &PooledAppServer) {
-        let ours = |candidate: &Arc<PooledAppServer>| std::ptr::eq(candidate.as_ref(), server);
-        {
-            let mut pools = lock(&self.pools);
-            if pools.get(&server.key).is_some_and(ours) {
-                pools.remove(&server.key);
-            }
+    /// Take `server` out of its key's lookup, matched by identity so a lost
+    /// server's late report never removes a newer shard. Answers whether it
+    /// was there.
+    fn take_from_lookup(&self, server: &PooledAppServer) -> bool {
+        Self::take_from(&mut lock(&self.pools), server)
+    }
+
+    fn take_from(pools: &mut HashMap<PoolKey, Vec<Shard>>, server: &PooledAppServer) -> bool {
+        let Some(shards) = pools.get_mut(&server.key) else {
+            return false;
+        };
+        let before = shards.len();
+        shards.retain(|shard| {
+            !matches!(shard, Shard::Live(candidate) if std::ptr::eq(candidate.as_ref(), server))
+        });
+        let removed = shards.len() != before;
+        if shards.is_empty() {
+            pools.remove(&server.key);
         }
-        lock(&self.retiring).retain(|candidate| !ours(candidate));
+        removed
+    }
+
+    /// Forget `server`, whether it is still in lookup or retiring.
+    fn remove_server(&self, server: &PooledAppServer) {
+        self.take_from_lookup(server);
+        lock(&self.retiring).retain(|candidate| !std::ptr::eq(candidate.as_ref(), server));
     }
 
     /// Look after every occupied server once: retry the releases Codex never
@@ -1613,41 +2199,6 @@ impl CodexAppServerPool {
             self.sweeping.store(false, Ordering::SeqCst);
             log::error!("codex pool: could not start its sweep: {error}");
         }
-    }
-
-    /// Get-or-spawn the app-server for `key`. `build` performs the full spawn +
-    /// `initialize`/`initialized` + `account/login/start` handshake and returns
-    /// the ready client and its identity host; it runs at most once per key
-    /// under the per-key init lock, and is given the id the server will have,
-    /// so anything it issues the process can be scoped to that one server.
-    /// Starts the server's router on first build.
-    pub fn ensure(
-        self: &Arc<Self>,
-        key: &PoolKey,
-        build: impl FnOnce(&str) -> Result<(Arc<AppServerClient>, Arc<dyn PoolHost>), String>,
-    ) -> Result<Arc<PooledAppServer>, String> {
-        if let Some(existing) = lock(&self.pools).get(key).cloned() {
-            return Ok(existing);
-        }
-        // Serialize first-caller construction for this key. The lock guards no
-        // data, so a `build` that panicked under it leaves nothing to distrust:
-        // poison is ignored rather than wedging the key for good.
-        let init_lock = {
-            let mut locks = lock(&self.init_locks);
-            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            locks.entry(key.clone()).or_default().clone()
-        };
-        let _guard = lock(&init_lock);
-        // Another caller may have finished building while we waited.
-        if let Some(existing) = lock(&self.pools).get(key).cloned() {
-            return Ok(existing);
-        }
-        let id = next_server_id();
-        let (client, host) = build(&id)?;
-        let server = PooledAppServer::start(id, key, client, host, Arc::downgrade(self));
-        lock(&self.pools).insert(key.clone(), server.clone());
-        self.start_sweeper();
-        Ok(server)
     }
 }
 

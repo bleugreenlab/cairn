@@ -237,6 +237,10 @@ pub struct CodexImages {
     /// thread's directory however its turn ended, so the facet keeps nothing.
     pub codex_home: PathBuf,
     pub http: HttpImages,
+    /// The slot the call holds on its shared server for as long as the
+    /// transport lives, so a pool that bounds its threads per server counts
+    /// the call's workers, which open threads on the router directly.
+    pub slot: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl ImageTransport for CodexImages {
@@ -721,6 +725,7 @@ mod tests {
             server: router.clone(),
             codex_home: home.path().to_path_buf(),
             http: HttpImages,
+            slot: None,
         };
         let route = ImageRoute::Codex(CodexImageRoute::chatgpt(Some("gpt-worker".into())));
         let capabilities = ImageCapabilities::codex_image_gen();
@@ -909,6 +914,7 @@ mod tests {
             server: router,
             codex_home: home.to_path_buf(),
             http: HttpImages,
+            slot: None,
         };
         let route = ImageRoute::Codex(CodexImageRoute::chatgpt(None));
         let started = Instant::now();

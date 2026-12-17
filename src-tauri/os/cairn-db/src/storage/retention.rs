@@ -975,6 +975,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("trigger_accumulator_state", MARKER),
     keep("runtime_admission_cursors", MARKER),
     keep("runtime_admission_host_guard", MARKER),
+    keep(
+        "codex_pool_servers",
+        "bounded by the servers of one boot: startup orphan reconciliation deletes every earlier boot's rows",
+    ),
     keep("channel_cursor", MARKER),
     keep("route_decision_feedback_cursor", MARKER),
     keep(
