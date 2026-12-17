@@ -1,4 +1,3 @@
-//! Exercise the actual HTTP readers against the caller-owned persistence seam.
 use cairn_llm_wire::stream::{StreamSink, StreamSummary};
 use cairn_llm_wire::{anthropic_messages, openai_compat, openai_responses};
 use serde_json::{json, Value};

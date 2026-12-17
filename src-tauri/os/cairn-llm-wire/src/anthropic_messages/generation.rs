@@ -1,10 +1,3 @@
-//! Anthropic Messages response -> neutral [`Generation`].
-//!
-//! Tool-name canonicalization happens here, BEFORE anything is stored, pushed
-//! into the conversation, or executed, so execution, the stored transcript, and
-//! any replay all reference the dispatched verb. Otherwise a successful call
-//! replays under an invalid name and reinforces it in the model-facing history.
-
 use super::wire::{parse_cost, ContentBlock, MessagesMessage, MessagesResponse};
 use crate::{repair, Generation, ToolDefinition, TurnToolCall};
 use serde_json::Value;
@@ -26,9 +19,6 @@ pub fn into_generation(
     } = response;
     let cost = parse_cost(cost.as_ref());
 
-    // A block this build cannot describe is dropped rather than echoed: replaying
-    // a block Cairn could not parse would corrupt the conversation it is trying
-    // to preserve.
     let mut content: Vec<ContentBlock> = content
         .into_iter()
         .filter(ContentBlock::is_replayable)
@@ -58,9 +48,6 @@ pub fn into_generation(
             ContentBlock::ToolUse { id, name, input } => Some(TurnToolCall {
                 id: id.clone(),
                 name: name.clone(),
-                // Prefer the raw streamed argument text: a truncated payload has
-                // to reach the repair path as the model actually emitted it, not
-                // as the empty object a failed parse leaves behind.
                 arguments: raw_tool_input
                     .get(id)
                     .cloned()
@@ -70,9 +57,6 @@ pub fn into_generation(
         })
         .collect();
 
-    // Reasoning is persisted as this protocol's own block array, so a resumed
-    // turn replays thinking (and its signature) verbatim instead of translating
-    // it through a neutral shape that cannot carry a signature.
     let reasoning: Vec<Value> = content
         .iter()
         .filter(|block| {
@@ -97,15 +81,6 @@ pub fn into_generation(
     })
 }
 
-/// Anthropic's `stop_reason` in the turn loop's vocabulary.
-///
-/// The loop reads `"length"` as "the output was cut off at the token cap" and
-/// refuses to dispatch a side-effecting tool call that may be truncated.
-/// Anthropic spells that same condition `max_tokens`, so it is translated rather
-/// than passed through — leaving it untranslated would silently disarm the
-/// truncation guard. Every other reason passes through as itself, because
-/// pretending `end_turn` is a chat-completions `stop` would claim an equivalence
-/// this protocol does not have.
 fn neutral_finish_reason(stop_reason: String) -> String {
     match stop_reason.as_str() {
         "max_tokens" => "length".to_string(),

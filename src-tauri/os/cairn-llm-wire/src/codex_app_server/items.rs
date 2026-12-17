@@ -1,8 +1,5 @@
-//! Readers for the items a Codex turn produces.
-
 use serde_json::Value;
 
-/// The text of a streamed delta, under whichever key this server version uses.
 pub fn extract_app_server_delta(msg: &Value) -> Option<&str> {
     msg.pointer("/params/delta")
         .and_then(|v| v.as_str())
@@ -10,8 +7,6 @@ pub fn extract_app_server_delta(msg: &Value) -> Option<&str> {
         .or_else(|| msg.pointer("/params/textDelta").and_then(|v| v.as_str()))
 }
 
-/// A `commandExecution` item's command as display text and as argv. Codex sends
-/// either a single string or an argument array.
 pub fn extract_command_execution(command: &Value) -> (String, Vec<String>) {
     if let Some(command_str) = command.as_str() {
         return (command_str.to_string(), vec![command_str.to_string()]);
@@ -33,24 +28,15 @@ pub fn extract_command_execution(command: &Value) -> (String, Vec<String>) {
     (command_display, command_vec)
 }
 
-/// Extract display text from a Codex MCP CallToolResult.
-///
-/// The wire format is `Result<CallToolResult, String>` serialized as:
-///   `{"Ok": {"content": [{"type":"text","text":"..."}], "is_error": false}}`
-///   or `{"Err": "message"}`
-///
-/// Returns (display_text, is_error, optional raw value for storage).
 pub fn extract_mcp_result(result: &Option<Value>) -> (String, bool, Option<Value>) {
     let Some(val) = result else {
         return ("Completed".to_string(), false, None);
     };
 
-    // Handle Result::Err
     if let Some(err_str) = val.get("Err").and_then(|v| v.as_str()) {
         return (format!("Error: {}", err_str), true, Some(val.clone()));
     }
 
-    // Handle Result::Ok -> CallToolResult
     let call_result = val.get("Ok").unwrap_or(val);
 
     let is_err = call_result
@@ -80,7 +66,6 @@ pub fn extract_mcp_result(result: &Option<Value>) -> (String, bool, Option<Value
         text
     };
 
-    // Only store raw if there's non-text content (images, structured_content, etc.)
     let has_non_text = call_result
         .get("content")
         .and_then(|v| v.as_array())
@@ -98,10 +83,6 @@ pub fn extract_mcp_result(result: &Option<Value>) -> (String, bool, Option<Value
     (display, is_err, raw)
 }
 
-/// One MCP content block as display text: a text block's text, and a short
-/// marker for media and resources so a result that was only an image still
-/// says what it returned. Never a block's payload: image and audio data are
-/// base64 the transcript has no use for.
 fn mcp_content_block_text(block: &Value) -> Option<String> {
     let field = |name: &str| block.get(name).and_then(Value::as_str);
     match field("type")? {
@@ -119,9 +100,6 @@ fn mcp_content_block_text(block: &Value) -> Option<String> {
     }
 }
 
-/// A completed `mcpToolCall` item's result text, whether it failed, and its
-/// raw result for storage (see [`extract_mcp_result`]). A failed call carries
-/// `error: {message}` and no result, and its status says `failed`.
 pub fn summarize_mcp_tool_call(item: &Value) -> (String, bool, Option<Value>) {
     let failed = item.get("status").and_then(Value::as_str) == Some("failed");
     let error = item.get("error").filter(|error| !error.is_null());
@@ -145,7 +123,6 @@ pub fn summarize_mcp_tool_call(item: &Value) -> (String, bool, Option<Value>) {
     }
 }
 
-/// A completed `commandExecution` item's result text and whether it failed.
 pub fn summarize_command_result(item: &Value) -> (String, bool) {
     let aggregated = item
         .get("aggregatedOutput")
@@ -181,7 +158,6 @@ pub fn summarize_command_result(item: &Value) -> (String, bool) {
     (result_text, is_error)
 }
 
-/// A completed `fileChange` item's result text and whether it failed.
 pub fn summarize_file_change_result(item: &Value) -> (String, bool) {
     if let Some(err) = item.get("error").and_then(|v| v.as_str()) {
         return (format!("Error: {}", err), true);

@@ -1,22 +1,5 @@
-//! Tool definitions in a protocol-neutral shape, and Cairn's own three verbs.
-//!
-//! What a tool is named and what arguments it accepts is ONE fact about the
-//! host that dispatches it, not three facts about three wire protocols. Each
-//! protocol module serializes its own wrapper around a list of these
-//! (chat/completions nests `{"type":"function","function":{...}}`, Anthropic
-//! Messages names the schema `input_schema`, OpenAI Responses flattens
-//! name/parameters beside `strict`), so a change to a tool's schema reaches
-//! every family at once and the three cannot drift into describing different
-//! tools to different models.
-//!
-//! The list a request advertises is the caller's, through
-//! [`crate::GenerationConfig::tools`]. Cairn passes
-//! [`cairn_tool_definitions`]; a host outside Cairn passes its own.
-
 use serde_json::{json, Value};
 
-/// One tool as the model sees it: the dispatched name, the sentence that tells
-/// the model what it is for, and the JSON Schema for its arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDefinition {
     pub name: String,
@@ -38,11 +21,9 @@ impl ToolDefinition {
     }
 }
 
-/// Cairn's three verbs, in the order every protocol advertises them. An agent
-/// run is nothing but `read`/`write`/`run` calls.
 pub fn cairn_tool_definitions() -> Vec<ToolDefinition> {
-    // Messages requires a plain object schema at the root. The host validates
-    // which argument forms are mutually exclusive.
+    // WHY: Anthropic Messages requires an object-typed `input_schema` at the
+    // root of every tool.
     vec![
         ToolDefinition::new(
             "read",

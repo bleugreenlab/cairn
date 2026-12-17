@@ -1,15 +1,8 @@
-//! Rebuild the OpenAI-style message array an OpenAI-compatible turn sends: assemble the
-//! system + prior transcript + new user message, normalize assistant/tool groups,
-//! and map stored transcript events to chat messages.
-
 use super::wire::{default_function_type, ChatMessage, ToolCall, ToolFunction};
 use crate::replay::ReplayEvent;
 use crate::replay::{stored_reasoning_details, EMPTY_TOOL_RESULT, INTERRUPTED_TOOL_RESULT};
 use std::collections::HashMap;
 
-/// Reconstruct protocol-valid assistant/tool groups from persisted history.
-/// Results may be stored after unrelated events when a foreground prompt
-/// suspends a turn, so association is by call id rather than adjacency.
 pub fn normalize_tool_call_groups(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let mut stored_results = HashMap::new();
     let mut duplicate_results = Vec::new();
@@ -85,10 +78,7 @@ pub fn transcript_event_to_chat_message(
                     })
                     .collect::<Vec<_>>()
             });
-            // Replay structured reasoning verbatim and in original order.
             let reasoning_details = stored_reasoning_details(&event);
-            // A turn whose text came back blank replays as its tool calls
-            // alone, and as nothing at all when it has none.
             let content = event.content.filter(|text| !text.trim().is_empty());
             let tool_calls = tool_calls.filter(|calls| !calls.is_empty());
             if content.is_none() && tool_calls.is_none() {

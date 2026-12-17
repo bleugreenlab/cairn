@@ -1,7 +1,3 @@
-//! The post-context adapters a System One server holds: the ones it
-//! discovered on disk, the ones resident in memory, and a reload that
-//! discovers them again without a restart.
-
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -10,8 +6,6 @@ use serde_json::{json, Value};
 use crate::decisions::http::{get_whole, post_whole, DecisionsEndpoint, WholeReply};
 use crate::CompletionError;
 
-/// What `GET /v1/adapters` answers. Every field defaults, so a server that
-/// adds fields never breaks the read.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct AdapterListing {
@@ -19,7 +13,6 @@ pub struct AdapterListing {
     pub resident: Vec<ResidentAdapter>,
 }
 
-/// An adapter the server found on disk and can load by name.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct DiscoveredAdapter {
@@ -27,7 +20,6 @@ pub struct DiscoveredAdapter {
     pub path: String,
 }
 
-/// An adapter loaded against one model.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ResidentAdapter {
@@ -40,8 +32,6 @@ pub struct ResidentAdapter {
     pub nbytes: Option<u64>,
 }
 
-/// What `POST /v1/adapters/reload` answers: what it let go, and the
-/// listing after.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct AdapterReload {
@@ -50,7 +40,6 @@ pub struct AdapterReload {
     pub resident: Vec<ResidentAdapter>,
 }
 
-/// The adapters the deployment whose decision URL is `endpoint`'s holds.
 pub fn list_adapters(
     endpoint: &DecisionsEndpoint,
     timeout: Duration,
@@ -60,9 +49,6 @@ pub fn list_adapters(
     decode(reply.into_body_for(&adapters, "adapter listing")?)
 }
 
-/// Discover the deployment's adapters again, every one or only `name`,
-/// letting go of any whose files changed. A server that predates the route
-/// answers 404 or 405, which is [`CompletionError::NotServed`].
 pub fn reload_adapters(
     endpoint: &DecisionsEndpoint,
     name: Option<&str>,

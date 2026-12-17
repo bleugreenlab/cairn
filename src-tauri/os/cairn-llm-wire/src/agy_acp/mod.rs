@@ -1,14 +1,3 @@
-//! Antigravity CLI ACP wire: the JSON-RPC 2.0 stdio protocol `agy acp` speaks,
-//! plus the minimal refusal classifier and `agy usage --output-format
-//! stream-json` snapshot parser.
-//!
-//! Everything here is pure data and protocol mechanics measured against
-//! managed `agy` 1.5.23: outgoing JSON-RPC request/notification builders,
-//! incoming message classification (`session/update`, `session/prompt` results,
-//! `session/request_permission` evaluation), per-turn usage conversion, and
-//! account refusal classification. Process management and Cairn transcript
-//! integration live in `cairn-models` and `cairn-session`.
-
 pub mod cli_usage;
 pub mod protocol;
 pub mod refusal;

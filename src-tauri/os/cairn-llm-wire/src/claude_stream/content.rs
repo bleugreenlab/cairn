@@ -1,14 +1,9 @@
-//! Readers for the content of `user` and `assistant` messages.
-
 use serde_json::Value;
 
 use super::event::{ContentBlock, MessageContentInner};
 use super::tool_input::RejectedToolInput;
 use crate::replay::ToolUseInfo;
 
-/// Whether a `user` message is the user speaking or a tool's result coming
-/// back. The CLI sends both as `type: user`; only the content blocks tell them
-/// apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserContentKind {
     User,
@@ -24,7 +19,6 @@ impl UserContentKind {
     }
 }
 
-/// What a `user` message carries once its content blocks are read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserContent {
     pub kind: UserContentKind,
@@ -34,7 +28,6 @@ pub struct UserContent {
     pub is_error: bool,
 }
 
-/// What an `assistant` message carries once its content blocks are read.
 #[derive(Debug, Clone)]
 pub struct AssistantContent {
     pub text: Option<String>,
@@ -42,7 +35,6 @@ pub struct AssistantContent {
     pub thinking: Option<String>,
 }
 
-/// Extract content from user messages, handling both text and tool results.
 pub fn extract_user_content(content: &MessageContentInner) -> UserContent {
     match content {
         MessageContentInner::Text(s) => UserContent {
@@ -67,7 +59,6 @@ pub fn extract_user_content(content: &MessageContentInner) -> UserContent {
                         is_error,
                     } => {
                         tool_use_id = Some(id.clone());
-                        // Tool result content can be a string or array of content blocks
                         let result_text = match content {
                             Value::String(s) => s.clone(),
                             Value::Array(arr) => arr
@@ -91,7 +82,6 @@ pub fn extract_user_content(content: &MessageContentInner) -> UserContent {
             } else {
                 Some(texts.join("\n"))
             };
-            // If we have a tool result, this is a tool_result event
             if tool_result_text.is_some() {
                 UserContent {
                     kind: UserContentKind::ToolResult,
@@ -113,7 +103,6 @@ pub fn extract_user_content(content: &MessageContentInner) -> UserContent {
     }
 }
 
-/// Extract content, tool uses, and thinking from assistant messages.
 pub fn extract_assistant_content(content: &MessageContentInner) -> AssistantContent {
     match content {
         MessageContentInner::Text(s) => AssistantContent {
@@ -130,9 +119,6 @@ pub fn extract_assistant_content(content: &MessageContentInner) -> AssistantCont
                 match block {
                     ContentBlock::Text { text } => texts.push(text.clone()),
                     ContentBlock::ToolUse { id, name, input } => {
-                        // A rejected input costs a full re-authoring of the
-                        // payload and is otherwise visible only to whoever
-                        // reads the transcript, so account for it here.
                         if let Some(rejected) = RejectedToolInput::detect(input) {
                             log::warn!(
                                 "rejected-tool-input: {} never ran because the agent runtime could not \
@@ -156,14 +142,9 @@ pub fn extract_assistant_content(content: &MessageContentInner) -> AssistantCont
                             input: input.clone(),
                         });
                     }
-                    // A `thinking` block whose text is empty is the PRIVATE
-                    // reasoning disposition: the model reasoned, but the prose is
-                    // withheld and only its signature travels. That volume is
-                    // reported by the turn's `thinking_tokens`, never by this
-                    // field. Keeping it would yield `Some("")` for a private-only
-                    // message -- which is not `None`, and so defeats the
-                    // `is_none()` guards downstream that let real prose land --
-                    // and a leading newline when it precedes a visible block.
+                    // WHY: a private-only thinking block yields `None`, because
+                    // the downstream `is_none()` guards would let `Some("")`
+                    // land an empty prose row.
                     ContentBlock::Thinking { thinking } if !thinking.trim().is_empty() => {
                         thinking_blocks.push(thinking.clone());
                     }

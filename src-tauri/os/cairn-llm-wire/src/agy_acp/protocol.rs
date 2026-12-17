@@ -1,11 +1,3 @@
-//! Typed ACP JSON-RPC 2.0 request/notification builders and incoming message
-//! parsers for `agy acp`.
-//!
-//! ACP uses newline-delimited JSON-RPC 2.0 over stdio. Note that server-to-
-//! client requests (such as `session/request_permission`) may carry either a
-//! string (`"1"`) or numeric JSON-RPC `id`, so `id` is preserved as
-//! [`serde_json::Value`] and echoed verbatim in every reply.
-
 use base64::Engine;
 use serde_json::{json, Value};
 
@@ -14,13 +6,7 @@ use crate::replay::MessageImage;
 use super::refusal::{classify_refusal, ProviderRefusal};
 use super::usage::AcpTurnUsage;
 
-/// Default fallback text when a completed/failed tool update carried neither
-/// text content blocks nor `rawOutput`.
 pub const MISSING_TOOL_OUTPUT_FALLBACK: &str = "(result not reported by agy)";
-
-// ---------------------------------------------------------------------------
-// Outgoing JSON-RPC builders
-// ---------------------------------------------------------------------------
 
 pub fn jsonrpc_request(id: u64, method: &str, params: Value) -> Value {
     json!({
@@ -87,9 +73,6 @@ pub fn set_config_option_params(session_id: &str, config_id: &str, value: &str) 
     })
 }
 
-/// A `session/prompt` carrying `text` first, then one ACP `ImageContent`
-/// block per image in order, each naming its stored address as `uri` when it
-/// has one.
 pub fn session_prompt_params(session_id: &str, text: &str, images: &[MessageImage]) -> Value {
     let mut prompt = vec![json!({
         "type": "text",
@@ -112,9 +95,6 @@ pub fn session_prompt_params(session_id: &str, text: &str, images: &[MessageImag
     })
 }
 
-/// Whether an `initialize` result advertises image blocks in prompts
-/// (`agentCapabilities.promptCapabilities.image`). Absent or not a boolean is
-/// false.
 pub fn prompt_accepts_images(initialize_result: &Value) -> bool {
     initialize_result
         .pointer("/agentCapabilities/promptCapabilities/image")
@@ -161,12 +141,6 @@ pub fn method_not_found_response(id: Value, method: &str) -> Value {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Incoming JSON-RPC messages
-// ---------------------------------------------------------------------------
-
-/// A JSON-RPC 2.0 error object, preserving the raw payload for verbatim
-/// diagnostics when an unrecognized error or quota payload arrives.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsonRpcError {
     pub code: i64,
@@ -176,9 +150,6 @@ pub struct JsonRpcError {
 }
 
 impl JsonRpcError {
-    /// Inspect `message` and stringified `data` through [`classify_refusal`].
-    /// Returns the classified refusal alongside the evidence string that
-    /// triggered it.
     pub fn refusal_evidence(&self) -> Option<(ProviderRefusal, String)> {
         if let Some(refusal) = classify_refusal(&self.message) {
             return Some((refusal, self.message.clone()));
@@ -206,25 +177,23 @@ impl std::fmt::Display for JsonRpcError {
 
 impl std::error::Error for JsonRpcError {}
 
-/// One classified JSON-RPC 2.0 frame read from `agy acp`'s stdout.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IncomingMessage {
-    /// Server-to-client request (both `id` and `method` present).
     Request {
         id: Value,
         method: String,
         params: Value,
     },
-    /// Server-to-client notification (`method` present, no `id`).
-    Notification { method: String, params: Value },
-    /// Response to a client request (`id` present, no `method`).
+    Notification {
+        method: String,
+        params: Value,
+    },
     Response {
         id: Value,
         result: Result<Value, JsonRpcError>,
     },
 }
 
-/// Parse one stdout JSON-RPC line from `agy acp`.
 pub fn parse_incoming_message(line: &str) -> Result<IncomingMessage, String> {
     let raw: Value = serde_json::from_str(line.trim())
         .map_err(|error| format!("agy acp line is not JSON: {error}"))?;
@@ -276,14 +245,12 @@ pub fn parse_incoming_message(line: &str) -> Result<IncomingMessage, String> {
     }
 }
 
-/// The signed-in subscription tier reported by the official ACP runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyTier {
     pub id: String,
     pub name: String,
 }
 
-/// The `result` of `session/new`, `session/resume`, or `session/fork`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionOpenResult {
     pub session_id: String,
@@ -319,7 +286,6 @@ pub fn parse_session_open_result(raw: Value) -> Result<SessionOpenResult, String
     })
 }
 
-/// Typed `session/update` notification payload (`params.update`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionUpdate {
     AgentThoughtChunk {
@@ -354,7 +320,6 @@ pub enum SessionUpdate {
     },
 }
 
-/// Parse the `params` of a `session/update` notification.
 pub fn parse_session_update(params: &Value) -> Result<SessionUpdate, String> {
     let update = params
         .get("update")
@@ -419,8 +384,6 @@ fn extract_chunk_text(update: &Value) -> String {
     String::new()
 }
 
-/// Extract displayable tool output from a `tool_call_update`'s `content`
-/// blocks or `rawOutput`, falling back to [`MISSING_TOOL_OUTPUT_FALLBACK`].
 pub fn extract_tool_output(content: Option<&[Value]>, raw_output: Option<&Value>) -> String {
     if let Some(items) = content {
         let mut parts = Vec::new();
@@ -449,7 +412,6 @@ pub fn extract_tool_output(content: Option<&[Value]>, raw_output: Option<&Value>
     MISSING_TOOL_OUTPUT_FALLBACK.to_string()
 }
 
-/// Why `session/prompt` settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
     EndTurn,
@@ -457,7 +419,6 @@ pub enum StopReason {
     Other(String),
 }
 
-/// The settled `result` of `session/prompt`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptResult {
     pub stop_reason: StopReason,
@@ -488,10 +449,6 @@ pub fn parse_prompt_result(raw: Value) -> Result<PromptResult, String> {
         raw,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Permission requests & allow-list evaluation
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionOption {
@@ -553,15 +510,6 @@ pub fn parse_permission_request(id: Value, params: Value) -> PermissionRequest {
     }
 }
 
-/// Evaluate an ACP `session/request_permission` request against the strict
-/// attached-MCP-server allow-list.
-///
-/// Only tool names matching `mcp_<server>_<non-empty-tool>` for a server in
-/// `allowed_servers` (in production `["cairn"]`, so strictly `mcp_cairn_*`)
-/// are approved. Every native tool, built-in meta-tool (`call_mcp_tool`,
-/// `manage_task`, `list_resources`, `read_resource`), unknown MCP server, or
-/// missing/empty name is rejected using `reject_once` (`"deny"`), or
-/// `"cancelled"` if no reject option was offered.
 pub fn evaluate_permission(
     tool_name: Option<&str>,
     allowed_servers: &[String],
@@ -615,12 +563,6 @@ fn is_allowed_mcp_tool(name: &str, allowed_servers: &[String]) -> bool {
     })
 }
 
-/// Normalize an ACP MCP tool name (`mcp_<server>_<tool>`) into Cairn's
-/// canonical `mcp__<server>__<tool>` format for `SessionEvent::ToolCall`.
-///
-/// Picks the longest matching server prefix from `servers` so a server name
-/// containing underscores (e.g. `cairn_ext`) is matched unambiguously ahead of
-/// a shorter prefix (`cairn`). Unmatched names are returned unchanged.
 pub fn qualify_mcp_tool_name(name: &str, servers: &[String]) -> String {
     let Some(rest) = name.strip_prefix("mcp_") else {
         return name.to_string();

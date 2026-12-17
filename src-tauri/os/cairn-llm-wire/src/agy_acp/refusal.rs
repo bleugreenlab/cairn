@@ -1,33 +1,9 @@
-//! What agy's own error text says about the operator's Google account: that
-//! it ran out of quota, or that agy is not signed in.
-//!
-//! Measured shapes:
-//! - Under `agy acp`, signed out returns JSON-RPC error
-//!   `{ "code": -32000, "message": "Authentication required" }` on
-//!   `session/{new,load,resume,fork}`.
-//! - Under `agy usage --output-format stream-json`, signed out prints
-//!   `"authentication failed or timed out"` on the `result` and
-//!   `"Authentication required. Run \`agy\` to sign in."` on stderr.
-//!
-//! Exhausting the quota was deliberately not induced, so the quota phrases and
-//! the remaining sign-in phrases are those Google's CLIs and APIs use. A text
-//! this module does not recognise is an ordinary failure, never a guess. The
-//! only inputs are agy's own words (a JSON-RPC error, an unrecognized
-//! `stopReason`, a `usage` command error, or stderr when the process exits
-//! without a result); never a tool's output, which can quote anything.
-
 use serde::{Deserialize, Serialize};
 
-/// An account condition agy reported, which no retry by Cairn can change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderRefusal {
-    /// A usage quota or rate limit. `resets_at` is a reset time agy printed in
-    /// the same text, verbatim (RFC 3339), and nothing else: Cairn infers no
-    /// reset of its own.
     Quota { resets_at: Option<String> },
-    /// agy is not signed in, or its sign-in lapsed. Only the operator signs
-    /// in, by running `agy` themselves.
     AuthenticationRequired,
 }
 
@@ -59,8 +35,8 @@ const QUOTA: [&str; 9] = [
     "429",
 ];
 
-/// The account condition `text` reports, if it reports one. Authentication
-/// outranks quota: a signed-out CLI cannot know its quota.
+// WHY: callers pass only agy's own error text, because tool output can quote
+// anything and must never be classified as an account state.
 pub fn classify_refusal(text: &str) -> Option<ProviderRefusal> {
     let lower = text.to_ascii_lowercase();
     if AUTHENTICATION.iter().any(|phrase| lower.contains(phrase)) {
@@ -74,8 +50,6 @@ pub fn classify_refusal(text: &str) -> Option<ProviderRefusal> {
     None
 }
 
-/// The first RFC 3339 date-time in `text`, as written. A clock time with no
-/// date ("resets at 5pm") is not a reset Cairn can hold on.
 fn reported_reset(text: &str) -> Option<String> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'))
         .map(|token| token.trim_end_matches('.'))
@@ -150,7 +124,6 @@ mod tests {
                 resets_at: Some("2026-12-02T05:53:36-08:00".to_string())
             })
         );
-        // A clock time with no date, or a date with no zone, is no reset.
         for text in [
             "Usage limit reached, resets at 5pm",
             "429 Too Many Requests until 2026-12-08T19:53:36",

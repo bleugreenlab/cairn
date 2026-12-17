@@ -1,17 +1,7 @@
-//! The Codex error texts Cairn branches on.
-//!
-//! Codex reports these conditions only as human-readable JSON-RPC error
-//! messages, so each predicate here is a claim about the exact wording the
-//! pinned binary emits. The `codex-contract` suite asserts every predicate
-//! against the real binary's message, which is what makes a reworded string in
-//! a new Codex release fail the bump rather than silently change behavior.
-
 use serde_json::Value;
 
 pub use super::notification::is_selected_model_capacity_error;
 
-/// The human-readable message inside a JSON-RPC error, whether the transport
-/// handed over the bare error object, a whole response envelope, or plain text.
 pub fn json_rpc_error_message(error: &str) -> String {
     serde_json::from_str::<Value>(error)
         .ok()
@@ -25,13 +15,10 @@ pub fn json_rpc_error_message(error: &str) -> String {
         .unwrap_or_else(|| error.to_string())
 }
 
-/// `turn/interrupt` against a thread whose turn already ended.
 pub fn is_no_active_turn_error(error: &str) -> bool {
     json_rpc_error_message(error).contains("no active turn to interrupt")
 }
 
-/// The live turn id named by a `turn/interrupt` that targeted a stale turn
-/// ("expected active turn id A but found B"), so the interrupt can retry once.
 pub fn active_turn_id_from_mismatch(error: &str) -> Option<String> {
     let message = json_rpc_error_message(error);
     let found = message.split(" but found ").nth(1)?.trim();
@@ -44,12 +31,8 @@ pub fn active_turn_id_from_mismatch(error: &str) -> Option<String> {
         .then(|| active_turn_id.to_string())
 }
 
-/// A request naming a thread Codex no longer has, which Cairn answers by
-/// rebuilding a fresh thread from its own transcript. `thread/resume` and
-/// `thread/fork` say "no rollout found for thread id X"; `thread/goal/get`,
-/// which a resume asks first when it clears a native goal, says "thread not
-/// found: X". Both are what a thread removed by the Codex home's retention pass
-/// answers. An empty `thread_id` matches any thread.
+// WHY: Codex reports a thread removed by its retention pass only with these
+// messages.
 pub fn is_missing_thread_error(err: &str, thread_id: &str) -> bool {
     (err.contains("no rollout found for thread id") || err.contains("thread not found: "))
         && (thread_id.is_empty() || err.contains(thread_id))

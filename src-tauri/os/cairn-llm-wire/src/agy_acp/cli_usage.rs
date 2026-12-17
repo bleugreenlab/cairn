@@ -1,13 +1,6 @@
-//! Minimal parser for `agy usage --output-format stream-json`.
-//!
-//! Sessions speak `agy acp`, but quota snapshots still come from `agy usage
-//! --output-format stream-json`, which prints a `command_result` line and a
-//! closing `result` line.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// One stdout line from `agy usage --output-format stream-json`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UsageStreamEvent {
     CommandResult(CommandResult),
@@ -15,7 +8,6 @@ pub enum UsageStreamEvent {
     Other { event: String, raw: Value },
 }
 
-/// The `status` field on a `usage` stream's closing `result` line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResultStatus {
     #[serde(rename = "SUCCESS")]
@@ -26,7 +18,6 @@ pub enum ResultStatus {
     Other(String),
 }
 
-/// The closing `result` payload on `agy usage --output-format stream-json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UsageResult {
     pub status: ResultStatus,
@@ -34,7 +25,6 @@ pub struct UsageResult {
     pub error: Option<String>,
 }
 
-/// A slash command's structured answer (`command_result`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct CommandResult {
     #[serde(default)]
@@ -43,23 +33,17 @@ pub struct CommandResult {
     pub data: Value,
 }
 
-/// One quota window `/usage` reports, exactly as the CLI printed it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaBucket {
-    /// The model group the window covers (`Gemini Models`).
     pub group: String,
     pub id: String,
     pub name: String,
     pub window: Option<String>,
-    /// What is left, 0 to 1. Absent is unknown, never zero.
     pub remaining_fraction: Option<f64>,
-    /// When the window refills (RFC 3339). The CLI prints the Unix epoch for a
-    /// window nothing has drawn on; that reads as no reset time.
     pub reset_time: Option<String>,
 }
 
 impl CommandResult {
-    /// The quota windows of a `/usage` answer; empty for any other command.
     pub fn quota_buckets(&self) -> Vec<QuotaBucket> {
         if self.name != "usage" {
             return Vec::new();
@@ -85,6 +69,8 @@ impl CommandResult {
                             .get("remaining_fraction")
                             .and_then(Value::as_f64),
                         reset_time: text(bucket, "reset_time")
+                            // WHY: agy prints the Unix epoch as `reset_time`
+                            // for a window nothing has drawn on.
                             .filter(|time| !time.starts_with("1970-01-01")),
                     })
             })
@@ -92,7 +78,6 @@ impl CommandResult {
     }
 }
 
-/// Parse one stdout line from `agy usage --output-format stream-json`.
 pub fn parse_usage_event(line: &str) -> Result<UsageStreamEvent, String> {
     let raw: Value = serde_json::from_str(line.trim())
         .map_err(|error| format!("agy usage line is not JSON: {error}"))?;

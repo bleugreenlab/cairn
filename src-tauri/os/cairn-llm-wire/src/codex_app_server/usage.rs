@@ -1,11 +1,3 @@
-//! Token usage from `thread/tokenUsage/updated`.
-//!
-//! Codex counts the way OpenAI does: `inputTokens` is the whole prompt and
-//! `cachedInputTokens` the cached subset of it. Everything here normalizes into
-//! [`claude_stream::Usage`](crate::claude_stream::Usage), which is Anthropic's
-//! disjoint shape, so [`CodexUsageBreakdown::into_usage`] subtracts the cached
-//! tokens from the input rather than passing it through.
-
 use serde_json::Value;
 
 use crate::claude_stream::{OutputTokensDetails, Usage};
@@ -18,8 +10,6 @@ pub fn u64_pointer_as_i64(value: &Value, pointer: &str) -> i64 {
     value.pointer(pointer).and_then(|v| v.as_u64()).unwrap_or(0) as i64
 }
 
-/// One of Codex's token counter objects (`tokenUsage.last` or
-/// `tokenUsage.total`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CodexUsageBreakdown {
     input_tokens: u32,
@@ -53,6 +43,8 @@ impl CodexUsageBreakdown {
 
     pub fn into_usage(self) -> Usage {
         Usage {
+            // WHY: Codex's `inputTokens` already includes `cachedInputTokens`,
+            // unlike Anthropic's disjoint counts.
             input_tokens: self.input_tokens.saturating_sub(self.cached_input_tokens),
             output_tokens: self.output_tokens,
             cache_creation_input_tokens: None,
@@ -64,9 +56,6 @@ impl CodexUsageBreakdown {
     }
 }
 
-/// Sums one provider turn's usage across the several model responses Codex can
-/// run inside it, from the cumulative `total` where it can and the per-response
-/// `last` where it must.
 #[derive(Debug, Default)]
 pub struct CodexTurnUsageAccumulator {
     turn_usage: Option<Usage>,
@@ -95,8 +84,6 @@ impl CodexTurnUsageAccumulator {
                 last
             }
             (None, _) => {
-                // Without a cumulative baseline the next total cannot be safely
-                // differenced against an older snapshot without double-counting.
                 self.last_seen_total = None;
                 last
             }
@@ -149,25 +136,15 @@ pub fn add_usage(accumulated: &mut Option<Usage>, delta: Usage) {
     );
 }
 
-/// The context occupancy one `thread/tokenUsage/updated` reports.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodexContextUsage {
-    /// The latest response's usage, normalized.
     pub usage: Usage,
-    /// Tokens the context holds now: the latest response's `totalTokens`.
     pub used_tokens: i64,
-    /// The effective `modelContextWindow`, when the server reports one.
     pub context_window: Option<i64>,
     pub reasoning_tokens: i64,
     pub last_output_tokens: i64,
 }
 
-/// Read context occupancy from a token-usage notification's `params`.
-///
-/// Codex sends both `total` (cumulative across turns) and `last` (the latest
-/// response, which is current context occupancy). Occupancy must come from
-/// `last`; reading `total` recreates the historical >100% context bug, so this
-/// never looks at it.
 pub fn context_usage(params: &Value) -> Option<CodexContextUsage> {
     let last = params.pointer("/tokenUsage/last")?;
     let breakdown = CodexUsageBreakdown::from_value(last);

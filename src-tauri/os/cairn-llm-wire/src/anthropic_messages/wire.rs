@@ -1,11 +1,3 @@
-//! Anthropic Messages wire types: request/response content blocks, the named SSE
-//! event shapes, and the aggregator that rebuilds a message from block deltas.
-//! Pure data plus (de)serialization; no HTTP or orchestrator state.
-//!
-//! Shapes are taken from recorded OpenCode Go `/zen/go/v1/messages` traffic, not
-//! from vendor documentation: a gateway's dialect is the contract Cairn actually
-//! has to parse.
-
 use crate::replay::MessageContent;
 use crate::TurnUsage;
 use base64::Engine;
@@ -17,13 +9,6 @@ pub const SYSTEM_ROLE: &str = "system";
 pub const USER_ROLE: &str = "user";
 pub const ASSISTANT_ROLE: &str = "assistant";
 
-/// One message in the Messages conversation.
-///
-/// Anthropic carries the system prompt as a TOP-LEVEL request field rather than
-/// a message, but the neutral turn loop hands the adapter a flat `Vec<Message>`.
-/// So a system prompt rides here as a `system`-role message and
-/// [`super::http::build_body`] lifts it out into the request's `system` field.
-/// Nothing else in this module treats `system` as a legal wire role.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessagesMessage {
     pub role: String,
@@ -45,11 +30,6 @@ impl MessagesMessage {
         }
     }
 
-    /// A user turn's text and images as content blocks.
-    ///
-    /// Never emits an empty text block beside images: the provider rejects one,
-    /// and a persisted empty block makes every later replay of the conversation
-    /// fail the same way (CAIRN-3263).
     pub fn user_content(content: &MessageContent) -> Self {
         let mut blocks = Vec::with_capacity(content.images.len() + 1);
         if !content.text.trim().is_empty() {
@@ -70,9 +50,6 @@ impl MessagesMessage {
         }
     }
 
-    /// Tool results ride in a USER message on this protocol — there is no `tool`
-    /// role — which is why pairing a call to its result is a message-level move
-    /// here rather than a per-message one.
     pub fn tool_result(tool_use_id: String, content: String) -> Self {
         Self {
             role: USER_ROLE.to_string(),
@@ -105,11 +82,10 @@ pub enum ContentBlock {
     Text {
         text: String,
     },
-    /// Extended thinking. The `signature` is load-bearing on replay: Anthropic
-    /// rejects a thinking block whose signature is missing or altered, so it is
-    /// round-tripped verbatim rather than regenerated.
     Thinking {
         thinking: String,
+        // WHY: Anthropic rejects a missing or altered signature, so it is
+        // replayed verbatim.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
@@ -130,9 +106,6 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "is_false")]
         is_error: bool,
     },
-    /// A block type this build has no mapping for. Kept so an unrecognized block
-    /// cannot fail the whole parse, and dropped before anything is sent back:
-    /// echoing a block Cairn cannot describe would corrupt the replay.
     #[serde(other)]
     Unknown,
 }
@@ -167,12 +140,6 @@ pub struct ImageSource {
     pub data: String,
 }
 
-// === Usage ===
-
-/// Anthropic's usage object. Its input components are DISJOINT (`input_tokens`
-/// excludes cache reads and writes), which is why it is mapped through
-/// [`TurnUsage::from_anthropic`] rather than deserialized straight into the
-/// neutral shape.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MessagesUsage {
     #[serde(default)]
@@ -187,10 +154,6 @@ pub struct MessagesUsage {
     pub cache_creation: Option<CacheCreation>,
 }
 
-/// How a turn's cache writes split by lifetime. Anthropic prices a one-hour
-/// write at twice the input rate and a five-minute write at 1.25x, but no meter
-/// distinguishes a write's lifetime, so the split is kept in the stored usage
-/// (`prompt_tokens_details.cache_creation`) rather than metered.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CacheCreation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,11 +185,8 @@ impl MessagesUsage {
         usage
     }
 
-    /// Fold a later usage report over an earlier one.
-    ///
-    /// `message_start` announces zeroed counts and `message_delta` carries the
-    /// real ones, so later non-zero values win while anything the final report
-    /// omits keeps the value already seen.
+    // WHY: `message_start` reports zeroed counts and `message_delta` reports
+    // the real ones, so a later non-zero value wins.
     fn merge(&mut self, other: &MessagesUsage) {
         if other.input_tokens.is_some_and(|tokens| tokens > 0) || self.input_tokens.is_none() {
             self.input_tokens = other.input_tokens.or(self.input_tokens);
@@ -246,8 +206,7 @@ impl MessagesUsage {
     }
 }
 
-/// The gateway reports cost as a JSON string (`"cost":"0"`) where the rest of
-/// the wire uses numbers, so both spellings are accepted.
+// WHY: the gateway reports cost as a JSON string.
 pub fn parse_cost(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Number(number) => number.as_f64(),
@@ -255,8 +214,6 @@ pub fn parse_cost(value: Option<&Value>) -> Option<f64> {
         _ => None,
     }
 }
-
-// === Responses ===
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MessagesResponse {
@@ -272,16 +229,10 @@ pub struct MessagesResponse {
     pub usage: Option<MessagesUsage>,
     #[serde(default)]
     pub cost: Option<Value>,
-    /// True when the assistant's text already reached the frontend as a live
-    /// stream. Constructed from the stream; never present on the wire.
     #[serde(default)]
     pub streamed_text: bool,
-    /// Tool arguments exactly as the model emitted them, keyed by tool-use id.
-    ///
-    /// [`ContentBlock::ToolUse`] holds parsed JSON because that is what the wire
-    /// requires on replay, but a truncated argument string does not survive a
-    /// parse. The raw text is kept beside it so the turn loop's repair path sees
-    /// the truncation instead of a silently emptied payload.
+    // WHY: a truncated argument string does not parse, so the repair path
+    // reads this raw text, not the emptied object.
     #[serde(skip)]
     pub raw_tool_input: HashMap<String, String>,
 }
@@ -293,8 +244,6 @@ pub struct ApiError {
     #[serde(default)]
     pub message: Option<String>,
 }
-
-// === Streaming events ===
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -321,12 +270,10 @@ pub enum StreamEvent {
         usage: Option<MessagesUsage>,
     },
     MessageStop,
-    /// Keep-alive. The gateway also attaches the turn's cost to the final one.
     Ping {
         #[serde(default)]
         cost: Option<Value>,
     },
-    /// An error delivered in-band after the stream started (HTTP stays 200).
     Error {
         error: ApiError,
     },
@@ -369,8 +316,6 @@ pub enum BlockDelta {
     Unknown,
 }
 
-// === Streaming aggregate ===
-
 #[derive(Debug)]
 enum BlockBuilder {
     Text(String),
@@ -387,7 +332,6 @@ enum BlockBuilder {
     Ignored,
 }
 
-/// Rebuilds one assistant message from its streamed blocks.
 #[derive(Debug, Default)]
 pub struct StreamingMessage {
     pub id: Option<String>,
@@ -395,13 +339,6 @@ pub struct StreamingMessage {
     pub stop_reason: Option<String>,
     pub usage: Option<MessagesUsage>,
     pub cost: Option<f64>,
-    /// Whether the protocol's terminal event was actually observed.
-    ///
-    /// A chunked HTTP response can be closed by a proxy or upstream without
-    /// producing a read error, so "the stream ended" is NOT evidence that the
-    /// message finished. Without this, a truncated generation would be stored as
-    /// a success and a half-assembled tool call could be dispatched with no
-    /// trustworthy stop reason behind it.
     stopped: bool,
     blocks: Vec<BlockBuilder>,
 }
@@ -439,8 +376,9 @@ impl StreamingMessage {
                     ContentBlock::ToolUse { id, name, input } => BlockBuilder::ToolUse {
                         id: id.clone(),
                         name: name.clone(),
-                        // A non-streaming start can carry the whole input; a
-                        // streaming one sends `{}` and fills it via deltas.
+                        // WHY: a streaming block start sends `{}` and fills
+                        // input through deltas, so the empty object is not
+                        // concatenated.
                         json: match input {
                             Value::Object(map) if map.is_empty() => String::new(),
                             other => other.to_string(),
@@ -493,9 +431,6 @@ impl StreamingMessage {
         }
     }
 
-    /// Whether `message_stop` arrived. The gateway sends a cost-carrying ping
-    /// after it, so a stream that ends right after `message_stop` is still
-    /// complete — but one that ends before it is not.
     pub fn saw_terminal(&self) -> bool {
         self.stopped
     }
@@ -507,7 +442,6 @@ impl StreamingMessage {
         self.blocks[index] = builder;
     }
 
-    /// Everything the assistant said as text, in block order.
     pub fn text(&self) -> String {
         self.blocks
             .iter()
@@ -518,7 +452,6 @@ impl StreamingMessage {
             .collect()
     }
 
-    /// Everything the assistant thought, for the live thinking stream.
     pub fn thinking(&self) -> String {
         self.blocks
             .iter()
@@ -534,8 +467,6 @@ impl StreamingMessage {
         let mut raw_tool_input = HashMap::new();
         for block in self.blocks {
             match block {
-                // An empty text block is rejected on replay, so a block that
-                // opened but never received a delta is dropped rather than sent.
                 BlockBuilder::Text(text) if text.is_empty() => {}
                 BlockBuilder::Text(text) => content.push(ContentBlock::Text { text }),
                 BlockBuilder::Thinking {
@@ -553,9 +484,6 @@ impl StreamingMessage {
                     content.push(ContentBlock::ToolUse {
                         id,
                         name,
-                        // Replay needs a JSON object. Truncated arguments cannot
-                        // produce one; the raw text above is what the repair
-                        // path reads, and this keeps the replayed message legal.
                         input: serde_json::from_str(&json)
                             .unwrap_or_else(|_| Value::Object(Default::default())),
                     });

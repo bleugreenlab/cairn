@@ -1,9 +1,3 @@
-//! OpenAI Responses response -> neutral [`Generation`].
-//!
-//! Tool-name canonicalization happens here, BEFORE anything is stored, pushed
-//! into the conversation, or executed, so execution, the stored transcript, and
-//! any replay all reference the dispatched verb.
-
 use super::wire::{ContentPart, ResponsesItem, ResponsesResponse, ResponsesTurn};
 use crate::{repair, Generation, ToolDefinition, TurnToolCall};
 use serde_json::Value;
@@ -24,9 +18,6 @@ pub fn into_generation(
         streamed_text,
     } = response;
 
-    // An item this build cannot describe is dropped rather than echoed: replaying
-    // an item Cairn could not parse would corrupt the conversation it is trying
-    // to preserve.
     let mut output: Vec<ResponsesItem> = output
         .into_iter()
         .filter(ResponsesItem::is_replayable)
@@ -64,8 +55,6 @@ pub fn into_generation(
                 arguments,
                 ..
             } => Some(TurnToolCall {
-                // `call_id`, not the item id: a `function_call_output` that
-                // quotes the wrong one orphans the result.
                 id: call_id.clone(),
                 name: name.clone(),
                 arguments: arguments.clone(),
@@ -97,13 +86,6 @@ pub fn into_generation(
     })
 }
 
-/// This protocol's outcome in the turn loop's vocabulary.
-///
-/// The loop reads `"length"` as "the output was cut off at the token cap" and
-/// refuses to dispatch a side-effecting tool call that may be truncated.
-/// Responses reports that as `status: "incomplete"` with
-/// `incomplete_details.reason = "max_output_tokens"`, so it is translated —
-/// leaving it untranslated would silently disarm the truncation guard.
 fn finish_reason(status: Option<&str>, incomplete_reason: Option<&str>, has_calls: bool) -> String {
     if status == Some("incomplete") {
         return match incomplete_reason {

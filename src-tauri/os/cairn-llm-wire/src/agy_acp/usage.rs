@@ -1,18 +1,8 @@
-//! Per-turn usage conversion from `agy acp` `session/prompt` `result.usage`
-//! into Cairn's neutral [`TurnUsage`].
-//!
-//! Under `agy acp`, `result.usage` is the per-turn sum across all model calls
-//! in that turn (not session-cumulative like headless stream-json).
-//! `inputTokens`, `cachedReadTokens`, and `cachedWriteTokens` are disjoint
-//! input buckets, while `thoughtTokens` is a breakdown already included inside
-//! `outputTokens` (never added to it).
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::TurnUsage;
 
-/// Raw `result.usage` object returned when an ACP `session/prompt` settles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpTurnUsage {
@@ -30,14 +20,6 @@ pub struct AcpTurnUsage {
     pub total_tokens: Option<u64>,
 }
 
-/// Convert ACP per-turn usage counters into Cairn's neutral [`TurnUsage`].
-///
-/// - `prompt_tokens` = `inputTokens + cachedReadTokens + cachedWriteTokens`
-/// - `completion_tokens` = `outputTokens` (`thoughtTokens` is inside it)
-/// - `total_tokens` = `totalTokens`, or `prompt_tokens + completion_tokens` if absent
-/// - `prompt_tokens_details.cached_tokens` = `cachedReadTokens` when present
-/// - `prompt_tokens_details.cache_write_tokens` = `cachedWriteTokens` when `> 0`
-/// - `reasoning_tokens` = `thoughtTokens` when present
 pub fn neutral_usage(usage: &AcpTurnUsage) -> TurnUsage {
     let clamp = |tokens: u64| i32::try_from(tokens).unwrap_or(i32::MAX);
 

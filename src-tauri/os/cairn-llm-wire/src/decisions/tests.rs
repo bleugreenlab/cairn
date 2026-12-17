@@ -1,7 +1,3 @@
-//! The Decisions request and reply, pinned against the documented shape
-//! (https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions, which
-//! states it implements the OpenAI Decisions API's request and response).
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -84,8 +80,6 @@ fn the_request_body_is_the_documented_request() {
     );
 }
 
-/// The documented reply, verbatim, including the gateway's metadata (which
-/// the decoder must tolerate) and `output_tokens: 0`.
 const DOCUMENTED_REPLY: &str = r#"{
   "model": "openai/gpt-6-luna-decisions",
   "answers": [
@@ -122,8 +116,6 @@ const DOCUMENTED_REPLY: &str = r#"{
   }
 }"#;
 
-/// oMLX reports cached input at the top of `usage`; OpenAI nests it under
-/// `input_tokens_details`. Either is the one count, and a zero stays zero.
 #[test]
 fn cached_input_is_read_in_either_spelling() {
     let cached = |usage: &str| {
@@ -197,9 +189,6 @@ fn the_documented_reply_decodes_answer_for_answer() {
     assert_eq!(probabilities[1].value, 1);
 }
 
-/// A declined question arrives as `{"type":"refusal","name":...}` in its
-/// position, beside normally answered questions, and decodes as a refusal:
-/// not as a predicate or choice with probability 0.
 #[test]
 fn a_refused_question_decodes_as_a_refusal_in_its_position() {
     let reply = read(
@@ -219,7 +208,6 @@ fn a_refused_question_decodes_as_a_refusal_in_its_position() {
             name: Some("damaged".into())
         }
     );
-    // `confidence` and `probabilities` are optional on a choice.
     assert_eq!(
         reply.answers[1],
         WireAnswer::Choice {
@@ -261,8 +249,6 @@ fn an_unknown_answer_type_is_an_invalid_reply_not_a_guess() {
     );
 }
 
-/// Serve one request with `status` and `reply`, and hand back the request
-/// line, headers, and body exactly as they crossed the socket.
 fn serve_once(
     status: &'static str,
     reply: &'static str,

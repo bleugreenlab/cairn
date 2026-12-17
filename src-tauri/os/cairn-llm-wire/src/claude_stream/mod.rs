@@ -1,13 +1,3 @@
-//! Claude CLI stream-json: the line protocol `claude --output-format stream-json
-//! --input-format stream-json` speaks on stdout and stdin.
-//!
-//! Everything here is a fact about what the CLI emits or accepts: the typed
-//! event per stdout line, the readers that pull text, tool calls, and usage out
-//! of those events, the rules for when a turn has ended and what an early EOF
-//! proves, and the stdin messages that drive a running process. What Cairn
-//! does with those facts (the persisted transcript row, watchdog leases, host
-//! callbacks) belongs to the session runtime that consumes this module.
-
 mod content;
 mod event;
 mod evidence;

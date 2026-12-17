@@ -1,5 +1,3 @@
-//! OpenAI Chat Completions: wire values, generation, replay, and HTTP transport.
-
 pub mod context;
 pub mod conversation;
 pub mod generation;

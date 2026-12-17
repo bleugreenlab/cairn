@@ -1,9 +1,3 @@
-//! The System One request and reply, pinned against the two reference pages:
-//! TypeSafe's (https://docs.typesafe.ai/api/system-one, with the Choice and
-//! Score primitives at https://docs.typesafe.ai/primitives/choice and
-//! /primitives/score) and OpenRouter's
-//! (https://openrouter.ai/docs/api/api-reference/alphadecisions/submit-a-decisions-questions-and-answers-request).
-
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,8 +13,6 @@ use crate::decisions::http::DecisionsEndpoint;
 use crate::decisions::wire::{WireChoice, WireLevel, WireQuestion};
 use crate::CompletionError;
 
-/// OpenRouter's documented request, verbatim, except that its `noul` carries
-/// `criteria` for true and false: Cairn's predicate has no criteria to send.
 #[test]
 fn the_request_body_is_openrouters_documented_request() {
     let body = build_body(
@@ -109,8 +101,6 @@ fn the_request_body_is_openrouters_documented_request() {
     );
 }
 
-/// An option with no description is sent as `null`, as TypeSafe's `tone`
-/// example does; a level with one carries its label in front.
 #[test]
 fn undescribed_options_are_null_and_described_levels_keep_their_label() {
     let body = build_body(
@@ -155,7 +145,6 @@ fn undescribed_options_are_null_and_described_levels_keep_their_label() {
     );
 }
 
-/// TypeSafe's documented reply, verbatim.
 const TYPESAFE_NOUL_REPLY: &str = r#"{
   "model": "jev-latest",
   "answers": {
@@ -170,7 +159,6 @@ const TYPESAFE_NOUL_REPLY: &str = r#"{
   }
 }"#;
 
-/// OpenRouter's documented reply, verbatim.
 const OPENROUTER_REPLY: &str = r#"{
   "answers": {
     "is_bug": {
@@ -281,9 +269,6 @@ fn openrouters_documented_reply_decodes_answer_for_answer() {
     );
 }
 
-/// oMLX reports the part of the input its prefix cache served at the top of
-/// `usage`, OpenRouter under `input_tokens_details`; a reply that does not
-/// say leaves it unreported, and a reported zero stays zero.
 #[test]
 fn a_reply_reports_its_cached_input_only_when_it_says() {
     let cached = |usage: &str| {
@@ -312,8 +297,6 @@ fn a_reply_reports_its_cached_input_only_when_it_says() {
     );
 }
 
-/// A structured level (TypeSafe's `bug_severity` with examples) comes back in
-/// the legend as the object it was sent as.
 #[test]
 fn a_structured_legend_entry_is_kept_as_sent() {
     let reply = read(
@@ -328,9 +311,6 @@ fn a_structured_legend_entry_is_kept_as_sent() {
     assert_eq!(legend["0"]["what"], "Cosmetic; no impact to functionality");
 }
 
-/// Neither reference shows a refusal, so anything that is not a recognised
-/// answer is kept verbatim for the facet to read as one, rather than failing
-/// the whole reply or being coerced into a pick.
 #[test]
 fn an_answer_of_no_recognised_shape_is_kept_verbatim_not_guessed() {
     let reply = read(
@@ -346,7 +326,6 @@ fn an_answer_of_no_recognised_shape_is_kept_verbatim_not_guessed() {
         reply.answers["declined"],
         SystemOneAnswer::Unrecognised(json!({"type": "refusal", "reason": "unsafe"}))
     );
-    // A noul with no probability is not a noul of 0.
     assert_eq!(
         reply.answers["half"],
         SystemOneAnswer::Unrecognised(json!({"type": "noul"}))
@@ -363,8 +342,6 @@ fn an_unreadable_envelope_is_an_invalid_reply() {
     );
 }
 
-/// Serve one request with `status` and `reply`, and hand back the request
-/// exactly as it crossed the socket.
 fn serve_once(
     status: &'static str,
     reply: &'static str,
@@ -381,14 +358,10 @@ fn serve_once(
     (format!("http://{address}/api/alpha/decisions"), received)
 }
 
-/// Serve `script`'s replies in order, one per request, and a 500 to any
-/// request past its end. Each request's JSON body is sent before its reply,
-/// so every body is on the receiver by the time the call returns.
 fn serve_script(script: Vec<(&'static str, String)>) -> (String, std::sync::mpsc::Receiver<Value>) {
     serve_script_after(script, Duration::ZERO)
 }
 
-/// [`serve_script`], each reply sent `delay` after its request arrives.
 fn serve_script_after(
     script: Vec<(&'static str, String)>,
     delay: Duration,
@@ -500,9 +473,6 @@ fn the_post_goes_to_the_endpoint_with_the_bearer_key_and_reads_the_reply() {
     assert_eq!(sent["state"], "text");
 }
 
-/// TypeSafe's documented overflow (HTTP 400 with `max_tokens_exceeded`) is
-/// its own typed error, never retried and never read as a refused question,
-/// and it says what the endpoint's limits are and what lifts them.
 #[test]
 fn a_request_longer_than_the_context_is_refused_with_the_endpoints_limits() {
     let (url, _) = serve_once(
@@ -526,7 +496,6 @@ fn a_request_longer_than_the_context_is_refused_with_the_endpoints_limits() {
     assert!(!error.is_transient());
 }
 
-/// Any other 400 is the provider's sentence, as before.
 #[test]
 fn another_bad_request_is_not_a_context_refusal() {
     let (url, _) = serve_once("400 Bad Request", r#"{"detail":"too much nesting"}"#);
@@ -552,7 +521,6 @@ fn predicates(names: &[&str]) -> Value {
     )
 }
 
-/// OpenRouter's whole-request failure when its OpenAI model declines `name`.
 fn refusing(name: &str) -> (&'static str, String) {
     refusing_as("OpenAI", name)
 }
@@ -599,12 +567,9 @@ fn refused(reason: &str) -> SystemOneAnswer {
     }
 }
 
-/// A whole-request 502 naming one question is that question's refusal: the
-/// rest are asked again without it, and the reply answers all three.
 #[test]
 fn a_refused_question_is_dropped_and_the_rest_asked_again() {
     let (status, mut refusal) = refusing("b");
-    // Should a refusal body ever report usage, it is counted too.
     let mut parsed: Value = serde_json::from_str(&refusal).unwrap();
     parsed["usage"] = json!({"input_tokens": 100, "cost": 0.25});
     refusal = parsed.to_string();
@@ -642,8 +607,6 @@ fn a_refused_question_is_dropped_and_the_rest_asked_again() {
     );
 }
 
-/// A split call's cached count is summed where both requests report one,
-/// kept where only one does, and unreported where neither does.
 #[test]
 fn a_split_calls_cached_input_combines_across_its_requests() {
     let with_usage = |(status, body): (&'static str, String), usage: Value| {
@@ -676,8 +639,6 @@ fn a_split_calls_cached_input_combines_across_its_requests() {
     }
 }
 
-/// The match starts at `refused to answer question`, so an upstream other
-/// than OpenAI naming itself is read the same way.
 #[test]
 fn two_refusals_are_both_spliced_and_the_third_post_answers() {
     let (url, requests) = serve_script(vec![
@@ -709,8 +670,6 @@ fn two_refusals_are_both_spliced_and_the_third_post_answers() {
     );
 }
 
-/// A model that keeps refusing fails the call loudly, naming every refused
-/// question, rather than costing a round trip per question.
 #[test]
 fn a_fourth_refusal_fails_the_call_naming_every_refused_question() {
     let (url, requests) = serve_script(vec![
@@ -736,7 +695,6 @@ fn a_fourth_refusal_fails_the_call_naming_every_refused_question() {
     );
 }
 
-/// A refusal naming a question that was not asked is not one to act on.
 #[test]
 fn a_refusal_naming_a_question_not_asked_is_an_ordinary_upstream_error() {
     let (url, requests) = serve_script(vec![refusing("z"), answering(&["a"], 1, 0.0)]);
@@ -774,8 +732,6 @@ fn a_502_that_is_not_a_refusal_is_an_ordinary_upstream_error() {
     );
 }
 
-/// Refusing the only question left leaves nothing to ask: no empty request
-/// is posted, and the reply carries only the refusal.
 #[test]
 fn refusing_the_last_question_posts_nothing_more() {
     let (url, requests) = serve_script(vec![refusing("a"), answering(&[], 1, 0.0)]);
@@ -802,9 +758,6 @@ fn predicate(name: &str) -> WireQuestion {
     }
 }
 
-/// Images go at the top level in the order given, whatever the state is,
-/// and adapters land where they apply: the call's at the top, a question's
-/// override inside that question only.
 #[test]
 fn images_and_adapters_are_sent_only_where_set() {
     let options = SystemOneOptions {
@@ -862,9 +815,6 @@ fn segmented(names: &[&str]) -> Value {
     )
 }
 
-/// oMLX's two 409 bodies, the pre-check's top-level `missing` and its error
-/// envelope when a segment goes mid-call, both name the evicted ids; a body
-/// naming none means every segment.
 #[test]
 fn a_409_on_segment_state_names_the_evicted_segments() {
     for (reply, expected) in [
@@ -963,7 +913,6 @@ fn a_segment_is_built_at_the_segments_sibling_with_the_bearer_key() {
         sent,
         json!({"model": "inkling", "content": "fn main() {}", "path": "src/main.rs"})
     );
-    // An empty path is not sent.
     let unnamed = SegmentRequest {
         model: "m".into(),
         content: "c".into(),
@@ -1012,7 +961,6 @@ fn adapters_are_listed_and_reloaded_at_their_siblings() {
     }
 }
 
-/// An older server without the route says so as a sentence, not a bare 404.
 #[test]
 fn a_server_without_adapter_reload_is_not_served() {
     for status in ["404 Not Found", "405 Method Not Allowed"] {
@@ -1029,15 +977,11 @@ fn a_server_without_adapter_reload_is_not_served() {
     }
 }
 
-/// A refused question's reported usage, and any the 409 body reports, ride
-/// out on the eviction so the caller that resends still meters them; a bare
-/// 409 after nothing reported carries none.
 #[test]
 fn an_eviction_carries_the_usage_reported_before_it() {
     let (status, refusal) = refusing("b");
     let mut refusal: Value = serde_json::from_str(&refusal).unwrap();
     refusal["usage"] = json!({"input_tokens": 100, "cost": 0.25});
-    // The script serves only while its receiver lives.
     let (url, _requests) = serve_script(vec![
         (status, refusal.to_string()),
         (
@@ -1066,9 +1010,6 @@ fn an_eviction_carries_the_usage_reported_before_it() {
     );
 }
 
-/// The timeout bounds the whole call, refusal retries included: a refusal
-/// that arrives late leaves its retry only what is left, so the call ends
-/// when its caller stops waiting rather than a fresh timeout later.
 #[test]
 fn refusal_retries_share_the_calls_timeout() {
     let (url, requests) = serve_script_after(

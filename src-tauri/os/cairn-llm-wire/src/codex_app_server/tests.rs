@@ -1,6 +1,3 @@
-//! Codex app-server contract tests: notification classification, the terminal
-//! rule, usage normalization, and the goal and input payloads.
-
 use serde_json::{json, Value};
 
 use super::goal::{parse_response, Goal, GoalResponse};
@@ -196,8 +193,6 @@ fn a_message_with_an_id_and_no_result_is_a_server_request() {
             method: "item/commandExecution/requestApproval"
         }
     );
-    // A response to our own request carries the id beside a result, and a
-    // method-less message is never a request.
     let response = json!({"id": 7, "method": "turn/start", "result": {}});
     assert!(!matches!(
         Notification::parse(&response),
@@ -222,7 +217,6 @@ fn the_token_refresh_request_is_named_apart_from_other_requests() {
     );
     assert!(!parsed.ends_turn());
 
-    // The same method answering a request of ours is not a request.
     let answered =
         json!({"id": "req-9", "method": "account/chatgptAuthTokens/refresh", "result": {}});
     let parsed = Notification::parse(&answered);
@@ -553,8 +547,6 @@ fn an_image_serializes_as_a_native_codex_image_without_base64_text() {
     assert!(!serialized[0]["text"].as_str().unwrap().contains(encoded));
 }
 
-/// Items recorded from codex-cli 0.153.3 (cairn/4905's probe), with the
-/// megabytes of base64 cut to a stand-in.
 mod image_generation {
     use super::*;
 
@@ -602,8 +594,6 @@ mod image_generation {
         assert_eq!(image.failure, None);
     }
 
-    /// The quota shape is Codex's own (`ext/items/src/image_generation.rs`):
-    /// tagged by `type`.
     #[test]
     fn a_quota_hit_carries_its_limit_and_reset() {
         let item = json!({

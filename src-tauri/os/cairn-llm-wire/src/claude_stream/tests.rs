@@ -1,7 +1,3 @@
-//! Claude stream-json contract tests. The tool-input payloads are real
-//! rejections recovered from `__unparsedToolInput` markers; the event lines are
-//! the shapes the CLI emits.
-
 use std::io::Cursor;
 
 use serde_json::Value;
@@ -10,14 +6,8 @@ use super::*;
 use crate::codex_app_server::build_codex_input;
 use crate::replay::{MessageContent, MessageImage};
 
-// Every payload below is a real rejected tool input, recovered from the
-// `__unparsedToolInput` markers the runtime handed back on this machine.
-
 #[test]
 fn a_rejected_call_survives_parsing_carrying_its_marker() {
-    // The runtime still emits the assistant message; only the input is
-    // replaced. The block has to survive parsing with the marker intact,
-    // because that is the whole record of a call that never ran.
     let line = r#"{"type":"assistant","uuid":"u1","session_id":"s1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"mcp__cairn__read","input":{"__unparsedToolInput":{"len":87,"raw":"{}"}}}]}}"#;
     let (event, _raw) = parse_event(line).expect("assistant event parses");
     let ClaudeEvent::Assistant { message, .. } = event else {
@@ -29,8 +19,6 @@ fn a_rejected_call_survives_parsing_carrying_its_marker() {
     assert_eq!(uses[0].name, "mcp__cairn__read");
     let rejected = RejectedToolInput::detect(&uses[0].input).expect("marker survives parsing");
     assert_eq!(rejected.len, 87);
-    // Only two bytes were retained of eighty-seven, so no verdict is
-    // available from the prefix alone.
     assert_eq!(rejected.defect, InputDefect::BeyondCapture);
 }
 
@@ -155,7 +143,6 @@ fn test_parse_rate_limit_event() {
 
 #[test]
 fn test_parse_unknown_event_type_is_ok() {
-    // A future/unmodeled event type must parse cleanly to Unknown, not error.
     let json = r#"{"type":"some_future_event","foo":42}"#;
     let (event, _raw) = parse_event(json).expect("unknown type should parse, not error");
     assert!(matches!(event, ClaudeEvent::Unknown));
@@ -225,11 +212,6 @@ fn an_assistant_message_without_blocks_has_no_tools() {
     assert_eq!(assistant.thinking, None);
 }
 
-// Reasoning arrives in one of two dispositions, distinguished ONLY by whether
-// the block's text is empty: visible intent prose, or private reasoning whose
-// text is withheld and whose volume is reported by `thinking_tokens`. Both are
-// ordinary `thinking` blocks on the wire.
-
 fn thinking_of(blocks: Vec<ContentBlock>) -> Option<String> {
     extract_assistant_content(&MessageContentInner::Blocks(blocks)).thinking
 }
@@ -242,8 +224,6 @@ fn reasoning(text: &str) -> ContentBlock {
 
 #[test]
 fn a_private_reasoning_block_yields_no_prose() {
-    // Not `Some("")`: that is not `None`, so it would defeat the downstream
-    // `is_none()` backfill guards and persist an empty-prose orphan row.
     assert_eq!(thinking_of(vec![reasoning("")]), None);
 }
 
@@ -258,8 +238,6 @@ fn a_private_block_before_a_visible_one_leaves_no_separator() {
 
 #[test]
 fn a_signature_delta_is_discarded_rather_than_modeled() {
-    // The standing guarantee that the opaque private-reasoning payload never
-    // enters Cairn: there is no variant to carry it, so it parses as Unknown.
     let delta: DeltaContent = serde_json::from_value(serde_json::json!({
         "type": "signature_delta",
         "signature": "<redacted>",
@@ -267,7 +245,6 @@ fn a_signature_delta_is_discarded_rather_than_modeled() {
     .expect("a signature delta must parse, not error");
     assert!(matches!(delta, DeltaContent::Unknown));
 
-    // Nor does a consolidated thinking block retain its signature.
     let block: ContentBlock = serde_json::from_value(serde_json::json!({
         "type": "thinking",
         "thinking": "",
@@ -337,7 +314,6 @@ fn only_a_result_is_terminal() {
 
 #[test]
 fn the_cli_resume_miss_is_session_unresolvable() {
-    // Verbatim from the runner log that opened CAIRN-3104.
     assert_eq!(
         stderr_failure(
             "No conversation found with session ID: 5c7fe52a-b0bd-4f3b-8bde-d7af9a2b2b93"
@@ -348,8 +324,6 @@ fn the_cli_resume_miss_is_session_unresolvable() {
 
 #[test]
 fn the_cli_session_id_collision_is_in_use() {
-    // Verbatim from the runner log that opened cairn/4978. Not
-    // SessionUnresolvable: the conversation exists, so no reseed is owed.
     assert_eq!(
         stderr_failure("Error: Session ID 30fb0390-c508-4345-b87a-fd0f2f10f1b5 is already in use."),
         Some(StderrFailure::SessionIdInUse)
@@ -363,7 +337,6 @@ fn ordinary_stderr_proves_no_failure() {
         stderr_failure("(node:12345) ExperimentalWarning: stream/web is experimental"),
         None
     );
-    // Merely naming a session is neither failure.
     assert_eq!(
         stderr_failure("Resuming session ID: 5c7fe52a-b0bd-4f3b-8bde-d7af9a2b2b93"),
         None
@@ -413,17 +386,12 @@ fn only_bare_names_are_builtins() {
         ]),
         serde_json::json!([]),
     );
-    // Everything Cairn offers is an MCP tool, whatever the server, and the
-    // schema answer channel is the CLI's own; a bare name can only be a
-    // built-in the CLI declared.
     assert_eq!(
         init::builtin_tools(&init),
         vec!["ListAgents", "SendMessage"]
     );
 }
 
-/// Claude Code's own init for an agent launch with Cairn's server attached,
-/// recorded by the claude-contract suite's record mode from the pinned CLI.
 #[test]
 fn the_recorded_agent_launch_declares_only_cairn_tools() {
     let init = Init::from_data(
@@ -436,8 +404,6 @@ fn the_recorded_agent_launch_declares_only_cairn_tools() {
     assert!(init::builtin_tools(&init).is_empty(), "{init:?}");
 }
 
-/// A schema-constrained call declares StructuredOutput, which is how its
-/// answer arrives, and that is not a built-in.
 #[test]
 fn the_recorded_schema_call_declares_only_structured_output() {
     let init = Init::from_data(
@@ -713,7 +679,6 @@ fn an_environment_push_is_one_top_level_line() {
 
 #[test]
 fn the_cli_s_environment_ack_carries_its_request_id_inside_the_response() {
-    // As measured from CLI 2.1.296.
     let (ack, _) = parse_event(
         r#"{"type":"control_response","response":{"subtype":"success","request_id":"env-push-1"}}"#,
     )
@@ -785,8 +750,6 @@ fn assistant_credit_depletion_followed_by_generic_error_result_is_terminal() {
     assert_eq!(terminal_provider_depletion(false, &data, pending), None);
 }
 
-/// What Anthropic answers every request on an account whose owner has not
-/// accepted its updated Consumer Terms, as the CLI reported it on 2026-10-25.
 const TERMS_REFUSAL: &str = "API Error: 400 We've updated our Consumer Terms and Privacy Policy. You'll need to accept them in claude.ai with the email in /status to continue.";
 
 #[test]
@@ -812,11 +775,9 @@ fn a_structured_terms_refusal_classifies_whatever_its_status() {
         Some(ProviderDepletion::TermsAcceptance)
     );
 
-    // An unrelated structured 400 is not an account condition.
     let (other, _) = parse_event(r#"{"type":"assistant","uuid":"a1","session_id":"s1","is_api_error_message":true,"api_error_status":400,"message":{"role":"assistant","content":"API Error: 400 prompt is too long"}}"#).unwrap();
     assert_eq!(other.provider_depletion(), None);
 
-    // The same words in ordinary prose are inert.
     let prose = serde_json::json!({
         "type": "assistant", "uuid": "a1", "session_id": "s1",
         "message": {"role": "assistant", "content": TERMS_REFUSAL}

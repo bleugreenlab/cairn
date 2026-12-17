@@ -1,10 +1,3 @@
-//! OpenAI Responses transport: request construction, the typed lifecycle SSE
-//! reader, and one-shot completion.
-//!
-//! Provider-neutral. The URL and authentication arrive as
-//! [`ResponsesEndpoint`], so this module serves OpenCode Go's gateway today and
-//! a direct OpenAI key later without branching on either.
-
 use super::wire::{
     ResponseStreamEvent, ResponsesItem, ResponsesResponse, ResponsesTurn, StreamingResponse,
 };
@@ -21,12 +14,9 @@ use std::time::Duration;
 
 const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Where a Responses deployment lives and how it authenticates.
 #[derive(Debug, Clone)]
 pub struct ResponsesEndpoint {
-    /// What to call this deployment in an error a user will read.
     pub provider_name: String,
-    /// The backend key transcript rows and usage are attributed to.
     pub backend_key: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
@@ -46,8 +36,6 @@ impl ResponsesEndpoint {
     }
 }
 
-/// Tools in the Responses wrapper: name and parameters flattened beside a
-/// `type` discriminator, with an explicit `strict` flag.
 pub fn tool_schemas(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
         .iter()
@@ -57,15 +45,14 @@ pub fn tool_schemas(tools: &[ToolDefinition]) -> Vec<Value> {
                 "name": tool.name,
                 "description": tool.description,
                 "parameters": tool.input_schema,
-                // Cairn's tool schemas allow extra keys by design (a `write`
-                // change payload varies by target), which strict mode forbids.
+                // WHY: strict mode rejects the extra keys that Cairn's write
+                // payloads carry.
                 "strict": false,
             })
         })
         .collect()
 }
 
-/// Split the flat turn list into this protocol's `instructions` and `input`.
 fn split_instructions(turns: &[ResponsesTurn]) -> (String, Vec<&ResponsesItem>) {
     let mut instructions = String::new();
     let mut input = Vec::new();
@@ -81,15 +68,6 @@ fn split_instructions(turns: &[ResponsesTurn]) -> (String, Vec<&ResponsesItem>) 
     (instructions, input)
 }
 
-/// Build the request body for one generation.
-///
-/// The whole input list is sent every turn rather than a `previous_response_id`:
-/// Cairn resumes a session from its own transcript, so a conversation that only
-/// exists on the provider's side is one Cairn cannot continue.
-///
-/// `extras` merge after the knobs and before the output schema, so a
-/// provider's extras can override a knob but never the schema the caller
-/// asked for.
 pub fn build_body(
     model: &str,
     turns: &[ResponsesTurn],
@@ -111,9 +89,6 @@ pub fn build_body(
         body["instructions"] = json!(instructions);
     }
     if let Some(effort) = config.reasoning_effort.as_deref() {
-        // Responses takes an effort word natively, so the configured value passes
-        // through as written; an effort a model does not accept comes back as
-        // the provider's own refusal, which says more than a silent coercion.
         body["reasoning"] = json!({ "effort": effort });
     }
     if let Some(object) = body.as_object_mut() {
@@ -127,16 +102,8 @@ pub fn build_body(
     body
 }
 
-/// Where [`apply_output_schema`] puts the schema in a Responses body. The
-/// transport serializes this subtree in the [`crate::schema_order`] contract.
 pub(crate) const OUTPUT_SCHEMA_PATH: &[&str] = &["text", "format", "schema"];
 
-/// Constrain the response to Cairn's output schema using this protocol's native
-/// JSON-schema format, serialized with its properties in the
-/// [`crate::schema_order`] contract because a strict decoder generates keys in
-/// schema order. Cairn's server-side validation of the stored artifact catches
-/// a schema violation but not an optional field the decoder foreclosed, since
-/// that result is still schema-valid. A no-op when the run carries no schema.
 pub fn apply_output_schema(body: &mut Value, schema: Option<&Value>) {
     let Some(schema) = schema else {
         return;
@@ -151,7 +118,6 @@ pub fn apply_output_schema(body: &mut Value, schema: Option<&Value>) {
     });
 }
 
-/// POST one non-streaming generation, for the tool-free one-shot completion path.
 pub fn post_response(
     endpoint: &ResponsesEndpoint,
     body: Value,
@@ -202,8 +168,6 @@ pub fn post_response(
     Ok(ResponsesResponse::from_envelope(envelope))
 }
 
-/// POST one streaming generation, pushing text and reasoning summaries to the
-/// live transcript as they arrive and returning the rebuilt response.
 pub fn post_response_streaming(
     endpoint: &ResponsesEndpoint,
     body: Value,
@@ -247,8 +211,6 @@ pub fn post_response_streaming(
     let mut streamed_text = false;
     let reader = BufReader::new(response);
     for line in reader.lines() {
-        // The cancel flag is observed at SSE line boundaries. Dropping the
-        // response closes the connection so the provider stops generating.
         if cancel.load(Ordering::SeqCst) {
             break;
         }
@@ -263,9 +225,6 @@ pub fn post_response_streaming(
                 format!("{} stream read failed: {error}", endpoint.provider_name)
             }
         })?;
-        // The event name is carried in the `data` payload's own `type` field, so
-        // the `event:` lines are redundant. This protocol has no `[DONE]`
-        // sentinel: a terminal lifecycle event ends the exchange.
         let Some(data) = line.strip_prefix("data:") else {
             continue;
         };
@@ -281,9 +240,6 @@ pub fn post_response_streaming(
         })?;
 
         if let ResponseStreamEvent::Failed { response } = &event {
-            // A failure after the stream started. Finalize any open live stream
-            // so it is not left dangling, then surface the failure rather than
-            // storing a partial success.
             finalize_stream(sink, streamed_text, &aggregate)?;
             let error = response.error.as_ref();
             return Err(format!(
@@ -313,8 +269,6 @@ pub fn post_response_streaming(
             streamed_text = true;
         }
 
-        // An incomplete response is a real, storable outcome (the output cap was
-        // reached), not an error — it just ends the exchange here.
         if aggregate.saw_terminal() {
             break;
         }
@@ -330,7 +284,6 @@ pub fn post_response_streaming(
     Ok(aggregate.into_response(streamed_text))
 }
 
-/// What completion looks like on the Responses wire.
 pub const TERMINAL_EVENTS: &str = "response.completed or response.incomplete";
 
 fn finalize_stream(

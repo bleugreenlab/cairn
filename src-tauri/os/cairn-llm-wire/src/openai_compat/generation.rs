@@ -1,14 +1,3 @@
-//! Streamed chat-completions response -> neutral [`Generation`].
-//!
-//! Every provider riding the OpenAI-compatible path converges here, so tool-name
-//! canonicalization happens exactly once, in one place, for all of them, and
-//! only ever onto a tool the request advertised. The
-//! normalization runs BEFORE anything is stored, pushed into the conversation,
-//! or executed, so execution, the stored transcript, and any replay/resume all
-//! reference the dispatched verb. Otherwise a successful call replays under an
-//! invalid name like `Write_File` or `mcp__cairn__run` and reinforces it in the
-//! model-facing history.
-
 use crate::openai_compat::wire::{ChatContent, ChatMessage, ChatResponse};
 use crate::{repair, Generation, ToolDefinition, TurnToolCall};
 
@@ -109,8 +98,6 @@ mod tests {
         .expect("a response with one tool call produces a generation");
 
         assert_eq!(generation.tool_calls[0].name, "run");
-        // The message pushed back into the conversation carries the canonical
-        // name too, so a resume does not reinforce the alias.
         assert_eq!(
             generation.assistant_message.tool_calls.as_ref().unwrap()[0]
                 .function

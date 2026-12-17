@@ -1,10 +1,3 @@
-//! OpenAI Responses contract tests.
-//!
-//! The fixtures under `testdata/` are recordings of real OpenCode Go
-//! `/zen/go/v1/responses` traffic with identifiers rewritten, so these assert
-//! against the dialect Cairn actually has to parse. Nothing here touches the
-//! network or needs credentials.
-
 use super::conversation::{
     normalize_call_pairs, transcript_event_to_items, trim_conversation_to_budget, user_item,
 };
@@ -21,8 +14,6 @@ use serde_json::{json, Map};
 
 const PROVIDER: &str = "OpenCode Go";
 
-/// A user input item built the way production builds one, so these tests
-/// exercise the real constructor rather than a test-only shortcut beside it.
 fn user_message(text: impl Into<String>) -> ResponsesItem {
     user_item(&MessageContent::text(text.into()))
 }
@@ -44,8 +35,6 @@ fn config(
     }
 }
 
-/// Replay a recorded stream through the aggregator exactly as the transport
-/// does, so these tests exercise the same parsing path a live turn uses.
 fn replay(fixture: &str) -> ResponsesResponse {
     let mut aggregate = StreamingResponse::default();
     let mut streamed_text = false;
@@ -67,8 +56,6 @@ fn replay(fixture: &str) -> ResponsesResponse {
     aggregate.into_response(streamed_text)
 }
 
-// === Request construction ===
-
 #[test]
 fn the_system_prompt_becomes_instructions_not_an_input_item() {
     let turns = vec![
@@ -88,8 +75,6 @@ fn the_system_prompt_becomes_instructions_not_an_input_item() {
 
 #[test]
 fn tools_are_advertised_in_this_protocols_own_wrapper() {
-    // Same three verbs as every other family, flattened beside a `type`
-    // discriminator rather than nested under a `function` object.
     let tools = tool_schemas(&crate::cairn_tool_definitions());
     assert_eq!(tools[0]["type"], json!("function"));
     assert_eq!(tools[1]["parameters"]["required"][0], json!("changes"));
@@ -115,8 +100,6 @@ fn a_request_with_no_tools_sends_no_tool_keys() {
 
 #[test]
 fn a_configured_effort_reaches_the_provider_as_written() {
-    // Responses takes an effort word natively, so unlike the Messages family
-    // there is nothing to invent here.
     let body = build_body(
         "gpt-5.6-luna",
         &[ResponsesTurn::one(user_message("hi".to_string()))],
@@ -149,8 +132,6 @@ fn a_schema_constrained_run_uses_the_native_json_schema_format() {
 
 #[test]
 fn the_response_schema_is_serialized_required_first() {
-    // The transport serializes `OUTPUT_SCHEMA_PATH` in the schema-order
-    // contract; this pins that the path is where `apply_output_schema` writes.
     let schema: serde_json::Value = serde_json::from_str(
         r#"{"type":"object","properties":{"title":{},"content":{},"summary":{}},"required":["title","content"]}"#,
     )
@@ -178,9 +159,6 @@ fn no_schema_leaves_the_response_unconstrained() {
 
 #[test]
 fn the_whole_transcript_is_replayed_rather_than_a_previous_response_id() {
-    // Cairn resumes from its own persisted transcript, across restarts and
-    // across gateways that need not retain anything, so a conversation that
-    // only exists on the provider's side is one Cairn cannot continue.
     let turns = vec![
         ResponsesTurn::one(user_message("first".to_string())),
         ResponsesTurn::one(ResponsesItem::assistant_text("reply".to_string())),
@@ -192,13 +170,8 @@ fn the_whole_transcript_is_replayed_rather_than_a_previous_response_id() {
     assert!(body.get("previous_response_id").is_none());
 }
 
-// === Streaming ===
-
 #[test]
 fn assistant_text_survives_a_terminal_envelope_that_drops_its_message() {
-    // Recorded behaviour: `response.completed` carried ONLY the function-call
-    // item, dropping the message that had streamed beside it. Trusting the
-    // terminal envelope's `output` would silently lose the assistant's text.
     let generation = into_generation(
         replay(TOOL_CALL_STREAM),
         PROVIDER,
@@ -218,8 +191,6 @@ fn function_calls_keep_their_call_ids_names_and_arguments() {
     .expect("maps");
 
     assert_eq!(generation.tool_calls.len(), 2);
-    // `call_id`, not the item id: a function_call_output quoting the wrong one
-    // orphans the result.
     assert_eq!(generation.tool_calls[0].id, "call-first");
     assert_eq!(generation.tool_calls[0].name, "read");
     assert_eq!(
@@ -232,9 +203,6 @@ fn function_calls_keep_their_call_ids_names_and_arguments() {
 
 #[test]
 fn streamed_argument_deltas_survive_a_done_event_that_reports_them_empty() {
-    // The fixture's `output_item.done` re-sends the call with `arguments: ""`
-    // after the deltas carried the real payload. Taking the finished item
-    // verbatim would erase what was just streamed.
     let generation = into_generation(
         replay(TOOL_CALL_STREAM),
         PROVIDER,
@@ -273,10 +241,6 @@ fn tool_names_are_canonicalized_before_dispatch_and_before_replay() {
 
 #[test]
 fn an_output_cap_cutoff_reaches_the_loop_as_length() {
-    // The loop refuses to dispatch a possibly-truncated side-effecting call when
-    // it sees "length". Responses reports that as status `incomplete` with
-    // reason `max_output_tokens`, so leaving it untranslated would disarm the
-    // truncation guard.
     let generation = into_generation(
         replay(INCOMPLETE_STREAM),
         PROVIDER,
@@ -285,7 +249,6 @@ fn an_output_cap_cutoff_reaches_the_loop_as_length() {
     .expect("maps");
 
     assert_eq!(generation.finish_reason.as_deref(), Some("length"));
-    // The partially-streamed arguments still reach the repair path as written.
     assert_eq!(generation.tool_calls.len(), 1);
     assert!(
         generation.tool_calls[0].arguments.ends_with("fn main"),
@@ -324,12 +287,8 @@ fn an_unrecognized_event_does_not_fail_the_whole_stream() {
     assert!(matches!(event, ResponseStreamEvent::Unknown));
 }
 
-// === Reasoning and usage ===
-
 #[test]
 fn reasoning_items_round_trip_with_their_opaque_content() {
-    // The provider validates `encrypted_content` on continuation; a summary
-    // alone will not stand in for it.
     let envelope: ResponseEnvelope =
         serde_json::from_str(REASONING_RESPONSE).expect("the fixture parses");
     let generation = into_generation(
@@ -352,16 +311,12 @@ fn reasoning_items_round_trip_with_their_opaque_content() {
         .as_str()
         .unwrap_or_default()
         .contains("391"));
-    // Reasoning is not assistant text.
     assert_eq!(generation.assistant_text, "17 × 23 = **391**");
     assert_eq!(generation.finish_reason.as_deref(), Some("stop"));
 }
 
 #[test]
 fn responses_usage_passes_through_with_its_reasoning_tokens() {
-    // Unlike Anthropic, this protocol already counts the way the neutral shape
-    // does: `input_tokens` is the whole prompt with the cached subset named
-    // beside it, so the components are NOT recombined.
     let generation = into_generation(
         replay(TOOL_CALL_STREAM),
         PROVIDER,
@@ -391,8 +346,6 @@ fn a_string_cost_is_read_as_a_number() {
     .expect("maps");
     assert_eq!(generation.usage.expect("usage").cost, Some(0.0));
 }
-
-// === Transcript replay ===
 
 fn assistant_event(text: Option<&str>, tool_uses: Vec<ToolUseInfo>) -> ReplayEvent {
     ReplayEvent {
@@ -424,8 +377,6 @@ fn tool_use(id: &str, name: &str) -> ToolUseInfo {
 
 #[test]
 fn one_assistant_turn_replays_as_several_sibling_items() {
-    // This protocol has no message that can carry reasoning, text, and calls at
-    // once, so a single stored turn becomes an ordered run of items.
     let mut event = assistant_event(Some("reading"), vec![tool_use("c1", "read")]);
     event.raw = Some(json!({
         "reasoning_details": [
@@ -482,8 +433,6 @@ fn a_call_output_replays_directly_after_the_call_that_asked_for_it() {
 
 #[test]
 fn an_output_stored_out_of_order_is_still_paired_to_its_call() {
-    // A foreground question can suspend a turn between dispatch and storage, so
-    // association is by call id rather than adjacency.
     let mut items = transcript_event_to_items(
         "assistant",
         assistant_event(None, vec![tool_use("c1", "read"), tool_use("c2", "read")]),
@@ -511,8 +460,6 @@ fn an_output_stored_out_of_order_is_still_paired_to_its_call() {
 
 #[test]
 fn a_call_whose_output_never_landed_gets_a_stated_placeholder() {
-    // An unanswered function_call is rejected, so an interrupted turn must still
-    // produce a complete pairing rather than a request that cannot be sent.
     let items = normalize_call_pairs(transcript_event_to_items(
         "assistant",
         assistant_event(None, vec![tool_use("c1", "read")]),
@@ -587,11 +534,8 @@ fn trimming_collapses_aged_call_output_and_leaves_the_decisions_intact() {
     ));
 }
 
-// === Premature end of stream ===
-
 const EOF_BEFORE_TERMINAL: &str = include_str!("testdata/eof_before_terminal_stream.sse");
 
-/// Replay a fixture and report whether the response announced an outcome.
 fn replay_with_terminal(fixture: &str) -> (ResponsesResponse, bool) {
     let mut aggregate = StreamingResponse::default();
     let mut streamed_text = false;
@@ -616,17 +560,13 @@ fn replay_with_terminal(fixture: &str) -> (ResponsesResponse, bool) {
 
 #[test]
 fn a_stream_cut_off_before_a_terminal_event_is_not_a_complete_response() {
-    // A proxy can close a chunked response without any read error, so reaching
-    // end-of-stream says nothing about whether the model finished.
     let (_, saw_terminal) = replay_with_terminal(EOF_BEFORE_TERMINAL);
     assert!(!saw_terminal);
 
-    // `completed` and `incomplete` are both real outcomes the provider reported.
     assert!(replay_with_terminal(TOOL_CALL_STREAM).1);
     assert!(replay_with_terminal(INCOMPLETE_STREAM).1);
 }
 
-/// Extras merge after the knobs and before the output schema.
 #[test]
 fn extras_override_a_knob_but_not_the_output_schema() {
     let schema = json!({"type": "object"});

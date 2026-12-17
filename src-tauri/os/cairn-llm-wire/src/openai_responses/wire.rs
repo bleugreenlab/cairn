@@ -1,24 +1,7 @@
-//! OpenAI Responses wire types: input/output items, the typed lifecycle SSE
-//! events, and the aggregator that rebuilds a response from them. Pure data plus
-//! (de)serialization; no HTTP or orchestrator state.
-//!
-//! Shapes are taken from recorded OpenCode Go `/zen/go/v1/responses` traffic.
-//! One recorded behaviour drives the aggregator's design: the terminal
-//! `response.completed` envelope carried ONLY the function-call item, dropping
-//! the assistant message that had streamed beside it. Rebuilding from the item
-//! and delta events — rather than trusting the terminal envelope's `output` — is
-//! therefore what keeps the assistant's text from vanishing.
-
 use crate::TurnUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// One turn's worth of items, as the neutral turn loop's `Message`.
-///
-/// Responses has no single assistant message: one generation is a reasoning
-/// item, a message, and an item per tool call. The loop pushes exactly one
-/// `Message` per generation, so a `Message` here is a GROUP of items, flattened
-/// back into the protocol's flat input list when the next request is built.
 #[derive(Debug, Clone)]
 pub struct ResponsesTurn {
     pub items: Vec<ResponsesItem>,
@@ -34,14 +17,6 @@ impl ResponsesTurn {
     }
 }
 
-/// One item in a Responses conversation.
-///
-/// Responses has no message array with roles at the top level — it has a flat
-/// ordered list of items, where a tool call and its output are siblings of the
-/// messages around them. Cairn's system prompt is not an item at all: it is the
-/// request's `instructions` field, carried here as [`ResponsesItem::Instructions`]
-/// so the neutral loop can still hand the adapter one flat `Vec<Message>`, and
-/// lifted back out by [`super::http::build_body`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponsesItem {
@@ -52,16 +27,14 @@ pub enum ResponsesItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         role: String,
-        /// The gateway sends `"content": null` on `output_item.added` and fills
-        /// it through deltas, so absence and null both have to read as empty.
+        // WHY: the gateway sends `"content": null` on `output_item.added`.
         #[serde(default, deserialize_with = "null_as_empty")]
         content: Vec<ContentPart>,
     },
     FunctionCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
-        /// The id a `function_call_output` must quote. Distinct from `id`, which
-        /// names the item; quoting the wrong one orphans the result.
+        // WHY: `function_call_output` must quote `call_id`, not the item id.
         call_id: String,
         name: String,
         #[serde(default)]
@@ -71,18 +44,16 @@ pub enum ResponsesItem {
         call_id: String,
         output: String,
     },
-    /// A reasoning item. `encrypted_content` is opaque and must be replayed
-    /// verbatim for a continuation to stay valid.
     Reasoning {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        // WHY: the provider validates `encrypted_content` on continuation, and
+        // a summary cannot stand in for it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encrypted_content: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         summary: Vec<ReasoningSummary>,
     },
-    /// An item type this build has no mapping for. Kept so an unrecognized item
-    /// cannot fail the whole parse, and dropped before anything is sent back.
     #[serde(other)]
     Unknown,
 }
@@ -133,8 +104,6 @@ impl ResponsesItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
-    /// User-authored text. The input and output spellings are distinct on this
-    /// protocol and are not interchangeable.
     InputText {
         text: String,
     },
@@ -177,8 +146,6 @@ fn summary_text_type() -> String {
     "summary_text".to_string()
 }
 
-// === Usage ===
-
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResponsesUsage {
     #[serde(default)]
@@ -205,8 +172,6 @@ impl ResponsesUsage {
         )
     }
 }
-
-// === Response envelope ===
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResponseEnvelope {
@@ -242,7 +207,6 @@ pub struct IncompleteDetails {
     pub reason: Option<String>,
 }
 
-/// The finished response the adapter maps into a neutral generation.
 #[derive(Debug, Clone, Default)]
 pub struct ResponsesResponse {
     pub id: Option<String>,
@@ -273,8 +237,7 @@ impl ResponsesResponse {
     }
 }
 
-/// The gateway reports cost as a JSON string (`"cost":"0"`) where the rest of
-/// the wire uses numbers, so both spellings are accepted.
+// WHY: the gateway reports cost as a JSON string.
 pub fn parse_cost(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Number(number) => number.as_f64(),
@@ -282,8 +245,6 @@ pub fn parse_cost(value: Option<&Value>) -> Option<f64> {
         _ => None,
     }
 }
-
-// === Streaming events ===
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
@@ -316,9 +277,6 @@ pub enum ResponseStreamEvent {
     Unknown,
 }
 
-// === Streaming aggregate ===
-
-/// Rebuilds one response from its item and delta events.
 #[derive(Debug, Default)]
 pub struct StreamingResponse {
     pub id: Option<String>,
@@ -327,16 +285,7 @@ pub struct StreamingResponse {
     pub incomplete_reason: Option<String>,
     pub usage: Option<ResponsesUsage>,
     pub cost: Option<f64>,
-    /// Whether a terminal lifecycle event was actually observed.
-    ///
-    /// A chunked HTTP response can be closed by a proxy or upstream without
-    /// producing a read error, so "the stream ended" is NOT evidence that the
-    /// response finished. Without this, a truncated generation would be stored
-    /// as a success and a half-assembled function call could be dispatched with
-    /// no trustworthy status behind it.
     terminal: bool,
-    /// Terminal `output`, kept only as a fallback for a stream that emitted no
-    /// item events at all.
     terminal_output: Vec<ResponsesItem>,
     items: Vec<Option<ResponsesItem>>,
 }
@@ -404,9 +353,6 @@ impl StreamingResponse {
         }
     }
 
-    /// Whether the response reported an outcome of its own. `incomplete` counts:
-    /// it is a real, storable result (the output cap was reached), unlike a
-    /// connection that simply stopped talking.
     pub fn saw_terminal(&self) -> bool {
         self.terminal
     }
@@ -442,11 +388,8 @@ impl StreamingResponse {
         &mut self.items[index]
     }
 
-    /// Replace a slot, preserving text or arguments already accumulated for it.
-    ///
-    /// `output_item.done` re-sends the whole item, and a gateway that streamed
-    /// the text through deltas may send the finished item with empty content;
-    /// taking it verbatim would erase what was just streamed.
+    // WHY: the gateway re-sends the finished item with empty content after its
+    // deltas.
     fn set_item(&mut self, index: usize, incoming: ResponsesItem) {
         let slot = self.slot(index);
         let merged = match (slot.take(), incoming) {
@@ -512,7 +455,8 @@ impl StreamingResponse {
             .collect()
     }
 
-    /// The response's items, preferring what the stream built.
+    // WHY: the `response.completed` envelope drops streamed assistant text, so
+    // streamed items take precedence.
     fn output_items(&self) -> Vec<ResponsesItem> {
         let streamed: Vec<ResponsesItem> = self.items.iter().flatten().cloned().collect();
         if streamed.is_empty() {

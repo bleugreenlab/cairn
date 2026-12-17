@@ -1,42 +1,7 @@
-//! The one order in which Cairn lists a JSON Schema's `properties` wherever the
-//! schema reaches a model: a provider's native structured-output constraint,
-//! the prompt's field list, and few-shot example outputs.
-//!
-//! Order is part of the contract once a grammar enforces the schema.
-//! Grammar-constrained decoders (vLLM's guided decoding, OpenAI strict mode,
-//! and similar) walk an object's properties in the order the schema lists them.
-//! Emitting a key forecloses every key listed before it, so an optional key the
-//! model meant to write later is dropped with no error. The result is still
-//! valid JSON and still valid against the schema, so no downstream validation
-//! can detect the loss.
-//!
-//! An authored order does not survive parsing: without serde_json's
-//! `preserve_order` feature (which Cairn does not enable, because it changes
-//! map semantics workspace-wide) every `properties` object is sorted. The one
-//! order-bearing channel that does survive is the `required` array, which
-//! authors write in their natural order. The contract:
-//!
-//! 1. required properties first, in `required`-array order;
-//! 2. then every optional property, lexically.
-//!
-//! applied to every object subschema, however deeply nested. Because every
-//! optional key follows every required key, writing a required key can never
-//! foreclose an optional one; an optional key can only be foreclosed by an
-//! optional key listed after it. An object with at most one optional property
-//! therefore cannot lose a key at all. Keeping the prompt's field list and the
-//! examples in this same order means the model is never taught a sequence the
-//! grammar forbids.
-//!
-//! `serde_json::Value` cannot hold an order, so the contract is applied when a
-//! value is serialized: [`OrderedSchema`] for a schema, [`OrderedInstance`] for
-//! a value shaped by one, and [`OrderedSchemaAt`] for a request body carrying a
-//! schema at a known path.
-
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-/// Keywords whose value is a subschema, or an array of subschemas.
 const SUBSCHEMA_KEYWORDS: &[&str] = &[
     "additionalItems",
     "additionalProperties",
@@ -55,9 +20,6 @@ const SUBSCHEMA_KEYWORDS: &[&str] = &[
     "unevaluatedProperties",
 ];
 
-/// Keywords whose value maps names to subschemas. Their names carry no
-/// generation order, so they keep their sorted order; only the subschemas
-/// beneath them are ordered.
 const SUBSCHEMA_MAP_KEYWORDS: &[&str] = &[
     "$defs",
     "definitions",
@@ -65,10 +27,6 @@ const SUBSCHEMA_MAP_KEYWORDS: &[&str] = &[
     "patternProperties",
 ];
 
-/// The contract order of an object schema's properties: required names in
-/// `required`-array order, then the optional ones lexically. Empty when the
-/// schema declares no `properties`. A `required` name with no matching
-/// property is skipped, since there is nothing to list.
 pub fn property_order(schema: &Value) -> Vec<&str> {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return Vec::new();
@@ -96,7 +54,6 @@ pub fn property_order(schema: &Value) -> Vec<&str> {
     order
 }
 
-/// Serializes a JSON Schema with every `properties` object in contract order.
 pub struct OrderedSchema<'a>(pub &'a Value);
 
 impl Serialize for OrderedSchema<'_> {
@@ -126,8 +83,6 @@ impl Serialize for OrderedSchema<'_> {
                 }
                 out.end()
             }
-            // Reached only through a keyword that takes a list of subschemas
-            // (`anyOf`, `prefixItems`, tuple-form `items`).
             Value::Array(schemas) => {
                 let mut out = serializer.serialize_seq(Some(schemas.len()))?;
                 for schema in schemas {
@@ -167,23 +122,6 @@ impl Serialize for SubschemaMap<'_> {
     }
 }
 
-/// Serializes a value shaped by a schema with each object's keys in the
-/// schema's contract order, so an example shows the model the same sequence
-/// the grammar enforces. Keys the schema does not declare follow, sorted.
-///
-/// Follows `properties`, `additionalProperties`, `items`, `prefixItems`, local
-/// `$ref`s (`#/...`) resolved against the root schema, and the `allOf`,
-/// `anyOf`, and `oneOf` branches that can apply to the value. [`OrderedSchema`]
-/// orders every one of those branches on the wire, so an example nested under a
-/// nullable object (`anyOf: [{object}, {type: null}]`) must follow its object
-/// branch too. A branch is ruled out when the value's type, `const`, or `enum`
-/// excludes it, when the value lacks one of its required keys, when it is
-/// closed (`additionalProperties: false`) to a key the value has, or when a
-/// declared field's own `type`/`const`/`enum` (a discriminator) excludes it.
-///
-/// When the remaining branches that declare properties list the value's keys
-/// in different orders, no single order agrees with the grammar, and
-/// serialization fails with an error naming the location rather than guessing.
 pub struct OrderedInstance<'a> {
     value: &'a Value,
     schemas: Vec<&'a Value>,
@@ -210,9 +148,6 @@ impl<'a> OrderedInstance<'a> {
         }
     }
 
-    /// Every schema that constrains this value: the candidates handed down,
-    /// with references resolved and the composition branches that admit the
-    /// value expanded.
     fn applicable(&self) -> Vec<&'a Value> {
         let mut out = Vec::new();
         for schema in &self.schemas {
@@ -230,14 +165,10 @@ impl<'a> OrderedInstance<'a> {
     }
 }
 
-/// A value shaped by `schema` as compact JSON in contract order, or why no
-/// single order can be derived for it (see [`OrderedInstance`]).
 pub fn ordered_instance_json(value: &Value, schema: &Value) -> Result<String, String> {
     serde_json::to_string(&OrderedInstance::new(value, schema)).map_err(|e| e.to_string())
 }
 
-/// Bounds `$ref` chains and composition nesting so a self-referential schema
-/// cannot loop.
 const MAX_SCHEMA_DEPTH: usize = 16;
 
 fn resolve_ref<'a>(mut schema: &'a Value, root: &'a Value) -> Option<&'a Value> {
@@ -283,9 +214,6 @@ fn collect_applicable<'a>(
     }
 }
 
-/// Whether `schema` can describe `value`, judged on the cheap structural facts
-/// that tell composition branches apart. Not full validation: the caller has
-/// already validated the value against the whole schema.
 fn admits(schema: &Value, value: &Value) -> bool {
     if !admits_shallow(schema, value) {
         return false;
@@ -320,7 +248,6 @@ fn admits(schema: &Value, value: &Value) -> bool {
         .all(|(field_schema, field)| admits_shallow(field_schema, field))
 }
 
-/// The schema's own `type`, `const`, and `enum` admit the value.
 fn admits_shallow(schema: &Value, value: &Value) -> bool {
     if schema
         .get("const")
@@ -436,9 +363,6 @@ impl Serialize for OrderedInstance<'_> {
     }
 }
 
-/// Serializes a request body whose schema lives at `path` (for example
-/// `response_format.json_schema.schema`) with that schema in contract order and
-/// everything else as-is. A body without the path serializes unchanged.
 pub struct OrderedSchemaAt<'a> {
     body: &'a Value,
     path: &'a [&'a str],
@@ -470,8 +394,6 @@ impl Serialize for OrderedSchemaAt<'_> {
     }
 }
 
-/// A schema as compact JSON in contract order, for a transport that takes the
-/// schema as text (a CLI flag, say) rather than inside a serialized body.
 pub fn ordered_schema_json(schema: &Value) -> String {
     serde_json::to_string(&OrderedSchema(schema)).expect("a JSON value always serializes")
 }
@@ -506,8 +428,6 @@ mod tests {
             },
             "required": ["title", "body", "title", "ghost"]
         });
-        // A repeated required name is listed once, and one that names no
-        // property is skipped rather than invented.
         assert_eq!(
             property_order(&schema),
             ["title", "body", "alpha", "mid", "zeta"]
@@ -524,7 +444,6 @@ mod tests {
                 "required": [b]
             })
         };
-        // Each pair is sorted `a1 < b1`, and requiring `b1` must flip it.
         let schema = json!({
             "type": "object",
             "properties": {
@@ -540,14 +459,11 @@ mod tests {
         for level in 1..=5 {
             assert_listed_in_order(&text, &[&format!("b{level}"), &format!("a{level}")]);
         }
-        // Only order changes: the schema means exactly what it did.
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), schema);
     }
 
     #[test]
     fn keyword_values_that_are_not_schemas_are_left_alone() {
-        // `enum`, `const`, `default`, and `examples` hold instances, and an
-        // instance can have a key named `properties` without being a schema.
         let schema = json!({
             "type": "object",
             "properties": { "b": {}, "a": {} },
@@ -593,8 +509,6 @@ mod tests {
         );
     }
 
-    /// `result` is a nullable object whose sorted key order (`summary`,
-    /// `title`) is the reverse of its contract order.
     fn nullable_result_schema() -> Value {
         json!({
             "type": "object",
@@ -623,7 +537,6 @@ mod tests {
         let value = json!({ "result": { "summary": "s", "title": "t" } });
         let shown = ordered_instance_json(&value, &schema).unwrap();
         assert_eq!(shown, r#"{"result":{"title":"t","summary":"s"}}"#);
-        // The same branch, as the wire lists it.
         assert_listed_in_order(&ordered_schema_json(&schema), &["title", "summary"]);
         assert_eq!(
             ordered_instance_json(&json!({ "result": null }), &schema).unwrap(),
@@ -633,7 +546,6 @@ mod tests {
 
     #[test]
     fn a_discriminated_branch_is_the_one_that_orders_the_instance() {
-        // Each branch reverses the other's order; `kind` rules one out.
         let branch = |kind: &str, first: &str, second: &str| {
             json!({
                 "type": "object",
@@ -682,8 +594,6 @@ mod tests {
             serde_json::to_string(&OrderedSchemaAt::new(&body, &["format", "schema"])).unwrap();
         assert_listed_in_order(&text, &["a", "b"]);
         assert_listed_in_order(&text, &["d", "c"]);
-        // A body that does not carry the path is byte-identical to plain
-        // serialization.
         let plain = json!({ "model": "m", "format": "text" });
         assert_eq!(
             serde_json::to_string(&OrderedSchemaAt::new(&plain, &["format", "schema"])).unwrap(),

@@ -1,11 +1,3 @@
-//! Anthropic Messages transport: request construction, the named-event SSE
-//! reader, and one-shot completion.
-//!
-//! Provider-neutral. Everything specific to a deployment — the URL, the auth
-//! header, the output cap its models accept — arrives as [`MessagesEndpoint`],
-//! so this module serves OpenCode Go's gateway and a direct Anthropic key
-//! without branching on either.
-
 use super::wire::{
     ContentBlock, MessagesMessage, MessagesResponse, StreamEvent, StreamingMessage, SYSTEM_ROLE,
 };
@@ -21,20 +13,12 @@ use std::time::Duration;
 
 const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Where a Messages deployment lives and how it authenticates.
 #[derive(Debug, Clone)]
 pub struct MessagesEndpoint {
-    /// What to call this deployment in an error a user will read.
     pub provider_name: String,
-    /// The backend key transcript rows and usage are attributed to.
     pub backend_key: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    /// The `max_tokens` every request carries.
-    ///
-    /// Unlike chat/completions, this protocol REQUIRES the field — omitting it
-    /// is an upstream 500, not a default — so a deployment states the cap its
-    /// models accept rather than letting one be guessed per request.
     pub max_output_tokens: i64,
 }
 
@@ -52,8 +36,6 @@ impl MessagesEndpoint {
     }
 }
 
-/// Tools in the Messages wrapper: name and description at the top level, with
-/// the argument schema under `input_schema`.
 pub fn tool_schemas(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
         .iter()
@@ -67,11 +49,6 @@ pub fn tool_schemas(tools: &[ToolDefinition]) -> Vec<Value> {
         .collect()
 }
 
-/// Split the flat conversation into this protocol's two request fields.
-///
-/// The system prompt is a top-level field here rather than a leading message,
-/// and a message left with no content after replay repair is dropped: an empty
-/// content array is rejected.
 fn split_system(messages: &[MessagesMessage]) -> (Vec<&ContentBlock>, Vec<&MessagesMessage>) {
     let mut system = Vec::new();
     let mut turns = Vec::new();
@@ -85,22 +62,6 @@ fn split_system(messages: &[MessagesMessage]) -> (Vec<&ContentBlock>, Vec<&Messa
     (system, turns)
 }
 
-/// Build the request body for one generation.
-///
-/// Reasoning is expressed as a THINKING BUDGET on this protocol, not as an
-/// effort word, so a configured effort string is deliberately not translated: an
-/// invented effort-to-budget ladder would spend a user's tokens according to a
-/// mapping nobody chose. An explicit thinking-token budget is passed through, and
-/// clamped below `max_tokens` because the provider rejects a budget that meets or
-/// exceeds it.
-///
-/// Structured output has no native equivalent here — there is no `response_format`
-/// — so a schema-constrained run relies on the prompt plus Cairn's server-side
-/// validation of the stored artifact, which is the same backstop the other
-/// families already depend on when a provider honors the constraint loosely.
-///
-/// `extras` merge last, over everything above: with no output-schema field on
-/// this protocol, there is nothing they must stay beneath.
 pub fn build_body(
     endpoint: &MessagesEndpoint,
     model: &str,
@@ -124,6 +85,8 @@ pub fn build_body(
         body["system"] = json!(system);
     }
     if let Some(budget) = config.max_thinking_tokens {
+        // WHY: Anthropic rejects a thinking budget that meets or exceeds
+        // `max_tokens`.
         let budget = (budget as i64).min(endpoint.max_output_tokens - 1);
         if budget > 0 {
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
@@ -139,7 +102,6 @@ pub fn build_body(
     body
 }
 
-/// POST one non-streaming generation, for the tool-free one-shot completion path.
 pub fn post_message(
     endpoint: &MessagesEndpoint,
     body: Value,
@@ -181,8 +143,6 @@ pub fn post_message(
         .map_err(|error| CompletionError::InvalidResponse(error.to_string()))
 }
 
-/// POST one streaming generation, pushing text and thinking to the live
-/// transcript as they arrive and returning the rebuilt message.
 pub fn post_message_streaming(
     endpoint: &MessagesEndpoint,
     body: Value,
@@ -226,9 +186,6 @@ pub fn post_message_streaming(
     let mut streamed_text = false;
     let reader = BufReader::new(response);
     for line in reader.lines() {
-        // The cancel flag is observed at SSE line boundaries. Dropping the
-        // response (on break) closes the TCP connection so the provider stops
-        // generating — and stops billing — promptly.
         if cancel.load(Ordering::SeqCst) {
             break;
         }
@@ -243,9 +200,6 @@ pub fn post_message_streaming(
                 format!("{} stream read failed: {error}", endpoint.provider_name)
             }
         })?;
-        // The event name is carried in the `data` payload's own `type` field, so
-        // the `event:` lines are redundant and skipped. This protocol has no
-        // `[DONE]` sentinel: the stream ends when the connection closes.
         let Some(data) = line.strip_prefix("data:") else {
             continue;
         };
@@ -260,10 +214,9 @@ pub fn post_message_streaming(
             )
         })?;
 
+        // WHY: the gateway can fail a stream after it has started, while HTTP
+        // is still 200.
         if let StreamEvent::Error { error } = &event {
-            // An error delivered after the stream started (HTTP stayed 200).
-            // Finalize any open live stream so it is not left dangling, then
-            // surface the failure rather than storing a partial success.
             finalize_stream(sink, streamed_text, &aggregate)?;
             return Err(format!(
                 "{} stream reported {}: {}",
@@ -286,8 +239,6 @@ pub fn post_message_streaming(
 
         aggregate.apply(&event);
 
-        // Thinking typically streams before text, so either delta opens the live
-        // stream.
         if let Some(thinking) = thinking_delta.filter(|delta| !delta.is_empty()) {
             sink.append_thinking(&thinking)?;
             streamed_text = true;
@@ -297,9 +248,8 @@ pub fn post_message_streaming(
             streamed_text = true;
         }
 
-        // The gateway attaches the turn's cost to a keep-alive AFTER
-        // `message_stop`, so the stream is read past the stop to collect it;
-        // that ping is the real end of the exchange.
+        // WHY: the OpenCode Go gateway sends the turn cost on a ping after
+        // `message_stop`, so the stream is read past the stop.
         if matches!(event, StreamEvent::Ping { .. }) && aggregate.saw_terminal() {
             break;
         }
@@ -315,7 +265,6 @@ pub fn post_message_streaming(
     Ok(aggregate.into_response(streamed_text))
 }
 
-/// What completion looks like on the Messages wire.
 pub const TERMINAL_EVENTS: &str = "message_stop";
 
 fn finalize_stream(

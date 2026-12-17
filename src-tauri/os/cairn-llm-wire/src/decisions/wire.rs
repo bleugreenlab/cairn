@@ -1,8 +1,5 @@
-//! The Decisions request and reply bodies, as the provider spells them.
-
 use serde::{Deserialize, Serialize};
 
-/// One question in a request.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum WireQuestion {
@@ -36,7 +33,6 @@ pub struct WireLevel {
     pub description: Option<String>,
 }
 
-/// The reply: one answer per question, in question order.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DecisionsResponse {
     #[serde(default)]
@@ -46,13 +42,10 @@ pub struct DecisionsResponse {
     pub usage: Option<DecisionsUsage>,
 }
 
-/// Decisions bill input only; `output_tokens` is reported as 0.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(from = "DecisionsUsageWire")]
 pub struct DecisionsUsage {
     pub input_tokens: Option<i64>,
-    /// The part of `input_tokens` served from the provider's prompt cache,
-    /// when it says (oMLX does).
     pub cached_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
@@ -81,10 +74,6 @@ impl From<DecisionsUsageWire> for DecisionsUsage {
     }
 }
 
-/// Where a decision reply's `usage` reports the part of `input_tokens` the
-/// provider's prompt cache served. oMLX puts it at the top as
-/// `cached_tokens`; OpenRouter (and OpenAI) nest it under
-/// `input_tokens_details`. Both are read as the one count.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct CachedInputWire {
     #[serde(default)]
@@ -107,19 +96,12 @@ impl CachedInputWire {
     }
 }
 
-/// One answer as the provider reports it.
-///
-/// `Refusal` is a variant, not a missing probability: a declined question
-/// arrives as `{"type": "refusal", "name": ...}` in its position, and a
-/// decoder that defaulted it to probability 0 would turn "won't say" into
-/// "no".
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum WireAnswer {
     Predicate {
         #[serde(default)]
         name: Option<String>,
-        /// The probability that the answer is yes.
         probability: f64,
     },
     Choice {
@@ -134,7 +116,6 @@ pub enum WireAnswer {
     Score {
         #[serde(default)]
         name: Option<String>,
-        /// The probability-weighted mean of the level indexes, from 0.
         score: f64,
         #[serde(default)]
         confidence: Option<f64>,
@@ -147,7 +128,6 @@ pub enum WireAnswer {
     },
 }
 
-/// A choice value: the wire allows strings and booleans.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum WireValue {
@@ -172,7 +152,6 @@ pub struct WireChoiceProbability {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct WireLevelProbability {
-    /// The level's index, from 0.
     pub value: i64,
     #[serde(default)]
     pub label: Option<String>,

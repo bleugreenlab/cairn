@@ -1,13 +1,3 @@
-//! `codex app-server`: the JSON-RPC protocol Codex speaks over stdio.
-//!
-//! Everything here is a fact about what the server sends or accepts: the typed
-//! reading of each method-keyed notification, the rule for when a provider turn
-//! has ended, token usage normalized from Codex's counters, readers for the
-//! items a turn produces (the image tool's typed), the goal payloads, and the
-//! `UserInput` a turn starts with. Spawning the server and correlating requests is transport
-//! (`cairn_models::codex::app_server`); persisting what a turn did belongs to the
-//! session runtime.
-
 pub mod errors;
 pub mod goal;
 mod image;

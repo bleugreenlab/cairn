@@ -48,7 +48,6 @@ fn outgoing_builders_match_measured_acp_shapes() {
 
 #[test]
 fn incoming_messages_handle_string_and_numeric_ids() {
-    // String id on server-to-client permission request (as measured on agy 1.5.23).
     let perm_line = r#"{"jsonrpc":"2.0","id":"1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"call_1","name":"mcp_cairn_read"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}"#;
     match parse_incoming_message(perm_line).expect("permission request") {
         IncomingMessage::Request { id, method, params } => {
@@ -61,7 +60,6 @@ fn incoming_messages_handle_string_and_numeric_ids() {
         other => panic!("expected request, got {other:?}"),
     }
 
-    // Numeric id on client response.
     let resp_line = r#"{"jsonrpc":"2.0","id":42,"result":{"sessionId":"conv-abc"}}"#;
     match parse_incoming_message(resp_line).expect("response") {
         IncomingMessage::Response { id, result } => {
@@ -72,7 +70,6 @@ fn incoming_messages_handle_string_and_numeric_ids() {
         other => panic!("expected response, got {other:?}"),
     }
 
-    // Notification without id.
     let notif_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}}"#;
     match parse_incoming_message(notif_line).expect("notification") {
         IncomingMessage::Notification { method, params } => {
@@ -247,7 +244,6 @@ fn prompt_result_and_per_turn_usage_do_not_double_count_thought_tokens() {
         Some(json!({"cached_tokens": 721}))
     );
 
-    // Non-zero cachedWriteTokens is included in prompt_tokens and details.
     let with_write = AcpTurnUsage {
         input_tokens: Some(100),
         output_tokens: Some(40),
@@ -322,7 +318,6 @@ fn permission_allow_list_admits_only_attached_mcp_servers() {
         }
     }
 
-    // Without a reject_once option, denial falls back to cancelled (None).
     match evaluate_permission(Some("write_file"), &allowed, &[]) {
         PermissionDecision::Deny { option_id, .. } => assert_eq!(option_id, None),
         PermissionDecision::Allow { .. } => panic!("must be denied"),
@@ -367,7 +362,6 @@ fn usage_command_fixture_parses_quota_buckets() {
         buckets[0].reset_time.as_deref(),
         Some("2026-12-08T19:53:36Z")
     );
-    // Unix epoch reset time is treated as absent.
     assert_eq!(buckets[2].id, "3p-weekly");
     assert_eq!(buckets[2].reset_time, None);
 

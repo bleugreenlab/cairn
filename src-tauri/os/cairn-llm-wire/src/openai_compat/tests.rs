@@ -78,10 +78,6 @@ fn assistant_with_calls(ids: &[&str]) -> ChatMessage {
 
 #[test]
 fn normalize_tool_results_follows_assistant_tool_call_order() {
-    // A suspended first tool call (`w`) persists the later call's placeholder
-    // (`r`) at suspend time and its own real result only on resume, so the
-    // raw event order is [assistant, tool(r), tool(w)] — the wrong order for
-    // the assistant's tool_calls [w, r].
     let messages = vec![
         ChatMessage::user("hi".to_string()),
         assistant_with_calls(&["w", "r"]),
@@ -89,14 +85,12 @@ fn normalize_tool_results_follows_assistant_tool_call_order() {
         ChatMessage::tool("w".to_string(), "real answer".to_string()),
     ];
     let reordered = normalize_tool_call_groups(messages);
-    // Tool results now follow the assistant's tool_calls order: w then r.
     assert_eq!(reordered[2].tool_call_id.as_deref(), Some("w"));
     assert_eq!(
         reordered[2].content.as_ref().and_then(ChatContent::as_text),
         Some("real answer")
     );
     assert_eq!(reordered[3].tool_call_id.as_deref(), Some("r"));
-    // Non-tool messages keep their position.
     assert_eq!(reordered[0].role, "user");
     assert_eq!(reordered[1].role, "assistant");
 }
@@ -174,8 +168,6 @@ fn delta_parses_reasoning_and_reasoning_details() {
 
 #[test]
 fn a_delta_carrying_both_spellings_does_not_double_the_reasoning() {
-    // vLLM's transition releases fill `reasoning` and `reasoning_content`
-    // with the same text, and send `"reasoning":""` on frames with no thinking.
     let mut aggregate = StreamingAggregate::default();
     for delta in [
         json!({"reasoning": "", "content": ""}),
@@ -194,12 +186,6 @@ fn a_delta_carrying_both_spellings_does_not_double_the_reasoning() {
     );
 }
 
-/// A real oMLX 0.8.3 chat completion (`mlx-community/Qwen3-0.6B-4bit`,
-/// thinking on, cut off by `max_tokens` while still reasoning), whole and
-/// streamed. oMLX sends its reasoning as `reasoning_content`, leaves out a
-/// `content` it has none of, and adds timings of its own to `usage`
-/// (`time_to_first_token`, `generation_tokens_per_second` and others), which
-/// the usage it extends parses past.
 #[test]
 fn an_omlx_completion_parses_with_its_reasoning_and_timings() {
     let whole: ChatResponse = serde_json::from_str(include_str!(
@@ -271,9 +257,6 @@ fn reasoning_details_round_trip_through_conversation() {
 
 #[test]
 fn tool_call_without_reasoning_details_omits_key_on_resume() {
-    // Ordinary (non-reasoning) tool-call turn: store_assistant_tool_call writes
-    // `"reasoningDetails": null`, and a missing key behaves the same. Neither
-    // should reconstruct a `reasoning_details: null` chat message.
     {
         let raw = json!({"backend": "openrouter", "reasoningDetails": serde_json::Value::Null});
         let event = ReplayEvent {
@@ -311,9 +294,6 @@ fn blank_event() -> ReplayEvent {
 
 #[test]
 fn blank_stored_content_is_never_replayed_as_an_empty_block() {
-    // The CAIRN-3263 shape, on the assembler Cairn owns: a turn whose text came
-    // back empty must not replay as `{"type":"text","text":""}`, which the
-    // provider rejects on every later turn.
     for blank in ["", "   ", "\n"] {
         let mut user = blank_event();
         user.content = Some(blank.to_string());
@@ -323,7 +303,6 @@ fn blank_stored_content_is_never_replayed_as_an_empty_block() {
         assistant.content = Some(blank.to_string());
         assert!(transcript_event_to_chat_message("assistant", assistant).is_none());
 
-        // With tool calls, the turn still replays — as its calls alone.
         let mut with_calls = blank_event();
         with_calls.content = Some(blank.to_string());
         with_calls.tool_uses = Some(vec![ToolUseInfo {
@@ -340,7 +319,6 @@ fn blank_stored_content_is_never_replayed_as_an_empty_block() {
 
 #[test]
 fn an_empty_stored_tool_result_is_stated_rather_than_sent_blank() {
-    // Dropping it would orphan its call, so the emptiness is spelled out.
     let mut event = blank_event();
     event.tool_use_id = Some("call-1".to_string());
     event.tool_result = Some(String::new());
@@ -355,9 +333,6 @@ fn an_empty_stored_tool_result_is_stated_rather_than_sent_blank() {
 
 #[test]
 fn reasoning_details_merge_by_index_across_chunks() {
-    // A thinking block streams across chunks: text fragments first, signature
-    // last. They must coalesce into ONE block (merged by index), not three
-    // fragmented entries, or Anthropic rejects the replayed signature.
     let mut aggregate = StreamingAggregate::default();
     let chunk1: ChatStreamChunk = serde_json::from_value(json!({
         "choices": [{"delta": {"reasoning_details": [{
@@ -395,10 +370,6 @@ fn reasoning_details_merge_by_index_across_chunks() {
 
 #[test]
 fn streaming_aggregate_accumulates_split_tool_call_deltas() {
-    // The tool name/id arrive in the first delta and the JSON arguments stream
-    // in fragments across later deltas. They must coalesce (merged by index)
-    // into one complete `tool_calls` entry in the response, or `run_http_turn`
-    // sees `tool_calls.is_empty()`, skips execution, and the read never fires.
     let mut aggregate = StreamingAggregate::default();
     let chunk1: ChatStreamChunk = serde_json::from_value(json!({
         "choices": [{"delta": {
@@ -433,7 +404,6 @@ fn streaming_aggregate_accumulates_split_tool_call_deltas() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].id, "call-1");
     assert_eq!(calls[0].function.name, "read");
-    // Argument fragments concatenate into valid JSON the dispatch path parses.
     let input: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
     assert_eq!(input["paths"][0], "file:src/lib.rs");
 }
@@ -472,12 +442,10 @@ fn fit_conversation_borrows_when_window_unknown_or_under_budget() {
         ChatMessage::system("system".to_string()),
         ChatMessage::user("hello".to_string()),
     ];
-    // Unknown window: pass the conversation through untouched.
     assert!(matches!(
         fit_conversation(&messages, None),
         std::borrow::Cow::Borrowed(_)
     ));
-    // Known window with a tiny conversation: already under budget, untouched.
     assert!(matches!(
         fit_conversation(&messages, Some(200_000)),
         std::borrow::Cow::Borrowed(_)
@@ -486,15 +454,11 @@ fn fit_conversation_borrows_when_window_unknown_or_under_budget() {
 
 #[test]
 fn trims_oldest_tool_outputs_first_and_protects_system_and_recent() {
-    // 800 lines / 4000 chars (~1000 tokens) per tool output.
     let big = "line\n".repeat(800);
     let mut messages = vec![
         ChatMessage::system("system prompt".to_string()),
         ChatMessage::user("do the work".to_string()),
     ];
-    // Six (assistant tool_call, tool result) pairs, read/run alternating, so
-    // the conversation is 14 messages. PROTECT_RECENT_MESSAGES = 8 protects
-    // indices 6..14, leaving only the tool results at index 3 and 5 eligible.
     for (id, name) in [
         ("a", "read"),
         ("b", "run"),
@@ -511,7 +475,6 @@ fn trims_oldest_tool_outputs_first_and_protects_system_and_recent() {
     assert!(estimate_conversation_tokens(&messages) > budget);
     let trimmed = trim_conversation_to_budget(&messages, budget);
 
-    // System and user turns are never collapsed.
     assert_eq!(
         trimmed[0].content.as_ref().and_then(ChatContent::as_text),
         Some("system prompt")
@@ -520,10 +483,8 @@ fn trims_oldest_tool_outputs_first_and_protects_system_and_recent() {
         trimmed[1].content.as_ref().and_then(ChatContent::as_text),
         Some("do the work")
     );
-    // Assistant tool-call decisions stay intact (only `tool` messages collapse).
     assert!(trimmed[2].tool_calls.is_some());
     assert!(trimmed[2].content.is_none());
-    // The most recent exchanges' tool outputs are protected in full.
     assert_eq!(
         trimmed[7].content.as_ref().unwrap().estimated_chars(),
         big.len()
@@ -532,22 +493,17 @@ fn trims_oldest_tool_outputs_first_and_protects_system_and_recent() {
         trimmed[13].content.as_ref().unwrap().estimated_chars(),
         big.len()
     );
-    // The trimmed outgoing request now fits under budget.
     assert!(estimate_conversation_tokens(&trimmed) <= budget);
 }
 
 #[test]
 fn echoed_plain_reasoning_counts_toward_the_budget_and_survives_trimming() {
-    // Plain reasoning goes back to the endpoint, so it costs context like any
-    // other request content. Here it alone tips the request over budget.
     let mut messages = vec![
         ChatMessage::system("system".to_string()),
         ChatMessage::user("do the work".to_string()),
         assistant_call("a", "read"),
         ChatMessage::tool("a".to_string(), "line\n".repeat(800)),
     ];
-    // Four small pairs fill the PROTECT_RECENT_MESSAGES = 8 tail, leaving
-    // the big tool result at index 3 as the only eligible one.
     for id in ["b", "c", "d", "e"] {
         messages.push(assistant_call(id, "run"));
         messages.push(ChatMessage::tool(id.to_string(), "ok".to_string()));
@@ -571,8 +527,6 @@ fn fit_conversation_returns_owned_trim_when_over_budget() {
         ChatMessage::system("s".to_string()),
         ChatMessage::user("u".to_string()),
     ];
-    // Ten pairs (22 messages) so enough tool outputs are eligible to trim the
-    // request back under budget rather than bottoming out on protected ones.
     for (id, name) in [
         ("a", "read"),
         ("b", "run"),
@@ -596,9 +550,6 @@ fn fit_conversation_returns_owned_trim_when_over_budget() {
 
 #[test]
 fn streaming_aggregate_captures_length_finish_reason() {
-    // The output-token cutoff arrives as finish_reason "length" on the final
-    // chunk; into_response must carry it so the turn loop can refuse a
-    // partial side-effecting call.
     let mut aggregate = StreamingAggregate::default();
     let chunk: ChatStreamChunk = serde_json::from_value(json!({
         "choices": [{"delta": {"content": "partial"}, "finish_reason": "length"}]

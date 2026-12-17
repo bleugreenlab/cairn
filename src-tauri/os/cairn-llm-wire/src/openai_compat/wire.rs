@@ -1,9 +1,3 @@
-//! OpenAI-compatible chat-completions wire types: request/response DTOs, the streaming
-//! chunk shapes, and the aggregator that rebuilds a response from SSE deltas.
-//! Pure data plus (de)serialization; no HTTP or orchestrator state. The usage
-//! payload is the neutral `crate::TurnUsage` (its field names/serde match the
-//! OpenAI/OpenRouter wire), so a streamed response deserializes straight into it.
-
 use crate::replay::MessageContent;
 use crate::TurnUsage;
 use base64::Engine;
@@ -19,23 +13,17 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
-    // Original structured reasoning, replayed verbatim and in order on the
-    // assistant message that requested a tool. Anthropic providers error if the
-    // thinking block is missing before a tool_use.
+    // WHY: Anthropic-backed providers reject a `tool_use` whose thinking block
+    // was not replayed before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_details: Option<Value>,
-    // The endpoint's own plain reasoning string, echoed on its assistant turn
-    // when it sent no `reasoning_details` (which supersede it). Flattened so it
-    // goes back as the top-level key it arrived under.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<PlainReasoning>,
 }
 
-/// Plain-text reasoning an OpenAI-compatible server streamed for an assistant
-/// turn, tagged with the key it used. There is no standard spelling: OpenRouter,
-/// Ollama, and vLLM's newer parsers send `reasoning`; DeepSeek and older vLLM
-/// send `reasoning_content`. A server is only known to accept its reasoning
-/// back under its own key, so it is replayed under the key it arrived under.
+// WHY: OpenRouter, Ollama and newer vLLM send `reasoning`, while DeepSeek and
+// older vLLM send `reasoning_content`. A server accepts reasoning back only
+// under its own key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlainReasoning {
@@ -113,10 +101,6 @@ impl ChatMessage {
         Self::user_content(&MessageContent::text(content))
     }
 
-    /// Never emits an empty text part beside images: the provider rejects an
-    /// empty text block, and a persisted one makes every later replay of the
-    /// conversation fail the same way (CAIRN-3263). A message with no text and
-    /// no images is refused upstream, where the turn can fail cleanly.
     pub fn user_content(content: &MessageContent) -> Self {
         let wire_content = if content.images.is_empty() {
             ChatContent::Text(content.text.clone())
@@ -170,9 +154,6 @@ pub struct ChatResponse {
     pub usage: Option<TurnUsage>,
     #[serde(default)]
     pub streamed_text: bool,
-    // The generation's terminal finish_reason (e.g. "tool_calls", "stop",
-    // "length"). "length" flags an output-token cutoff that may truncate the
-    // last tool call. Constructed from the stream; never deserialized from wire.
     #[serde(default)]
     pub finish_reason: Option<String>,
 }
@@ -180,28 +161,20 @@ pub struct ChatResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatChoice {
     pub message: ChatMessage,
-    /// Per-token log-probabilities, present only when the request asked for
-    /// them (`logprobs: true`) and the server serves them.
     #[serde(default)]
     pub logprobs: Option<ChoiceLogprobs>,
 }
 
-/// A choice's `logprobs` object.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ChoiceLogprobs {
-    /// One entry per generated token, in order. Servers send `null` when no
-    /// token was generated.
     #[serde(default)]
     pub content: Option<Vec<TokenLogprob>>,
 }
 
-/// One generated token's log-probability and its most likely alternatives.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TokenLogprob {
     pub token: String,
     pub logprob: f64,
-    /// The `top_logprobs` most likely tokens at this position, the generated
-    /// one among them.
     #[serde(default)]
     pub top_logprobs: Vec<TopLogprob>,
 }
@@ -245,9 +218,8 @@ pub struct ChatStreamChunk {
 }
 
 impl ChatStreamChunk {
-    /// Detect an in-band error chunk: OpenRouter delivers post-stream-start
-    /// errors as a top-level `error` object (HTTP stays 200) and/or a choice
-    /// whose `finish_reason` is `"error"`. Returns the provider message.
+    // WHY: OpenRouter reports a mid-stream failure as an in-band error with
+    // HTTP 200, sometimes as `finish_reason` `"error"`.
     pub fn error_message(&self) -> Option<String> {
         if let Some(error) = &self.error {
             return Some(error.message.clone());
@@ -289,17 +261,13 @@ pub struct ChatStreamDelta {
     pub reasoning: Option<String>,
     #[serde(default)]
     pub reasoning_content: Option<String>,
-    // Kept verbatim as raw JSON (not reshaped into typed structs) so order and
-    // round-trip fidelity for signature/encrypted/format fields are preserved.
     #[serde(default)]
     pub reasoning_details: Option<Vec<Value>>,
 }
 
 impl ChatStreamDelta {
-    /// This delta's plain reasoning under whichever key carried it. An empty
-    /// string counts as absent: vLLM sends `"reasoning":""` on frames with no
-    /// thinking. A server that fills both keys sends the same text twice, so
-    /// `reasoning` wins rather than the text doubling.
+    // WHY: vLLM sends `"reasoning":""` on frames with no thinking, and some
+    // servers send the same text under both keys.
     pub fn plain_reasoning(&self) -> Option<PlainReasoning> {
         let present = |field: &Option<String>| field.clone().filter(|text| !text.is_empty());
         present(&self.reasoning)
@@ -347,15 +315,11 @@ pub struct StreamingToolCallBuilder {
     arguments: String,
 }
 
-/// Accumulates one streaming `reasoning_details` block. OpenRouter streams these
-/// incrementally and keyed by `index`: text/summary/signature/data arrive as
-/// string deltas across chunks, while type/id/format are sent once. Appending
-/// each delta as its own array element instead of merging by index splits a
-/// thinking block's text from its signature, which Anthropic rejects on replay
-/// with "Invalid `signature` in `thinking` block".
+// WHY: OpenRouter streams one `reasoning_details` block as keyed deltas, and
+// merging by index keeps the text with its signature, which Anthropic
+// validates.
 #[derive(Debug, Default)]
 pub struct ReasoningDetailBuilder {
-    /// Set-once metadata (type, id, format, index, and any unrecognized key).
     meta: serde_json::Map<String, Value>,
     text: Option<String>,
     summary: Option<String>,
@@ -406,9 +370,6 @@ fn append_reasoning_field(slot: &mut Option<String>, value: &Value) {
 }
 
 impl StreamingAggregate {
-    /// The terminal `finish_reason` this generation reported, if it reported
-    /// one. Its absence once the connection has closed is what distinguishes a
-    /// stream that finished from one that was cut off mid-generation.
     pub fn finish_reason(&self) -> Option<&str> {
         self.finish_reason.as_deref()
     }
@@ -431,7 +392,6 @@ impl StreamingAggregate {
                 self.text.push_str(content);
             }
             if let Some(delta) = choice.delta.plain_reasoning() {
-                // The first key seen names the field for the whole turn.
                 match &mut self.reasoning {
                     Some(reasoning) => reasoning.push_str(delta.text()),
                     None => self.reasoning = Some(delta),
@@ -439,8 +399,6 @@ impl StreamingAggregate {
             }
             if let Some(details) = &choice.delta.reasoning_details {
                 for detail in details {
-                    // OpenRouter keys each block by `index`; merge deltas into the
-                    // matching builder so text and its signature stay one block.
                     let index = detail.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     while self.reasoning_details.len() <= index {
                         self.reasoning_details
@@ -502,7 +460,6 @@ impl StreamingAggregate {
             .collect()
     }
 
-    /// The plain reasoning text streamed so far, whatever key carried it.
     pub fn reasoning(&self) -> &str {
         self.reasoning
             .as_ref()
@@ -519,8 +476,8 @@ impl StreamingAggregate {
 
     pub fn into_response(self, streamed_text: bool) -> ChatResponse {
         let tool_calls = self.tool_calls();
-        // Structured details are the faithful form when a server sends both
-        // (OpenRouter does), so plain reasoning is echoed only in their absence.
+        // WHY: OpenRouter sends both spellings of one thinking block, and only
+        // the structured form carries the signature.
         let (reasoning_details, reasoning) = if self.reasoning_details.is_empty() {
             (None, self.reasoning)
         } else {
@@ -546,7 +503,6 @@ impl StreamingAggregate {
                     reasoning_details,
                     reasoning,
                 },
-                // A streamed turn never asks for logprobs.
                 logprobs: None,
             }],
             usage: self.usage,

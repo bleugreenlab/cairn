@@ -1,6 +1,3 @@
-//! Building a System One segment: content the server tokenizes and caches
-//! once, answered with an id a request's state can name.
-
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -9,8 +6,6 @@ use serde_json::Value;
 use crate::decisions::http::{post_whole, DecisionsEndpoint};
 use crate::CompletionError;
 
-/// One segment to build. `path` names the content to the model (a file's
-/// path, under the server's default frame); empty sends none.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SegmentRequest {
     pub model: String,
@@ -25,8 +20,6 @@ impl SegmentRequest {
     }
 }
 
-/// The built segment: its id, and what building it took. `built` is false
-/// when the server already held it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SegmentReply {
     pub segment: String,
@@ -38,8 +31,6 @@ pub struct SegmentReply {
     pub built: bool,
 }
 
-/// Build one segment on the deployment whose decision URL is `endpoint`'s,
-/// at its `segments` sibling. `body` is a [`SegmentRequest::body`].
 pub fn post_segment(
     endpoint: &DecisionsEndpoint,
     body: &Value,

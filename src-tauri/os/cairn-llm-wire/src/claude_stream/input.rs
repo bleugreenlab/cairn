@@ -1,19 +1,9 @@
-//! Outbound stream-json: the messages written to a running Claude CLI's stdin
-//! under `--input-format stream-json`.
-
 use base64::Engine;
 use serde_json::{json, Value};
 use std::io::Write;
 
 use crate::replay::{MessageContent, EMPTY_MESSAGE_REFUSAL};
 
-/// Serialize common content into Claude stream-json's native content blocks.
-///
-/// Never emits an empty text block. The provider refuses one outright (`text
-/// content blocks must be non-empty`), and a harness that persists it converts a
-/// single bad turn into a permanently unresumable session (CAIRN-3263), so blank
-/// text is dropped when images carry the message and refused when nothing else
-/// does.
 pub fn build_message_content(content: &MessageContent) -> Result<Value, String> {
     let has_text = !content.text.trim().is_empty();
     if !has_text && content.images.is_empty() {
@@ -40,11 +30,6 @@ pub fn build_message_content(content: &MessageContent) -> Result<Value, String> 
     Ok(Value::Array(blocks))
 }
 
-/// Send a user message to Claude via stdin using pre-resolved native parts.
-///
-/// A `synthetic` message carries `isSynthetic: true`, which tells the CLI it
-/// is not the user's own words; an unmarked line keeps the plain shape, which
-/// the CLI reads as the user's.
 pub fn send_user_message(
     stdin: &mut dyn Write,
     session_id: &str,
@@ -63,6 +48,8 @@ pub fn send_user_message(
         "session_id": session_id,
         "parent_tool_use_id": parent_tool_use_id
     });
+    // WHY: the CLI reads a user message without `isSynthetic` as the user's own
+    // words.
     if synthetic {
         message["isSynthetic"] = Value::Bool(true);
     }
@@ -81,21 +68,6 @@ pub fn send_user_message(
     Ok(())
 }
 
-/// Send a control request to Claude via stdin.
-///
-/// Control requests allow runtime control of the Claude CLI:
-/// - `interrupt`: Gracefully interrupt the current turn
-/// - `set_model`: Change the model for subsequent turns
-/// - `set_permission_mode`: Change permission handling mode
-///
-/// Format:
-/// ```json
-/// {
-///   "type": "control_request",
-///   "request_id": "...",
-///   "request": { "subtype": "interrupt" | "set_model" | "set_permission_mode", ... }
-/// }
-/// ```
 fn send_control_request(
     stdin: &mut dyn Write,
     request_id: &str,
@@ -125,18 +97,10 @@ fn send_control_request(
     Ok(())
 }
 
-/// Set environment variables inside a running CLI.
-///
-/// Format:
-/// ```json
-/// {"type": "update_environment_variables", "variables": {"NAME": "value"}, "request_id": "..."}
-/// ```
-///
-/// A top-level message, not a `control_request`, but acknowledged with a
-/// `control_response` carrying `request_id`. The CLI accepts only the names on
-/// its allowlist (`CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`);
-/// a new OAuth token also clears its credential caches, so the next request,
-/// including one the CLI is retrying after a 401, carries it.
+// WHY: the CLI accepts only its allowlisted variable names
+// (`CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`), and a new
+// OAuth access token clears its credential caches, so a retry after a 401 uses
+// it.
 pub fn send_update_environment_variables(
     stdin: &mut dyn Write,
     request_id: &str,
@@ -164,13 +128,10 @@ pub fn send_update_environment_variables(
     Ok(())
 }
 
-/// Send an interrupt control request to gracefully stop the current turn.
-/// The process stays alive and can receive new messages for follow-up.
 pub fn send_interrupt_request(stdin: &mut dyn Write, request_id: &str) -> Result<(), String> {
     send_control_request(stdin, request_id, json!({ "subtype": "interrupt" }))
 }
 
-/// Send a set_model control request to change the model for subsequent turns.
 pub fn send_set_model_request(
     stdin: &mut dyn Write,
     request_id: &str,
@@ -183,7 +144,6 @@ pub fn send_set_model_request(
     )
 }
 
-/// Send a set_permission_mode control request to change permission handling.
 pub fn send_set_permission_mode_request(
     stdin: &mut dyn Write,
     request_id: &str,

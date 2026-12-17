@@ -1,5 +1,3 @@
-//! Provider-neutral streaming chat-completions transport.
-
 use super::wire::{ChatMessage, ChatResponse, ChatStreamChunk, StreamingAggregate};
 use crate::schema_order::OrderedSchemaAt;
 use crate::stream::{StreamSink, StreamSummary};
@@ -20,23 +18,13 @@ const STREAM_READ_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 pub struct Endpoint {
-    /// What to call this provider in an error a user will read. A shipped
-    /// provider's product name, or the name an operator gave a custom one.
     pub provider_name: String,
-    /// The backend key transcript rows and usage are attributed to. Owned
-    /// because a custom provider's key is minted when it is configured.
     pub backend_key: String,
     pub chat_url: String,
     pub headers: Vec<(String, String)>,
-    /// Set when Cairn can withdraw what serves this endpoint (one of its own
-    /// deployments): a withdrawn call is cut off and its connection closed.
     pub withdrawal: Option<Withdrawal>,
 }
 
-/// Headers carry bearer keys, so the derived `Debug` would put every provider's
-/// credential into any log line or panic message that formatted an endpoint.
-/// Names stay — they are what makes a header diagnosis possible — and values
-/// never appear.
 impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Endpoint")
@@ -56,35 +44,18 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
-/// How one provider's chat-completions endpoint spells the generation knobs.
-///
-/// Every chat body Cairn sends has the same skeleton, and providers differ only
-/// in these four places, so a provider states its dialect rather than writing a
-/// body. Anything else a provider needs on the wire rides in the extras handed
-/// to [`build_body`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatDialect {
-    /// A per-generation output cap, for servers that otherwise generate up to
-    /// the model's remaining context.
     pub max_tokens: Option<i64>,
-    /// Ask a streamed reply to end with a usage frame
-    /// (`stream_options.include_usage`).
     pub include_usage: bool,
-    /// How a configured reasoning effort is sent.
     pub reasoning: ChatReasoning,
-    /// Whether the endpoint takes a `response_format` json_schema for the run's
-    /// output schema.
     pub response_format: bool,
 }
 
-/// How a chat endpoint takes a reasoning effort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatReasoning {
-    /// Not at all: a configured effort is not sent.
     Omit,
-    /// A flat `reasoning_effort` word, OpenAI's spelling.
     Effort,
-    /// A `reasoning: {effort}` object, OpenRouter's spelling.
     Object,
 }
 
@@ -99,13 +70,6 @@ impl Default for ChatDialect {
     }
 }
 
-/// Build a chat-completions request body.
-///
-/// The dialect's knobs go in first, then `extras`, then the output schema, so a
-/// provider's extras can override a knob but never the schema the caller asked
-/// for. The effort passes through as configured: providers publish different
-/// effort vocabularies, and one a model does not accept comes back as the
-/// provider's own refusal, which says more than a silently coerced value.
 pub fn build_body(
     dialect: &ChatDialect,
     model: &str,
@@ -125,7 +89,7 @@ pub fn build_body(
         body.insert("max_tokens".into(), json!(max_tokens));
     }
     body.insert("stream".into(), json!(stream));
-    // Servers refuse `stream_options` on a request that does not stream.
+    // WHY: servers reject `stream_options` on a request that does not stream.
     if stream && dialect.include_usage {
         body.insert("stream_options".into(), json!({ "include_usage": true }));
     }
@@ -194,12 +158,6 @@ pub fn post_chat_completion(
     serde_json::from_str(&text).map_err(|error| CompletionError::InvalidResponse(error.to_string()))
 }
 
-/// A non-2xx chat reply as [`crate::CompletionError::Http`]: its status and
-/// `Retry-After` as values, so a caller can tell a passing condition (a rate
-/// limit, an engine out of GPU memory) from a refusal of the request, and a
-/// message naming the status followed by the sentence the provider wrote. A
-/// provider that explains its own statuses matches on this, the one form a
-/// chat refusal takes, whole or streamed.
 fn refusal(endpoint: &Endpoint, response: withdrawal::Response) -> crate::CompletionError {
     let status = response.status().as_u16();
     let retry_after = crate::retry_after(response.headers());
@@ -217,25 +175,10 @@ fn refusal(endpoint: &Endpoint, response: withdrawal::Response) -> crate::Comple
     }
 }
 
-// Error-body extraction is shared by every HTTP protocol family, so it lives at
-// the neutral boundary and is re-exported here for this module's callers.
 pub use crate::upstream_error_detail;
 
-/// Where [`apply_output_schema`] puts the schema in a chat-completions body. The
-/// transport serializes this subtree in the [`crate::schema_order`] contract.
 const OUTPUT_SCHEMA_PATH: &[&str] = &["response_format", "json_schema", "schema"];
 
-/// Inject the OpenAI-native structured-output constraint into a chat-completions
-/// request body. `response_format` json_schema with `strict` demands
-/// conformance, and the request is serialized with the schema's properties in
-/// the [`crate::schema_order`] contract (required first), because a
-/// grammar-constrained provider generates keys in schema order.
-///
-/// Cairn's server-side validation of the stored artifact catches a result that
-/// violates the schema. It cannot catch an optional field the grammar
-/// foreclosed: that result is still schema-valid, which is why the order is
-/// fixed here rather than left to validation. A no-op when the run carries no
-/// output schema, leaving schema-less sessions bit-for-bit unchanged.
 pub fn apply_output_schema(body: &mut Value, schema: Option<&Value>) {
     let Some(schema) = schema else {
         return;
@@ -264,11 +207,6 @@ impl Endpoint {
     }
 }
 
-/// What completion looks like on the chat-completions wire.
-///
-/// Either signal satisfies the rule because OpenAI-compatible servers are
-/// reliable about different ones: requiring the sentinel alone would fail turns
-/// that genuinely finished on a server that never sends it.
 pub const TERMINAL_EVENTS: &str = "finish_reason or [DONE]";
 
 enum StreamRead {
@@ -323,9 +261,6 @@ fn stream_lines(reader: impl BufRead + Send + 'static) -> Receiver<std::io::Resu
     receiver
 }
 
-/// One streamed chat completion. A non-2xx reply is
-/// [`crate::CompletionError::Http`], as the whole call's is; every other
-/// failure is [`crate::CompletionError::Stream`] with the transport's own text.
 pub fn post_chat_completion_streaming(
     endpoint: &Endpoint,
     body: Value,
@@ -359,7 +294,6 @@ pub fn post_chat_completion_streaming(
     read_stream(endpoint, response, request_started, cancel, sink).map_err(CompletionError::Stream)
 }
 
-/// The body of a streamed reply whose status was a success, read to its end.
 fn read_stream(
     endpoint: &Endpoint,
     response: withdrawal::Response,
@@ -417,10 +351,6 @@ fn read_stream(
             )
         })?;
         if let Some(message) = chunk.error_message() {
-            // OpenRouter delivers post-stream-start errors in-band (HTTP stays
-            // 200). Finalize any open live stream so it is not left dangling,
-            // then surface the error; the turn handler records it and crashes
-            // the run.
             if streamed_text {
                 sink.finalize(StreamSummary {
                     text: aggregate.text.clone(),
@@ -445,8 +375,6 @@ fn read_stream(
             .iter()
             .filter_map(|choice| choice.delta.content.as_deref())
             .collect::<String>();
-        // Reasoning typically streams before content, so either delta opens the
-        // live stream.
         if !reasoning_delta.is_empty() {
             sink.append_thinking(&reasoning_delta)?;
             streamed_text = true;
@@ -483,13 +411,6 @@ fn read_stream(
         ));
     }
 
-    // Checked after finalizing so a truncated stream does not also leave a live
-    // assistant message dangling in the UI, and before building the response so
-    // no partial generation reaches the turn loop as a whole one. The cancel flag
-    // is read here as the authoritative cancellation verdict. Body reads happen
-    // on a bounded worker so a silent provider cannot prevent the session from
-    // advancing; the stall clock bounds silence while the client timeout remains
-    // only a generous backstop for a stream that never terminates.
     require_terminal_event(
         &endpoint.provider_name,
         TERMINAL_EVENTS,
@@ -508,9 +429,6 @@ mod tests {
     use std::net::TcpListener;
     use std::time::Duration;
 
-    /// Answer one chat-completions request and hand back the request body
-    /// exactly as it crossed the socket. Key order is a property of those bytes,
-    /// not of any parsed `Value`, so this is the only honest place to assert it.
     fn capture_one_request_body(schema: &serde_json::Value) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind capture listener");
         let address = listener.local_addr().expect("listener address");
@@ -564,8 +482,6 @@ mod tests {
             .expect("captured request")
     }
 
-    /// The order `keys` first appear in `text`. Each key must be unique in the
-    /// body under test, which the fixtures below are written to guarantee.
     fn wire_order<'a>(text: &str, keys: &[&'a str]) -> Vec<&'a str> {
         let mut positioned: Vec<(usize, &str)> = keys
             .iter()
@@ -582,12 +498,6 @@ mod tests {
 
     #[test]
     fn a_grammar_constrained_provider_receives_required_properties_before_optional_ones() {
-        // Authored as text and parsed, which is how every preset and custom
-        // schema reaches this boundary. Parsing sorts `properties`, which put
-        // the optional `summary` between `content` and `title`: a decoder that
-        // walks keys in schema order then lets a model that writes `title`
-        // (as the prompt and every example teach) foreclose `summary` without
-        // an error, and the truncated object still validates.
         let schema: serde_json::Value = serde_json::from_str(
             r#"{
                 "type": "object",
@@ -638,8 +548,6 @@ mod tests {
         )
         .unwrap();
         let sent = capture_one_request_body(&schema);
-        // Sorted, `agent` came first and `id` fourth, so a model writing `id`
-        // straight after the forced `agent` silently lost `dependencies`.
         let task_keys = [
             "id",
             "title",
@@ -692,8 +600,6 @@ mod tests {
     }
 }
 
-// === Reasoning echo ===
-
 #[cfg(test)]
 mod reasoning_echo_tests {
     use super::{post_chat_completion_streaming, Endpoint};
@@ -706,8 +612,6 @@ mod reasoning_echo_tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
-    /// Ollama's shape: plain `reasoning` deltas (beside an empty `content`)
-    /// ahead of a tool call, and no `reasoning_details`.
     const OLLAMA: &str = concat!(
         "data: {\"id\":\"chatcmpl-1\",\"model\":\"qwen3.8:27b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"The user wants \"},\"finish_reason\":null}]}\n\n",
         "data: {\"id\":\"chatcmpl-1\",\"model\":\"qwen3.8:27b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"the file read.\"},\"finish_reason\":null}]}\n\n",
@@ -716,7 +620,6 @@ mod reasoning_echo_tests {
         "data: [DONE]\n\n",
     );
 
-    /// DeepSeek's (and older vLLM's) spelling: `reasoning_content`.
     const REASONING_CONTENT: &str = concat!(
         "data: {\"id\":\"gen-1\",\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"Greet \"},\"finish_reason\":null}]}\n\n",
         "data: {\"id\":\"gen-1\",\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"content\":null,\"reasoning_content\":\"them back.\"},\"finish_reason\":null}]}\n\n",
@@ -724,8 +627,6 @@ mod reasoning_echo_tests {
         "data: [DONE]\n\n",
     );
 
-    /// OpenRouter's shape: the same thinking as plain `reasoning` and as
-    /// structured `reasoning_details`.
     const OPENROUTER: &str = concat!(
         "data: {\"id\":\"gen-1\",\"model\":\"anthropic/claude\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"Think.\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"Think.\",\"signature\":\"sig\"}]},\"finish_reason\":null}]}\n\n",
         "data: {\"id\":\"gen-1\",\"model\":\"anthropic/claude\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -753,8 +654,6 @@ mod reasoning_echo_tests {
         }
     }
 
-    /// Serve `replies` in order, one per connection, keeping each request body
-    /// as it crossed the socket.
     fn serve(replies: Vec<&'static str>) -> (String, Arc<Mutex<Vec<Value>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock endpoint");
         let url = format!(
@@ -803,10 +702,6 @@ mod reasoning_echo_tests {
         (url, bodies)
     }
 
-    /// Stream `reply` as the model's turn, push the assistant message it
-    /// produced onto the conversation, and send that conversation as the next
-    /// request. Returns the assistant message exactly as the endpoint received
-    /// it, and the thinking the sink was shown.
     fn echoed_assistant_turn(reply: &'static str) -> (Value, String) {
         let (chat_url, bodies) = serve(vec![reply, ANSWER]);
         let endpoint = Endpoint {
@@ -863,15 +758,11 @@ mod reasoning_echo_tests {
 
     #[test]
     fn structured_reasoning_details_supersede_the_plain_string() {
-        // Sending both would hand OpenRouter the same thinking twice; the
-        // details are the form that carries the signature.
         let (assistant, _) = echoed_assistant_turn(OPENROUTER);
         assert_eq!(assistant["reasoning_details"][0]["signature"], "sig");
         assert!(assistant.get("reasoning").is_none(), "{assistant}");
     }
 }
-
-// === Premature end of stream ===
 
 #[cfg(test)]
 mod terminal_event_tests {
@@ -881,9 +772,6 @@ mod terminal_event_tests {
 
     const PROVIDER: &str = "Actual";
 
-    /// Replay an SSE fixture through the same parse-and-aggregate steps the
-    /// streaming loop uses, and report whether the protocol said it was done.
-    /// Everything between the socket and the completion verdict, with no HTTP.
     fn replay(fixture: &str) -> (StreamingAggregate, bool) {
         let mut aggregate = StreamingAggregate::default();
         let mut saw_done_sentinel = false;
@@ -931,9 +819,6 @@ mod terminal_event_tests {
         "data: [DONE]\n",
     );
 
-    /// A tool call whose arguments stopped arriving partway through. This is the
-    /// case the invariant exists for: the JSON is a valid prefix, so nothing
-    /// downstream can tell it was cut off.
     const TOOL_CALL_CUT_OFF: &str = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"\"}}]}}]}\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\": \\\"rm -rf \"}}]}}]}\n",
@@ -941,10 +826,6 @@ mod terminal_event_tests {
 
     #[test]
     fn a_tool_call_cut_off_mid_arguments_is_refused_rather_than_dispatched() {
-        // Left to the byte stream this looks like a complete turn carrying one
-        // tool call, and the truncated argument JSON is a valid prefix of the
-        // real one. Dispatching it would run a command the model never finished
-        // asking for.
         assert!(
             verdict(TOOL_CALL_CUT_OFF).is_err(),
             "a half-streamed tool call must not reach the turn loop"
@@ -953,8 +834,6 @@ mod terminal_event_tests {
 
     #[test]
     fn a_terminal_finish_reason_completes_a_stream_that_sends_no_sentinel() {
-        // Not every OpenAI-compatible server emits `[DONE]`; requiring the
-        // sentinel alone would fail turns that genuinely finished.
         assert!(verdict(FINISH_REASON_NO_SENTINEL).is_ok());
     }
 
@@ -965,9 +844,6 @@ mod terminal_event_tests {
 
     #[test]
     fn cancellation_is_the_explicit_early_exit_and_is_never_truncation() {
-        // A cancelled turn ends without a terminal event by construction. That
-        // is the user's decision, not a broken stream, so it must not surface
-        // as a provider error.
         let (aggregate, saw_done_sentinel) = replay(TEXT_CUT_OFF);
         assert!(require_terminal_event(
             PROVIDER,
@@ -979,10 +855,6 @@ mod terminal_event_tests {
     }
 }
 
-/// Tools in the chat-completions wrapper: a `function` object nested under a
-/// `type` discriminator, with the argument schema named `parameters`. The
-/// definitions themselves are neutral (`crate::tool_defs`), so this family,
-/// Messages, and Responses cannot end up describing different tools.
 pub fn tool_schemas(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
         .iter()
@@ -1102,7 +974,6 @@ mod body_tests {
         assert!(body.get("tool_choice").is_none());
     }
 
-    /// Extras merge after the knobs and before the output schema.
     #[test]
     fn extras_override_a_knob_but_not_the_output_schema() {
         let text = body(

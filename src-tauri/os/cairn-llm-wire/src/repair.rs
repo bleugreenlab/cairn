@@ -1,41 +1,9 @@
-//! Deterministic, model-free repair of tool calls emitted by the in-process
-//! HTTP chat-completions turn loop.
-//!
-//! HTTP-loop backends are the only ones where Cairn drives the turn loop and
-//! parses raw tool-call JSON itself (Claude and Codex own their own model
-//! conversations through their CLIs), so smaller models occasionally emit a
-//! mangled tool name or truncated/garbled argument JSON. These pure functions
-//! repair what is cheaply repairable and degrade the rest gracefully: an
-//! unrepairable name yields `None` (the caller surfaces "unknown tool") and
-//! unrepairable arguments yield `None` (the caller surfaces a retry message).
-//! Nothing here panics or re-invokes the model, so a single bad tool call can
-//! never crash the run. OpenRouter is the only adapter using this today.
-
 use serde_json::Value;
 
-/// The three verbs the HTTP-loop backend dispatches.
 const VERBS: [&str; 3] = ["read", "write", "run"];
 
-/// Cutoff for the fuzzy (normalized edit-distance) tool-name match. Mirrors
-/// Hermes Agent's `difflib` ratio of 0.7: confident enough to fix a typo
-/// (`reat` -> `read`) without misrouting an unrelated name.
 const FUZZY_CUTOFF: f64 = 0.7;
 
-/// Normalize a model-emitted tool name to one of Cairn's three verbs.
-///
-/// Order: strip the `mcp__<server>__` gateway prefix, lowercase, drop all
-/// non-alphanumeric separators, strip a trailing `tool` suffix, then try an
-/// exact match, an alias map, and finally a fuzzy edit-distance match. Returns
-/// `None` when nothing matches confidently so the caller can tell the model the
-/// valid names.
-/// The advertised tool a model-emitted name should be rewritten to, or `None`
-/// to leave it as it is.
-///
-/// A name the request advertised is never rewritten. Otherwise the repair of
-/// [`normalize_tool_name`] applies only when it lands on an advertised tool:
-/// it knows Cairn's three verbs, and a host advertising its own tools (one of
-/// them perhaps named `get` or `list`) must not have a call silently
-/// dispatched as a verb it never offered.
 pub fn resolve_tool_name<'a>(
     raw: &str,
     advertised: &'a [crate::ToolDefinition],
@@ -60,8 +28,6 @@ pub fn normalize_tool_name(raw: &str) -> Option<&'static str> {
         return Some(verb);
     }
 
-    // Common aliases other agents/models reach for. Kept conservative: only
-    // names that unambiguously map to one verb.
     let aliased = match cleaned.as_str() {
         "edit" | "writefile" | "strreplace" | "applypatch" | "apply" | "patch" | "multiedit" => {
             Some("write")
@@ -76,7 +42,6 @@ pub fn normalize_tool_name(raw: &str) -> Option<&'static str> {
         return VERBS.iter().find(|v| **v == verb).copied();
     }
 
-    // Fuzzy fallback for typos: pick the closest verb above the cutoff.
     VERBS
         .iter()
         .filter_map(|verb| {
@@ -91,26 +56,20 @@ pub fn normalize_tool_name(raw: &str) -> Option<&'static str> {
         .map(|(verb, _)| verb)
 }
 
-/// Lowercase, strip the `mcp__<server>__` gateway prefix, drop non-alphanumeric
-/// separators, and strip a trailing `tool` suffix. The prefix strip runs while
-/// the `__` separators are still present; separator removal runs after.
 fn clean_name(raw: &str) -> String {
     let mut s = raw.trim().to_lowercase();
-    // `mcp__cairn__run` / `mcp__server__write` -> the segment after the last `__`.
     if s.starts_with("mcp__") {
         if let Some(idx) = s.rfind("__") {
             s = s[idx + 2..].to_string();
         }
     }
     let mut s: String = s.chars().filter(|c| c.is_alphanumeric()).collect();
-    // Strip a trailing `tool` suffix (`writetool`, `read_tool` -> `readtool`).
     if s.len() > 4 && s.ends_with("tool") {
         s.truncate(s.len() - 4);
     }
     s
 }
 
-/// Classic two-row Levenshtein edit distance over chars.
 fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -127,27 +86,13 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// How a tool-argument string parsed, so callers can treat a truncation-balanced
-/// payload differently from a cosmetically-repaired one. The distinction is
-/// load-bearing: a truncated `write`/`run` must NOT be dispatched, because
-/// synthesizing the missing closers fabricates a payload the model never
-/// finished emitting (a file whose content is cut off, a half-formed command).
 pub enum ParsedArguments {
-    /// Parsed as-is or after cosmetic-only repair (Markdown code fences, trailing
-    /// commas). The JSON was complete; safe to dispatch. `repaired` records
-    /// whether any cosmetic fix was applied.
     Ready { value: Value, repaired: bool },
-    /// Only parseable after synthesizing closing quotes/brackets: the input was
-    /// truncated, so `value` is a reconstruction, not what the model finished.
-    /// Non-destructive verbs may still use it; side-effecting verbs must not.
     Truncated { value: Value },
-    /// Unparseable even after repair.
     Unrecoverable,
 }
 
 impl ParsedArguments {
-    /// Best-effort value for the stored transcript (never panics). Unrecoverable
-    /// arguments surface as JSON null, matching the prior transcript fallback.
     pub fn value(&self) -> Value {
         match self {
             ParsedArguments::Ready { value, .. } | ParsedArguments::Truncated { value } => {
@@ -158,11 +103,6 @@ impl ParsedArguments {
     }
 }
 
-/// Parse model-emitted tool arguments, repairing common malformations and
-/// classifying the outcome. Empty/whitespace becomes a `Ready` empty object.
-/// Cosmetic repairs (fences, trailing commas) keep the result `Ready` because
-/// the JSON was complete; only synthesizing closers (the truncation case) yields
-/// `Truncated`, so the caller can refuse to dispatch a side-effecting partial.
 pub fn parse_tool_arguments(raw: &str) -> ParsedArguments {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -177,8 +117,6 @@ pub fn parse_tool_arguments(raw: &str) -> ParsedArguments {
             repaired: false,
         };
     }
-    // Cosmetic-only: complete JSON merely dressed up. No closers are synthesized,
-    // so a success here means the payload was whole.
     let cosmetic = strip_trailing_commas(&strip_code_fences(trimmed));
     if let Ok(value) = serde_json::from_str::<Value>(&cosmetic) {
         return ParsedArguments::Ready {
@@ -186,7 +124,6 @@ pub fn parse_tool_arguments(raw: &str) -> ParsedArguments {
             repaired: true,
         };
     }
-    // Structural: required balancing unclosed strings/brackets => truncation.
     let structural = repair_json_arguments(trimmed);
     if let Ok(value) = serde_json::from_str::<Value>(&structural) {
         return ParsedArguments::Truncated { value };
@@ -194,19 +131,12 @@ pub fn parse_tool_arguments(raw: &str) -> ParsedArguments {
     ParsedArguments::Unrecoverable
 }
 
-/// Apply deterministic repair passes to a JSON argument string: strip Markdown
-/// code fences, balance unclosed strings/brackets (the observed truncation
-/// case), and drop trailing commas. The result is best-effort and may still be
-/// invalid JSON; callers re-parse and fall back when it is.
 fn repair_json_arguments(raw: &str) -> String {
     let s = strip_code_fences(raw);
     let s = balance_brackets(&s);
     strip_trailing_commas(&s)
 }
 
-/// Strip a leading/trailing ```` ``` ```` fence and an optional `json` language
-/// tag. Only triggers when the whole string is fenced, so JSON strings that
-/// merely contain backticks are untouched.
 fn strip_code_fences(s: &str) -> String {
     let t = s.trim();
     if !t.starts_with("```") {
@@ -217,10 +147,6 @@ fn strip_code_fences(s: &str) -> String {
     t.trim().to_string()
 }
 
-/// Close any strings and brackets left open by truncation. Scans once tracking
-/// string/escape state and a stack of expected closers, then appends the
-/// missing closers in reverse order. A trailing lone backslash inside an open
-/// string is dropped so the synthesized closing quote is not escaped.
 fn balance_brackets(s: &str) -> String {
     let mut result = String::with_capacity(s.len() + 8);
     let mut stack: Vec<char> = Vec::new();
@@ -250,7 +176,6 @@ fn balance_brackets(s: &str) -> String {
     }
     if in_string {
         if escaped {
-            // Drop the dangling backslash so it does not escape our quote.
             result.pop();
         }
         result.push('"');
@@ -261,9 +186,6 @@ fn balance_brackets(s: &str) -> String {
     result
 }
 
-/// Remove commas that sit (ignoring whitespace) immediately before a `}` or `]`,
-/// outside of strings. Runs after balancing so a comma exposed by a synthesized
-/// closer is also dropped.
 fn strip_trailing_commas(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut result = String::with_capacity(s.len());
@@ -296,7 +218,7 @@ fn strip_trailing_commas(s: &str) -> String {
                 j += 1;
             }
             if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
-                i += 1; // drop the comma
+                i += 1;
                 continue;
             }
         }
@@ -321,7 +243,6 @@ mod tests {
             crate::ToolDefinition::new("get", "", serde_json::json!({})),
             crate::ToolDefinition::new("echo", "", serde_json::json!({})),
         ];
-        // A host's own `get` stays `get`, and nothing becomes Cairn's `read`.
         assert_eq!(resolve_tool_name("get", &host), None);
     }
     use serde_json::json;
@@ -395,8 +316,6 @@ mod tests {
 
     #[test]
     fn parse_tool_arguments_trailing_comma_is_cosmetic_ready() {
-        // Trailing commas mean the JSON was complete, just sloppy: safe to
-        // dispatch, so these stay Ready (not Truncated).
         assert_eq!(ready(r#"{"command": "ls",}"#), json!({"command": "ls"}));
         assert_eq!(
             ready(r#"{"paths": ["a", "b",]}"#),
@@ -410,9 +329,6 @@ mod tests {
 
     #[test]
     fn parse_tool_arguments_truncated_string_is_truncated() {
-        // The CAIRN-1784 `column 13388` shape: a write cut off mid-string value.
-        // Balancing recovers a parseable object, but it must be flagged Truncated
-        // so a side-effecting call is not dispatched with shortened content.
         let truncated = r#"{"changes": [{"target": "file:x", "content": "abc def ghi"#;
         match parse_tool_arguments(truncated) {
             ParsedArguments::Truncated { value } => {
@@ -438,8 +354,6 @@ mod tests {
             parse_tool_arguments("not json at all <<<"),
             ParsedArguments::Unrecoverable
         ));
-        // Truncation right after a key/colon is unrecoverable, not a partial
-        // dispatch.
         assert!(matches!(
             parse_tool_arguments("{\"a\":"),
             ParsedArguments::Unrecoverable

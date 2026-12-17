@@ -12,8 +12,6 @@ const HUB_200: &str = include_str!("testdata/hub-200.json");
 const OPENROUTER_200: &str = include_str!("testdata/openrouter-200.json");
 const GATEWAY_200: &str = include_str!("testdata/gateway-200.json");
 
-/// Serve one request with `status` and `reply`, and hand back the request
-/// line, headers, and body exactly as they crossed the socket.
 fn serve_once(
     status: &'static str,
     reply: &'static str,
@@ -21,8 +19,6 @@ fn serve_once(
     serve_once_with(status, "", reply)
 }
 
-/// [`serve_once`], with `extra` (whole `name: value\r\n` lines) added to the
-/// reply's headers.
 fn serve_once_with(
     status: &'static str,
     extra: &'static str,
@@ -188,7 +184,6 @@ fn gateway_error(status: &'static str, reply: &'static str) -> CompletionError {
         .unwrap_err()
 }
 
-/// The error a non-2xx with no `Retry-After` is, `text` naming its status.
 fn upstream(text: &str) -> CompletionError {
     let status = text
         .split("HTTP ")
@@ -205,7 +200,6 @@ fn upstream(text: &str) -> CompletionError {
 
 #[test]
 fn every_measured_error_body_keeps_its_status_and_the_providers_sentence() {
-    // The hub's own errors: numeric `code`.
     assert_eq!(
         openai_error(
             "401 Unauthorized",
@@ -220,7 +214,6 @@ fn every_measured_error_body_keeps_its_status_and_the_providers_sentence() {
         ),
         upstream("Hub embeddings returned HTTP 404: no provider serves nope/embed-xyz (is this an embedding model?)")
     );
-    // vLLM (FastAPI) answering a chat model on /embeddings.
     assert_eq!(
         openai_error("404 Not Found", r#"{"detail":"Not Found"}"#),
         upstream("Hub embeddings returned HTTP 404: Not Found (is this an embedding model?)")
@@ -232,7 +225,6 @@ fn every_measured_error_body_keeps_its_status_and_the_providers_sentence() {
         ),
         upstream("Hub embeddings returned HTTP 501: This server does not support embeddings. Start it with `--embeddings` (is this an embedding model?)")
     );
-    // OpenRouter: 402 stays distinguishable from 429.
     assert_eq!(
         openai_error(
             "402 Payment Required",
@@ -244,8 +236,6 @@ fn every_measured_error_body_keeps_its_status_and_the_providers_sentence() {
 
 #[test]
 fn a_too_long_input_is_context_exceeded_whatever_the_status() {
-    // llama.cpp answers a text over its physical batch with a 500, which as a
-    // status would read as a passing server failure.
     let llama = openai_error(
         "500 Internal Server Error",
         r#"{"error":{"code":500,"message":"input (11014 tokens) is too large to process. increase the physical batch size (current batch size: 8192)","type":"server_error"}}"#,
@@ -287,7 +277,6 @@ fn the_gateways_error_bodies_keep_their_sentence() {
 
 #[test]
 fn a_throttle_carries_its_status_and_retry_after_as_values() {
-    // The gateway's throttle since cairn/5344: 429, delta-seconds.
     let (url, _) = serve_once_with(
         "429 Too Many Requests",
         "retry-after: 7\r\n",
@@ -307,7 +296,6 @@ fn a_throttle_carries_its_status_and_retry_after_as_values() {
     assert!(error.is_transient());
     assert_eq!(error.retry_after(), Some(Duration::from_secs(7)));
 
-    // An HTTP-date is not a delay this reads; the caller's backoff applies.
     let (url, _) = serve_once_with(
         "503 Service Unavailable",
         "retry-after: Wed, 21 Oct 2026 07:28:00 GMT\r\n",
@@ -322,7 +310,6 @@ fn a_throttle_carries_its_status_and_retry_after_as_values() {
 
 #[test]
 fn transient_failures_are_told_from_refusals() {
-    // The gateway before cairn/5344 reported Bedrock throttling as a bare 500.
     assert!(gateway_error("500 Internal Server Error", "Internal Server Error").is_transient());
     assert!(gateway_error("502 Bad Gateway", r#"{"error":"upstream_error"}"#).is_transient());
     assert!(!gateway_error(
@@ -341,7 +328,6 @@ fn transient_failures_are_told_from_refusals() {
 
 #[test]
 fn a_refused_connection_is_unreachable_and_transient() {
-    // Bind and drop a listener: nothing answers on its port afterwards.
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -362,7 +348,6 @@ fn a_refused_connection_is_unreachable_and_transient() {
 #[test]
 fn the_shared_error_reader_takes_every_family_s_shape() {
     assert_eq!(upstream_error_detail(r#"{"message":"top"}"#), "top");
-    // FastAPI validation errors carry a list, which is kept whole.
     let list = r#"{"detail":[{"loc":["body"],"msg":"field required"}]}"#;
     assert_eq!(upstream_error_detail(list), list);
     assert_eq!(

@@ -1,7 +1,3 @@
-//! Whole recorded streams through the CLI wires, line by line, the way a
-//! reader consumes them. The fixtures are assembled from the event shapes the
-//! unit tests already pin, so they carry no field the CLIs never emit.
-
 use cairn_llm_wire::claude_stream::{self, ClaudeEvent, StreamEventInner, StreamEvidence, Usage};
 use cairn_llm_wire::codex_app_server::{
     context_usage, CodexErrorInfo, CodexTurnUsageAccumulator, Notification, ProviderTurnStatus,
@@ -72,8 +68,6 @@ fn a_recorded_claude_tool_turn_parses_in_order_and_ends_on_its_result() {
         }
     );
 
-    // Each inference reports its own usage on message_delta; the turn's result
-    // reports their sum.
     assert_eq!(inference_usage.len(), 2);
     let summed = inference_usage.iter().fold((0, 0, 0), |sum, usage| {
         (
@@ -140,7 +134,6 @@ fn a_recorded_codex_turn_classifies_in_order_and_ends_exactly_once() {
         ]
     );
 
-    // The retryable error is not an ending; only the final notification is.
     let endings: Vec<usize> = notifications
         .iter()
         .enumerate()
@@ -179,7 +172,6 @@ fn a_recorded_codex_turn_classifies_in_order_and_ends_exactly_once() {
         turn_usage.output_tokens_details.unwrap().thinking_tokens,
         Some(7)
     );
-    // The gauge reads the latest response, not the cumulative total.
     let context = latest_context.expect("context usage");
     assert_eq!(context.used_tokens, 70);
     assert_eq!(context.context_window, Some(258_400));

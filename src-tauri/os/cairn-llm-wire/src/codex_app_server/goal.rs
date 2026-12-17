@@ -1,5 +1,3 @@
-//! Codex native goals: the `thread/goal/*` responses and notifications.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
