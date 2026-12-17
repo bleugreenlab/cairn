@@ -142,6 +142,7 @@ pub(super) fn fleet_entry_at(
             }),
             publishes_machine_samples: false,
             live_usage: load::LiveUsageIndex::default(),
+            batch_progress: Default::default(),
             executor_build_id: None,
             last_update: None,
             peer_protocol: cairn_common::executor_protocol::PeerProtocol::CURRENT,

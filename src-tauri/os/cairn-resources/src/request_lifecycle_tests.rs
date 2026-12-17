@@ -1073,3 +1073,86 @@ async fn a_running_batch_offers_its_cancel_only_beneath_a_home_with_batches() {
         );
     }
 }
+
+fn reported(phase: &str, current: u64, total: u64, message: Option<&str>) -> String {
+    serde_json::json!([{
+        "item": 1,
+        "live": true,
+        "receivedAtMs": 9_990_000,
+        "snapshot": {
+            "phase": phase,
+            "current": current,
+            "total": total,
+            "unit": "prefixes",
+            "message": message,
+            "writtenAtUnixMs": 5_000,
+            "sampledAtUnixMs": 7_000,
+        },
+    }])
+    .to_string()
+}
+
+fn row_with(progress_json: Option<String>, item_count: i64) -> LedgerRow {
+    LedgerRow {
+        item_count: Some(item_count),
+        progress_json,
+        ..LedgerRow::default()
+    }
+}
+
+#[test]
+fn a_live_item_reports_its_progress_and_how_long_ago_it_wrote() {
+    let row = row_with(
+        Some(reported("prefill", 14_200, 22_054, Some("shard 9"))),
+        1,
+    );
+    let facts = item_progress("no-writer-request", Some(&row), false, 10_000_000);
+    assert_eq!(facts.len(), 1);
+    assert!(facts[0].live && !facts[0].stale);
+    assert_eq!(
+        progress_line(&facts[0], true),
+        "- Progress: prefill, 14,200 / 22,054 prefixes (64%), shard 9, written 12s ago"
+    );
+}
+
+#[test]
+fn a_live_item_with_no_recent_sample_says_its_machine_is_not_reporting() {
+    let row = row_with(Some(reported("prefill", 1, 2, None)), 3);
+    let facts = item_progress("no-writer-request", Some(&row), false, 10_170_000);
+    assert!(facts[0].stale);
+    assert_eq!(
+        progress_line(&facts[0], false),
+        "- Progress (item 2): prefill, 1 / 2 prefixes (50%), written 3m ago, no sample for 3m; its machine is not reporting"
+    );
+}
+
+#[test]
+fn a_settled_batch_shows_its_last_progress_and_none_without_a_report() {
+    let row = row_with(Some(reported("done", 2, 2, None)), 1);
+    let facts = item_progress("no-writer-request", Some(&row), true, 10_000_000);
+    assert!(!facts[0].live);
+    assert_eq!(
+        progress_line(&facts[0], true),
+        "- Last progress: done, 2 / 2 prefixes (100%)"
+    );
+    assert!(item_progress("no-writer-request", Some(&row_with(None, 1)), false, 0).is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_settled_batch_page_carries_its_stored_last_progress() {
+    let db = fixture("lifecycle-progress.db").await;
+    seed::seed(&db, REQUEST, "toolu_progress", "job", "run", "p", 1_000_000).await;
+    seed::seed_end(&db, REQUEST, End::Answered, None, 2_900_000).await;
+    db.execute(
+        "UPDATE run_batch_requests SET progress_json=?2 WHERE request_id=?1",
+        params![REQUEST, reported("demo", 90, 90, Some("shard 90"))],
+    )
+    .await
+    .unwrap();
+    let text = render(&lifecycle(&db, REQUEST, &context()).await);
+    assert!(
+        text.contains("- Last progress: demo, 90 / 90 prefixes (100%), shard 90"),
+        "{text}"
+    );
+}

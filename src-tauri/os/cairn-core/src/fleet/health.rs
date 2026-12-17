@@ -80,7 +80,13 @@ impl Fleet {
         self.update_advertisement_with(executor_id, generation, advertisement, |entry| {
             entry.publishes_machine_samples |= machine.is_some();
             if let Some(sample) = &machine {
-                entry.live_usage.adopt(&sample.live_usage);
+                // WHY: A beat repeats the last sample until a newer one is taken;
+                // only a newer one says anything new of the items running.
+                if entry.live_usage.adopt(&sample.live_usage) {
+                    entry
+                        .batch_progress
+                        .adopt(&sample.batch_progress, unix_time_ms());
+                }
             }
             self.runner_events.record_resident_floor_episodes(
                 executor_id,
@@ -194,7 +200,11 @@ impl Fleet {
                 return false;
             };
             entry.publishes_machine_samples = true;
-            entry.live_usage.adopt(&sample.live_usage);
+            if entry.live_usage.adopt(&sample.live_usage) {
+                entry
+                    .batch_progress
+                    .adopt(&sample.batch_progress, unix_time_ms());
+            }
             Arc::make_mut(&mut entry.health).adopt_newer_readings(&sample);
             self.observe_shared_memory(entry, super::host_memory::elapsed_ms());
         }

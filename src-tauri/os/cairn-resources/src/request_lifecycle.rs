@@ -646,6 +646,8 @@ struct LedgerRow {
     end_detail: Option<String>,
     /// Its number within its job: the `batches/{n}` handle.
     number: Option<u64>,
+    #[serde(skip)]
+    progress_json: Option<String>,
 }
 
 const LEDGER_COLUMNS: &str =
@@ -653,7 +655,7 @@ const LEDGER_COLUMNS: &str =
      incarnation, label, item_count, sequential, declared_timeout_ms, verdict_branch, cwd, \
      selector_json, attempt_id, executor_id, machine, generation, cell_id, pid, started_ms, \
      peak_cpu_milli, peak_resident_bytes, last_progress_ms, output_bytes, ended_ms, \"end\", \
-     end_detail, number";
+     end_detail, number, progress_json";
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -855,6 +857,7 @@ async fn ledger_row(db: &LocalDb, request_id: &str) -> Result<Option<LedgerRow>,
                 end: row.opt_text(27)?,
                 end_detail: row.opt_text(28)?,
                 number: row.opt_i64(29)?.and_then(|n| u64::try_from(n).ok()),
+                progress_json: row.opt_text(30)?,
             })
         },
     )
@@ -1339,9 +1342,75 @@ struct RequestLifecycle {
     execution: Option<Execution>,
     live: Option<Live>,
     progress: Option<String>,
+    item_progress: Vec<ItemProgressFact>,
     run: Option<RunRow>,
     permissions: Vec<PermissionRow>,
     actions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct ItemProgressFact {
+    item: u32,
+    live: bool,
+    stale: bool,
+    progress: cairn_common::batch_progress::ProgressView,
+}
+
+fn item_progress(
+    request_id: &str,
+    ledger: Option<&LedgerRow>,
+    settled: bool,
+    now_ms: i64,
+) -> Vec<ItemProgressFact> {
+    use cairn_core::internal::runs::batches::progress;
+    let now_ms = now_ms.max(0) as u64;
+    progress::current(
+        request_id,
+        ledger.and_then(|row| row.progress_json.as_deref()),
+    )
+    .into_iter()
+    .map(|held| {
+        let live = held.live && !settled;
+        let view = held.view(now_ms);
+        ItemProgressFact {
+            item: held.item + 1,
+            live,
+            stale: live && view.since_sample_ms > progress::STALE_AFTER_MS,
+            progress: view,
+        }
+    })
+    .collect()
+}
+
+fn progress_line(fact: &ItemProgressFact, single_item: bool) -> String {
+    let label = if fact.live {
+        "Progress"
+    } else {
+        "Last progress"
+    };
+    let item = if single_item {
+        String::new()
+    } else {
+        format!(" (item {})", fact.item)
+    };
+    let mut line = format!(
+        "- {label}{item}: {}",
+        fact.progress.snapshot.fields.describe()
+    );
+    if fact.live {
+        line.push_str(&format!(
+            ", written {} ago",
+            span(fact.progress.since_write_ms as i64)
+        ));
+        if fact.stale {
+            line.push_str(&format!(
+                ", no sample for {}; its machine is not reporting",
+                span(fact.progress.since_sample_ms as i64)
+            ));
+        }
+    }
+    line
 }
 
 fn clock(ms: i64) -> String {
@@ -1900,6 +1969,12 @@ fn build(
         });
     }
     let ledger = facts.ledger;
+    let item_progress = item_progress(
+        request_id,
+        ledger.as_ref(),
+        !matches!(end.kind, "still_running" | "open"),
+        context.now_ms,
+    );
     let wait = facts.wait;
     let detached = facts.detached.map(DetachedRow::from);
     let ids = Ids {
@@ -2005,6 +2080,7 @@ fn build(
         execution,
         live: context.live.clone(),
         progress: context.progress.clone(),
+        item_progress,
         run: facts.run,
         permissions: facts.permissions,
         actions,
@@ -2312,6 +2388,17 @@ fn render(lifecycle: &RequestLifecycle) -> String {
             live.resident_bytes
                 .map_or_else(|| "unread".to_string(), bytes)
         ));
+    }
+    if !lifecycle.item_progress.is_empty() {
+        let single_item = lifecycle
+            .ledger
+            .as_ref()
+            .and_then(|row| row.item_count)
+            .is_none_or(|count| count <= 1);
+        lines.push(String::new());
+        for fact in &lifecycle.item_progress {
+            lines.push(progress_line(fact, single_item));
+        }
     }
 
     if let Some(progress) = &lifecycle.progress {

@@ -993,9 +993,12 @@ pub(super) async fn read_node_batches(
                         .map(|progress| format!("; {}", progress.describe(now_ms)))
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "- `{home}/batches/{}` '{}'{progress}\n",
+                        "- `{home}/batches/{}` '{}'{progress}{}\n",
                         detached::batch_segment(wait.number, &wait.request_id),
-                        wait.label.as_deref().unwrap_or("unnamed")
+                        wait.label.as_deref().unwrap_or("unnamed"),
+                        cairn_core::internal::runs::batches::progress::brief_suffix(
+                            &wait.request_id
+                        )
                     ));
                 }
                 out.push('\n');

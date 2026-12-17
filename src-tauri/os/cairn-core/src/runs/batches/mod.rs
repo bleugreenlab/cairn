@@ -14,6 +14,7 @@ pub mod open_calls;
 pub mod output;
 pub mod pace;
 pub mod process_env;
+pub mod progress;
 pub mod records;
 pub mod residence;
 pub mod sandbox_policy;

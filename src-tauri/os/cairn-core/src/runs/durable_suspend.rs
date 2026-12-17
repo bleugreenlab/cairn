@@ -4954,6 +4954,7 @@ pub(crate) async fn sweep_orphaned_waits(orch: &Orchestrator) -> usize {
 /// the execution host, so only that host spawns this.
 pub(crate) fn spawn_scheduler(orch: Orchestrator) {
     adopted::start(&orch);
+    crate::runs::batches::ledger::start_progress_followers(&orch);
     cairn_common::task::spawn(async move {
         let mut mcp = tokio::time::interval(mcp_continuation::SCHEDULER_INTERVAL);
         let mut sweep = tokio::time::interval(SWEEP_INTERVAL);

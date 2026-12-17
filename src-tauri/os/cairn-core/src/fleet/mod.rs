@@ -6,6 +6,7 @@
 
 pub mod absence;
 mod assignments;
+pub mod batch_progress;
 pub use assignments::ParkedRequest;
 mod check_adoptions;
 mod operator_adoptions;
@@ -2175,6 +2176,7 @@ struct ExecutorConnectionState {
     /// joined onto the rows of `snapshot` whenever the snapshot is read rather
     /// than written into it, which would clone the whole snapshot every sample.
     live_usage: load::LiveUsageIndex,
+    batch_progress: batch_progress::BatchProgressIndex,
     executor_build_id: Option<String>,
     last_update: Option<UpdateReport>,
     /// The protocol version this generation's Hello spoke, which the runner

@@ -397,6 +397,42 @@ pub(crate) fn render_json(uri: &str, view: &OutputView, text: JsonText) -> Strin
         .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() }).to_string())
 }
 
+fn live_item_progress(owner: &OutputOwner) -> Option<cairn_common::batch_progress::ProgressView> {
+    let (OutputOwner::NodeBatchItem {
+        request_id, item, ..
+    }
+    | OutputOwner::TaskBatchItem {
+        request_id, item, ..
+    }) = owner
+    else {
+        return None;
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    cairn_core::internal::runs::batches::progress::live(request_id)?
+        .into_iter()
+        .find(|held| held.item == *item && held.live)
+        .map(|held| held.view(now_ms))
+}
+
+pub(crate) fn with_progress(
+    body: String,
+    progress: Option<cairn_common::batch_progress::ProgressView>,
+) -> String {
+    let Some(progress) = progress else {
+        return body;
+    };
+    match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(serde_json::Value::Object(mut object)) => {
+            object.insert(
+                "progress".into(),
+                serde_json::to_value(progress).unwrap_or_default(),
+            );
+            serde_json::Value::Object(object).to_string()
+        }
+        _ => body,
+    }
+}
+
 fn exit_phrase(view: &OutputView) -> String {
     match (view.exit_code, view.exit_reason.as_deref()) {
         (Some(code), Some(reason)) => format!("exit code {code} ({reason})"),
@@ -560,17 +596,21 @@ pub(crate) async fn produce(
         Err(error) => return RenderedResource::failed(error, affordance),
     };
     if asked.json {
+        let body = render_json(
+            &uri,
+            &view,
+            match (asked.range, asked.tail) {
+                (Some(_), _) => JsonText::Range,
+                (None, true) => JsonText::Tail,
+                (None, false) => JsonText::None,
+            },
+        );
+        let progress = matches!(view.state, OutputState::Pending | OutputState::Live)
+            .then(|| live_item_progress(owner))
+            .flatten();
         return RenderedResource::line(
             BodyFormat::Text,
-            render_json(
-                &uri,
-                &view,
-                match (asked.range, asked.tail) {
-                    (Some(_), _) => JsonText::Range,
-                    (None, true) => JsonText::Tail,
-                    (None, false) => JsonText::None,
-                },
-            ),
+            with_progress(body, progress),
             None,
             None,
             None,

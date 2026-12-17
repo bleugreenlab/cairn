@@ -22,6 +22,7 @@
 //! is itself the fact: the row's `incarnation` names the runner that received
 //! it, and the reader says that runner ended with the call open.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -498,6 +499,9 @@ async fn write_ledger(
     mut rx: mpsc::UnboundedReceiver<Write>,
 ) {
     let mut sampler = Sampler::default();
+    let mut progress = ProgressWriter::default();
+    // WHY: Opened before any item can run, so a follower never claims this batch.
+    let _writing = ProgressClaim::take(&id);
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + FIRST_SAMPLE, LOOK_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -510,6 +514,7 @@ async fn write_ledger(
             write = rx.recv() => match write {
                 None => {
                     sampler.flush(&db, &id).await;
+                    progress.finish(&orch, &db, &id).await;
                     return;
                 }
                 Some(Write::Describe(description)) => {
@@ -519,6 +524,7 @@ async fn write_ledger(
                 }
                 Some(Write::Look { started_ms }) => {
                     sampler.look(&orch, &db, &id).await;
+                    progress.look(&orch, &db, &id).await;
                     // Resident commands need not appear in the fleet snapshot,
                     // and short commands can disappear before it is sampled.
                     if let Err(error) = record_start(&db, &id, started_ms).await {
@@ -548,14 +554,231 @@ async fn write_ledger(
                 Some(Write::End { end: kind, detail, output_bytes, at_ms }) => {
                     sampler.look(&orch, &db, &id).await;
                     sampler.flush(&db, &id).await;
+                    progress.look(&orch, &db, &id).await;
+                    if kind != End::Detached {
+                        progress.finish(&orch, &db, &id).await;
+                    }
                     if let Err(error) = end(&db, &id, kind, detail.as_deref(), output_bytes, at_ms).await {
                         log::warn!("run batch {id}: could not record its end ({}): {error}", kind.as_str());
                     }
                 }
             },
-            _ = ticker.tick() => sampler.look(&orch, &db, &id).await,
+            _ = ticker.tick() => {
+                sampler.look(&orch, &db, &id).await;
+                progress.look(&orch, &db, &id).await;
+            }
         }
     }
+}
+
+static PROGRESS_WRITERS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+struct ProgressClaim(String);
+
+impl ProgressClaim {
+    fn take(id: &str) -> Option<Self> {
+        PROGRESS_WRITERS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned())
+            .then(|| Self(id.to_owned()))
+    }
+}
+
+impl Drop for ProgressClaim {
+    fn drop(&mut self) {
+        PROGRESS_WRITERS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+// WHY: a batch an earlier runner process received can outlive it; following
+// it keeps it persisted, emitted and readable live as before the restart.
+pub(crate) fn start_progress_followers(orch: &Orchestrator) {
+    let orch = orch.clone();
+    cairn_common::task::spawn(async move {
+        let mut declined = std::collections::HashSet::<String>::new();
+        let mut ticker = tokio::time::interval(LOOK_EVERY);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            for id in orch.fleet.reported_progress_requests() {
+                if declined.contains(&id) {
+                    continue;
+                }
+                let Some(claim) = ProgressClaim::take(&id) else {
+                    continue;
+                };
+                let db = orch.db.local.clone();
+                match batch_ended(&db, &id).await {
+                    Ok(Some(false)) => {}
+                    Ok(_) => {
+                        if declined.len() > 4096 {
+                            declined.clear();
+                        }
+                        declined.insert(id);
+                        continue;
+                    }
+                    // WHY: An unreadable store says nothing: the claim drops and
+                    // the next sweep asks again.
+                    Err(error) => {
+                        log::debug!("run batch {id}: could not read whether it ended: {error}");
+                        continue;
+                    }
+                }
+                cairn_common::task::spawn(follow_progress(orch.clone(), db, id, claim));
+            }
+        }
+    });
+}
+
+// WHY: silence is never an end, and an unreadable store says nothing either
+// way, so only a durable record ends a follower.
+async fn batch_ended(db: &LocalDb, id: &str) -> Result<Option<bool>, String> {
+    use cairn_core_base::storage::RowExt;
+    db.query_opt(
+        "SELECT (r.\"end\" IS NOT NULL AND r.\"end\" <> 'detached') \
+             OR EXISTS (SELECT 1 FROM run_batch_detached d WHERE d.request_id = r.request_id AND d.state IN ('settled', 'lost')) \
+             OR EXISTS (SELECT 1 FROM run_batch_adopted_outcomes a WHERE a.request_id = r.request_id) \
+         FROM run_batch_requests r WHERE r.request_id = ?1",
+        (id.to_owned(),),
+        |row| Ok(row.i64(0)? != 0),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn stored_progress(
+    db: &LocalDb,
+    id: &str,
+) -> Result<Vec<super::progress::ItemProgress>, String> {
+    use cairn_core_base::storage::RowExt;
+    let json = db
+        .query_opt(
+            "SELECT progress_json FROM run_batch_requests WHERE request_id=?1",
+            (id.to_owned(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .flatten();
+    match json {
+        None => Ok(Vec::new()),
+        Some(json) => serde_json::from_str(&json).map_err(|error| error.to_string()),
+    }
+}
+
+async fn follow_progress(
+    orch: Orchestrator,
+    db: std::sync::Arc<LocalDb>,
+    id: String,
+    _claim: ProgressClaim,
+) {
+    // WHY: Nothing is written until the row's own record is read: a follower that
+    // started empty would overwrite the last progress of finished items.
+    let stored = loop {
+        match stored_progress(&db, &id).await {
+            Ok(stored) => break stored,
+            Err(error) => {
+                log::debug!("run batch {id}: could not read its progress yet: {error}");
+                tokio::time::sleep(LOOK_EVERY).await;
+            }
+        }
+    };
+    let mut progress = ProgressWriter {
+        tracker: super::progress::Tracker::resumed(stored),
+        ..ProgressWriter::default()
+    };
+    loop {
+        progress.look(&orch, &db, &id).await;
+        match batch_ended(&db, &id).await {
+            Ok(Some(false)) => {}
+            Ok(_) => break,
+            // WHY: An unreadable store is not an end: keep following.
+            Err(error) => log::debug!("run batch {id}: could not read whether it ended: {error}"),
+        }
+        tokio::time::sleep(LOOK_EVERY).await;
+    }
+    progress.finish(&orch, &db, &id).await;
+}
+
+#[derive(Default)]
+struct ProgressWriter {
+    tracker: super::progress::Tracker,
+    uris: HashMap<u32, String>,
+}
+
+impl ProgressWriter {
+    async fn look(&mut self, orch: &Orchestrator, db: &LocalDb, id: &str) {
+        let sampled = orch.fleet.batch_progress(id);
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let emissions = self.tracker.observe(sampled.as_ref(), now_ms);
+        self.settle(orch, db, id, emissions).await;
+        super::progress::publish(id, self.tracker.items());
+    }
+
+    async fn finish(&mut self, orch: &Orchestrator, db: &LocalDb, id: &str) {
+        let emissions = self.tracker.finish();
+        self.settle(orch, db, id, emissions).await;
+        super::progress::forget(id);
+    }
+
+    async fn settle(
+        &mut self,
+        orch: &Orchestrator,
+        db: &LocalDb,
+        id: &str,
+        emissions: Vec<super::progress::Emission>,
+    ) {
+        if let Some(json) = self.tracker.to_persist() {
+            match record_progress(db, id, &json).await {
+                Ok(()) => self.tracker.persisted(),
+                Err(error) => log::warn!("run batch {id}: could not record its progress: {error}"),
+            }
+        }
+        if emissions.is_empty() {
+            return;
+        }
+        if self.uris.is_empty() {
+            self.uris = output_uris(db, id).await;
+        }
+        for emission in emissions {
+            if let Some(uri) = self.uris.get(&emission.item()) {
+                let _ = orch
+                    .services
+                    .emitter
+                    .emit(super::progress::EVENT, emission.payload(uri));
+            }
+        }
+    }
+}
+
+async fn output_uris(db: &LocalDb, id: &str) -> HashMap<u32, String> {
+    use cairn_core_base::storage::RowExt;
+    db.query_opt(
+        "SELECT output_uris_json FROM run_batch_requests WHERE request_id=?1",
+        (id.to_owned(),),
+        |row| row.opt_text(0),
+    )
+    .await
+    .ok()
+    .flatten()
+    .flatten()
+    .map(|json| super::progress::output_uris(&json))
+    .unwrap_or_default()
+}
+
+async fn record_progress(db: &LocalDb, id: &str, json: &str) -> Result<(), String> {
+    db.execute(
+        "UPDATE run_batch_requests SET progress_json=?2 WHERE request_id=?1",
+        params![id, json],
+    )
+    .await
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 /// What the writer has seen of where the command runs, held in memory
@@ -931,6 +1154,131 @@ pub(crate) mod tests {
 
     use super::*;
     use cairn_core_base::storage::RowExt;
+
+    #[tokio::test]
+    async fn progress_of_a_batch_that_outlived_its_runner_is_followed() {
+        use cairn_common::batch_progress::{BatchItemProgress, ProgressFields, ProgressSnapshot};
+        use cairn_common::executor_protocol::{ExecutorMessage, MachineSample};
+        use cairn_common::wire_vocabulary::Measurement;
+
+        let orch = crate::runs::batches::testing::env().await;
+        let db = orch.db.local.clone();
+        testing::seed(&db, "survivor", "tool", "job-1", "run-1", "p", 100).await;
+        db.execute(
+            "UPDATE run_batch_requests SET progress_json=?2 WHERE request_id=?1",
+            params![
+                "survivor",
+                r#"[{"item":1,"live":false,"receivedAtMs":50,"snapshot":{"phase":"done","writtenAtUnixMs":1,"sampledAtUnixMs":2}}]"#
+            ],
+        )
+        .await
+        .unwrap();
+        let _frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        let generation = orch.fleet.link_generation("exec-a").unwrap();
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        orch.fleet.handle_executor_message(
+            "exec-a",
+            generation,
+            ExecutorMessage::MachineSampled {
+                sample: MachineSample {
+                    live_usage: Measurement::measured(now, Vec::new()),
+                    batch_progress: vec![BatchItemProgress {
+                        request_id: "survivor".into(),
+                        attempt_id: "a".into(),
+                        stream_id: "tool:0".into(),
+                        snapshot: ProgressSnapshot {
+                            fields: ProgressFields {
+                                phase: Some("prefill".into()),
+                                current: Some(3),
+                                total: Some(9),
+                                ..Default::default()
+                            },
+                            written_at_unix_ms: now - 1_000,
+                            sampled_at_unix_ms: now,
+                        },
+                    }],
+                    ..MachineSample::default()
+                },
+            },
+        );
+        assert_eq!(orch.fleet.reported_progress_requests(), ["survivor"]);
+
+        start_progress_followers(&orch);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let live = loop {
+            if let Some(live) = super::super::progress::live("survivor") {
+                break live;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never followed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(live.len(), 2);
+        assert!(live[0].live);
+        assert_eq!(live[0].item, 0);
+        assert_eq!(live[0].snapshot.fields.phase.as_deref(), Some("prefill"));
+        assert!(
+            !live[1].live,
+            "the item that ended before the restart stays ended"
+        );
+        assert_eq!(live[1].snapshot.fields.phase.as_deref(), Some("done"));
+        let stored = db
+            .query_opt(
+                "SELECT progress_json FROM run_batch_requests WHERE request_id='survivor'",
+                (),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap()
+            .flatten()
+            .expect("the follower persisted it");
+        assert!(stored.contains("\"phase\":\"prefill\""), "{stored}");
+        assert!(stored.contains("\"phase\":\"done\""), "{stored}");
+        assert!(ProgressClaim::take("survivor").is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_durable_end_ends_a_followed_batch() {
+        let orch = crate::runs::batches::testing::env().await;
+        let db = orch.db.local.clone();
+        assert_eq!(batch_ended(&db, "unknown").await, Ok(None));
+        for (id, ending) in [
+            ("silent", None),
+            ("detached-call", Some("UPDATE run_batch_requests SET \"end\"='detached' WHERE request_id='detached-call'")),
+            ("answered", Some("UPDATE run_batch_requests SET \"end\"='answered' WHERE request_id='answered'")),
+            ("detached-settled", Some("INSERT INTO run_batch_detached (request_id, job_id, run_id, state, reason, created_ms) VALUES ('detached-settled', 'job-1', 'run-1', 'settled', 'r', 1)")),
+            ("adopted", Some("INSERT INTO run_batch_adopted_outcomes (request_id, attempt_id, job_id, executor_id, machine, outcome_json, received_ms) VALUES ('adopted', 'a', 'job-1', 'e', 'm', '{}', 1)")),
+        ] {
+            testing::seed(&db, id, &format!("tool-{id}"), "job-1", "run-1", "p", 100).await;
+            if let Some(sql) = ending {
+                db.execute(sql, ()).await.unwrap();
+            }
+            let ended = !matches!(id, "silent" | "detached-call");
+            assert_eq!(batch_ended(&db, id).await, Ok(Some(ended)), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_record_is_an_error_not_an_answer() {
+        let orch = crate::runs::batches::testing::env().await;
+        let db = orch.db.local.clone();
+        testing::seed(&db, "garbled", "tool-g", "job-1", "run-1", "p", 100).await;
+        db.execute(
+            "UPDATE run_batch_requests SET progress_json='[{not json' WHERE request_id='garbled'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(stored_progress(&db, "garbled").await.is_err());
+        assert_eq!(stored_progress(&db, "absent").await, Ok(Vec::new()));
+        db.execute(
+            "ALTER TABLE run_batch_requests RENAME TO run_batch_requests_away",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(batch_ended(&db, "garbled").await.is_err());
+        assert!(stored_progress(&db, "garbled").await.is_err());
+    }
 
     #[tokio::test]
     async fn item_callbacks_record_the_first_start_without_a_machine_snapshot() {

@@ -451,6 +451,7 @@ impl Fleet {
             health: Arc::default(),
             publishes_machine_samples: false,
             live_usage: load::LiveUsageIndex::default(),
+            batch_progress: Default::default(),
             executor_build_id,
             last_update,
             peer_protocol,

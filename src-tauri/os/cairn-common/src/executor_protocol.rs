@@ -12151,7 +12151,25 @@ pub struct LearnedResourceEstimate {
 ///
 /// cairn/9704 does not move the number. The runner's placement-rejection
 /// logging is its own; no frame, field or placement verdict changes.
+///
+/// Batch item progress does not move the number. [`MachineSample`] gains a defaulted
+/// `batchProgress`, the latest line each running batch item wrote to its
+/// `$CAIRN_BATCH_PROGRESS` file ([`crate::batch_progress::BatchItemProgress`]),
+/// skipped when empty. Neither the sample nor the frames that carry it decode
+/// with `deny_unknown_fields`, so an older runner ignores the list, and an
+/// older executor sends none, which a runner reads as no progress reported:
+/// the run card and `cairn:~/batches/<id>` show what they always have. Nothing
+/// placement or admission decides on changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
+
+#[cfg(test)]
+#[test]
+fn a_sample_without_batch_progress_neither_sends_nor_needs_the_key() {
+    let value = serde_json::to_value(MachineSample::default()).unwrap();
+    assert!(value.get("batchProgress").is_none());
+    let legacy: MachineSample = serde_json::from_value(value).unwrap();
+    assert!(legacy.batch_progress.is_empty());
+}
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -24404,6 +24422,8 @@ pub struct MachineSample {
     /// freshness is the sampler's, not the snapshot's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_live_usage: Option<Measurement<Vec<EngineRankUsage>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_progress: Vec<crate::batch_progress::BatchItemProgress>,
 }
 
 impl MachineSample {
@@ -24428,6 +24448,7 @@ impl MachineSample {
             pipe_health: report.host.pipe_health.clone(),
             inference_engines: report.host.inference_engines.clone(),
             engine_live_usage: report.host.engine_live_usage.clone(),
+            batch_progress: Vec::new(),
         }
     }
 }
@@ -35398,6 +35419,22 @@ mod tests {
                         state_since_unix_ms: Some(1),
                         measured_at_unix_ms: Some(8),
                     },
+                    batch_progress: vec![crate::batch_progress::BatchItemProgress {
+                        request_id: "r".into(),
+                        attempt_id: "a".into(),
+                        stream_id: "toolu_1:0".into(),
+                        snapshot: crate::batch_progress::ProgressSnapshot {
+                            fields: crate::batch_progress::ProgressFields {
+                                phase: Some("prefill".into()),
+                                current: Some(3),
+                                total: Some(9),
+                                unit: Some("shards".into()),
+                                message: None,
+                            },
+                            written_at_unix_ms: 5,
+                            sampled_at_unix_ms: 8,
+                        },
+                    }],
                     ..MachineSample::default()
                 },
             },
