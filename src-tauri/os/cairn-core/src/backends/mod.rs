@@ -722,17 +722,14 @@ pub(crate) mod tests {
             Some("codex-oauth:account-a")
         );
 
-        // The call funnel classifies runtime cost before Codex auth resolves,
-        // so a keyless ephemeral call is a provisional claim, not a launch
-        // failure. Durable admission replaces the key before leasing.
-        let provisional = backend
+        let keyless = backend
             .runtime_launch_capability(&RuntimeLaunch {
                 is_ephemeral_call: true,
                 server_instance_key: None,
             })
-            .expect("a keyless ephemeral call classifies provisionally");
-        assert_eq!(provisional.class, RuntimeClass::MultiplexedServer);
-        assert!(provisional.claim.server_instance_key.is_none());
+            .expect("a keyless ephemeral call classifies rather than failing");
+        assert_eq!(keyless.class, RuntimeClass::MultiplexedServer);
+        assert!(keyless.claim.server_instance_key.is_none());
     }
 
     // =========================================================================

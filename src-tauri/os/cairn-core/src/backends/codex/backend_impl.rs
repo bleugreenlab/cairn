@@ -835,11 +835,8 @@ impl AgentBackend for CodexBackend {
                 host_requirement: RuntimeHostRequirement::ResidentOn(RuntimeHostKind::Runner),
                 claim: RuntimeResourceClaim {
                     resident_process_units: 1,
-                    // The call funnel classifies runtime cost before Codex auth is
-                    // resolved. Durable admission must replace this provisional
-                    // claim with the exact pool_key_for_auth identity before
-                    // leasing; the synchronous local backstop may classify it
-                    // without turning existing Codex calls into launch failures.
+                    // WHY: calls are classified before routing picks an account, so the key is
+                    // absent and start_call_run starts them outside admission (docs/runtime-admission.md).
                     server_instance_key: launch.server_instance_key.clone(),
                     logical_stream_units: 1,
                     estimated_memory_bytes: None,

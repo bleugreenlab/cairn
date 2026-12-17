@@ -252,16 +252,16 @@ pub(crate) fn start_call_run(
     // a durable-DB failure mode merely because its independent API stream claim
     // is non-zero.
     //
-    // Codex classification is provisional until authentication resolves the
-    // exact app-server pool key. Persisting the provisional `None` key would
-    // charge every logical stream as a separate resident process.
+    // A Codex call has no pool key when it is classified, and a row without one
+    // would charge every call as a process of its own. So it starts outside
+    // admission and takes its pool slot when the backend opens it (`acquire_shard`).
     //
     // Both start without a durable row, so the in-memory launch claim is what
     // keeps the stale-run sweep off the run until its process registers.
     //
     // Except while this machine has no network: then a call that needs it
-    // takes the durable queue with a claim that adds no process (the
-    // provisional key is not persisted), so it waits through restarts and
+    // takes the durable queue with a claim that adds no process (it carries
+    // no key), so it waits through restarts and
     // shows as a network wait, and recovery's promotion starts it.
     let undurable = capability.class == crate::backends::RuntimeClass::StatelessHttp
         || (capability.class == crate::backends::RuntimeClass::MultiplexedServer
