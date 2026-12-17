@@ -1,5 +1,3 @@
-//! Durable rendezvous between the run receipt and its transcript invocation.
-
 use cairn_core::internal::runs::tool_use_correlation::{claim_from_events, Claim};
 use cairn_core_base::execution_outputs::BatchCapture;
 use cairn_core_base::run_context::RunContext;
@@ -72,8 +70,6 @@ pub(super) async fn register(
             let claimed_id = claimed_id.clone();
             let inferred_input = inferred_input.clone();
             Box::pin(async move {
-                // The receipt's run and turn are authoritative. Do not
-                // create capture rows that have no durable batch lifecycle.
                 let mut rows = conn
                     .query(
                         "SELECT turn_id FROM run_batch_requests WHERE request_id = ?1 AND run_id = ?2",
@@ -325,8 +321,6 @@ mod tests {
         };
         let a = request("call-a");
         let b = request("call-b");
-        // Use production receipt creation so the owning turn comes from the
-        // live run, not the test's two candidate invocations.
         let a_receipt = ledger::Ledger::default();
         let b_receipt = ledger::Ledger::default();
         a_receipt

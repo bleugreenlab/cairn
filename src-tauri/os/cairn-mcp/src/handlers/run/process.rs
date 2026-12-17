@@ -1,6 +1,3 @@
-//! Process execution: spawn, stream, timeout, promote-to-terminal, MCP-call
-//! proxying and checkpoint-result caching.
-
 use super::output::{strip_streamable_tail, OutputTail};
 use super::sandbox_policy::{resolve_run_confinement, RunConfinement};
 use super::types::{
@@ -30,36 +27,18 @@ use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Raw process result before body formatting.
 struct ExecOutput {
     stdout: String,
     stderr: String,
     exit_code: Option<i32>,
     timed_out: bool,
-    /// A kernel sandbox denial detected after execution (drives the fence), and
-    /// what approving it would give the rerun under this spawn's policy.
     denial: Option<(sandbox::SandboxDenial, CrossingRerun)>,
-    /// Whether the operator credential boundary refused the command, which is
-    /// answered with its own refusal and never adjudicated.
     credential_refused: bool,
     withheld_login: Option<&'static cairn_common::signed_in_tool::SignedInTool>,
-    /// The refusal the spawn's macOS profile made (a tool that will not run
-    /// inside any profile), and its note, appended after the output (see
-    /// `sandbox::explained_profile_refusal`).
     profile_refusal: Option<(cairn_common::executor_protocol::ProfileRefusal, String)>,
-    /// The answer to a write under `/tmp`, naming this spawn's `$TMPDIR`,
-    /// appended after the output instead of adjudicating a crossing (see
-    /// `sandbox::host_temp_refusal`).
     host_temp_note: Option<String>,
 }
 
-/// Default pager used for agent-launched commands.
-///
-/// Inline `run` commands are non-interactive: stdout/stderr are piped and there
-/// is no terminal for a pager such as `less` to read from. Git falls back to the
-/// configured pager even for common inspection commands (`git diff`, `git log`),
-/// so force pager-aware tools to stream to stdout unless the command explicitly
-/// overrides the env itself (for example `PAGER=less git log`).
 const NON_INTERACTIVE_PAGER: &str = "cat";
 
 use cairn_core::internal::runs::batches::sandbox_policy::READ_ONLY_CHECKOUT_DENIAL;
@@ -69,18 +48,6 @@ fn apply_non_interactive_pager_env(mut config: SpawnConfig) -> SpawnConfig {
     config.env("PAGER", NON_INTERACTIVE_PAGER)
 }
 
-/// Strip the dev-instance build-target routing env from a worktree command's
-/// spawn config (see [`cairn_core::internal::env::DEV_INSTANCE_ROUTING_ENV`]).
-///
-/// A host orchestrator launched by `bun dev:instance` carries `CAIRN_INSTANCE=1`
-/// plus a derived `CARGO_TARGET_DIR` pointing at the single shared dev target
-/// dir. Command spawns inherit that env wholesale, so without this strip every
-/// worktree's cargo checks route into the one shared dir and concurrent
-/// worktrees corrupt each other's build-script `OUT_DIR` (CAIRN-2533). Removing
-/// both keys restores the design's per-worktree `src-tauri/target`. This one
-/// seam covers both check cadences (sandboxed when:write and turn-end
-/// when:review) and the agent's own `run` cargo, since all route through
-/// `execute_process`.
 fn strip_dev_instance_routing_env(mut config: SpawnConfig) -> SpawnConfig {
     for key in cairn_core::internal::env::DEV_INSTANCE_ROUTING_ENV {
         config = config.env_remove(key);
@@ -88,8 +55,6 @@ fn strip_dev_instance_routing_env(mut config: SpawnConfig) -> SpawnConfig {
     config
 }
 
-/// Answer a model-door item (`cairn://models/<verb>`) in the caller's project
-/// scope (the workspace's, outside a run).
 async fn run_model_door(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -113,10 +78,6 @@ async fn run_model_door(
     outcome
 }
 
-/// Answer a `cairn://models/complete` item. Like a response item, it runs to
-/// its own bound up to the run ceiling (its batch suspends past the grace
-/// window), and the bound and any interruption are enforced inside the
-/// invocation so the call is always journaled.
 async fn run_complete(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -183,12 +144,6 @@ async fn run_complete(
     }
 }
 
-/// Answer a `cairn://models/decide` item, bounded by the item's timeout under
-/// the host-item cap.
-///
-/// The facet's decide takes no cancel token, so a timeout releases the
-/// caller at once and the abandoned provider call ends within its own bounds.
-/// Decisions keep no invocation journal, so there is no row to write for one.
 async fn run_decide(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -209,7 +164,6 @@ async fn run_decide(
     };
     let bound = super::host_item_bound(timeout);
     let project_id = run_context.map(|context| context.project_id.as_str());
-    // The same bound ends the worker's requests, not only this wait.
     let deadline = std::time::Instant::now() + bound.limit;
     match tokio::time::timeout(
         bound.limit,
@@ -246,11 +200,6 @@ async fn run_decide(
     }
 }
 
-/// Run a single resolved item: execute it, format its body, and (for shell
-/// items only) cache checkpoint results and auto-push on `git commit`.
-///
-/// `batch_request_id` names the batch the item runs in, whose durable row (if
-/// it has one) answers for the call an MCP item may have to suspend.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_one(
     orch: &Orchestrator,
@@ -274,12 +223,6 @@ pub(crate) async fn run_one(
         ("bash", "-c")
     };
 
-    // A trailing `| tail -N` on a shell item buffers all upstream output until
-    // EOF, so the live preview stays blank for the whole run. When there is a run
-    // context (a live preview worth restoring), strip that tail for execution and
-    // re-apply the line limit to the captured stdout after the process exits (see
-    // below). `shell_command` stays the ORIGINAL string — grant key, checkpoint
-    // cache, and the displayed header all key on exactly what the agent wrote.
     let mut tail_transform: Option<OutputTail> = None;
 
     let (program, args, timeout, shell_command, stdin): (
@@ -295,8 +238,6 @@ pub(crate) async fn run_one(
             timeout,
             args,
         } => {
-            // Only strip when a live preview exists to protect (a run context);
-            // headless/CLI invocations keep exact pipeline semantics.
             let exec_command = match run_context.and_then(|_| strip_streamable_tail(&command)) {
                 Some((stripped, tail)) => {
                     tail_transform = Some(tail);
@@ -306,8 +247,8 @@ pub(crate) async fn run_one(
             };
             let mut shell_args = vec![flag.to_string(), exec_command];
             if !args.is_empty() {
-                // bash -c assigns the word after the command to $0; reserve it so
-                // invocation arguments naturally begin at $1 and populate "$@".
+                // WHY: bash -c binds the word after the command to $0, so a placeholder is reserved
+                // and the invocation arguments start at $1.
                 shell_args.push("cairn-procedure".to_string());
                 shell_args.extend(args);
             }
@@ -393,9 +334,8 @@ pub(crate) async fn run_one(
                     }
                 },
             );
-            // The bound and any interruption are enforced inside the
-            // invocation, never around it: a call cut off from outside would
-            // skip its journal row.
+            // WHY: the bound and interrupt are enforced inside `invoke`; an outer cutoff would
+            // skip the call's journal row.
             let bound = super::response_item_bound(timeout);
             return match cairn_core::responses::invoke(
                 orch,
@@ -452,8 +392,6 @@ pub(crate) async fn run_one(
             timeout,
             stdin,
         } => (program, args, timeout, None, stdin),
-        // MCP calls are proxied RPC through the host gateway, not process
-        // exec — handle and return here.
         RunSpec::McpCall(spec) => {
             return run_mcp_call(
                 orch,
@@ -468,8 +406,6 @@ pub(crate) async fn run_one(
             )
             .await;
         }
-        // A REPL send writes to a live eval-server's persistent stdin and awaits
-        // one framed response — not a process exec.
         RunSpec::ReplSend {
             slug,
             code,
@@ -500,17 +436,11 @@ pub(crate) async fn run_one(
         Err(e) => return ItemOutcome::failed(header, format!("Failed to spawn command: {e}")),
     };
 
-    // Denial-driven namespace fence: if the kernel sandbox blocked this command,
-    // adjudicate the crossing under the agent's escape policy. On allow we
-    // re-execute under the same policy plus exactly the approved access.
     if exec.credential_refused {
         return ItemOutcome::failed(header, sandbox::OPERATOR_CREDENTIAL_REFUSAL);
     }
     if let Some((denial, rerun)) = exec.denial.take() {
         use cairn_core::internal::authorization::fence;
-        // The operator credential boundary is answered before anything else: it
-        // is never a fence crossing, and in the live checkout it is not the
-        // read-only-checkout refusal either.
         if let sandbox::SandboxDenial::Path { path, .. } = &denial {
             if let Some(refusal) =
                 cairn_core::internal::authorization::protected::read_refusal(&orch.config_dir, path)
@@ -518,21 +448,12 @@ pub(crate) async fn run_one(
                 return ItemOutcome::failed(header, refusal);
             }
         }
-        // The live checkout is read-only and non-negotiable: an ambient checkout cwd
-        // routes a denial to a clear explanation, never a fence prompt. There is
-        // no run context to adjudicate and nothing the user can grant — changes
-        // can only be published through an executor cell. This replaces the raw EPERM
-        // chat would otherwise surface.
         if !cairn_core_base::jj::is_jj_dir(std::path::Path::new(cwd)) {
             let _ = denial;
             return ItemOutcome::failed(header, READ_ONLY_CHECKOUT_DENIAL);
         }
-        // A blocked touch of the workspace configuration document or the desktop
-        // operator credential is not an approvable crossing: allowing one would
-        // let the access actually land on the strength of a prompt about a file
-        // outside the project. That refusal lives in `fence::raise_fence`, which
-        // both this site and the executor-relayed one in `fleet/mod.rs` reach,
-        // rather than here where only one of them would get it.
+        // WHY: the config-document and credential refusal lives in `fence::raise_fence`,
+        // which the fleet-relayed path shares, so it is not duplicated here.
         match fence::resolve_run_fence(orch, request).await {
             fence::RunFenceResolution::Resolved(run_id, fence_mode) => {
                 let command = shell_command.as_deref().unwrap_or(&program);
@@ -542,7 +463,6 @@ pub(crate) async fn run_one(
                 };
                 let reported =
                     sandbox::reported_denial_line(&format!("{}\n{}", exec.stdout, exec.stderr));
-                // A host spawn runs on the operator's desktop machine.
                 let declared_check = match (denied_path, run_context) {
                     (None, Some(context)) => {
                         super::sandbox_policy::is_declared_check(
@@ -570,8 +490,6 @@ pub(crate) async fn run_one(
                 .with_call_notes(
                     cairn_core::internal::runs::batches::detached::call_notes(batch_request_id),
                 );
-                // This stream ID was generated locally from the batch namespace.
-                // A transport without a tool-use ID uses that same local namespace.
                 let mut origin = request.clone();
                 if origin.tool_use_id.is_none() {
                     origin.tool_use_id = tool_use_id
@@ -647,13 +565,6 @@ pub(crate) async fn run_one(
         return ItemOutcome::failed(header, sandbox::OPERATOR_CREDENTIAL_REFUSAL);
     }
 
-    // The stripped `| tail -N` re-applied (see resolve above): the command ran
-    // bare so its full stdout streamed to the live preview; trim the captured
-    // stdout back to the last N lines and mask the exit code to tail's success
-    // (0), so the recorded result is what `cmd | tail -N` produces — only the live
-    // preview changed. Skipped on timeout: the command never reached EOF (tail
-    // would still be buffering), and the promoted-terminal path owns that
-    // partial-output case.
     if let Some(tail) = &tail_transform {
         if !exec.timed_out {
             exec.stdout = tail.apply(&exec.stdout);
@@ -663,7 +574,6 @@ pub(crate) async fn run_one(
 
     let succeeded = !exec.timed_out && exec.exit_code.is_none_or(|code| code == 0);
 
-    // Shell-only side effects keyed on the command string.
     if let Some(ref command) = shell_command {
         if !exec.timed_out {
             if let Some(ctx) = run_context {
@@ -686,8 +596,6 @@ pub(crate) async fn run_one(
             }),
         );
     } else if let (Some(_), Some(command)) = (&exec.profile_refusal, shell_command.as_deref()) {
-        // A tool that refuses every sandbox profile can only run in the
-        // operator's shell. A host spawn runs on the operator's desktop.
         body.push_str("\n\n");
         body.push_str(
             &cairn_core::internal::authorization::fence::profile_refusal_offer(
@@ -711,16 +619,6 @@ pub(crate) async fn run_one(
     }
 }
 
-/// Execute a proxied MCP `tools/call` through the host gateway. A missing
-/// gateway or a down/erroring server fails this item only — never the batch.
-///
-/// The item runs to its bound ([`super::response_item_bound`]) unless `interrupt`
-/// ends it first: a stopped run, an abandoned call, or a window above it that
-/// closed. Ending early in any way drops the gateway call, which cancels the
-/// request at the server.
-///
-/// While it runs, its live line (`stream_id`'s progress snapshot) shows how
-/// long it has run and the latest progress its server reported.
 #[allow(clippy::too_many_arguments)]
 async fn run_mcp_call(
     orch: &Orchestrator,
@@ -771,16 +669,10 @@ async fn run_mcp_call(
         }
     };
 
-    // Per-session connection pooling keys on the run's job id, isolating
-    // concurrent agents. Fall back to the cwd when there is no run context.
     let session_key = run_context
         .map(|c| c.job_id.clone())
         .unwrap_or_else(|| cwd.to_string());
 
-    // The bound is enforced here, around the gateway call, so its failure can
-    // say what set it. The gateway is handed the same bound, but this timer
-    // starts first (it also covers connecting) and is polled first, so it is
-    // the one that fires.
     let bound = super::response_item_bound(timeout);
     let limit_ms = u32::try_from(bound.limit.as_millis()).unwrap_or(u32::MAX);
     let brokered = match config.brokered(&credential_key, "mcp tool call").await {
@@ -853,13 +745,6 @@ async fn run_mcp_call(
     }
 }
 
-/// One placed call in flight on a machine, registered for as long as it runs.
-///
-/// The gateway holds one connection per machine and serializes calls on it, so
-/// a declared-long call (an `.axn` replay) holds the machine for its whole
-/// bound. A call queued behind it keeps its own timer running and would time
-/// out reading as a slow tool; this registry is what lets that timeout say it
-/// was waiting behind another call instead.
 struct InFlightPlacedCall {
     key: String,
     id: u64,
@@ -889,8 +774,6 @@ impl InFlightPlacedCall {
         }
     }
 
-    /// The earliest call on the same machine that started before this one and
-    /// is still running, with how long it has run: what holds the connection.
     fn ahead(&self) -> Option<(String, Duration)> {
         let calls = in_flight_calls().lock().unwrap();
         calls
@@ -913,7 +796,6 @@ impl Drop for InFlightPlacedCall {
     }
 }
 
-/// A machine-service call the batch has routed to one machine.
 struct MachineServiceCall {
     server: String,
     tool: String,
@@ -923,15 +805,6 @@ struct MachineServiceCall {
     machine: Option<String>,
 }
 
-/// Execute a machine-service MCP call through the resident on the machine the
-/// batch routed it to.
-///
-/// It is an MCP-tool item in every way a caller sees: the same bound
-/// ([`super::response_item_bound`]), the same interruption, and the same batch
-/// that parks or goes to the background past the window and delivers this
-/// result when it lands. What it
-/// cannot do is suspend for follow-up input: a durable continuation resumes on
-/// a pooled gateway session, and a placed facade has none.
 async fn run_machine_service_call(
     orch: &Orchestrator,
     gateway: &dyn cairn_core::internal::gateway::McpGateway,
@@ -954,8 +827,6 @@ async fn run_machine_service_call(
             format!("MCP call '{server}/{tool}' was not routed to a machine"),
         );
     };
-    // Re-read rather than trusting the route: a resident can stop between
-    // routing and the call, and its state then says why.
     let instances =
         cairn_core::internal::project_services::supervisor::machine::instances(orch, &key);
     let Some(instance) = instances
@@ -1035,7 +906,6 @@ async fn run_machine_service_call(
     }
 }
 
-/// What an MCP-tool item reports when its batch interrupted it.
 fn mcp_call_interrupted(
     server: &str,
     tool: &str,
@@ -1047,8 +917,6 @@ fn mcp_call_interrupted(
         Interruption::Cancelled(reason) => format!(
             "MCP call '{server}/{tool}' stopped: {reason}. Its request was cancelled at the server."
         ),
-        // A window above the item closed first, so the failure reads as that
-        // window's bound, naming what the item itself had asked for.
         Interruption::Capped { limit, name, why } => {
             let capped = InvocationBound {
                 limit,
@@ -1063,25 +931,12 @@ fn mcp_call_interrupted(
     }
 }
 
-/// How many linked-resource addresses one tool result advertises before the
-/// list is summarized. The server chooses how many links it returns; the
-/// affordance stays a fixed-size footer either way.
 const MAX_LINK_ADDRESSES: usize = 20;
 
-/// Append the retrieval affordance for the resources a tool named by reference.
-///
-/// The gateway preserved each link in place with its metadata. What it could not
-/// supply is the Cairn address to retrieve one, because only this layer knows
-/// the server's configured name — the gateway is handed a credential key, which
-/// a project-scoped server prefixes with its project path. Retrieval stays an
-/// explicit later act: this is an address, not a fetch.
 fn append_link_affordance(mut body: String, links: &[McpResourceDef], server: &str) -> String {
     if links.is_empty() {
         return body;
     }
-    // A reference whose URI was too long to carry has no address to advertise.
-    // Composing one from its truncated prefix would publish a read that is
-    // guaranteed to fail, which is worse than saying it cannot be retrieved.
     let addressable: Vec<&McpResourceDef> =
         links.iter().filter(|link| link.is_retrievable()).collect();
     let withheld = links.len() - addressable.len();
@@ -1114,16 +969,6 @@ fn append_link_affordance(mut body: String, links: &[McpResourceDef], server: &s
     body
 }
 
-/// Suspend an MCP item whose server asked for input or opened a task: its
-/// call is answered by a durable `mcp_continuation` wait from here on.
-///
-/// When the item's batch already has a durable row (it outlived grace and was
-/// held or parked), that row answers for the call, so the continuation takes
-/// the call over from it in one write and inherits its identity
-/// ([`durable_suspend::take_over_run_batch`]). Otherwise the item suspends the
-/// call afresh, binding it the way any suspension does.
-///
-/// [`durable_suspend::take_over_run_batch`]: cairn_core::internal::runs::durable_suspend::take_over_run_batch
 #[allow(clippy::too_many_arguments)]
 async fn suspend_mcp_call(
     orch: &Orchestrator,
@@ -1155,14 +1000,11 @@ async fn suspend_mcp_call(
         timeout_ms,
         outcome,
     );
-    // The continuation answers the call, so it reports how the call was read.
     state.notes = cairn_core::internal::runs::batches::detached::call_notes(batch_request_id);
     let suspended = match batch_row(&db, batch_request_id).await {
         Some(outer) => take_over_batch_call(orch, &db, &outer, state).await,
         None => match suspend_fresh(orch, request, ctx, &db, state.clone()).await {
             Ok(()) => Ok(()),
-            // The batch's own hold can land between the read above and this
-            // suspension, and then its row is what refused this one.
             Err(error) => match batch_row(&db, batch_request_id).await {
                 Some(outer) => take_over_batch_call(orch, &db, &outer, state).await,
                 None => Err(error),
@@ -1172,14 +1014,9 @@ async fn suspend_mcp_call(
     if let Err(error) = suspended {
         return ItemOutcome::failed(header, error);
     }
-    // The global durable scheduler owns the continuation from here. Its
-    // persisted handoff delay prevents a first transition until this suspension
-    // marker has reached the provider, without retaining a per-call task or
-    // receiver in memory.
     ItemOutcome { header, body: "MCP call suspended; the same run call remains pending and will resume when the external operation completes.".into(), succeeded: true, exit_code: None, ended: cairn_common::read::RunItemEnd::Exited, suspended: true, images: Vec::new(), tracked_modifications: None, data: None, whole: false }
 }
 
-/// The durable continuation of an MCP call that answered `outcome`.
 fn continuation_state(
     server: String,
     session_key: String,
@@ -1238,7 +1075,6 @@ fn continuation_state(
     state
 }
 
-/// The pending durable row of the batch `request_id`, when it has one.
 async fn batch_row(
     db: &cairn_core_base::storage::LocalDb,
     request_id: Option<&str>,
@@ -1252,7 +1088,6 @@ async fn batch_row(
         })
 }
 
-/// Take the call over from its batch's durable row `outer`.
 async fn take_over_batch_call(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -1272,8 +1107,6 @@ async fn take_over_batch_call(
     .map(|_| ())
 }
 
-/// Suspend a call no durable row answers for yet: bind it to its turn and
-/// tool call, then park it.
 async fn suspend_fresh(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1324,10 +1157,6 @@ async fn suspend_fresh(
         .map(|_| ())
 }
 
-/// Send inline code to a live REPL session and compose its outcome. Fails
-/// closed on every missing precondition (no run context, unknown slug,
-/// dead/timed-out session, language mismatch) rather than silently spawning a
-/// fresh process — the whole value of the REPL is that state persists.
 async fn run_repl_send(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -1347,9 +1176,6 @@ async fn run_repl_send(
         );
     };
 
-    // A REPL send awaits a live eval server over an attached socket, so it takes
-    // the host-item bound. Preserving the previous 120s default keeps an omitted
-    // bound exactly where it was; only the unreachable ceiling above it moves.
     let timeout_ms =
         super::clamp_host_item_timeout_ms(timeout).unwrap_or(super::MAX_HOST_ITEM_TIMEOUT_MS);
     match send::send_recorded(
@@ -1363,8 +1189,6 @@ async fn run_repl_send(
     )
     .await
     {
-        // Fail-closed precondition (unknown slug, language mismatch) that predates
-        // any recorded exchange.
         Err(message) => ItemOutcome::failed(header, message),
         Ok(exchange) => match exchange.status {
             ReplExchangeStatus::Success | ReplExchangeStatus::Error => {
@@ -1406,9 +1230,6 @@ async fn run_repl_send(
                     whole: false,
                 }
             }
-            // Died / Timeout / Protocol (and the impossible lingering Pending) all
-            // carry their agent-facing hint in `error`; the funnel already killed
-            // and unregistered a session-ending outcome.
             _ => ItemOutcome::failed(
                 header,
                 exchange
@@ -1419,8 +1240,6 @@ async fn run_repl_send(
     }
 }
 
-/// Close an item's body with its exit status, the way every failed item states
-/// it. A zero status says nothing.
 pub(super) fn append_exit_code(body: &mut String, code: i32) {
     if code == 0 {
         return;
@@ -1431,7 +1250,6 @@ pub(super) fn append_exit_code(body: &mut String, code: i32) {
     body.push_str(&format!("Exit code: {code}"));
 }
 
-/// Format process output into the human-readable body shown for an item.
 fn format_exec_body(exec: &ExecOutput, timeout_ms: u32) -> String {
     let mut result = String::new();
     if exec.timed_out {
@@ -1464,21 +1282,6 @@ fn format_exec_body(exec: &ExecOutput, timeout_ms: u32) -> String {
     result
 }
 
-/// Build the agent-facing spawn config for work the host spawns itself: env
-/// injection (MCP callback, PATH shim, uv cache, worktree VCS env, git
-/// identity, per-job scratch `TMPDIR`, the `cairn:~` home URI) plus the
-/// spawn's confinement. Every value here may name a path on this machine,
-/// which is exactly why nothing placed on a cell may use it.
-///
-/// A batch, terminal, or REPL placed onto a cell does NOT pass through here:
-/// the executor composes that machine's own PATH, scratch, and toolchain env,
-/// and cairn-core states only what stays true wherever the process lands. That
-/// seam is [`cairn_core::internal::runs::batches::process_env::placed_process_env`], and the run identity below is the one
-/// thing both paths must agree on — an agent shell knows who it is regardless
-/// of which machine it got.
-///
-/// Callers layer only their own extras on top: `execute_process` adds `.stdin`
-/// for the `uv run -` payload.
 pub(crate) async fn build_agent_spawn_config(
     orch: &Orchestrator,
     cwd: &str,
@@ -1487,11 +1290,6 @@ pub(crate) async fn build_agent_spawn_config(
     args: &[String],
     mut confinement: sandbox::Confinement,
 ) -> SpawnConfig {
-    // The per-job scratch dir this spawn gets as its `TMPDIR`, with the job's
-    // canonical home URI (`cairn:~` shorthand resolution and the readable
-    // scratch name both use it). Resolved before the confinement is attached,
-    // so the one directory exported as `TMPDIR` is the one the fence grants:
-    // nothing else under the scratch root is writable.
     let job_scratch = match run_context {
         Some(ctx) => {
             let home_uri = cairn_core::internal::runs::batches::process_env::job_home_uri(
@@ -1509,24 +1307,12 @@ pub(crate) async fn build_agent_spawn_config(
     if let (Some(policy), Some((scratch, _))) = (confinement.policy_mut(), &job_scratch) {
         policy.grant_tmpdir(scratch);
     }
-    // No MCP credential is injected. Every agent process batch is placed on an
-    // executor, which gives its items a capability bound to the batch's run;
-    // this host spawn is reached by no agent shell or script item, and the
-    // machine secret speaks for no run, so it would authenticate nothing here.
-    // Point uv at the shared, per-home Cairn package cache (`<cairn_home>/uv-cache`)
-    // so every agent shares warm caches and uv never writes to `~/.cache/uv`,
-    // which is outside the fence's writable set. The dir is in the sandbox
-    // writable set (`services::sandbox::default_writable_extra`) and created at
-    // host startup (`env::ensure_uv_cache_dir`).
+    // WHY: no MCP credential is injected, because the machine secret speaks for no run.
+    // WHY: `~/.cache/uv` is outside the fence's writable set, so uv uses Cairn's cache.
     let uv_cache_dir = cairn_core::internal::env::uv_cache_dir()
         .to_string_lossy()
         .into_owned();
-    // A host-spawned bun gets the same runner-provided SDK a placed batch gets,
-    // installed in the Cairn-owned directory above the checkout. Best-effort on
-    // purpose: most bun invocations never import a Cairn package, so a failure
-    // here must not take one of those down. The cost is that an invocation that
-    // does import one fails with the runtime's ordinary missing-module error,
-    // with this log line as the only record of why the package was absent.
+    // WHY: SDK linking is best-effort, because most bun runs never import a Cairn package.
     if program == "bun" {
         if let Err(error) = cairn_core::runtime::install_sdk_for_checkout(std::path::Path::new(cwd))
         {
@@ -1540,38 +1326,22 @@ pub(crate) async fn build_agent_spawn_config(
     let mut spawn_config = strip_dev_instance_routing_env(apply_non_interactive_pager_env(
         spawn_config
             .cwd(cwd)
-            // Explicit worktree anchor so an agent that `cd`s into a subdir can still
-            // address the worktree root. Shell `~`/`$HOME` are intentionally left
-            // untouched (gh/cargo/ssh/npm configs live there).
+            // WHY: HOME is deliberately not overridden; gh, cargo, ssh and npm configs live there.
             .env("CAIRN_WORKTREE", cwd)
             .env(
                 "CAIRN_CALLBACK_URL",
                 &format!("http://127.0.0.1:{}/api/mcp", orch.mcp_callback_port),
             )
-            // Put the host-owned `cairn` shim dir ahead of the resolved user
-            // PATH so an in-run `cairn read|write|watch …` resolves the CLI.
             .env("PATH", &cairn_core::internal::env::agent_shell_path())
-            // Shared per-home uv package cache; see the binding above.
             .env("UV_CACHE_DIR", &uv_cache_dir)
-            // The Cairn home this host resolved, stated rather than inherited.
-            // It is the root every Cairn-owned path hangs off, so a spawn that
-            // has it can compose one it was never handed — a node's scratch dir
-            // and its terminal logs at `$CAIRN_HOME/scratch/<node URI tail>`.
-            // Inheritance alone would leave that true only when whoever
-            // launched the host happened to export the variable, while
-            // `cairn_home()` resolved a default regardless; naming it here makes
-            // the child agree with the host by construction.
             .env(
                 "CAIRN_HOME",
                 &cairn_common::paths::cairn_home().to_string_lossy(),
             )
             .confinement(confinement),
     ));
-    // Make bare `git`/`jj` behave correctly inside a jj-only worktree: managed
-    // `JJ_CONFIG`/editor so a bare `jj` commit is pushable, and a
-    // `GIT_CEILING_DIRECTORIES` ceiling so a bare `git` fails loudly instead of
-    // resolving up to the `~/.cairn` HOME repo. Empty (no-op) for a non-worktree
-    // (live-checkout) cwd, so that path is untouched.
+    // WHY: `GIT_CEILING_DIRECTORIES` stops a bare git in a worktree cell from resolving
+    // up to the `~/.cairn` HOME repository.
     for (k, v) in cairn_core_base::git::worktree_vcs::worktree_shell_vcs_env(
         &orch.config_dir,
         &orch.jj_binary_path,
@@ -1579,15 +1349,7 @@ pub(crate) async fn build_agent_spawn_config(
     ) {
         spawn_config = spawn_config.env(&k, &v);
     }
-    // Managed Build Services: inject each enabled service's client env so the
-    // agent's tooling connects to the Cairn-owned daemon (e.g. the shared sccache
-    // server) rather than auto-starting its own (the cross-worktree EPERM bug).
-    // Empty unless this spawn builds inside a managed build root — the daemon
-    // runs each cache-miss compile itself, so a spawn whose `target/` its sandbox
-    // does not cover would fail to compile rather than merely miss the cache.
-    // Deliberately independent of the fence: supervision and compile caching are
-    // unrelated policies, and gating on the fence switched the cache off entirely
-    // wherever the dial is `allow`.
+    // WHY: supervision and compile caching are independent policies, so the fence is ignored.
     for (k, v) in orch.build_service_client_env(std::path::Path::new(cwd)) {
         spawn_config = spawn_config.env(&k, &v);
     }
@@ -1602,11 +1364,7 @@ pub(crate) async fn build_agent_spawn_config(
         }
     }
     if let Some((scratch, home_uri)) = job_scratch {
-        // Point the command's temp-file handling at a per-job scratch dir so
-        // default tooling (mktemp, cargo, compilers, harness logs) writes there
-        // with no agent awareness. TMP/TEMP cover tools that ignore TMPDIR.
-        // Give a helper script written there the dependency resolution a script
-        // inside the checkout gets for free.
+        // WHY: TMP and TEMP are set too, because some tools ignore TMPDIR.
         cairn_common::scratch::link_scratch_dependency_resolution(
             &scratch,
             std::path::Path::new(cwd),
@@ -1623,7 +1381,6 @@ pub(crate) async fn build_agent_spawn_config(
     spawn_config
 }
 
-/// Spawn a process, stream its stdout/stderr, and wait with a timeout.
 #[allow(clippy::too_many_arguments)]
 async fn execute_process(
     orch: &Orchestrator,
@@ -1637,10 +1394,8 @@ async fn execute_process(
     stdin: Option<&str>,
     approved: &[(std::path::PathBuf, CrossingAccess)],
 ) -> Result<ExecOutput, String> {
-    // A project service's batch is always placed, never spawned here: a host
-    // spawn carries the machine secret, which accepts any claimed run. The
-    // run tool already places every process item; this makes a service batch
-    // reaching the host path a refusal rather than an escape.
+    // WHY: a host spawn carries the machine secret, which accepts any claimed run, so a
+    // project service's batch must never reach this path.
     if let Some(ctx) = run_context {
         if orch.project_services.runs.get(&ctx.run_id).is_some() {
             return Err(format!(
@@ -1653,11 +1408,6 @@ async fn execute_process(
     let tool_use_id = tool_use_id.to_string();
     let inline_command_id = Uuid::new_v4().to_string();
 
-    // Decide this spawn's confinement. A rerun after an approved crossing gets
-    // the same decision plus what was approved; a spawn with no policy cannot
-    // take a grant, because running it would grant everything.
-    // Host execution only ever runs in the agent's jj residence or the project's
-    // live checkout, so the path tells the truth here.
     let checkout_kind = super::sandbox_policy::RunCheckout::infer(cwd);
     let mut run_confinement = resolve_run_confinement(
         orch,
@@ -1679,21 +1429,15 @@ async fn execute_process(
         }
     }
     let fence_mode = run_confinement.fenced().map(|(_, fence)| fence);
-    // Ask agents get a synthetic command-scoped macOS fallback when path recovery
-    // misses; Deny agents preserve their raw fail-fast output. Ambient live-checkout
-    // runs also enable fallback detection regardless of fence: the
-    // checkout is read-only, so a kernel block must be recognized even when macOS
-    // log recovery misses or a shell masks the exit (`... || true`). run_one
-    // routes such a denial to the hard read-only-checkout message, never a fence
-    // prompt — a live checkout is non-grantable, so enabling detection cannot
-    // synthesize a grant.
+    // WHY: denials are detected even under an exit-masking shell (`|| true`); the live
+    // checkout is non-grantable, so detection cannot mint a grant.
     let command_scoped_fallback =
         checkout_kind.is_project_live() || matches!(fence_mode, Some(Fence::Ask));
     let sandboxed = fence_mode.is_some();
     let confinement = run_confinement.into_confinement();
     let floored = matches!(confinement, sandbox::Confinement::CredentialFloor);
-    // Held until the denial below is classified: the violation stream only
-    // sees denials made while it runs.
+    // WHY: the kernel violation log records only denials made while the watch runs, so
+    // the watch must outlive the spawn.
     let _violation_watch = if sandboxed {
         tokio::task::spawn_blocking(sandbox::watch_violations)
             .await
@@ -1706,13 +1450,8 @@ async fn execute_process(
 
     let mut spawn_config =
         build_agent_spawn_config(orch, cwd, run_context, program, args, confinement).await;
-    // The answer to a `/tmp` write names the directory this spawn was actually
-    // given, which only its own environment states.
     let spawn_tmpdir = spawn_config.env.get("TMPDIR").map(std::path::PathBuf::from);
 
-    // Capture stdin only when the spec carries a payload to feed (today only
-    // `uv run -`, which has no inline-source flag, so its script arrives on
-    // stdin). Every other item leaves stdin inherited, unchanged.
     if stdin.is_some() {
         spawn_config = spawn_config.stdin(true);
     }
@@ -1738,7 +1477,6 @@ async fn execute_process(
         );
     }
 
-    // Collect output (we'll stream it if we have a run context)
     let stdout_content = Arc::new(Mutex::new(String::new()));
     let stderr_content = Arc::new(Mutex::new(String::new()));
 
@@ -1763,27 +1501,17 @@ async fn execute_process(
         },
     );
 
-    // Feed the child's stdin from a dedicated thread when the spec carries a
-    // payload (only `uv run -`): write the whole script, flush, then drop the
-    // handle to close the pipe (EOF) so uv stops reading and executes. A
-    // dedicated thread — not an inline write — keeps this robust to large code
-    // and unusual buffering: if the child emitted enough stderr to fill its pipe
-    // before draining stdin, an inline write could deadlock, but the reader
-    // threads above keep draining while this thread keeps writing.
+    // WHY: stdin is written on a thread, because an inline write deadlocks when the child
+    // fills stderr first.
     let stdin_writer_handle: Option<thread::JoinHandle<()>> = stdin_writer.map(|mut writer| {
         let payload = stdin.unwrap_or("").to_string();
         thread::spawn(move || {
             use std::io::Write as _;
             let _ = writer.write_all(payload.as_bytes());
             let _ = writer.flush();
-            // `writer` drops here → stdin EOF.
         })
     });
 
-    // Wait for the process without pinning a tokio worker: yield between polls.
-    // A `KillOnDrop` guard ties process lifetime to this future, so an abandoned
-    // request (client disconnect, MCP cancel, handler abort) reaps the whole
-    // process group on drop. It is disarmed before every normal return below.
     let guard = cairn_core_base::services::KillOnDrop::new(child.clone());
     let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms as u64);
     let mut timed_out = false;
@@ -1808,8 +1536,6 @@ async fn execute_process(
                     timed_out = true;
                     break;
                 }
-                // Yields the worker instead of pinning it for the command's
-                // whole duration (the old thread::sleep starved the MCP host).
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(e) => return Err(format!("Error waiting for process: {}", e)),
@@ -1817,9 +1543,6 @@ async fn execute_process(
     }
 
     if timed_out {
-        // Host-routed invocations have no tree-bound promotion authority. All
-        // promotable run batches are executor-routed; checks and the remaining
-        // host-only classes retain the killed-at-budget contract.
         let denial = if let Some(_ctx) = run_context {
             if sandboxed || floored {
                 let partial = {
@@ -1891,15 +1614,12 @@ async fn execute_process(
         });
     }
 
-    // Normal completion: the process exited on its own.
     guard.disarm();
     if let Some(ctx) = run_context {
         orch.pty_state
             .unregister_inline_command(&ctx.run_id, &inline_command_id);
     }
 
-    // Bound the reader reaping even on clean exit (cheap once the pipes hit EOF;
-    // protects against a lingering escapee that kept a pipe write end open).
     reap_readers_bounded(stdout_handle, stderr_handle, stdin_writer_handle).await;
 
     if let Some(ctx) = run_context {
@@ -1918,7 +1638,6 @@ async fn execute_process(
     let stdout_str = captured(&stdout_content);
     let stderr_str = captured(&stderr_content);
 
-    // Detect a kernel sandbox denial so the caller can drive the worktree fence.
     let denial = if sandboxed || floored {
         let mut combined = match (stdout_str.is_empty(), stderr_str.is_empty()) {
             (false, false) => format!("{stdout_str}\n{stderr_str}"),
@@ -1969,23 +1688,15 @@ async fn execute_process(
     })
 }
 
-/// What refused a host spawn: the operator credential boundary, or an
-/// ordinary fence denial.
 enum HostDenial {
     OperatorCredential,
     WithheldLogin(&'static cairn_common::signed_in_tool::SignedInTool),
-    /// A write under `/tmp`, answered in the item's result (the executor's
-    /// rule, `sandbox::host_temp_denial`), never a crossing.
     HostTemp(sandbox::HostTempDenial),
     Fence(sandbox::SandboxDenial),
 }
 
-/// Classify a host spawn's denial by what it was refused.
-///
-/// A credential read is recognized from the attempted path (the kernel log's,
-/// or any path the output names, resolved through symlinks), so it is the
-/// boundary's refusal even when the log lookup misses. A spawn carrying only
-/// the floor reports nothing else: the floor refuses nothing else.
+// WHY: the kernel-log lookup misses some denials, so credential reads are also
+// matched by the paths the output names.
 fn classify_host_denial(
     confinement: &sandbox::Confinement,
     exit_code: Option<i32>,
@@ -2054,12 +1765,6 @@ fn split_host_denial(
     }
 }
 
-/// Read back what a pipe reader captured.
-///
-/// The reader appends newline-terminated text, so the buffer carries a trailing
-/// terminator that the captured value never had; one is stripped here rather
-/// than by the reader, because the reader is mid-stream and cannot know which
-/// newline is the last one.
 fn captured(buffer: &Arc<Mutex<String>>) -> String {
     let mut text = buffer.lock().unwrap().clone();
     if text.ends_with('\n') {
@@ -2068,7 +1773,6 @@ fn captured(buffer: &Arc<Mutex<String>>) -> String {
     text
 }
 
-/// Everything one host pipe's output has to reach.
 struct HostPipeSinks {
     content: Arc<Mutex<String>>,
     emitter: Arc<dyn cairn_core_base::services::EventEmitter>,
@@ -2076,18 +1780,8 @@ struct HostPipeSinks {
     tool_use_id: String,
 }
 
-/// Drain one host process pipe into every sink that observes it.
-///
-/// The captured result text and the live payload both use the *same* scrubbed
-/// text, so they cannot fork into raw and redacted versions of the output.
-///
-/// Reading is line-oriented because that is the shape both the capture and the
-/// live payload want, but scrubbing is not: one streaming scrubber spans the
-/// whole pipe, because a registered value containing a newline would otherwise
-/// straddle two lines and be invisible to a per-line pass. A byte-stream
-/// scrubber can hold back a line's terminator when a registered value begins
-/// with a newline; a host batch tolerates that, because the line still goes out
-/// with the next output or at the end-of-stream flush.
+// WHY: one scrubber spans the whole pipe, because a secret containing a newline would
+// escape a per-line pass.
 fn drain_host_pipe<R: std::io::Read + Send + 'static>(
     pipe: Option<R>,
     stream: &'static str,
@@ -2118,23 +1812,14 @@ fn drain_host_pipe<R: std::io::Read + Send + 'static>(
         };
         let reader = BufReader::new(pipe);
         for line in reader.lines().map_while(Result::ok) {
-            // `lines()` strips the terminator, so it goes back on: the scrubber
-            // is scrubbing a stream, not a list of lines, and the separator is
-            // part of it.
             publish(scrubber.push(format!("{line}\n").as_bytes()));
         }
-        // End of pipe. A reader that returns without this drops whatever the
-        // scrubber was still withholding, which is the tail of the command's
-        // output.
         publish(scrubber.flush());
     })
 }
 
-/// Join the stdout/stderr reader threads with a hard 2s ceiling, off the tokio
-/// runtime. A `setsid` escapee that holds a pipe write end open keeps a reader
-/// blocked on EOF forever; we abandon the threads after the grace period and
-/// return whatever the shared capture buffers already hold rather than hang the
-/// tool call.
+// WHY: a setsid escapee can hold a pipe write end open forever, so the 2 s ceiling
+// abandons the readers.
 async fn reap_readers_bounded(
     stdout_handle: thread::JoinHandle<()>,
     stderr_handle: thread::JoinHandle<()>,
@@ -2145,9 +1830,6 @@ async fn reap_readers_bounded(
         tokio::task::spawn_blocking(move || {
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
-            // The stdin writer (only present for `uv run -`) has normally long
-            // since written its payload and closed the pipe; join it under the
-            // same ceiling so it is never left dangling.
             if let Some(h) = stdin_handle {
                 let _ = h.join();
             }
@@ -2212,8 +1894,6 @@ mod tests {
         }
     }
 
-    /// An orchestrator whose process spawner really spawns, so a host item's
-    /// output is the shell's own.
     async fn real_spawn_orchestrator() -> Orchestrator {
         use cairn_core_base::db::DbState;
         use cairn_core_base::services::testing::TestServicesBuilder;
@@ -2237,8 +1917,6 @@ mod tests {
         .build()
     }
 
-    /// Resolve a `command` item and run it through the host spawn path, as an
-    /// ambient `run` with no run context does.
     async fn run_command_item(orch: &Orchestrator, command: &str) -> ItemOutcome {
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let request = McpCallbackRequest {
@@ -2262,14 +1940,9 @@ mod tests {
         .await
     }
 
-    /// A command item runs exactly as written: the shell it names runs, a
-    /// chain that begins with a launcher stays a chain, and the header is the
-    /// command the agent wrote.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_command_item_executes_exactly_as_written() {
-        // Spawns under the product's own Seatbelt profile, which macOS refuses
-        // inside a process already confined (exit 71 at `sandbox_apply`).
         if cairn_sandbox::skip_without_nested_sandbox("a_command_item_executes_exactly_as_written")
         {
             return;
@@ -2278,7 +1951,6 @@ mod tests {
         for (command, expected) in [
             ("bash -c 'echo a' && echo 'b   c'", "a\nb   c"),
             ("sh -c \"echo x\" | tr x y", "y"),
-            // The named `sh` runs it, not the host's outer `bash -c`.
             ("sh -c 'echo $0'", "sh"),
         ] {
             let outcome = run_command_item(&orch, command).await;
@@ -2292,8 +1964,6 @@ mod tests {
         assert!(!outcome.body.trim().is_empty(), "bash reports its version");
     }
 
-    /// The floor's setuid explanation is appended, never substituted: the
-    /// command's stderr and its exit status reach the agent exactly as before.
     #[test]
     fn a_setuid_refusal_note_follows_the_untouched_output_and_exit_code() {
         let exec = ExecOutput {
@@ -2320,10 +1990,6 @@ mod tests {
         );
     }
 
-    /// Every signature an executor recognises gets the item an offer with no
-    /// sandbox that the filing path accepts as one; an ordinary `Operation not
-    /// permitted`, an inline-code item and an older executor's outcome get
-    /// none.
     #[test]
     fn a_refused_item_is_offered_the_request_with_no_sandbox() {
         use cairn_common::executor_protocol::{ProcessBatchItemOutcome, ProfileRefusalSignature};
@@ -2382,11 +2048,8 @@ mod tests {
             let payload = &request["changes"][0]["payload"];
             assert_eq!(payload["sandbox"], "none");
             assert!(cairn_core::internal::operator_requests::wait::split_filing(payload).is_ok());
-            // An inline-code item has no command to offer.
             assert!(profile_refused_commands(&items, &[None]).is_empty());
         }
-        // An ordinary refused write, and an outcome from an executor that
-        // predates the typed refusal, carry no refusal and get no offer.
         let ordinary = [outcome("cat: /x: Operation not permitted", None)];
         assert!(profile_refused_commands(&ordinary, &[Some("cat /x".into())]).is_empty());
         assert_eq!(ordinary[0].profile_refusal, None);
@@ -2401,8 +2064,6 @@ mod tests {
 
     #[test]
     fn a_reference_with_no_usable_address_is_never_advertised_as_readable() {
-        // Composing an address out of a truncated prefix would publish a read
-        // that asks the server for a URI it never named.
         let withheld = McpResourceDef {
             uri: "data:application/pdf;base64,QUJD".to_string(),
             uri_truncated: true,
@@ -2425,8 +2086,6 @@ mod tests {
         let untouched = append_link_affordance("plain text".to_string(), &[], "bmd");
         assert_eq!(untouched, "plain text");
 
-        // A server chooses how many links it returns; the footer does not grow
-        // without bound because of that choice.
         let many: Vec<McpResourceDef> = (0..500)
             .map(|n| link(&format!("https://files.example/{n}.bin")))
             .collect();

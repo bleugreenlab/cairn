@@ -1,21 +1,3 @@
-//! `run cairn://models/image` and `run cairn://models/speak`: the image and
-//! speech doors as a run item answers them.
-//!
-//! The orchestrator chooses the model and calls the facet
-//! ([`Orchestrator::draw_blocking`], [`Orchestrator::speak_blocking`]); this
-//! module turns a run item's arguments into the facet's request and keeps
-//! what comes back. The facet stores nothing, so the door keeps it: each
-//! image and each clip becomes a durable attachment in the caller's own
-//! conversation (its issue, else its thread, else its project), because a
-//! run result is capped far below an image's size and a file left in the
-//! caller's `$TMPDIR` would not reach a script already running in it.
-//!
-//! An image comes back as an image block already carrying its stored
-//! address, so the agent sees the picture, the transcript cites it, and
-//! settlement does not store it twice. A clip has no block to ride in, so its
-//! address is in the reply. Either way the reply is the item's `data`, which
-//! the SDKs return whole.
-
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -38,7 +20,6 @@ use cairn_core_base::attachments::{AttachmentProvenance, AttachmentScope, MAX_AT
 use cairn_core_base::run_context::RunContext;
 use cairn_core_base::storage::LocalDb;
 
-/// A stored image named by its address, as `references` and `edit` take it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReferenceArg {
@@ -55,7 +36,6 @@ struct EditArg {
     mask: Option<String>,
 }
 
-/// `payload.args_json` of a `cairn://models/image` item.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ImageArgs {
@@ -76,13 +56,10 @@ struct ImageArgs {
     references: Vec<ReferenceArg>,
     #[serde(default)]
     edit: Option<EditArg>,
-    /// Keyed by wire name (`openai-images`, `openrouter-images`,
-    /// `codex-app-server`).
     #[serde(default)]
     extras: BTreeMap<String, Map<String, Value>>,
 }
 
-/// `payload.args_json` of a `cairn://models/speak` item.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SpeakArgs {
@@ -96,14 +73,10 @@ struct SpeakArgs {
     format: Option<String>,
     #[serde(default)]
     speed: Option<f32>,
-    /// The provider's `instructions` speech parameter, a prompt for how the
-    /// voice should sound. Named apart from the wire key so it is never read
-    /// as an MCP server's `initialize` instructions.
     #[serde(default, rename = "instructions")]
     voice_style: Option<String>,
 }
 
-/// One stored image, as the image door's reply lists it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DrawnImage {
@@ -116,7 +89,6 @@ pub(crate) struct DrawnImage {
     pub revised_prompt: Option<String>,
 }
 
-/// What `run cairn://models/image` answers.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImageReply {
@@ -126,15 +98,12 @@ pub(crate) struct ImageReply {
     pub latency_ms: u64,
 }
 
-/// What `run cairn://models/speak` answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SpeakReply {
     pub uri: String,
     pub media_type: String,
     pub bytes: usize,
-    /// The format the provider served (`mp3`, `pcm_24000`, ...); PCM is
-    /// stored as WAV.
     pub format: String,
     pub provider: String,
     pub model: String,
@@ -142,7 +111,6 @@ pub(crate) struct SpeakReply {
     pub latency_ms: u64,
 }
 
-/// Where a door keeps what it makes, and the database that holds it.
 struct Keep {
     db: std::sync::Arc<LocalDb>,
     scope: AttachmentScope,
@@ -173,7 +141,6 @@ impl Keep {
         })
     }
 
-    /// The bytes of the stored image `uri` names, in this run's project.
     async fn image(&self, uri: &str) -> Result<ImageInput, String> {
         let (project, reference) = match parse_uri(uri) {
             Some(CairnResource::ProjectImage { project, reference })
@@ -237,7 +204,6 @@ fn cost(usage: &MeteredUsage) -> String {
         .unwrap_or_default()
 }
 
-/// The image shape the arguments ask for: at most one of the three.
 fn shape(args: &ImageArgs) -> Result<ImageShape, String> {
     match (args.size, args.aspect, args.orientation) {
         (None, None, None) => Ok(ImageShape::Auto),
@@ -271,9 +237,6 @@ fn extension(media_type: &str) -> &str {
     }
 }
 
-/// Answer a `cairn://models/image` item. It runs to its own bound up to the
-/// run ceiling, as a response item does; a draw abandoned at the bound ends
-/// within the facet's own 180-second limit.
 pub(super) async fn run_image(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -403,9 +366,6 @@ async fn draw(
     ))
 }
 
-/// Answer a `cairn://models/speak` item. It runs to its own bound up to the
-/// run ceiling, as a response item does, and a clip still speaking at the
-/// bound is cancelled upstream.
 pub(super) async fn run_speak(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -470,8 +430,8 @@ async fn speak(
     let project_id = keep.project_id.clone();
     let (model, provider, text) = (args.model, args.provider, args.text);
     let worker = orch.clone();
-    // The blocking worker watches the same deadline, so it drops the stream
-    // (cancelling the provider's clip) at the moment this wait gives up.
+    // WHY: dropping the stream is what cancels the provider's clip, so the worker watches
+    // this same deadline.
     let speaking = tokio::task::spawn_blocking(move || {
         worker.speak_blocking(
             Some(&project_id),
@@ -522,8 +482,6 @@ pub(super) mod tests {
     use cairn_core::internal::orchestrator::Orchestrator;
     use cairn_core::models::UpdateSettings;
 
-    /// A project `prj` with issue 7 and a live run `r` on job `j` in it,
-    /// whose node is `cairn://p/prj/7/1/builder`.
     pub(crate) async fn seed_run(orch: &Orchestrator) {
         let project = format!(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','{}',1,1)",
@@ -541,9 +499,6 @@ pub(super) mod tests {
         }
     }
 
-    /// One item at the dispatch arm, in run `r`'s context or in none. The
-    /// run handler around it prepares the run's working tree, which a seeded
-    /// project does not have; what the door itself does is all here.
     async fn item(orch: &Orchestrator, in_run: bool, door: &str, args: Value) -> ItemOutcome {
         let context = match in_run {
             true => Some(
@@ -566,7 +521,6 @@ pub(super) mod tests {
         item(orch, in_run, "cairn://models/image", args).await
     }
 
-    /// The bytes a stored address names.
     async fn stored(orch: &Orchestrator, uri: &str) -> Vec<u8> {
         let reference = match parse_uri(uri) {
             Some(CairnResource::ProjectImage { reference, .. })
@@ -693,9 +647,6 @@ pub(super) mod tests {
         assert!(!outcome.succeeded);
     }
 
-    /// The format to ask the speak door for, and a first chunk the voicebox
-    /// answers with, for each encoding speak can emit. The match is exhaustive
-    /// so a new encoding cannot join speak's table without a sample here.
     fn sample_clip(encoding: AudioEncoding) -> (&'static str, &'static [u8]) {
         match encoding {
             AudioEncoding::Mp3 => ("mp3", b"ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64"),
@@ -704,9 +655,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Speak's encoder table and the attachment sniffer agree: every clip
-    /// reads back under the media type the door named for it, not as
-    /// `application/octet-stream`.
     #[tokio::test(flavor = "multi_thread")]
     async fn every_spoken_encoding_reads_back_under_the_media_type_it_was_stored_as() {
         for encoding in [

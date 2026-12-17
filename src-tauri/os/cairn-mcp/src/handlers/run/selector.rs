@@ -1,41 +1,20 @@
-//! Which selector places a tree-bound run batch, and where it came from.
-//!
-//! Three things can say where a batch runs, and they rank by how much each is
-//! a statement of intent. A call-level `executor` is the caller naming the
-//! machine for this batch. A node's placement default is the caller having
-//! named it once for all of its work. Scratch affinity is a guess that the
-//! machine holding the node scratch is a good place to go. So a call beats a
-//! default, a default beats affinity, and affinity is consulted only when
-//! neither said anything.
-//!
-//! Only a call-level selector reaches the shell's `CAIRN_BATCH_EXECUTOR`, which
-//! a nested `cairn check run` inherits as a narrowing. Defaults and affinity never
-//! do: a check result is identified by what was checked and placed by platform
-//! (tenet 1233).
-
 use cairn_common::executor_protocol::ExecutorSelector;
 use cairn_core::internal::fleet::placement_default::PlacementDefault;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SelectorSource {
-    /// The call's own `executor`.
     Call,
-    /// The node's declared placement default.
     NodeDefault,
 }
 
-/// The selector a batch is placed by, with its provenance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct EffectiveSelector {
     pub(super) selector: ExecutorSelector,
     pub(super) source: SelectorSource,
-    /// The default itself, when it is the source, for the label and refusals.
     pub(super) default: Option<PlacementDefault>,
 }
 
 impl EffectiveSelector {
-    /// The declared selector: the call's, else the node's default. `None` when
-    /// neither says anything, which is the only case affinity may fill.
     pub(super) fn declared(
         call: Option<&ExecutorSelector>,
         default: Option<PlacementDefault>,
@@ -55,7 +34,6 @@ impl EffectiveSelector {
         })
     }
 
-    /// The default that placed this batch, when one did.
     pub(super) fn node_default(&self) -> Option<&PlacementDefault> {
         match self.source {
             SelectorSource::NodeDefault => self.default.as_ref(),
@@ -64,16 +42,6 @@ impl EffectiveSelector {
     }
 }
 
-/// The two selectors a batch carries, from the one that places it.
-///
-/// `placement` is what residence and the cell request read, so it is every
-/// declared selector. `shell_pin` is what the batch's shells receive as
-/// `CAIRN_BATCH_EXECUTOR`, which a nested `cairn check run` inherits as a
-/// narrowing, so it is only a call-level selector (tenet 1233). `declared` is what the
-/// job's home is acquired under: the caller's own statement of intent, so it is
-/// never an affinity guess, which reaches the acquisition only as a price and may
-/// be refused and passed over (tenet 1395). All call sites read this, so none can
-/// take another's by mistake.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct BatchSelectors {
     pub(super) placement: Option<ExecutorSelector>,
@@ -97,14 +65,10 @@ impl BatchSelectors {
     }
 }
 
-/// Whether a node's placement default is consulted for this batch at all: only
-/// an agent's own tree-bound batch. A page call runs on no machine its caller
-/// names, and gateway, REPL, response and model-door items run on the host.
 pub(super) fn default_applies(page_call: bool, has_process: bool, has_run_context: bool) -> bool {
     !page_call && has_process && has_run_context
 }
 
-/// `text` with the note that the fleet cleared the node's default ahead of it.
 pub(super) fn with_clear_notice(notice: Option<&str>, text: String) -> String {
     match notice {
         Some(notice) => format!("{notice}\n\n{text}"),
@@ -112,8 +76,6 @@ pub(super) fn with_clear_notice(notice: Option<&str>, text: String) -> String {
     }
 }
 
-/// `detail` with the default's refusal suffix after it, when the default
-/// placed the batch that was refused.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,7 +104,6 @@ mod tests {
         assert_eq!(defaulted.selector, named("bbs"));
         assert_eq!(defaulted.node_default(), Some(&default_on("bbs")));
 
-        // An empty call-level selector says nothing, so the default still holds.
         let empty = EffectiveSelector::declared(
             Some(&ExecutorSelector::default()),
             Some(default_on("bbs")),
@@ -150,12 +111,9 @@ mod tests {
         .unwrap();
         assert_eq!(empty.source, SelectorSource::NodeDefault);
 
-        // Nothing declared is the only case affinity may fill.
         assert_eq!(EffectiveSelector::declared(None, None), None);
     }
 
-    /// The default places the batch and never reaches the shells' pin, which is
-    /// the only route from a run selector to a check lane.
     #[test]
     fn a_default_places_the_batch_but_is_never_the_shells_pin() {
         let defaulted = EffectiveSelector::declared(None, Some(default_on("bbs")));

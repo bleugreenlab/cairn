@@ -1,6 +1,3 @@
-//! Run-item resolution: classify each item into a shell command, inline code, a
-//! skill-script spec, or a proxied MCP `tools/call`.
-
 use base64::Engine as _;
 
 use super::types::{McpCallSpec, McpRoute, RunItem, RunSpec};
@@ -10,8 +7,6 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::run_context::RunContext;
 use cairn_uri::CairnResource;
 
-/// Resolve a single run item into a header + executable spec, or a per-item
-/// error message that will be reported inline (and counts as a failure).
 pub(super) async fn resolve_run_item(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -19,17 +14,12 @@ pub(super) async fn resolve_run_item(
     item: &RunItem,
 ) -> (String, Result<RunSpec, String>) {
     let (header, mut spec) = resolve_run_item_spec(orch, request, run_context, item).await;
-    // The grammar left an admission only on an item that runs as a process,
-    // so it lands on exactly the specs a machine runs.
     if let Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) = &mut spec {
         *admission = item.admission.map(super::types::RunAdmission::stated);
     }
     (header, spec)
 }
 
-/// Carry the call's own `admission`, the statement for its whole batch, onto
-/// the resolved process items, where every reader of a batch's statement
-/// finds it ([`cairn_common::executor_protocol::StatedAdmission::carry_call`]).
 pub(super) fn carry_call_admission(
     resolved: &mut [(String, Result<RunSpec, String>)],
     call: Option<super::types::RunAdmission>,
@@ -53,15 +43,10 @@ async fn resolve_run_item_spec(
     run_context: Option<&RunContext>,
     item: &RunItem,
 ) -> (String, Result<RunSpec, String>) {
-    // A `repl` key routes inline code into a live REPL session by slug — a
-    // distinct spec from a fresh-process code item. Classify it first so the
-    // exactly-one-of command/target/code check below doesn't misread it.
     if let Some(slug) = item.repl.as_deref() {
         return resolve_repl_send(item, slug);
     }
 
-    // `interpreter` is only meaningful for inline `code`; a stray one on a
-    // command/target item is a mistake worth naming rather than silently ignoring.
     if item.interpreter.is_some() && item.code.is_none() {
         return (
             "<invalid item>".to_string(),
@@ -69,7 +54,6 @@ async fn resolve_run_item_spec(
         );
     }
 
-    // Exactly one of `command` / `target` / `code`.
     let present: Vec<&str> = [
         item.command.as_deref().map(|_| "command"),
         item.target.as_deref().map(|_| "target"),
@@ -90,9 +74,6 @@ async fn resolve_run_item_spec(
             )),
         ),
         ["command"] => {
-            // Executed exactly as written: a leading `bash -lc '…'` runs that
-            // bash. Classifiers read a whole-line launcher's inner command
-            // through `shell_words::command_for_classification` instead.
             let command = item.command.as_deref().unwrap_or_default();
             (
                 item_header(item, command),
@@ -134,8 +115,6 @@ async fn resolve_run_item_spec(
                     }),
                 );
             }
-            // Branch on the target URI family: MCP gateway tool calls are
-            // proxied RPC; everything else is a skill-script process exec.
             match parsed {
                 Some(CairnResource::Mcp { server, resource }) => {
                     let spec = resolve_mcp_call(orch, run_context, server, resource, item).await;
@@ -188,13 +167,8 @@ fn resolve_matlab_spec(
         "MATLAB was not found on the agent PATH or in /Applications/MATLAB_R*.app/bin/matlab. Install MATLAB there or add its bin directory to PATH, then read cairn://skills/matlab for setup guidance."
             .to_string()
     })?;
-    // `matlab -batch` evaluates only the first line of its argument: the rest
-    // is discarded without ever being parsed, so a multi-line snippet exits 0
-    // having run one statement, and even a syntax error below line one goes
-    // unreported. Hand MATLAB a single-line `eval` of the base64-encoded
-    // source instead. That restores whole-snippet execution (comments,
-    // control blocks, quotes, and non-ASCII text all survive verbatim) and
-    // lets failures anywhere in the snippet propagate as a nonzero exit.
+    // WHY: `matlab -batch` evaluates only its first line, so the whole snippet goes as
+    // one base64 `eval`.
     let encoded = base64::engine::general_purpose::STANDARD.encode(code);
     Ok((
         program.to_string_lossy().into_owned(),
@@ -206,9 +180,6 @@ fn resolve_matlab_spec(
     ))
 }
 
-/// Resolve PATH first so explicit user configuration wins. A Finder-launched
-/// macOS app often lacks MATLAB on PATH, so fall back to the newest release in
-/// the standard application directory.
 fn discover_matlab_binary() -> Option<std::path::PathBuf> {
     if let Ok(path) = cairn_core::internal::env::find_binary_on_agent_path("matlab") {
         return Some(path.into());
@@ -247,11 +218,6 @@ fn item_header(item: &RunItem, fallback: &str) -> String {
         .to_string()
 }
 
-/// Resolve a `repl`-keyed item into a header + `ReplSend` spec. `repl` requires
-/// inline `code` + an `interpreter` matching a supported REPL language, and
-/// rejects `command`/`target`/`payload`. The interpreter is validated to parse
-/// here; the send path fails closed if it does not match the target session's
-/// actual language.
 fn resolve_repl_send(item: &RunItem, slug: &str) -> (String, Result<RunSpec, String>) {
     let code = item.code.as_deref().unwrap_or_default();
     let header = item_header(item, &first_line_header(code));
@@ -312,25 +278,10 @@ fn resolve_repl_send(item: &RunItem, slug: &str) -> (String, Result<RunSpec, Str
     }
 }
 
-/// Resolve an inline-code run item into a header + `Script` spec.
-///
-/// Inline code reuses `RunSpec::Script` so `process.rs` runs it through the exact
-/// same spawn/env/fence/timeout path as a skill script — the only new work is
-/// mapping the language-named interpreter to an executable spec and deriving a
-/// header. TypeScript/JavaScript pass the code as a single argv argument
-/// (`bun -e <code>`); python delegates to [`resolve_python_spec`], which routes
-/// through `uv run -` (code on stdin) when uv resolves and falls back to
-/// `python3 -c <code>` otherwise. No shell (so no quoting), no temp file (no
-/// lifecycle). Because `execute_process` injects the callback env and the
-/// runner ships the SDK with any batch that runs JavaScript, inline TypeScript
-/// can import `@cairn/sdk` in any project -- see `cairn_common::runtime` for
-/// where those packages install and why a project's own copy still wins.
 fn resolve_code_spec(item: &RunItem) -> (String, Result<RunSpec, String>) {
     let code = item.code.as_deref().unwrap_or_default();
     let header = item_header(item, &first_line_header(code));
 
-    // `payload` (args / args_json) is meaningless for inline code — reject it so
-    // the item kinds stay cleanly separated rather than silently dropping it.
     if item.payload.is_some() {
         return (
             header,
@@ -349,16 +300,11 @@ fn resolve_code_spec(item: &RunItem) -> (String, Result<RunSpec, String>) {
     };
 
     let (program, args, stdin) = match interpreter.trim().to_ascii_lowercase().as_str() {
-        // bun runs TypeScript and JavaScript identically; the ts/js split only
-        // matters to the presentation-layer syntax highlighter.
         "typescript" | "ts" | "javascript" | "js" => (
             "bun".to_string(),
             vec!["-e".to_string(), code.to_string()],
             None,
         ),
-        // python routes through `uv run -` when uv resolves, else `python3 -c`.
-        // The env probe is isolated from the pure ladder so the decision logic
-        // stays hermetically testable.
         "python" | "py" => resolve_python_spec(code, uv_on_agent_path()),
         "matlab" => match resolve_matlab_spec(code, discover_matlab_binary()) {
             Ok(spec) => spec,
@@ -386,24 +332,6 @@ fn resolve_code_spec(item: &RunItem) -> (String, Result<RunSpec, String>) {
     )
 }
 
-/// Choose the `(program, args, stdin)` for an inline python item. Pure: the env
-/// probe is threaded in as `uv_available` so the four-behavior ladder stays
-/// hermetic and env-independent.
-///
-/// When uv resolves, delegate to `uv run -` and hand the code to it on **stdin**.
-/// uv itself does the project detection and PEP 723 inline-metadata parsing, so a
-/// `# /// script` dependency block, a surrounding `pyproject.toml`'s deps, or
-/// plain stdlib code all run correctly with no mode branching here. Stdin is how
-/// uv accepts source at all: `uv run` has no inline-source flag, so the only
-/// alternative is a temp file, and stdin carries no lifecycle. That choice is
-/// about simplicity rather than correctness — uv detects a project from `cwd`,
-/// never from where the source lives, so a script written to `$TMPDIR` resolves
-/// the same project a piped one does.
-///
-/// When uv is absent, fall back byte-for-byte to today's `python3 -c <code>`.
-/// This fallback is the ladder's ONLY silent downgrade and is debug-logged at the
-/// [`uv_on_agent_path`] probe; a dependency-resolution failure is NOT a fallback
-/// — uv's nonzero exit surfaces its real error as the item's failed output.
 fn resolve_python_spec(code: &str, uv_available: bool) -> (String, Vec<String>, Option<String>) {
     if uv_available {
         (
@@ -420,11 +348,6 @@ fn resolve_python_spec(code: &str, uv_available: bool) -> (String, Vec<String>, 
     }
 }
 
-/// Probe whether `uv` resolves on the agent shell PATH (which prepends the
-/// host-owned `<cairn_home>/bin` shim dir, where a sidecar install may place
-/// `uv` — a location `get_user_path` does not include). Logs at debug when the
-/// probe misses so the `python3 -c` fallback, the ladder's one silent downgrade,
-/// is visible in logs.
 fn uv_on_agent_path() -> bool {
     match cairn_core::internal::env::find_binary_on_agent_path("uv") {
         Ok(_) => true,
@@ -435,8 +358,6 @@ fn uv_on_agent_path() -> bool {
     }
 }
 
-/// Header for an inline-code item lacking a `description`: its first non-blank
-/// source line, truncated for the composed-output `=== <header> ===` label.
 fn first_line_header(code: &str) -> String {
     const MAX: usize = 80;
     let line = code
@@ -452,7 +373,6 @@ fn first_line_header(code: &str) -> String {
     }
 }
 
-/// Resolve a `cairn://mcp/<server>/<tool>` target into an `McpCall` spec.
 async fn resolve_mcp_call(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -468,9 +388,6 @@ async fn resolve_mcp_call(
 
     let route = resolve_mcp_route(orch, run_context, &server).await?;
 
-    // Named-argument object passed through to the server's tools/call. Default
-    // to an empty object; reject non-object shapes with a clear message rather
-    // than duplicating the server's own inputSchema validation.
     let args = match item.payload.as_ref().and_then(|p| p.args_json.clone()) {
         None | Some(serde_json::Value::Null) => serde_json::json!({}),
         Some(v @ serde_json::Value::Object(_)) => v,
@@ -491,22 +408,11 @@ async fn resolve_mcp_call(
     })))
 }
 
-/// How a call reaches the named MCP server, resolved from workspace + project
-/// settings (project overlays workspace). A machine-service entry resolves
-/// whether or not a machine has it ready, and the batch routes it to one
-/// machine before anything runs ([`super::machine_route`]). Any other server
-/// resolves to its authored config and scoped credential key.
-///
-/// Deliberately does *not* expand `${VAR}` references. The resolved spec is
-/// cloned, carried across a batch, and may be persisted on a suspend, so
-/// expansion happens through the broker at the gateway call instead.
 async fn resolve_mcp_route(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
     server: &str,
 ) -> Result<McpRoute, String> {
-    // Resolve the run's project path for the project-level overlay; fall back to
-    // workspace-only servers when there is no active run context.
     let project = match run_context {
         Some(ctx) => {
             crate::handlers::mcp_resources::run_project_source(orch, &ctx.project_id).await
@@ -542,7 +448,6 @@ async fn resolve_mcp_route(
 
     match servers.get(server) {
         Some(entry) => {
-            // Credentials stay keyed by checkout, whichever source declares the server.
             let project_scope = project
                 .as_ref()
                 .map(|project| project.checkout.as_path())
@@ -561,7 +466,6 @@ async fn resolve_mcp_route(
     }
 }
 
-/// Resolve a `cairn://skills/<id>/scripts/<name>` target to a Script spec.
 async fn resolve_script_spec(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -581,15 +485,6 @@ async fn resolve_script_spec(
     stage_skill_script(&script_path, user_args, item.timeout)
 }
 
-/// The POSIX `sh` program a skill-script item runs. Its stdin is the script's
-/// content; its positional parameters are the script's file name, how many of
-/// the remaining words come before the script path (the interpreter and its
-/// shebang arguments), then those words and the caller's arguments.
-///
-/// The script is written to a private directory under the batch's temp dir
-/// with its own file name, so its extension, `$0`, and `${BASH_SOURCE[0]}`
-/// name a real copy of itself; the directory goes when the script exits. The
-/// script's stdin is `/dev/null`, as it would be for any other batch item.
 const STAGED_SCRIPT_LAUNCHER: &str = r#"name=$1 split=$2
 shift 2
 dir=$(mktemp -d "${TMPDIR:-/tmp}/cairn-skill-script.XXXXXX") || exit 1
@@ -611,14 +506,6 @@ if [ "$i" -eq "$split" ]; then set -- "$@" "$script"; fi
 "$@" </dev/null
 "#;
 
-/// Build the spec for one skill script from its file on this host.
-///
-/// The orchestrator resolves the script, but the batch runs on whichever
-/// machine it is placed on, and that machine has no copy of the skill. So the
-/// spec carries the script's content (on stdin, as inline python's does) and
-/// never its path here: [`STAGED_SCRIPT_LAUNCHER`] writes it to a file where
-/// the batch runs and executes that. Only the script itself travels; a script
-/// cannot reach sibling files in its skill directory.
 fn stage_skill_script(
     script_path: &std::path::Path,
     user_args: &[String],
@@ -659,9 +546,6 @@ fn stage_skill_script(
     })
 }
 
-/// Determine the interpreter for a script: shebang first, then the extension
-/// of its file `name`. Returns (program, prefix_args); the caller places the
-/// script path after them.
 fn resolve_interpreter(name: &str, content: &str) -> Result<(String, Vec<String>), String> {
     if let Some(rest) = content
         .lines()
@@ -670,8 +554,6 @@ fn resolve_interpreter(name: &str, content: &str) -> Result<(String, Vec<String>
     {
         let toks: Vec<&str> = rest.split_whitespace().collect();
         if let Some((&head, tail)) = toks.split_first() {
-            // `/usr/bin/env python3` -> program is the next token; `env -S`
-            // only splits the rest into words, which this already does.
             if head.ends_with("env") {
                 let tail = tail.strip_prefix(&["-S"]).unwrap_or(tail);
                 if let Some((&prog, env_tail)) = tail.split_first() {
@@ -742,11 +624,6 @@ mod tests {
         assert!(resolve_interpreter("script.xyz", "data\n").is_err());
     }
 
-    /// A skill script resolves on the orchestrator's host but runs wherever the
-    /// batch is placed, which has no copy of the skill. The spec must carry the
-    /// script itself: nothing in it may name the host path, and executing it
-    /// after that path is gone (as on another machine) must run the content
-    /// from a real file of the same name, then clean that file up.
     #[cfg(unix)]
     #[test]
     fn a_skill_script_spec_carries_its_content_and_no_host_path() {
@@ -848,8 +725,6 @@ mod tests {
         }
     }
 
-    // `RunSpec` is intentionally not `Debug`, so extract the error by match
-    // rather than `unwrap_err` (which needs `T: Debug`).
     fn err(spec: Result<RunSpec, String>) -> String {
         match spec {
             Err(e) => e,
@@ -872,9 +747,6 @@ mod tests {
         }
     }
 
-    // The python ladder is pinned at the pure decision point (`resolve_python_spec`)
-    // rather than through `resolve_code_spec`, which probes the environment for uv.
-    // This keeps the four-behavior contract hermetic and env-independent.
     #[test]
     fn resolve_python_spec_falls_back_to_python3_c_without_uv() {
         let (program, args, stdin) = resolve_python_spec("print(1)", false);
@@ -899,7 +771,6 @@ mod tests {
         );
     }
 
-    /// Decode the base64 payload back out of a `-batch` argument.
     fn decode_batch_payload(argument: &str) -> String {
         let encoded = argument
             .split('\'')
@@ -926,9 +797,6 @@ mod tests {
         assert_eq!(stdin, None);
     }
 
-    /// `matlab -batch` silently drops everything past the first newline, so a
-    /// multi-line snippet must reach MATLAB as one line that reconstitutes the
-    /// original source rather than as the raw text.
     #[test]
     fn resolve_matlab_spec_preserves_every_line_of_a_multiline_snippet() {
         let code = "% set up\ntotal = 0;\nfor k = 1:4\n    total = total + k;\nend\nfprintf('%d\\n', total);";

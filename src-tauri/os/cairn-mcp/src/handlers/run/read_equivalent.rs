@@ -1,22 +1,3 @@
-//! Read-shaped `run` items, served as the reads they are (tenet 1246).
-//!
-//! A `run` item that only reads or searches files, and has a `read`
-//! equivalent, is served as that read: from the store, through the same
-//! composition `read` runs ([`read::compose_read`]), with no lease, no slot
-//! admission and no cell. Each target renders under a `↳ read <uri> [suffix]`
-//! label, and the item keeps the exit status the shell would have produced, so
-//! an agent's reading of success survives the translation. The aim is the
-//! answer, not the program's bytes: a read renders matches its own way, and
-//! lists what the store tracks rather than what a checkout holds.
-//!
-//! Translation is a pure function of the command ([`route_item`]). A batch is
-//! served only when every item is a read, because a batch runs on one
-//! substrate: `sequential` and `stop_on_error` order its items, and two
-//! substrates cannot share an order. A read-shaped item that runs on a machine
-//! instead ends with a `↳ machine:` note saying why, and the reason is logged
-//! under a stable code ([`LOG_TARGET`]) so coverage work can be sized by how
-//! often each one occurs. An item that is not read-shaped never carries a note.
-
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,40 +19,24 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::branch::BranchResolution;
 
-/// The log target every machine reason is recorded under, as
-/// `machine reason=<code> command=<redacted>`.
 pub(super) const LOG_TARGET: &str = "cairn::run::read_equivalent";
 
-/// The programs whose invocation makes an item read-shaped: after any launcher
-/// or leading `cd`, the command's first program is one of these.
 const READ_PROGRAMS: &[&str] = &["rg", "grep", "find", "cat", "head", "tail", "sed"];
 
-/// Where one `run` item belongs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ItemRoute {
-    /// Not a read at all (`cargo test`, `echo`). It runs on a machine and its
-    /// result never mentions this module.
     NotReadShaped,
-    /// A read: these targets, in order, and how the shell's status follows
-    /// from what they found.
     Read {
         targets: Vec<String>,
         exit: ExitRule,
     },
-    /// Read-shaped, but with no read equivalent.
     Machine(MachineReason),
 }
 
-/// How a served item's exit status follows from its targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExitRule {
-    /// A search: 0 when anything matched, 1 when nothing did, 2 when a target
-    /// failed.
     Search,
-    /// A pipeline's status is its last stage's (there is no `pipefail`), and
-    /// `head` and `wc` succeed whatever they were fed: 0.
     Pipeline,
-    /// 0, or this status when any target failed.
     FailsWith(i32),
 }
 
@@ -89,17 +54,13 @@ impl ExitRule {
     }
 }
 
-/// A grep segment found something.
 fn matched(meta: &SegmentMeta) -> bool {
     meta.match_count.unwrap_or(0) > 0 || meta.file_count.unwrap_or(0) > 0
 }
 
-/// Why a read-shaped item runs on a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MachineReason {
-    /// Stable, countable: `flag:-m`, `stage:sort`, `sibling`, `branch`, `fence`.
     pub(super) code: String,
-    /// What the item's trailing note says.
     pub(super) detail: String,
 }
 
@@ -111,22 +72,17 @@ impl MachineReason {
         }
     }
 
-    /// The line appended to the item's result.
     pub(super) fn note(&self) -> String {
         format!("↳ machine: {}", self.detail)
     }
 }
 
-/// What [`route_item`] needs besides the command: where relative paths land.
 pub(super) struct RouteContext<'a> {
     pub(super) cwd: &'a str,
-    /// The job's head coordinate. Its absence marks an ambient caller, whose
-    /// relative paths are host paths under `cwd`.
     pub(super) logical: Option<&'a BranchResolution>,
     pub(super) roots: &'a ProjectRoots,
 }
 
-/// Route one shell command.
 pub(super) fn route_item(command: &str, ctx: &RouteContext<'_>) -> ItemRoute {
     let classified = command_for_classification(command);
     let line = match read_line(&classified) {
@@ -140,8 +96,6 @@ pub(super) fn route_item(command: &str, ctx: &RouteContext<'_>) -> ItemRoute {
     }
 }
 
-/// A read-shaped command line: an optional leading `cd DIR &&`, then the read
-/// program and any pipeline stages after it, each as its words.
 struct ReadLine {
     cd: Option<String>,
     stages: Vec<Vec<String>>,
@@ -177,8 +131,6 @@ fn operator_text(operator: Operator) -> &'static str {
 
 fn read_line(command: &str) -> LineShape {
     let Some(elements) = command_line(command) else {
-        // Syntax the splitter cannot read: a heredoc, process substitution,
-        // unbalanced quoting.
         let first = command.split_whitespace().next().unwrap_or_default();
         return if READ_PROGRAMS.contains(&program_name(first)) {
             LineShape::Machine(MachineReason::new(
@@ -190,7 +142,6 @@ fn read_line(command: &str) -> LineShape {
         };
     };
 
-    // Each simple command with the operator that follows it.
     let mut commands: Vec<(Vec<Word>, Option<Operator>)> = Vec::new();
     let mut subshell = false;
     let mut malformed = false;
@@ -245,7 +196,6 @@ fn read_line(command: &str) -> LineShape {
         );
     }
 
-    // Leading `cd`s compose: each relative one descends from the last.
     let mut cd: Option<String> = None;
     for (words, operator) in &commands[..main] {
         if words.len() != 2 || words[1].text == "-" {
@@ -322,12 +272,9 @@ fn translate_line(line: &ReadLine, ctx: &RouteContext<'_>) -> Translated {
     }
 }
 
-/// A pipeline stage after a search or listing that has a read equivalent.
 #[derive(Debug, Clone, Copy)]
 enum PostStage {
-    /// `| head [-n] N`: the first N results.
     Head(usize),
-    /// `| wc -l`: how many there are.
     CountLines,
 }
 
@@ -396,7 +343,6 @@ fn translation_reason(program: &str, error: SearchTranslationError) -> MachineRe
     }
 }
 
-/// The one glob a read target takes, from the globs a search named.
 fn single_glob(globs: Vec<String>) -> Result<Option<String>, MachineReason> {
     if globs.len() > 1 {
         return Err(MachineReason::new(
@@ -413,7 +359,6 @@ fn single_glob(globs: Vec<String>) -> Result<Option<String>, MachineReason> {
     }
 }
 
-/// A listing glob that matches at any depth, as `rg -g` and `find -name` do.
 fn anywhere(glob: &str) -> String {
     if glob.contains('/') {
         glob.to_string()
@@ -422,9 +367,6 @@ fn anywhere(glob: &str) -> String {
     }
 }
 
-/// A query value as the read grammar carries it. Only `%` (an escape) and `&`
-/// (a parameter separator) need escaping; leaving the rest readable keeps the
-/// `↳ read` label something an agent can copy.
 fn query_value(value: &str) -> String {
     value.replace('%', "%25").replace('&', "%26")
 }
@@ -499,9 +441,6 @@ fn search_targets(
             let mut head_limit = None;
             match post {
                 Some(PostStage::Head(count)) => head_limit = Some(count),
-                // Counting matched lines is counting matches; counting `-l`
-                // or `-c` output lines is counting files, which their own
-                // headers already say.
                 Some(PostStage::CountLines) if output_mode == "content" => {
                     output_mode = "count".to_string()
                 }
@@ -633,17 +572,12 @@ fn cat_targets(args: &[String], cd: Option<&str>, ctx: &RouteContext<'_>) -> Tra
     ))
 }
 
-/// A `head`/`tail` line count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Count {
-    /// `-n N`: the first (head) or last (tail) N lines.
     First(usize),
-    /// `tail -n +K`: from line K on.
     From(usize),
 }
 
-/// Split `head`/`tail` arguments into the line count and the files. `Err`
-/// names a flag with no read equivalent.
 fn line_count(args: &[String]) -> Result<(Option<Count>, Vec<String>), String> {
     let parse = |value: &str| -> Result<Count, String> {
         match value.strip_prefix('+') {
@@ -731,7 +665,6 @@ fn sed_targets(args: &[String], cd: Option<&str>, ctx: &RouteContext<'_>) -> Tra
     ))
 }
 
-/// The `file:` identity a path argument names, re-rooted under a leading `cd`.
 fn identity(
     ctx: &RouteContext<'_>,
     cd: Option<&str>,
@@ -744,8 +677,6 @@ fn identity(
         (Some(dir), Some(path)) => Some(format!("{}/{path}", dir.trim_end_matches('/'))),
     };
     if let Some(path) = effective.as_deref() {
-        // An unquoted `~` is a shell expansion and never reaches here; a quoted
-        // one names a directory literally called `~`.
         if path.starts_with('~') {
             return Err(MachineReason::new(
                 "path:tilde",
@@ -765,28 +696,14 @@ fn identity(
     }
 }
 
-/// Which authority owns one target's content.
 #[derive(Debug)]
 enum Target {
-    /// Project content, addressed at the job's head coordinate.
     Project { repo_path: String },
-    /// A path outside the project: the host filesystem is its only authority.
     Host { root: PathBuf },
 }
 
-/// The absolute locations that hold this project's content rather than the
-/// host's. Project content is served from the coordinate and never from a
-/// filesystem copy of it, so an absolute path landing in one of these is not
-/// host content however it was spelled.
 pub(super) struct ProjectRoots {
-    /// The project's own repository. An absolute path under it names project
-    /// content directly and maps onto a repo-relative target.
     repository: Vec<PathBuf>,
-    /// Places that hold a *copy* of project content: the fleet's materialized
-    /// checkouts, and the runner-owned operation store. Neither can be proven
-    /// to match the job's coordinate (a materialization trails the head
-    /// between refreshes), so a read there runs on a machine rather than risk
-    /// answering from stale bytes.
     copies: Vec<PathBuf>,
 }
 
@@ -794,8 +711,8 @@ impl ProjectRoots {
     pub(super) fn new(config_dir: &Path, logical: Option<&BranchResolution>) -> Self {
         let mut repository = Vec::new();
         let mut copies = Vec::new();
-        // Both the home's inventory and a build root's: cells move to the
-        // latter, and what stays behind in the former is no fresher.
+        // WHY: cells move from the colocated inventory into build-slots, and the inventory
+        // keeps stale copies, so both are copy roots.
         push_root(&mut copies, &config_dir.join("build-slots"));
         let inventory = cairn_core::config::settings::colocated_cell_inventory(config_dir);
         if inventory != config_dir.join("build-slots") {
@@ -811,9 +728,8 @@ impl ProjectRoots {
     }
 }
 
-/// Record a root under both its literal and its symlink-resolved form. On macOS
-/// `/var` and `/private/var` name the same directory, and a prefix test that
-/// knows only one of them silently misclassifies paths spelled the other way.
+// WHY: on macOS `/var` and `/private/var` name one directory, so roots are recorded
+// under both spellings.
 fn push_root(roots: &mut Vec<PathBuf>, path: &Path) {
     roots.push(path.to_path_buf());
     if let Ok(canonical) = std::fs::canonicalize(path) {
@@ -823,12 +739,6 @@ fn push_root(roots: &mut Vec<PathBuf>, path: &Path) {
     }
 }
 
-/// Resolve `path` through symlinks as far as the filesystem allows, keeping any
-/// trailing components that do not exist yet.
-///
-/// Plain `canonicalize` gives up entirely on a missing leaf, which would leave
-/// `/alias/src/absent.rs` looking like host content even when `/alias` points
-/// straight into the project.
 fn resolve_through_symlinks(path: &Path) -> Option<PathBuf> {
     let mut trailing = Vec::new();
     let mut current = path;
@@ -845,17 +755,6 @@ fn resolve_through_symlinks(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Decide which authority owns one target.
-///
-/// A managed job's process residence is scratch, so a relative path always names
-/// project content. An absolute path is host content only when it lands outside
-/// every copy of the project: inside the repository it is project content at
-/// the coordinate, and inside a materialization or the operation store it runs
-/// on a machine. Spelling a project path absolutely must not be a way to read
-/// bytes the coordinate does not vouch for.
-///
-/// Ambient callers have no logical coordinate, so every target they name is
-/// host content rooted at their cwd.
 fn classify_target(
     logical: Option<&BranchResolution>,
     roots: &ProjectRoots,
@@ -884,8 +783,6 @@ fn classify_target(
             .split('/')
             .filter(|component| !component.is_empty() && *component != ".")
             .collect();
-        // A path that climbs out of the project has no coordinate to be
-        // addressed at, and guessing where it lands would not be faithful.
         if components.contains(&"..") {
             return Err(MachineReason::new(
                 "path:climbs",
@@ -898,10 +795,6 @@ fn classify_target(
     }
 
     let absolute = PathBuf::from(normalize_path(&expanded, cwd));
-    // A symlink can alias project content from anywhere on the filesystem, so
-    // the target is tested under both the spelling it was given and the path it
-    // actually resolves to. Only classification consults the resolved form; a
-    // host target keeps the original spelling.
     let resolved = resolve_through_symlinks(&absolute).filter(|path| *path != absolute);
     let spellings: Vec<&Path> = std::iter::once(absolute.as_path())
         .chain(resolved.as_deref())
@@ -933,12 +826,8 @@ fn classify_target(
     Ok(Target::Host { root: absolute })
 }
 
-/// What a batch's routing decided.
 pub(super) enum BatchRoute {
-    /// Every item was a read, and these are their outcomes.
     Served(Vec<ItemOutcome>),
-    /// The batch runs on a machine. Each read-shaped item's index, with why;
-    /// an item that is not read-shaped has no entry.
     Machine(Vec<(usize, MachineReason)>),
 }
 
@@ -956,14 +845,6 @@ fn route_spec(spec: &Result<RunSpec, String>, ctx: &RouteContext<'_>) -> ItemRou
     }
 }
 
-/// Serve a batch whose items are all reads, or say why each read-shaped item
-/// runs on a machine.
-///
-/// Every item's targets are composed in **one** read, so read's single budget
-/// water-fills across the whole batch, and the composition never prompts: a
-/// target only a fence permission could open sends the batch to a machine,
-/// with nothing recorded. `deadline` is the batch's own bound; past it every
-/// item fails as a timed-out command would.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn try_serve_batch(
     orch: &Orchestrator,
@@ -1048,8 +929,6 @@ pub(super) async fn try_serve_batch(
         }
     };
 
-    // Read guarantees one segment per target, in order; anything else is not
-    // a composition this module can map back onto its items.
     let bodies = match envelope.bodies.as_ref() {
         Some(bodies)
             if bodies.len() == targets.len() && envelope.segments.len() == targets.len() =>
@@ -1065,10 +944,6 @@ pub(super) async fn try_serve_batch(
         }
     };
 
-    // A failed project target that the repository ignores is not a missing
-    // path: only a checkout holds it. Read can fetch one ignored file from the
-    // live materialization, but has nothing to enumerate an ignored directory
-    // with, so that target is a machine's.
     if let Some(resolution) = logical {
         for (index, meta) in envelope.segments.iter().enumerate() {
             if meta.kind != SegmentKind::Error {
@@ -1088,7 +963,6 @@ pub(super) async fn try_serve_batch(
         }
     }
 
-    // Each segment's images, in segment order, go to the item that read it.
     let mut images = envelope.images.iter().cloned();
     let mut outcomes: Vec<ItemOutcome> = spans
         .iter()
@@ -1106,8 +980,6 @@ pub(super) async fn try_serve_batch(
             )
         })
         .collect();
-    // Counts that do not account for every image leave the rest trailing the
-    // batch rather than dropping them.
     if let Some(last) = outcomes.last_mut() {
         last.images.extend(images.map(|mut image| {
             image.at = None;
@@ -1124,10 +996,6 @@ pub(super) async fn try_serve_batch(
     BatchRoute::Served(stop_after_failure(outcomes, sequential, stop_on_error))
 }
 
-/// The budget a served batch's read composes under: the one `read` itself
-/// would use for this caller ([`read::read_budget_for`]), already framed for
-/// the call's claimed reminders, with the run result's own text added to that
-/// frame. A code caller reads every target whole, as its `read` would.
 fn served_read_budget(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1150,11 +1018,6 @@ fn served_read_budget(
     }
 }
 
-/// Bytes the run result adds around the read's segments: each item's
-/// `=== header ===` line when the batch has several, a label one byte longer
-/// than the read frame it replaces (plus its join), and an exit-code line.
-/// Reserving them keeps the framed result under the same client ceiling the
-/// read itself is held to, so a served item can be carried whole.
 fn framing_bytes(resolved: &[(String, Result<RunSpec, String>)], targets: usize) -> usize {
     let headers = if resolved.len() > 1 {
         resolved
@@ -1169,9 +1032,6 @@ fn framing_bytes(resolved: &[(String, Result<RunSpec, String>)], targets: usize)
     headers + labels + exits
 }
 
-/// One served item: its segments' bodies under `↳ read` labels, with each
-/// segment's images (`images`, split by [`SegmentMeta::image_count`]) after
-/// that segment's own text.
 fn served_outcome(
     header: String,
     metas: &[SegmentMeta],
@@ -1215,22 +1075,16 @@ fn served_outcome(
         header,
         body,
         succeeded: status == 0,
-        // The status of the command this read stands in for.
         exit_code: Some(status),
         ended: cairn_common::read::RunItemEnd::Exited,
         suspended: false,
         images,
         tracked_modifications: None,
         data: None,
-        // Read already budgeted this body and its `continue:` footer is only
-        // valid uncut, so the run composer must not tail-cap it again.
         whole: true,
     }
 }
 
-/// Reads have no side effects, so a sequential stop-on-error batch can be
-/// composed whole and then cut after its first failure: the result is the one
-/// running the items in order would give.
 fn stop_after_failure(
     mut outcomes: Vec<ItemOutcome>,
     sequential: bool,
@@ -1244,7 +1098,6 @@ fn stop_after_failure(
     outcomes
 }
 
-/// The repository path a project target names; `None` for a host target.
 fn repo_path_of(target: &str) -> Option<&str> {
     let identity = target
         .split_once('?')
@@ -1268,12 +1121,6 @@ fn is_ignored(resolution: &BranchResolution, repo_path: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// The machine route, with a reason for every read-shaped item.
-///
-/// `cause` is a read item that turned out to need a machine while being
-/// served. `all_reads` is a reason that applies to every read item at once (a
-/// branch-scoped run). Otherwise a read item runs on a machine because of a
-/// sibling, and its note names the first item that needed one.
 fn machine(
     resolved: &[(String, Result<RunSpec, String>)],
     routes: &[ItemRoute],
@@ -1498,12 +1345,10 @@ mod tests {
                 "sed -n 7p a.rs",
                 read(&["file:a.rs?offset=6&limit=1"], FailsWith(1)),
             ),
-            // A whole-line launcher runs exactly its script.
             (
                 "bash -lc 'rg foo src'",
                 read(&["file:src?grep=foo&output_mode=content"], Search),
             ),
-            // An absolute path into the repository addresses the coordinate.
             (
                 "rg foo /repo/src",
                 read(&["file:src?grep=foo&output_mode=content"], Search),
@@ -1516,7 +1361,6 @@ mod tests {
                 "cd /repo/src && cat lib.rs",
                 read(&["file:src/lib.rs"], FailsWith(1)),
             ),
-            // Host content stays host content.
             (
                 "rg ERROR /tmp/logs",
                 read(&["file:/tmp/logs?grep=ERROR&output_mode=content"], Search),
@@ -1558,7 +1402,6 @@ mod tests {
             "echo hi",
             "git grep needle",
             "FOO=1 rg needle",
-            // A chained launcher is not one launcher invocation.
             "bash -c 'rg x' && echo y",
             "cd src && cargo test",
             "ls | grep x",
@@ -1737,7 +1580,6 @@ mod tests {
             .expect("the first segment's image is placed");
         assert!(outcome.body[..at].ends_with("![browser](cairn://p/x/1/images/1)"));
         assert!(outcome.body[at..].starts_with("\n↳ read file:a.rs"));
-        // The item's last segment keeps its image trailing.
         assert_eq!(outcome.images[1].at, None);
     }
 
@@ -1767,10 +1609,6 @@ mod tests {
         assert_eq!(repo_path_of("file:/tmp/x"), None);
     }
 
-    /// A symlink can alias project content from anywhere on the filesystem, so
-    /// resolving only the known roots is not enough: with `/tmp/link -> /repo`,
-    /// `/tmp/link/src` prefix-matches no root and would be read straight off the
-    /// working tree. Classification has to resolve the target too.
     #[cfg(unix)]
     #[test]
     fn an_aliased_absolute_path_still_addresses_the_coordinate() {
@@ -1800,14 +1638,12 @@ mod tests {
                 panic!("a symlink into the project must address the coordinate, got {other:?}")
             }
         }
-        // A leaf that does not exist yet resolves through its parent.
         match classify(alias.join("src/absent.rs")) {
             Ok(Target::Project { repo_path }) => assert_eq!(repo_path, "src/absent.rs"),
             other => {
                 panic!("a missing leaf under an alias must stay project content, got {other:?}")
             }
         }
-        // An alias that genuinely points outside the project stays host content.
         let outside = elsewhere.path().join("outside-link");
         std::os::unix::fs::symlink(elsewhere.path(), &outside).unwrap();
         match classify(outside.join("notes.txt")) {
@@ -1827,7 +1663,6 @@ mod tests {
             classify_target(Some(&jj), &roots, "/scratch", Some("/cairn-home/stores/project/x")),
             Err(reason) if reason.code == "path:checkout-copy"
         ));
-        // A sibling whose name merely starts with a root's name is not inside it.
         assert!(matches!(
             classify_target(Some(&jj), &roots, "/scratch", Some("/repository-notes")),
             Ok(Target::Host { root }) if root == Path::new("/repository-notes")
