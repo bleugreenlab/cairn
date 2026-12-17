@@ -471,20 +471,24 @@ fn is_disposable_execution_storage(canonical: &Path, config: &Path) -> bool {
 }
 
 /// Make the selected folder a self-contained project repository with a usable
-/// HEAD. Only an in-tree project gets a default `.cairn/config.yaml`; a
-/// Workspace project's configuration lives in its store.
+/// HEAD, in process, so a machine without the Git CLI can still create one.
+/// Only an in-tree project gets a default `.cairn/config.yaml`, written before
+/// the first commit so the commit carries it; a Workspace project's
+/// configuration lives in its store. A folder nested in a parent repository is
+/// still its own project boundary.
 fn ensure_project_repository(repo_path: &Path, source: ConfigSourceKind) -> Result<(), CairnError> {
-    if !repo_path.join(".git").exists() {
-        // Inspect the selected root rather than rev-parse: a folder nested in a
-        // parent repository is still its own Cairn project boundary.
-        run_git(&["init", "-b", "main"], repo_path)?;
-    }
-
+    let not_a_repository = |cause: String| {
+        CairnError::Internal(format!(
+            "could not make {} a Git repository: {cause}",
+            repo_path.display()
+        ))
+    };
+    cairn_vcs::init::ensure_repository(repo_path).map_err(not_a_repository)?;
     if source == ConfigSourceKind::InTree {
         crate::config::project_settings::create_default_project_config(repo_path)
             .map_err(CairnError::Internal)?;
     }
-    ensure_initial_commit(repo_path)
+    cairn_vcs::init::ensure_initial_commit(repo_path).map_err(not_a_repository)
 }
 
 /// Give a forked checkout the `upstream` remote its recorded upstream names,
@@ -521,32 +525,6 @@ fn ensure_upstream_remote(
         format!("https://github.com/{full_name}.git")
     };
     run_git(&["remote", "add", "upstream", &url], repo_path)
-}
-
-/// Ensure a local project repository has at least one commit so git worktrees can branch from it.
-fn ensure_initial_commit(repo_path: &Path) -> Result<(), CairnError> {
-    let has_head = std::process::Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(repo_path)
-        .output()?;
-    if has_head.status.success() {
-        return Ok(());
-    }
-
-    run_git(&["add", "-A"], repo_path)?;
-    run_git(
-        &[
-            "-c",
-            "user.name=Cairn",
-            "-c",
-            "user.email=cairn@local.invalid",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "Initial commit",
-        ],
-        repo_path,
-    )
 }
 
 /// Detect a repository's default branch.
@@ -589,7 +567,7 @@ enum DefaultBranchSource {
 /// when none resolve, in which case callers keep the stored default.
 fn detect_default_branch_with_source(repo_path: &Path) -> Option<(String, DefaultBranchSource)> {
     let git_line = |args: &[&str]| -> Option<String> {
-        let output = std::process::Command::new("git")
+        let output = cairn_platform::env::git()
             .args(args)
             .current_dir(repo_path)
             .output()
@@ -634,7 +612,7 @@ fn detect_default_branch_with_source(repo_path: &Path) -> Option<(String, Defaul
 /// the single-line helper inside `detect_default_branch`, this preserves the full
 /// multi-line output that `ls-remote --symref` produces.
 fn git_output(repo_path: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
+    let output = cairn_platform::env::git()
         .args(args)
         .current_dir(repo_path)
         .output()
@@ -659,7 +637,7 @@ fn parse_ls_remote_symref(stdout: &str) -> Option<String> {
 
 /// Run a git command in a directory, returning an error with stderr if it fails.
 fn run_git(args: &[&str], dir: &Path) -> Result<(), CairnError> {
-    let output = std::process::Command::new("git")
+    let output = cairn_platform::env::git()
         .args(args)
         .current_dir(dir)
         .output()?;
@@ -1293,7 +1271,7 @@ mod tests {
             .unwrap();
         }
         run_git(&["config", "remote.origin.url", origin], root).unwrap();
-        ensure_initial_commit(root).unwrap();
+        cairn_vcs::init::ensure_initial_commit(root).unwrap();
     }
 
     fn in_tree_input(
@@ -1549,7 +1527,7 @@ mod tests {
         let home = tempdir().unwrap();
         let repo = tempdir().unwrap();
         run_git(&["init", "-q", "-b", "main"], repo.path()).unwrap();
-        ensure_initial_commit(repo.path()).unwrap();
+        cairn_vcs::init::ensure_initial_commit(repo.path()).unwrap();
         let head = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
         // Initialization can commit its empty tree, but default publication
         // cannot prepare a snapshot under a non-directory view root.
@@ -1785,6 +1763,102 @@ mod tests {
         .unwrap();
 
         assert!(crate::jj::is_jj_dir(&store_dir));
+    }
+
+    /// Creating a project from a plain folder runs no `git`. The test re-runs
+    /// itself in a child process with no `git` anywhere it could be found:
+    /// its PATH is an empty directory, so a bare `git` spawn fails, and every
+    /// `git` the production resolver spawns names a missing program, since
+    /// that resolver also searches the system directories. jj is handed over
+    /// by absolute path. The child creates the project, store included where
+    /// jj resolves, and this process checks the result with real Git and the
+    /// store.
+    #[tokio::test]
+    async fn create_from_a_plain_folder_needs_no_git_cli() {
+        const REPO: &str = "CAIRN_TEST_NO_GIT_REPO";
+        const CONFIG: &str = "CAIRN_TEST_NO_GIT_CONFIG";
+        const JJ: &str = "CAIRN_TEST_NO_GIT_JJ";
+        if let (Some(repo), Some(config)) = (std::env::var_os(REPO), std::env::var_os(CONFIG)) {
+            let jj_binary_path = std::env::var(JJ).ok().filter(|path| !path.is_empty());
+            let db = migrated_db().await;
+            create(
+                &db,
+                &FixedClock,
+                CreateProject {
+                    upstream: None,
+                    config_source: crate::models::CreateProjectConfigSource::InTree,
+                    id: Some("no-git".to_string()),
+                    name: "No Git".to_string(),
+                    key: "NOGIT".to_string(),
+                    repo_path: repo.to_string_lossy().to_string(),
+                },
+                None,
+                jj_binary_path.as_deref().map(|jj_binary_path| StoreInit {
+                    jj_binary_path,
+                    config_dir: Path::new(&config),
+                }),
+                "test-device",
+            )
+            .await
+            .unwrap();
+            return;
+        }
+
+        let jj_binary_path = crate::jj::tests::jj_bin().and_then(|jj| {
+            if Path::new(&jj).is_absolute() {
+                Some(jj)
+            } else {
+                cairn_platform::env::find_binary(&jj).ok()
+            }
+        });
+        let repo = tempdir().unwrap();
+        let config_dir = tempdir().unwrap();
+        let no_tools = tempdir().unwrap();
+        std::fs::write(repo.path().join("notes.txt"), "ship me\n").unwrap();
+        let name = format!(
+            "{}::create_from_a_plain_folder_needs_no_git_cli",
+            module_path!().split_once("::").unwrap().1
+        );
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture"])
+            .env(REPO, repo.path())
+            .env(CONFIG, config_dir.path())
+            .env(JJ, jj_binary_path.as_deref().unwrap_or_default())
+            .env("PATH", no_tools.path())
+            .env(cairn_platform::env::GIT_UNAVAILABLE_FOR_TEST, "1")
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(child.status.success(), "{report}");
+        assert!(
+            report.contains("1 passed"),
+            "the child ran no test: {report}"
+        );
+
+        assert_eq!(
+            git_stdout(repo.path(), &["symbolic-ref", "HEAD"]),
+            "refs/heads/main"
+        );
+        let committed = git_stdout(repo.path(), &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(committed.lines().any(|path| path == "notes.txt"));
+        assert!(committed.lines().any(|path| path == ".cairn/config.yaml"));
+        assert_eq!(git_stdout(repo.path(), &["status", "--porcelain"]), "");
+        if jj_binary_path.is_some() {
+            let store_dir = crate::jj::project_store_dir(config_dir.path(), repo.path());
+            let head = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
+            assert_eq!(
+                cairn_vcs::resolve_coordinate(&store_dir, "main")
+                    .await
+                    .unwrap(),
+                head
+            );
+        } else {
+            eprintln!("jj not resolvable: the store step of create_from_a_plain_folder_needs_no_git_cli did not run");
+        }
     }
 
     #[tokio::test]

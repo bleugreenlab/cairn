@@ -623,8 +623,20 @@ pub fn command_on_path(program: &str, search_path: &str) -> Command {
 
 /// Create a Command for git with the user's PATH set.
 pub fn git() -> Command {
+    #[cfg(any(test, feature = "test-utils"))]
+    if std::env::var_os(GIT_UNAVAILABLE_FOR_TEST).is_some() {
+        return command("cairn-test-git-is-unavailable");
+    }
     command("git")
 }
+
+/// Set in a test process's environment, every [`git`] spawn names a program
+/// that does not exist, as on a machine without Git. The user PATH is resolved
+/// once per process and always includes the system directories, so this is
+/// the only way a test can take Git away from the production resolver; set it
+/// only in a child process, never in a shared test runner.
+#[cfg(any(test, feature = "test-utils"))]
+pub const GIT_UNAVAILABLE_FOR_TEST: &str = "CAIRN_TEST_GIT_UNAVAILABLE";
 
 /// Create a Command for gh (GitHub CLI) with the user's PATH set.
 pub fn gh() -> Command {

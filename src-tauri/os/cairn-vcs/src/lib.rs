@@ -10,6 +10,7 @@ pub mod checkout;
 pub mod foreign_push;
 pub mod git;
 pub mod history;
+pub mod init;
 pub mod jj;
 pub mod parse_gate;
 mod repo_cache;
