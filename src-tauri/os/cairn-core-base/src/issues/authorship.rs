@@ -8,11 +8,6 @@ fn db_internal(message: impl Into<String>) -> DbError {
     DbError::internal(message.into())
 }
 
-/// Capture authorship for a decision made autonomously by this Cairn installation.
-///
-/// The stable installation device is the actor. `LocalInvoke` records that the
-/// decision arose inside the local process, while an unverified record avoids
-/// fabricating a human, agent, credential, or external authentication event.
 pub fn installation_machine_authorship(
     device_id: impl Into<String>,
     decided_at: i64,
@@ -46,7 +41,6 @@ pub fn installation_machine_authorship(
     IssueAuthorship::new(author, appearance)
 }
 
-/// Validated, immutable provenance captured when an issue is created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueAuthorship {
     pub author: PrincipalRef,

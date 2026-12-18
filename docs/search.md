@@ -801,6 +801,11 @@ the earlier issue for 25 of the 71 duplicates and shows anything at all for
 same work or worth seeing. Counting only the ranked read's distinctive words
 found 10 of the 71 at a similar rate, which is why the gate's rarity is wider.
 
+The replay reads from a snapshot of both the index directory and its sibling
+metadata database (`<dir>.db`). It excludes the filing itself and later issues
+inside the index query, before the rank limit, and records only the second,
+page-cache-warmed pass.
+
 ### Bounded, and never queued
 
 A reply waits at most 500 ms for its receipt, and the filings of one write

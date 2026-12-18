@@ -9,20 +9,11 @@ pub const ISSUE_COLUMNS: &str = "id, project_id, number, title, description, sta
     merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
     appearance_snapshot_json, done_at, done_artifact_uri, done_title";
 
-/// [`ISSUE_COLUMNS`] with `description` read as NULL, in the same positions
-/// so one row decoder serves both. The list never carries a description
-/// (cairn's are 24 MB together); an issue's own read does.
 pub const LIST_COLUMNS: &str = "id, project_id, number, title, NULL, status, progress,
     attention, priority, completed_at, dismissed_at, created_at, updated_at, model,
     merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
     appearance_snapshot_json, done_at, done_artifact_uri, done_title";
 
-/// `n` listed issues of a project (`?1`), the ids bound one per placeholder
-/// so each is one seek on the `id` key. Read through `json_each`, Turso
-/// reaches `issues` through `idx_issues_project_id` and walks the whole
-/// project, whether the list is an `IN` subquery or the outer side of a join.
-/// `+project_id` keeps the planner off `idx_issues_project_number`, which it
-/// otherwise prefers to the `id` key.
 pub fn ids_list_sql(n: usize) -> String {
     format!(
         "SELECT {LIST_COLUMNS} FROM issues WHERE +project_id = ? AND id IN ({})",
@@ -30,8 +21,6 @@ pub fn ids_list_sql(n: usize) -> String {
     )
 }
 
-/// The project an issue belongs to, for announcing a stored change to that
-/// project's readers. An issue's project never changes.
 pub async fn issue_project_conn(
     conn: &crate::storage::TrackedConnection,
     issue_id: &str,
@@ -44,11 +33,6 @@ pub async fn issue_project_conn(
     .await
 }
 
-/// Return only the rows that can contribute to the Nav/tray active projection.
-///
-/// Callers merge one bounded result from each open database and truncate the
-/// global ordering. Keeping the visibility predicate and ordering in this one
-/// query prevents the tray from developing a second definition of the Nav list.
 pub async fn list_sidebar_active(
     db: &LocalDb,
     limit: usize,
@@ -81,15 +65,6 @@ pub async fn list_sidebar_active(
     .map_err(CairnError::from)
 }
 
-/// Resolve the database that owns the issue with this `id`. An O(1) prefix parse,
-/// fail-closed.
-///
-/// Delegates to [`crate::routing::routing_db_for_id`]: a bare (local)
-/// issue id routes to the private database exactly as the prior `&db.local` path
-/// did, while a `{team}~…` id routes to that team's open replica. Fail-closed — a
-/// team-prefixed id whose replica is not open returns an error rather than
-/// silently falling back to the private database (the CAIRN-2170 split-brain
-/// class).
 pub async fn owning_db_for_issue(
     dbs: &crate::db::DbState,
     issue_id: &str,
@@ -129,7 +104,6 @@ pub fn issue_from_row(row: &cairn_db::turso::Row) -> DbResult<Issue> {
     })
 }
 
-/// Finished issues leave the unbounded working set; failed and complete do not.
 pub const FINISHED_STATUSES: &str = concat!("(", cairn_db::resolved_issue_statuses_sql!(), ")");
 pub const FINISHED_AT: &str =
     "MAX(COALESCE(merged_at, 0), COALESCE(closed_at, 0), COALESCE(done_at, 0))";
@@ -198,7 +172,6 @@ pub struct IssueListPage<T> {
     pub finished_totals: FinishedTotals,
 }
 
-/// Select issue rows and pagination metadata on the caller's read snapshot.
 pub async fn list_page_conn(
     conn: &crate::storage::TrackedConnection,
     project_id: &str,

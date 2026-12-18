@@ -1,28 +1,3 @@
-//! An issue's success criteria (cairn/8651, tenet 1509 step 2): a prediction
-//! that a project metric will satisfy `comparison threshold` within a window
-//! after the change goes live. `docs/metrics.md`, "Success criteria", is the
-//! design; cairn-db `storage::criteria` holds the rows and statements.
-//!
-//! The lifecycle, and where each step runs:
-//!
-//! - **Filing and edits** ([`apply`]), from an issue create or patch: the
-//!   baseline is the mean of the metric's evidence readings over the window
-//!   before now, or pending until the metric's first evidence reading, which
-//!   [`on_reading_conn`] captures inside the reading's own transaction.
-//! - **Freeze** ([`freeze_for_resolution_conn`]), inside the one write that
-//!   resolves the issue (`issues::crud::resolve`), so no edit can land after
-//!   the merge. It reads only the database; a start that needs the store
-//!   (the merge's first parent, the `liveAt` there, the boot test) is left
-//!   for [`resolve_pending_starts`], which the scheduler spawns afterwards,
-//!   one at a time, backing off when the store does not answer.
-//! - **Start**: at merge, at the first stamped runner boot whose build
-//!   contains the merge (when resolved, and at every boot through
-//!   [`start_awaiting_boot`]), or, for a revision criterion, when readings at
-//!   the merge and base commits both exist.
-//! - **Judging** ([`fire_due_criteria`]) in the recipe scheduler's loop, beside
-//!   the metrics it judges. Every verdict and its message commit together, and
-//!   every state move names the states it moves from, so nothing answers twice.
-
 pub mod payload;
 
 use std::path::Path;
@@ -52,7 +27,6 @@ use crate::transitions::Resolution;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 pub use payload::{describe_within, CriterionEdit, CriterionInput};
 
-/// A session to nudge once the transaction that wrote its message commits.
 pub type Nudge = (String, DeliveryUrgency);
 
 fn now_ms() -> i64 {
@@ -67,12 +41,10 @@ fn date_of(ms: i64) -> String {
     crate::clock::date(ms.div_euclid(1_000)).unwrap_or_else(|| ms.to_string())
 }
 
-/// `12-09`, for the two ends of a baseline window.
 fn month_day(ms: i64) -> String {
     date_of(ms).get(5..).map(str::to_string).unwrap_or_default()
 }
 
-/// A window in words: `14 days`, `36 hours`.
 fn within_words(seconds: i64) -> String {
     match seconds {
         s if s % 86_400 == 0 => plural(s / 86_400, "day"),
@@ -89,7 +61,6 @@ fn plural(count: i64, unit: &str) -> String {
     }
 }
 
-/// `harness.write-refused-behind-batch <= 0 within 14d from live`.
 pub fn describe_prediction(metric: &str, spec: &CriterionSpec) -> String {
     format!(
         "{metric} {} {} within {} from {}",
@@ -100,22 +71,14 @@ pub fn describe_prediction(metric: &str, spec: &CriterionSpec) -> String {
     )
 }
 
-// ---- filing ---------------------------------------------------------------
-
-/// Who wrote a criterion, and the execution they wrote it from.
 #[derive(Debug, Clone, Default)]
 pub struct Filer {
-    /// Principal JSON: `{"kind":"agent","node":…,"run_id":…}` or
-    /// `{"kind":"operator"}`.
     pub created_by: String,
     pub recipe: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
 
-/// The filer of a resource write: the calling node or thread with the recipe,
-/// model and effort its run carries, or the operator when the write carries
-/// no run.
 pub async fn filer_of(
     orch: &Orchestrator,
     request: &cairn_common::protocol::CallbackRequest,
@@ -159,7 +122,6 @@ pub async fn filer_of(
     }
 }
 
-/// The issue a criterion write names, as the write needs it.
 struct IssueRow {
     id: String,
     project_id: String,
@@ -190,8 +152,6 @@ async fn load_issue(db: &LocalDb, project_id: &str, number: i32) -> Result<Issue
     .ok_or_else(|| "no such issue".to_string())
 }
 
-/// The refusal for a criterion write on a resolved issue: its prediction's
-/// result is knowable from the merge on, so nothing about it may change.
 fn resolved_refusal(label: &str, status: &str, resolved_at: Option<i64>) -> String {
     let when = resolved_at
         .and_then(crate::clock::stamp)
@@ -211,9 +171,6 @@ fn is_resolved(status: &str) -> bool {
     matches!(status, "merged" | "closed" | "done")
 }
 
-/// The thread a criterion's verdict reaches: the thread that filed the issue,
-/// or else the issue's parent thread, or else none (the verdict then lives on
-/// the issue read and in the database).
 async fn recipient_for(db: &LocalDb, issue: &IssueRow) -> Option<String> {
     let filer_thread = async {
         let author: serde_json::Value =
@@ -231,9 +188,6 @@ async fn recipient_for(db: &LocalDb, issue: &IssueRow) -> Option<String> {
     }
 }
 
-/// The baseline a criterion takes at `now`: the evidence over the window
-/// before it, or pending (with why) when the metric is missing or read
-/// nothing in that window.
 async fn baseline_at_conn(
     conn: &TrackedConnection,
     metric_name: &str,
@@ -291,7 +245,6 @@ fn baseline_phrase(criterion: &Criterion) -> String {
     }
 }
 
-/// Validate names at the issue write boundary; never substitute a suggestion.
 pub async fn check_metric_names(
     orch: &Orchestrator,
     project_key: &str,
@@ -376,10 +329,6 @@ fn refuse_revision_on_sql(
     Ok(())
 }
 
-/// Refuse, before an issue is created, the criteria its filing could not
-/// store: a withdrawal (a new issue has nothing to withdraw), a criterion
-/// missing what a new one needs, or a revision start on an SQL metric. Run
-/// before the create so a refused criterion never leaves an issue behind.
 pub async fn precheck_create(
     orch: &Orchestrator,
     project_key: &str,
@@ -422,9 +371,6 @@ pub async fn precheck_create(
     Ok(())
 }
 
-/// File, edit or withdraw criteria on `cairn/<number>`: create carries every
-/// criterion new, a patch upserts by metric and never withdraws by omission.
-/// Returns one line per criterion for the write's reply.
 pub async fn apply(
     orch: &Orchestrator,
     request: &cairn_common::protocol::CallbackRequest,
@@ -470,8 +416,6 @@ pub async fn apply(
                 label.clone(),
             );
             Box::pin(async move {
-                // Read in the write the freeze also runs in: a resolution that
-                // committed first refuses this edit, never the other way round.
                 let mut rows = conn
                     .query(
                         "SELECT status, COALESCE(merged_at, closed_at, done_at) FROM issues WHERE id = ?1",
@@ -486,9 +430,7 @@ pub async fn apply(
                 if is_resolved(&status) {
                     return Ok(Err(resolved_refusal(&label, &status, resolved_at)));
                 }
-                // Every edit is checked before any is written: a refusal
-                // returns through a transaction that still commits, so a
-                // later refusal must not leave an earlier edit behind.
+                // WHY: The refusal path commits; validate all edits before applying any.
                 for write in [false, true] {
                     let mut lines = Vec::new();
                     for edit in &edits {
@@ -568,9 +510,6 @@ async fn apply_one_conn(
                 if criterion.spec == before {
                     return Ok(Ok(format!("The criterion on {name} is unchanged")));
                 }
-                // A new window is a new question: its baseline is re-read. A
-                // new comparison or threshold asks the same question of the
-                // same evidence, so the baseline stands.
                 if criterion.spec.within_seconds != before.within_seconds
                     || criterion.spec.min_n != before.min_n
                 {
@@ -648,18 +587,12 @@ fn announce(orch: &Orchestrator, project_id: &str) {
     );
 }
 
-// ---- a landed reading -------------------------------------------------------
-
 fn is_evidence(reading: &Reading, min_n: Option<i64>) -> bool {
     reading.status == ReadingStatus::Ok
         && reading.value.is_some()
         && reading.n.is_none_or(|n| n >= min_n.unwrap_or(1).max(1))
 }
 
-/// What a metric's newly landed reading does to the criteria waiting on it,
-/// inside the reading's own transaction: a pending baseline is captured at
-/// the reading's time, and a revision criterion whose merge and base commits
-/// now both carry evidence is judged.
 pub(crate) async fn on_reading_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -679,7 +612,6 @@ pub(crate) async fn on_reading_conn(
                 }
                 let at = reading.at_ms;
                 let from = at - criterion.spec.within_seconds * 1_000;
-                // The capturing reading is in its own baseline.
                 let window =
                     metrics_store::window_conn(conn, metric.id, from, at + 1, criterion.spec.min_n)
                         .await?;
@@ -704,20 +636,13 @@ pub(crate) async fn on_reading_conn(
     Ok(nudges)
 }
 
-// ---- freeze -----------------------------------------------------------------
-
-/// The `liveAt` a merge's criteria read, from the revision being landed onto.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAtRead {
-    /// `None` when the value is unknown to this build or the config could not
-    /// be read; the criterion's clock then does not start.
     pub kind: Option<LiveAt>,
-    /// The value as declared, or why none could be read, exactly as found.
     pub raw: Option<String>,
 }
 
 impl Default for LiveAtRead {
-    /// No `liveAt` declared: the clock starts at merge.
     fn default() -> Self {
         Self {
             kind: Some(LiveAt::Merge),
@@ -726,7 +651,6 @@ impl Default for LiveAtRead {
     }
 }
 
-/// Whether the running build contains the merge, by the shared boot test.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum BootStart {
     Contains {
@@ -739,11 +663,6 @@ pub enum BootStart {
     Unanswered(String),
 }
 
-/// What resolving a merged criterion's start needs from outside the database:
-/// the merge's first parent, the `liveAt` declared there, and the running
-/// boot against the merge. All of it is a function of the recorded merge
-/// commit, so it is read after the merge, never inside the write that settles
-/// it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StartInputs {
     pub base_commit: Option<String>,
@@ -751,8 +670,6 @@ pub struct StartInputs {
     pub boot: BootStart,
 }
 
-/// Where [`StartInputs`] come from. Production reads the project's store
-/// ([`StoreStartSource`]); a test answers, fails, or never answers.
 pub trait StartSource: Send + Sync + 'static {
     fn read(
         &self,
@@ -761,8 +678,6 @@ pub trait StartSource: Send + Sync + 'static {
     ) -> futures_util::future::BoxFuture<'static, Result<StartInputs, String>>;
 }
 
-/// The project's store: jj and the config read run on a blocking thread,
-/// never on an async worker.
 pub struct StoreStartSource {
     orch: Orchestrator,
 }
@@ -852,19 +767,10 @@ impl StartSource for StoreStartSource {
     }
 }
 
-/// How long one start read may take before the row says the store did not
-/// answer. The read itself keeps running: a blocking jj call cannot be
-/// cancelled, so the resolver waits it out rather than start another.
 pub const START_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
-/// How long a failed or unanswered start read waits before it is asked again.
 pub const START_RETRY_MS: i64 = 60_000;
 
-/// One resolver at a time: held until its last store read has actually
-/// returned, so a store that hangs costs one blocking thread, never one per
-/// pass.
 static RESOLVER_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-/// When pending starts are next worth asking about after a read failed or
-/// did not answer; 0 when nothing failed.
 static START_RETRY_AT_MS: AtomicI64 = AtomicI64::new(0);
 
 struct ResolverSlot;
@@ -880,9 +786,6 @@ pub(crate) fn resolver_in_flight() -> bool {
     RESOLVER_IN_FLIGHT.load(Ordering::Acquire)
 }
 
-/// Spawn a pass that resolves pending starts, unless one is in flight or a
-/// failed read's back-off has not passed. Returns whether it spawned; the
-/// caller never waits on the store.
 pub fn kick_start_resolution(
     orch: &Orchestrator,
     source: Arc<dyn StartSource>,
@@ -905,10 +808,6 @@ pub fn kick_start_resolution(
     true
 }
 
-/// Resolve every pending start: read its inputs (once per merge), then write
-/// the start in its own transaction. A read that fails or outlives `bound`
-/// leaves the row waiting with why and backs the next pass off; the read is
-/// still awaited to its end, and its answer used if it comes.
 pub async fn resolve_pending_starts(
     orch: &Orchestrator,
     source: &dyn StartSource,
@@ -969,8 +868,6 @@ pub async fn resolve_pending_starts(
     Ok(resolved)
 }
 
-/// Say on the row why its start is still unresolved, and back the next pass
-/// off.
 async fn note_unresolved(db: &LocalDb, id: i64, why: &str) {
     START_RETRY_AT_MS.store(now_ms() + START_RETRY_MS, Ordering::Release);
     let reason = format!("start not yet resolved: {why}; asked again in a minute");
@@ -985,10 +882,6 @@ async fn note_unresolved(db: &LocalDb, id: i64, why: &str) {
     }
 }
 
-/// The `liveAt` that `config` declares at `rev` (the tree at `rev` for an
-/// in-tree project, the config store's head for a workspace-held one), or at
-/// the live config when there is no revision to read. An unknown value or an
-/// unreadable file is recorded as found and never read as `merge`.
 pub fn live_at_at(
     config: &crate::config::project_source::ProjectConfigSource<'_>,
     reader: &dyn crate::config::project_source::TreeReader,
@@ -1031,7 +924,6 @@ pub fn live_at_at(
     }
 }
 
-/// The shared boot test (`rebuild::boot_containment`) as a criterion's start.
 pub async fn boot_start(
     boot: Option<&RunnerBoot>,
     containment: &dyn Containment,
@@ -1062,10 +954,6 @@ fn waiting_on_boot(boot: &BootStart, merge_commit: &str) -> String {
     }
 }
 
-/// `[from, to)` of the readings a criterion judges from `start`. An SQL
-/// metric's first reading after the start still covers time before it (its
-/// rolling window), so the window opens a cadence late and closes a cadence
-/// late.
 fn judged_window(metric: Option<&Metric>, start: i64, within_seconds: i64) -> (i64, i64) {
     let cadence_ms = metric
         .filter(|metric| metric.source == SourceKind::Sql)
@@ -1082,8 +970,6 @@ fn deadline_for(metric: Option<&Metric>, start: i64, within_seconds: i64) -> i64
     judged_window(metric, start, within_seconds).1 + JUDGE_GRACE_MS
 }
 
-/// The merging execution, copied onto the criterion: the issue's newest
-/// execution's recipe, and the model its first top-level node ran on.
 async fn merging_execution_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -1102,7 +988,6 @@ async fn merging_execution_conn(
     })
 }
 
-/// The commit the issue's merge wrote, as the landing recorded it.
 async fn merged_commit_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult<Option<String>> {
     let mut rows = conn
         .query(
@@ -1117,18 +1002,9 @@ async fn merged_commit_conn(conn: &TrackedConnection, issue_id: &str) -> DbResul
     })
 }
 
-/// Why a frozen criterion's start is not resolved yet, until the scheduler's
-/// pass reads the store.
 pub const START_PENDING: &str =
     "start not yet resolved: Cairn reads the merge's base commit and liveAt after the merge";
 
-/// Freeze, drop or leave `issue_id`'s criteria as its resolution decides,
-/// inside the resolving write, reading nothing but the database. A merge
-/// fixes each open criterion (its merge commit, the merging execution, its
-/// baseline) and starts a `merge` criterion at once; any other start is left
-/// for [`resolve_pending_starts`], which reads the store afterwards. A close
-/// or a `done` drops every criterion that has not answered, with no message.
-/// Returns the sessions to nudge after commit.
 pub(crate) async fn freeze_for_resolution_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -1174,8 +1050,6 @@ pub(crate) async fn freeze_for_resolution_conn(
             }
             continue;
         };
-        // A metric waiting for deployment cannot have read yet. Freeze the
-        // prediction now, but let its first evidence reading supply the baseline.
         let baseline = if criterion.baseline.is_none()
             && criterion.spec.starts != Starts::Revision
             && metric.validation != metrics_store::Validation::Pending
@@ -1222,8 +1096,6 @@ pub(crate) async fn freeze_for_resolution_conn(
                 frozen.reason = None;
                 insufficient = Some("merged without a commit, so no reading can name it");
             }
-            // `live`, and `revision` with a merge commit: the store answers
-            // the rest after the merge.
             _ => {}
         }
         if !store::freeze_conn(conn, criterion.id, &frozen).await? {
@@ -1243,10 +1115,6 @@ pub(crate) async fn freeze_for_resolution_conn(
     Ok(nudges)
 }
 
-/// Resolve one pending start from what the store answered: the start kind
-/// `starts` and `liveAt` name, the base commit, and for a runner-boot start
-/// the boot test. A merge start counts from the freeze, so resolving late
-/// moves nothing about the window. Returns the sessions to nudge.
 pub(crate) async fn apply_start_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -1349,13 +1217,6 @@ pub(crate) async fn apply_start_conn(
     }
 }
 
-// ---- starting at a boot ---------------------------------------------------
-
-/// Start every criterion waiting on a runner boot whose build contains its
-/// merge, by the shared boot test; record what the others still wait on.
-/// A boot judges only the criteria in its own process's databases, so a dev
-/// instance's boot (its own home and database, never production's) cannot
-/// start a production criterion.
 pub async fn start_awaiting_boot(
     orch: &Orchestrator,
     boot: Option<&RunnerBoot>,
@@ -1444,7 +1305,6 @@ pub async fn start_awaiting_boot(
     Ok(started)
 }
 
-/// The boot pass, beside the metrics' and wake measures' own.
 pub async fn start_awaiting_boot_at_boot(orch: &Orchestrator) {
     match start_awaiting_boot(
         orch,
@@ -1458,8 +1318,6 @@ pub async fn start_awaiting_boot_at_boot(orch: &Orchestrator) {
         Err(error) => log::warn!("success criteria waiting on a boot were not asked: {error}"),
     }
 }
-
-// ---- judging ----------------------------------------------------------------
 
 async fn any_pending_start(orch: &Orchestrator) -> bool {
     let sql = format!(
@@ -1476,10 +1334,6 @@ async fn any_pending_start(orch: &Orchestrator) -> bool {
     false
 }
 
-/// When the scheduler should next pass over criteria: the earliest deadline,
-/// or, while a start waits to be resolved, now (or when a failed read's
-/// back-off ends). A resolver in flight wakes the scheduler when it ends, so
-/// it is not counted, and a pending start never makes every tick due.
 pub async fn next_criterion_due(orch: &Orchestrator, now: i64) -> Option<i64> {
     let mut soonest: Option<i64> = None;
     for db in orch.db.all_dbs().await {
@@ -1496,10 +1350,6 @@ pub async fn next_criterion_due(orch: &Orchestrator, now: i64) -> Option<i64> {
     soonest
 }
 
-/// Spawn the start resolver if a start is pending, then judge every criterion
-/// due at `now`, each in its own write with its message, nudging after each
-/// commits. Never waits on the store. `false` when a pass failed, which the
-/// scheduler answers with its error backoff instead of spinning.
 pub async fn fire_due_criteria(orch: &Orchestrator, now: i64) -> bool {
     fire_due_criteria_with(
         orch,
@@ -1556,8 +1406,6 @@ pub(crate) async fn fire_due_criteria_with(
     ok
 }
 
-/// Judge one due criterion: a start still waiting at its deadline answers
-/// not enough data with what it waited on; a running window is judged.
 pub(crate) async fn judge_due_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -1604,8 +1452,6 @@ pub(crate) async fn judge_due_conn(
     record_verdict_conn(conn, criterion.id, &verdict).await
 }
 
-/// Why a start that never came answers not enough data: what it waited on,
-/// never only the calendar.
 fn start_never_came(criterion: &Criterion) -> String {
     let waited = criterion.reason.clone().unwrap_or_default();
     let kind = criterion
@@ -1643,9 +1489,6 @@ fn metric_status_note(metric: &Metric) -> &'static str {
     }
 }
 
-/// The verdict on a started window: not enough data when the metric is gone,
-/// its definition changed inside the window, or the evidence is missing or
-/// too thin; otherwise met or missed on the mean.
 async fn judge_window_conn(
     conn: &TrackedConnection,
     criterion: &Criterion,
@@ -1669,9 +1512,6 @@ async fn judge_window_conn(
     let (from, to) = judged_window(Some(metric), start, criterion.spec.within_seconds);
     let window =
         metrics_store::window_conn(conn, metric.id, from, to, criterion.spec.min_n).await?;
-    // The metric's own current generation counts too: a definition edit
-    // (a new cadence moves the window and the coverage it is held to) must
-    // answer not enough data even when no reading has been taken under it.
     let generations = [
         window.min_generation,
         window.max_generation,
@@ -1733,9 +1573,6 @@ async fn judge_window_conn(
     })
 }
 
-/// Judge a revision criterion once the merge commit's and the base commit's
-/// readings both carry evidence; with `final_pass` (its deadline) answer not
-/// enough data when they still do not.
 async fn judge_revision_conn(
     conn: &TrackedConnection,
     criterion: &Criterion,
@@ -1823,7 +1660,6 @@ async fn judge_revision_conn(
     record_verdict_conn(conn, criterion.id, &verdict).await
 }
 
-/// Record a verdict once and deliver it in the same transaction.
 async fn record_verdict_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -1838,12 +1674,6 @@ async fn record_verdict_conn(
     }
 }
 
-// ---- delivery ---------------------------------------------------------------
-
-/// The one message a verdict (or a never-defined drop) sends its recipient,
-/// e.g. `cairn/8614 criterion missed: harness.write-refused-behind-batch
-/// averaged 2.4 over 14 days from 2026-12-09 (13 readings), not <= 0;
-/// baseline 25. cairn://p/cairn/8614`.
 pub fn verdict_message(criterion: &Criterion, label: &str, uri: &str) -> String {
     let spec = &criterion.spec;
     let relation = format!(
@@ -1909,10 +1739,6 @@ pub fn verdict_message(criterion: &Criterion, label: &str, uri: &str) -> String 
     }
 }
 
-/// Write a criterion's verdict message to its recipient in the caller's
-/// transaction. A met criterion is passive; a miss, not enough data, or a
-/// never-defined drop wakes an active recipient; a closed recipient's message
-/// is recorded passive on its existing session.
 async fn deliver_conn(conn: &TrackedConnection, criterion: &Criterion) -> DbResult<Vec<Nudge>> {
     let Some(thread_id) = criterion.recipient_thread_id.as_deref() else {
         return Ok(Vec::new());
@@ -1945,8 +1771,6 @@ async fn deliver_conn(conn: &TrackedConnection, criterion: &Criterion) -> DbResu
     .await?;
     Ok(nudge.into_iter().collect())
 }
-
-// ---- the issue read -------------------------------------------------------
 
 fn render_one(criterion: &Criterion) -> String {
     let spec = &criterion.spec;
@@ -2026,8 +1850,6 @@ fn render_one(criterion: &Criterion) -> String {
     format!("{head}\n  {}", parts.join(" · "))
 }
 
-/// The issue read's `## Success criteria` section, or nothing when the issue
-/// carries none.
 pub async fn render_section_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult<String> {
     let criteria = store::issue_criteria_for_display_conn(conn, issue_id).await?;
     if criteria.is_empty() {
@@ -2042,8 +1864,6 @@ pub async fn render_section_conn(conn: &TrackedConnection, issue_id: &str) -> Db
     Ok(out)
 }
 
-/// How many criteria judging `metric_id` a definition change would leave
-/// answering not enough data.
 pub(crate) async fn judging_on_metric_conn(
     conn: &TrackedConnection,
     project_id: &str,

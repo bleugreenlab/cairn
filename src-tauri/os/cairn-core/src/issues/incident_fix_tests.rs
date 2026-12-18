@@ -3,8 +3,6 @@ use cairn_common::protocol::DispatchOrigin;
 use cairn_core_base::storage::{RowExt, SearchIndex};
 use std::sync::Arc;
 
-/// Thread `testing` owns incident cairn/9544 (an open no-verdict); thread
-/// `models` owns the fix cairn/9542. cairn/10 holds only a test-failure.
 async fn fixture() -> (tempfile::TempDir, Orchestrator) {
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(
@@ -118,7 +116,6 @@ async fn only_the_owning_thread_or_the_operator_links_a_fix() {
     );
     assert_eq!(linked(&orch, "inc").await, ["cairn/9542 by testing"]);
 
-    // The operator replaces the set: one kept, one added.
     let reply = set(
         &orch,
         &operator(),
@@ -134,7 +131,6 @@ async fn only_the_owning_thread_or_the_operator_links_a_fix() {
         ["cairn/9542 by testing", "cairn/9543 by the operator"]
     );
 
-    // A replacement clears the dropped link; [] clears the rest.
     let reply = set(
         &orch,
         &thread("testing"),
@@ -165,8 +161,6 @@ async fn only_the_owning_thread_or_the_operator_links_a_fix() {
         .unwrap();
     assert_eq!(history, 2, "cleared links stay, with who cleared them");
 
-    // Link, clear and link again within one clock second: history rows have
-    // their own identity, so the re-link is not a key collision.
     for list in [&["9542"][..], &[], &["9542"]] {
         set(&orch, &thread("testing"), "cairn", 9544, &fixes(list))
             .await
@@ -201,7 +195,6 @@ async fn a_link_needs_an_eligible_open_incident_and_an_open_fix_in_its_project()
     assert!(refused(&["nine"], 9544)
         .await
         .starts_with("fixedBy names issues by address"));
-    // A refusal applies nothing, even beside a valid entry.
     refused(&["9542", "11"], 9544).await;
     assert!(linked(&orch, "inc").await.is_empty());
 

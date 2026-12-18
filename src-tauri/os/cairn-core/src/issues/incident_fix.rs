@@ -1,11 +1,3 @@
-//! Linking a fix to a main incident (`fixedBy` on the incident's issue).
-//!
-//! A link grants the fix issue's queued work the run queue's head-of-line
-//! tier while the incident is open (`execution::placement::head_of_line`), so
-//! only the incident's owning thread, the root thread of its issue, or the
-//! verified desktop operator may write one. A thread cannot promote its own
-//! work by linking it to someone else's incident.
-
 use cairn_common::protocol::CallbackRequest;
 
 use super::endorsement::calling_thread;
@@ -16,7 +8,6 @@ use cairn_core_base::issues::authorship::IssueAuthorship;
 use cairn_core_base::run_context;
 use cairn_core_base::storage::LocalDb;
 
-/// Who is writing the link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stamper {
     Operator,
@@ -44,8 +35,6 @@ async fn thread_name(db: &LocalDb, orch: &Orchestrator, id: &str) -> String {
     id.to_string()
 }
 
-/// Admit the operator, or a run speaking for the incident issue's root
-/// thread; refuse everyone else, naming who may.
 pub async fn authorize(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -79,8 +68,6 @@ pub async fn authorize(
     }
 }
 
-/// `PROJECT/N` of one `fixedBy` entry: an issue address, `PROJECT/N`, or a
-/// bare `N` or `#N` of the incident's project.
 fn parse_fix(raw: &str, project: &str) -> Result<(String, i32), String> {
     let refused = || {
         format!(
@@ -101,9 +88,6 @@ fn parse_fix(raw: &str, project: &str) -> Result<(String, i32), String> {
     Ok((cairn_uri::canonical_project(key), number))
 }
 
-/// Replace the fixes linked to issue `project/number` with `fixed_by`; an
-/// empty list clears them. Settles the run queue so the tier follows on the
-/// next pass.
 pub async fn set(
     orch: &Orchestrator,
     request: &CallbackRequest,

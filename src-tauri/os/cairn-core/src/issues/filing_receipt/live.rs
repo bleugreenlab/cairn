@@ -1,13 +1,3 @@
-//! The receipt a filing gets: the lookup behind it, bounded so a filing's reply
-//! never waits on search for more than [`WAIT`].
-//!
-//! The issue already exists when this runs; nothing here can refuse, delay or
-//! undo the filing or its start. The index call is synchronous, so it runs on a
-//! blocking worker that holds one of [`WORKERS`] permits until it exits, even
-//! when the reply has stopped waiting for it; with every permit held the
-//! receipt says it did not look rather than queue. Each lookup is recorded in
-//! `issue_filing_lookups` by a write the reply never waits on.
-
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -22,24 +12,17 @@ use crate::orchestrator::Orchestrator;
 use crate::search::resource::issue_matches;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The most a filing's reply waits for its receipt, from the first filing of
-/// one write call: a batch of filings shares the one wait.
 pub const WAIT: Duration = Duration::from_millis(500);
 
-/// Lookups that may run at once.
 const WORKERS: usize = 4;
 
 static WORKER_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(WORKERS)));
 
-/// The deadline of a receipt: its write batch's shared one
-/// ([`crate::execution::placement::filing::receipt_deadline`]), or its own
-/// outside a batch.
 fn batch_deadline() -> Instant {
     crate::execution::placement::filing::receipt_deadline(WAIT)
 }
 
-/// An earlier issue a receipt names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
@@ -51,7 +34,6 @@ pub struct Candidate {
     pub status: String,
 }
 
-/// Why a receipt has no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
     Failed,
@@ -69,7 +51,6 @@ impl Unavailable {
     }
 }
 
-/// What a filing is told about earlier issues.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Receipt {
     Shown(Vec<Candidate>),
@@ -86,7 +67,6 @@ impl Receipt {
         }
     }
 
-    /// The receipt as a reply carries it: `{outcome, candidates}`.
     pub fn data(&self) -> serde_json::Value {
         let candidates = match self {
             Receipt::Shown(candidates) => candidates.as_slice(),
@@ -95,7 +75,6 @@ impl Receipt {
         serde_json::json!({ "outcome": self.outcome(), "candidates": candidates })
     }
 
-    /// The receipt's text: nothing when nothing cleared the gate.
     pub fn fragment(&self) -> Option<String> {
         match self {
             Receipt::Empty => None,
@@ -122,7 +101,6 @@ impl Receipt {
     }
 }
 
-/// An authored title as one line of inert Markdown.
 fn markdown_inline(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -138,10 +116,6 @@ fn markdown_inline(text: &str) -> String {
     out
 }
 
-/// The receipt of the just-filed issue `issue_id` of `project_key`, answered
-/// within its write batch's wait, and recorded. `related` names issues the
-/// filing is structurally tied to (a successor's source), which are left out
-/// of the search itself, as the issue and its parent are.
 pub async fn look_up(
     orch: &Orchestrator,
     project_key: &str,
@@ -185,8 +159,6 @@ struct Filing {
     created_at: i64,
     number: i64,
     parent_issue_id: Option<String>,
-    /// The gates of the issue's executions, as authored: an issue a filing is
-    /// held on is cited here, so it is related on purpose.
     gates: String,
 }
 
@@ -222,8 +194,7 @@ async fn find(
         .await
         .map_err(|error| failed("read the filing", error))?
         .ok_or(Unavailable::Failed)?;
-    // Times are whole seconds, so the index bound keeps the filing's own
-    // second; issues of that second filed after it are left out by id.
+    // WHY: Index timestamps have second precision; exclude newer filings in the same second by id.
     let same_second_later: Vec<String> = db
         .query_all(
             "SELECT id FROM issues
@@ -307,7 +278,6 @@ fn failed(what: &str, error: impl std::fmt::Display) -> Unavailable {
     Unavailable::Failed
 }
 
-/// The gate's name as `issue_filing_lookups.gate` records it.
 pub fn gate_name() -> String {
     format!(
         "r{}_k{}_s{}_t{}",
@@ -319,7 +289,6 @@ pub fn gate_name() -> String {
     )
 }
 
-/// Record a lookup without the reply waiting on it.
 fn record(db: Arc<LocalDb>, issue_id: String, receipt: Receipt, elapsed_ms: i64, now: i64) {
     cairn_common::task::spawn(async move {
         if let Err(error) = write_record(&db, &issue_id, &receipt, elapsed_ms, now).await {
@@ -457,9 +426,6 @@ mod tests {
         None
     }
 
-    /// One write batch waits at most one [`WAIT`] for all its receipts: a
-    /// filing that comes after the batch's wait is spent answers at once, as
-    /// not looked up, rather than starting a wait of its own.
     #[tokio::test]
     async fn a_write_batch_waits_once_for_all_its_receipts() {
         let orch = orch_with_filings().await;
@@ -488,12 +454,9 @@ mod tests {
         );
         assert_eq!(recorded(&orch, "a").await.unwrap().0, "empty");
         assert!(recorded(&orch, "b").await.is_some());
-        // Outside a batch a filing has its own wait.
         assert_eq!(look_up(&orch, "prj", "c", &[]).await, Receipt::Empty);
     }
 
-    /// With every worker busy the receipt says it did not look, at once, and
-    /// records why.
     #[tokio::test]
     async fn a_saturated_lookup_answers_at_once_and_says_why() {
         let orch = orch_with_filings().await;
@@ -502,10 +465,6 @@ mod tests {
             .acquire_many_owned(WORKERS as u32)
             .await
             .unwrap();
-        // Every permit is held until the lookup has returned, so a lookup that
-        // waited for one would hang or time out: `Saturated` is the proof that
-        // it answered without waiting, at any load. A wall-clock bound would
-        // only time the receipt's database write.
         let receipt = look_up(&orch, "prj", "a", &[]).await;
         drop(held);
         assert_eq!(receipt, Receipt::Unavailable(Unavailable::Saturated));

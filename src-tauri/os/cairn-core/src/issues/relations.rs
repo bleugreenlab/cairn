@@ -1,8 +1,5 @@
 pub use cairn_db::relations::*;
 
-/// Whether `text` cites issue `number` of project `project` by address
-/// (`PROJECT/N`, or `cairn://p/PROJECT/N` with or without a sub-resource after
-/// it), as a whole reference rather than a prefix of a longer number or path.
 pub fn cites(text: &str, project: &str, number: i64) -> bool {
     [
         format!("{project}/{number}"),
@@ -114,13 +111,6 @@ mod parent_tests {
 
     #[tokio::test]
     async fn resolve_parent_branch_ignores_parent_job_on_a_different_issue() {
-        // `issues.parent_job_id` primarily records the CALLER's root job for wake
-        // routing, which is not necessarily a job on the declared parent issue: a
-        // run on issue A can reparent a child under issue B, recording A's job.
-        // The exact-job fast path must NOT hand the caller's (issue A's) branch to
-        // a child declared under issue B — it is gated on the job's `issue_id`
-        // matching `parent_issue_id`. Here parent-b has no branch-bearing job, so
-        // the child correctly resolves to no integration branch.
         let db = migrated_db().await;
         db.execute_script(
             "
@@ -152,14 +142,6 @@ mod parent_tests {
 
     #[tokio::test]
     async fn resolve_parent_branch_uses_matching_parent_job_even_when_terminal() {
-        // The coordinator-on-a-new-branch case: the spawner job is on the parent
-        // issue itself. The child inherits its durable integration branch through
-        // `parent_job_id` even after that coordinator job goes terminal,
-        // which the non-terminal parent-issue fallback would miss. Under the base
-        // branch target the coordinator job has no branch at all, so this lookup
-        // finds none and the child falls through to the project default — the
-        // whole child-branching difference between the two targets, with no
-        // branch-target-specific code anywhere in this resolver.
         let db = migrated_db().await;
         db.execute_script(
             "
@@ -184,10 +166,6 @@ mod parent_tests {
         assert_eq!(branch.as_deref(), Some("agent/coord"));
     }
 
-    /// A thread child's recorded filer is provenance, not a branch source: while
-    /// the child hangs from a thread it inherits no branch even when the filer
-    /// carries one, and once re-parented under an issue the filer (a thread
-    /// session, on no issue) is passed over for that issue's own live job.
     #[tokio::test]
     async fn resolve_parent_branch_ignores_a_thread_childs_recorded_filer() {
         let db = migrated_db().await;

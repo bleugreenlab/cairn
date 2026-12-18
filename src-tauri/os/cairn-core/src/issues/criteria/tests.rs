@@ -14,8 +14,6 @@ const BASE: &str = "2222222222222222222222222222222222222222";
 const BOOT_WITH: &str = "3333333333333333333333333333333333333333";
 const BOOT_WITHOUT: &str = "4444444444444444444444444444444444444444";
 
-/// What a test merge carries: the commit the landing recorded, and what the
-/// store answers when the scheduler resolves the start afterwards.
 #[derive(Debug, Clone, Default)]
 struct FreezeInputs {
     merge_commit: Option<String>,
@@ -24,7 +22,6 @@ struct FreezeInputs {
     boot: BootStart,
 }
 
-/// A store that answers at once.
 struct Answer(StartInputs);
 
 impl StartSource for Answer {
@@ -38,7 +35,6 @@ impl StartSource for Answer {
     }
 }
 
-/// A store that fails its first read and answers every later one, counting.
 struct Flaky(std::sync::atomic::AtomicUsize);
 
 impl StartSource for Flaky {
@@ -58,7 +54,6 @@ impl StartSource for Flaky {
     }
 }
 
-/// A store that never answers.
 struct Never;
 
 impl StartSource for Never {
@@ -82,7 +77,6 @@ impl cairn_core_base::services::Clock for FixedClock {
     }
 }
 
-/// A boot contains the merge exactly when it was built from `BOOT_WITH`.
 struct Graph;
 
 impl Containment for Graph {
@@ -108,7 +102,6 @@ fn boot(commit: Option<&str>, booted_at_ms: i64) -> RunnerBoot {
 }
 
 fn now() -> i64 {
-    // Whole seconds, so a resolve's clock and the filing agree to the ms.
     chrono::Utc::now().timestamp() * 1_000
 }
 
@@ -147,8 +140,6 @@ async fn define(db: &LocalDb, new: NewMetric) -> i64 {
     .unwrap()
 }
 
-/// An issue's authorship as an agent at `node` records it: the principal
-/// and the appearance it was verified by.
 fn authorship(node: &str) -> (String, String) {
     let principal = json!({"kind": "agent", "node": node, "run_id": "r"});
     let appearance = json!({
@@ -163,9 +154,6 @@ fn authorship(node: &str) -> (String, String) {
     (principal.to_string(), appearance.to_string())
 }
 
-/// Project `p` with an active `harness` thread (with a run) that filed
-/// issue 1, a closed `old` thread (with a session) that filed issue 2, a
-/// push metric `m.push` and an SQL metric `m.sql` read daily.
 async fn fixture(name: &str) -> Fixture {
     let local = cairn_core_base::storage::migrated_test_db(name).await;
     let repo = tempfile::tempdir().unwrap().keep();
@@ -298,9 +286,6 @@ async fn section(db: &LocalDb, issue: &'static str) -> String {
         .unwrap()
 }
 
-/// Record `issue`'s merge as the landing does (its merge commit on a merged
-/// pull request), resolve it, then run the scheduler's start pass against a
-/// store that answers `inputs`.
 async fn merge(fx: &Fixture, issue: &str, at: i64, inputs: FreezeInputs) {
     resolve_only(fx, issue, at, inputs.merge_commit.as_deref()).await;
     resolve_pending_starts(
@@ -364,7 +349,6 @@ async fn push(fx: &Fixture, metric: i64, value: f64, revision: Option<&str>, at:
     .unwrap();
 }
 
-/// The criterion messages stored, as (recipient thread, wake, content).
 async fn messages(db: &LocalDb) -> Vec<(String, String, String)> {
     db.query_all(
         "SELECT t.name, p.wake, m.content FROM messages m
@@ -416,7 +400,6 @@ async fn the_baseline_is_taken_at_filing_and_a_new_window_retakes_it() {
     assert_eq!(filed.recipient_thread_id.as_deref(), Some("t-h"));
     assert_eq!(filed.spec.confidence, Some(0.8));
 
-    // A new threshold asks the same question of the same evidence.
     file(&fx, 1, json!([{"metric": "m.push", "threshold": 5}]))
         .await
         .unwrap();
@@ -425,7 +408,6 @@ async fn the_baseline_is_taken_at_filing_and_a_new_window_retakes_it() {
     assert_eq!((edited.spec.threshold, edited.first_threshold), (5.0, 0.0));
     assert_eq!(edited.edit_count, 1);
 
-    // A new window is a new question: the baseline is read again.
     file(&fx, 1, json!([{"metric": "m.push", "within": "30d"}]))
         .await
         .unwrap();
@@ -437,7 +419,6 @@ async fn the_baseline_is_taken_at_filing_and_a_new_window_retakes_it() {
     assert!(read.starts_with("## Success criteria"), "{read}");
     assert!(read.contains("first filed: <= 0 within 14d"), "{read}");
 
-    // Leaving a criterion out of a patch never withdraws it; withdraw does.
     file(
         &fx,
         1,
@@ -471,7 +452,6 @@ async fn a_metric_not_defined_yet_waits_for_its_first_reading() {
         CriterionState::PendingBaseline
     );
 
-    // Defined and pushed: the push's own transaction takes the baseline.
     let id = define(&fx.db, new_metric("m.later", SourceKind::Push, None)).await;
     push(&fx, id, 2489.0, None, now()).await;
     let captured = one(&fx.db, "i1").await;
@@ -605,9 +585,6 @@ fn push_spec(comparison: &str, threshold: f64) -> serde_json::Value {
     json!([{"metric": "m.push", "comparison": comparison, "threshold": threshold, "within": "14d", "starts": "merge"}])
 }
 
-/// A push criterion filed now and judged from a merge over 14 days, with
-/// `readings` of `(hours after merge, value, n)` in its window. Issue 2's
-/// merge is a month after issue 1's, so their windows share no reading.
 async fn judged(
     fx: &Fixture,
     issue: &str,
@@ -625,7 +602,6 @@ async fn judged(
     let deadline = criterion.deadline_at_ms.unwrap();
     assert_eq!(deadline, t + 14 * DAY + JUDGE_GRACE_MS);
     let nudges = judge(&fx.db, criterion.id, deadline).await;
-    // A retried judgment answers nothing again.
     assert!(judge(&fx.db, criterion.id, deadline + 1).await.is_empty());
     nudge_all(&fx.orch, nudges);
     one(&fx.db, issue).await
@@ -668,7 +644,6 @@ async fn a_met_criterion_is_passive_and_a_closed_filer_is_never_woken() {
         stored[0].2
     );
 
-    // Filed by a thread that has since closed: recorded passive, never woken.
     let missed = judged(
         &fx,
         "i2",
@@ -707,7 +682,6 @@ async fn a_miss_wakes_an_active_filer() {
 #[tokio::test]
 async fn not_enough_data_names_its_cause_and_wakes() {
     let fx = fixture("criteria-insufficient.db").await;
-    // No evidence: one failed read and one resting on no events.
     let none = judged(
         &fx,
         "i1",
@@ -729,7 +703,6 @@ async fn not_enough_data_names_its_cause_and_wakes() {
         stored[0].2
     );
 
-    // min_n: three events are not five.
     let thin = judged(
         &fx,
         "i2",
@@ -749,8 +722,6 @@ async fn a_definition_change_or_thin_coverage_is_not_enough_data() {
     file(&fx, 1, daily.clone()).await.unwrap();
     merge(&fx, "i1", t, FreezeInputs::default()).await;
     let criterion = one(&fx.db, "i1").await;
-    // The window opens a cadence after the start: the first daily reading
-    // still covers time before the merge, so it is skipped.
     assert_eq!(
         criterion.deadline_at_ms,
         Some(t + 15 * DAY + JUDGE_GRACE_MS)
@@ -775,7 +746,6 @@ async fn a_definition_change_or_thin_coverage_is_not_enough_data() {
         Some("metric definition changed during the window, generation 1 to 2")
     );
 
-    // Five daily readings of fourteen expected: under half, not judged.
     file(&fx, 2, daily).await.unwrap();
     let later = t + 20 * DAY;
     merge(&fx, "i2", later, FreezeInputs::default()).await;
@@ -823,7 +793,6 @@ fn revision_spec() -> serde_json::Value {
 async fn a_revision_criterion_is_judged_without_a_clock() {
     let fx = fixture("criteria-revision.db").await;
     let t = now();
-    // Readings at both commits before the merge: judged by the first start pass.
     reading(&fx.db, fx.push, t - 2_000, Some(14.0), None, Some(BASE)).await;
     reading(&fx.db, fx.push, t - 1_000, Some(6.0), None, Some(MERGE)).await;
     file(&fx, 1, revision_spec()).await.unwrap();
@@ -835,7 +804,6 @@ async fn a_revision_criterion_is_judged_without_a_clock() {
         .2
         .contains("baseline 14 at the base commit"));
 
-    // Nothing at merge: the push that brings the second commit judges it.
     file(&fx, 2, revision_spec()).await.unwrap();
     merge(&fx, "i2", t, revision_inputs(MERGE_2, BASE_2)).await;
     assert_eq!(one(&fx.db, "i2").await.state, CriterionState::AwaitingStart);
@@ -892,15 +860,12 @@ async fn a_runner_boot_project_starts_the_clock_at_the_containing_stamped_boot()
     );
     assert_eq!(waiting.deadline_at_ms, Some(t + START_BOUND_MS));
 
-    // A stamped boot without the merge keeps it waiting.
     let started = start_awaiting_boot(&fx.orch, Some(&boot(Some(BOOT_WITHOUT), t + DAY)), &Graph)
         .await
         .unwrap();
     assert_eq!(started, 0);
     assert_eq!(one(&fx.db, "i1").await.state, CriterionState::AwaitingStart);
 
-    // The containing boot starts the clock at its own time, and the window
-    // opens a cadence later.
     let booted = t + 2 * DAY;
     let started = start_awaiting_boot(&fx.orch, Some(&boot(Some(BOOT_WITH), booted)), &Graph)
         .await
@@ -946,9 +911,6 @@ async fn an_unstamped_boot_keeps_waiting_and_says_why_to_the_end() {
     assert!(reason.contains(STAMPED_BOOT_SOURCE), "{reason}");
 }
 
-/// A boot answers only for its own process's databases: a dev instance runs
-/// against its own home and database, so its boot reaches none of another
-/// runner's criteria however its build relates to their merge.
 #[tokio::test]
 async fn a_boot_starts_only_its_own_runners_criteria() {
     let production = fixture("criteria-boot-production.db").await;
@@ -997,7 +959,6 @@ async fn a_live_at_this_build_cannot_read_never_starts_the_clock() {
     assert_eq!(answered.state, CriterionState::Insufficient);
     assert!(answered.reason.unwrap().contains("releaseTag"));
 
-    // No `liveAt`: the clock starts at merge.
     file(&fx, 2, live_spec()).await.unwrap();
     merge(&fx, "i2", t, FreezeInputs::default()).await;
     let started = one(&fx.db, "i2").await;
@@ -1005,8 +966,6 @@ async fn a_live_at_this_build_cannot_read_never_starts_the_clock() {
     assert_eq!(started.freeze.unwrap().start_kind, Some(StartKind::Merge));
 }
 
-/// A tree that answers per commit, so the read can be shown to come from
-/// the revision it names.
 struct Trees(Vec<(&'static str, &'static str)>);
 
 impl crate::config::project_source::TreeReader for Trees {
@@ -1025,7 +984,6 @@ fn live_at_is_read_at_the_named_revision_and_tolerantly() {
     let source = crate::config::project_source::ProjectConfigSource::InTree {
         checkout: checkout.path(),
     };
-    // The branch adds the key; the target before the merge has none.
     let trees = Trees(vec![
         (BASE, "setupCommands: []\n"),
         (MERGE, "liveAt: runnerBoot\n"),
@@ -1052,7 +1010,6 @@ fn live_at_is_read_at_the_named_revision_and_tolerantly() {
         unknown.raw.as_deref(),
         Some("`liveAt` is `releaseTag`, which this build does not know")
     );
-    // The rest of a file naming an unknown value still loads.
     let (settings, _) = crate::config::project_settings::parse_project_settings(
         "liveAt: releaseTag\nsetupCommands: [\"bun install\"]\n",
     )
@@ -1084,7 +1041,6 @@ async fn a_metric_never_defined_is_dropped_at_merge_and_its_filer_told() {
     )
     .await
     .unwrap();
-    // Defined but never read: judged anyway, with the record saying so.
     file(&fx, 1, json!([{"metric": "m.sql", "comparison": "<", "threshold": 1, "within": "1d", "starts": "merge"}]))
         .await
         .unwrap();
@@ -1140,7 +1096,6 @@ async fn a_close_or_done_drops_quietly_and_a_reopen_revives_nothing() {
         .await
         .unwrap();
     assert_eq!(one(&fx.db, "i1").await.state, CriterionState::Dropped);
-    // Reopened, it takes new criteria, but the dropped one stays the record.
     file(
         &fx,
         1,
@@ -1274,9 +1229,6 @@ async fn a_revision_start_on_an_sql_metric_and_an_incomplete_new_criterion_are_r
     assert!(criteria(&fx.db, "i1").await.is_empty());
 }
 
-/// A definition edit inside the window answers not enough data even when no
-/// reading is taken under it: a new cadence would otherwise move the window
-/// and the coverage it is held to.
 #[tokio::test]
 async fn a_cadence_edit_with_no_later_reading_is_not_enough_data() {
     let fx = fixture("criteria-cadence-edit.db").await;
@@ -1305,8 +1257,6 @@ async fn a_cadence_edit_with_no_later_reading_is_not_enough_data() {
     );
 }
 
-/// A patch whose later criterion is refused leaves its earlier ones as they
-/// were: no threshold moves and no edit is counted.
 #[tokio::test]
 async fn a_refused_patch_changes_no_criterion() {
     let fx = fixture("criteria-atomic.db").await;
@@ -1334,9 +1284,6 @@ async fn wait_until<F: std::future::Future<Output = bool>>(mut check: impl FnMut
     .expect("the condition held within 10 s");
 }
 
-/// The write that settles a merge reads only the database: a `merge` start
-/// judges at once, and a `live` start is left for the scheduler, with no base
-/// commit, no `liveAt` and no start kind recorded.
 #[tokio::test]
 async fn resolving_a_merge_reads_no_store() {
     let fx = fixture("criteria-no-store.db").await;
@@ -1373,7 +1320,6 @@ async fn resolving_a_merge_reads_no_store() {
         (None, None, None)
     );
 
-    // The scheduler's pass resolves it afterwards: no `liveAt`, so merge.
     let resolved = resolve_pending_starts(
         &fx.orch,
         &Answer(StartInputs {
@@ -1395,8 +1341,6 @@ async fn resolving_a_merge_reads_no_store() {
     assert_eq!(live.freeze.unwrap().base_commit.as_deref(), Some(BASE));
 }
 
-/// A store that fails leaves the start waiting with why, moves the next due
-/// time a back-off later, and answers on a later pass.
 #[tokio::test]
 async fn a_failed_start_read_backs_off_and_resolves_later() {
     let fx = fixture("criteria-start-retry.db").await;
@@ -1440,9 +1384,6 @@ async fn a_failed_start_read_backs_off_and_resolves_later() {
     assert_eq!(one(&fx.db, "i1").await.state, CriterionState::Judging);
 }
 
-/// A store that never answers holds one resolver, never two, and never the
-/// scheduler: the criteria pass and the metrics admission both return while
-/// it hangs, and the row says the store did not answer.
 #[tokio::test]
 async fn a_store_that_never_answers_holds_one_resolver_and_not_the_loop() {
     let fx = fixture("criteria-never.db").await;
@@ -1462,7 +1403,6 @@ async fn a_store_that_never_answers_holds_one_resolver_and_not_the_loop() {
         !kick_start_resolution(&fx.orch, Arc::new(Never), bound, now()),
         "a second resolver never starts while one is in flight"
     );
-    // The loop's other work still runs: the daily SQL metric is admitted.
     let admission = crate::orchestrator::wakes::metrics::admit(&fx.db, now())
         .await
         .unwrap();
@@ -1496,8 +1436,6 @@ async fn a_store_that_never_answers_holds_one_resolver_and_not_the_loop() {
     );
 }
 
-/// A metric's generation moves only when what is read changes, and only that
-/// patch warns the criteria judging it.
 #[tokio::test]
 async fn only_a_change_to_what_is_read_starts_a_new_generation() {
     use crate::orchestrator::wakes::metrics::payload::{AlertSpec, Patch};

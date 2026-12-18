@@ -1,5 +1,3 @@
-//! Issue CRUD operations.
-
 use crate::error::CairnError;
 use crate::issues::relations;
 use crate::models::{
@@ -135,7 +133,6 @@ pub(crate) async fn load_conn(
         .ok_or_else(|| db_internal(format!("issue not found: {id}")))
 }
 
-/// Additional immutable relationships established by the canonical issue insert.
 #[derive(Debug, Clone, Default)]
 pub struct IssueCreationContext {
     pub parent_uri: Option<String>,
@@ -143,7 +140,6 @@ pub struct IssueCreationContext {
     pub parent_job_id: Option<String>,
 }
 
-/// The parent an issue hangs from: exactly one of another issue or a thread.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParentEdge {
     Issue(String),
@@ -195,19 +191,12 @@ pub(crate) async fn resolve_parent_edge(
     )))
 }
 
-/// What a conditional thread adoption found: the issue hung from nothing and
-/// now hangs from the thread, or it already had a parent, which stands.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThreadAdoption {
     Adopted(String),
     AlreadyParented(ParentEdge),
 }
 
-/// Hang issue `issue_id` from thread `thread_id` only if it has no semantic
-/// parent of either kind, in one statement, so a parent assigned concurrently
-/// (by an explicit patch, or another filing) is never overwritten. The thread
-/// must belong to the issue's own project. `parent_job_id` is creator
-/// provenance and is left exactly as it was.
 pub(crate) async fn adopt_unparented_into_thread_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -275,8 +264,6 @@ pub async fn create(
     Ok(issue)
 }
 
-/// Allocate and insert one issue, including provenance, parent edges and labels,
-/// in a single transaction through the canonical transaction-level insert.
 pub async fn create_with_context(
     db: &LocalDb,
     clock: &dyn Clock,
@@ -300,7 +287,6 @@ pub async fn create_with_delegations(
     let project_id = input.project_id.clone();
     let id = id.to_string();
     let now = clock.now();
-    // Validate before opening the transaction, preserving the public boundary.
     encode_issue_authorship(&authorship)?;
     db.write(|conn| {
         let id = id.clone();
@@ -335,7 +321,6 @@ pub async fn create_with_delegations(
     })
 }
 
-/// Canonical issue insert within an existing transaction; never starts execution.
 pub(crate) async fn create_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     id: &str,
@@ -359,11 +344,6 @@ pub(crate) async fn create_conn(
         },
         None => (None, context.inferred_parent_thread_id),
     };
-    // The authenticated filing job is creator provenance, recorded on every
-    // parented child and never rewritten afterwards. Attention, coordination and
-    // branch readers honour it only beside a parent issue that job itself sits
-    // on, so on a thread child it steers none of them; thread routing stays with
-    // the thread's own session.
     let parent_job_id = if parent_issue_id.is_some() || parent_thread_id.is_some() {
         context.parent_job_id
     } else {
@@ -462,8 +442,6 @@ pub async fn get_by_number(
     .map_err(CairnError::from)
 }
 
-/// Read a bounded finished window plus all unfinished, non-dismissed issues.
-/// Descriptions are omitted and only returned ids have their relations hydrated.
 pub async fn list_page(
     db: &LocalDb,
     project_id: &str,
@@ -486,10 +464,6 @@ pub async fn list_page(
     .map_err(CairnError::from)
 }
 
-/// One issue as the list carries it on the wire: every field of [`Issue`]
-/// except `description`. The exhaustive destructuring in [`From`] is what
-/// keeps the two in step: a field added to `Issue` fails to compile here
-/// until the list decides whether it carries it.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct IssueListRow<'a> {
@@ -580,11 +554,6 @@ impl<'a> From<&'a Issue> for IssueListRow<'a> {
     }
 }
 
-/// One project's issue list, author displays resolved, encoded for the wire.
-/// Read straight from stored rows on every request: the frontend refetches it
-/// on the project's `issues`, `issue_labels`, `labels` and `execution_gates`
-/// frames and on the `issue_list` announcement a stored gate standing or
-/// issue status change makes on commit.
 pub async fn list_page_for_wire(
     dbs: &cairn_core_base::db::DbState,
     project_id: &str,
@@ -603,8 +572,6 @@ pub async fn list_page_for_wire(
         .map_err(|error| CairnError::Internal(format!("failed to encode the issue list: {error}")))
 }
 
-/// Price the old full read and the current page reader on the same admitted clone.
-/// Kept test-only so production callers cannot request an unbounded history.
 #[cfg(test)]
 pub(crate) async fn measure_list_pages(db: &LocalDb, project_id: &str) {
     use std::time::Instant;
@@ -802,30 +769,13 @@ async fn set_dismissed(
     .map_err(CairnError::from)
 }
 
-/// What [`resolve`] recorded.
 #[derive(Debug)]
 pub struct ResolveOutcome {
-    /// Sessions the resolution closed.
     pub closed_sessions: Vec<String>,
-    /// The issue crossed from non-terminal to terminal in THIS write.
-    ///
-    /// A resolution is announced on its edge, and the write that crosses it is
-    /// the only place that can say so: the recomputes that follow see an issue
-    /// that is already terminal and cross nothing. Re-resolving an issue that
-    /// was already terminal reports `false`, so it is not announced again.
     pub became_terminal: bool,
-    /// Sessions owed a nudge for the success-criterion messages this write
-    /// committed (a criterion dropped at merge, or judged there).
     pub criteria_nudges: Vec<super::criteria::Nudge>,
 }
 
-/// Record an issue's terminal resolution, and in the same write snapshot it as
-/// a tenet evidence event owned by `device_id` (this machine's stable id).
-/// Production callers must use `status::resolve_terminal` for the lifecycle cascade.
-///
-/// The issue's success criteria freeze in this same write, from the
-/// database alone, so no edit can land after the merge and nothing here waits
-/// on a store.
 pub async fn resolve(
     db: &LocalDb,
     clock: &dyn Clock,
@@ -836,10 +786,6 @@ pub async fn resolve(
     resolve_recording(db, clock, id, resolution, None, device_id).await
 }
 
-/// [`resolve`], and when `duplicate_of` names an owner, record in the same
-/// write that the issue closed as its duplicate ([`super::duplicates`]). A
-/// closure the duplicate check refuses writes nothing, and the issue stays as
-/// it was.
 pub(crate) async fn resolve_recording(
     db: &LocalDb,
     clock: &dyn Clock,
@@ -857,14 +803,9 @@ pub(crate) async fn resolve_recording(
         let device_id = device_id.clone();
         let duplicate_of = duplicate_of.clone();
         Box::pin(async move {
-            // The fact is checked against the issue as it stands before the
-            // flip below, in the same write, so it lands with the closure or
-            // neither does.
             if let Some(owner_id) = duplicate_of.as_deref() {
                 super::duplicates::record_conn(conn, &id, owner_id, now).await?;
             }
-            // Read in the same write as the flip, so the edge is the one this
-            // write crossed and not one a concurrent resolution crossed first.
             let mut prior = conn
                 .query(
                     "SELECT status FROM issues WHERE id = ?1",
@@ -902,9 +843,6 @@ pub(crate) async fn resolve_recording(
                     .await?
                 }
                 Resolution::Done => {
-                    // What the resolution records is read here, in the write
-                    // that resolves, so a confirmation and a manual patch share
-                    // one answer and the intent clears with the flip.
                     let record =
                         crate::execution::report_resolution::done_record_conn(conn, &id).await?;
                     conn.execute(
@@ -927,8 +865,6 @@ pub(crate) async fn resolve_recording(
                     .await?
                 }
             };
-            // The request ledger can live on a different store. Keep the edge
-            // in this commit so reconciliation still sees it after a reopen.
             if resolved > 0 {
                 conn.execute(
                     "UPDATE issues SET run_request_resolution_edges =
@@ -940,14 +876,11 @@ pub(crate) async fn resolve_recording(
                 )
                 .await?;
             }
-            // Resolved now, every entry under the issue reads resolved by it.
             if resolved > 0 {
                 let _ =
                     cairn_db::stored_status::notifications::issue_resolution(conn, &id, Some(now))
                         .await?;
             }
-            // Cairn resolving an upstream PR's steward records that resolution
-            // in the write that crosses the edge, and only then.
             if resolved > 0 && became_terminal {
                 crate::upstream_contributions::refresh::apply_cairn_resolution_conn(
                     conn,
@@ -957,14 +890,12 @@ pub(crate) async fn resolve_recording(
                 )
                 .await?;
             }
-            // The issue's predictions are fixed by the write that resolves it.
             let criteria_nudges = if resolved > 0 {
                 super::criteria::freeze_for_resolution_conn(conn, &id, resolution, now * 1_000)
                     .await?
             } else {
                 Vec::new()
             };
-            // Resolved, none of the issue's gated executions will start.
             let project_id = issue_project_conn(conn, &id).await?;
             let _ = cairn_db::stored_status::executions::set_issue_resolved(
                 conn,
@@ -981,8 +912,6 @@ pub(crate) async fn resolve_recording(
                 },
             )
             .await?;
-            // Settlement of what the issue's jobs hold is owed from this
-            // commit on, until a pass leaves nothing pending.
             crate::execution::resolution_cleanups::record_issue(conn, &id, resolution).await?;
             crate::threads::db_grants::lapse_for_issue(conn, &id, now).await?;
             if let Some(project_id) = project_id.as_deref() {
@@ -1001,11 +930,6 @@ pub(crate) async fn resolve_recording(
             .await?;
             let reason = SessionCloseReason::from(resolution);
 
-            // Live work was stopped before this write, while the issue was
-            // still open, so a blocked condition could have held an execution
-            // running. Resolved now, those executions must reach a terminal
-            // status. Only running ones are recomputed: recomputing a finished
-            // execution would restamp its completion time.
             let mut running = conn
                 .query(
                     "SELECT id FROM executions WHERE issue_id = ?1 AND status = 'running'",
@@ -1025,14 +949,12 @@ pub(crate) async fn resolve_recording(
                 .await?;
             }
 
-            // Snapshot evidence atomically with the terminal resolution.
             crate::tenets::evidence::events::insert_issue_event_conn(
                 conn, &id, resolution, &device_id, now,
             )
             .await?;
 
             let closed_sessions = close_sessions_for_issue_conn(conn, &id, reason, now).await?;
-            // A branch's catch-up mode ends with its issue.
             crate::orchestrator::catch_up::clear_for_issue_conn(
                 conn,
                 &id,
@@ -1076,8 +998,6 @@ pub(crate) async fn resolve_recording(
     .map_err(CairnError::from)
 }
 
-/// Orders an issue's terminal cascade against explicit reopen. This is not a
-/// database transaction or a store lock: process stops may await while it is held.
 pub struct IssueResolutionGuard {
     _hold: tokio::sync::OwnedMutexGuard<()>,
     key: (std::path::PathBuf, String),
@@ -1118,9 +1038,6 @@ pub async fn lock_resolution(db: &LocalDb, id: &str) -> IssueResolutionGuard {
     }
 }
 
-/// The issue's resolution hold if nobody holds it now. For a caller that only
-/// repeats a resolution someone may already be settling (a pull-request read
-/// that observed the merge), which must not wait out that settlement.
 pub fn try_lock_resolution(db: &LocalDb, id: &str) -> Option<IssueResolutionGuard> {
     let (key, mutex) = resolution_mutex(db, id);
     Some(IssueResolutionGuard {
@@ -1136,9 +1053,6 @@ pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), 
     db.write(|conn| {
         let id = id.clone();
         Box::pin(async move {
-            // Explicit reopen advances identity even within the same second.
-            // The projection also advances it when live retry facts implicitly
-            // reopen Failed work; tell that shared projection we already did so.
             conn.execute(
                 "UPDATE issues
                  SET merged_at = NULL, closed_at = NULL, done_at = NULL,
@@ -1150,7 +1064,6 @@ pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), 
                 params![now, id.as_str()],
             )
             .await?;
-            // Reopened, its resolution no longer ends its gated executions.
             let project_id = issue_project_conn(conn, &id).await?;
             let _ = cairn_db::stored_status::executions::set_issue_reopened(
                 conn,
@@ -1160,18 +1073,10 @@ pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), 
             .await?;
             crate::transitions::outcome::recompute_issue_status_after_unresolve_conn(conn, &id)
                 .await?;
-            // Reopened, its entries are its own again.
             let _ =
                 cairn_db::stored_status::notifications::issue_resolution(conn, &id, None).await?;
-            // A reopened issue's work is never a settlement retry's to stop.
-            // Its cancelled turns' unanswered calls stay owed.
             crate::execution::resolution_cleanups::clear_issue_any(conn, &id).await?;
-            // In the same write, once the issue no longer reads resolved: lift
-            // the jobs the resolution cancelled back onto their own facts.
-            // Archived and superseded jobs stay Cancelled. This sweep runs
-            // inside the reopen's own write, so it takes no turn at the
-            // execution sweep gate: waiting there from inside a transaction
-            // could wait on a sweep that needs this one's slot.
+            // WHY: Taking the sweep gate inside this write can deadlock with a sweep waiting for the write slot.
             let lifted = cairn_workflow::advancement::rederive_after_reopen_conn(conn, &id).await?;
             continue_sessions_for_issue_conn(conn, &id, &lifted).await?;
             Ok(())
@@ -1181,20 +1086,6 @@ pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), 
     .map_err(CairnError::from)
 }
 
-/// The inverse of [`close_sessions_for_issue_conn`]: move each job a
-/// resolution stopped onto a fresh open successor of the session it closed, so
-/// the reopened issue's work can take its next turn.
-///
-/// A closed session is terminal and is never reopened. The successor forks the
-/// closed conversation instead (`sessions::queries::continues_closed_work`),
-/// and the predecessor keeps its resolution's reason as history. A job
-/// continues when its current session is closed, it is not Cancelled after the
-/// lift, it is not a thread's, its execution was not superseded, and either a
-/// resolution closed the session or the lift just moved the job: a resolution
-/// stop from an older build closed its sessions as `node_removed`.
-///
-/// The reopen's caller announces every job on the issue once the write
-/// commits, these among them.
 async fn continue_sessions_for_issue_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -1243,9 +1134,6 @@ async fn continue_sessions_for_issue_conn(
     Ok(())
 }
 
-/// Close the sessions of every job on the issue with the resolution's `reason`,
-/// whatever the job's status, returning the ids it closed: a resolved issue's
-/// work takes no turns until a reopen continues it.
 async fn close_sessions_for_issue_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -1268,7 +1156,6 @@ async fn close_sessions_for_issue_conn(
     Ok(closed)
 }
 
-/// Returns whether endorsements were released; the caller settles the queue after commit.
 pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<bool, CairnError> {
     let issue_id = issue_id.to_string();
     let device_id = device_id.to_string();
@@ -1281,7 +1168,6 @@ pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<
                 conn, &issue_id, "deleted", now, &device_id,
             )
             .await?;
-            // Owner-specific references that are not rooted at a job.
             conn.execute(
                 "DELETE FROM execution_trigger_sources
                  WHERE triggered_execution_id IN (SELECT id FROM executions WHERE issue_id = ?1)",
@@ -1691,10 +1577,6 @@ mod tests {
         .is_err());
     }
 
-    /// Canonical create keeps the authenticated filing job as creator provenance
-    /// on thread children, whether the thread was named explicitly or inferred
-    /// from the filing run, exactly as it always has on issue children. A child
-    /// with no parent edge records no filer.
     #[tokio::test]
     async fn canonical_create_retains_the_authenticated_filer_on_thread_children() {
         let db = cairn_core_base::storage::migrated_test_db("issue-create-thread-filer.db").await;
@@ -1894,11 +1776,6 @@ mod tests {
         assert_eq!(children[1].labels, issue_one.labels);
     }
 
-    /// The conditional adoption sets a thread edge only on an issue that hangs
-    /// from nothing. A parent assigned before it runs (the race an explicit
-    /// patch between a filing's read and its write makes) stands and is
-    /// reported; a thread of another project is refused; creator provenance
-    /// is never touched.
     #[tokio::test]
     async fn adoption_sets_a_thread_edge_only_where_none_exists() {
         let db = cairn_core_base::storage::migrated_test_db("issue-adopt-conditional.db").await;
@@ -1954,7 +1831,6 @@ mod tests {
             (None, Some("t-mine".into()), Some("creator".into()))
         );
 
-        // A parent set in between, of either kind, wins.
         db.execute(
             "UPDATE issues SET parent_thread_id = 't-other' WHERE id = 'raced'",
             (),
@@ -1991,12 +1867,6 @@ mod tests {
         assert_eq!(edge("raced").await, (None, None, None));
     }
 
-    /// The desktop's `Issue` type is hand-maintained TypeScript, so nothing but
-    /// a test holds the two shapes together. The threads cutover added the
-    /// column and the TypeScript field but not the Rust one, so every client
-    /// read `undefined` for every thread child from the cutover onward with no
-    /// compiler or suite noticing. Assert the serialized payload rather than
-    /// only the struct field: the camelCase key is what crosses the wire.
     #[tokio::test]
     async fn listed_issues_carry_their_parent_thread_on_the_wire() {
         let db = cairn_core_base::storage::migrated_test_db("issue-parent-thread.db").await;
@@ -2029,14 +1899,10 @@ mod tests {
         assert_eq!(wire["parentThreadId"], serde_json::json!("t-one"));
         assert_eq!(wire["parentIssueId"], serde_json::Value::Null);
 
-        // `get` reads through the same column list: loading one issue must show
-        // the same edge the list does.
         let single = get(&db, "child").await.unwrap().unwrap();
         assert_eq!(single.parent_thread_id.as_deref(), Some("t-one"));
     }
 
-    /// Every issue read carries its held executions with their rendered gates,
-    /// which is what the issue list and sidebar display.
     #[tokio::test]
     async fn hydrated_issues_carry_their_held_executions() {
         use crate::execution::gates::census::test_support::hold_execution;
@@ -2068,9 +1934,6 @@ mod tests {
         assert!(two.held_executions.is_empty());
     }
 
-    /// The head reads totals and the two status groups, then only the returned
-    /// ids' stored relations in bounded chunks. Gate reads occur only for
-    /// chunks containing gated executions.
     #[tokio::test]
     async fn a_list_read_runs_only_its_stored_reads() {
         use crate::execution::gates::census::{oracle, test_support::hold_execution};
@@ -2128,8 +1991,6 @@ mod tests {
         );
     }
 
-    /// The list carries every field an issue's own read does except its
-    /// description, under the same wire names.
     #[tokio::test]
     async fn a_list_row_is_the_issue_without_its_description() {
         let db = seeded_relation_db().await;
@@ -2193,9 +2054,6 @@ mod tests {
 
     #[tokio::test]
     async fn delete_db_removes_full_run_subtree() {
-        // Regression: a worked-on issue has runs/sessions/turns plus a PR and a
-        // trigger source. Those reference the subtree without ON DELETE CASCADE,
-        // so a naive delete hit "foreign key constraint failed".
         let db = cairn_core_base::storage::migrated_test_db("issue-delete-full-subtree.db").await;
         db.execute_script(
             "

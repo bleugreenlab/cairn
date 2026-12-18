@@ -1,42 +1,20 @@
-//! Closing an issue as a duplicate of another, as a recorded fact.
-//!
-//! `write` patch `{status:"closed", duplicate_of}` closes an issue and names
-//! the earlier issue it duplicates. The fact is a row of
-//! `issue_duplicate_resolutions`, written by the transaction that crosses into
-//! `closed` ([`super::crud::resolve_recording`]) and keyed by the issue's
-//! resolution generation, so a reopen leaves it as history and a later plain
-//! close does not inherit it. [`check_conn`] decides whether a closure may name
-//! its owner. The status layer asks it before the resolution touches anything,
-//! and the transaction asks it again before it writes, so a refusal leaves the
-//! issue open and a race cannot record what the check refused.
-
 use std::collections::HashMap;
 
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::{params, Value};
 
-/// Ids bound per `IN (...)` read in [`owners_of`].
 const OWNERS_CHUNK: usize = 500;
 
-/// Held by a duplicate closure from its first check until its resolution is
-/// recorded. Only a duplicate closure adds an edge to the duplicate graph
-/// (reopening and plain closes only remove one), so serializing these is what
-/// lets a loop be refused before either issue's work is stopped: two closes
-/// that would make one cannot both pass the check and then race to record.
+// WHY: Serialize duplicate closures from preflight through recording so competing edges cannot create a cycle after work stops.
 pub(crate) static GRAPH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// What closing `issue` as a duplicate would record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recording {
-    /// A new fact at the issue's current resolution generation.
     Insert { generation: i64 },
-    /// The issue is already closed as a duplicate of the same owner: a retry.
     Recorded,
 }
 
-/// Whether `issue_id` may be closed as a duplicate of `owner_id`, and what that
-/// records. The refusal is a sentence for the caller, naming issues by address.
 pub(crate) async fn check_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -87,8 +65,6 @@ pub(crate) async fn check_conn(
     }
 }
 
-/// Record `issue_id` as a duplicate of `owner_id`, inside the transaction that
-/// closes it and before the closing write reads the issue's status.
 pub(crate) async fn record_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -111,16 +87,12 @@ pub(crate) async fn record_conn(
     }
 }
 
-/// An issue's current duplicate facts, as issue addresses: the issue it is
-/// closed as a duplicate of, and the issues closed as duplicates of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Duplicates {
     pub duplicate_of: Option<String>,
     pub duplicates: Vec<String>,
 }
 
-/// The current duplicate facts of `issue_id`: only rows of a resolution that
-/// still stands, so a reopened duplicate is no longer one.
 pub async fn of_issue(db: &LocalDb, issue_id: &str) -> DbResult<Duplicates> {
     let issue_id = issue_id.to_string();
     db.read(move |conn| {
@@ -130,7 +102,6 @@ pub async fn of_issue(db: &LocalDb, issue_id: &str) -> DbResult<Duplicates> {
     .await
 }
 
-/// [`of_issue`] on a connection the caller already reads through.
 pub async fn of_issue_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult<Duplicates> {
     let duplicate_of = match current_owner(conn, issue_id).await? {
         Some(owner) => address(conn, &owner).await?,
@@ -159,8 +130,6 @@ pub async fn of_issue_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult
     })
 }
 
-/// The issue each of `issue_ids` is currently closed as a duplicate of, for
-/// those that are (a reopened duplicate is no longer one), by issue id.
 pub async fn owners_of(db: &LocalDb, issue_ids: &[String]) -> DbResult<HashMap<String, String>> {
     let mut owners = HashMap::new();
     for chunk in issue_ids.chunks(OWNERS_CHUNK) {
@@ -186,7 +155,6 @@ pub async fn owners_of(db: &LocalDb, issue_ids: &[String]) -> DbResult<HashMap<S
     Ok(owners)
 }
 
-/// `(project id, status, resolution generation, address)` of an issue.
 async fn issue_row(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -217,7 +185,6 @@ async fn address(conn: &TrackedConnection, issue_id: &str) -> DbResult<Option<St
         .map(|(_, _, _, address)| address))
 }
 
-/// The owner recorded for `issue_id`'s resolution at `generation`.
 async fn recorded_owner(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -232,13 +199,8 @@ async fn recorded_owner(
     .await
 }
 
-/// Longest chain of current duplicate closures followed before giving up.
 const MAX_CHAIN: usize = 64;
 
-/// Whether following current duplicate closures from `start` arrives at
-/// `target`: the issue whose closure points at `target`, when it does. A chain
-/// longer than [`MAX_CHAIN`] or one that loops without reaching `target` is
-/// read as not reaching it, since closing `target` cannot close that loop.
 async fn reaches(conn: &TrackedConnection, start: &str, target: &str) -> DbResult<Option<String>> {
     let mut at = start.to_string();
     for _ in 0..MAX_CHAIN {
@@ -252,7 +214,6 @@ async fn reaches(conn: &TrackedConnection, start: &str, target: &str) -> DbResul
     Ok(None)
 }
 
-/// The issue `issue_id` is currently closed as a duplicate of.
 async fn current_owner(conn: &TrackedConnection, issue_id: &str) -> DbResult<Option<String>> {
     cairn_core_base::storage::query_opt_text_conn(
         conn,

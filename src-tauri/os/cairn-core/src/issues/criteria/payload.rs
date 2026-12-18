@@ -1,12 +1,7 @@
-//! The `success` key of an issue create or patch, parsed and bounded. Nothing
-//! here reads the database: whether a metric exists, and what an edit does to
-//! a stored criterion, are the caller's.
-
 use cairn_db::storage::criteria::{Starts, MAX_WITHIN_SECONDS, MIN_WITHIN_SECONDS};
 use cairn_db::storage::metrics::{metric_name_refusal, AlertOp};
 use serde_json::{Map, Value};
 
-/// The payload key, and the spellings with only its meaning.
 pub const SUCCESS_KEY: &str = "success";
 pub const SUCCESS_ALIASES: &[&str] = &["criteria", "success_criteria"];
 
@@ -22,9 +17,6 @@ const CRITERION_KEYS: &[&str] = &[
 ];
 const CRITERION_ALIASES: &[(&str, &str)] = &[("op", "comparison")];
 
-/// One criterion as written. On a patch an existing criterion takes only the
-/// fields given; a new one needs `comparison`, `threshold` and `within`.
-/// `Some(None)` clears an optional field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CriterionInput {
     pub metric: String,
@@ -51,7 +43,6 @@ impl CriterionEdit {
     }
 }
 
-/// A parse and the spellings it mapped, each an `Adjusted:` entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedSuccess {
     pub value: Vec<CriterionEdit>,
@@ -59,8 +50,6 @@ pub struct ParsedSuccess {
     pub adjusted: Vec<String>,
 }
 
-/// Take the `success` value out of an issue payload, under its own key or a
-/// spelling with only its meaning. `None` when the payload names none.
 pub fn take_success(payload: &Map<String, Value>) -> Result<Option<ParsedSuccess>, String> {
     let mut found: Vec<&str> = std::iter::once(SUCCESS_KEY)
         .chain(SUCCESS_ALIASES.iter().copied())
@@ -81,7 +70,6 @@ pub fn take_success(payload: &Map<String, Value>) -> Result<Option<ParsedSuccess
     Ok(Some(parsed))
 }
 
-/// Separate prose acceptance text from executable criteria.
 pub fn parse_success(value: &Value) -> Result<ParsedSuccess, String> {
     let mut adjusted = Vec::new();
     let entries: Vec<&Value> = match value {
@@ -258,7 +246,6 @@ fn parse_criterion(
     }))
 }
 
-/// `within` as whole seconds, between an hour and 180 days.
 pub fn parse_within(raw: &str) -> Result<i64, String> {
     let ms = cairn_core_base::duration::parse_duration_ms(raw.trim()).map_err(|error| {
         format!("within \"{raw}\" is not a duration: {error}; write e.g. \"14d\" or \"36h\"")
@@ -272,7 +259,6 @@ pub fn parse_within(raw: &str) -> Result<i64, String> {
     Ok(seconds)
 }
 
-/// A window as a person writes it: `14d`, `36h`, `90m`.
 pub fn describe_within(seconds: i64) -> String {
     match seconds {
         s if s % 86_400 == 0 => format!("{}d", s / 86_400),

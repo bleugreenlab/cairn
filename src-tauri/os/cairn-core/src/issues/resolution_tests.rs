@@ -1,9 +1,3 @@
-//! An issue whose reporter fanned out to many delegated tasks, every one of
-//! them finished but still holding an open session, a live run and a warm
-//! provider process: the shape cairn/9026 resolved with. The processes are
-//! real children (`sleep`), because a resolution signals and waits on them; a
-//! mock pid would have it signal an unrelated process.
-
 use crate::agent_process::process::RunHandle;
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core_base::db::DbState;
@@ -14,7 +8,6 @@ use std::io::{BufRead, Write};
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex};
 
-/// A real child process, signalled and reaped by pid as a provider's is.
 struct Spawned(Child);
 
 impl ChildProcess for Spawned {
@@ -33,8 +26,7 @@ impl ChildProcess for Spawned {
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         self.0.try_wait()
     }
-    /// The whole group, as a provider's child is killed, so a shell's
-    /// `sleep` does not outlive it.
+    // WHY: Signal the whole group so a shell's sleep child cannot outlive it.
     fn kill(&mut self) -> std::io::Result<()> {
         nix::sys::signal::killpg(
             nix::unistd::Pid::from_raw(self.0.id() as i32),
@@ -44,20 +36,14 @@ impl ChildProcess for Spawned {
     }
 }
 
-/// How the fixture's children answer SIGTERM.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OnTerm {
     Exit,
-    /// The child ignores SIGTERM, so each end waits out its whole grace
-    /// before the SIGKILL.
     Ignore,
 }
 
-/// The fixture's processes, killed by pid when it drops so that a failed test
-/// leaves no `sleep` behind.
 pub(crate) struct FanOut {
     pub orch: Orchestrator,
-    /// The reporter's run first, then each task's.
     pub runs: Vec<String>,
     pids: Vec<u32>,
 }
@@ -96,7 +82,6 @@ fn spawn_child(on_term: OnTerm) -> Child {
         .expect("spawn a fixture child")
 }
 
-/// Register `run`'s process on `orch`: warm and idle, or busy in `turn`.
 pub(crate) fn register(
     orch: &Orchestrator,
     run: &str,
@@ -129,7 +114,6 @@ pub(crate) fn register(
     pid
 }
 
-/// The base rows: one project with one active issue, `issue-1`.
 pub(crate) const BASE_SQL: &str = "
     INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
     INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -137,7 +121,6 @@ pub(crate) const BASE_SQL: &str = "
     INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
      VALUES('issue-1', 'p-1', 1, 'Issue', 'active', 'idle', 'none', 1, 1);";
 
-/// The rows of one job with an open session and a live run on it.
 pub(crate) fn job_sql(job: &str, parent: Option<&str>, status: &str, created_at: i64) -> String {
     let (issue, parent) = match parent {
         Some(parent) => ("NULL".to_string(), format!("'{parent}'")),
@@ -167,9 +150,6 @@ pub(crate) async fn orchestrator_over(name: &str, sql: &str) -> Orchestrator {
     .build()
 }
 
-/// A complete reporter on `issue-1` with `tasks` complete delegated tasks
-/// beneath it, each holding an open session, a live run and a warm process.
-/// Run ids carry `prefix`, so tests running at once never share one.
 pub(crate) async fn finished_fan_out(prefix: &str, tasks: usize, on_term: OnTerm) -> FanOut {
     let reporter = format!("{prefix}-reporter");
     let mut sql = format!("{BASE_SQL}\n{}", job_sql(&reporter, None, "complete", 1));
@@ -198,7 +178,6 @@ pub(crate) async fn finished_fan_out(prefix: &str, tasks: usize, on_term: OnTerm
 }
 
 impl FanOut {
-    /// A fixture over processes the caller registered itself.
     pub(crate) fn new(orch: Orchestrator, runs: Vec<String>, pids: Vec<u32>) -> Self {
         Self { orch, runs, pids }
     }
@@ -211,9 +190,6 @@ impl FanOut {
     }
 }
 
-/// The `issue_resolution_settled` detail recorded for `issue_id`, waiting at
-/// most `within` for the settlement to finish: from the runner-event sink's
-/// buffer while it has no journal, else from the journal's rows once flushed.
 pub(crate) async fn settled_event(
     orch: &Orchestrator,
     issue_id: &str,
@@ -254,7 +230,6 @@ pub(crate) async fn settled_event(
     }
 }
 
-/// How many `issue_resolution_settled` events `issue_id` has recorded.
 pub(crate) async fn settled_events(orch: &Orchestrator, issue_id: &str) -> usize {
     let events = orch.fleet.runner_events();
     if events.journal_state().attached {
@@ -282,7 +257,6 @@ pub(crate) async fn settled_events(orch: &Orchestrator, issue_id: &str) -> usize
         .count()
 }
 
-/// `issue-1`'s `resolution_cleanups` entry: (resources, tail, teardown) marks.
 pub(crate) async fn owed_marks(orch: &Orchestrator) -> Option<(bool, bool, bool)> {
     crate::execution::resolution_cleanups::issue_entry(&orch.db.local, "issue-1")
         .await
@@ -296,7 +270,6 @@ pub(crate) async fn owed_marks(orch: &Orchestrator) -> Option<(bool, bool, bool)
         })
 }
 
-/// Poll until `issue-1` reads `status`, at most `within`.
 pub(crate) async fn wait_for_issue_status(
     orch: &Orchestrator,
     status: &str,
@@ -320,8 +293,6 @@ pub(crate) async fn wait_for_issue_status(
     }
 }
 
-/// One finished job on `issue-1` whose run has exited: an issue whose
-/// resolution leaves nothing owed but its teardown.
 async fn settled_issue(name: &str) -> Orchestrator {
     let sql = format!(
         "{BASE_SQL}\n{}\nUPDATE runs SET status = 'exited' WHERE id = 'r-{name}-job';",
@@ -360,10 +331,6 @@ impl cairn_core_base::services::EventEmitter for SharedEmitter {
     }
 }
 
-/// A resolution of an issue that already reads it, and whose first
-/// resolution owes nothing, runs no cascade: no settlement event, no issue
-/// notification, no teardown. Each repeat arrives through a door that calls
-/// the cascade: the status patch and the terminal resolution itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repeat_resolution_of_a_settled_issue_runs_no_cascade() {
     let db = cairn_core_base::storage::migrated_test_db("repeat-settled.db").await;
@@ -434,8 +401,6 @@ async fn a_repeat_resolution_of_a_settled_issue_runs_no_cascade() {
     assert_eq!(owed_marks(&orch).await, None, "a repeat enrols nothing");
 }
 
-/// A repeat of a resolution whose post-row process end failed stops that
-/// process and settles its resources, and records no second settlement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repeat_resolution_with_owed_cleanup_settles_only_that() {
     let fan_out = finished_fan_out("repeat-owed", 1, OnTerm::Exit).await;
@@ -455,7 +420,6 @@ async fn a_repeat_resolution_with_owed_cleanup_settles_only_that() {
     assert!(first.has_pending(), "{first}");
     assert_eq!(owed_marks(&orch).await, Some((false, true, false)));
     assert_eq!(fan_out.registered(), 2);
-    // While the processes still cannot end, a repeat says so.
     let stuck = crate::issues::status::resolve_terminal(
         &orch,
         &db,
@@ -490,16 +454,10 @@ async fn a_repeat_resolution_with_owed_cleanup_settles_only_that() {
         1,
         "the repeat records no settlement of its own"
     );
-    // The resolution's own teardown is still owed: nothing here spawned it,
-    // and the reconcile pass leaves it to its resolver for a while yet.
     crate::execution::teardown::reconcile_resolved_resources(&orch).await;
     assert_eq!(owed_marks(&orch).await, Some((true, true, false)));
 }
 
-/// A restart that cuts a resolution short right after its row leaves the
-/// entry owing its tail. A fresh orchestrator's reconcile pass finishes the
-/// tail, then the teardown nobody is left to run, and the entry clears; the
-/// next pass has nothing to do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tail_cut_short_by_a_restart_is_finished_by_the_reconcile_pass() {
     let orch = settled_issue("tail-cut").await;
@@ -565,9 +523,6 @@ async fn a_tail_cut_short_by_a_restart_is_finished_by_the_reconcile_pass() {
     assert_eq!(second.statements, 1, "nothing is left for the next pass");
 }
 
-/// A recovery whose tail cannot settle one of its parts (here the compile
-/// holds: the issue's main incidents cannot be read) leaves the tail owed and
-/// runs no teardown; the next pass, with the fault gone, settles both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tail_step_that_fails_leaves_the_tail_and_teardown_owed() {
     let orch = settled_issue("tail-fault").await;
@@ -613,9 +568,6 @@ async fn a_tail_step_that_fails_leaves_the_tail_and_teardown_owed() {
     );
 }
 
-/// The compile-hold recheck a tail waits on reports a hold census it could
-/// not read, rather than returning as if it had rechecked, so the tail that
-/// joins it stays owed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_compile_hold_recheck_that_cannot_read_its_holds_says_so() {
     let orch = settled_issue("recheck-fault").await;
@@ -637,8 +589,6 @@ async fn a_compile_hold_recheck_that_cannot_read_its_holds_says_so() {
     );
 }
 
-/// A canonical execution of `issue-1` that finished with a confirmed report,
-/// whose intent to resolve the issue done was recorded at 100 s.
 const REPORT_INTENT_SQL: &str = "
     INSERT INTO executions(id, recipe_id, project_id, issue_id, status, lifecycle, seq, started_at,
                            report_resolution_artifact_id, report_resolution_via, report_resolution_at)
@@ -656,14 +606,8 @@ async fn intent(orch: &Orchestrator) -> Option<String> {
         .unwrap()
 }
 
-/// Every sweep of an execution drains it. Drains that arrive while its
-/// resolution settles return at once rather than queue behind it, so the
-/// resolution settles once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drains_queued_during_a_resolution_do_not_resettle_it() {
-    // A job still in a turn: its process ends before the row, so the
-    // resolution holds its guard while the issue reads unresolved and the
-    // intent is still recorded, which is when a drain would queue.
     let job = "drain-queue";
     let sql = format!(
         "{BASE_SQL}\n{}\n
@@ -710,9 +654,6 @@ async fn drains_queued_during_a_resolution_do_not_resettle_it() {
     );
 }
 
-/// A drain that finds the resolution guard held keeps the intent, and the
-/// gate sweep's drain of every recorded intent resolves it once the guard is
-/// free, as asked for at the confirmation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_that_yields_resolves_on_a_later_pass() {
     let orch = settled_issue("drain-yields").await;
@@ -738,11 +679,6 @@ async fn a_drain_that_yields_resolves_on_a_later_pass() {
     assert_eq!(settled["requested_at_ms"], 100_000);
 }
 
-/// The time a resolution of 150 finished tasks takes to its row and to the
-/// end of its settlement, on an idle test database, and what its resource
-/// settlement spent where, with and without 20 running batches of other
-/// owners. Run explicitly:
-/// `bench_resolution_of_150_finished_jobs -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement, not a check"]
 async fn bench_resolution_of_150_finished_jobs() {

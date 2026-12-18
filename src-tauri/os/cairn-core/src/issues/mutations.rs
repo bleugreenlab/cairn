@@ -1,5 +1,3 @@
-//! Issue-related MCP handlers.
-//!
 use crate::orchestrator::Orchestrator;
 use cairn_db::turso::params;
 
@@ -10,50 +8,26 @@ use cairn_core_base::labels::attach;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_core_base::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
 
-// ============================================================================
-// Handlers
-// ============================================================================
-
-/// Optional create+start request parsed from the issue-create payload's
-/// `execution` key (`true`, or the keys an executions-collection append
-/// takes). With no `recipe`, Cairn chooses one
-/// (`execution::recipe_resolution`).
 #[derive(Debug, Default, Clone)]
 pub struct CreateExecutionSpec {
     pub principal: Option<crate::execution::gates::cancellation::Actor>,
     pub recipe: Option<String>,
     pub branch_target: Option<crate::models::BranchTarget>,
     pub continuity: Option<crate::models::Continuity>,
-    /// Who files it, for the resolution record.
     pub creator: crate::execution::recipe_resolution::ResolutionCreator,
-    /// `overrides` exactly as written, for the resolution record.
     pub overrides_filed: Option<serde_json::Value>,
-    /// Ad-hoc adjustments to the recipe this launch freezes — the same grammar
-    /// the executions-collection append takes, so "create a child and skip its
-    /// review" is one call rather than a create, a start, and a patch that
-    /// arrives after the jobs are already minted.
     pub overrides: Option<crate::models::LaunchDeltas>,
-    /// `after:` gates: when non-empty the execution is filed HELD, starting only
-    /// once every gate is satisfied. "Create the issue and a held execution on
-    /// it" in one call.
     pub after: Vec<crate::routes::TriggerClause>,
-    /// `contribution`: the upstream PR the execution stewards. Checked on
-    /// GitHub before the issue exists, so a refusal files nothing.
     pub contribution: Option<crate::upstream_contributions::filing::ContributionFiling>,
-    /// `cutFrom` sources are resolved before filing, so a refusal leaves no issue.
     pub cut: Option<Vec<crate::upstream_contributions::cut::CutSourceRef>>,
 }
 
-/// Minimal project context for external tools (no active run required)
 #[derive(Debug)]
 struct ProjectContext {
     project_id: String,
     project_key: String,
 }
 
-/// Persist a new issue and emit the standard side effects (embed, sync,
-/// db-change), returning the created row so callers can chain follow-on work
-/// (e.g. starting an execution) without re-querying.
 #[allow(clippy::too_many_arguments)]
 async fn insert_issue_with_context(
     orch: &Orchestrator,
@@ -70,10 +44,6 @@ async fn insert_issue_with_context(
 ) -> Result<Issue, String> {
     let services = &orch.services;
     let embed_text = crate::embeddings::resources::issue_embed_text(&title, description.as_deref());
-    // The issue row is written to the database that owns the project (the team
-    // replica for a team project, the private DB for a local one), resolved by
-    // the caller via `for_project` so the row lands in the same DB it is read
-    // back from (CAIRN-2181).
     let (parent_job_id, inferred_parent_thread_id) = match caller_run_id.as_deref() {
         Some(run_id) => {
             let execution_db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
@@ -121,10 +91,6 @@ async fn insert_issue_with_context(
     .await
     .map_err(|e| format!("Failed to create issue: {e}"))?;
 
-    // No subscription row is minted here. `create_issue_row` records WHICH node
-    // filed the child (`issues.parent_job_id`); who that child's facts reach is
-    // resolved live on every wake, from that record plus the current parent edge
-    // (`wakes::coordinating_job_for_child`).
     let issue_uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
     orch.enqueue_resource_embed(&issue_uri, embed_text);
 
@@ -148,8 +114,6 @@ async fn insert_issue_with_context(
     Ok(issue)
 }
 
-/// Announce labels an issue write minted on the fly so the workspace
-/// vocabulary in the UI picks them up, not just the issue's own chips.
 fn emit_labels_created(orch: &Orchestrator, created: &[Label]) {
     if created.is_empty() {
         return;
@@ -162,18 +126,12 @@ fn emit_labels_created(orch: &Orchestrator, created: &[Label]) {
     }
 }
 
-/// Outcome of creating an issue through the resource-mutation path: the
-/// human-readable summary plus the structured identifiers UI renderers need to
-/// resolve the created issue (drag target, live-node lookup) without parsing
-/// the summary string.
 pub struct CreatedIssueOutcome {
     pub summary: String,
     pub issue_id: String,
     pub project_key: String,
     pub number: i32,
     pub uri: String,
-    /// The started execution's record (`StartedExecution::record`), when the
-    /// create started one.
     pub execution: Option<serde_json::Value>,
     pub attached: Vec<AttachedBucket>,
 }
@@ -351,8 +309,6 @@ pub async fn create_issue_in_project_with(
     let mut attached = Vec::new();
     let mut delegations = Vec::new();
     if let Some(buckets) = buckets.as_ref().filter(|buckets| !buckets.items.is_empty()) {
-        // WHY: grants live in the private database; an issue row in a team replica
-        // cannot commit with them.
         if !std::sync::Arc::ptr_eq(&owning_db, &orch.db.local) {
             return Err(
                 "Refused; nothing was filed: bucket attachments are attached only to issues of a project this install holds itself, not a team project's."
@@ -399,8 +355,6 @@ pub async fn create_issue_in_project_with(
             delegations.push(prepared.delegation);
         }
     }
-    // The recipe is resolved before the issue exists, so a refusal (a path for
-    // a recipe id, no default to choose with) leaves no orphan issue behind.
     let resolution = match &execution {
         Some(spec) => Some(
             resolve_create_recipe(
@@ -416,8 +370,6 @@ pub async fn create_issue_in_project_with(
         ),
         None => None,
     };
-    // A stewarded PR is checked, on GitHub and against the recipe, before the
-    // issue exists: every refusal says nothing was filed, and must be true.
     let contribution = match (&execution, &resolution) {
         (Some(spec), Some(resolution)) => match &spec.contribution {
             Some(named) => {
@@ -466,7 +418,6 @@ pub async fn create_issue_in_project_with(
         },
         _ => None,
     };
-    // Check the actual launch graph with overrides before the issue exists.
     if let (Some(spec), Some(resolution)) = (&execution, &resolution) {
         let upstream = match (&contribution, &cut) {
             (Some(_), _) => Some(crate::upstream_contributions::UpstreamKind::Steward),
@@ -500,8 +451,6 @@ pub async fn create_issue_in_project_with(
         delegations,
     )
     .await?;
-    // The filer wrote the title moments ago, so the reply names the issue by
-    // its address alone.
     let label = format!("{}/{}", ctx.project_key, issue.number);
     let issue_id = issue.id.clone();
     let uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
@@ -521,9 +470,6 @@ pub async fn create_issue_in_project_with(
         .collect();
 
     let (summary, started) = match execution.zip(resolution) {
-        // Filing without work is legitimate, but the result has to say so: a
-        // bare "Filed" reads the same as a started child to a caller who
-        // believes it sent `execution`, and the child then sits idle unnoticed.
         None => (
             format!(
                 "Filed {label} with no execution; append {{recipe}} to {executions_uri} to start \
@@ -531,12 +477,6 @@ pub async fn create_issue_in_project_with(
             ),
             None,
         ),
-        // Create+start is "create then start", not one transaction: the issue is
-        // already durable here. Reuse the executions-collection start path so the
-        // reply, the resolution record, the `initiated_via="external"` stamp,
-        // and the watcher wake are identical. If the start fails (a recipe
-        // that does not load), surface an error that names the created issue
-        // so the caller can retry the start instead of silently dropping it.
         Some((spec, resolution)) => {
             let filing = crate::execution::filing::ExecutionFiling {
                 principal: spec.principal,
@@ -544,8 +484,6 @@ pub async fn create_issue_in_project_with(
                 creator: spec.creator,
                 overrides_filed: spec.overrides_filed,
             };
-            // The issue was created by this same call, so nothing owns its
-            // attempt yet.
             let intent = crate::execution::recipe::LaunchIntent::NewAttempt;
             let started = match contribution {
                 Some((filer, checked)) => {
@@ -616,8 +554,6 @@ pub async fn create_issue_in_project_with(
     })
 }
 
-/// The recipe an issue create's `execution` starts, from the facts the create
-/// payload carries: the issue does not exist yet.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_create_recipe(
     orch: &Orchestrator,
@@ -638,7 +574,6 @@ async fn resolve_create_recipe(
         .await
 }
 
-/// What an issue create's `execution` would resolve to, for a dry run.
 pub async fn preview_create_recipe(
     orch: &Orchestrator,
     project_key: &str,
@@ -729,25 +664,6 @@ async fn lookup_project_context(
     }
 }
 
-/// The node a run acts for: the run's job, walked up `jobs.parent_job_id` past
-/// **delegated task** jobs only. Returns `None` when the run has no job.
-///
-/// `parent_job_id` carries two different relationships, and only one of them is
-/// a change of owner. A delegated sub-task hangs off the node that spawned it
-/// and is ephemeral — it runs once, returns its result, and is never resumed —
-/// so a child issue it files belongs to the node it acted for, not to itself
-/// (CAIRN-1302). A `branchMode: inherit` agent node carries the same edge for an
-/// entirely different reason: to share its upstream's branch and worktree. It is
-/// a first-class node of the recipe with its own session and lifecycle, so a
-/// child IT files belongs to IT — walking past it would hand a live coordinator's
-/// children to the planner upstream of it, which is the CAIRN-3712 failure again.
-///
-/// The execution snapshot draws exactly this distinction already:
-/// `delegated_packets[].materialized_node_ids` records which node ids a
-/// delegation created. Anything not named there is an authored recipe node.
-/// When the answer cannot be established — no snapshot, no recipe node id, an
-/// unparseable snapshot — the walk continues, preserving the older behavior for
-/// rows that predate the distinction.
 async fn owning_node_job_for_run(
     conn: &cairn_db::storage::TrackedConnection,
     run_id: &str,
@@ -765,8 +681,6 @@ async fn owning_node_job_for_run(
         return Ok(None);
     };
 
-    // Bounded by tree depth; the guard defends against a cycle in malformed data
-    // rather than ever being hit in practice.
     for _ in 0..64 {
         let mut prows = conn
             .query(
@@ -794,9 +708,6 @@ async fn owning_node_job_for_run(
     Ok(Some(job_id))
 }
 
-/// Whether `recipe_node_id` was materialized by a delegation in `execution_id`'s
-/// snapshot, rather than authored as a node of the recipe. `true` when it cannot
-/// be decided, so an undecidable job is walked past exactly as it always was.
 async fn is_delegated_task_node(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: Option<&str>,
@@ -822,24 +733,6 @@ async fn is_delegated_task_node(
     }
 }
 
-/// The thread a run acts for, when it acts for one.
-///
-/// Starts from the run's owning node ([`owning_node_job_for_run`]), so a
-/// sub-agent a thread session delegated resolves to the thread it was acting
-/// for, while an authored node keeps its own identity. `jobs.thread_id` is the
-/// single durable record of that ownership (`threads::job_owner`); the
-/// transport-level `McpCallbackRequest.thread_id` is a backend session
-/// identifier and names no Cairn thread.
-///
-/// Scoped to `project_id` because the answer becomes a parent edge, and a
-/// cross-project parent is refused everywhere else it can be asked for
-/// (`resolve_parent_edge`) — a thread agent filing into another project's
-/// issues gets no inferred parent rather than an edge that routes attention out
-/// of the project owning the work.
-///
-/// Fail-soft like the `parent_job_id` lookup beside it: a run whose job rows
-/// live in another database (an agent filing into a team replica, CAIRN-2181)
-/// resolves to `None`, leaving the issue unparented rather than failing.
 async fn owning_thread_for_run(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -864,7 +757,6 @@ async fn owning_thread_for_run(
     }
 }
 
-/// Validate and canonicalize an issue or thread parent URI before insertion.
 pub fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.starts_with("cairn:~") {
@@ -886,7 +778,6 @@ pub fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
     }
 }
 
-/// Append a section without duplicating an identical trailing section.
 pub fn append_description_section(description: &str, section: &str) -> Option<String> {
     if description == section
         || description
@@ -910,27 +801,12 @@ pub struct IssuePatchFields {
     pub description: Option<String>,
     pub labels: Option<Vec<String>>,
     pub description_section: Option<String>,
-    /// Resolution to apply via [`crate::issues::status::update_status`]. Only
-    /// `merged`/`closed` are accepted at the URI layer; callers validate before
-    /// setting this. `None` leaves the resolution untouched.
     pub status: Option<String>,
-    /// Close as a duplicate of this issue number of the same project, recorded
-    /// with the closure ([`crate::issues::duplicates`]). Callers set `status`
-    /// to `closed` with it.
     pub duplicate_of: Option<i32>,
-    /// Re-parenting. `None` leaves parent untouched; `Some(None)` orphans the
-    /// issue (clears both parent columns); `Some(Some(uri))` adopts under the
-    /// given canonical issue or thread URI. The URI is resolved to the edge it
-    /// names, validated same-project, and — for an issue parent — checked for
-    /// parent-chain cycles inside the update transaction.
     pub parent: Option<Option<String>>,
-    /// An in-place `{old_string, new_string}` edit of the title or description.
-    /// It is applied inside the update transaction to the text as stored, and
-    /// then written exactly as a whole-field value for that field would be.
     pub text_edit: Option<IssueTextEdit>,
 }
 
-/// The issue text an in-place edit applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueTextField {
     Title,
@@ -938,7 +814,6 @@ pub enum IssueTextField {
 }
 
 impl IssueTextField {
-    /// The payload key that sets this field whole.
     pub fn key(self) -> &'static str {
         match self {
             Self::Title => "title",
@@ -947,28 +822,17 @@ impl IssueTextField {
     }
 }
 
-/// An owned [`TextReplacement`] aimed at the issue's text, so it can travel
-/// into the update transaction.
 #[derive(Debug, Clone)]
 pub struct IssueTextEdit {
-    /// The field the caller named. `None` edits the description when it
-    /// contains old_string, and otherwise the one other field that does
-    /// ([`TextReplacement::apply_where_found`]).
     pub field: Option<IssueTextField>,
     pub old: String,
     pub new: String,
     pub replace_all: bool,
 }
 
-/// An in-place edit applied to the issue's text as it stands.
 #[derive(Debug)]
 pub struct IssueTextEdited {
-    /// Each edited field with its whole new text. One field in practice: the
-    /// description is the default and takes any edit it contains, leaving the
-    /// title as the only other candidate.
     pub edits: Vec<(IssueTextField, String)>,
-    /// Present when the field was found by searching rather than named or
-    /// defaulted, so the reply can say where the edit went.
     pub adjustment: Option<cairn_common::adjustment::Adjustment>,
 }
 
@@ -979,7 +843,6 @@ impl IssueTextEdited {
 }
 
 impl IssueTextEdit {
-    /// Apply the edit to the issue's current title and description.
     pub(crate) fn apply_to(
         &self,
         title: &str,
@@ -1028,9 +891,6 @@ impl IssueTextEdit {
     }
 }
 
-/// Validate an in-place edit against the issue as it stands, without writing:
-/// the preview of an `{old_string, new_string}` patch refuses what applying it
-/// would.
 pub async fn check_issue_text_edit(
     orch: &Orchestrator,
     project_key: &str,
@@ -1057,7 +917,6 @@ enum IssueRowUpdate {
         section_appended: bool,
     },
     NotFound,
-    /// The in-place text edit did not apply; nothing was written.
     Refused(String),
 }
 
@@ -1141,16 +1000,10 @@ async fn update_issue_row(
 
             let reparenting = parent.is_some();
             if reparenting {
-                // A reparent moves a child between threads' focus counts, which
-                // may free a held start.
                 crate::execution::gates::sweep::notify_gate_evidence_changed();
             }
             match parent {
-                // Parent left untouched.
                 None => {}
-                // Orphan: clear the parent edge, whichever kind it was. With no
-                // parent there is no coordinator to derive, so the child's
-                // attention stops routing anywhere but its own watchers.
                 Some(None) => {
                     conn.execute(
                         "UPDATE issues
@@ -1160,10 +1013,6 @@ async fn update_issue_row(
                     )
                     .await?;
                 }
-                // Adoption re-points the child's attention by itself: the
-                // recipient is whoever drives the parent when a child fact next
-                // occurs, so there is nothing to record here. The two columns
-                // are one edge, so each branch sets its own and clears the other.
                 Some(Some(parent_uri)) => {
                     match crate::issues::crud::resolve_parent_edge(conn, &project_id, &parent_uri)
                         .await?
@@ -1185,11 +1034,6 @@ async fn update_issue_row(
                             )
                             .await?;
                         }
-                        // A thread confers no branch and cannot close a cycle in
-                        // the issue parent chain, so neither check applies; the
-                        // stale `parent_job_id` of a previous issue parent stays
-                        // inert, since routing only consults it alongside a
-                        // parent issue it belongs to.
                         crate::issues::crud::ParentEdge::Thread(thread_id) => {
                             conn.execute(
                                 "UPDATE issues
@@ -1202,8 +1046,6 @@ async fn update_issue_row(
                     }
                 }
             }
-            // A grant a thread delegated holds only while the thread parents
-            // the issue; a move away ends it for the issue and its subtree.
             if reparenting {
                 crate::authorization::buckets::lapse_reparented_conn(
                     conn,
@@ -1245,14 +1087,7 @@ pub async fn update_issue_by_project_number(
         return Err("No fields to update".to_string());
     }
 
-    // Resolve the owning DB by key (CAIRN-2181): a team project's issue row lives
-    // in its team replica, so the field/parent/dependency/label writes must
-    // target the same DB the row is read from. Without a key, authenticated run
-    // identity selects the owning replica; ambient callers must supply project context.
     let (owning_db, ctx) = if project_key.is_empty() {
-        // A team run's run/job rows live in its replica (CAIRN-2182): route the
-        // run-id context lookup to the owning DB so it doesn't error `No run
-        // found` against the private DB. An ambient request stays on the private DB.
         let lookup_db = match request.run_id.as_deref() {
             Some(run_id) => cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
                 .await
@@ -1274,8 +1109,6 @@ pub async fn update_issue_by_project_number(
     let labels_changed = patch.labels.is_some();
     let status = patch.status.clone();
 
-    // The owner a duplicate closure names, as an issue id, resolved before
-    // anything is written so a missing owner refuses the whole patch.
     let duplicate_of = match patch.duplicate_of {
         Some(owner_num) => Some(
             crate::issues::relations::issue_id_for_project_number(
@@ -1295,11 +1128,6 @@ pub async fn update_issue_by_project_number(
         None => None,
     };
 
-    // A resolution is checked before any field of this write is applied. The
-    // resolution itself is applied last (see below), so checking it there too
-    // would let a refused `{title, status}` patch rename the issue and then
-    // report that it changed nothing — and a caller retrying "the same write"
-    // would repeat the rename.
     if let Some(status) = status.as_deref() {
         let issue_id = crate::issues::relations::issue_id_for_project_number(
             &owning_db,
@@ -1336,7 +1164,6 @@ pub async fn update_issue_by_project_number(
             IssueRowUpdate::Refused(refusal) => return Err(refusal),
         };
 
-    // Both prose fields contribute to the shared issue vector.
     let issue_uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
     let description_changed = description_set
         || section_appended
@@ -1371,9 +1198,6 @@ pub async fn update_issue_by_project_number(
         }
     }
 
-    // Apply a resolution change last so update_status's own sync/emit carries the
-    // final issue state; the field sync above would otherwise overwrite it with a
-    // stale (pre-resolution) snapshot.
     let update = match (status.as_deref(), duplicate_of.as_deref()) {
         (Some(_), Some(owner_id)) => crate::issues::status::close_as_duplicate(
             orch,
@@ -1417,13 +1241,6 @@ pub async fn update_issue_by_project_number(
     Ok(reply)
 }
 
-/// Hang issue `number` of `project_key` from thread `thread_id` when it has no
-/// parent of either kind, through the one conditional write
-/// ([`crate::issues::crud::adopt_unparented_into_thread_conn`]): an existing
-/// parent, including one assigned a moment ago, stands. A changed edge is
-/// announced the way an explicit reparent is, since it moves the issue into
-/// that thread's focus count and re-points its attention; an unchanged one
-/// announces nothing.
 pub async fn adopt_unparented_issue_into_thread(
     orch: &Orchestrator,
     project_key: &str,
@@ -1486,8 +1303,6 @@ mod tests {
         cairn_core_base::storage::migrated_test_db("issues-handler.db").await
     }
 
-    /// Seed a project, a coordinator (recipe-root) job, a delegated sub-task
-    /// job under it, and a run on each.
     async fn seed_jobs(db: &LocalDb) {
         db.execute_script(
             "
@@ -1540,12 +1355,6 @@ mod tests {
         }
     }
 
-    /// Adopting and orphaning an issue moves its attention with the parent edge
-    /// alone — no subscription row is minted, reconciled, or left behind.
-    ///
-    /// Adoption is not creation, so nothing records `coord` as the child's
-    /// spawner; it receives the child by being the node currently driving the
-    /// parent, which is what the `started_at` stamp makes it.
     #[tokio::test]
     async fn parent_patch_repoints_child_attention_without_minting_rows() {
         let db = migrated_db().await;
@@ -1591,8 +1400,6 @@ mod tests {
         .await
         .unwrap();
 
-        // The adopting coordinator watches the child immediately, with nothing
-        // persisted on its behalf.
         assert_eq!(
             crate::orchestrator::wakes::issue_watchers(&orch.db.local, "cairn://p/proj/2")
                 .await
@@ -1626,8 +1433,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Orphaned: the derived watch is gone with the parent edge, and the
-        // manual watcher is untouched.
         assert_eq!(
             crate::orchestrator::wakes::issue_watchers(&orch.db.local, "cairn://p/proj/2")
                 .await
@@ -1637,7 +1442,6 @@ mod tests {
         );
     }
 
-    /// The node a child issue was filed by, as recorded at creation.
     async fn spawning_node(db: &LocalDb, issue_id: &str) -> Option<String> {
         let issue_id = issue_id.to_string();
         db.read(|conn| {
@@ -1659,8 +1463,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A minimal execution snapshot whose one delegation materialized
-    /// `delegated-node`. Every other node id in this execution is authored.
     fn snapshot_with_delegated_node() -> String {
         serde_json::json!({
             "recipe": {"id":"r","name":"R","description":null,"trigger":"manual","nodes":[],"edges":[]},
@@ -1685,10 +1487,6 @@ mod tests {
         .to_string()
     }
 
-    /// A `plan>coordinator` execution whose Coordinator is wired
-    /// `branchMode: inherit`, so it carries `parent_job_id` pointing at the
-    /// Planner exactly as a delegated sub-task would — plus a real delegated task
-    /// under the Coordinator, so both meanings of that edge are present at once.
     async fn seed_inherit_mode_graph(db: &LocalDb) {
         let snapshot = snapshot_with_delegated_node();
         db.execute_script(
@@ -1734,10 +1532,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A coordinator wired `branchMode: inherit` owns the children it files. That
-    /// node carries `parent_job_id` to share its upstream's branch, not because
-    /// anything delegated it; treating the edge as delegation would stamp the
-    /// Planner and reproduce CAIRN-3712 on a graph shape recipes can express.
     #[tokio::test]
     async fn an_inherit_mode_node_owns_the_child_it_files() {
         let db = migrated_db().await;
@@ -1771,9 +1565,6 @@ mod tests {
         );
     }
 
-    /// The same graph from the other side: a delegated task under that
-    /// inherit-mode coordinator is walked past, and the walk stops at the
-    /// coordinator rather than continuing up its branch-inheritance edge.
     #[tokio::test]
     async fn a_delegated_task_files_for_its_node_and_no_further() {
         let db = migrated_db().await;
@@ -1806,11 +1597,6 @@ mod tests {
         );
     }
 
-    /// A child issue filed by an agent records the node that filed it — walking a
-    /// delegated sub-task up to the node it is working for, since the sub-task
-    /// acts on that node's behalf and the child's attention belongs there. This
-    /// fixture carries no execution snapshot, so it also pins the undecidable
-    /// case: with nothing to distinguish the edge, the walk continues.
     #[tokio::test]
     async fn creating_a_child_records_the_node_that_filed_it() {
         let db = migrated_db().await;
@@ -1854,9 +1640,6 @@ mod tests {
         );
     }
 
-    /// Nothing is recorded without both halves of the fact: a human create has no
-    /// filing node, and an unparented issue has no parent whose attention it
-    /// could belong to. Both leave the routing to the live derivation.
     #[tokio::test]
     async fn a_create_with_no_run_or_no_parent_records_no_spawner() {
         let db = migrated_db().await;

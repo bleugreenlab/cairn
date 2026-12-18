@@ -1,22 +1,3 @@
-//! The filing receipt: the earlier issues most likely to be the same work,
-//! named in the reply to a filing.
-//!
-//! A filing is answered with at most [`MAX_SHOWN`] issues of its own project
-//! that a lexical search of the filing's own words finds and that clear
-//! [`GATE`], each with its number, title, state and address. The search is the
-//! ranked read's text lane ([`crate::search::resource::issue_matches`]); the
-//! gate reads only what that lane already measures (which query words each
-//! issue holds, and how many documents hold each word), so there is no second
-//! matcher. The gate and the query form were chosen against
-//! `bench/search-ranking/filing-cases.json` (`docs/search.md`, "The filing
-//! receipt").
-//!
-//! The receipt is advisory. It runs after the issue is filed and any requested
-//! start has been dispatched, it never holds or refuses either, and it gives up
-//! at [`DEADLINE`]: a lookup that fails or runs out of time says the candidates
-//! were not looked up, and one that finds nothing clearing the gate says
-//! nothing at all.
-
 use crate::search::resource::{IssueMatch, IssueMatches};
 
 #[cfg(test)]
@@ -25,41 +6,25 @@ mod live;
 
 pub use live::{look_up, Candidate, Receipt, Unavailable, WAIT};
 
-/// Issues the search reads before the gate: the ranked read's default page.
 pub const DEPTH: usize = 20;
 
-/// The most candidates a receipt names.
 pub const MAX_SHOWN: usize = 3;
 
-/// What the receipt searches with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryForm {
-    /// The filing's title.
     Title,
-    /// The title and the first sentence of the description.
     TitleAndFirstSentence,
 }
 
-/// When an issue the search found is shown. The gate counts the query's rare
-/// words, those fewer than `rarity` of the indexed documents hold (at 0.001
-/// that is the ranked read's own distinctive words), and how many of them the
-/// issue holds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gate {
-    /// The share of indexed documents under which a query word counts.
     pub rarity: f64,
-    /// Rare query words the issue must hold.
     pub min_held: u32,
-    /// Share of the query's rare words the issue must hold.
     pub min_share: f64,
-    /// Abstain when more qualifying issues than this hold as many rare words
-    /// as the best one: the words cannot tell them apart. `None` never
-    /// abstains.
     pub max_tied: Option<usize>,
 }
 
 impl Gate {
-    /// How many rare words `found` holds, when that clears the gate.
     fn held(&self, found: &IssueMatch, rare: u64) -> Option<u32> {
         let live = rare.count_ones();
         let held = (found.matched & rare).count_ones();
@@ -68,14 +33,8 @@ impl Gate {
     }
 }
 
-/// The query form the receipt uses.
 pub const FORM: QueryForm = QueryForm::Title;
 
-/// The gate the receipt uses. On the calibration cases it showed the earlier
-/// issue for 25 of 71 known duplicates, and showed anything at all for 6.9%
-/// (weighted) of sampled filings, 13 of whose 22 were adjudicated as the same
-/// problem or worth seeing. Counting only the ranked read's distinctive words
-/// (rarity 0.001) reached 10 of 71 at a similar rate.
 pub const GATE: Gate = Gate {
     rarity: 0.05,
     min_held: 5,
@@ -83,7 +42,6 @@ pub const GATE: Gate = Gate {
     max_tied: Some(MAX_SHOWN),
 };
 
-/// The text a filing is searched with.
 pub fn query_text(form: QueryForm, title: &str, description: Option<&str>) -> String {
     match (form, description.and_then(first_sentence)) {
         (QueryForm::TitleAndFirstSentence, Some(sentence)) => format!("{title} {sentence}"),
@@ -91,9 +49,6 @@ pub fn query_text(form: QueryForm, title: &str, description: Option<&str>) -> St
     }
 }
 
-/// The description's first sentence: its first line of prose (headings, rules,
-/// fences and blank lines skipped), cut at the first sentence end and at 300
-/// characters.
 pub fn first_sentence(description: &str) -> Option<String> {
     let line = description
         .lines()
@@ -118,12 +73,6 @@ pub fn first_sentence(description: &str) -> Option<String> {
     (!sentence.is_empty()).then(|| sentence.to_string())
 }
 
-/// The issues a receipt shows, in rank order, as `(issue id, number)`.
-///
-/// `number_of` gives each found issue's number in the filing's project, or
-/// `None` for one that is not there (deleted, or never an issue of the
-/// project), which is skipped. An issue the filing's own text cites is
-/// skipped: the filer named it, so it is related on purpose, not unknown.
 pub fn select(
     found: &IssueMatches,
     number_of: impl Fn(&str) -> Option<i64>,
@@ -164,9 +113,6 @@ mod tests {
 
     use cairn_db::storage::{QueryTerm, QueryTerms};
 
-    /// A query of `rare` words one document in a thousand holds, then one word
-    /// half the corpus holds; issue `i` holds the first `held[i]` rare words and
-    /// the common one.
     fn found(held: &[u32], rare: u32) -> IssueMatches {
         let term = |text: String, doc_freq: u64| QueryTerm {
             text,

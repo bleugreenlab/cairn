@@ -1,5 +1,3 @@
-//! Thread budget stamps and immutable audit attribution.
-//! thread:<id> must become principal-scoped before stamps enter a shared team store.
 use crate::error::CairnError;
 use crate::execution::placement::{demand::root_threads_conn, endorsement::shares_of};
 use crate::models::Issue;
@@ -16,21 +14,14 @@ pub type Refusal = String;
 const ONLY_THREAD: &str = "Only a thread endorses; nothing was applied.";
 const SERVICE: &str = "A service does not endorse; endorsing belongs to a thread turn.";
 
-/// Why a request speaks for no thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotAThread {
-    /// Not an authenticated thread or node run at all.
     Caller,
-    /// A thread's service process.
     Service,
-    /// A node or task run whose issue has no root thread; carries `PROJECT/N`.
     Unthreaded(String),
-    /// The run's issue could not be read.
     Failed(String),
 }
 
-/// The thread an authenticated run speaks for: its own thread when it runs at
-/// a thread home or thread task, else its issue's root thread.
 pub(crate) async fn calling_thread(
     orch: &Orchestrator,
     request: &CallbackRequest,

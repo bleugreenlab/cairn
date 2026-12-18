@@ -1,5 +1,3 @@
-//! Comment operations.
-
 use crate::services::Clock;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_common::ids;
@@ -22,8 +20,6 @@ fn comment_from_row(row: &cairn_db::turso::Row) -> DbResult<Comment> {
     })
 }
 
-/// Next 1-based per-issue comment sequence. Computed inside the caller's write
-/// transaction so the local single-writer DB assigns gap-free, stable seqs.
 pub async fn next_issue_comment_seq(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -41,7 +37,6 @@ pub async fn next_issue_comment_seq(
     row.i64(0)
 }
 
-/// Resolve a per-issue comment `seq` to its stable comment id, if present.
 pub async fn id_for_issue_seq(
     db: &LocalDb,
     issue_id: &str,
@@ -62,7 +57,6 @@ pub async fn id_for_issue_seq(
     .map_err(CairnError::from)
 }
 
-/// The comment a per-issue `seq` addresses, fetched through its unique key.
 pub async fn by_issue_seq(
     db: &LocalDb,
     issue_id: &str,
@@ -85,15 +79,6 @@ pub async fn by_issue_seq(
     .map_err(CairnError::from)
 }
 
-/// Resolve the database that owns the comment with this `id`. An O(1) prefix
-/// parse, fail-closed (CAIRN-2184).
-///
-/// Delegates to [`crate::routing::routing_db_for_id`]: a bare (local)
-/// comment id routes to the private database exactly as the prior `&db.local`
-/// path did, while a `{team}~…` id routes to that team's open replica.
-/// Fail-closed — a team-prefixed id whose replica is not open returns an error
-/// rather than silently falling back to the private database (the CAIRN-2170
-/// split-brain class).
 pub async fn owning_db_for_comment(
     dbs: &crate::db::DbState,
     comment_id: &str,
@@ -171,9 +156,6 @@ pub async fn create(
     .map_err(CairnError::from)
 }
 
-/// Insert comment `id` on `issue_id` under the issue's next seq, inside the
-/// caller's write transaction, returning that seq. The caller announces the
-/// insert after its transaction commits.
 pub async fn insert_conn(
     conn: &cairn_db::storage::TrackedConnection,
     id: &str,
@@ -244,10 +226,6 @@ pub async fn append_issue_comment_db(
     let project_key_upper = project_key_upper.to_string();
     let source = source.to_string();
     let stable_comment_id = intent_id.map(|id| format!("remote-intent-comment:{id}"));
-    // The comment row lives in the database that owns the project (CAIRN-2181):
-    // a team project's issues/comments live in its team replica. Edit/delete
-    // already route via `for_project`; append must match or an appended comment
-    // lands in the wrong DB and vanishes from the team-replica read view.
     let owning_db = dbs.for_project(&project_key_upper).await;
     owning_db
         .write(|conn| {
