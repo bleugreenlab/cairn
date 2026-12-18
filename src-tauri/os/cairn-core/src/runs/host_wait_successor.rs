@@ -1,23 +1,3 @@
-//! The handoff from an answered host wait to the turn its job continues in.
-//!
-//! A permission and a blocking question both suspend the asking turn on the
-//! host. When the answer arrives after the inline budget, that turn has yielded
-//! and the job continues in a successor turn. This module is the one place that
-//! successor is minted, started, driven, and settled, for both kinds:
-//!
-//! - [`ensure_host_wait_successor_conn`] classifies the run's lineage (and mints
-//!   a `pending` successor when the answer owns one) inside the transaction that
-//!   records the answer, so a reader never sees an answer whose continuation is
-//!   undecided;
-//! - [`start_host_wait_successor`] starts it on the inline fast path;
-//! - [`continue_into_host_wait_successor`] drives it on the slow path by explicit
-//!   id, and settles it with the kind's typed end reason if the job refuses.
-//!
-//! Only four things differ between the kinds, and [`HostWaitKind`] carries
-//! them: the successor's start reason, its refusal end reason, the row the
-//! refusal is recorded on, and (through [`HostWaitAnswer`]) how the result is
-//! delivered.
-
 use crate::agent_process::process::{GoalPauseOwner, ProcessTurnOwner};
 use crate::execution::jobs::GoalReactivation;
 use crate::models::{TurnEndReason, TurnStartReason, TurnState};
@@ -26,17 +6,13 @@ use cairn_common::ids;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// Which host wait an answer resolves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostWaitKind {
-    /// A permission request (`permission_requests`).
     Permission,
-    /// A question (`prompts`).
     Question,
 }
 
 impl HostWaitKind {
-    /// The start reason of the successor an answer of this kind mints.
     pub(crate) fn start_reason(self) -> TurnStartReason {
         match self {
             HostWaitKind::Permission => TurnStartReason::PermissionResponse,
@@ -44,8 +20,6 @@ impl HostWaitKind {
         }
     }
 
-    /// How an unserved successor of this kind ends when its job refuses to
-    /// continue.
     pub(crate) fn end_reason(self) -> TurnEndReason {
         match self {
             HostWaitKind::Permission => TurnEndReason::PermissionResumeRefused,
@@ -61,32 +35,16 @@ impl HostWaitKind {
     }
 }
 
-/// What answering a host wait did to its run's turn lineage. Decided by
-/// [`ensure_host_wait_successor_conn`], the single place a `permission_response`
-/// or `prompt_response` turn is minted. Minting never starts the turn: exactly
-/// one caller starts it afterwards -- the inline waiter on the fast path, or
-/// [`continue_into_host_wait_successor`] on the slow path.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostWaitSuccessor {
-    /// The predecessor turn is still open (`running` or `pending`). A live
-    /// provider poll owns it -- Codex never yields its turn while it waits, and
-    /// a non-blocking question never yields at all -- so nothing is minted and
-    /// nothing is resumed. A permission's poll wakes on the broadcast; a
-    /// question's answer rides the turn's next tool boundary.
     ProviderTurnOpen,
-    /// The run has no owning job or session, or its predecessor turn is gone, so
-    /// there is no lineage to continue.
     Unowned,
-    /// The job is already serving a turn that is not this predecessor's
-    /// continuation. The result is delivered through the job's queue.
-    JobBusy { active_turn_id: String },
-    /// The predecessor already continued in a turn something else minted (an
-    /// operator steer, a follow-up, another continuation). It is not this
-    /// answer's to start; the result is delivered through the job's queue.
-    ForeignSuccessor { turn_id: String },
-    /// The predecessor's successor of this kind: minted by this answer
-    /// (`inserted`) or by an earlier answer to a sibling wait raised by the same
-    /// turn. `state` is as read inside the answering transaction.
+    JobBusy {
+        active_turn_id: String,
+    },
+    ForeignSuccessor {
+        turn_id: String,
+    },
     Successor {
         turn_id: String,
         inserted: bool,
@@ -95,8 +53,6 @@ pub enum HostWaitSuccessor {
 }
 
 impl HostWaitSuccessor {
-    /// Whether a durably suspended run is resumed after this answer: driven into
-    /// its own successor, or handed the result through the queue.
     pub(crate) fn resumes_job(&self) -> bool {
         matches!(
             self,
@@ -107,46 +63,26 @@ impl HostWaitSuccessor {
     }
 }
 
-/// How the slow path delivered an answer's result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostWaitContinuation {
-    /// The job continued into the successor turn; the process was driven.
     Driven,
-    /// The job was busy, or another launch had already served or finished the
-    /// successor, so the result was queued for the job's next boundary.
     Queued,
-    /// The asking turn is still open, so the result rides its next tool boundary.
-    /// No turn is minted and nothing is interrupted.
     AtNextToolBoundary,
-    /// Another wait holds the asking turn, so the result rides along on whatever
-    /// continues the job. No turn is minted and that wait keeps its turn.
     AfterCurrentWait,
-    /// Nothing could continue the job. The successor (if unserved) was settled
-    /// and the refusal recorded on the answered row.
     Refused { reason: String },
 }
 
-/// One answered host wait, as the slow-path driver delivers it.
 #[derive(Debug, Clone)]
 pub(crate) struct HostWaitAnswer {
     pub(crate) kind: HostWaitKind,
-    /// The permission request or prompt id: the goal's pause owner, and the
-    /// idempotency key of a queued result.
     pub(crate) id: String,
-    /// The result already sits in the transcript as the waiting call's
-    /// synthetic `tool_result`, so the continuation stores no user event.
     pub(crate) suppress_user_event: bool,
-    /// The result answers a tool call the native conversation is still waiting
-    /// on, so the resume never rotates onto a rebuilt session.
     pub(crate) answers_open_tool_call: bool,
-    /// What the job's queue receives when the result cannot drive the
-    /// successor itself. `None` queues the driven content unchanged.
     pub(crate) queued_content: Option<String>,
     pub(crate) resolution: Option<crate::turns::queries::ResolutionProvenance>,
 }
 
 impl HostWaitAnswer {
-    /// A permission answer: its result is always the waiting call's own.
     pub(crate) fn permission(request_id: &str) -> Self {
         Self {
             kind: HostWaitKind::Permission,
@@ -181,20 +117,6 @@ pub(crate) async fn emit_successor_turn_events(
     }
 }
 
-/// The single minter of host-wait successor turns.
-///
-/// - An existing successor of the predecessor is returned whatever its state:
-///   one with this kind's start reason as [`HostWaitSuccessor::Successor`] (a
-///   sibling wait of the same turn already minted it), any other as
-///   [`HostWaitSuccessor::ForeignSuccessor`].
-/// - A predecessor that is not terminal (`yielded` counts as terminal) is an open
-///   provider turn: [`HostWaitSuccessor::ProviderTurnOpen`].
-/// - A job serving some other turn is [`HostWaitSuccessor::JobBusy`].
-/// - Otherwise a `pending` successor is inserted and becomes the job's current
-///   turn.
-///
-/// It never starts the turn, and never fails for a busy job or an open
-/// predecessor, so it can run inside the transaction that records the answer.
 pub(crate) async fn ensure_host_wait_successor_conn(
     conn: &cairn_db::storage::TrackedConnection,
     run_id: &str,
@@ -246,9 +168,7 @@ pub(crate) async fn ensure_host_wait_successor_conn(
             None => return Ok(HostWaitSuccessor::Unowned),
         }
     };
-    // A wait raised while a slow-path resume re-dispatched its verb finds the
-    // job's current turn to be that answer's still-pending successor, which
-    // stood down for this wait. It is the turn this answer continues in.
+    // WHY: A wait raised by re-dispatch belongs to the pending successor, not to the warm process's retired turn.
     if predecessor_state == TurnState::Pending && predecessor_start_reason == own_start_reason {
         return Ok(HostWaitSuccessor::Successor {
             turn_id: predecessor_turn_id.to_string(),
@@ -292,11 +212,6 @@ pub(crate) async fn ensure_host_wait_successor_conn(
     })
 }
 
-/// The inline fast path's start: adopt the answer's pending successor and start
-/// it on this run. In practice it never mints -- the answer did, before it
-/// broadcast -- but it goes through the same minter so the two paths cannot
-/// disagree about which turn is the successor, and so a steer's turn is never
-/// adopted as the answer's.
 async fn start_host_wait_successor(
     db: &LocalDb,
     run_id: &str,
@@ -328,9 +243,6 @@ async fn start_host_wait_successor(
     .await
 }
 
-/// Start an inline answer only while its captured process and predecessor still
-/// own the job. The synchronous critical section never publishes callbacks:
-/// readers may observe the successor only after its checked registry handoff.
 pub(crate) async fn start_inline_host_wait_successor(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -354,7 +266,7 @@ pub(crate) async fn start_inline_host_wait_successor(
             kind,
         )?;
         if result.0.is_some() && result.1.is_err() {
-            // The lock is released before projection may notify or launch work.
+            // WHY: Projection can notify or launch work and must run outside launch authority.
             let job_id = cairn_core_base::storage::run_db_blocking(|| async {
                 blocking_db
                     .query_opt(
@@ -407,13 +319,7 @@ fn start_inline_host_wait_successor_locked(
     let _guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // A wait raised while a slow-path resume re-dispatches its verb names that
-    // answer's still-pending successor as its turn. A pending turn has never
-    // started, so no provider process serves it, whatever owner the wait
-    // captured from the warm process it yielded (one whose last turn was
-    // durably suspended still carries that turn's retired accounting). The
-    // resume drives the successor once the verb returns: the answer is the
-    // re-dispatched call's to take, and there is nothing to start or unwind.
+    // WHY: The outer resume owns the pending turn's start; a re-dispatched wait only returns its answer.
     if is_pending_host_wait_successor(db, predecessor_turn_id)? {
         return Ok((None, Ok(())));
     }
@@ -425,9 +331,6 @@ fn start_inline_host_wait_successor_locked(
             && !orch.is_turn_terminal_claimed(predecessor_turn_id)
     });
     if !valid {
-        // Answer recording may already have minted a pending head. Do not leave
-        // it stranded when its inline waiter lost ownership, and never cancel a
-        // running successor or one admitted by another launch.
         let update = cancel_inline_pending_successor(orch, db, &job_id, predecessor_turn_id, kind)?;
         return Ok((
             update,
@@ -450,7 +353,6 @@ fn start_inline_host_wait_successor_locked(
         }
     };
     let Some(update) = update else {
-        // An open provider turn (notably Codex) needs no logical rotation.
         return Ok((None, Ok(())));
     };
     if update.started
@@ -506,8 +408,6 @@ fn start_inline_host_wait_successor_locked(
     ))
 }
 
-/// Whether `turn_id` is a host-wait successor that has not started: the turn a
-/// slow-path resume continues its job in.
 fn is_pending_host_wait_successor(db: &LocalDb, turn_id: &str) -> Result<bool, String> {
     let start_reason = cairn_core_base::storage::run_db_blocking(|| async {
         db.query_opt(
@@ -525,8 +425,6 @@ fn is_pending_host_wait_successor(db: &LocalDb, turn_id: &str) -> Result<bool, S
     }))
 }
 
-/// The caller holds this job's launch authority. Only an unadmitted pending
-/// continuation can be unwound; a running successor belongs to its launcher.
 fn cancel_inline_pending_successor(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -575,7 +473,6 @@ fn cancel_inline_pending_successor(
             .await
             .map_err(|error| error.to_string())?;
         Ok((changed > 0).then_some(SuccessorTurnUpdate {
-            // `started` requests the update notification, including this cancellation.
             turn_id,
             inserted: false,
             started: true,
@@ -583,34 +480,6 @@ fn cancel_inline_pending_successor(
     })
 }
 
-/// Continue a job into the successor an answer minted, and make sure that turn
-/// never outlives a refusal.
-///
-/// `continue_job_impl` adopts the turn through `preclaimed_successor_turn_id`
-/// (validated as this job's, this session's, and still pending), takes a native
-/// resume, and starts it on the resumed run.
-///
-/// Whether a successor went undelivered is never inferred from process
-/// occupancy: a process reads as serving no turn while it is `Busy`, and
-/// between its `end_turn()` and finalize writing the turn `complete`, so that
-/// predicate would cancel a turn a sibling answer's launch delivered. Only two
-/// facts mark a successor as undriven, and both are decided under the job's
-/// launch lock, the lock every warm launch holds from `start_turn` through
-/// prompt delivery:
-///
-/// - a launch that started it and then failed to deliver settles it itself,
-///   before releasing the lock (`ResumeContext::unwind_preclaimed_start_as`).
-///   So under the lock, a `running` successor always means a launch delivered it.
-/// - one still `pending` under the lock, with no admitted cold launch owning
-///   the job, was never started, and is settled here.
-///
-/// Either way it ends `cancelled` with the kind's end reason
-/// ([`HostWaitKind::end_reason`]) and the refusal is written to the answered
-/// row's `resume_error`. Otherwise another launch owns the successor (served,
-/// finished, or admitted), and the result is queued for its next boundary.
-///
-/// The settle is diagnostic: the answer is already committed, so a failure here
-/// is logged and never fails the answer.
 pub(crate) async fn continue_into_host_wait_successor(
     orch: &Orchestrator,
     owning_db: &LocalDb,
@@ -634,9 +503,6 @@ pub(crate) async fn continue_into_host_wait_successor(
         ..Default::default()
     };
     let end_reason = wait.kind.end_reason().to_string();
-    // Only a still-pending successor is this caller's to start. One a sibling
-    // answer already drove is classified below without entering the launch
-    // funnel, whose own pending check sits after run selection.
     let mut launched = false;
     let refusal = match load_successor_turn(owning_db, successor_turn_id).await {
         Ok(Some((TurnState::Pending, _))) => {
@@ -680,7 +546,6 @@ pub(crate) async fn continue_into_host_wait_successor(
             crate::notify::turn_db_change_for_id(owning_db, successor_turn_id, "update").await;
         let _ = orch.services.emitter.emit("db-change", change);
     }
-    // This call's own launch started the successor and unwound it on failure.
     let unwound = !settled
         && launched
         && matches!(
@@ -728,7 +593,6 @@ pub(crate) async fn continue_into_host_wait_successor(
     }
 }
 
-/// A successor turn's state and end reason, if it exists.
 async fn load_successor_turn(
     db: &LocalDb,
     turn_id: &str,
@@ -744,16 +608,6 @@ async fn load_successor_turn(
     .await
 }
 
-/// Under the job's launch lock, settle the successor `cancelled` if it is still
-/// pending and nothing owns it, and report whether it did. Owners, either of
-/// which leaves it alone: an admitted cold start (in-memory launch claim), or a
-/// cold continuation queued in durable admission (a `starting` run for the job).
-///
-/// A `running` successor is never settled here. Every host-wait launch that
-/// starts one and fails unwinds it before releasing this lock, so `running`
-/// means delivered, even when the serving process has already ended the turn
-/// or reads as `Busy`. The compare-and-set on `pending` is belt and braces; the
-/// lock is what keeps a launch out of its start window while this decides.
 pub(crate) async fn settle_failed_host_wait_driver(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -781,11 +635,6 @@ pub(crate) async fn settle_failed_host_wait_driver(
     }
 }
 
-/// Settle a successor that recovered permission answers share as failed, and
-/// record `reason` on every one of those answers, in one transaction: either
-/// the successor is cancelled and each answer says why, or nothing is written
-/// and the group stays where boot recovery selects it. Notifies only after the
-/// commit. Reports whether it settled.
 pub(crate) async fn settle_failed_permission_group(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -813,8 +662,6 @@ pub(crate) async fn settle_failed_permission_group(
     Ok(settled)
 }
 
-/// `refusals` stamps permission answers with a resume error in the same
-/// transaction that cancels the successor, and only when it does.
 fn settle_undriven_successor_locked(
     orch: &Orchestrator,
     owning_db: &LocalDb,
@@ -895,8 +742,6 @@ fn settle_undriven_successor_locked(
     })
 }
 
-/// A successor this module minted was cancelled undriven: its blocking
-/// questions stop waiting on the operator.
 async fn cancelled_turn_written(
     conn: &cairn_db::storage::TrackedConnection,
     turn_id: &str,
@@ -906,8 +751,6 @@ async fn cancelled_turn_written(
     Ok(())
 }
 
-/// Record on the answered row why its answer did not resume the job, so the
-/// refusal is visible where the answer is rather than only in the host log.
 pub(crate) async fn record_resume_error(
     orch: &Orchestrator,
     owning_db: &LocalDb,
@@ -959,9 +802,6 @@ pub(crate) async fn run_turn_context(
         .map(|value| value.flatten())
 }
 
-/// Insert the predecessor's `pending` successor, or return the one it already
-/// has. Errors for an open predecessor or a busy job: callers that must not
-/// fail classify those first ([`ensure_host_wait_successor_conn`]).
 pub(crate) async fn ensure_successor_turn(
     conn: &cairn_db::storage::TrackedConnection,
     session_id: &str,

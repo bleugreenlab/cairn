@@ -1,6 +1,3 @@
-//! Level-triggered resolvers for owned waits. Startup re-arms the same
-//! conditions that the callback path serves inline.
-
 use std::{sync::Arc, time::Duration};
 
 use super::batches::types::TerminalWaitEvent;
@@ -15,12 +12,7 @@ use crate::execution::terminal_refs::{lookup_terminal_for_wake, TerminalOwner};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The sentence a terminal wait adds when the terminal it waits on is
-/// recovering, to its suspension reply and its hold. It is true because
-/// settling a recovering terminal as lost resolves every wait on it, `output`
-/// as well as `exit`. The transcript's hand-off recognition
-/// (`suspensionHandoff.ts`) anchors this exact shape after
-/// the suspension marker, so a change here changes that pattern too.
+// WHY: Chat handoff detection in suspensionHandoff.ts matches this exact recovery note.
 fn recovering_terminal_wait_note(slug: &str, settles_at_unix: i64) -> String {
     format!(
         "Terminal {slug} is recovering; {}, and this wait resolves then at the latest.",
@@ -28,8 +20,6 @@ fn recovering_terminal_wait_note(slug: &str, settles_at_unix: i64) -> String {
     )
 }
 
-/// [`recovering_terminal_wait_note`] for a parked condition, when it is a
-/// terminal wait whose terminal is recovering now.
 pub async fn terminal_wait_recovery_note(
     db: &LocalDb,
     job_id: &str,
@@ -59,9 +49,6 @@ async fn terminal_wait_recovery_note_at(
     Some(recovering_terminal_wait_note(slug, settles_at))
 }
 
-/// A checks wait whose ref names check requests rather than a node's lanes:
-/// one request's URI, or `<node>/checks/requests` for every request that node
-/// has open now. `None` when the ref is a node's or task's checks.
 pub async fn check_requests_condition(
     orch: &Orchestrator,
     reference: &str,
@@ -100,8 +87,6 @@ pub async fn check_requests_condition(
             ids: vec![request.row.id],
         }));
     }
-    // `<job>/checks/requests` as the grammar reads it, a thread's through its
-    // one delegation; anything else is a lanes ref for the caller to resolve.
     let resolved = cairn_uri::parse_uri(canonical)
         .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok());
     let (project, number, exec_seq, node_id, task_name) = match resolved {
@@ -134,7 +119,6 @@ pub async fn check_requests_condition(
     )
     .await?;
     let open = requests::open_requests_of_requester(orch, &job_id).await?;
-    // The filing door the refusal points at: this address's parent.
     let checks = canonical.trim_end_matches("/requests");
     let Some(first) = open.first() else {
         return Err(format!(
@@ -148,14 +132,8 @@ pub async fn check_requests_condition(
     }))
 }
 
-/// The sentence that tells an agent whose session runs straight into its next
-/// turn (a Codex goal) how to wait on the wave its last turn's end armed.
 pub const OWN_CHECKS_NEXT_TURN: &str = "If your session continues straight into a new turn (a Codex goal), the wave that ending this turn armed is now in flight, so wait on it there with `run({commands:[{waitFor:{kind:\"checks\",ref:\"cairn:~/checks\",on:\"settled\"}}]})`.";
 
-/// A node's wait on its own lanes. It is armed only while a wave is in flight:
-/// with none, a lane still owed a verdict is waiting for the review wave this
-/// turn's END arms, which a wait inside the turn would hold off forever. A
-/// node with every verdict in hand is answered at once by the first poll.
 pub async fn own_checks_condition(
     orch: &Orchestrator,
     target: ChecksTarget,
@@ -199,7 +177,6 @@ pub async fn own_checks_condition(
     ))
 }
 
-/// The refusal of an own-lanes wait with nothing in flight to wait on.
 fn own_checks_unarmed(owed: &[String]) -> String {
     format!(
         "Nothing is armed on your own check lanes yet: {} hold no verdict for this head, and their review wave arms when this turn ends, so a wait inside this turn would never fire. Nothing was armed. To hear the verdicts, end your turn on a wake: `write({{changes:[{{target:\"cairn:~/wakes\",mode:\"append\",payload:{{subscribe:{{kind:\"checks\"}}}}}}]}})`. {OWN_CHECKS_NEXT_TURN}",
@@ -207,7 +184,6 @@ fn own_checks_unarmed(owed: &[String]) -> String {
     )
 }
 
-/// The key of the project job `job_id` belongs to.
 pub async fn job_project_key(db: &LocalDb, job_id: &str) -> Result<Option<String>, String> {
     db.query_opt_text(
         "SELECT p.key FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?1",
@@ -217,13 +193,6 @@ pub async fn job_project_key(db: &LocalDb, job_id: &str) -> Result<Option<String
     .map_err(|error| error.to_string())
 }
 
-/// The batch a `waitFor {kind:"batch"}` names, resolved once when it arms: a
-/// node's or task's `batches/{n}` (or a legacy request-id segment), or the
-/// project request address a service home's handle uses. Any batch in the
-/// caller's own project (`caller_project`) may be waited on, since the wait
-/// only reads it; the address's project and the batch owner's project must
-/// both be the caller's, because the answer carries the batch's output. A
-/// batch that cannot be found is refused now rather than parking a turn on it.
 pub async fn batch_condition(
     orch: &Orchestrator,
     reference: &str,
@@ -240,22 +209,17 @@ pub async fn batch_condition(
     })
 }
 
-/// What a batch handle names once resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedBatch {
-    /// The handle, expanded against the caller's home.
     pub uri: String,
     pub request_id: String,
     pub job_id: String,
     pub project: String,
 }
 
-/// Who is resolving a handle, which its refusals name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchHandleUse {
-    /// `waitFor {kind:"batch"}`.
     Wait,
-    /// `run({from})`.
     Rerun,
 }
 
@@ -282,12 +246,6 @@ impl BatchHandleUse {
     }
 }
 
-/// The batch a handle names: a node's or task's `batches/{n}` (or a legacy
-/// request-id segment), or the project request address a service home's
-/// handle uses. Any batch in the caller's own project (`caller_project`)
-/// resolves, the same reach `read` gives a batch page: the address's project
-/// and the batch owner's project must both be the caller's. A batch that
-/// cannot be found is refused.
 pub async fn resolve_batch_handle(
     orch: &Orchestrator,
     reference: &str,
@@ -367,8 +325,7 @@ pub async fn resolve_batch_handle(
     let mut owning_job = batch_owner(&db, &request_id)
         .await?
         .filter(|job| scope_job.as_ref().is_none_or(|scope| scope == job));
-    // A request id is unique across projects, so a request address under the
-    // caller's project could still name another project's batch.
+    // WHY: A project request address can contain a globally unique batch id owned by another project.
     if let Some(job) = owning_job.clone() {
         let owner_project = job_project_key(&db, &job).await?;
         if !owner_project.is_some_and(|key| key.eq_ignore_ascii_case(caller_project)) {
@@ -391,8 +348,6 @@ pub async fn resolve_batch_handle(
     })
 }
 
-/// The job that owns batch `request_id`: from its ledger row, or for a batch
-/// received before the ledger, its detached row.
 async fn batch_owner(db: &LocalDb, request_id: &str) -> Result<Option<String>, String> {
     let ledger = db
         .query_opt_text(
@@ -409,8 +364,6 @@ async fn batch_owner(db: &LocalDb, request_id: &str) -> Result<Option<String>, S
         .map(|batch| batch.job_id))
 }
 
-/// `answer` carrying `note`: a `note` field on a JSON answer, a trailing
-/// `Note:` line on any other.
 fn with_wait_note(answer: String, note: Option<&str>) -> String {
     let Some(note) = note else {
         return answer;
@@ -424,17 +377,8 @@ fn with_wait_note(answer: String, note: Option<&str>) -> String {
     }
 }
 
-/// The most in-flight things a timer's note names.
 const HINTED_AT_MOST: usize = 3;
 
-/// What an elapsed timer is told about work its job had in flight that an event
-/// wait would have woken it for: detached batches and check requests unsettled
-/// when the timer started that are still unsettled or settled while it ran,
-/// each with the exact `waitFor` for it. Never a refusal or an
-/// adjustment: the timer ran exactly as asked. Derived from durable rows when
-/// the timer fires, so every path that resolves it (inline, suspended, kept
-/// past its turn's end, re-armed after a restart) carries the same note. Each
-/// lookup is one indexed read, and a failed one is passed over.
 async fn event_wait_hint(orch: &Orchestrator, db: &LocalDb, timer: &Record) -> Option<String> {
     use super::batches::detached::{self, DetachedState};
     let mut lines: Vec<String> =
@@ -493,8 +437,6 @@ async fn event_wait_hint(orch: &Orchestrator, db: &LocalDb, timer: &Record) -> O
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
-/// Await one waitFor condition. Level-triggered by design, so a host restart can
-/// simply re-arm it -- which is exactly what startup reconciliation does.
 pub async fn trigger(orch: Orchestrator, db: Arc<LocalDb>, r: Record) -> Result<String, String> {
     match &r.condition {
         Condition::Duration => {
@@ -546,8 +488,6 @@ pub async fn trigger(orch: Orchestrator, db: Arc<LocalDb>, r: Record) -> Result<
             job_id,
             project,
         } => batch(&orch, &db, &r, uri, request_id, job_id, project).await,
-        // A run batch has no pollable condition: its trigger is the awaited
-        // executor result, which only the suspending host holds.
         Condition::RunBatch { .. }
         | Condition::McpContinuation { .. }
         | Condition::OperatorRequest { .. }
@@ -557,14 +497,8 @@ pub async fn trigger(orch: Orchestrator, db: Arc<LocalDb>, r: Record) -> Result<
     }
 }
 
-/// What a polling trigger returns once its row was settled by someone else.
-/// Nothing reads it: the resolver it hands this to finds the row already
-/// claimed and does nothing.
 const SETTLED_ELSEWHERE: &str = "this wait was settled by another resolver";
 
-/// End a polling trigger whose row is no longer pending (see
-/// [`durable_suspend::still_pending`]), instead of polling a resolved row until
-/// its condition happens to hit.
 async fn stand_down_if_settled(db: &LocalDb, wait_id: &str) -> Result<(), String> {
     if durable_suspend::still_pending(db, wait_id).await {
         Ok(())
@@ -573,12 +507,6 @@ async fn stand_down_if_settled(db: &LocalDb, wait_id: &str) -> Result<(), String
     }
 }
 
-/// Wait for a run batch to settle, woken by each batch settlement rather than
-/// a poll. Level-triggered on the batch's rows, so the first pass answers a
-/// batch that already settled before any durable row exists, and a restart
-/// re-arms it from the same request id. The heartbeat notices a settle made
-/// by another process, a call that ended without settling a detached row, and
-/// a wait settled by someone else.
 async fn batch(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -593,14 +521,9 @@ async fn batch(
     let batch_db = orch.db.for_project(project).await;
     loop {
         stand_down_if_settled(db, &wait.id).await?;
-        // Subscribed before reading, so a settlement between the read and the
-        // wait still wakes it.
+        // WHY: Subscribing after the read can miss a settlement between the read and the wait.
         let mut settled = detached::subscribe_settlements();
         if let Some(answer) = batch_outcome(orch, &batch_db, uri, request_id).await? {
-            // The waiter's own batch also queued a notice for its job when it
-            // settled. This answer carries the same result, so the notice is
-            // marked delivered rather than arriving a second time. Another
-            // job's notice (a sub-agent's) is that job's to read.
             if wait.job_id == job_id {
                 let notice = crate::orchestrator::wakes::run_batch_notice_id(request_id);
                 if let Err(error) =
@@ -616,13 +539,8 @@ async fn batch(
     }
 }
 
-/// How long a ledger row may name no ending, no live task and no parked call
-/// before a batch wait reads it as unable to report. Covers the moment between
-/// a call recording its request and registering its task.
 const BATCH_UNHELD_GRACE_MS: i64 = 2 * 60 * 1000;
 
-/// The answer to a batch wait once its batch has settled, or `None` while it
-/// is still in flight.
 async fn batch_outcome(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -636,8 +554,6 @@ async fn batch_outcome(
             DetachedState::Parked | DetachedState::Running => None,
         });
     }
-    // No detached row: the batch is still with the call that made it, or that
-    // call carried its result itself.
     let ledger = db
         .query_opt(
             "SELECT \"end\", received_ms FROM run_batch_requests WHERE request_id=?1",
@@ -649,9 +565,6 @@ async fn batch_outcome(
     let Some((end, received_ms)) = ledger else {
         return Ok(None);
     };
-    // `detached` with no detached row is the moment its row is being written,
-    // and the next pass reads it; past the grace with nothing holding it, the
-    // row never landed and nothing will report it.
     let unrecorded = match end.as_deref() {
         Some("detached") => "its call detached it but no detached record exists",
         Some(end) => {
@@ -674,8 +587,6 @@ async fn batch_outcome(
     ))
 }
 
-/// A batch nothing holds and nothing recorded an outcome for, once
-/// [`BATCH_UNHELD_GRACE_MS`] has passed since its request: lost.
 fn unheld_batch_lost(
     uri: &str,
     unrecorded: &str,
@@ -691,8 +602,6 @@ fn unheld_batch_lost(
     })
 }
 
-/// A settled or lost batch's answer: one line naming how it ended, then the
-/// output its row stores, exactly as its notice's handle shows it.
 fn batch_wait_result(uri: &str, row: &super::batches::detached::DetachedBatch) -> String {
     use super::batches::detached::{self, DetachedState};
     if row.state == DetachedState::Lost {
@@ -729,15 +638,7 @@ fn batch_wait_result(uri: &str, row: &super::batches::detached::DetachedBatch) -
     answer
 }
 
-/// Poll a node's check lanes until they stop moving.
-///
-/// Two poll rates rather than one, because the snapshot's cost is not uniform. A
-/// wave in flight publishes an immutable sealed-tree snapshot that the status
-/// read reuses; with no wave, the same read re-resolves tree hashes and the
-/// cumulative diff through jj, which under repository load is orders of
-/// magnitude more expensive. A node still working can be waited on for a long
-/// time, and hammering its repository to learn that it is still working is the
-/// wrong trade.
+// WHY: Without a sealed wave snapshot, each read re-resolves trees and the cumulative diff through jj.
 async fn checks(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -750,28 +651,14 @@ async fn checks(
     let (wait_id, created) = (wait.id.as_str(), wait.created);
     const IN_FLIGHT_POLL: Duration = Duration::from_secs(2);
     const QUIET_POLL: Duration = Duration::from_secs(10);
-    /// How long the target may stay unreadable before the wait gives up on it.
-    ///
-    /// A momentarily unreadable repository says nothing about the lanes, so a
-    /// snapshot error is a transient. A node that has been ARCHIVED or deleted
-    /// out from under an armed wait produces the same error forever, though, and
-    /// tolerating it forever is the one thing this condition must not do.
     const UNAVAILABLE_GRACE_MS: i64 = 10 * 60 * 1000;
 
-    // When the verdictless reading first appeared. `None` whenever the node is
-    // moving or settled on real verdicts, so the dwell restarts from scratch
-    // every time the reading is contradicted.
     let mut verdictless_since: Option<i64> = None;
     let mut unavailable_since: Option<i64> = None;
-    // When this wait first read its lanes as held open by placement alone.
-    // `None` whenever a lane runs, the node works, or the lanes settle, so the
-    // bound counts only an unbroken stretch with nothing running.
     let mut unplaced_since: Option<i64> = None;
     crate::orchestrator::wakes::take_settle_wake_back(orch, &wait.job_id, uri).await;
     loop {
         stand_down_if_settled(db, wait_id).await?;
-        // A node's own wait reads its own turn as idle; anyone else's reads
-        // it live unless it is parked on the waiter's own task chain.
         let read = if own {
             node_checks_settlement_reading(orch, job_id, suite, TurnReading::OwnWaiter)
                 .await
@@ -784,9 +671,6 @@ async fn checks(
                 unavailable_since = None;
                 read
             }
-            // Armed against a target that resolved, so a read that fails now is
-            // a transient (a busy repository, a replica reopening) -- until it
-            // has been failing long enough to be the target's permanent state.
             Err(error) => {
                 let now = chrono::Utc::now().timestamp_millis();
                 let since = *unavailable_since.get_or_insert(now);
@@ -804,9 +688,6 @@ async fn checks(
         };
         let now = chrono::Utc::now().timestamp_millis();
         match &snapshot.settlement {
-            // A retired node's lanes are final the moment they stop: its branch
-            // is gone, so no wave can arm for them, and the restart-protection
-            // dwell guards a window that can no longer open.
             Settlement::Settled { .. } if snapshot.retired.is_some() => {
                 let answer =
                     settled_node_result(orch, job_id, uri, suite, &snapshot, now - created).await;
@@ -817,9 +698,6 @@ async fn checks(
                     settled_node_result(orch, job_id, uri, suite, &snapshot, now - created).await;
                 return noting_parked_on_waiter(parked_on_waiter, answer);
             }
-            // An own wait was armed on a wave in flight, and nothing but this
-            // turn's end arms the next one, so there is no restart window to
-            // dwell through: the lanes still owed cover later commits.
             Settlement::Settled { verdictless } if own => {
                 return Ok(own_settled_result(
                     uri,
@@ -861,9 +739,6 @@ async fn checks(
         }
         let in_flight =
             orch.turn_end_checks_in_flight(job_id) || orch.write_checks_in_flight(job_id);
-        // A dwell in progress polls at the fast rate regardless: it is a claim
-        // about a specific instant, and confirming it slowly would stretch the
-        // window it exists to close.
         let interval = if in_flight || verdictless_since.is_some() {
             IN_FLIGHT_POLL
         } else {
@@ -873,14 +748,6 @@ async fn checks(
     }
 }
 
-/// Wait for check requests to settle, woken by each settlement rather than a
-/// poll. Level-triggered on the rows, so a restart re-arms it from the same
-/// ids; the slow heartbeat only notices a wait settled by someone else.
-///
-/// The settle wake filing (or an earlier `not_placed` answer) left the waiter
-/// stays armed while this waits: the settlement itself withdraws it when it
-/// finds this wait pending, so the agent is told once, and a wait abandoned
-/// first still leaves the outcome a way to arrive.
 async fn check_requests(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -903,8 +770,7 @@ async fn check_requests(
         .unwrap_or_default();
     loop {
         stand_down_if_settled(db, wait_id).await?;
-        // Subscribed before reading, so a settlement between the read and the
-        // wait still wakes it.
+        // WHY: Subscribing after the read can miss a settlement between the read and the wait.
         let mut settled = requests::subscribe_settlements();
         let mut rows = Vec::new();
         for id in ids {
@@ -912,8 +778,6 @@ async fn check_requests(
                 rows.push(row);
             }
         }
-        // Every row gone (a deleted project, a pruned request): nothing can
-        // answer the wait, and an empty set must not read as all passed.
         if rows.is_empty() {
             return Err(missing_requests_error(uri, ids));
         }
@@ -1012,7 +876,6 @@ async fn check_requests(
     }
 }
 
-/// The answer of a check-requests wait none of whose requests exist any more.
 fn missing_requests_error(uri: &str, ids: &[String]) -> String {
     format!(
         "None of the check requests this wait on {uri} was armed on exist any more ({}), so no verdict can arrive and nothing passed. Read {uri} for what is open now.",
@@ -1020,19 +883,8 @@ fn missing_requests_error(uri: &str, ids: &[String]) -> String {
     )
 }
 
-// How long a checks wait stays parked on work no machine has taken before it
-// resumes its agent with why (`outcome: "not_placed"`): the requests' one
-// bound, the same one that notifies a filer who ended its turn. Counted per
-// wait, and only over time with no lane running, so a suite that runs for
-// hours is never cut short and an agent that waits again is told again after
-// the same bound. Nothing about the work changes when it fires: the check
-// stays queued.
 use crate::execution::checks::requests::NOT_PLACED_BOUND_MS;
 
-/// When every open request a wait depends on will have gone
-/// [`NOT_PLACED_BOUND_MS`] without a machine during this wait, or `None`
-/// while any of them is placed. A request queued long before the wait armed
-/// still gets the whole bound, so waiting again is never answered at once.
 fn unplaced_deadline(open: &[&CheckRequestRow], created: i64) -> Option<i64> {
     if open.is_empty() {
         return None;
@@ -1064,9 +916,6 @@ fn not_placed_next(cancel_targets: &[String]) -> String {
     next
 }
 
-/// The `not_placed` answer of a wait on check requests: each request still
-/// without a machine, how long it has queued, how often it was refused, and
-/// why, in the words of its own record.
 fn not_placed_requests_result(
     uri: &str,
     project_key: &str,
@@ -1098,7 +947,6 @@ fn not_placed_requests_result(
     .to_string()
 }
 
-/// One lane a node's checks wait is held on that no machine has taken.
 struct UnplacedLane {
     name: String,
     standing: String,
@@ -1107,9 +955,6 @@ struct UnplacedLane {
     request: Option<String>,
 }
 
-/// The watched lanes still owed, each with where its placement stands: the
-/// lane's own placement account, and its refusal count when a check request
-/// carries the lane (write lanes do; turn-end review lanes have no row).
 async fn unplaced_lanes(
     orch: &Orchestrator,
     job_id: &str,
@@ -1172,7 +1017,6 @@ async fn unplaced_lanes(
     lanes
 }
 
-/// The `not_placed` answer of a wait on a node's lanes.
 fn not_placed_lanes_result(
     uri: &str,
     suite: Option<&str>,
@@ -1219,8 +1063,6 @@ fn not_placed_lanes_result(
     value.to_string()
 }
 
-/// Request absence is durable, head-scoped evidence, not an inference from a
-/// review wave's in-memory request ids (which do not include write requests).
 pub async fn unrequested_checks(
     db: &LocalDb,
     job_id: &str,
@@ -1243,12 +1085,8 @@ pub async fn unrequested_checks(
         .collect())
 }
 
-/// Why an answer about a node parked on the waiter's task chain came while
-/// that node's turn is unfinished.
 const PARKED_ON_WAITER: &str = "This node is parked on the sub-agent task you belong to, so it cannot commit until that task returns; these are its lanes as they stand.";
 
-/// `answer` with [`PARKED_ON_WAITER`] as its `targetTurn` when the snapshot
-/// it came from read the node's turn as parked on the waiter.
 fn noting_parked_on_waiter(
     parked_on_waiter: bool,
     answer: Result<String, String>,
@@ -1281,7 +1119,6 @@ async fn settled_node_result(
     if verdictless.is_empty() || snapshot.retired.is_some() {
         return Ok(answer);
     }
-    // If the coordinate or history is unreadable, keep the neutral account.
     let missing = async {
         let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
             .await
@@ -1315,8 +1152,6 @@ async fn settled_node_result(
     Ok(value.to_string())
 }
 
-/// An own wait's settled answer when its wave left lanes without a verdict:
-/// they cover commits that wave did not include.
 fn own_settled_result(
     uri: &str,
     suite: Option<&str>,
@@ -1339,8 +1174,6 @@ fn own_settled_result(
     serde_json::Value::Object(fields).to_string()
 }
 
-/// The settled answer, shaped so an orchestrator can branch on one field and
-/// still read what happened without a follow-up call.
 pub fn settled_result(
     uri: &str,
     suite: Option<&str>,
@@ -1351,8 +1184,6 @@ pub fn settled_result(
         Settlement::Settled { verdictless } => verdictless.clone(),
         Settlement::Moving(_) => Vec::new(),
     };
-    // The note below states the terminal reason for a live node's verdictless
-    // lanes, so a rolled-up lane line that carries it leaves it to the note.
     let reason = snapshot.terminal_reason.as_deref().unwrap_or(
         "legacy check state has no durable attempt reason; the restart-protection dwell elapsed",
     );
@@ -1378,7 +1209,6 @@ pub fn settled_result(
     } else if states_reason {
         value["verdictless"] = serde_json::json!(verdictless);
         value["terminalReason"] = serde_json::json!(reason);
-        // `lanes` already names them on one line; `verdictless` lists them.
         let which = if account.verdictless_grouped {
             format!("No verdict for this tree for {} lanes", verdictless.len())
         } else {
@@ -1409,9 +1239,6 @@ async fn terminal(
     };
     let (code, tail, reason) = (row.exit_code, row.output_tail, row.exit_reason);
     let exited = row.status == "exited";
-    // A terminal Cairn settled after proving its process gone says why, so the
-    // waiting agent learns the command did not finish rather than reading a
-    // missing exit code as one.
     let with_reason = |mut value: serde_json::Value| {
         if let Some(reason) = reason.as_deref() {
             value["exitReason"] = serde_json::json!(reason);
@@ -1455,9 +1282,6 @@ async fn terminal(
 mod tests {
     use super::settled_result;
 
-    /// A batch whose ledger says it detached but whose detached row never
-    /// landed is lost once nothing holds it past the grace, like one whose
-    /// call recorded no ending; until then the row may still be on its way.
     #[test]
     fn an_unheld_batch_with_no_record_is_lost_only_past_the_grace() {
         use super::{unheld_batch_lost, BATCH_UNHELD_GRACE_MS};
@@ -1473,8 +1297,6 @@ mod tests {
         assert!(lost.contains(why), "{lost}");
     }
 
-    /// A wait on check requests that no longer exist names them and errors;
-    /// an empty set must never read as every request passed.
     #[tokio::test]
     async fn a_wait_on_vanished_check_requests_errors_rather_than_passing() {
         use crate::runs::durable_suspend::{testing::durable_env, Condition, Record};
@@ -1501,8 +1323,6 @@ mod tests {
         assert!(error.contains("gone-1, gone-2"), "{error}");
     }
 
-    /// An own-lanes wait with nothing in flight names the wake to end the turn
-    /// on and how a session that runs straight into its next turn waits there.
     #[test]
     fn an_unarmed_own_checks_wait_names_the_wake_and_the_next_turn() {
         let refusal = super::own_checks_unarmed(&["rust-tests".into(), "lint".into()]);
@@ -1517,9 +1337,6 @@ mod tests {
         assert!(refusal.ends_with(super::OWN_CHECKS_NEXT_TURN), "{refusal}");
     }
 
-    /// The resume is the whole agent-visible surface of a settled wait, so it
-    /// has to carry the branchable answer AND enough of the lanes that reading
-    /// the resource is a choice rather than a second required call.
     #[test]
     fn a_settled_resume_carries_the_verdict_the_lanes_and_the_gaps() {
         use crate::execution::checks_settlement::{classify, ChecksSnapshot};
@@ -1591,8 +1408,6 @@ mod tests {
         let lanes = value["lanes"].as_array().unwrap();
         assert_eq!(lanes.len(), 2);
 
-        // A clean settle says nothing about gaps it does not have -- an empty
-        // `verdictless` key would still read as a caveat worth chasing.
         let statuses = vec![lane("rust-tests", NodeCheckState::Passed)];
         let clean = ChecksSnapshot {
             settlement: classify(&statuses, HeadTurn::Idle, false),
@@ -1609,9 +1424,6 @@ mod tests {
         assert!(value.get("verdictless").is_none());
         assert!(value.get("note").is_none());
 
-        // A wave that could not be prepared stops every lane on one reason:
-        // `lanes` names them on one line, the note states the reason once,
-        // and `verdictless` stays the machine-readable list.
         let reason = "check preparation of `agent/x` conflicts with base `main`: Cargo.toml";
         let statuses: Vec<_> = ["api", "lint", "rust-tests"]
             .into_iter()

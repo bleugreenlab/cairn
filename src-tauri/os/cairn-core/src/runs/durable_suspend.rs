@@ -1,18 +1,3 @@
-//! The durable suspend/resume core.
-//!
-//! Suspending a turn is one mechanism with two clients: an explicit `waitFor`
-//! condition ([`super::owned_wait`]) and a `run` batch that outlived its grace
-//! window ([`super::run`]). Both persist an `agent_waits` row, park the warm
-//! process, and later deliver exactly one synthetic tool result plus exactly one
-//! continuation. Only the *trigger* differs, so only the trigger lives with its
-//! client; everything here -- the row, the first-writer-wins claim, the
-//! successor-collision handling, and startup reconciliation -- is shared.
-//!
-//! Order matters and is load-bearing: persist the row and yield the turn BEFORE
-//! arming anything that can resolve. Arming first let an already-satisfied
-//! condition resume the agent, which the subsequent park then re-suspended --
-//! the "never resumed" race (CAIRN-2970).
-
 use super::batches::{adopted, detached, PersistedSettlement};
 use super::host_wait_successor::emit_successor_turn_events;
 use super::{mcp_continuation, owned_wait};
@@ -28,18 +13,9 @@ use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-// In-process poll for a racing continuation to START the predecessor's successor
-// it just created. There is deliberately NO fixed cutoff: a healthy continuation
-// can legitimately take a while before `start_turn` (cold process spawn, DB
-// contention), so the resolver rechecks with exponential backoff (capped) for as
-// long as the host lives. Shutdown drops this task, handing ownership to startup
-// reconciliation.
 const COLLISION_POLL_INITIAL: Duration = Duration::from_millis(50);
 const COLLISION_POLL_MAX: Duration = Duration::from_secs(2);
 
-// Pacing for re-driving a resolution that returned an error while the host
-// stayed up -- a contended database, most often. Tests shrink it so a retry
-// does not cost seconds.
 #[cfg(not(test))]
 const RESOLVE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
@@ -48,14 +24,8 @@ const RESOLVE_RETRY_INITIAL: Duration = Duration::from_millis(5);
 const RESOLVE_RETRY_MAX: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const RESOLVE_RETRY_MAX: Duration = Duration::from_millis(40);
-/// How many times the live resolver retries a row whose result is already
-/// durable before handing it to the periodic sweep. Past this the failure is
-/// not transient, and a task spinning on it forever helps nobody.
 const DURABLE_RETRY_ATTEMPTS: u32 = 8;
 
-/// What a suspension is waiting for. Serialized into `agent_waits.condition_json`;
-/// the tag keeps the encoding forward-compatible, so adding a variant never
-/// invalidates rows written by an earlier host.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
@@ -64,21 +34,11 @@ pub enum Condition {
     Terminal {
         uri: String,
         slug: String,
-        /// The row the wait polls, resolved from the ref's own scope when the
-        /// wait armed. `None` only on a row armed before the owner was
-        /// recorded, which only ever named the waiting job's own terminal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<terminal_ref::TerminalOwner>,
         on: TerminalWaitEvent,
         phrase: Option<String>,
     },
-    /// A node's project check lanes settling. The job id is resolved once, when
-    /// the wait is armed, so a restart re-arms against the same node rather than
-    /// re-resolving a URI whose node may since have been renamed or archived.
-    /// Durable check requests settling: one by its URI, or every request a
-    /// node had open when the wait armed (`cairn:~/checks/requests`). Waiting
-    /// on your own requests is allowed: a request never depends on its
-    /// requester's turn ending, so the wait cannot deadlock.
     CheckRequests {
         uri: String,
         project_id: String,
@@ -87,122 +47,58 @@ pub enum Condition {
     Checks {
         uri: String,
         job_id: String,
-        /// The single suite watched, or `None` for the whole node.
         suite: Option<String>,
-        /// The waiter is the node whose lanes it watches. Such a wait is armed
-        /// only while a wave is in flight, and its own parked turn is read as
-        /// idle, because the turn it suspends is the one holding it open.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         own: bool,
     },
-    /// A run batch settling: its detached row leaving `parked`/`running`, or
-    /// the call that carried it ending. `job_id` owns the batch, and its
-    /// project's database holds the rows. Level-triggered from those rows, so
-    /// a restart re-arms it like any `waitFor`.
     Batch {
         uri: String,
         request_id: String,
         job_id: String,
         project: String,
     },
-    /// A `run` batch that outlived its grace window. Unlike the wait conditions
-    /// there is nothing to poll: the trigger is the awaited executor result,
-    /// held in memory by the host that suspended. A restart therefore cannot
-    /// re-drive it, and reconciliation resolves it to a typed failure instead
-    /// of stranding the agent (see [`reconcile`]).
     McpContinuation {
         state: mcp_continuation::McpContinuationState,
     },
     RunBatch {
-        /// The request the batch is placed under. Attempts of it are not named
-        /// here on purpose: a batch waiting for room is presented more than
-        /// once, so an attempt id would name whichever one happened to be in
-        /// flight when the call parked, and the request id is what cancellation
-        /// and reconciliation both address.
         request_id: String,
-        /// Whether the batch carried a `commit_msg`, so a host-restart failure
-        /// can be honest about what could have landed.
         commits: bool,
-        /// A short name for the batch, so its result can be told from a
-        /// sibling's when one turn resumes with several parked calls at once.
-        /// Optional with a serde default because rows written before this
-        /// existed carry no label and must stay readable.
         #[serde(default)]
         label: Option<String>,
-        /// The batch executes on the host (a response item, with whatever host
-        /// items share its batch) and holds no working tree, so it cannot
-        /// commit and does not hold its branch at the base-advance boundary.
-        /// Defaults to false so rows written before this existed keep holding.
         #[serde(default)]
         host: bool,
-        /// The batch's normalized payload, so a detached batch this wait turns
-        /// into still refuses an identical reissue.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<String>,
-        /// The batch runs against a pinned revision in a checkout of its own
-        /// (`branch:`), so the branch moving never disturbs it. This scope
-        /// marker does not determine branch commit authority.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         verdict_only: bool,
-        /// What a later runner process needs to settle and publish the batch
-        /// from a result it adopts after a restart, and where the batch was
-        /// placed. Absent on a host batch and on rows written before this
-        /// existed, whose commit then falls back to the precise report.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settlement: Option<Box<PersistedSettlement>>,
-        /// When the batch ends at the latest, recorded when its wait is
-        /// created so a reader of the parked call can tell a long build from
-        /// a stuck one. Shown only: the batch's own timeouts and ceiling are
-        /// enforced where it runs. Absent on rows written before this existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bound: Option<RunBound>,
     },
-    /// A waiting `cairn://requests` filing, answered by its request's outcome
-    /// ([`crate::operator_requests::wait`]). Level-triggered from the request
-    /// row, so a restart re-arms it like a `waitFor`.
     OperatorRequest {
         request_id: String,
-        /// Absent on waits parked before filing returned the contribution id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         contribution_id: Option<String>,
-        /// Attempts that had already reported when the call filed, so a
-        /// joined request's earlier failure does not answer this wait.
         #[serde(default)]
         settled_attempts: Vec<String>,
     },
-    /// A producer's `write` of a resume gate (a `context-self` artifact under
-    /// confirmPolicy `user`), answered by its gate owner
-    /// ([`crate::execution::gates::resume_gate`]): confirmed when version
-    /// `version` of the chain is confirmed, closed when its issue resolves or
-    /// its job ends. Level-triggered from the artifact row, so a restart
-    /// re-arms it like a `waitFor`. Feedback from the gate owner ends it
-    /// through [`steer_gate_feedback`], never through a generic escalation.
     ArtifactGate {
         artifact_job_id: String,
         output_name: String,
         version: i64,
-        /// The version's canonical address, for the label and the answer.
         #[serde(default)]
         artifact_uri: String,
     },
 }
 
-/// When a `run` batch ends at the latest, measured from its arrival: its
-/// declared need (the longest item timeout in parallel, their sum in order)
-/// when every item declared one, and otherwise the batch ceiling. Time a batch
-/// spends waiting for room before its items start can carry an item past it,
-/// so it is an honest bound for a reader, not a schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunBound {
-    /// Unix milliseconds.
     pub(crate) at_ms: i64,
-    /// Whether every item declared a timeout; false means only the ceiling
-    /// ends the batch.
     pub(crate) declared: bool,
 }
 
 impl RunBound {
-    /// The bound of the batch `payload` describes, arrived at `arrived_ms`.
     pub fn of_payload(payload: &serde_json::Value, arrived_ms: i64) -> Self {
         use cairn_common::run_contract::{declared_need_of_payload, RUN_BATCH_CEILING_MS};
         let (span_ms, declared) = match declared_need_of_payload(payload) {
@@ -216,10 +112,6 @@ impl RunBound {
     }
 }
 
-/// Retire a wait whose continuation has been taken over by a more specific
-/// durable suspension on the same tool call. No result or successor is created:
-/// the new owner is solely responsible for both. The pending-state CAS makes the
-/// transfer idempotent and refuses to steal from a resolver already in flight.
 #[derive(Debug, PartialEq)]
 pub enum RelinquishOutcome {
     Absent,
@@ -227,17 +119,8 @@ pub enum RelinquishOutcome {
     AlreadyClaimed,
 }
 
-/// The resolution a wait records when it hands its call over to an inner
-/// wait. The inner wait answers the call; this row answers nothing.
 pub(crate) const TRANSFERRED_OUTCOME: &str = r#"{"outcome":"transferred_to_inner_wait"}"#;
 
-/// The transfer is not where a run batch's branch hold ends: the batch keeps
-/// running behind its item's permission, and a withdrawn permission hands this
-/// row back. The hold is released when the batch answers, through
-/// [`deliver_held_inline`] or a park's [`resolve`].
-/// Wait `id` as this transaction holds it, `(job_id, state, kind)`. A writer
-/// reads its row before changing it, so the count it moves on the job is
-/// exactly the change its own write makes.
 async fn wait_now(
     c: &cairn_db::storage::TrackedConnection,
     id: &str,
@@ -257,8 +140,6 @@ async fn wait_now(
     }
 }
 
-/// Move `job`'s `open_cairn_waits` for one wait of `kind` that went from
-/// `before` to `after`.
 async fn moved_wait(
     c: &cairn_db::storage::TrackedConnection,
     job: &str,
@@ -272,8 +153,6 @@ async fn moved_wait(
     Ok(())
 }
 
-/// [`moved_wait`] for a wait read with [`wait_now`] before a write that
-/// changed `changed` rows to `after`.
 async fn moved_if_changed(
     c: &cairn_db::storage::TrackedConnection,
     before: &Option<(String, String, Option<String>)>,
@@ -288,8 +167,6 @@ async fn moved_if_changed(
     }
 }
 
-/// Every `(job_id, kind)` a run-and-call-keyed wait write returned, moved
-/// from `before` to `after`.
 async fn moved_returned(
     c: &cairn_db::storage::TrackedConnection,
     mut rows: cairn_db::storage::TrackedRows,
@@ -341,9 +218,6 @@ pub async fn relinquish_to_inner_wait(
     }
 }
 
-/// The outer wait already transferred this call to an earlier permission.
-/// Only a fresh fence crossing in that approved operation's exact unstarted
-/// response turn may inherit the transfer. No other settled wait can be reused.
 pub(crate) async fn inherits_batch_permission_transfer(
     conn: &cairn_db::storage::TrackedConnection,
     run_id: &str,
@@ -369,23 +243,10 @@ pub(crate) async fn inherits_batch_permission_transfer(
     Ok(rows.next().await?.is_some())
 }
 
-/// Whether an external stop cancelled this suspension. A stop marks the row
-/// and nothing else (`orchestrator::lifecycle::stop`), so a resolver holding
-/// work only it can end looks here. An unreadable row reads as not cancelled:
-/// the work then runs to its own bound, which is the safe side.
 pub async fn was_cancelled(db: &LocalDb, id: &str) -> bool {
     wait_row_state(db, id).await.as_deref() == Some("cancelled")
 }
 
-/// Whether a trigger polling for this suspension's condition should keep going.
-///
-/// A trigger loses its row in two ways: a Stop cancels it, or something else
-/// resolves it first (a steered message ending a `waitFor`, see
-/// [`steer_parked_waits`]). Either way nothing it finds can be delivered, so
-/// a polling loop stands down rather than watching a resolved row until its
-/// condition happens to hit. No row at all is the inline phase, before the
-/// durable row exists, and an unreadable row reads as pending: the trigger then
-/// runs to its own bound, which is the safe side.
 pub(crate) async fn still_pending(db: &LocalDb, id: &str) -> bool {
     wait_row_state(db, id)
         .await
@@ -402,26 +263,15 @@ async fn wait_row_state(db: &LocalDb, id: &str) -> Option<String> {
     .flatten()
 }
 
-/// What a turn parked on its own durable calls is waiting for, as the hold
-/// description and the supersede decision both read it.
 #[derive(Debug, Default)]
 pub(crate) struct ParkedWaits {
-    /// Each active call's [`Condition::label`], in creation order.
     pub(crate) labels: Vec<String>,
-    /// Whether a steered message may set this park aside: every active call
-    /// is a parked `waitFor` or a `run` batch that runs on detached, and at
-    /// least one of them is still pending ([`steer_parked_waits`]).
     pub(crate) supersedable: bool,
-    /// What a reader should know about when a call resolves at the latest, such
-    /// as the deadline of a recovering terminal a wait is parked on.
     pub(crate) notes: Vec<String>,
-    /// When the oldest active call parked, in unix seconds.
     pub(crate) since: Option<i64>,
-    /// The earliest recorded bound among the active calls, in unix seconds.
     pub(crate) bound: Option<crate::messages::delivery::WaitBound>,
 }
 
-/// The active (pending or resolving) suspensions a parked turn holds.
 async fn active_waits_of_turn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -444,23 +294,11 @@ async fn active_waits_of_turn(
     Ok(found)
 }
 
-/// Who is ending a parked turn's calls early, which decides which calls it may
-/// end and what each is answered with.
 #[derive(Clone)]
 enum ParkClaim {
-    /// Evidence about a `waitFor`'s own subject (a restarting terminal's
-    /// notice): only `waitFor` calls end, each answered with `result`.
     TimedWaits { result: String },
-    /// A steered message, from any sender (tenet 1439): `waitFor` calls end,
-    /// and `run` batches detach ([`Condition::is_steerable`]).
     Message(crate::messages::delivery::MessageRef),
-    /// A direct message from someone who may confirm a parked resume gate:
-    /// only the gate's call ends, answered `changes_requested`.
     GateFeedback(crate::messages::delivery::MessageRef),
-    /// Something waking Cairn sent the job on its own behalf (a batch, check
-    /// or task result, a review, a terminal match): only a park on `waitFor`
-    /// durations alone ends, since a timer is the agent's guess at when that
-    /// news would come ([`crate::messages::delivery::waiting_waking_notice`]).
     Notice(crate::messages::delivery::NoticeRef),
 }
 
@@ -474,8 +312,6 @@ impl ParkClaim {
         }
     }
 
-    /// What the call is answered with. `waiting` is what its batch waits for
-    /// when no machine has it yet.
     fn result_for(&self, record: &Record, waiting: Option<&str>) -> String {
         match (self, &record.condition) {
             (Self::TimedWaits { result }, _) => result.clone(),
@@ -490,9 +326,6 @@ impl ParkClaim {
         }
     }
 
-    /// How the turn the claim resumes is classified: a notice re-enters the
-    /// agent as Cairn's own news, exactly as the timer elapsing would, and
-    /// every other claim answers someone who addressed it.
     fn resume_cause(&self) -> &'static str {
         match self {
             Self::Notice(_) => "system",
@@ -500,18 +333,11 @@ impl ParkClaim {
         }
     }
 
-    /// Whether these active calls are a park this claim may end: every one is
-    /// a call it may end, none is held (a held row is a call still answering on
-    /// its own socket), and at least one is still pending. Any other call
-    /// alongside keeps the whole turn held, since resuming would leave its
-    /// result owed to a turn the agent has left.
     fn may_end_all(&self, waits: &[(Record, String, bool)]) -> bool {
         only_calls_that(waits, |condition| self.may_end(condition))
     }
 }
 
-/// Whether every active call is unheld and passes `may_end`, and at least one
-/// is still pending.
 fn only_calls_that(waits: &[(Record, String, bool)], may_end: impl Fn(&Condition) -> bool) -> bool {
     waits
         .iter()
@@ -519,16 +345,10 @@ fn only_calls_that(waits: &[(Record, String, bool)], may_end: impl Fn(&Condition
         && waits.iter().any(|(_, state, _)| state == "pending")
 }
 
-/// Whether these active calls are a park a steered message may set aside:
-/// each is a `waitFor`, which only observes something, or a `run` batch, which
-/// runs on detached and reports to its handle. An MCP continuation has no
-/// detached form and an operator request waits on a person's hand, so either
-/// holds the whole park.
 fn steerable_waits_only(waits: &[(Record, String, bool)]) -> bool {
     only_calls_that(waits, Condition::is_steerable)
 }
 
-/// What the parked turn `turn_id` of `job_id` is waiting for.
 pub(crate) async fn parked_waits_of_turn(
     db: &LocalDb,
     job_id: &str,
@@ -550,8 +370,6 @@ pub(crate) async fn parked_waits_of_turn(
             notes.push(note);
         }
     }
-    // The wait rows record milliseconds and a hold reads seconds; this is the
-    // one place the two meet.
     let seconds = |ms: i64| ms.div_euclid(1000);
     Ok(ParkedWaits {
         labels: waits
@@ -576,9 +394,6 @@ pub(crate) async fn parked_waits_of_turn(
     })
 }
 
-/// The result a superseded `waitFor` call returns, so the agent reads why its
-/// wait ended early and who ended it: an agent's home, the operator, or
-/// `system`. The message itself arrives in the resume briefing.
 pub fn superseded_by_message_result(message: &crate::messages::delivery::MessageRef) -> String {
     serde_json::json!({
         "outcome": "superseded_by_message",
@@ -588,9 +403,6 @@ pub fn superseded_by_message_result(message: &crate::messages::delivery::Message
     .to_string()
 }
 
-/// The result a `waitFor` duration returns when a waking notice ends it early:
-/// the notice's name, and the same timing keys an elapsed timer reports. The
-/// notice itself arrives in the resume briefing.
 pub(crate) fn superseded_by_notice_result(
     notice: &crate::messages::delivery::NoticeRef,
     record: &Record,
@@ -604,27 +416,18 @@ pub(crate) fn superseded_by_notice_result(
     .to_string()
 }
 
-/// The outcome a `run` call answered early for a steered message records.
 const DETACHED_FOR_MESSAGE_OUTCOME: &str = "detached_for_message";
 
-/// Why a steered wait left its batch a detached row.
 pub const STEERED_WHILE_RUNNING: &str =
     "its call was answered early to deliver a message while the batch ran";
 
-/// Why a call open at its turn's end left its batch a detached row.
 pub const TURN_ENDED_WHILE_RUNNING: &str = "its turn ended while the batch ran";
 
-/// The result a parked `run` call returns when a steered message sets its
-/// turn's park aside: the batch carries on where it was (still waiting for a
-/// machine when `waiting` says so), and its result reaches the job as a
-/// notice. The note says each of those in a sentence, and that running it
-/// again would duplicate it.
 pub fn detached_by_message_result(
     message: &crate::messages::delivery::MessageRef,
     request_id: &str,
     waiting: Option<&str>,
 ) -> String {
-    // Only an agent's turn is steered, and its home has a batches collection.
     let handle = detached::batch_handle(None, None, request_id);
     let stands = match waiting {
         Some(waiting) => format!(
@@ -645,9 +448,6 @@ pub fn detached_by_message_result(
     .to_string()
 }
 
-/// What a parked run batch waits for while no machine has it, as its live
-/// control in this process says. `None` for any other condition, a batch
-/// already placed, or one whose task is not running here.
 fn unplaced_wait(condition: &Condition) -> Option<String> {
     let Condition::RunBatch { request_id, .. } = condition else {
         return None;
@@ -655,8 +455,6 @@ fn unplaced_wait(condition: &Condition) -> Option<String> {
     detached::live_control(request_id)?.unplaced_wait()
 }
 
-/// Whether a stored resolution is a `run` call answered early for a message,
-/// whose batch's own result goes to its detached row rather than to this wait.
 fn is_detached_for_message(resolution: Option<&str>) -> bool {
     resolution
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
@@ -666,30 +464,6 @@ fn is_detached_for_message(resolution: Option<&str>) -> bool {
         })
 }
 
-/// Set a parked turn's park aside for a steered message, from any sender
-/// (tenet 1439): resume it with the message without cancelling anything.
-///
-/// A `waitFor` only observes something, so ending it loses nothing: the agent
-/// resumes with the message and can wait again. A `run` batch keeps running,
-/// on a machine or, for a host batch, in its own task inside Cairn: its call
-/// is answered with [`detached_by_message_result`], and in
-/// the same write the batch becomes a `running` detached row, which its own
-/// resolver settles and reports to the job as a notice when it finishes (the
-/// cairn/6145 path). Anything else parked in the same turn has no such form,
-/// and then nothing is steered.
-///
-/// The decision and the claim are one write. Every eligible row moves
-/// `pending -> resolving` carrying its result, exactly the first-writer-wins
-/// transition any resolver takes, so a trigger or batch that finishes later
-/// loses the race harmlessly and a resolver that got there first leaves nothing
-/// eligible. The resume itself is the ordinary owner's path
-/// ([`drive_resolution`] replaying the claimed rows): it answers each call,
-/// elects one resumer, settles any native goal pause, and starts the successor
-/// turn that drains the pending `direct:` pushes.
-///
-/// Returns the steered calls' labels, or `None` when the park is not one an
-/// steered message may set aside. The resume runs on the ambient runtime; with none, the
-/// claimed rows are re-driven by the periodic sweep of stale `resolving` rows.
 pub(crate) fn steer_parked_waits(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -706,14 +480,6 @@ pub(crate) fn steer_parked_waits(
     )
 }
 
-/// End `job_id`'s parked resume gate for a direct message from someone who
-/// may confirm it: its `write` call answers `changes_requested`, and the turn
-/// resumes with the message in its briefing. The caller has established the
-/// sender's authority ([`crate::execution::gates::resume_gate::may_answer`]).
-///
-/// `None` when nothing is parked on a gate, or the gate's turn has yielded but
-/// not parked yet: resuming then would race the park (CAIRN-2970), so the
-/// message is left to the ordinary delivery ladder, which holds it.
 pub(crate) fn steer_gate_feedback(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -747,13 +513,6 @@ pub(crate) fn steer_gate_feedback(
     .map(|labels| (labels, record)))
 }
 
-/// End `job_id`'s park on `waitFor` durations alone for a waking notice Cairn
-/// sent it ([`crate::messages::delivery::waiting_waking_notice`]): each
-/// duration answers `superseded_by_notice`, and the turn resumes with the
-/// notice in its briefing. The same one-write claim and owner's resume as a
-/// steered message's ([`steer_parked_waits`]), so the timer's own resolver
-/// and the notice race to one winner. `None` when the park holds anything but
-/// durations, which keeps the whole park held.
 pub(crate) fn end_duration_park_for_notice(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -764,8 +523,6 @@ pub(crate) fn end_duration_park_for_notice(
     steer_with(orch, db, job_id, turn_id, ParkClaim::Notice(notice.clone()))
 }
 
-/// The parked resume gate of `job_id`, when its producer's `write` waits on
-/// one ([`cairn_db::pending_artifact_gate_sql!`]). A job has at most one.
 pub(crate) async fn pending_gate_record_conn(
     c: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -788,10 +545,6 @@ pub(crate) async fn pending_gate_record_conn(
     }
 }
 
-/// Claim pending wait `record` with `result` inside the caller's transaction,
-/// exactly as every resolver claims one: `pending -> resolving`, first writer
-/// wins. `false` when something else already answered it. The caller drives
-/// the claimed row with [`drive_resolution`] once its transaction commits.
 pub(crate) async fn claim_pending_conn(
     c: &cairn_db::storage::TrackedConnection,
     record: &Record,
@@ -817,8 +570,6 @@ pub(crate) async fn claim_pending_conn(
     Ok(true)
 }
 
-/// Claim the parked calls of `turn_id` that `claim` may end, and resume the
-/// turn through their ordinary owner's path.
 fn steer_with(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -841,8 +592,6 @@ fn steer_with(
         Ok(runtime) => {
             let (orch, db) = (orch.clone(), db.clone());
             cairn_common::task::spawn_on(&runtime, async move {
-                // A batch still running here takes its new detached row, so
-                // a parked one is admitted by its own placement.
                 for (record, _) in &records {
                     if let Condition::RunBatch { request_id, .. } = &record.condition {
                         if let Some(control) = detached::live_control(request_id) {
@@ -850,8 +599,6 @@ fn steer_with(
                         }
                     }
                 }
-                // In order, so every sibling but the last stands down and the
-                // last one out drives the turn's single resume.
                 for (record, result) in records {
                     drive_resolution(&orch, &db, &record, &result, true).await;
                 }
@@ -864,11 +611,6 @@ fn steer_with(
     Ok(Some(labels))
 }
 
-/// The claim half of [`steer_parked_waits`] and [`supersede_terminal_waits`]:
-/// decide and transition in one write, so no resolver can land between the
-/// eligibility read and the claim, and a batch's wait never ends without its
-/// detached row. Returns each claimed call with the result it was answered
-/// with.
 async fn claim_parked_waits(
     db: &LocalDb,
     job_id: &str,
@@ -913,7 +655,6 @@ async fn claim_parked_waits(
                     Some(record.condition.kind()),
                 )
                 .await?;
-                // A no-op for every condition but a run batch.
                 detached::insert_converted_as(
                     c,
                     &record.id,
@@ -934,8 +675,6 @@ async fn claim_parked_waits(
     .map_err(|error| error.to_string())
 }
 
-/// The terminal a cycling notice is about: its canonical URI when the owner's
-/// home resolved, and always its owning job and slug.
 pub(crate) struct CyclingTerminal<'a> {
     pub(crate) uri: Option<&'a str>,
     pub(crate) job_id: &'a str,
@@ -943,7 +682,6 @@ pub(crate) struct CyclingTerminal<'a> {
 }
 
 impl CyclingTerminal<'_> {
-    /// Whether a parked condition waits on this terminal.
     fn is_waited_on_by(&self, waiting_job: &str, condition: &Condition) -> bool {
         let Condition::Terminal {
             uri, slug, owner, ..
@@ -963,19 +701,6 @@ impl CyclingTerminal<'_> {
     }
 }
 
-/// End `job_id`'s parked `waitFor` on a terminal whose machine is about to
-/// restart, so the owner reads the notice while it can still act on it.
-///
-/// A notice about the terminal is evidence about the wait itself, so ending
-/// the wait loses nothing: the agent resumes with `result` as the wait's own
-/// answer and can wait again. Only a pure `waitFor` park is ended: a turn that
-/// also has a `run` batch or an MCP continuation in flight is never resumed
-/// early, and the notice then reaches it as a message.
-/// The claim is the same atomic `pending -> resolving` write, so a wait
-/// already resolved (by an earlier notice, or by the terminal itself) is never
-/// touched again.
-///
-/// Returns the labels of the calls this ended.
 pub(crate) async fn supersede_terminal_waits(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -1012,8 +737,6 @@ pub(crate) async fn supersede_terminal_waits(
         labels.extend(records.iter().map(|(record, _)| record.condition.label()));
         let (orch, db) = (orch.clone(), db.clone());
         cairn_common::task::spawn(async move {
-            // In order, so every sibling but the last stands down and the
-            // last one out drives the turn's single resume.
             for (record, result) in records {
                 drive_resolution(&orch, &db, &record, &result, true).await;
             }
@@ -1022,10 +745,6 @@ pub(crate) async fn supersede_terminal_waits(
     Ok(labels)
 }
 
-/// The inverse of [`relinquish_to_inner_wait`], for an inner wait that was
-/// withdrawn rather than answered: the outer run-batch wait owns the call
-/// again, so the batch's own result reaches the agent. Matches only a row that
-/// the transfer itself retired, so it cannot reopen one resolved any other way.
 pub async fn reclaim_from_inner_wait(
     conn: &cairn_db::storage::TrackedConnection,
     run_id: &str,
@@ -1045,14 +764,6 @@ pub async fn reclaim_from_inner_wait(
     Ok(changed > 0)
 }
 
-/// Hold a run-batch resolver whose call a permission took over until that
-/// permission leaves `pending`.
-///
-/// A batch whose item did not come back suspended settled without the
-/// permission's answer, so the permission is about to be withdrawn (its batch
-/// context has closed) and the withdrawal hands this row back. Resolving first
-/// would find the row still transferred and drop the batch's result. The wait
-/// is bounded by the inline budget: a watched permission wait cannot outlive it.
 pub async fn await_inner_wait_release(db: &LocalDb, record: &Record) {
     let deadline = tokio::time::Instant::now()
         + cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET
@@ -1088,20 +799,11 @@ pub async fn await_inner_wait_release(db: &LocalDb, record: &Record) {
     }
 }
 
-/// Whether a batch has branch commit authority. The durable hold begins only
-/// when a machine grants it, not while it queues; readers also check the
-/// batch's bound/running state. The hold defers base advance, regeneration,
-/// teardown, landing and other batches' publication, never a file `write`,
-/// whose commit the batch's delta is merged onto at publication. A commitless batch never holds the branch:
-/// its checkout is aligned at entry and guarded by the executor's
-/// residency operation lock through all commands. Logical writes do not edit
-/// that checkout, and terminal refresh is deferred while its home is occupied.
 pub fn run_batch_holds_branch(commits: bool, host: bool) -> bool {
     commits && !host
 }
 
 impl Condition {
-    /// Whether this condition names a batch with branch commit authority.
     pub fn holds_branch(&self) -> bool {
         match self {
             Condition::RunBatch { commits, host, .. } => run_batch_holds_branch(*commits, *host),
@@ -1109,25 +811,14 @@ impl Condition {
         }
     }
 
-    /// A machine batch outlives its call even when it has no commit authority.
-    /// Its durable lifecycle must survive abandonment until its result settles.
     pub(crate) fn is_tree_run_batch(&self) -> bool {
         matches!(self, Condition::RunBatch { host: false, .. })
     }
 
-    /// Whether a steered message may answer this call early and resume its
-    /// turn without cancelling anything: a `waitFor`, or a run batch, which
-    /// runs on detached. A parked host batch always may: it parked because it
-    /// holds an item allowed past the window, and its task runs on in this
-    /// process and settles the detached row the claim writes, exactly as a
-    /// batch that went to the background does. A restart ends it, as it ends
-    /// any host batch, and its row then reports that it ran inside Cairn.
     pub(crate) fn is_steerable(&self) -> bool {
         self.is_wait_for() || matches!(self, Condition::RunBatch { .. })
     }
 
-    /// Whether this is a `waitFor` condition, which only observes something,
-    /// rather than a call whose result is work in flight.
     pub(crate) fn is_wait_for(&self) -> bool {
         matches!(
             self,
@@ -1139,8 +830,6 @@ impl Condition {
         )
     }
 
-    /// The serde tag this condition is stored under, which is also the row's
-    /// `kind` column.
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Condition::Duration => "duration",
@@ -1155,12 +844,6 @@ impl Condition {
         }
     }
 
-    /// A short, human-readable name for the call this suspension parked.
-    ///
-    /// It exists to distinguish one result from another when a turn resumes
-    /// with several, so it names what the agent asked for rather than what the
-    /// resolver polls: the question it answers is "which of the calls I issued
-    /// is this?".
     pub fn label(&self) -> String {
         match self {
             Condition::Duration => "waitFor: duration".to_string(),
@@ -1182,8 +865,6 @@ impl Condition {
                 label: Some(label), ..
             } => format!("run: {label}"),
             Condition::RunBatch { label: None, .. } => "run batch".to_string(),
-            // The stored id is internal; the resumed result names the request
-            // by its numbered address.
             Condition::OperatorRequest { .. } => "write: operator request".to_string(),
             Condition::ArtifactGate {
                 output_name,
@@ -1194,13 +875,6 @@ impl Condition {
     }
 }
 
-/// A wait's condition as one `agent_waits` row stores it: the JSON and the
-/// columns the scheduler reads instead of opening it.
-///
-/// The derived columns are a function of the condition and the row's
-/// `deadline_ms` alone, never of its `state`, so a state transition cannot make
-/// them stale. They are written only by [`INSERT_WAIT_SQL`] and
-/// [`STORE_CONDITION_SQL`], in the same statement as the JSON they derive from.
 #[derive(Clone)]
 pub(crate) struct ConditionColumns {
     pub(crate) json: String,
@@ -1227,14 +901,10 @@ impl ConditionColumns {
     }
 }
 
-/// The one statement that creates a wait row.
 const INSERT_WAIT_SQL: &str = "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,kind,due_at_ms,next_poll_at_ms,pending_prompt_id,state,created_at,hold) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'pending',?13,?14)";
 
-/// The one statement that rewrites an active wait's condition.
 const STORE_CONDITION_SQL: &str = "UPDATE agent_waits SET condition_json=?2,deadline_ms=?3,kind=?4,due_at_ms=?5,next_poll_at_ms=?6,pending_prompt_id=?7 WHERE id=?1 AND state IN ('pending','resolving')";
 
-/// Rewrite an active wait's condition and deadline, reporting whether the row
-/// was still active.
 pub(crate) async fn store_condition(
     db: &LocalDb,
     wait_id: &str,
@@ -1252,8 +922,6 @@ pub(crate) async fn store_condition(
     .map_err(|error| error.to_string())
 }
 
-/// [`store_condition`] inside the caller's transaction, from columns already
-/// derived for `deadline_ms`.
 pub(crate) async fn store_columns_conn(
     conn: &cairn_db::storage::TrackedConnection,
     wait_id: &str,
@@ -1276,8 +944,6 @@ pub(crate) async fn store_columns_conn(
         )
         .await?
         == 1;
-    // The kind can change in place, and a pending wait on a person does not
-    // count: the state stays, so the count moves by the kind alone.
     if let (true, Some((job, state, old_kind))) = (stored, &before) {
         use cairn_db::stored_status::jobs::{add_open_cairn_waits, wait_delta};
         let delta = wait_delta(
@@ -1289,8 +955,6 @@ pub(crate) async fn store_columns_conn(
     Ok(stored)
 }
 
-/// One suspended call: the parked turn, the tool call awaiting a result, and
-/// what it is waiting for.
 #[derive(Clone)]
 pub struct Record {
     pub id: String,
@@ -1301,16 +965,10 @@ pub struct Record {
     pub tool_use_id: String,
     pub condition: Condition,
     pub deadline: Option<i64>,
-    /// Start of this condition, before any inline wait. For durations the
-    /// deadline minus this timestamp is the original requested length, even
-    /// when the row is inserted or its inline hold is cleared later.
     pub created: i64,
 }
 
 impl Record {
-    /// When this call ends at the latest by what its row records, in unix
-    /// milliseconds: a `run` batch's stored [`RunBound`], and otherwise the
-    /// row's deadline. For display; nothing acts on it.
     pub(crate) fn recorded_bound_ms(&self) -> Option<crate::messages::delivery::WaitBound> {
         use crate::messages::delivery::{WaitBound, WaitBoundKind};
         match &self.condition {
@@ -1330,24 +988,6 @@ impl Record {
     }
 }
 
-/// The turn a callback that is about to suspend belongs to.
-///
-/// Normally this is the process's own live turn. But a turn that has already
-/// parked one of its calls reports no live turn at all: parking transitions the
-/// process to idle, which is what makes a long wait's warm process reclaimable.
-/// A sibling call still crossing its own grace window would then find nothing to
-/// bind to and fall back to awaiting inline — the exact loss concurrent
-/// suspension exists to prevent, reintroduced by a few hundred milliseconds of
-/// scheduling jitter between two calls that crossed grace together.
-///
-/// So a parked run answers with the turn its own active suspension belongs to. A
-/// job runs one turn at a time, so an active row names the turn that is parked,
-/// and a callback arriving while it is parked came from that turn.
-///
-/// Guessing wrong is harmless by construction: correlation is scoped to that
-/// turn's transcript, so a callback that did not come from it finds no call of
-/// its own to claim and falls back to awaiting inline exactly as it does today.
-/// Nothing here can answer a call that belongs to someone else.
 pub async fn suspending_turn_id(orch: &Orchestrator, db: &LocalDb, run_id: &str) -> Option<String> {
     if let Some(turn_id) = orch.process_state.get_current_turn_id(run_id) {
         return Some(turn_id);
@@ -1370,7 +1010,6 @@ pub async fn suspending_turn_id(orch: &Orchestrator, db: &LocalDb, run_id: &str)
     .flatten()
 }
 
-/// The run's session id, which a suspension needs to bind its synthetic result.
 pub async fn run_session(db: &LocalDb, id: &str) -> Result<Option<String>, String> {
     let id = id.to_string();
     db.read(|c| {
@@ -1390,30 +1029,17 @@ pub async fn run_session(db: &LocalDb, id: &str) -> Result<Option<String>, Strin
     .map_err(|e| e.to_string())
 }
 
-/// The typed outcome that marks a suspension abandoned, in the transcript and
-/// in the row's own stored resolution. Startup reads it to tell a decision
-/// already made apart from a wait still to be driven.
 const ABANDONED_OUTCOME: &str = "abandoned";
 
-/// Why a suspension was abandoned.
-///
-/// Both causes store the same `outcome`, so everything that recognizes an
-/// abandonment — the resolver's stand-down, startup reconciliation, the
-/// continuation claim — keeps recognizing it. The cause is the discriminator a
-/// reader uses to say *who* abandoned it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AbandonCause {
-    /// A newer turn of the same job suspended, proving this one's turn gone.
     Superseded,
-    /// The operator compacted the job's session, killing the turn that parked.
     OperatorCompact,
 }
 
 impl AbandonCause {
     const ALL: [AbandonCause; 2] = [AbandonCause::Superseded, AbandonCause::OperatorCompact];
 
-    /// The cause a stored resolution names. A resolution written before causes
-    /// existed carries none, and every such row was a supersession.
     fn of(resolution: Option<&str>) -> Self {
         let cause = resolution
             .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
@@ -1430,13 +1056,6 @@ impl AbandonCause {
     }
 }
 
-/// What an abandoned suspension's own call is told. A wait row can outlive the
-/// turn that created it, and that turn's tool use would otherwise dangle in the
-/// transcript with no result at all.
-///
-/// The supersession payload carries no `cause` field: it is byte-identical to
-/// what rows written before causes existed hold, which keeps the exact-payload
-/// comparison in [`claim_continuation`] true for them.
 fn abandoned_result(cause: AbandonCause) -> String {
     match cause {
         AbandonCause::Superseded => serde_json::json!({
@@ -1452,53 +1071,22 @@ fn abandoned_result(cause: AbandonCause) -> String {
     .to_string()
 }
 
-/// What any failure to establish suspension is told. The underlying error
-/// is storage detail an agent cannot act on, so it goes to the log.
 const SUSPENSION_UNAVAILABLE: &str =
     "This call could not be suspended, so nothing is waiting on it now. Reissue it if the work still matters.";
 
-/// A suspension's deferred park, handed to the caller that must wait for it.
-///
-/// The park is what interrupts the agent's turn, and it is deliberately not
-/// immediate: the suspension's own tool result has to reach the agent first, or
-/// the CLI attributes the cancelled call to the user (see
-/// [`crate::orchestrator::lifecycle::SUSPEND_HANDOFF_GRACE`]). Resolution is
-/// therefore gated on this instead of starting the moment [`suspend`] returns.
 pub struct ParkHandoff(tokio::sync::oneshot::Receiver<()>);
 
 impl ParkHandoff {
-    /// Wait for the predecessor turn to be parked and for the park's post-park
-    /// steer attempt to finish: a steered message or waking notice that reached
-    /// the turn during the handoff has had its nudge (which may still hold or
-    /// fail) before this returns, so a resolver armed on it never races that
-    /// nudge.
-    ///
-    /// `false` means the park failed, so the predecessor is still live: the
-    /// caller must NOT resolve, and leaves its pending row for startup
-    /// reconciliation rather than resuming a run that was never suspended.
     pub async fn parked(self) -> bool {
         self.0.await.is_ok()
     }
 }
 
-/// Establish durable suspension: persist the row, yield the turn, and schedule
-/// the park.
-///
-/// Two phases, and the split is load-bearing in both directions. The row and the
-/// yielded turn land synchronously, before this returns, so nothing can resolve
-/// ahead of them (CAIRN-2970). The park is deferred by the handoff grace so the
-/// suspension's own tool result reaches the agent ahead of the interrupt
-/// (CAIRN-3162). Callers arm their resolver on the returned [`ParkHandoff`],
-/// which restores the original order: row, yield, park, then resolve.
 pub async fn suspend(
     orch: &Orchestrator,
     db: &LocalDb,
     record: &Record,
 ) -> Result<ParkHandoff, String> {
-    // A suspension exists to answer one specific provider call, so it cannot be
-    // established without one. Every caller binds an id before it gets here;
-    // refusing rather than inserting is what keeps a blank id out of the table,
-    // where the per-call uniqueness bound would silently stop bounding anything.
     if record.tool_use_id.trim().is_empty() {
         log::warn!(
             "refusing to suspend run {} on no bound tool call",
@@ -1506,19 +1094,11 @@ pub async fn suspend(
         );
         return Err(SUSPENSION_UNAVAILABLE.to_string());
     }
-    // Reject a known competing owner before touching provider state. The same
-    // check remains in the insert transaction below because permission can win
-    // after this read and before the row lands.
     let turn_owner = orch
         .process_state
         .capture_turn_owner(&record.run_id, &record.turn_id);
     validate_run_batch_ownership(db, record).await?;
-    // Codex decides whether to continue a goal as soon as its provider turn
-    // becomes idle. Claim that decision before publishing the yielded turn or
-    // returning the suspension marker: the delayed interrupt is intentionally
-    // after the marker, and pausing only there leaves the marker-to-interrupt
-    // window owned by the provider. The status response is validated, so a
-    // provider that acknowledges the request without applying it fails closed.
+    // WHY: Codex chooses whether to continue when its provider turn ends, so claim the pause before yielding.
     let goal_pause = pause_goal_for_park(orch, record, turn_owner.as_ref())?;
     let established = async {
         supersede_abandoned(orch, db, record).await?;
@@ -1529,7 +1109,6 @@ pub async fn suspend(
     Ok(finish_park(orch, db, record, yielded, turn_owner).await)
 }
 
-/// Claim the native goal's continue decision for a park, or fail.
 fn pause_goal_for_park(
     orch: &Orchestrator,
     record: &Record,
@@ -1553,8 +1132,6 @@ fn pause_goal_for_park(
     )
 }
 
-/// Pass an establishing write's outcome through, restoring the native goal's
-/// prior status when the write failed.
 fn settle_goal_pause<T>(
     orch: &Orchestrator,
     record: &Record,
@@ -1585,15 +1162,6 @@ fn settle_goal_pause<T>(
     }
 }
 
-/// Hold a call open on its socket under the durable record a park would take.
-///
-/// A `run` call that outlives the grace window but is still inside its
-/// declared work window stays on its socket, and this row is what gives it a
-/// park's restart behavior while it does: one row, one resolver binding, held
-/// open rather than handed off. Nothing is yielded and nothing is parked. The
-/// call then leaves the hold exactly one way: [`deliver_held_inline`] when it
-/// answers in time, or [`convert_hold_to_park`] when it cannot. A host restart
-/// mid-hold is reconciled like any park ([`reconcile`]).
 pub async fn hold(orch: &Orchestrator, db: &LocalDb, record: &Record) -> Result<(), String> {
     if record.tool_use_id.trim().is_empty() {
         log::warn!(
@@ -1607,33 +1175,15 @@ pub async fn hold(orch: &Orchestrator, db: &LocalDb, record: &Record) -> Result<
     insert_as(db, record, Establish::Hold).await.map(|_| ())
 }
 
-/// How a held call's inline delivery went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeldDelivery {
-    /// The row is resolved as delivered on the call's own socket; nothing will
-    /// wake for it.
     Delivered,
-    /// The row is still held, but its turn is no longer running (a sibling
-    /// call parked it), so the result has to reach the turn durably instead.
     TurnYielded,
-    /// Something else settled the row first: a stop cancelled it, or an
-    /// item's own permission took the call over.
     Gone,
 }
 
-/// The resolution a held call's row records when it answered on its socket.
 pub const DELIVERED_INLINE_OUTCOME: &str = r#"{"outcome":"delivered_inline"}"#;
 
-/// Settle a held call that is answering on its own socket, BEFORE the reply
-/// leaves the host: the row resolves with no stored result and no successor,
-/// and the reconciler (which selects only pending and resolving rows) never
-/// wakes for it.
-///
-/// Only a batch that has answered is delivered, so its branch hold ends here
-/// whichever way the row went: resolved now, or already retired by a stop or by
-/// an item's permission that took the call over while the batch kept running.
-/// The replay deferred behind the hold is served from here. A row still held
-/// becomes a park, and that park's resolution releases the hold instead.
 pub async fn deliver_held_inline(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1686,14 +1236,6 @@ async fn settle_held_inline(db: &LocalDb, record: &Record) -> Result<HeldDeliver
     .map_err(|error| error.to_string())
 }
 
-/// Settle a held call that answered early with its batch's handle because a
-/// steered message set it aside (tenet 1439), BEFORE that reply leaves the
-/// host. The row resolves as delivered on the call's own socket whatever its
-/// turn's state, since the call has answered there; the batch's result now
-/// belongs to its detached row, written before this, which holds the branch
-/// until the batch settles. Releasing this row's own hold therefore serves a
-/// deferred replay only once no other hold remains. Reports whether the row
-/// was still held: a stop or an item's permission may have settled it first.
 pub async fn release_hold_answered_early(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1728,10 +1270,6 @@ pub async fn release_hold_answered_early(
     Ok(released)
 }
 
-/// Turn a held call into an ordinary park, in place: the same row stops
-/// being held, the turn yields, and the park is scheduled exactly as
-/// [`suspend`] schedules it. Fails when the row is no longer held (a stop or
-/// an item's permission settled it first), and then nothing is yielded.
 pub async fn convert_hold_to_park(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1772,29 +1310,6 @@ pub async fn convert_hold_to_park(
     Ok(finish_park(orch, db, record, yielded, turn_owner).await)
 }
 
-/// Turn the pending wait of a `run` batch (`batch`) into a more specific wait
-/// of the same call under `condition`, in place: an MCP item whose server
-/// asked for input, or opened a task, after its batch was held or parked.
-/// Returns the row as it stands now.
-///
-/// In place because a call has exactly one wait row, ever: `agent_waits` is
-/// unique on `(run_id, tool_use_id)` whatever the row's state. So the row keeps
-/// its id and the batch's identity (job, run, session, turn, tool call, and the
-/// native goal pause staked under that id), and only its condition changes,
-/// through the one condition writer. Its age restarts with the new condition,
-/// so a continuation's scheduler still holds its first transition back until
-/// the item's suspension marker has reached the provider. The batch's resolver
-/// stands down when its batch answers with that marker.
-///
-/// A batch still holding its call on the socket is parked by this, as
-/// [`suspend`] parks a call. One that had already parked keeps the park it
-/// has, so the turn is parked once.
-///
-/// A row whose batch held the branch stops holding it here, so the takeover
-/// releases that hold through the same seam a batch's resolution does.
-///
-/// Fails, writing nothing, when the row is no longer the batch's pending
-/// wait: a stop cancelled it, or its own resolver claimed it first.
 pub async fn take_over_run_batch(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1822,32 +1337,22 @@ pub async fn take_over_run_batch(
     let goal_pause = pause_goal_for_park(orch, &record, turn_owner.as_ref())?;
     let converted = convert_run_batch(db, &record).await;
     let (yielded, parks) = settle_goal_pause(orch, &record, goal_pause, converted)?;
-    // A committing batch row holds the branch; the continuation it became holds
-    // nothing and will never resolve as a batch. So this is where that hold
-    // ends, and the replay deferred behind it is served from here, as from
-    // every other exit of a batch's wait.
     if batch.condition.holds_branch() {
         crate::orchestrator::base_advance::on_branch_hold_released(orch, &batch.job_id);
     }
     if parks {
-        // Nothing awaits this park: the continuation's scheduler is what
-        // holds its first transition back.
         let _ = finish_park(orch, db, &record, yielded, turn_owner).await;
     }
     Ok(record)
 }
 
-/// The write half of [`take_over_run_batch`]: rewrite the batch's pending row
-/// as `r`, and yield its turn when the batch was still holding the call.
-/// Reports whether the turn yielded here and whether the call still has its
-/// park to schedule (it does only when it was held).
 async fn convert_run_batch(db: &LocalDb, r: &Record) -> Result<(bool, bool), String> {
     let run_id = r.run_id.clone();
     let r = r.clone();
     db.write(|c| {
         let r = r.clone();
         Box::pin(async move {
-            // Closed before the writes below touch the same table.
+            // WHY: Drop the cursor before writing to the same table.
             let held = {
                 let mut rows = c
                     .query(
@@ -1892,8 +1397,6 @@ async fn convert_run_batch(db: &LocalDb, r: &Record) -> Result<(bool, bool), Str
     })
 }
 
-/// The tail every park shares once its row is pending and its turn yielded:
-/// announce the yield, release the turn, and schedule the park.
 async fn finish_park(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1901,14 +1404,6 @@ async fn finish_park(
     yielded: bool,
     turn_owner: Option<crate::agent_process::process::ProcessTurnOwner>,
 ) -> ParkHandoff {
-    // Say out loud that the turn parked. The row and the yield land inside one
-    // write, which announces nothing on its own, and every reader of turn state
-    // caches until something invalidates it -- so without this the node keeps
-    // reading as it did before the park for as long as the park lasts. The
-    // transcript is the sharpest case: a parked call's row has no verdict to
-    // draw and no turn it can call running, which is how a live batch came to
-    // render as neither (CAIRN-3340). The prompt and permission suspensions
-    // announce their own yields the same way (`planning`, `permission`).
     if yielded {
         let change = crate::notify::turn_db_change_for_id(db, &record.turn_id, "update").await;
         let _ = orch.services.emitter.emit("db-change", change);
@@ -1968,30 +1463,15 @@ async fn validate_run_batch_ownership(db: &LocalDb, r: &Record) -> Result<(), St
     Ok(())
 }
 
-/// Which kind of active row an establishing write lands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Establish {
-    /// An ordinary park: the row and the yielded turn land together.
     Park,
-    /// A call held open on its socket: the row lands with `hold='inline'` and
-    /// the turn keeps running.
     Hold,
-    /// A wait whose turn ended before it answered: the row lands with
-    /// [`SET_ASIDE_HOLD`] and nothing is yielded, since the turn is over.
     SetAside,
 }
 
-/// `agent_waits.hold` of a wait set aside at its turn's end. Its turn neither
-/// yields nor resumes: the result reaches the job as a notice
-/// ([`notify_job_of_result`]), and the call's own answer is the end-of-turn
-/// settlement's, never this row's.
 const SET_ASIDE_HOLD: &str = "set_aside";
 
-/// Establish a wait whose turn ended while it was still inside its inline
-/// budget. The provider closed the turn without taking the call's answer, so
-/// there is no turn to yield and no call to resume: the row exists so the wait
-/// survives (a restart re-arms it like any other) and its result reaches the
-/// job as a notice, which starts a turn when the job is at rest.
 pub async fn set_aside(orch: &Orchestrator, db: &LocalDb, record: &Record) -> Result<(), String> {
     if record.tool_use_id.trim().is_empty() {
         log::warn!(
@@ -2011,9 +1491,6 @@ pub async fn set_aside(orch: &Orchestrator, db: &LocalDb, record: &Record) -> Re
         .map_err(|_| SET_ASIDE_UNAVAILABLE.to_string())
 }
 
-/// A test's hold at a named point of a call's handling, keyed by the point and
-/// the call's provider id: `set_aside_insert` (a set-aside wait's insert) and
-/// `inline_select` (an inline wait, registered, before it races its outcomes).
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_holds {
     type Barrier = (
@@ -2024,8 +1501,6 @@ pub mod test_holds {
         std::sync::Mutex<std::collections::HashMap<String, Barrier>>,
     > = std::sync::LazyLock::new(Default::default);
 
-    /// Hold the next pass of `point` for `tool_use_id`: the first receiver
-    /// fires when it is reached, and sending on the second releases it.
     pub fn hold(
         point: &str,
         tool_use_id: &str,
@@ -2054,17 +1529,12 @@ pub mod test_holds {
     }
 }
 
-/// What a wait that could not be set aside at its turn's end answers.
 pub(crate) const SET_ASIDE_UNAVAILABLE: &str = "Your turn ended before this wait answered, and Cairn could not keep it, so nothing is waiting. Issue it again if it still matters.";
 
-/// What a wait set aside at its turn's end answers: it is kept, and when its
-/// result arrives. A duration wait names the clock time it fires.
 pub fn kept_at_turn_end_answer(record: &Record) -> String {
     kept_wait_answer(&record.condition.label(), record.deadline)
 }
 
-/// [`kept_at_turn_end_answer`] from a wait's label and deadline, as the
-/// end-of-turn settlement reads them from the row.
 pub(crate) fn kept_wait_answer(label: &str, deadline_ms: Option<i64>) -> String {
     let when = deadline_ms
         .and_then(chrono::DateTime::from_timestamp_millis)
@@ -2080,9 +1550,6 @@ pub(crate) fn kept_wait_answer(label: &str, deadline_ms: Option<i64>) -> String 
     )
 }
 
-/// Persist the suspension and, for a park, yield its turn in one write,
-/// reporting whether the turn was the one that yielded (it is already parked
-/// when a sibling call of the same turn got there first; a hold never yields).
 pub async fn insert(db: &LocalDb, r: &Record) -> Result<bool, String> {
     insert_as(db, r, Establish::Park).await
 }
@@ -2100,10 +1567,6 @@ async fn insert_as(db: &LocalDb, r: &Record, establish: Establish) -> Result<boo
                 return Err(DbError::internal("permission request already owns this tool call"));
             }
         }
-        // A job waits on one resume gate at a time: a competing write of the
-        // same job, even a sibling call of the same turn, is refused here, in
-        // the write that would establish it, so no two versions can each own
-        // a wait.
         if matches!(r.condition, Condition::ArtifactGate { .. })
             && pending_gate_record_conn(c, &r.job_id).await?.is_some()
         {
@@ -2128,15 +1591,12 @@ async fn insert_as(db: &LocalDb, r: &Record, establish: Establish) -> Result<boo
     })}).await.map_err(|error|{log::warn!("durable suspension insert failed for run {run_id}: {error}");SUSPENSION_UNAVAILABLE.to_string()})
 }
 
-/// What answering one suspension's call needs: which row, and which tool call in
-/// which turn it belongs to.
 struct SuspendedCall {
     id: String,
     run_id: String,
     session_id: String,
     turn_id: String,
     tool_use_id: String,
-    /// What the call waits on, when its stored condition could be read.
     condition: Option<Condition>,
 }
 
@@ -2153,32 +1613,6 @@ impl SuspendedCall {
     }
 }
 
-/// Clear the way for a new suspension, abandoning another turn's active row
-/// only on evidence about THAT row (tenet 1421).
-///
-/// A partial unique index on `(job_id, tool_use_id)` allows at most one active
-/// `agent_waits` row per call. A row that outlives the turn which created it
-/// would refuse that call's next suspension for the rest of the job's life --
-/// permanently degrading it to inline waiting -- unless it is cleared here
-/// (CAIRN-3159). Another turn suspending is not, by itself, evidence that a
-/// row was abandoned: a job does not run one turn at a time in every carrier
-/// (a Codex exec cell outlives the provider turn that opened it), and an
-/// inline-held run batch on an earlier turn is live work whose result the job
-/// still needs (cairn/6145 comment #8). The evidence that counts:
-///
-/// 0. its resolution finished in fact and only its final write is missing;
-/// 1. the row's call is the incoming one (same tool use id), so it would
-///    collide with the index;
-/// 2. a run batch whose batch is over: its task and its fleet request are both
-///    gone from this runner, which placed it (a batch from before a restart
-///    was settled by startup reconciliation);
-/// 3. any other wait whose session is no longer the job's current one: the
-///    session reconstruction CAIRN-3159 was written for, whose waiter is gone.
-///
-/// A row of the SAME turn is a sibling call parked alongside this one and is
-/// never touched (CAIRN-3232). A live run batch on an earlier turn is left
-/// pending; when it resolves, [`resolve`] hands its result to the job rather
-/// than resuming a turn the job has moved past.
 async fn supersede_abandoned(orch: &Orchestrator, db: &LocalDb, r: &Record) -> Result<(), String> {
     let current_session = db
         .query_opt(
@@ -2194,8 +1628,6 @@ async fn supersede_abandoned(orch: &Orchestrator, db: &LocalDb, r: &Record) -> R
         if wait.turn_id == r.turn_id {
             continue;
         }
-        // A row whose resolver already claimed its successor and delivered its
-        // result is finished in fact; its own columns say so.
         complete_resolution_in_fact(orch, db, &wait).await?;
         let evidence = if wait.tool_use_id == r.tool_use_id {
             "its call is the one suspending now"
@@ -2228,12 +1660,6 @@ async fn supersede_abandoned(orch: &Orchestrator, db: &LocalDb, r: &Record) -> R
     Ok(())
 }
 
-/// Abandon every active suspension of `job_id` because the operator compacted
-/// its session, reporting how many this call abandoned.
-///
-/// A row whose own resolver already claimed its successor is not abandoned
-/// here (see [`abandon`]); that successor turn is settled by the compaction
-/// itself, so its later adoption fails rather than reaching the new session.
 pub async fn abandon_job_waits_for_operator_compact(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2248,8 +1674,6 @@ pub async fn abandon_job_waits_for_operator_compact(
     Ok(abandoned)
 }
 
-/// Abandon every active suspension of `job_id` for `cause`, as supersession and
-/// operator compaction do, reporting how many this call abandoned.
 #[cfg(test)]
 pub(crate) async fn abandon_job_waits_for_test(
     orch: &Orchestrator,
@@ -2266,20 +1690,6 @@ pub(crate) async fn abandon_job_waits_for_test(
     Ok(abandoned)
 }
 
-/// Abandon one suspension: record the decision, answer its call, close the row.
-///
-/// The order is the crash contract, and each step covers a different way a host
-/// can die mid-abandonment.
-///
-/// The typed resolution is written FIRST, before anything observable, because it
-/// is what startup reads to tell an abandonment apart from a live wait. Without
-/// it, a restart would re-drive the row as an ordinary suspension, create a
-/// `WaitResolved` successor for a turn the job has already left, and resume an
-/// obsolete run — resurrecting the very suspension being discarded.
-///
-/// Closing the row comes LAST, because a row still in the re-driven set is a row
-/// reconciliation can finish. Closing first would hide an unanswered call inside
-/// a terminal state where nothing would ever look for it again.
 async fn abandon(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2287,44 +1697,20 @@ async fn abandon(
     cause: AbandonCause,
 ) -> Result<bool, String> {
     if !mark_abandoned(db, &call.id, cause).await? {
-        // Its own resolver owns the resume, so this must not answer or cancel it.
-        // But a row whose resolver already did everything a resolution does --
-        // claimed its successor, delivered its result -- is finished in fact and
-        // missing only its final state write, and leaving it active is what makes
-        // waiting single-use for the rest of the job's life. Complete it instead.
-        // A resolver genuinely mid-flight is left alone; this suspension is then
-        // refused rather than raced, and the retry succeeds.
         complete_resolution_in_fact(orch, db, call).await?;
         return Ok(false);
     }
-    // Answering holds the resolver guard when it is free, so the periodic sweep
-    // never mistakes this delivery claim for a stale one. A live resolver that
-    // already holds the guard is raced by the delivery claim itself, as before.
     let _guard = claim_resolver(orch, &call.id);
     finish_abandonment(orch, db, call, cause).await?;
     Ok(true)
 }
 
-/// Everything after the decision is recorded, and therefore also what startup
-/// runs to finish an abandonment a restart interrupted. It never creates a
-/// successor and never resumes the run.
-///
-/// Every abandonment ends here, so this is where an abandoned run batch's wait
-/// releases its branch hold. The batch's detached row usually holds the branch
-/// on past this, and its own ending releases it; but a batch that settled
-/// while the abandonment was unfinished found this wait still holding and
-/// released nothing, leaving this cancellation the last hold to end. The
-/// release rechecks every hold and serves a request at most once, so a
-/// redundant one is harmless.
 async fn finish_abandonment(
     orch: &Orchestrator,
     db: &LocalDb,
     call: &SuspendedCall,
     cause: AbandonCause,
 ) -> Result<(), String> {
-    // If the request result already reached the transcript, there is nothing
-    // to hand back. Otherwise this abandonment owns delivery; transfer it
-    // before answering the abandoned call.
     if let Some(Condition::OperatorRequest {
         request_id,
         contribution_id,
@@ -2355,16 +1741,6 @@ async fn finish_abandonment(
     cancelled
 }
 
-/// Write the terminal state a resolution earned but never recorded.
-///
-/// A resolution that claimed its successor and delivered its result has done
-/// everything a resolution does; if it then returned before its final
-/// `resolving -> resolved` write — a failed continuation, a dropped task — the row
-/// stays in the active set forever, and the partial unique index turns that into
-/// "the first wait works and every later one fails" for the rest of the job's
-/// life. The evidence for finishing it is the row's own columns, so this claims
-/// nothing and races nothing: a resolver still mid-flight has not set them yet
-/// and is left alone.
 async fn complete_resolution_in_fact(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2400,21 +1776,11 @@ async fn complete_resolution_in_fact(
     Ok(())
 }
 
-/// Why a superseded wait left its batch a detached row.
 pub(crate) const SUPERSEDED_WHILE_RUNNING: &str = "its wait was abandoned while the batch ran";
 
-/// Why an operator Compact's abandoned wait left its batch a detached row.
 pub(crate) const COMPACTED_WHILE_RUNNING: &str =
     "its session was compacted while the batch ran and its cancellation is not yet confirmed";
 
-/// Record the decision to abandon a suspension, reporting whether abandonment
-/// won the race against the row's own resolver.
-///
-/// `resolving` keeps the row in the set startup re-drives, and the typed
-/// resolution is the durable discriminator that sends it to
-/// [`finish_abandonment`] instead of a resume. Refusing a row whose continuation
-/// is already owned is the other half of [`claim_continuation`]'s exclusion:
-/// between abandoning this suspension and resuming it, exactly one write wins.
 async fn mark_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result<bool, String> {
     let id = id.to_string();
     db.write(|c| {
@@ -2445,12 +1811,6 @@ async fn mark_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result<b
                 )
                 .await?;
             moved_if_changed(c, &before, marked, "resolving").await?;
-            // Abandoning ends only the wait, never the batch's hold. Supersession
-            // leaves the batch running, so it keeps the result durable too.
-            // Operator Compact has asked the fleet to cancel the batch, but its
-            // process ends only when that `Cancel` lands, and until then it can
-            // still commit to the old tip: a batch that can disturb the branch
-            // keeps holding it until its own settlement says it is over.
             if let (true, Some((job_id, run_id, condition))) = (marked > 0, row) {
                 let condition = serde_json::from_str::<Condition>(&condition).ok();
                 let reason = match cause {
@@ -2480,15 +1840,11 @@ async fn mark_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result<b
     .map_err(|e| e.to_string())
 }
 
-/// Answer an abandoned call, at most once, by winning the same claim the row's
-/// own resolver would take. Best effort past the claim: the abandoned turn may
-/// already be gone, in which case there is nothing to answer.
 async fn deliver_abandonment(
     orch: &Orchestrator,
     db: &LocalDb,
     call: &SuspendedCall,
     cause: AbandonCause,
-    // A request wait's address, once its outcome was handed back to a wake.
     request: Option<Option<String>>,
 ) {
     match claim_result_delivery(db, &call.id).await {
@@ -2502,8 +1858,6 @@ async fn deliver_abandonment(
             return;
         }
     }
-    // Only supersession leaves the batch running. Compact answers with its
-    // typed cancellation cause, just like the other session-owned waits.
     let text = match (cause, &call.condition) {
         (AbandonCause::Superseded, Some(Condition::RunBatch { request_id, .. })) => serde_json::json!({
             "outcome": ABANDONED_OUTCOME,
@@ -2544,18 +1898,6 @@ async fn deliver_abandonment(
     }
 }
 
-/// Whether this suspension has visibly been overtaken — abandoned by a
-/// reconstructed turn, or cancelled by a user Stop — since the resolver claimed
-/// it.
-///
-/// This is an early out, deliberately not the fence. A read can only report the
-/// past, so acting on it is a race no matter how close it sits to the action;
-/// [`claim_continuation`] is what actually decides who resumes. What this buys
-/// is not correctness but tidiness: an abandoned suspension stops before
-/// building a successor turn nobody will ever start.
-///
-/// A row that has vanished is overtaken. A row that cannot be read is not: a
-/// transient read error should not strand a healthy wait forever.
 async fn overtaken(db: &LocalDb, id: &str) -> bool {
     match load_resolution(db, id).await {
         Ok(Some((state, resolution, _))) => {
@@ -2573,8 +1915,6 @@ async fn overtaken(db: &LocalDb, id: &str) -> bool {
     }
 }
 
-/// Whether a stored resolution is an abandonment. This is the durable record of
-/// a decision already made, so startup finishes it rather than reopening it.
 fn is_abandonment(resolution: Option<&str>) -> bool {
     resolution
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
@@ -2615,9 +1955,6 @@ async fn active_waits_for_job(db: &LocalDb, job_id: &str) -> Result<Vec<Suspende
     .map_err(|e| e.to_string())
 }
 
-/// Take an abandoned row out of the pending set with a typed outcome, so the
-/// job can suspend again. Delivering that outcome is a separate step behind the
-/// shared delivery claim, so cancelling never races another writer's answer.
 async fn cancel_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result<(), String> {
     let id = id.to_string();
     let now = chrono::Utc::now().timestamp_millis();
@@ -2636,23 +1973,8 @@ async fn cancel_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result
     .map_err(|e| e.to_string())
 }
 
-/// Why a stop's cancelled wait left its batch a detached row.
 pub(crate) const STOPPED_WHILE_RUNNING: &str = "its run was stopped while the batch ran";
 
-/// Cancel every active wait of `run_id` for an external stop (an operator
-/// Stop, a provider change), in one write that first withdraws the run's batch
-/// permissions naming `cause` and converts each run batch on a machine into a
-/// `running` detached row.
-///
-/// Cancelling the wait ends only the call's interest in the batch. Its process
-/// stops later, when the fleet's `Cancel` reaches its machine, and a provider
-/// change never sends one, so the batch runs on. Until it settles it may still
-/// commit to the old tip, so the detached row keeps the branch held at the
-/// mutation boundary and is settled by the batch's own resolver or, failing
-/// that, by the evidence [`detached::sweep_unreported`] requires.
-/// Commitless machine batches also keep their row, without holding the branch:
-/// their result delivery and reissue exclusion still outlive the cancelled call.
-/// Host batches end with their process and need no surviving machine record.
 pub(crate) async fn cancel_run_waits_for_stop(
     db: &LocalDb,
     run_id: &str,
@@ -2677,8 +1999,6 @@ pub(crate) async fn cancel_run_waits_for_stop(
     .map_err(|e| e.to_string())
 }
 
-/// Preserve each machine batch's retry evidence in the same transaction that
-/// ends its owner's interest in the result, regardless of the stop's cause.
 pub async fn cancel_run_waits_conn(
     c: &cairn_db::storage::TrackedConnection,
     run_id: &str,
@@ -2715,9 +2035,6 @@ pub async fn cancel_run_waits_conn(
     for (id, job_id, condition) in &batches {
         detached::insert_converted(c, id, job_id, run_id, condition, reason, now).await?;
     }
-    // A cancelled request wait's call will never carry the outcome, so it goes
-    // back to waking the node, in the same write that ends the call. Requests
-    // are install-local and live in this same database.
     for (job_id, request_id, contribution_id, settled_attempts) in &requests {
         let legacy_home = if contribution_id.is_none() {
             cairn_core_base::jobs::queries::home_uri_for_job_conn(c, job_id).await?
@@ -2745,23 +2062,12 @@ pub async fn cancel_run_waits_conn(
         params![run_id, now],
     )
     .await?;
-    // Exactly the open rows read above, in this transaction, are cancelled.
     for (job, state, kind) in &open {
         moved_wait(c, job, state, "cancelled", kind.as_deref()).await?;
     }
     Ok(())
 }
 
-/// Answer a suspended call, and — if it is the last of its turn's parked calls
-/// to settle — resume the turn exactly once.
-///
-/// A turn may park several of its calls at once, so this splits into per-call
-/// work and per-turn work. Answering the call on its own provider id is
-/// per-call, and every resolver does it. Building the successor turn, claiming
-/// the continuation and driving the resume are per-turn, and belong to whichever
-/// call settles last. "Last one out drives" is not a policy choice: a turn
-/// cannot resume while one of its own calls is still unanswered, so it is the
-/// only correct rule.
 pub async fn resolve<'a>(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2770,17 +2076,12 @@ pub async fn resolve<'a>(
     replay: bool,
 ) -> Result<(), String> {
     let outcome = resolve_inner(orch, db, r, result.into(), replay, None).await;
-    // Every exit may follow a terminal state write, including sibling stand-down
-    // and diversion to the job. The seam rechecks all branch holds, so an error
-    // or a duplicate resolver that left this row active cannot release it early.
     if let Condition::RunBatch { host: false, .. } = &r.condition {
         crate::orchestrator::base_advance::on_branch_hold_released(orch, &r.job_id);
     }
     outcome
 }
 
-/// Re-drive the durable row whose queue hold won its exactly-once claim.
-/// Its stored result and tool-result stamp remain authoritative across boot.
 pub(crate) async fn resume_queue_wait(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2796,7 +2097,6 @@ pub(crate) async fn resume_queue_wait(
         })
     }).await.map_err(|e| e.to_string())?;
     if let Some((record, Some(result))) = row {
-        // The stored answer, error flag included, wins over this one.
         resolve_inner(
             orch,
             db,
@@ -2819,11 +2119,6 @@ async fn resolve_inner(
     resolving_hold_id: Option<&str>,
 ) -> Result<(), String> {
     let result = answer.text;
-    // First-writer-wins claim: pending -> resolving. The row count distinguishes
-    // the live resolver that won the transition from a duplicate that lost it; a
-    // startup replay of an existing `resolving` row re-drives idempotently. A crash
-    // from here on leaves a `resolving` row that replay re-drives idempotently
-    // instead of losing the resume behind a `resolved` row.
     let (id, out, is_error) = (r.id.clone(), result.to_string(), answer.is_error as i64);
     let claimed = db
         .write(|c| {
@@ -2847,13 +2142,10 @@ async fn resolve_inner(
         return Err(format!("suspension disappeared: {}", r.id));
     };
     match state.as_str() {
-        // User Stop cancelled the suspension, or a prior resolution finished it.
         "cancelled" | "resolved" => return Ok(()),
         "resolving" => {}
         other => return Err(format!("suspension has invalid resolution state: {other}")),
     }
-    // A live resolver that did not win the pending -> resolving transition defers to
-    // the winner. Only a startup replay legitimately re-drives a `resolving` row.
     if !replay && claimed == 0 {
         return Ok(());
     }
@@ -2861,43 +2153,22 @@ async fn resolve_inner(
     if matches!(r.condition, Condition::OperatorRequest { .. }) && is_abandonment(Some(result)) {
         return Ok(());
     }
-    // A wait set aside at its turn's end has no call left to answer (the
-    // end-of-turn settlement answered it) and no turn to resume: its result
-    // goes to the job as a notice and nowhere else.
     if is_set_aside(db, &r.id).await? {
         return notify_job_of_result(orch, db, r, result, true).await;
     }
-    // The stored flag belongs to the stored text: a replay answers as the
-    // resolver that recorded them would have.
     let is_error = match stored_result {
         Some(_) => stored_is_error(db, &r.id).await?,
         None => answer.is_error,
     };
 
-    // Per-call work, done by every resolver of this turn: answer this call on
-    // its own tool use id, exactly once.
-    //
-    // It happens BEFORE the election because a resolver that stands down never
-    // reaches the per-turn work below, and its call is owed an answer either
-    // way. Delivering ahead of `claim_continuation` also settles one race
-    // deliberately: a resolver later overtaken by abandonment has already
-    // written its REAL result, so the abandonment text loses the delivery claim
-    // for that call. A real answer beats "this call's turn was replaced".
     store_result_once(orch, db, r, Answer::new(result, is_error)).await?;
 
-    // A run batch whose turn the job has already moved past (its call was held
-    // inline on a turn that ended, or a later turn ran beside it) must not
-    // resume that turn: the agent no longer reads it. Its result goes to the
-    // job as a notice instead (tenet 1421). A row that already claimed its
-    // successor is a replay of a resume in progress and goes on as one.
     if let Condition::RunBatch { .. } = &r.condition {
         if stored_successor.is_none() && turn_moved_past(db, r).await {
             return divert_to_job(orch, db, r, result, replay).await;
         }
     }
 
-    // The election. A sibling call of this same turn still parked means this
-    // resolver is not the last one out, and it is finished here.
     if stood_down_for_active_sibling(db, r).await? {
         crate::execution::gates::resume_gate::review_if_gate_left_alone(orch, db, &r.job_id).await;
         return Ok(());
@@ -2916,7 +2187,6 @@ async fn resolve_inner(
         Some("system") => crate::execution::jobs::WakeCause::System,
         _ => return Err("wait has no classified wake cause".into()),
     };
-    // Keep the result durable while the run queue gives the execution no seat.
     if crate::orchestrator::wakes::queue_job_refusal(orch, db, &r.job_id)
         .await?
         .is_some()
@@ -2932,33 +2202,17 @@ async fn resolve_inner(
         return Ok(());
     }
 
-    // Per-turn work from here down, reached by exactly one of the turn's
-    // resolvers: resolve this turn's WaitResolved successor by explicit
-    // identity, record it, and drive exactly one continuation carrying every
-    // parked call's result. A racing continuation that already claimed the
-    // predecessor's single successor yields a collision: defer to it rather
-    // than hijacking a foreign turn.
     let prompt = resume_prompt_for_turn(db, r, result).await;
     let mut backoff = COLLISION_POLL_INITIAL;
     loop {
-        // A cheap early out, not the fence: it keeps an already-abandoned
-        // suspension from building a successor turn nobody will start. The
-        // decision that actually governs resuming is the CAS below.
         if overtaken(db, &r.id).await {
             return Ok(());
         }
         match ensure_successor(orch, db, r, stored_successor.clone()).await? {
             SuccessorOutcome::Ready { turn_id, state } => {
-                // The fence: win the row, or stand down. A supersession that
-                // abandoned this suspension between the check above and here
-                // takes the row instead, and this resolver resumes nothing.
                 if !claim_continuation(db, &r.id, &turn_id).await? {
                     return Ok(());
                 }
-                // Drive continuation only while the successor still awaits its start.
-                // A successor already started (or interrupted by a crash mid-resume)
-                // means the resume was already delivered once; replay must not launch
-                // a second one -- crash recovery owns an interrupted successor here.
                 if state == TurnState::Pending {
                     let goal_owner = resolved_cohort_goal_owner(orch, db, r).await;
                     #[cfg(test)]
@@ -2989,14 +2243,6 @@ async fn resolve_inner(
                 state: TurnState::Pending,
                 ..
             } => {
-                // The predecessor's single successor was created by another
-                // continuation that has NOT started it yet, so the run is still parked
-                // -- it has not resumed. Recheck (with backoff) until that continuation
-                // starts it (running) or terminalizes it, rather than falsely
-                // resolving now (which would strand the parked agent) or giving up on
-                // an arbitrary cutoff a slow-but-healthy continuation could exceed.
-                // Host shutdown drops this task; startup reconciliation re-drives the
-                // still-`resolving` row.
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(COLLISION_POLL_MAX);
             }
@@ -3005,15 +2251,6 @@ async fn resolve_inner(
                 start_reason,
                 state,
             } => {
-                // Another continuation already took the predecessor's single
-                // successor and started it, possibly before this result
-                // existed (a Codex native goal turn admitted after the call's
-                // provider turn completed). That turn's prompt cannot have
-                // carried this result, whether it is still running or has
-                // ended, and the tool result written above answers a call in a
-                // turn the agent no longer reads. So the job has moved past this
-                // call: hand the result to the job, which a turn then carries,
-                // rather than hijacking the foreign turn or resuming a second.
                 log::info!(
                     "suspension {} resolved after its predecessor continued in {start_reason} turn {turn_id} (state {state}); handing its result to job {}",
                     r.id,
@@ -3024,7 +2261,6 @@ async fn resolve_inner(
         }
     }
 
-    // Mark resolved (idempotent CAS on the resolving state).
     let id = r.id.clone();
     db.write(|c| {
         let id = id.clone();
@@ -3044,9 +2280,6 @@ async fn resolve_inner(
     Ok(())
 }
 
-/// Whether the job has moved past the turn this call came from: a later turn
-/// of the same session exists, or the job now runs a different session. A
-/// read failure is not evidence, so it reads as not moved past.
 async fn turn_moved_past(db: &LocalDb, r: &Record) -> bool {
     db.query_one(
         "SELECT EXISTS(SELECT 1 FROM turns t JOIN turns p ON p.id=?1 \
@@ -3060,14 +2293,6 @@ async fn turn_moved_past(db: &LocalDb, r: &Record) -> bool {
     .is_ok_and(|moved| moved != 0)
 }
 
-/// Settle a wait whose turn the job has moved past by handing its result to
-/// the job (tenet 1421): the call it answers belongs to a turn the agent no
-/// longer reads, so the tool result alone informs no one.
-///
-/// A run batch becomes a detached batch in the same write that resolves the
-/// wait. A live resolver settles that row with the batch's verdict right after,
-/// which queues its notice; a replay has no resolver behind it and settles it
-/// here. Every other call is handed over by [`notify_job_of_result`].
 async fn divert_to_job(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3088,9 +2313,6 @@ async fn divert_to_job(
         let (id, job_id, run_id, condition) =
             (id.clone(), job_id.clone(), run_id.clone(), condition.clone());
         Box::pin(async move {
-            // Compact or supersession may have overtaken the resolver since its
-            // state read. The abandonment owns the answer and terminal state;
-            // never convert it back into an ordinary detached result.
             let mut rows = c.query(
                 "SELECT state,resolution_json,successor_turn_id FROM agent_waits WHERE id=?1",
                 params![id.clone()],
@@ -3105,9 +2327,6 @@ async fn divert_to_job(
             if state != "resolving" || successor.is_some() || is_abandonment(resolution.as_deref()) {
                 return Ok(None);
             }
-            // A call answered early for a message already made its batch a
-            // detached row, which the batch's own result settles; this
-            // resolution is that answer, not the batch's.
             let steered = is_detached_for_message(resolution.as_deref());
             let now = chrono::Utc::now().timestamp_millis();
             detached::insert_converted(
@@ -3127,7 +2346,6 @@ async fn divert_to_job(
                 )
                 .await?;
             if resolved > 0 {
-                // Read as resolving above, so it counted.
                 let _ = cairn_db::stored_status::jobs::add_open_cairn_waits(c, &job_id, -1).await?;
             }
             Ok(Some(steered))
@@ -3156,8 +2374,6 @@ async fn divert_to_job(
     Ok(())
 }
 
-/// What a resolution handed to the job says: Cairn's own sentence naming the
-/// call, then exactly what the call would have resumed with.
 fn moved_past_notice(label: &str, result: &str) -> String {
     format!(
         "Your suspended call ({label}) finished after the turn that made it had already ended, \
@@ -3166,9 +2382,6 @@ fn moved_past_notice(label: &str, result: &str) -> String {
     )
 }
 
-/// What the result of a wait set aside at its turn's end says when it reaches
-/// the job: Cairn's sentence naming the wait and when it was issued, then
-/// exactly what the wait resolved with.
 fn set_aside_notice(label: &str, issued_ms: i64, result: &str) -> String {
     let issued = chrono::DateTime::from_timestamp_millis(issued_ms)
         .map(|at| {
@@ -3183,7 +2396,6 @@ fn set_aside_notice(label: &str, issued_ms: i64, result: &str) -> String {
     )
 }
 
-/// Whether wait `id` was set aside at its turn's end ([`SET_ASIDE_HOLD`]).
 async fn is_set_aside(db: &LocalDb, id: &str) -> Result<bool, String> {
     db.query_opt_i64(
         "SELECT 1 FROM agent_waits WHERE id=?1 AND hold=?2",
@@ -3194,10 +2406,6 @@ async fn is_set_aside(db: &LocalDb, id: &str) -> Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
-/// Whether a stored resolution is a result the agent is owed. An abandonment
-/// replaced the call's turn, a transfer handed the call to an inner wait that
-/// answers it, and an inline delivery already answered it on its own socket:
-/// none of them carries anything to act on.
 fn owes_a_result(resolution: Option<&str>) -> bool {
     !is_abandonment(resolution)
         && !matches!(
@@ -3206,8 +2414,6 @@ fn owes_a_result(resolution: Option<&str>) -> bool {
         )
 }
 
-/// Queue the notice that carries wait `wait_id`'s result to its job, once:
-/// keyed by the wait, so a replay or a repeated repair queues nothing new.
 async fn queue_wait_notice_conn(
     c: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -3227,21 +2433,6 @@ async fn queue_wait_notice_conn(
     .await
 }
 
-/// Hand a resolved call's result to its job as Cairn's notice, in the same
-/// write that resolves the wait, then wake the job.
-///
-/// The notice is an owed result, so it is reason enough to resume an idle job
-/// (`messages::delivery`'s idle flush), a turn already running takes it at its
-/// next tool boundary or its end, and a job suspended on other work of its own
-/// takes it when that resumes. The notice carries every parked call of the
-/// turn, as the resume prompt would have. Nothing here trusts that the turn
-/// the job moved on to has delivered anything: the result stays owed until a
-/// turn's prompt claims it, and the periodic sweep re-wakes the job while it
-/// is.
-///
-/// A wait `set_aside` at its turn's end carries only its own result: each
-/// call set aside with it reports by its own notice, since none of them
-/// resumes the turn together.
 async fn notify_job_of_result(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3277,8 +2468,6 @@ async fn notify_job_of_result(
                 let (state, resolution, successor) =
                     (row.text(0)?, row.opt_text(1)?, row.opt_text(2)?);
                 drop(rows);
-                // Compaction or supersession may have overtaken the resolver
-                // since its state read; that owns the answer and the state.
                 if state != "resolving" || successor.is_some() {
                     return Ok(false);
                 }
@@ -3306,17 +2495,8 @@ async fn notify_job_of_result(
     Ok(())
 }
 
-/// Resolutions an earlier host recorded into a call whose turn the job had
-/// already moved past, and never delivered: resolved with no successor of
-/// their own, after a foreign successor of their predecessor had started, on a
-/// job still open that has not run a turn since, with no notice queued for any
-/// call of that turn. A run batch is left out: its diversion already handed it
-/// to its detached row.
 const STRANDED_RESOLUTIONS_SQL: &str = "SELECT w.id,w.job_id,w.condition_json,w.resolution_json FROM agent_waits w JOIN jobs j ON j.id=w.job_id WHERE w.state='resolved' AND w.resolved_at IS NOT NULL AND w.successor_turn_id IS NULL AND COALESCE(w.kind,'')<>'run_batch' AND j.status NOT IN ('cancelled','failed') AND EXISTS (SELECT 1 FROM turns s WHERE s.predecessor_id=w.predecessor_turn_id AND s.start_reason<>'wait_resolved' AND s.created_at*1000<w.resolved_at) AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id=w.job_id AND t.created_at*1000>=w.resolved_at) AND NOT EXISTS (SELECT 1 FROM agent_waits o JOIN suppressed_wakes sw ON sw.source_kind=?1 AND sw.source_ref=o.id WHERE o.job_id=w.job_id AND o.predecessor_turn_id=w.predecessor_turn_id)";
 
-/// Deliver, once, each result [`STRANDED_RESOLUTIONS_SQL`] finds in `db`, and
-/// wake its job. Returns how many it queued. Startup runs it so a job stranded
-/// before results were handed over is not left waiting on a message.
 async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> usize {
     let rows = db
         .query_all(
@@ -3374,30 +2554,6 @@ async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> usiz
     queued
 }
 
-/// Decide, in one statement, whether this resolver is the last of its turn's
-/// parked calls to settle.
-///
-/// `true` means a sibling of the same turn is still parked, so this row stood
-/// down: it is marked resolved and its work is over. `false` means it is the
-/// last one out and owns the turn's single resume.
-///
-/// It is ONE statement on purpose, and that is what makes it a single-winner
-/// election rather than a race. Two siblings both reach it; whichever the writer
-/// serializes second sees the first already `resolved`, fails the `EXISTS`, and
-/// becomes the driver. Neither can stand down on the other, and neither can both
-/// drive. Split into a read and a write, both would observe an active sibling in
-/// the window between them and both would retire, stranding the parked turn.
-///
-/// Standing down is crash-safe because it happens only after this row has
-/// delivered its own result: leaving the set startup re-drives costs nothing,
-/// while the driver stays `resolving` until after its continuation, so a crash
-/// leaves exactly one row for reconciliation to re-drive.
-///
-/// With a single parked call there is no sibling, the `EXISTS` is false, nothing
-/// is updated, and everything below runs exactly as it always has.
-/// The last resolver delivers the entire predecessor's cohort. Its own call
-/// need not be the last one that staked the provider pause. Authority to release
-/// that other call comes from its settled durable row, never just the live claim.
 async fn resolved_cohort_goal_owner(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3456,7 +2612,6 @@ async fn stood_down_for_active_sibling(db: &LocalDb, r: &Record) -> Result<bool,
                     )
                     .await?;
                 if changed > 0 {
-                    // Resolving counted, whatever its kind.
                     let _ =
                         cairn_db::stored_status::jobs::add_open_cairn_waits(c, &job_id, -1).await?;
                 }
@@ -3473,36 +2628,19 @@ async fn stood_down_for_active_sibling(db: &LocalDb, r: &Record) -> Result<bool,
         );
         return Ok(true);
     }
-    // Zero rows also covers a row that is no longer `resolving` -- cancelled by
-    // a Stop, or abandoned by a reconstructed turn. Falling through is right:
-    // `overtaken` and `claim_continuation` below are precisely the checks that
-    // handle it, and they already say so in the log.
     Ok(false)
 }
 
-/// One parked call of a turn, as the composed resume prompt needs it.
 pub struct ParkedCall {
     condition: Condition,
     tool_use_id: String,
     resolution: Option<String>,
 }
 
-/// The single prompt the resumed turn wakes with, carrying every one of its
-/// parked calls' results.
-///
-/// This is the channel the MODEL reads, and it is why the turn resumes once
-/// rather than N times. Each parked call separately delivers its own synthetic
-/// `tool_result` to its own provider id, which keeps the transcript well-formed
-/// and the UI honest -- but the resumed agent reads this string, forwarded as
-/// its resume prompt (`execution::jobs::lifecycle::assemble_resume_prompt`). So
-/// this is the one place N results have to become one message.
 async fn resume_prompt_for_turn(db: &LocalDb, r: &Record, driver_result: &str) -> String {
     let calls = match parked_calls_of_turn(db, r).await {
         Ok(calls) => calls,
         Err(error) => {
-            // A prompt is owed regardless. Resuming with this call's own result
-            // gives the agent less than it should have; resuming with nothing
-            // strands it.
             log::warn!(
                 "could not read the parked calls of turn {} ({error}); resuming with only this call's result",
                 r.turn_id
@@ -3513,23 +2651,6 @@ async fn resume_prompt_for_turn(db: &LocalDb, r: &Record, driver_result: &str) -
     compose_resume_prompt(&calls, driver_result)
 }
 
-/// Compose one resume prompt from a turn's parked calls.
-///
-/// With a single answered call the prompt is that call's result VERBATIM. That
-/// is the overwhelmingly common path and its bytes are the contract: every
-/// suspended `run` batch and `waitFor` reads exactly what it read before this
-/// existed. Only a genuinely concurrent turn gets the labeled form, because an
-/// unlabeled concatenation would ask the model to guess which answer belongs to
-/// which call.
-///
-/// A row with no recorded resolution is skipped rather than rendered empty. It
-/// cannot happen in practice -- a row only leaves the active set with its
-/// resolution written, and an active sibling would have won the election -- and
-/// if it somehow did, degrading to this call's own result beats emitting a
-/// section that answers nothing. So is a row whose resolution answers nothing
-/// on resume: a held call that already answered on its own socket
-/// ([`DELIVERED_INLINE_OUTCOME`]), and a row that handed its call over to an
-/// inner wait ([`TRANSFERRED_OUTCOME`]), whose own row answers that call.
 fn compose_resume_prompt(calls: &[ParkedCall], driver_result: &str) -> String {
     let answered: Vec<&ParkedCall> = calls
         .iter()
@@ -3560,9 +2681,6 @@ fn compose_resume_prompt(calls: &[ParkedCall], driver_result: &str) -> String {
     )
 }
 
-/// Every call one turn parked, oldest first, whatever state each has reached.
-/// Siblings that already stood down are included: their results are exactly
-/// what the composed prompt exists to carry.
 async fn parked_calls_of_turn(db: &LocalDb, r: &Record) -> Result<Vec<ParkedCall>, String> {
     let (job_id, turn_id) = (r.job_id.clone(), r.turn_id.clone());
     db.read(|c| {
@@ -3592,15 +2710,11 @@ async fn parked_calls_of_turn(db: &LocalDb, r: &Record) -> Result<Vec<ParkedCall
     .map_err(|e| e.to_string())
 }
 
-/// Resolution of a suspension's successor turn.
 enum SuccessorOutcome {
-    /// This suspension's own `WaitResolved` successor and its current state. A
-    /// `Pending` state still awaits its start (drive the continuation); any other
-    /// state means the resume was already delivered (replay must not re-drive it).
-    Ready { turn_id: String, state: TurnState },
-    /// A racing continuation already owns the predecessor's single successor; the
-    /// suspension must not hijack that foreign turn. `state` decides the handling
-    /// -- a pending foreign turn means the run has not resumed yet.
+    Ready {
+        turn_id: String,
+        state: TurnState,
+    },
     Collision {
         turn_id: String,
         start_reason: String,
@@ -3608,10 +2722,6 @@ enum SuccessorOutcome {
     },
 }
 
-/// Resolve this suspension's `WaitResolved` successor by explicit identity (never
-/// by predecessor alone): reuse its own successor on replay, create it pending
-/// when absent, and report a collision when a foreign continuation already claimed
-/// the predecessor's single successor.
 async fn ensure_successor(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3624,7 +2734,6 @@ async fn ensure_successor(
         .ok_or_else(|| format!("suspension successor context missing for run {}", r.run_id))?;
     match outcome {
         WaitSuccessor::Ready(update) => {
-            // Emits the insert db-change only when this attempt created the turn.
             emit_successor_turn_events(db, &*orch.services.emitter, &update).await;
             if let Some(stored) = stored_successor.as_deref() {
                 if stored != update.turn_id {
@@ -3676,7 +2785,6 @@ async fn load_turn_state(db: &LocalDb, turn_id: &str) -> Result<TurnState, Strin
     .map_err(|e| e.to_string())
 }
 
-/// Whether a row's recorded resolution is a failed tool result.
 async fn stored_is_error(db: &LocalDb, id: &str) -> Result<bool, String> {
     db.query_one(
         "SELECT resolution_is_error FROM agent_waits WHERE id=?1",
@@ -3712,29 +2820,6 @@ async fn load_resolution(
     .map_err(|e| e.to_string())
 }
 
-/// Claim the sole right to resume this run, reporting whether this resolver won
-/// it.
-///
-/// This is the linearization point between resolving a suspension and
-/// abandoning it. It and [`mark_abandoned`] are two updates to one row with
-/// mutually exclusive predicates — this one refuses a row already marked
-/// abandoned, that one refuses a row whose continuation is already owned — so
-/// the database picks exactly one winner and the loser stands down.
-///
-/// Re-reading the decision before resuming cannot do this job. However close the
-/// read sits to the resume, an abandonment can commit in between, and the stale
-/// resolver resumes anyway; moving the read only shrinks the window. The winner
-/// has to be decided by the same write that acts on it.
-///
-/// Owning the successor is re-entrant for a replay re-driving its own recorded
-/// successor, which is how crash recovery re-enters this path after an
-/// interrupted resume.
-///
-/// The abandonment test is an exact payload comparison rather than SQL-side JSON
-/// extraction, because `resolution_json` also carries settled `run` batch output,
-/// which is not JSON at all. It therefore names every abandonment payload
-/// ([`AbandonCause::ALL`]); one it missed would let a resolver resume a turn
-/// that was deliberately abandoned.
 async fn claim_continuation(db: &LocalDb, id: &str, successor: &str) -> Result<bool, String> {
     let (id, successor) = (id.to_string(), successor.to_string());
     db.write(|c| {
@@ -3754,18 +2839,6 @@ async fn claim_continuation(db: &LocalDb, id: &str, successor: &str) -> Result<b
     .map_err(|e| e.to_string())
 }
 
-/// Claim the sole right to answer a suspended call, reporting whether this
-/// writer won it.
-///
-/// Two writers can answer one suspended call: its live resolver and a
-/// supersession that found the row abandoned. Both claim through this single
-/// statement and only the winner appends an event, so one tool use is never
-/// answered twice.
-///
-/// The claim must be taken BEFORE the append, and atomically. Reading the slot,
-/// appending, then marking it leaves a window in which a racing writer reads an
-/// unclaimed slot and appends behind the first — which is what a
-/// read-then-append-then-mark resolver did, defeating the marker entirely.
 async fn claim_result_delivery(db: &LocalDb, id: &str) -> Result<bool, String> {
     claim_result_delivery_inner(db, id, false).await
 }
@@ -3781,8 +2854,6 @@ async fn claim_result_delivery_inner(
     db.write(|c| {
         let (id, superseded, compacted) = (id.clone(), superseded.clone(), compacted.clone());
         Box::pin(async move {
-            // For a request, handing delivery back enqueues an independent
-            // notice. Do not also append the call result if handback won.
             let claimed = c
                 .execute(
                     "UPDATE agent_waits SET result_stored_at=?2 WHERE id=?1 AND result_stored_at IS NULL
@@ -3797,20 +2868,6 @@ async fn claim_result_delivery_inner(
     .map_err(|e| e.to_string())
 }
 
-/// Whether this call's answer is already in the transcript.
-///
-/// The event is the fact; `result_stored_at` is only a lock taken over it. They
-/// cannot be written atomically together — the event insert is routed to the
-/// run's owning replica through its own transaction — so anything that must
-/// survive a restart asks the transcript, not the lock.
-///
-/// Reading the run hot is complete: this is asked only of a `pending` or
-/// `resolving` wait, and the history evictor never archives an execution with
-/// one open (`OPEN_WORK_SQL`, re-stated by `MARK_SQL`, in
-/// `cairn_db::storage::history_pack::evict`). The one move back from `resolved`
-/// ([`reclaim_from_inner_wait`]) needs a pending permission or question of the
-/// same run, which hold the scope hot too. [`stuck_resolutions`] relies on the
-/// same rule.
 async fn result_already_delivered(
     db: &LocalDb,
     run_id: &str,
@@ -3833,22 +2890,6 @@ async fn result_already_delivered(
     .map_err(|e| e.to_string())
 }
 
-/// Release a delivery claim whose writer is gone, so the re-drive can still
-/// answer the call.
-///
-/// A claim is a lock, not a fact. A host that died between committing the claim
-/// and appending the event leaves it held with nothing behind it, and every
-/// later writer — including startup's own replay — would then decline to answer,
-/// losing the result permanently. No delivery survives a restart, so at startup
-/// (`stale_after: None`) a claim with no event behind it is stale by
-/// construction.
-///
-/// While the host is up, a claim can also be orphaned by a failed release after
-/// a failed append. The periodic sweep passes a staleness bound: a real append
-/// is one write with seconds of retry, so a claim older than the bound with no
-/// event behind it is a failed release, never a live append. An unreadable
-/// transcript is treated as delivered: declining to answer twice is the safer
-/// failure.
 async fn reclaim_interrupted_delivery(
     db: &LocalDb,
     call: &SuspendedCall,
@@ -3898,9 +2939,6 @@ async fn load_delivery_claim(db: &LocalDb, id: &str) -> Result<Option<i64>, Stri
     .map_err(|e| e.to_string())
 }
 
-/// Give back a claim whose append never landed, so a later attempt can retry it.
-/// This covers a returned error; a host that dies mid-append is covered by
-/// [`reclaim_interrupted_delivery`] at startup.
 async fn release_result_delivery(db: &LocalDb, id: &str) {
     let owned = id.to_string();
     let released = db
@@ -3921,10 +2959,6 @@ async fn release_result_delivery(db: &LocalDb, id: &str) {
     }
 }
 
-/// Append the answer this writer has already claimed, releasing the claim if the
-/// append fails. Split from the claim so the two halves are separately
-/// observable: everything between them is the window a racing writer must not
-/// be able to answer in.
 async fn append_claimed_result<'a>(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3975,10 +3009,6 @@ async fn store_result_once<'a>(
     appended
 }
 
-/// A Stop cancels resumption immediately but lets an already claimed append
-/// finish. Its cancelled row has no settle time until that append either
-/// answers the transcript or hands the contribution back. Startup uses the
-/// transcript, not the claim, if the host died mid-append.
 async fn finish_stopped_request_delivery(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4024,10 +3054,6 @@ async fn finish_stopped_request_delivery(
     Ok(())
 }
 
-/// A suspended call's answer: the text its tool result carries, and whether
-/// that result is a failed one. Only a run batch's answer is ever an error
-/// here, by [`cairn_common::read::RunBatchEnvelope::is_error`]; every other
-/// resolver answers with text, which is an ordinary result.
 #[derive(Clone, Copy, Debug)]
 pub struct Answer<'a> {
     pub(crate) text: &'a str,
@@ -4052,14 +3078,6 @@ impl<'a> From<&'a String> for Answer<'a> {
     }
 }
 
-/// This host's claim to be the one live resolver of a suspension.
-///
-/// The claim lives in memory, not in a lease column, because every resolver is
-/// a task in the one host that owns resolution -- startup reconciliation already
-/// rests on "no delivery survives a restart". A lease would need renewing
-/// through the unbounded collision backoff in [`resolve`] and an expiry policy,
-/// all for a cross-host case nothing else supports. Dropping the guard (return,
-/// panic, or a cancelled task) releases the claim.
 pub(crate) struct ResolverGuard {
     resolvers: Arc<std::sync::Mutex<HashSet<String>>>,
     id: String,
@@ -4074,8 +3092,6 @@ impl Drop for ResolverGuard {
     }
 }
 
-/// Become the live resolver of suspension `id`, or `None` if another task in
-/// this host already is.
 pub(crate) fn claim_resolver(orch: &Orchestrator, id: &str) -> Option<ResolverGuard> {
     let claimed = orch
         .suspension_resolvers
@@ -4088,7 +3104,6 @@ pub(crate) fn claim_resolver(orch: &Orchestrator, id: &str) -> Option<ResolverGu
     })
 }
 
-/// The suspensions with a live resolver in this host right now.
 pub fn live_resolvers(orch: &Orchestrator) -> HashSet<String> {
     orch.suspension_resolvers
         .lock()
@@ -4096,15 +3111,6 @@ pub fn live_resolvers(orch: &Orchestrator) -> HashSet<String> {
         .clone()
 }
 
-/// This host's claim that a task is watching a level-triggered wait's
-/// condition ([`owned_wait::trigger`]) and will drive the wait once it holds.
-///
-/// Distinct from [`ResolverGuard`] on purpose. A trigger can watch for hours,
-/// and a steered message or a cancel must still be able to drive the same row
-/// the moment it claims it; a resolver guard held by the trigger would make
-/// that drive defer to a task that only stands down. This claim is read by
-/// one thing, [`sweep_orphaned_waits`], so a wait nothing watches is re-armed
-/// and a watched one is left alone.
 pub struct TriggerGuard {
     triggers: Arc<std::sync::Mutex<HashSet<String>>>,
     id: String,
@@ -4119,9 +3125,6 @@ impl Drop for TriggerGuard {
     }
 }
 
-/// Become the task watching wait `id`'s condition, or `None` if another task
-/// in this host already is. Claim it before spawning the task, so no sweep
-/// sees the wait unwatched in between.
 pub fn claim_trigger(orch: &Orchestrator, id: &str) -> Option<TriggerGuard> {
     let claimed = orch
         .wait_triggers
@@ -4134,15 +3137,6 @@ pub fn claim_trigger(orch: &Orchestrator, id: &str) -> Option<TriggerGuard> {
     })
 }
 
-/// The one entry point that drives a suspension's resolution. Every resolver --
-/// a settled `run` batch, an owned wait's trigger, an MCP continuation, startup
-/// reconciliation, and the periodic sweep -- goes through here rather than
-/// calling [`resolve`] directly.
-///
-/// A resolution that fails while the host stays up is retried here, not left
-/// for the next boot: a parked agent is reached only through its own resolution
-/// (a steered message ends a `waitFor` park by driving this same path), so a
-/// row stranded in `resolving` strands the agent with it (cairn/5778).
 pub async fn drive_resolution<'a>(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4161,13 +3155,6 @@ pub async fn drive_resolution<'a>(
     drive_claimed(orch, db, record, result, replay, &guard).await;
 }
 
-/// In one write: hand operator-request wait `record`'s outcome back to a wake
-/// at `home`, and move the wait from `pending` to `resolving` with `result`
-/// stored as its answer. No state exists with one and not the other, so a
-/// host that dies after the write leaves a `resolving` row that startup
-/// answers with `result` ([`redrive_resolving`]), never a pending wait that
-/// would also carry the outcome the wake carries. `false` when the wait was
-/// no longer pending, and then nothing is written.
 pub(crate) async fn resolve_with_hand_back(
     db: &LocalDb,
     record: &Record,
@@ -4228,8 +3215,6 @@ pub(crate) async fn resolve_with_hand_back(
     .map_err(|error| error.to_string())
 }
 
-/// Drive a wait already moved to `resolving` with its answer stored
-/// ([`resolve_with_hand_back`]), under a guard its caller claimed first.
 pub(crate) async fn drive_resolution_held(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4240,26 +3225,6 @@ pub(crate) async fn drive_resolution_held(
     drive_claimed(orch, db, record, Answer::from(result), true, guard).await;
 }
 
-/// The retry loop behind [`drive_resolution`], for a caller already holding the
-/// suspension's guard.
-///
-/// After each failure the row's durable state decides what happens next:
-///
-/// - Gone, `resolved`, or `cancelled`: something else finished it.
-/// - `pending`: the `pending -> resolving` write never landed, so `result` held
-///   here is the only copy of the outcome. Keep trying, without a bound.
-/// - `resolving` with an abandonment: finish the abandonment, never resume.
-/// - `resolving` otherwise: the stored resolution is authoritative, so re-drive
-///   it as a replay. That is bounded; past [`DURABLE_RETRY_ATTEMPTS`] the
-///   periodic sweep owns the long tail.
-///
-/// A recorded successor does not stop the retry. A continuation that failed
-/// after `claim_continuation` leaves its successor `pending` with nothing to
-/// start it, and a replay is exactly what relaunches it.
-///
-/// Before any retry, a row whose node can no longer take a turn is settled
-/// rather than retried (see [`settle_if_unresumable`]): that failure is
-/// permanent, and retrying it is a stuck row with log spam.
 async fn drive_claimed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4333,14 +3298,6 @@ async fn drive_claimed(
     }
 }
 
-/// Why this suspension's node can no longer take a turn, or `None` if it can.
-///
-/// These are the permanent refusals: a cancelled or failed job, a job that has
-/// moved on to a newer session than the one this call parked in, and a current
-/// session that refuses every further turn (a resolved issue closes its
-/// jobs' sessions). A `complete` job is not one: it is at rest, and a message
-/// or its own wait still starts its next turn. A read failure is not evidence
-/// of any of them.
 async fn unresumable_cause(db: &LocalDb, record: &Record) -> Option<String> {
     let job = db
         .query_opt(
@@ -4369,8 +3326,6 @@ async fn unresumable_cause(db: &LocalDb, record: &Record) -> Option<String> {
     None
 }
 
-/// The resolution a suspension is settled with when its node can no longer
-/// take a turn. It names the cause and keeps whatever result the row held.
 fn unresumable_resolution(cause: &str, stored: Option<&str>) -> String {
     serde_json::json!({
         "outcome": "cancelled",
@@ -4380,9 +3335,6 @@ fn unresumable_resolution(cause: &str, stored: Option<&str>) -> String {
     .to_string()
 }
 
-/// Settle a suspension whose node can no longer take a turn, the way a Stop
-/// settles one: `cancelled`, with a resolution naming why. Reports whether it
-/// settled the row.
 async fn settle_if_unresumable(orch: &Orchestrator, db: &LocalDb, record: &Record) -> bool {
     let Some(cause) = unresumable_cause(db, record).await else {
         return false;
@@ -4438,15 +3390,6 @@ async fn settle_if_unresumable(orch: &Orchestrator, db: &LocalDb, record: &Recor
     }
 }
 
-/// Re-drive every suspension left pending or mid-resolution by a host restart.
-///
-/// A waitFor condition is level-triggered and can simply be re-armed. A run
-/// batch cannot: its trigger was an in-memory join handle that died with the
-/// old process. But a restart is not evidence the batch died, since it may
-/// still be running on its machine, so it is neither cancelled nor declared
-/// lost: its wait becomes a detached batch (which keeps holding its branch),
-/// the call is told so, and the batch's machine's report settles it later
-/// (`detached::sweep_unreported`).
 pub async fn reconcile(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         deliver_stranded_resolutions(orch, &db).await;
@@ -4490,11 +3433,6 @@ pub async fn reconcile(orch: &Orchestrator) {
             continue;
         };
         for (record, row_state, stored_result, held) in records {
-            // A call held open on its socket when the host died: its socket is
-            // gone with the host, so it becomes the park it would have been,
-            // and this reconciler is its turn's only resumer. Yielding here as
-            // well as in the stale-run sweep makes the two boot sweeps
-            // order-independent.
             if held {
                 if let Err(error) = release_held_turn(&db, &record).await {
                     log::warn!(
@@ -4503,11 +3441,6 @@ pub async fn reconcile(orch: &Orchestrator) {
                     );
                 }
             }
-            // A pending MCP continuation is owned by the one host-global
-            // scheduler. At startup its durable row is already normalized; do
-            // not create a per-wait task or wait for its next poll here. A
-            // `resolving` one already holds its result, which the scheduler
-            // never looks at again, so it is re-driven below like any other.
             if row_state == "pending" {
                 if let Condition::McpContinuation { mut state } = record.condition.clone() {
                     mcp_continuation::ensure_deadline(
@@ -4524,20 +3457,12 @@ pub async fn reconcile(orch: &Orchestrator) {
                     continue;
                 }
             }
-            // A run batch on a machine is not answered at boot: its machine
-            // may still be running it, and will send its result again once it
-            // reattaches. The wait stays parked for `runs::batches::adopted` to settle
-            // from that result, or from what the machine says became of it.
-            // A delivery claim the dead process held is reclaimed now all the
-            // same, or that later answer could never land.
             if row_state == "pending"
                 && matches!(record.condition, Condition::RunBatch { host: false, .. })
             {
                 reclaim_interrupted_delivery(&db, &SuspendedCall::of(&record), None).await;
                 continue;
             }
-            // Claimed here, before the task exists, so the orphan sweep never
-            // finds this wait unwatched and arms a second trigger beside it.
             let trigger = if row_state == "pending"
                 && LEVEL_TRIGGERED_KINDS.contains(&record.condition.kind())
             {
@@ -4555,10 +3480,6 @@ pub async fn reconcile(orch: &Orchestrator) {
                     redrive_resolving(&owned_orch, &owned_db, &record, stored_result, None).await;
                     return;
                 }
-                // An operator-request wait may hold for hours, and while it
-                // does another resolver (a not-started notice) may answer it:
-                // like its ordinary resolver, it takes the guard only once it
-                // has an outcome to deliver.
                 let early = match &record.condition {
                     Condition::OperatorRequest { .. } => {
                         Some(resolution_after_restart(&owned_orch, &owned_db, &record).await)
@@ -4587,18 +3508,14 @@ pub async fn reconcile(orch: &Orchestrator) {
     }
 }
 
-/// Read through `idx_agent_waits_pending_run_batch`, whose predicate this
-/// spells exactly.
 const PENDING_RUN_BATCH_WAITS: &str = "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits INDEXED BY idx_agent_waits_pending_run_batch WHERE state = 'pending' AND kind = 'run_batch'";
 
-/// Every run-batch wait still pending in this database.
 pub(crate) async fn pending_run_batch_waits(db: &LocalDb) -> Result<Vec<Record>, String> {
     db.query_all(PENDING_RUN_BATCH_WAITS, (), record_from_row)
         .await
         .map_err(|error| error.to_string())
 }
 
-/// The pending wait of one run batch, if it has one.
 pub async fn pending_run_batch_wait(
     db: &LocalDb,
     request_id: &str,
@@ -4614,8 +3531,6 @@ pub async fn pending_run_batch_wait(
     .map_err(|error| error.to_string())
 }
 
-/// The pending waits of calls that filed or joined operator request
-/// `request_id` and hold for its outcome.
 pub(crate) async fn pending_operator_request_waits(
     db: &LocalDb,
     request_id: &str,
@@ -4629,16 +3544,8 @@ pub(crate) async fn pending_operator_request_waits(
     .map_err(|error| error.to_string())
 }
 
-/// Read through `idx_agent_waits_resolving`, whose predicate this spells
-/// exactly, narrowed to run batches.
 const RESOLVING_RUN_BATCH_WAITS: &str = "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits INDEXED BY idx_agent_waits_resolving WHERE state = 'resolving' AND kind = 'run_batch'";
 
-/// The active wait of one run batch inside the caller's transaction: its
-/// pending wait, else the one mid-resolution, which still carries the
-/// settlement its conversion copies. A batch belongs to one tool call, which
-/// has at most one active wait. Its request id lives only in the condition, so
-/// each state is found by walking its own partial index; the pending read is
-/// [`pending_run_batch_wait`]'s statement.
 pub(crate) async fn active_run_batch_wait_conn(
     conn: &cairn_db::storage::TrackedConnection,
     request_id: &str,
@@ -4653,16 +3560,11 @@ pub(crate) async fn active_run_batch_wait_conn(
     Ok(None)
 }
 
-/// Park `record` through the one establishing write, for tests outside this
-/// module that need a parked wait with every derived column.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn park_for_test(db: &LocalDb, record: &Record) -> Result<bool, String> {
     insert(db, record).await
 }
 
-/// A suspension's [`Record`] from the first nine columns of an `agent_waits`
-/// row: `id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id,
-/// condition_json, deadline_ms, created_at`.
 fn record_from_row(row: &cairn_db::turso::Row) -> DbResult<Record> {
     let condition = serde_json::from_str::<Condition>(&row.text(6)?)
         .map_err(|error| DbError::internal(error.to_string()))?;
@@ -4679,17 +3581,6 @@ fn record_from_row(row: &cairn_db::turso::Row) -> DbResult<Record> {
     })
 }
 
-/// Re-drive a `resolving` row from its durable state. This is the one step
-/// startup reconciliation and the periodic sweep share.
-///
-/// The guard comes first, so nothing below races a live resolver. Then any
-/// delivery claim whose writer is gone is given back (see
-/// [`reclaim_interrupted_delivery`] for what `stale_claim_after` means), and
-/// the row is finished from what it stored.
-///
-/// An abandonment is FINISHED, never re-driven. Its turn is gone, so driving it
-/// as an ordinary wait would create a successor and resume a run the job has
-/// already moved past -- resurrecting the suspension that was discarded.
 async fn redrive_resolving(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4715,51 +3606,29 @@ async fn redrive_resolving(
     let result = stored_result.unwrap_or_else(|| {
         serde_json::json!({"outcome":"error","error":"wait resolution payload missing"}).to_string()
     });
-    // A replay: the row's stored answer and its error flag stand.
     drive_claimed(orch, db, record, Answer::from(&result), true, &guard).await;
 }
 
-/// How long a suspension may sit in `resolving` before it counts as stuck.
-///
-/// One bound serves the periodic sweep, which re-drives a stuck row, and the
-/// node summary, which shows it, so the two always agree on what "stuck" is.
-/// It is well past the live resolver's own retry window for a transient error.
 pub(crate) const STUCK_AFTER: Duration = Duration::from_secs(120);
 
-/// How often the periodic sweep looks for stuck resolutions.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Where a resolution past [`STUCK_AFTER`] is stuck.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StuckPhase {
-    /// The call's result never reached the agent's transcript.
     Delivering,
-    /// The result was delivered, but resuming the turn keeps failing.
     Resuming,
-    /// The result was delivered, and the live resolver is waiting for another
-    /// continuation to start the turn. Nothing has failed; it is only slow.
     AwaitingContinuation,
 }
 
-/// A suspension that has been `resolving` for longer than [`STUCK_AFTER`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StuckResolution {
     pub job_id: String,
     pub wait_id: String,
-    /// The parked call, as [`Condition::label`] names it.
     pub label: String,
-    /// When the row entered `resolving`, i.e. when the call settled.
     pub since_ms: i64,
     pub phase: StuckPhase,
 }
 
-/// The suspensions of `job_ids` stuck mid-resolution at `now_ms`, by the same
-/// [`STUCK_AFTER`] bound the sweep uses.
-///
-/// A row whose result is already in the transcript is told apart by `live`, the
-/// set from [`live_resolvers`]: one a live resolver holds is waiting in its
-/// collision backoff, which is slow rather than failed, and must not be shown
-/// as a failure. Abandonments are left out; they never resume the agent.
 pub async fn stuck_resolutions(
     db: &LocalDb,
     job_ids: &[String],
@@ -4812,22 +3681,12 @@ pub async fn stuck_resolutions(
     Ok(stuck)
 }
 
-/// What one pass of [`sweep_stuck_resolutions`] did.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct SweepOutcome {
-    /// Rows handed to a fresh re-drive.
     pub(crate) redriven: usize,
-    /// Rows settled because their node can no longer take a turn.
     pub(crate) settled: usize,
 }
 
-/// The periodic backstop for a resolution that failed while the host stayed up.
-///
-/// Startup reconciliation re-drives every `resolving` row once, at boot; this
-/// runs the same [`redrive_resolving`] step every [`SWEEP_INTERVAL`] for rows
-/// stuck past [`STUCK_AFTER`] that no live resolver in this host holds. A row
-/// whose node can no longer take a turn is settled here instead, and so leaves
-/// the set the next pass reads.
 pub(crate) async fn sweep_stuck_resolutions(orch: &Orchestrator) -> SweepOutcome {
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - STUCK_AFTER.as_millis() as i64;
     let live = live_resolvers(orch);
@@ -4867,12 +3726,8 @@ pub(crate) async fn sweep_stuck_resolutions(orch: &Orchestrator) -> SweepOutcome
     outcome
 }
 
-/// The sweep's candidates, read through `idx_agent_waits_resolving` so a pass
-/// touches only the rows in `resolving`.
 const STALE_RESOLVING_SQL: &str = "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at,resolution_json FROM agent_waits WHERE state='resolving' AND COALESCE(resolving_at,created_at)<=?1";
 
-/// `resolving` rows that entered that state at or before `cutoff_ms`, with
-/// their stored resolution.
 async fn stale_resolving(
     db: &LocalDb,
     cutoff_ms: i64,
@@ -4891,23 +3746,11 @@ async fn stale_resolving(
     .map_err(|error| error.to_string())
 }
 
-/// The waits whose condition [`owned_wait::trigger`] watches: the ones a
-/// restart re-arms by asking again.
 pub(crate) const LEVEL_TRIGGERED_KINDS: [&str; 5] =
     ["duration", "terminal", "checks", "check_requests", "batch"];
 
-/// The orphan sweep's candidates, read through `idx_agent_waits_pending_owned`,
-/// whose predicate this spells exactly.
 const ORPHANED_PENDING_SQL: &str = "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits WHERE state = 'pending' AND kind IN ('duration', 'terminal', 'checks', 'check_requests', 'batch') AND created_at<=?1";
 
-/// The backstop for a level-triggered wait whose trigger task is gone while
-/// the host stays up: a task that panicked, a park whose hand-off never
-/// completed, an arm path that ended without driving its row. Startup
-/// reconciliation re-arms every pending wait once, at boot; this re-arms, every
-/// [`SWEEP_INTERVAL`], each pending one older than [`STUCK_AFTER`] that neither
-/// a trigger ([`claim_trigger`]) nor a resolver ([`claim_resolver`]) in this
-/// host holds, through the same path a restart takes. Returns how many it
-/// re-armed.
 pub(crate) async fn sweep_orphaned_waits(orch: &Orchestrator) -> usize {
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - STUCK_AFTER.as_millis() as i64;
     let resolving = live_resolvers(orch);
@@ -4948,10 +3791,6 @@ pub(crate) async fn sweep_orphaned_waits(orch: &Orchestrator) -> usize {
     rearmed
 }
 
-/// Spawn the single host-global scheduler for durable waits. It arms due MCP
-/// continuations every tick and runs [`sweep_stuck_resolutions`] and
-/// [`sweep_orphaned_waits`] every [`SWEEP_INTERVAL`]. Resolution belongs to
-/// the execution host, so only that host spawns this.
 pub(crate) fn spawn_scheduler(orch: Orchestrator) {
     adopted::start(&orch);
     crate::runs::batches::ledger::start_progress_followers(&orch);
@@ -4987,8 +3826,6 @@ pub(crate) fn spawn_scheduler(orch: Orchestrator) {
     });
 }
 
-/// Turn a held row whose host died into an ordinary park: the row stops being
-/// held and its turn, if still running, yields for the wait.
 async fn release_held_turn(db: &LocalDb, record: &Record) -> Result<(), String> {
     let (id, turn_id) = (record.id.clone(), record.turn_id.clone());
     db.write(|c| {
@@ -5009,8 +3846,6 @@ async fn release_held_turn(db: &LocalDb, record: &Record) -> Result<(), String> 
     .map_err(|error| error.to_string())
 }
 
-/// The result a `pending` row resolves to after a restart. (A `resolving` row
-/// already holds its result; see [`redrive_resolving`].)
 async fn resolution_after_restart(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -5025,13 +3860,9 @@ async fn resolution_after_restart(
                 }
             }
         }
-        // Only a host batch reaches here (see `reconcile`): it ran inside the
-        // process that died, so nothing of it is left to wait for.
         Condition::RunBatch { request_id, .. } => {
             adopted::host_restart_text(&detached::handle_for(orch, request_id).await)
         }
-        // Level-triggered conditions re-arm from their own durable state, so a
-        // restart simply asks them again.
         Condition::Duration
         | Condition::Terminal { .. }
         | Condition::Checks { .. }
@@ -5055,8 +3886,6 @@ async fn resolution_after_restart(
 mod activity_tests {
     use super::*;
 
-    /// A wait's kind converted in place, then its abandonment and cancel, each
-    /// storing the activity it leaves with no refresh of the test's own.
     #[tokio::test(flavor = "current_thread")]
     async fn wait_writers_store_the_activity_they_leave() {
         use crate::execution::queue::tests::{assert_activity, seed_project, seed_turn_job};
@@ -5109,7 +3938,6 @@ mod activity_tests {
     }
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 #[cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub mod testing {
@@ -5152,16 +3980,11 @@ pub mod testing {
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::SearchIndex;
 
-    /// Full continue-ready seed: an open session, a live run, and a `running`
-    /// predecessor turn wired as the job's current turn. `insert` yields the
-    /// predecessor and creates the pending wait row before resolution runs.
     pub async fn durable_env() -> (Orchestrator, Record, Condition) {
         let (orch, record, _) = durable_env_capturing().await;
         (orch, record, Condition::Duration)
     }
 
-    /// An `EventEmitter` several handles can share, so a test can read what the
-    /// orchestrator announced.
     pub struct SharedCapturingEmitter(Arc<CapturingEmitter>);
 
     impl cairn_core_base::services::EventEmitter for SharedCapturingEmitter {
@@ -5174,8 +3997,6 @@ pub mod testing {
         }
     }
 
-    /// The same seed, handing back the emitter so a test can assert on what the
-    /// suspension told clients.
     pub async fn durable_env_capturing() -> (Orchestrator, Record, Arc<CapturingEmitter>) {
         let root = tempfile::tempdir().unwrap().keep();
         let local = LocalDb::open_migrated_for_test(root.join("test.db"))
@@ -5190,8 +4011,6 @@ pub mod testing {
             "INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at) VALUES ('session-1','job-1','open','handle-1',1,1)",
             "INSERT INTO runs (id,issue_id,project_id,job_id,status,session_id,created_at,updated_at) VALUES ('run-1','i','p','job-1','live','session-1',1,1)",
             "INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES ('pred-turn','session-1','run-1','job-1',1,'running','initial',1,1)",
-            // current_session_id / current_turn_id carry FKs, so wire them only
-            // after the session and turn rows exist.
             "UPDATE jobs SET current_session_id='session-1', current_turn_id='pred-turn' WHERE id='job-1'",
         ] {
             local.execute(sql, ()).await.unwrap();
@@ -5224,8 +4043,6 @@ pub mod testing {
         (orch, record, emitter)
     }
 
-    /// A `run` batch suspension: no pollable condition, only the request the
-    /// suspending host was awaiting.
     pub fn run_batch_record(base: &Record, commits: bool) -> Record {
         Record {
             condition: run_batch_condition(commits, None),
@@ -5247,8 +4064,6 @@ pub mod testing {
         }
     }
 
-    /// Register an in-memory warm process for `run-1`/`session-1` so
-    /// `continue_job_impl` reuses it instead of spawning a real CLI.
     pub fn register_warm(orch: &Orchestrator) {
         register_warm_for(orch, "run-1", "session-1");
     }
@@ -5313,7 +4128,6 @@ pub mod testing {
             .unwrap()
     }
 
-    /// Poll until the wait row reaches `state`, failing loudly if it never does.
     pub async fn await_wait_state(orch: &Orchestrator, id: &str, state: &str) {
         for _ in 0..400 {
             if wait_row(orch, id).await.0 == state {
@@ -5327,7 +4141,6 @@ pub mod testing {
         );
     }
 
-    /// state, resolution, and whether a result was delivered, for one wait row.
     pub async fn wait_row(orch: &Orchestrator, id: &str) -> (String, Option<String>, Option<i64>) {
         let id = id.to_string();
         orch.db
@@ -5341,7 +4154,6 @@ pub mod testing {
             .unwrap()
     }
 
-    /// Every delivered tool result as (turn_id, data).
     pub async fn tool_results(orch: &Orchestrator) -> Vec<(Option<String>, String)> {
         orch.db
             .local
@@ -5372,9 +4184,6 @@ pub mod testing {
         }
     }
 
-    /// A direct message to the parked builder from its coordinator at
-    /// `urgency`, persisted and pushed the way the message handler does before
-    /// it nudges. The lookup names it by its sender, as returned.
     pub async fn seed_direct(orch: &Orchestrator, urgency: &str) -> MessageRef {
         orch.db
             .local
@@ -5414,9 +4223,6 @@ pub mod testing {
         }
     }
 
-    /// A direct Cairn sends the parked builder on its own behalf (a check
-    /// request's verdict), pushed at `wake` level, persisted as
-    /// `queue_system_direct` persists one before it nudges.
     pub async fn seed_system_direct(
         orch: &Orchestrator,
         id: &str,
@@ -5444,7 +4250,6 @@ pub mod testing {
         seed_push(orch, &format!("direct:{id}"), wake).await;
     }
 
-    /// An attention push keyed `key` for the builder at `wake`.
     pub async fn seed_push(
         orch: &Orchestrator,
         key: &str,
@@ -5474,8 +4279,6 @@ pub mod testing {
             .is_some()
     }
 
-    /// A duration wait still ten minutes from firing, so only the message can
-    /// end it inside the test.
     pub fn ten_minute_wait(base: Record) -> Record {
         Record {
             deadline: Some(chrono::Utc::now().timestamp_millis() + 600_000),
@@ -5532,7 +4335,6 @@ pub mod testing {
         }
     }
 
-    /// The next frame of `kind` this runner sent the machine, skipping others.
     pub async fn next_frame(
         frames: &mut UnboundedReceiver<ExecutorMessage>,
         wanted: fn(&ExecutorMessage) -> bool,
@@ -5607,7 +4409,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
-    /// Every `db-change` this test's orchestrator announced for the turns table.
     fn turn_changes(emitter: &CapturingEmitter) -> Vec<serde_json::Value> {
         emitter
             .events_named("db-change")
@@ -5902,14 +4703,6 @@ mod tests {
         })
         .await
     }
-    /// A held batch's branch hold ends when the batch answers, whether its row
-    /// is delivered then or was already handed to an item's permission while
-    /// the batch ran, and the replay deferred behind the hold is served at that
-    /// answer rather than at the next start. The queued request's resolution is
-    /// unreadable, so serving it closes it with no store to replay in.
-    /// Queue an explicit replay of job-1's branch, as one a run batch's hold
-    /// deferred. Its resolution is unreadable, so serving it closes it with no
-    /// store to replay in.
     async fn queue_deferred_replay(orch: &Orchestrator) {
         let db = &orch.db.local;
         let repo = orch.config_dir.join("repo");
@@ -5950,7 +4743,6 @@ mod tests {
             .unwrap()
             .len()
     }
-    /// Wait, without a restart, for the deferred replay to be served.
     async fn await_deferred_replay_served(db: &LocalDb, exit: &str) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while deferred_replays(db).await > 0 {
@@ -5988,23 +4780,16 @@ mod tests {
                 .await;
         }
     }
-    /// The callers that finish an abandoned wait.
     #[derive(Clone, Copy, Debug)]
     enum AbandonmentExit {
         StartupRedrive,
     }
-    /// Startup redrives an interrupted abandonment even when its batch already
-    /// settled. The canonical terminal row suppresses the stale wait's hold;
-    /// finishing the abandonment also retries any replay left queued when the
-    /// host stopped before the batch's release callback ran.
     async fn finishing_an_abandonment_serves_the_deferred_replay(exit: AbandonmentExit) {
         let (orch, base, _) = durable_env().await;
         let db = &orch.db.local;
         queue_deferred_replay(&orch).await;
         let held = run_batch_record(&base, true);
         insert(db, &held).await.unwrap();
-        // The decision is recorded and finishing it was interrupted: a cancel
-        // that failed, or a host that died before it.
         let first = match exit {
             AbandonmentExit::StartupRedrive => AbandonCause::OperatorCompact,
         };
@@ -6020,8 +4805,6 @@ mod tests {
             .is_some(),
             "the running batch holds while abandonment is unfinished"
         );
-        // Its batch settled durably, but the host stopped before its release
-        // callback could serve the queued replay.
         db.execute(
             "UPDATE run_batch_detached SET state='settled', settled_ms=1 WHERE request_id='request-1' AND state='running'",
             (),
@@ -6143,8 +4926,6 @@ mod tests {
         .await
         .unwrap_err();
     }
-    /// A second call parked by the SAME turn: its own row and its own provider
-    /// call, sharing everything that makes it a sibling.
     fn sibling_record(base: &Record) -> Record {
         Record {
             id: "wait-2".into(),
@@ -6152,9 +4933,6 @@ mod tests {
             ..base.clone()
         }
     }
-    /// A batch wait parked when the host stopped is re-armed by startup
-    /// reconciliation from its row: it stays pending while the batch runs, and
-    /// resolves with the batch's result once it settles.
     #[tokio::test]
     async fn a_pending_batch_wait_rearms_after_a_restart_and_resolves_on_settlement() {
         let (orch, base, _) = durable_env().await;
@@ -6210,11 +4988,6 @@ mod tests {
         let resolution = resolution.expect("the re-armed wait resolved");
         assert!(resolution.contains("settled: succeeded"), "{resolution}");
     }
-    /// A restart is not evidence a remote batch died: its machine may still be
-    /// running it, and retains its result until a runner acknowledges it. So
-    /// reconciliation answers nothing at boot. The wait stays parked, with no
-    /// detached row and no result, for `runs::batches::adopted` to settle from the
-    /// machine's resent result or from what the machine says became of it.
     #[tokio::test]
     async fn a_pending_remote_run_batch_stays_parked_through_a_restart() {
         let (orch, base, _) = durable_env().await;
@@ -6235,11 +5008,6 @@ mod tests {
         assert_eq!(detached, 0, "nothing is released at boot");
         assert_eq!(tool_result_count(&orch).await, 0);
     }
-    /// cairn/5536: a batch that outlives a host restart, settled from the
-    /// result its machine retained and sent again, or from what its machine
-    /// says became of it. The restart is simulated by a fresh orchestrator over
-    /// a database holding the parked wait, whose process-local registries hold
-    /// nothing of the batch.
     mod adoption {
         use super::*;
         use crate::runs::batches::{adopted, detached, PersistedSettlement, PlacedOn};
@@ -6260,10 +5028,6 @@ mod tests {
             true
         }
 
-        /// Acceptance: a parked batch whose host restarts while its machine
-        /// keeps running it delivers its real result exactly once, and the
-        /// result is acknowledged only after its settled outcome is recorded.
-        /// A resent duplicate delivers nothing and is acknowledged again.
         #[tokio::test]
         async fn a_parked_batch_that_survives_a_restart_delivers_its_real_result_once() {
             let (orch, base, _) = durable_env().await;
@@ -6360,19 +5124,11 @@ mod tests {
             assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
         }
 
-        /// cairn/6991: a parked call whose batch no runner task, fleet binding
-        /// or machine holds is cancelled by its owner: its batch is recorded
-        /// lost first, then the call resumes once saying the outcome is
-        /// unknown and the branch is released. A result its machine reports
-        /// afterwards is not the wait's to adopt (nothing publishes it): it
-        /// is recorded against the lost row and reported to the job.
         #[tokio::test]
         async fn cancelling_a_parked_batch_nothing_holds_resumes_its_call_once() {
             use crate::runs::batches::{cancel, detached};
             let (orch, base, _) = durable_env().await;
             park_record(&orch, &run_batch_record(&base, false)).await;
-            // Every clock reading lands a minute after the last, so a text
-            // stamped from anything but the one persisted reading differs.
             let cancelled_at = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:50:59Z")
                 .unwrap()
                 .to_utc();
@@ -6397,8 +5153,6 @@ mod tests {
                 lost.lost_evidence,
                 Some(detached::cancel_evidence("operator", cancelled_at))
             );
-            // The answer the call got is the durable loss record's text, the
-            // same one a restart would resume it with.
             assert_eq!(
                 resolution(&orch).await,
                 detached::lost_text_for_wait(
@@ -6449,11 +5203,6 @@ mod tests {
             assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
         }
 
-        /// cairn/6991: a runner that stopped between a cancel's loss and its
-        /// resumption of the call leaves a lost row and a pending wait. After
-        /// the restart the call resumes once from that loss, before its
-        /// machine is asked, even while that machine still reports holding
-        /// the batch; and a repeated cancel finishes it too.
         #[tokio::test]
         async fn a_loss_whose_call_was_never_resumed_resumes_it_after_a_restart() {
             use crate::runs::batches::{cancel, detached};
@@ -6463,7 +5212,6 @@ mod tests {
             for retry_by_cancel in [false, true] {
                 let (orch, base, _) = durable_env().await;
                 park_record(&orch, &run_batch_record(&base, false)).await;
-                // Any fresh reading after the loss lands in a later minute.
                 detached::pin_cancel_clock(
                     lost_at + chrono::Duration::minutes(1),
                     chrono::Duration::minutes(1),
@@ -6529,8 +5277,6 @@ mod tests {
             }
         }
 
-        /// cairn/6991: a cancel that finds a result already adopted for its
-        /// parked call touches nothing; that result is being published.
         #[tokio::test]
         async fn a_cancel_leaves_a_parked_batch_whose_result_was_adopted() {
             use crate::runs::batches::{cancel, detached};
@@ -6561,10 +5307,6 @@ mod tests {
                 .is_none());
         }
 
-        /// cairn/6991: a detached batch cancelled while nothing held it is
-        /// lost and releases its branch, so a result its machine reports
-        /// afterwards is recorded and reported to the job as a second notice,
-        /// acknowledged, and never published (nothing is adopted).
         #[tokio::test]
         async fn a_result_after_a_lost_settle_is_reported_and_never_published() {
             use crate::runs::batches::{cancel, detached};
@@ -6653,9 +5395,6 @@ mod tests {
             );
         }
 
-        /// Execution's condition 1: a result that arrives before this runner
-        /// can read its durable rows is not acknowledged, so its machine keeps
-        /// it, and it is adopted once the runner can decide.
         #[tokio::test]
         async fn a_result_that_arrives_before_the_runner_can_decide_is_kept_until_it_can() {
             let (orch, base, _) = durable_env().await;
@@ -6681,9 +5420,6 @@ mod tests {
             assert!(resolution(&orch).await.contains("early result"));
         }
 
-        /// Acceptance: a machine that reattaches and reports neither the
-        /// attempt nor its completion resolves the wait to the typed lost
-        /// text, naming the machine it was placed on.
         #[tokio::test]
         async fn a_machine_that_reports_without_the_batch_resolves_it_as_lost() {
             let (orch, base, _) = durable_env().await;
@@ -6713,7 +5449,6 @@ mod tests {
             assert!(resolution.contains("placed on exec-a"), "{resolution}");
         }
 
-        /// While its machine still holds the attempt, the wait stays parked.
         #[tokio::test]
         async fn a_batch_its_machine_still_holds_stays_parked() {
             let (orch, base, _) = durable_env().await;
@@ -6728,9 +5463,6 @@ mod tests {
             assert_eq!(wait_state(&orch).await, "pending");
         }
 
-        /// A commit whose delta its machine can no longer upload is reported
-        /// precisely, naming the delta, the machine and the reason, and nothing
-        /// is published.
         #[tokio::test]
         async fn a_commit_whose_delta_is_gone_gets_the_precise_report() {
             let (orch, base, _) = durable_env().await;
@@ -6790,10 +5522,6 @@ mod tests {
             );
         }
 
-        /// The bound: a machine that has not reconnected leaves the call parked
-        /// until this process has been up for the bound, then releases it into
-        /// a detached lifecycle row. A commitless batch holds no branch, but
-        /// when the machine returns its row still settles and queues its notice.
         #[tokio::test]
         async fn a_machine_that_stays_away_releases_the_call_and_settles_the_row_on_return() {
             let (orch, base, _) = durable_env().await;
@@ -6882,9 +5610,6 @@ mod tests {
             );
         }
 
-        /// A batch on the colocated executor cannot outlive the host (tenet
-        /// 316): its call is answered with the restart, naming the request and
-        /// `local`, without waiting.
         #[tokio::test]
         async fn a_local_batch_is_answered_with_the_restart_at_once() {
             let (orch, base, _) = durable_env().await;
@@ -6911,9 +5636,6 @@ mod tests {
             assert!(resolution.contains("request-1") && resolution.contains("`local`"));
         }
     }
-    /// A host batch ran inside the process that died, so there is nothing to
-    /// wait for: its call is answered at once, naming the request, and no
-    /// detached row is left running.
     #[tokio::test]
     async fn a_pending_host_run_batch_resolves_to_a_typed_host_restart() {
         let (orch, base, _) = durable_env().await;
@@ -6958,9 +5680,6 @@ mod tests {
         assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
         assert_eq!(tool_result_count(&orch).await, 1);
     }
-    /// Abandoning a run batch's wait converts its batch with the scope the wait
-    /// recorded: a verdict-only batch without a `commit_msg` holds no branch,
-    /// and its identity survives for the reissue refusal.
     #[tokio::test]
     async fn conversion_keeps_a_batchs_identity_and_verdict_only_scope() {
         let (orch, base, _) = durable_env().await;
@@ -6994,7 +5713,6 @@ mod tests {
         assert_eq!(identity.as_deref(), Some("same-batch"));
         assert_eq!(holds, 0, "a verdict-only batch never holds its branch");
     }
-    /// The batch the mutation boundary sees on `agent/held`, as `job-1` reads it.
     async fn boundary_hold(
         orch: &Orchestrator,
     ) -> Option<crate::orchestrator::base_advance::InflightRunBatch> {
@@ -7013,10 +5731,6 @@ mod tests {
             .await
             .unwrap();
     }
-    /// cairn/6205 at the boundary: a turn replacement abandons the wait of a
-    /// committing batch that is still running. The branch stays held, named as
-    /// a detached batch whose call no longer waits, until the batch settles;
-    /// only then is the boundary free to replay the branch under it.
     #[tokio::test]
     async fn an_abandoned_waits_running_batch_holds_its_branch_until_it_settles() {
         let (orch, base, _) = durable_env().await;
@@ -7054,11 +5768,6 @@ mod tests {
             "the batch's settlement is what releases the branch"
         );
     }
-    /// An operator Stop or a provider change cancels the run's waits before
-    /// any batch process has ended (a provider change never ends it at all).
-    /// A batch that can disturb the branch keeps holding it until it settles;
-    /// a commitless machine batch also keeps its lifecycle record without a
-    /// branch hold, and other waits simply end.
     #[tokio::test]
     async fn a_stop_keeps_a_running_batchs_branch_hold_until_it_settles() {
         let (orch, base, _) = durable_env().await;
@@ -7120,8 +5829,6 @@ mod tests {
         .await;
         assert_eq!(boundary_hold(&orch).await, None);
     }
-    /// A run batch has no waitFor condition to await; asking for one is a bug,
-    /// not a silent no-op that would hang the resolver.
     #[tokio::test]
     async fn a_run_batch_has_no_pollable_wait_condition() {
         let (orch, base, _) = durable_env().await;
@@ -7384,8 +6091,6 @@ mod tests {
             assert_eq!(json["kind"], condition.kind(), "{json}");
         }
     }
-    /// The plan's `detail` column for `sql`, with its placeholders replaced by
-    /// literals.
     async fn query_plan(db: &LocalDb, sql: String) -> Vec<String> {
         db.read(move |conn| {
             let sql = format!("EXPLAIN QUERY PLAN {sql}");
@@ -7406,10 +6111,6 @@ mod tests {
             .replace("?2", "1000")
             .replace("?3", "64")
     }
-    /// The scheduler's tick and the stuck-resolution sweep read their partial
-    /// indexes rather than the table, and a lookup by id still goes through
-    /// the primary key. Every one of these returns correct rows on a full scan
-    /// too, so only the plan witnesses a regression.
     #[tokio::test]
     async fn scheduler_and_sweep_reads_use_their_partial_indexes() {
         use mcp_continuation::{DUE_SQL, LOAD_RECORD_SQL, REFERENCE_DUE_SQL};
@@ -7481,7 +6182,6 @@ mod tests {
         .await
         .unwrap();
     }
-    /// An MCP continuation that asked for input and is awaiting the answer.
     async fn awaiting_mcp_answer() -> (Orchestrator, String, Arc<FakeMcpGateway>) {
         let (orch, mut record, _) = durable_env().await;
         register_warm(&orch);
@@ -7503,14 +6203,11 @@ mod tests {
         (orch, prompt_id, gateway)
     }
     async fn due_now(orch: &Orchestrator) -> Vec<String> {
-        // Past the park handoff for a wait created just now.
         let after_handoff = chrono::Utc::now().timestamp_millis() + 2_000;
         mcp_continuation::due_wait_ids(&orch.db.local, after_handoff)
             .await
             .unwrap()
     }
-    /// The answer is level-triggered durable state: committing it makes the
-    /// wait due, and the next tick drives it to its result. Nothing arms it.
     #[tokio::test]
     async fn a_committed_answer_to_the_awaited_prompt_makes_its_wait_due() {
         let (orch, prompt_id, gateway) = awaiting_mcp_answer().await;
@@ -7523,9 +6220,6 @@ mod tests {
         assert_eq!(gateway.calls.lock().unwrap().len(), 1);
         assert_eq!(tool_result_count(&orch).await, 1);
     }
-    /// An answer committed while no host was driving the wait is found after a
-    /// restart from the row alone: reconciliation's store rewrites the
-    /// schedule columns, and they still lead the tick to the answer.
     #[tokio::test]
     async fn an_answer_committed_across_a_restart_is_found_from_the_row() {
         let (orch, prompt_id, gateway) = awaiting_mcp_answer().await;
@@ -7553,9 +6247,6 @@ mod tests {
         assert_eq!(tool_result_count(&orch).await, 1);
         assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
     }
-    /// `source` without its inline `#[cfg(test)]` modules, whatever they are
-    /// named. A module's extent is found by counting braces outside string
-    /// literals, which the SQL in test fixtures is full of.
     fn production_portion(source: &str) -> String {
         let bytes = source.as_bytes();
         let mut kept = String::new();
@@ -7608,8 +6299,6 @@ mod tests {
         kept.push_str(&source[from..]);
         kept
     }
-    /// Each string literal in `source` from an `agent_waits` insert or update
-    /// to the literal's closing quote.
     fn agent_wait_writes(source: &str) -> Vec<&str> {
         let bytes = source.as_bytes();
         let mut statements = Vec::new();
@@ -7627,9 +6316,6 @@ mod tests {
         }
         statements
     }
-    /// The schedule columns are only as true as the one writer that derives
-    /// them, so no other production statement may write a wait's condition or
-    /// deadline, and both writer statements carry every derived column.
     #[test]
     fn only_the_condition_writer_writes_a_waits_condition() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -7675,9 +6361,6 @@ mod tests {
     static OWNED_CONTINUATION_BARRIERS: std::sync::LazyLock<
         Mutex<std::collections::HashMap<String, OwnedContinuationBarrier>>,
     > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-    /// Injected result-append failures, keyed by wait id, counting down. Keyed
-    /// by id because tests share the process: a test arming a fault uses a wait
-    /// id no other test does.
     static RESULT_APPEND_FAULTS: std::sync::LazyLock<
         Mutex<std::collections::HashMap<String, usize>>,
     > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -7740,8 +6423,6 @@ mod tests {
     type OwnedGoalRequests = Arc<Mutex<Vec<serde_json::Value>>>;
     async fn owned_goal_env() -> (Orchestrator, Record, OwnedGoalRequests, Arc<Mutex<String>>) {
         let (orch, base, _) = durable_env().await;
-        // Match owned_wait's durable carrier construction; the same minted id
-        // is persisted by suspend and read by resolve, never a separate token.
         let record = Record {
             id: cairn_common::ids::mint_child(&base.run_id),
             ..run_batch_record(&base, false)
@@ -7826,10 +6507,6 @@ mod tests {
             .unwrap();
         orch.process_state.transition_to_warm("run-1");
     }
-    /// Leaves what a settled turn-end wave has recorded by the time it pushes
-    /// `turn-checks:` (`run_turn_end_checks_inner` records its plan before its
-    /// lanes run): the job's branch, the wave's plan, and a red
-    /// `ownership-check` at the plan's head. Then delivers that push.
     async fn deliver_owned_check_push(orch: &Orchestrator) {
         use crate::orchestrator::attention_push::{push, Boundary, Wake};
         let uri = "cairn://p/prj/1/1/builder/checks";
@@ -8018,8 +6695,6 @@ mod tests {
             crate::orchestrator::lifecycle::StopOrigin::StopButton,
         )
         .unwrap();
-        // Ordinary delivery is admitted even though autonomous goal
-        // continuation is off. Its tool may need to park in turn.
         deliver_owned_attention(&orch, false).await;
         let next_turn = orch
             .process_state
@@ -8197,9 +6872,6 @@ mod tests {
             Ok(result)
         }) }).await.unwrap()
     }
-    /// Stop turns the goal off. Neither the wait it raced, a peer's attention,
-    /// nor the operator's own message turns it back on; each still runs its
-    /// own turn. Only the operator's toggle does.
     #[tokio::test]
     async fn only_the_toggle_lifts_an_operator_stop() {
         let (orch, record, requests, goal_status) = owned_goal_env().await;
@@ -8303,8 +6975,6 @@ mod tests {
         let resolving = resolve(&orch, &orch.db.local, &a, "A result", false);
         let newer_park = async {
             entered.await.unwrap();
-            // A owns its already-created successor. A separately admitted turn
-            // can park B before A reaches the warm goal-release seam.
             orch.db.local.execute(
                 "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES(?1,'session-1','run-1','job-1',(SELECT MAX(sequence)+1 FROM turns WHERE session_id='session-1'),'running','follow_up',1,1)",
                 (b.turn_id.clone(),),
@@ -8762,8 +7432,6 @@ mod tests {
             .unwrap();
         let requests_before = requests.lock().unwrap().len();
 
-        // The old callback publishes its durable wait after the provider has
-        // completed P and started S. Neither publication nor its late park owns S.
         let handoff = suspend(&orch, &orch.db.local, &record).await.unwrap();
         assert_eq!(
             orch.process_state
@@ -8866,10 +7534,6 @@ mod tests {
         }
         assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
     }
-    /// cairn/6440: a session whose only claim is a parked wait is releasable
-    /// under pipe pressure, and the owed wake still lands. Firing the wait
-    /// after the release mints its successor turn on the same job, while the
-    /// session stays open and the job's terminal keeps running.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_parked_wait_still_lands_after_its_idle_process_is_released() {
         for grounds in [
@@ -8939,7 +7603,6 @@ mod tests {
     }
     const ELAPSED: &str = r#"{"outcome":"elapsed","elapsedMs":1,"deadlineMs":1}"#;
     const EXITED: &str = r#"{"outcome":"exited","terminal":"t","exitCode":0}"#;
-    /// Each delivered tool result's `isError`, in order.
     async fn tool_result_errors(orch: &Orchestrator) -> Vec<bool> {
         tool_results(orch)
             .await
@@ -8954,9 +7617,6 @@ mod tests {
             })
             .collect()
     }
-    /// A parked batch whose item failed answers its resumed call as a failed
-    /// tool result, as the call would have answered had it not parked; an
-    /// ordinary resolution stays an ordinary result.
     #[tokio::test]
     async fn a_resumed_answer_carries_its_error_flag() {
         let (orch, record, _) = durable_env().await;
@@ -8982,8 +7642,6 @@ mod tests {
             .unwrap();
         assert_eq!(tool_result_errors(&orch).await, vec![false]);
     }
-    /// A delivery retried from the row's stored resolution keeps the error
-    /// flag recorded with it: the replay passes plain text, and the row wins.
     #[tokio::test]
     async fn a_replayed_resolution_keeps_its_recorded_error_flag() {
         let (orch, base, _) = durable_env().await;
@@ -9022,26 +7680,18 @@ mod tests {
             .unwrap();
         assert_a_claim_spares(&orch, "e", "once the wait resumes its successor").await;
 
-        // Exactly one WaitResolved successor, and it is running (started on resume).
         let successors = wait_resolved_turns(&orch).await;
         assert_eq!(successors.len(), 1, "exactly one WaitResolved successor");
         assert_eq!(successors[0].1, "running", "successor started on resume");
-        // The synthetic result was delivered once; the predecessor stays yielded.
         assert_eq!(tool_result_count(&orch).await, 1);
         assert_eq!(turn_state_of(&orch, "pred-turn").await, "yielded");
-        // The wait row reached resolved.
         assert_eq!(wait_state(&orch).await, "resolved");
-        // The warm process was resumed onto the successor, not left parked.
         assert_eq!(
             orch.process_state.get_current_turn_id("run-1").as_deref(),
             Some(successors[0].0.as_str()),
             "warm process resumed onto the successor turn"
         );
     }
-    /// A transient failure delivering the result, with the host still up, must
-    /// not strand the parked call until the next boot (cairn/5778). The live
-    /// resolver retries from the row's durable state, so the call gets its
-    /// answer and its turn resumes without a restart.
     #[tokio::test]
     async fn a_failed_result_append_is_retried_without_a_restart() {
         let (orch, base, _) = durable_env().await;
@@ -9069,8 +7719,6 @@ mod tests {
             "the guard is released once the resolution lands"
         );
     }
-    /// A failure that can never succeed -- here the node's job finished while
-    /// its call was parked -- settles the row instead of retrying it forever.
     #[tokio::test]
     async fn a_failing_resolution_for_a_finished_job_settles_instead_of_retrying() {
         let (orch, base, _) = durable_env().await;
@@ -9103,7 +7751,6 @@ mod tests {
         );
         assert!(wait_resolved_turns(&orch).await.is_empty());
     }
-    /// Move a row to `resolving` with `resolution`, entered `age` ago.
     async fn set_resolving(orch: &Orchestrator, id: &str, resolution: &str, age: Duration) {
         let at = chrono::Utc::now().timestamp_millis() - age.as_millis() as i64;
         orch.db
@@ -9116,8 +7763,6 @@ mod tests {
             .unwrap();
     }
     const STALE: Duration = Duration::from_secs(180);
-    /// The periodic backstop: a row left `resolving` with its result stored and
-    /// no live resolver is re-driven without a restart, once it is old enough.
     #[tokio::test]
     async fn the_sweep_redrives_a_stale_resolving_row_with_no_live_resolver() {
         let (orch, base, _) = durable_env().await;
@@ -9150,9 +7795,6 @@ mod tests {
         assert_eq!(successors.len(), 1);
         assert_eq!(successors[0].1, "running");
     }
-    /// A resolver legitimately waiting in its collision backoff holds its guard,
-    /// so the sweep leaves it alone however old its row is, and the call is
-    /// answered and resolved exactly once when the foreign successor starts.
     #[tokio::test]
     async fn the_sweep_does_not_double_drive_a_resolver_in_collision_backoff() {
         let (orch, base, _) = durable_env().await;
@@ -9170,7 +7812,6 @@ mod tests {
                 drive_resolution(&orch, &orch.db.local, &record, ELAPSED, false).await;
             }
         });
-        // In the collision loop: the guard is held and the call already answered.
         for _ in 0..400 {
             if live_resolvers(&orch).contains(&record.id) && tool_result_count(&orch).await == 1 {
                 break;
@@ -9202,9 +7843,6 @@ mod tests {
         assert_eq!(wait_row(&orch, &record.id).await.0, "resolved");
         assert!(live_resolvers(&orch).is_empty());
     }
-    /// A pending level-triggered wait whose trigger task is gone is re-armed by
-    /// the scheduler without a restart, once it is old enough, and answered
-    /// exactly once. A wait a trigger or resolver still holds is left alone.
     #[tokio::test]
     async fn the_orphan_sweep_rearms_a_pending_wait_nothing_watches() {
         let (orch, base, _) = durable_env().await;
@@ -9243,9 +7881,6 @@ mod tests {
         let successors = wait_resolved_turns(&orch).await;
         assert_eq!(successors.len(), 1, "exactly one WaitResolved successor");
     }
-    /// A failed release after a failed append orphans a delivery claim while the
-    /// host is up. The sweep's bounded reclaim gives back an old claim with no
-    /// event behind it, and leaves a fresh one -- possibly a live append -- alone.
     #[tokio::test]
     async fn the_sweep_releases_a_stale_claim_with_no_event_but_not_a_fresh_one() {
         let (orch, base, _) = durable_env().await;
@@ -9281,9 +7916,6 @@ mod tests {
             "an old claim with nothing behind it is released"
         );
     }
-    /// A permanent refusal must settle the row, not be re-driven every pass: a
-    /// stuck row whose job finished is settled by one sweep and absent from the
-    /// next.
     #[tokio::test]
     async fn a_stuck_row_whose_job_finished_is_settled_by_one_sweep_and_not_redriven() {
         let (orch, base, _) = durable_env().await;
@@ -9317,8 +7949,6 @@ mod tests {
         assert!(tool_results(&orch).await.is_empty());
         assert!(wait_resolved_turns(&orch).await.is_empty());
     }
-    /// Visibility uses the sweep's bound, and tells a failing delivery or resume
-    /// from a live resolver merely waiting on another continuation.
     #[tokio::test]
     async fn stuck_resolutions_tell_a_failure_from_a_guarded_collision_wait() {
         let (orch, base, _) = durable_env().await;
@@ -9359,8 +7989,6 @@ mod tests {
             .unwrap();
         assert_eq!(stuck[0].phase, StuckPhase::AwaitingContinuation);
     }
-    /// The MCP scheduler only reads `pending` rows, so a `resolving` MCP
-    /// continuation was skipped at startup and stranded across every restart.
     #[tokio::test]
     async fn startup_reconcile_redrives_a_resolving_mcp_continuation_row() {
         let (orch, base, _) = durable_env().await;
@@ -9391,7 +8019,6 @@ mod tests {
         resolve(&orch, &orch.db.local, &record, ELAPSED, false)
             .await
             .unwrap();
-        // A duplicate live delivery on the already-resolved row is a clean no-op.
         resolve(&orch, &orch.db.local, &record, ELAPSED, false)
             .await
             .unwrap();
@@ -9411,9 +8038,6 @@ mod tests {
             .unwrap();
         let successor_id = wait_resolved_turns(&orch).await[0].0.clone();
 
-        // Simulate a crash after the continuation but before the resolved CAS: the
-        // row is stuck at `resolving` with its successor persisted, and startup
-        // replay re-drives it.
         orch.db
             .local
             .execute(
@@ -9428,16 +8052,12 @@ mod tests {
             .await
             .unwrap();
 
-        // No second successor, no second tool result — the already-running
-        // successor short-circuits the continuation.
         let successors = wait_resolved_turns(&orch).await;
         assert_eq!(successors.len(), 1);
         assert_eq!(successors[0].0, successor_id);
         assert_eq!(tool_result_count(&orch).await, 1);
         assert_eq!(wait_state(&orch).await, "resolved");
     }
-    /// The withdrawal committed before restart, and the card is still open
-    /// for the other filer. Neither fact requires a fresh change signal.
     #[tokio::test]
     async fn a_restarted_operator_request_wait_answers_its_withdrawal_once() {
         let (orch, mut record, _) = durable_env().await;
@@ -9537,11 +8157,6 @@ mod tests {
         assert!(answer.contains("obsolete"), "{answer}");
     }
 
-    /// A host that died right after a not-started notice's combined write
-    /// (`resolve_with_hand_back`) left the wait `resolving` with the notice
-    /// stored. Startup delivers that notice to the original call, once, even
-    /// with the request's outcome already landed before it ran, and a later
-    /// resolver holding that outcome answers nothing more.
     #[tokio::test]
     async fn a_restart_after_a_not_started_hand_back_delivers_the_notice_once() {
         let (orch, mut record, _) = durable_env().await;
@@ -9573,7 +8188,6 @@ mod tests {
         )
         .await
         .unwrap());
-        // The outcome lands while the host is down, before startup runs.
         orch.db
             .local
             .execute(
@@ -9603,9 +8217,6 @@ mod tests {
         assert_eq!(tool_result_count(&orch).await, 1, "one answer for the call");
     }
 
-    /// Insert a foreign (non-wait_resolved) successor of the predecessor in the
-    /// given state, as if a racing continuation had claimed the predecessor's
-    /// single successor mid-wait.
     async fn insert_foreign_successor(orch: &Orchestrator, state: &str) {
         let state = state.to_string();
         orch.db
@@ -9625,7 +8236,6 @@ mod tests {
             .await
             .unwrap();
     }
-    /// The durable-wait notices queued for `job-1`: content and delivery stamp.
     async fn durable_wait_notices(orch: &Orchestrator) -> Vec<(String, Option<i64>)> {
         orch.db
             .local
@@ -9641,8 +8251,6 @@ mod tests {
     async fn collision_with_running_continuation_records_result_and_resolves() {
         let (orch, record, _) = durable_env().await;
         insert(&orch.db.local, &record).await.unwrap();
-        // A continuation started the predecessor's successor before the result
-        // existed, so its prompt cannot carry it.
         insert_foreign_successor(&orch, "running").await;
         register_warm(&orch);
 
@@ -9652,9 +8260,6 @@ mod tests {
                 .unwrap();
         }
 
-        // The wait records its result and resolves without creating or
-        // hijacking a turn, and hands the result to the job exactly once: the
-        // running turn takes it at its next boundary or its end.
         let notices = durable_wait_notices(&orch).await;
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].0.contains(ELAPSED), "{notices:?}");
@@ -9685,10 +8290,6 @@ mod tests {
             "foreign turn is not recorded as the successor"
         );
     }
-    /// cairn/8095's ordering, for a checks wait: the call's provider turn
-    /// completes, the native goal's next turn is admitted as its `follow_up`
-    /// and ends, and only then does the wait resolve. The agent receives the
-    /// result exactly once, as Cairn's notice, and a turn starts to carry it.
     #[tokio::test]
     async fn a_checks_wait_resolving_after_its_turn_moved_on_reaches_the_agent_once() {
         let (orch, base, _) = durable_env().await;
@@ -9741,10 +8342,6 @@ mod tests {
             "the started turn's prompt claimed the notice"
         );
     }
-    /// A wait set aside at its turn's end, on a job that has since come to
-    /// rest as `complete`: its result is not written into the ended call and
-    /// does not resume that turn. It reaches the job as one notice, which
-    /// starts exactly one turn to carry it.
     #[tokio::test]
     async fn a_set_aside_wait_wakes_its_complete_job_once_with_a_notice() {
         let (orch, record, _) = durable_env().await;
@@ -9807,9 +8404,6 @@ mod tests {
             "the started turn's prompt claimed the notice"
         );
     }
-    /// A resolution an earlier host recorded into a turn the job had moved
-    /// past is handed to the job once at startup; one whose job has run a turn
-    /// since is left alone.
     #[tokio::test]
     async fn startup_hands_a_stranded_resolution_to_its_job_once() {
         let (orch, record, _) = durable_env().await;
@@ -9849,15 +8443,9 @@ mod tests {
     async fn collision_polls_while_unstarted_then_reconciliation_resolves_after_restart() {
         let (orch, record, _) = durable_env().await;
         insert(&orch.db.local, &record).await.unwrap();
-        // A racing continuation created the predecessor's successor but has NOT
-        // started it — the run is still parked, so the wait must not falsely resolve.
         insert_foreign_successor(&orch, "pending").await;
         register_warm(&orch);
 
-        // While the foreign successor stays pending, the resolver keeps polling and
-        // never completes (no false resolve, no arbitrary give-up cutoff). Dropping
-        // the future when the timeout fires models the resolver task being cancelled
-        // by host shutdown.
         let polling = tokio::time::timeout(
             Duration::from_millis(250),
             resolve(&orch, &orch.db.local, &record, ELAPSED, false),
@@ -9873,13 +8461,8 @@ mod tests {
             "wait stays resolving (durable ownership) while the run has not resumed"
         );
         assert!(wait_resolved_turns(&orch).await.is_empty());
-        // The call itself IS answered: delivery is per-call and happens before
-        // anything turn-shaped, so a resolver still waiting on a foreign
-        // successor has already discharged its own obligation.
         assert_eq!(tool_result_count(&orch).await, 1);
 
-        // After restart, the racing continuation has started the foreign turn; startup
-        // reconciliation re-drives the still-`resolving` row and resolves it.
         orch.db
             .local
             .execute("UPDATE turns SET state='running' WHERE id='foreign'", ())
@@ -9894,9 +8477,6 @@ mod tests {
         assert_eq!(tool_result_count(&orch).await, 1);
         assert_eq!(wait_state(&orch).await, "resolved");
     }
-    /// Rotate the job onto a fresh session, run, and turn, exactly as an
-    /// inactivity reseed or a host restart does, leaving whatever wait row the
-    /// previous turn established behind.
     async fn reconstruct_session(orch: &Orchestrator) {
         for sql in [
             "INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at) VALUES ('session-2','job-1','open','handle-2',2,2)",
@@ -9908,7 +8488,6 @@ mod tests {
             orch.db.local.execute(sql, ()).await.unwrap();
         }
     }
-    /// The suspension the reconstructed session's turn attempts.
     fn successor_record(base: &Record) -> Record {
         Record {
             id: "wait-2".into(),
@@ -9930,15 +8509,6 @@ mod tests {
             .await
             .unwrap()
     }
-    /// Reported from the field: "the first waitFor suspends and resumes
-    /// correctly; every later one fails". A wait that completed on the happy path
-    /// still strands the job if its row never leaves the active set — a resolution
-    /// that resumed the run but returned before its final state write leaves
-    /// exactly that. The resumed turn's own next wait must not be refused by it.
-    ///
-    /// This is the same supersession as a session reconstruction, and for the same
-    /// reason: the row belongs to a turn the job has already left. Nothing about
-    /// the fix depends on *why* the row was left behind.
     #[tokio::test]
     async fn a_completed_wait_whose_row_stayed_active_does_not_block_the_next_one() {
         let (orch, record, _) = durable_env().await;
@@ -9948,7 +8518,6 @@ mod tests {
             .await
             .unwrap();
         let successor = wait_resolved_turns(&orch).await[0].0.clone();
-        // The wait resolved and the run resumed — but the row stayed active.
         orch.db
             .local
             .execute(
@@ -9959,7 +8528,6 @@ mod tests {
             .unwrap();
         crate::execution::queue::tests::seed_stored_status(&orch.db.local).await;
 
-        // The resumed turn issues its own wait.
         let next = Record {
             id: "wait-2".into(),
             turn_id: successor,
@@ -9970,16 +8538,10 @@ mod tests {
 
         assert_eq!(wait_row(&orch, "wait-2").await.0, "pending");
         assert_eq!(active_wait_count(&orch).await, 1);
-        // The first wait's call keeps the answer it already got; superseding a
-        // completed row must not answer it a second time.
         let results = tool_results(&orch).await;
         assert_eq!(results.len(), 1);
         assert!(results[0].1.contains("elapsed"));
     }
-    /// The load-bearing case: a wait was in flight when the session was
-    /// reconstructed, so its row was left behind pending. The reconstructed
-    /// session's very next suspension must succeed, and the abandoned row must
-    /// be closed with a typed outcome delivered to the call it belonged to.
     #[tokio::test]
     async fn suspension_after_session_reconstruction_supersedes_the_abandoned_row() {
         let (orch, record, _) = durable_env().await;
@@ -9991,11 +8553,9 @@ mod tests {
             .await
             .unwrap();
 
-        // The new suspension is the job's one live wait.
         assert_eq!(wait_row(&orch, "wait-2").await.0, "pending");
         assert_eq!(active_wait_count(&orch).await, 1);
 
-        // The abandoned one is closed with a typed outcome...
         let (state, resolution, delivered) = wait_row(&orch, "wait-1").await;
         assert_eq!(state, "cancelled");
         assert!(
@@ -10007,20 +8567,13 @@ mod tests {
         );
         assert!(delivered.is_some(), "the abandoned call was answered");
 
-        // ...delivered to its own turn, so its tool use does not dangle.
         let results = tool_results(&orch).await;
         assert_eq!(results.len(), 1, "exactly one delivered result");
         assert_eq!(results[0].0.as_deref(), Some("pred-turn"));
         assert!(results[0].1.contains("tool-1") && results[0].1.contains("abandoned"));
 
-        // Superseding answers the abandoned call; it never resumes the job.
         assert!(wait_resolved_turns(&orch).await.is_empty());
     }
-    /// cairn/6145 comment #8 (tenet 1421): a turn's run batch is held inline
-    /// and still running when a LATER turn of the same session suspends on a
-    /// duration. That suspension is no evidence about the batch, so its wait
-    /// stays pending; and when the batch settles, its result reaches the job
-    /// as Cairn's notice instead of resuming the turn the job has moved past.
     #[tokio::test]
     async fn a_live_held_run_batch_survives_a_later_suspension_and_reaches_the_job() {
         let (orch, base, _) = durable_env().await;
@@ -10079,9 +8632,6 @@ mod tests {
             "the turn the job moved past is not resumed"
         );
     }
-    /// The same for a suspended `run` batch, whose row carries no pollable
-    /// condition and so can only ever be closed by something else. Its batch
-    /// is not running in this runner, which is the evidence that clears it.
     #[tokio::test]
     async fn abandoned_run_batch_row_does_not_block_the_reconstructed_session() {
         let (orch, base, _) = durable_env().await;
@@ -10099,12 +8649,6 @@ mod tests {
         assert_eq!(wait_row(&orch, "wait-2").await.0, "pending");
         assert_eq!(active_wait_count(&orch).await, 1);
     }
-    /// Parking changes what the node IS -- self-suspended on its own work rather
-    /// than working -- and nothing else says so: the wait row and the yield land
-    /// inside one write, which announces nothing, and clients cache turn state
-    /// until something invalidates it. The transcript is where that silence
-    /// showed: a parked call has no verdict to draw and, told nothing, no turn it
-    /// can call running either, so a live batch rendered as neither (CAIRN-3340).
     #[tokio::test]
     async fn parking_a_turn_announces_the_yield() {
         let (orch, record, emitter) = durable_env_capturing().await;
@@ -10122,11 +8666,8 @@ mod tests {
             "one park, one announcement: {announced:?}"
         );
         assert_eq!(announced[0]["action"], "update");
-        // Clients invalidate by scope, so the job whose turn parked must ride along.
         assert_eq!(announced[0]["jobId"], "job-1");
     }
-    /// A turn parks once however many of its calls suspend (CAIRN-2823), so the
-    /// sibling that finds it already yielded has no state change to announce.
     #[tokio::test]
     async fn a_sibling_park_announces_nothing_new() {
         let (orch, record, emitter) = durable_env_capturing().await;
@@ -10144,9 +8685,6 @@ mod tests {
             "one yield, one announcement: {announced:?}"
         );
     }
-    /// What the per-call bound still refuses: one CALL parked twice. Nothing
-    /// distinguishes the two rows, so the second would answer a call the first
-    /// already owns. The refusal names the next step, never the constraint.
     #[tokio::test]
     async fn one_call_still_cannot_park_itself_twice() {
         let (orch, record, _) = durable_env().await;
@@ -10157,9 +8695,6 @@ mod tests {
             id: "wait-2".into(),
             ..record.clone()
         };
-        // Matched rather than unwrapped: the success value is a park handoff, a
-        // one-shot receiver that has no business implementing `Debug` just to
-        // satisfy a test's error path.
         let error = match suspend(&orch, &orch.db.local, &duplicate).await {
             Ok(_) => panic!("one tool call must not be parked by two suspensions"),
             Err(error) => error,
@@ -10169,9 +8704,6 @@ mod tests {
         assert_eq!(wait_state(&orch).await, "pending");
         assert_eq!(active_wait_count(&orch).await, 1);
     }
-    /// The per-call bound is only a real bound while every row names a real
-    /// call, so a suspension with nothing bound is refused before it can insert
-    /// one that names nothing.
     #[tokio::test]
     async fn a_suspension_with_no_bound_call_is_refused() {
         let (orch, record, _) = durable_env().await;
@@ -10189,23 +8721,16 @@ mod tests {
         assert_eq!(error, SUSPENSION_UNAVAILABLE);
         assert_eq!(active_wait_count(&orch).await, 0);
     }
-    /// A turn that has already parked one call reports no live turn, because
-    /// parking idles the process. A sibling call crossing its own grace window a
-    /// moment later must still find the turn it came from, or it loses its
-    /// suspension to nothing more than scheduling jitter.
     #[tokio::test]
     async fn a_parked_turn_is_still_findable_by_its_sibling_call() {
         let (orch, record, _) = durable_env().await;
         register_warm(&orch);
 
-        // Nothing live and nothing parked: there is no turn to hand out, and a
-        // callback must never be given one it cannot have come from.
         assert_eq!(
             suspending_turn_id(&orch, &orch.db.local, "run-1").await,
             None
         );
 
-        // A live turn answers for itself.
         orch.process_state.begin_turn("run-1", "pred-turn");
         assert_eq!(
             suspending_turn_id(&orch, &orch.db.local, "run-1")
@@ -10214,8 +8739,6 @@ mod tests {
             Some("pred-turn")
         );
 
-        // Once one of its calls is parked the process reports no live turn — and
-        // the turn is still findable through the row that call parked.
         insert(&orch.db.local, &record).await.unwrap();
         orch.process_state.transition_to_warm("run-1");
         assert_eq!(orch.process_state.get_current_turn_id("run-1"), None);
@@ -10226,8 +8749,6 @@ mod tests {
             Some("pred-turn")
         );
     }
-    /// The whole point: two parked calls, each answered on its own provider id,
-    /// and exactly ONE resume of the turn they share.
     #[tokio::test]
     async fn two_parked_calls_in_one_turn_resume_it_once() {
         let (orch, first, _) = durable_env().await;
@@ -10260,9 +8781,6 @@ mod tests {
         assert_eq!(wait_row(&orch, "wait-2").await.0, "resolved");
         assert_eq!(active_wait_count(&orch).await, 0);
     }
-    /// The turn resumes when the LAST of its calls settles, so the first one to
-    /// finish answers its own call and stops there. Resuming earlier would wake
-    /// the agent with one of its calls still unanswered.
     #[tokio::test]
     async fn the_first_call_to_settle_stands_down_without_a_successor() {
         let (orch, first, _) = durable_env().await;
@@ -10275,7 +8793,6 @@ mod tests {
             .await
             .unwrap();
 
-        // It is finished: answered, closed, and owning no successor.
         assert_eq!(wait_row(&orch, "wait-1").await.0, "resolved");
         assert_eq!(tool_result_count(&orch).await, 1);
         let successor: Option<String> = orch
@@ -10289,14 +8806,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(successor, None);
-        // And the turn is still parked, waiting on its other call.
         assert!(wait_resolved_turns(&orch).await.is_empty());
         assert_eq!(orch.process_state.get_current_turn_id("run-1"), None);
         assert_eq!(wait_row(&orch, "wait-2").await.0, "pending");
     }
-    /// A host that died holding the driver row re-drives only that row: the
-    /// sibling that stood down is already out of the active set, and re-driving
-    /// it would answer its call twice.
     #[tokio::test]
     async fn a_crash_after_a_sibling_stood_down_resumes_from_the_driver_row() {
         let (orch, first, _) = durable_env().await;
@@ -10307,7 +8820,6 @@ mod tests {
         resolve(&orch, &orch.db.local, &first, ELAPSED, false)
             .await
             .unwrap();
-        // The driver claimed its row and recorded its result, then the host died.
         orch.db
             .local
             .execute(
@@ -10333,9 +8845,6 @@ mod tests {
             "each call keeps exactly one answer across the restart"
         );
     }
-    /// Superseding a turn the job has left answers and closes EVERY call it
-    /// parked, not just the first one found. A row left behind is what makes
-    /// waiting single-use for the rest of the job's life.
     #[tokio::test]
     async fn superseding_a_turn_abandons_every_one_of_its_parked_calls() {
         let (orch, first, _) = durable_env().await;
@@ -10346,7 +8855,6 @@ mod tests {
         reconstruct_session(&orch).await;
         register_warm_for(&orch, "run-2", "session-2");
 
-        // Its own row and call, distinct from both of the abandoned ones.
         let successor = Record {
             id: "wait-3".into(),
             tool_use_id: "tool-3".into(),
@@ -10364,23 +8872,15 @@ mod tests {
             assert!(delivered.is_some(), "{id}'s call was never answered");
         }
         assert_eq!(tool_results(&orch).await.len(), 2);
-        // The reconstructed turn's own suspension is now the job's only live one.
         assert_eq!(active_wait_count(&orch).await, 1);
         assert!(wait_resolved_turns(&orch).await.is_empty());
     }
-    /// The bytes of a lone suspension's resume prompt are the contract: every
-    /// `run` batch and `waitFor` that suspends today reads its own result and
-    /// nothing else, so composing must not put a single word in front of it.
     #[test]
     fn a_single_parked_call_resumes_with_its_result_verbatim() {
         let calls = vec![parked(Condition::Duration, "tool-1", Some(ELAPSED))];
         assert_eq!(compose_resume_prompt(&calls, ELAPSED), ELAPSED);
-        // The same holds for a driver whose turn's rows could not be read at all.
         assert_eq!(compose_resume_prompt(&[], ELAPSED), ELAPSED);
     }
-    /// A batch row whose call a permission request took over answers nothing
-    /// itself, so a sibling's result resumes the turn verbatim rather than as
-    /// one of two labeled sections.
     #[test]
     fn a_call_handed_over_to_an_inner_wait_is_left_out_of_the_prompt() {
         let calls = vec![
@@ -10393,8 +8893,6 @@ mod tests {
         ];
         assert_eq!(compose_resume_prompt(&calls, ELAPSED), ELAPSED);
     }
-    /// A held call that answered on its own socket earlier in the turn has
-    /// already been read by the agent, so it is no section of the resume.
     #[test]
     fn a_call_that_answered_inline_is_left_out_of_the_prompt() {
         let calls = vec![
@@ -10407,7 +8905,6 @@ mod tests {
         ];
         assert_eq!(compose_resume_prompt(&calls, ELAPSED), ELAPSED);
     }
-    /// The row a batch's call is parked or held on, as it stands now.
     async fn wait_shape(orch: &Orchestrator) -> Vec<(String, String, String, Option<String>, i64)> {
         orch.db
             .local
@@ -10419,11 +8916,6 @@ mod tests {
             .await
             .unwrap()
     }
-    /// A takeover turns the batch's own row into the continuation: still the
-    /// call's one row, under the same id, now pending as an MCP continuation
-    /// with its hold cleared and its age restarted. From a parked batch it
-    /// keeps the park the call already has; from a held one it is what parks
-    /// the call.
     #[tokio::test]
     async fn a_takeover_turns_the_batch_row_into_the_continuation_and_parks_it_once() {
         for held in [false, true] {
@@ -10480,8 +8972,6 @@ mod tests {
             );
         }
     }
-    /// A takeover lands only while the row is still the batch's pending wait.
-    /// Once a stop has cancelled it nothing is converted and nothing written.
     #[tokio::test]
     async fn a_takeover_of_a_cancelled_batch_row_writes_nothing() {
         let (orch, base, _) = durable_env().await;
@@ -10517,8 +9007,6 @@ mod tests {
             "the cancelled row is untouched"
         );
     }
-    /// A row with no recorded result answers nothing, so it must not become a
-    /// section that says nothing -- and the one real answer stays verbatim.
     #[test]
     fn a_call_with_no_recorded_result_is_left_out_of_the_prompt() {
         let calls = vec![
@@ -10527,8 +9015,6 @@ mod tests {
         ];
         assert_eq!(compose_resume_prompt(&calls, ELAPSED), ELAPSED);
     }
-    /// The driver builds its prompt from its TURN's rows rather than its own, so
-    /// a sibling that already stood down still reaches the resumed agent.
     #[tokio::test]
     async fn the_driver_carries_a_stood_down_siblings_result_too() {
         let (orch, first, _) = durable_env().await;
@@ -10539,8 +9025,6 @@ mod tests {
         resolve(&orch, &orch.db.local, &first, ELAPSED, false)
             .await
             .unwrap();
-        // The state the driver holds when it composes: claimed, resolution
-        // recorded, election won.
         orch.db
             .local
             .execute(
@@ -10559,8 +9043,6 @@ mod tests {
             );
         }
     }
-    /// A row whose result a resolver already delivered is still cleared out of
-    /// the pending set, but is not answered a second time.
     #[tokio::test]
     async fn an_already_answered_abandoned_row_is_cleared_without_a_second_result() {
         let (orch, record, _) = durable_env().await;
@@ -10573,8 +9055,6 @@ mod tests {
             )
             .await
             .unwrap();
-        // The resolver answered through the real delivery path, not a
-        // hand-placed marker.
         store_result_once(&orch, &orch.db.local, &record, ELAPSED)
             .await
             .unwrap();
@@ -10595,12 +9075,6 @@ mod tests {
         );
         assert!(results[0].1.contains("elapsed"));
     }
-    /// The interleaving the claim exists for: a live resolver has won the right
-    /// to answer its call but has not appended the event yet, and a supersession
-    /// runs entirely inside that window. Driving the resolver's two halves
-    /// separately is what makes that window observable — a read-then-append
-    /// resolver would let the supersession answer behind it, leaving one tool use
-    /// with two answers.
     #[tokio::test]
     async fn supersession_cannot_answer_a_call_a_resolver_has_already_claimed() {
         let (orch, record, _) = durable_env().await;
@@ -10614,7 +9088,6 @@ mod tests {
         reconstruct_session(&orch).await;
         register_warm_for(&orch, "run-2", "session-2");
 
-        // The whole supersession runs while the resolver is paused mid-delivery.
         suspend(&orch, &orch.db.local, &successor_record(&record))
             .await
             .unwrap();
@@ -10623,11 +9096,9 @@ mod tests {
             tool_results(&orch).await.is_empty(),
             "supersession must not answer a call another writer claimed"
         );
-        // The row still leaves the pending set, so the new suspension stands.
         assert_eq!(wait_row(&orch, "wait-1").await.0, "cancelled");
         assert_eq!(active_wait_count(&orch).await, 1);
 
-        // The resolver's own append then lands, and is the only answer.
         append_claimed_result(&orch, &orch.db.local, &record, ELAPSED)
             .await
             .unwrap();
@@ -10635,8 +9106,6 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(results[0].1.contains("elapsed"));
     }
-    /// The same exclusion from the other side: once a supersession has answered
-    /// an abandoned call, the resolver that wakes afterwards stands down.
     #[tokio::test]
     async fn a_resolver_cannot_answer_a_call_supersession_already_answered() {
         let (orch, record, _) = durable_env().await;
@@ -10656,21 +9125,15 @@ mod tests {
         assert_eq!(results.len(), 1, "one tool use is answered exactly once");
         assert!(results[0].1.contains("abandoned"));
     }
-    /// A host that dies between committing a delivery claim and appending the
-    /// event leaves the claim held with nothing behind it. Startup must not read
-    /// that as an answer, or the call is never answered at all: the claim is a
-    /// lock, and the transcript is the fact it locks over.
     #[tokio::test]
     async fn a_claim_interrupted_by_a_restart_still_answers_its_call() {
         let (orch, base, _) = durable_env().await;
         register_warm(&orch);
-        // A host batch: the one kind of run batch a restart answers at boot.
         let mut record = run_batch_record(&base, true);
         if let Condition::RunBatch { host, .. } = &mut record.condition {
             *host = true;
         }
         insert(&orch.db.local, &record).await.unwrap();
-        // The pre-restart host claimed delivery and died before appending.
         assert!(claim_result_delivery(&orch.db.local, "wait-1")
             .await
             .unwrap());
@@ -10691,9 +9154,6 @@ mod tests {
             "the interrupted claim must not swallow the answer"
         );
     }
-    /// A remote batch's wait is not answered at boot, but a delivery claim its
-    /// dead process held is still reclaimed there, so the answer that arrives
-    /// later from the batch's machine lands exactly once.
     #[tokio::test]
     async fn a_parked_remote_batch_answered_after_a_restart_is_not_swallowed_by_a_dead_claim() {
         let (orch, base, _) = durable_env().await;
@@ -10724,9 +9184,6 @@ mod tests {
         );
         assert!(results[0].1.contains("the batch's real result"));
     }
-    /// Why the reclaim is load-bearing rather than decorative: a held claim, on
-    /// its own, does block delivery — which is the correct behavior against a
-    /// live writer and the wrong one against a dead one. This pins both halves.
     #[tokio::test]
     async fn a_held_claim_blocks_delivery_until_it_is_reclaimed() {
         let (orch, record, _) = durable_env().await;
@@ -10735,7 +9192,6 @@ mod tests {
             .await
             .unwrap());
 
-        // A re-drive that trusted the claim alone declines to answer.
         store_result_once(&orch, &orch.db.local, &record, ELAPSED)
             .await
             .unwrap();
@@ -10744,16 +9200,12 @@ mod tests {
             "a held claim blocks delivery, which is why a dead writer's claim must be reclaimed"
         );
 
-        // Reclaiming it is exactly what lets the answer land.
         reclaim_interrupted_delivery(&orch.db.local, &SuspendedCall::of(&record), None).await;
         store_result_once(&orch, &orch.db.local, &record, ELAPSED)
             .await
             .unwrap();
         assert_eq!(tool_results(&orch).await.len(), 1);
     }
-    /// Put a row in the state a resolver holds while it works: claimed, and
-    /// carrying the resolution it read. `successor_turn_id` carries a foreign
-    /// key, so the turns a claim can name have to exist.
     async fn resolver_in_flight(orch: &Orchestrator) {
         for (id, sequence) in [("successor-turn", 2), ("other-turn", 3)] {
             orch.db
@@ -10774,9 +9226,6 @@ mod tests {
             .await
             .unwrap();
     }
-    /// Supersession leaves the batch running, whereas Compact cancels session
-    /// work; both keep a committing batch's row until it settles. Replaying
-    /// either abandonment must answer once without resuming.
     #[tokio::test]
     async fn run_batch_abandonment_keeps_the_batch_until_it_settles() {
         for cause in AbandonCause::ALL {
@@ -10785,12 +9234,9 @@ mod tests {
             insert(&orch.db.local, &record).await.unwrap();
             let call = SuspendedCall::of(&record);
 
-            // Crash after the decision, before answering or closing the wait.
             assert!(mark_abandoned(&orch.db.local, &record.id, cause)
                 .await
                 .unwrap());
-            // A resolver that already decided to divert a result must lose to
-            // the decision too, even before abandonment closes the row.
             divert_to_job(&orch, &orch.db.local, &record, "late batch result", true)
                 .await
                 .unwrap();
@@ -10801,7 +9247,6 @@ mod tests {
             finish_abandonment(&orch, &orch.db.local, &call, cause)
                 .await
                 .unwrap();
-            // A late batch resolver cannot replace the abandonment or resume.
             resolve(&orch, &orch.db.local, &record, "late batch result", true)
                 .await
                 .unwrap();
@@ -10827,8 +9272,6 @@ mod tests {
             }
         }
     }
-    /// The supersession payload is byte-identical to what rows written before
-    /// causes existed hold, and each stored payload reads back as its cause.
     #[test]
     fn abandonment_causes_round_trip_through_their_payloads() {
         assert_eq!(
@@ -10863,12 +9306,9 @@ mod tests {
                 .unwrap(),
             "abandonment must lose once the resume is owned"
         );
-        // The resolver's own resolution is untouched, so it resumes as planned.
         let (_, resolution, _) = wait_row(&orch, "wait-1").await;
         assert_eq!(resolution.as_deref(), Some(ELAPSED));
     }
-    /// Ownership is re-entrant for the replay that re-drives its own recorded
-    /// successor — crash recovery depends on re-entering this path.
     #[tokio::test]
     async fn owning_a_continuation_is_re_entrant_for_its_own_successor() {
         let (orch, record, _) = durable_env().await;
@@ -10893,18 +9333,11 @@ mod tests {
             "but never a foreign successor"
         );
     }
-    /// Continuation ownership, not just delivery: a resolver already past its own
-    /// state read holds a stale local result and will drive `continue_job_impl`
-    /// unless something fences it. Recording the abandonment while it works is
-    /// that fence — it must stand down rather than resume a run the reconstructed
-    /// turn has taken over.
     #[tokio::test]
     async fn a_resolver_overtaken_by_abandonment_stands_down_without_resuming() {
         let (orch, record, _) = durable_env().await;
         insert(&orch.db.local, &record).await.unwrap();
         register_warm(&orch);
-        // The resolver claimed the row and read its own resolution — the state it
-        // holds while it works.
         orch.db
             .local
             .execute(
@@ -10913,14 +9346,12 @@ mod tests {
             )
             .await
             .unwrap();
-        // A reconstructed turn abandons that suspension inside the window.
         assert!(
             mark_abandoned(&orch.db.local, "wait-1", AbandonCause::Superseded)
                 .await
                 .unwrap()
         );
 
-        // The resolver now proceeds with the result it read before the change.
         resolve(&orch, &orch.db.local, &record, ELAPSED, true)
             .await
             .unwrap();
@@ -10940,14 +9371,10 @@ mod tests {
             "the abandoned turn is left where it was"
         );
     }
-    /// Cut the abandonment at each durable delivery boundary, then run the same
-    /// recovery entrypoint startup uses. These cuts concern stored events only;
-    /// they do not acknowledge consumption by a provider's native conversation.
     #[tokio::test]
     async fn abandonment_delivery_boundary_replay_is_exclusive_and_idempotent() {
         for batch in [false, true] {
             for cause in AbandonCause::ALL {
-                // Decision committed; claim committed; event appended; row closed.
                 for boundary in 0..4 {
                     let (orch, base, _) = durable_env().await;
                     let record = if batch {
@@ -10984,8 +9411,6 @@ mod tests {
                         _ => {}
                     }
                     let before = tool_results(&orch).await;
-                    // No resolver survives a restart: reclaim an orphaned claim,
-                    // but retain an event which already committed behind it.
                     redrive_resolving(&orch, &orch.db.local, &record, stored.clone(), None).await;
                     let after = tool_results(&orch).await;
                     assert_eq!(
@@ -11014,8 +9439,6 @@ mod tests {
             }
         }
     }
-    /// The converse: a claim with its result already in the transcript is a
-    /// completed delivery, and reclaiming must leave it alone.
     #[tokio::test]
     async fn a_delivered_result_is_never_reclaimed_or_answered_twice() {
         let (orch, record, _) = durable_env().await;
@@ -11038,14 +9461,10 @@ mod tests {
             .unwrap();
         assert_eq!(tool_results(&orch).await.len(), 1);
     }
-    /// A delivery whose append fails holds no claim afterwards, so the answer is
-    /// still owed rather than silently swallowed.
     #[tokio::test]
     async fn a_failed_append_gives_back_its_claim() {
         let (orch, record, _) = durable_env().await;
         insert(&orch.db.local, &record).await.unwrap();
-        // A record whose run does not exist cannot have an event stored against
-        // it, so the append fails after the claim is taken.
         let unstorable = Record {
             run_id: "missing-run".into(),
             ..record.clone()
@@ -11064,15 +9483,11 @@ mod tests {
             None,
             "a claim is held only by a delivery that landed"
         );
-        // So the real delivery can still answer the call.
         store_result_once(&orch, &orch.db.local, &record, ELAPSED)
             .await
             .unwrap();
         assert_eq!(tool_results(&orch).await.len(), 1);
     }
-    /// Upgrade path: a job stranded TODAY carries a row a pre-fix host left
-    /// behind -- its turn finished, its session closed, and no resolver survives
-    /// to claim it. It recovers on the next suspension, with no surgery.
     #[tokio::test]
     async fn a_job_stranded_by_a_pre_fix_row_recovers_on_its_next_suspension() {
         let (orch, record, _) = durable_env().await;
@@ -11109,7 +9524,6 @@ mod tests {
         insert(&orch.db.local, &record).await.unwrap();
         register_warm(&orch);
 
-        // A durable self-suspend must NOT cancel its own wait row.
         crate::orchestrator::lifecycle::suspend_run_for_durable_wait(
             &orch,
             "run-1",
@@ -11148,9 +9562,6 @@ mod tests {
             crate::execution::jobs::CodexGoalTurnAdmission::Deferred { .. }
         ));
 
-        // An external stop cancels the wait and terminalizes the predecessor.
-        // Because deferral created no successor-shaped state, there is nothing
-        // for cancellation to strand or accidentally start.
         crate::orchestrator::lifecycle::stop_active_turn_for_run(
             &orch,
             "run-1",
@@ -11162,10 +9573,6 @@ mod tests {
             "external stop cancels the wait"
         );
         assert!(wait_resolved_turns(&orch).await.is_empty());
-        // Parked, not running: `interrupt_turn` takes only a running turn, and
-        // yielded -> cancelled is the single terminal-to-terminal transition the
-        // turn state machine allows. `user_stop` is what distinguishes this from
-        // a turn cancelled for any other cause.
         assert_eq!(turn_state_of(&orch, "pred-turn").await, "cancelled");
         assert_eq!(
             orch.db
@@ -11224,9 +9631,6 @@ mod tests {
             );
             await_wait_state(&orch, "wait-1", "resolved").await;
 
-            // The trigger armed for this park is still polling. Its next pass
-            // finds the row settled and stands down rather than watching the
-            // terminal or the lanes until they happen to finish.
             let stood_down = tokio::time::timeout(
                 Duration::from_secs(5),
                 owned_wait::trigger(orch.clone(), orch.db.local.clone(), record.clone()),
@@ -11239,15 +9643,12 @@ mod tests {
                 "{label}"
             );
 
-            // Whatever it hands on loses the race: no second answer or resume.
             drive_resolution(&orch, &orch.db.local, &record, EXITED, false).await;
             assert_eq!(wait_resolved_turns(&orch).await.len(), 1, "{label}");
             assert_eq!(tool_result_count(&orch).await, 1, "{label}");
             assert_eq!(wait_state(&orch).await, "resolved", "{label}");
         }
     }
-    /// A message sent at `queue` is not steered: a `waitFor` park holds it and
-    /// says a steered message would reach the agent now.
     #[tokio::test]
     async fn a_queued_direct_to_a_waitfor_park_is_held_and_names_the_steer() {
         let (orch, base, _) = durable_env().await;
@@ -11284,7 +9685,6 @@ mod tests {
     }
     const CHECK_SETTLED: &str = "[Check request settled] `rust-lint` on `abc123` — passed.";
 
-    /// The stored answer of `wait-1`.
     async fn resolution(orch: &Orchestrator) -> serde_json::Value {
         let stored = wait_row(orch, "wait-1")
             .await
@@ -11322,8 +9722,6 @@ mod tests {
         panic!("never delivered: {sql}");
     }
 
-    /// A check verdict Cairn sends a job parked on a duration alone ends the
-    /// wait at `queue`, naming the notice, and the resumed turn takes it.
     #[tokio::test]
     async fn a_system_direct_ends_a_parked_duration_and_reaches_its_successor() {
         let (orch, base, _) = durable_env().await;
@@ -11357,14 +9755,11 @@ mod tests {
         )
         .await;
 
-        // The timer's own resolver, finishing later, loses the race.
         drive_resolution(&orch, &orch.db.local, &wait, ELAPSED, false).await;
         assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
         assert_eq!(tool_result_count(&orch).await, 1);
     }
 
-    /// A detached batch's settlement, owed to the job as a notice, ends the
-    /// duration it parked on, named by the notice's first sentence.
     #[tokio::test]
     async fn an_owed_batch_result_ends_a_parked_duration() {
         let (orch, base, _) = durable_env().await;
@@ -11410,8 +9805,6 @@ mod tests {
         .await;
     }
 
-    /// A keyed push with no message behind it (a task's result, a turn-end
-    /// check verdict), nudged at `steer` as those paths nudge, ends the park.
     #[tokio::test]
     async fn a_keyed_push_without_a_message_ends_a_parked_duration() {
         for key in ["tasks:anchor-1:wait", "turn-checks:job-1"] {
@@ -11433,8 +9826,6 @@ mod tests {
         }
     }
 
-    /// What does not wake does not end a timer: passive pushes and a passive
-    /// system direct leave the park held.
     #[tokio::test]
     async fn a_passive_notice_leaves_a_parked_duration_held() {
         let (orch, base, _) = durable_env().await;
@@ -11458,8 +9849,6 @@ mod tests {
         assert!(wait_resolved_turns(&orch).await.is_empty());
     }
 
-    /// When a steered message and a notice are both pending, the message ends
-    /// the park and names itself.
     #[tokio::test]
     async fn a_steered_message_outranks_a_notice_at_a_parked_duration() {
         let (orch, base, _) = durable_env().await;
@@ -11486,8 +9875,6 @@ mod tests {
         assert_eq!(resume_cause(&orch).await, "addressed");
     }
 
-    /// A notice ends only a park on durations alone: a terminal or checks
-    /// wait, or a `run` batch, in the park keeps all of it held.
     #[tokio::test]
     async fn a_notice_holds_for_a_park_on_anything_but_durations() {
         let terminal = Condition::Terminal {
@@ -11543,9 +9930,6 @@ mod tests {
         }
     }
 
-    /// A parked duration whose turn still has a sibling call in flight, one
-    /// with no wait row yet, is held: resuming would leave that call's answer
-    /// owed to a turn the agent has left.
     #[tokio::test]
     async fn a_notice_holds_a_parked_duration_beside_a_call_still_in_flight() {
         let (orch, base, _) = durable_env().await;
@@ -11578,8 +9962,6 @@ mod tests {
         assert!(wait_resolved_turns(&orch).await.is_empty());
     }
 
-    /// The timer and a notice resolving the same duration at once leave one
-    /// answer, one successor, and the notice delivered.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_timer_and_a_notice_racing_leave_one_answer_and_one_successor() {
         let (orch, base, _) = durable_env().await;
@@ -11620,9 +10002,6 @@ mod tests {
         .await;
     }
 
-    /// A Codex job parked on a duration with its goal paused resumes once on
-    /// a notice: the goal is reactivated before the successor starts, and the
-    /// successor's prompt carries the answer and the notice.
     #[tokio::test]
     async fn a_notice_resumes_a_codex_duration_park_with_its_goal_reactivated() {
         let (orch, batch, requests, goal_status) = owned_goal_env().await;
@@ -11698,15 +10077,11 @@ mod tests {
         );
         assert_eq!(owned_active_requests(&requests), 1);
         assert_eq!(*goal_status.lock().unwrap(), "active");
-        // The successor's send and the goal's lift happen under one hold of
-        // the control, so no stop lands between them.
         let events = owned_event_data(&orch, "system:codex_goal_reactivated").await;
         assert_eq!(events.len(), 1, "{events:?}");
         assert!(events[0].contains("durable_wait"), "{events:?}");
     }
 
-    /// A waking notice queued before the parked turn began is one its start
-    /// failed to claim, and ending waits for it would end every wait after.
     #[tokio::test]
     async fn a_notice_older_than_the_parked_turn_does_not_end_it() {
         let (orch, base, _) = durable_env().await;
@@ -11734,8 +10109,6 @@ mod tests {
         assert_eq!(wait_state(&orch).await, "pending");
     }
 
-    /// A notice that arrives while the park is still landing is left to the
-    /// park's completion, which ends it then.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_notice_during_the_handoff_ends_the_park_once_it_lands() {
         let (orch, base, _) = durable_env().await;
@@ -11780,9 +10153,6 @@ mod tests {
         assert_eq!(resolution(&orch).await["outcome"], "superseded_by_notice");
     }
 
-    /// A `waitFor` beside a routed batch ends with it, in one resume, and a
-    /// parked host batch detaches the same way. A park beside an MCP
-    /// continuation still holds: it has no detached form.
     #[tokio::test]
     async fn a_steered_direct_sets_aside_waits_and_run_batches_and_holds_for_an_mcp_continuation() {
         let batch_of = |base: &Record| Record {
