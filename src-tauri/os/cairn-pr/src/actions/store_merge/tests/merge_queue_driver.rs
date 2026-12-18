@@ -139,6 +139,17 @@ async fn check_in_on(
     files: &[(&str, &str)],
     now_ms: i64,
 ) -> String {
+    check_in_as(fx, issue, parent, files, now_ms, None).await
+}
+
+async fn check_in_as(
+    fx: &MergeFixture,
+    issue: &str,
+    parent: &str,
+    files: &[(&str, &str)],
+    now_ms: i64,
+    precondition: Option<queue::VerifiedPrecondition>,
+) -> String {
     let head = head_on(fx, parent, files);
     let entry = queue::NewEntry {
         project_id: PROJECT.into(),
@@ -156,6 +167,7 @@ async fn check_in_on(
         execution_id: None,
         node_id: None,
         submission_id: None,
+        precondition,
         now_ms,
     };
     match queue::check_in(db(fx), &entry).await.unwrap() {
@@ -379,6 +391,60 @@ async fn a_batch_on_a_moved_base_is_aborted_and_its_head_resealed_on_the_new_tip
             .as_deref(),
         Some("stale")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_pin_bump_runs_alone_on_its_verified_base_and_is_ejected_once_the_base_moves() {
+    let Some(bin) = jj_bin() else { return };
+    let (fx, scripted) = fixture(&bin).await;
+    let fork = base(&fx);
+    let pin_bump = |base_sha: &str| {
+        Some(queue::VerifiedPrecondition {
+            kind: queue::EntryPrecondition::PinBump,
+            base_sha: base_sha.to_string(),
+        })
+    };
+    let pin = [("pin.json", "{\"version\":\"2\"}\n")];
+
+    let verified = head_on(&fx, &fork, &[("later.rs", "later\n")]);
+    let rewound = check_in_as(&fx, "issue-b", &verified, &pin, 1, pin_bump(&verified)).await;
+    let report = tick(&fx, 500).await;
+    assert!(assembled(&report).is_empty());
+    let row = entry(&fx, &rewound).await;
+    assert_eq!(
+        (row.state, row.state_reason.as_deref()),
+        (
+            queue::EntryState::Ejected,
+            Some(format!("base_moved:{fork}").as_str())
+        )
+    );
+
+    let bump = check_in_as(&fx, "issue-a", &fork, &pin, 2, pin_bump(&fork)).await;
+    let first = tick(&fx, 1_000).await;
+    assert_eq!(assembled(&first), vec![vec![bump.clone()]], "it runs alone");
+
+    let moved = land_beside(&fx, "issue-c", &[("c.rs", "c\n")]).await;
+    assert_ne!(moved, fork);
+    let report = tick(&fx, 2_000).await;
+    assert!(
+        !assembled(&report)
+            .iter()
+            .any(|members| members.contains(&bump)),
+        "it never seals onto a base it was not verified on"
+    );
+    let row = entry(&fx, &bump).await;
+    assert_eq!(row.state, queue::EntryState::Ejected);
+    assert_eq!(
+        row.state_reason.as_deref(),
+        Some(format!("base_moved:{moved}").as_str())
+    );
+    assert!(scripted.outcomes().iter().any(|(id, outcome)| id == &bump
+        && matches!(
+            outcome,
+            QueueOutcome::ConfirmedEjection { ejection: EjectionKind::BaseMoved, landed_sha, diagnostics, .. }
+                if *landed_sha == moved && diagnostics.contains(&fork)
+        )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

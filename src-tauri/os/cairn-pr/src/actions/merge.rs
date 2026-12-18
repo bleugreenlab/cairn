@@ -355,6 +355,7 @@ async fn merge_pr_for_job_measured(
         &merge_context,
         &resolved_default,
         attribution.as_ref(),
+        precondition,
     )
     .await
     {

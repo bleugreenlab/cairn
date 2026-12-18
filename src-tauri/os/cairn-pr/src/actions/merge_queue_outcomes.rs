@@ -129,7 +129,9 @@ mod tests {
     use crate::actions::test_support::{migrated_db, test_orchestrator};
     use cairn_core::internal::orchestrator::merge_queue::ports::EjectionKind;
     use cairn_core_base::services::testing::MockGitClient;
-    use cairn_db::storage::merge_queue::{self as queue, CheckIn, NewEntry};
+    use cairn_db::storage::merge_queue::{
+        self as queue, CheckIn, EntryPrecondition, NewEntry, VerifiedPrecondition,
+    };
     use cairn_db::storage::merge_queue_fixes::{self as fixes, NewFix};
 
     const BRANCH: &str = "agent/proj-3-builder";
@@ -141,6 +143,14 @@ mod tests {
     }
 
     async fn check_in(orch: &Orchestrator, head: &str) -> String {
+        check_in_as(orch, head, None).await
+    }
+
+    async fn check_in_as(
+        orch: &Orchestrator,
+        head: &str,
+        precondition: Option<VerifiedPrecondition>,
+    ) -> String {
         let entry = NewEntry {
             project_id: "proj-pr-node".into(),
             issue_id: "issue-pr-node".into(),
@@ -157,6 +167,7 @@ mod tests {
             execution_id: Some("exec-pr-node".into()),
             node_id: None,
             submission_id: None,
+            precondition,
             now_ms: 1,
         };
         match queue::check_in(&orch.db.local, &entry).await.unwrap() {
@@ -250,6 +261,159 @@ mod tests {
             .await
             .as_deref(),
             Some("complete")
+        );
+    }
+
+    async fn eject(orch: &Orchestrator, entry: &str) {
+        orch.db
+            .local
+            .execute(
+                "UPDATE merge_queue_entries SET state = 'ejected' WHERE id = ?1",
+                (entry,),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn ejection(kind: EjectionKind, diagnostics: &str) -> QueueOutcome {
+        QueueOutcome::ConfirmedEjection {
+            ejection: kind,
+            landed_sha: "tip".into(),
+            original_head: "h1".into(),
+            incident_ref: None,
+            diagnostics: diagnostics.into(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ejected_pin_bump_returns_to_its_filer_once_and_opens_no_repair() {
+        let orch = fixture().await;
+        let entry = check_in_as(
+            &orch,
+            "h1",
+            Some(VerifiedPrecondition {
+                kind: EntryPrecondition::PinBump,
+                base_sha: "fork".into(),
+            }),
+        )
+        .await;
+        eject(&orch, &entry).await;
+        for _ in 0..2 {
+            HarnessQueueOutcomeSink
+                .on_queue_outcome(
+                    &orch,
+                    &entry,
+                    ejection(EjectionKind::BaseMoved, "the base moved from fork to tip"),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            count(&orch, "SELECT COUNT(*) FROM merge_queue_fixes").await,
+            0
+        );
+        assert_eq!(
+            count(
+                &orch,
+                "SELECT COUNT(*) FROM executions WHERE recipe_id = 'queue-fix'"
+            )
+            .await,
+            0
+        );
+        let told = format!("FROM comments WHERE id = 'merge-queue-escalated:{entry}'");
+        assert_eq!(
+            count(&orch, &format!("SELECT COUNT(*) {told}")).await,
+            1,
+            "the filer is told once"
+        );
+        let notice = text(&orch, &format!("SELECT content {told}"))
+            .await
+            .unwrap();
+        for needle in [
+            "returned it to you",
+            "exact-head evidence must be re-earned",
+            "base_moved",
+            "the base moved from fork to tip",
+            "precondition pinBump",
+        ] {
+            assert!(notice.contains(needle), "{needle}: {notice}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ejected_ordinary_head_opens_its_repair() {
+        let orch = fixture().await;
+        install_queue_fix(&orch);
+        orch.db
+            .local
+            .execute(
+                "UPDATE jobs SET branch = ?1, base_commit = 'base0' WHERE id = 'builder-job'",
+                (BRANCH,),
+            )
+            .await
+            .unwrap();
+        let entry = check_in(&orch, "h1").await;
+        eject(&orch, &entry).await;
+        HarnessQueueOutcomeSink
+            .on_queue_outcome(
+                &orch,
+                &entry,
+                ejection(EjectionKind::CodeFailure, "lint on linux: Deterministic"),
+            )
+            .await
+            .unwrap();
+        let fix = fixes::get(&orch.db.local, &entry).await.unwrap().unwrap();
+        assert_eq!(fix.state, fixes::FixState::Open);
+        assert_eq!(
+            count(
+                &orch,
+                &format!(
+                    "SELECT COUNT(*) FROM executions WHERE id = '{}' AND recipe_id = 'queue-fix'",
+                    fix.execution_id
+                )
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_never_re_enters_on_a_reviewless_submission() {
+        let orch = fixture().await;
+        let entry = check_in(&orch, "h1").await;
+        eject(&orch, &entry).await;
+        fixes::open(&orch.db.local, &new_fix(&entry, "exec-pr-node"))
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE projects SET human_base_merge_policy = '{\"version\":1,\"state\":\"disabled\"}'
+                   WHERE id = 'proj-pr-node';
+                 INSERT INTO pr_submissions (id, project_id, issue_id, execution_id, job_id, node_id,
+                   merge_request_id, branch, head_oid, generation, artifact_id, artifact_version,
+                   submitted_at_ms)
+                 VALUES ('s1','proj-pr-node','issue-pr-node','exec-pr-node','builder-job','builder',
+                   'mr-pr-node','agent/proj-3-builder','h2',1,'create-pr',1,1);",
+            )
+            .await
+            .unwrap();
+        let fix = fixes::get(&orch.db.local, &entry).await.unwrap().unwrap();
+        repair::sweep_fix(&orch, &orch.db.local, &fix, fix.opened_at_ms + 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&orch, "SELECT COUNT(*) FROM merge_queue_entries").await,
+            1,
+            "nothing re-entered"
+        );
+        assert_eq!(
+            fixes::get(&orch.db.local, &entry)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            fixes::FixState::Open
         );
     }
 

@@ -286,6 +286,7 @@ fn entry(issue: &str, now_ms: i64, fix_round: i64, reentry_of: Option<String>) -
         execution_id: None,
         node_id: None,
         submission_id: None,
+        precondition: None,
         now_ms,
     }
 }

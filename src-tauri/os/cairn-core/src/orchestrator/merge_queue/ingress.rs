@@ -2,19 +2,13 @@
 //! freeze and outcomes"): whether the queue is open to a project, the exact
 //! head an issue may check in, the one transaction that checks it in, and
 //! withdrawal by issue.
-//!
-//! A head checks in only when the queue is open ([`queue_open`]: the project
-//! opted in and every port is installed), its issue's current submission names
-//! it, and the review verdict of the execution that submitted it approves it
-//! ([`authorize`]). The check-in transaction re-reads the submission, so a head
-//! superseded between the gates and the write is refused with nothing written.
-//! An issue has one PR at a time, so its active entry is keyed by issue
-//! (`check_in_tx`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use cairn_db::storage::merge_queue::{self as store, QueueEntry, WithdrawReason, Withdrawal};
+use cairn_db::storage::merge_queue::{
+    self as store, QueueEntry, VerifiedPrecondition, WithdrawReason, Withdrawal,
+};
 use cairn_db::storage::merge_queue_fixes::{self as fixes, FixState, Settlement};
 use cairn_db::storage::pr_submissions::{self, Submission};
 use cairn_db::storage::{DbError, LocalDb};
@@ -22,7 +16,7 @@ use cairn_db::storage::{DbError, LocalDb};
 use super::check_in::{self, AuthorizedExactHead, CheckInOutcome};
 use super::ports;
 use crate::config::project_settings::MergeQueueSettings;
-use crate::execution::review_verdicts::{self, Approval};
+use crate::execution::review_verdicts::{self, Approval, RecipeReview};
 use crate::orchestrator::Orchestrator;
 
 /// The queue as it stands open to a project.
@@ -53,11 +47,16 @@ pub async fn queue_open(orch: &Orchestrator, project_id: &str) -> Result<OpenQue
     })
 }
 
-/// The issue's current submission, approved at its exact head.
+#[derive(Debug)]
+pub enum Authority {
+    Approved(Approval),
+    Reviewless { execution_id: String },
+}
+
 #[derive(Debug)]
 pub struct Authorized {
     pub submission: Submission,
-    pub approval: Approval,
+    pub authority: Authority,
 }
 
 impl Authorized {
@@ -65,17 +64,22 @@ impl Authorized {
         &self.submission.head.head_oid
     }
 
-    /// The authorization an ordinary check-in lands under: who asked to merge,
-    /// and the verdict that approved the head.
-    pub fn merge_authorization(&self, requester: &str) -> String {
-        format!("merge:{requester};{}", self.verdict_ref())
+    pub fn approval(&self) -> Option<&Approval> {
+        match &self.authority {
+            Authority::Approved(approval) => Some(approval),
+            Authority::Reviewless { .. } => None,
+        }
     }
 
-    pub fn verdict_ref(&self) -> String {
-        format!(
-            "verdict:{}@v{}",
-            self.approval.verdict_uri, self.approval.version
-        )
+    pub fn merge_authorization(&self, requester: &str) -> String {
+        match &self.authority {
+            Authority::Approved(approval) => {
+                format!("merge:{requester};{}", approval.verdict_ref())
+            }
+            Authority::Reviewless { execution_id } => {
+                format!("merge:{requester};reviewless:{execution_id}")
+            }
+        }
     }
 }
 
@@ -98,9 +102,6 @@ async fn store_dir(
     ))
 }
 
-/// The head `issue_id` may check in: its current submission, approved there
-/// by the review of the execution that submitted it. `Err` says why not and
-/// what to do.
 pub async fn authorize(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -115,20 +116,32 @@ pub async fn authorize(
              create-pr to submit its committed head"
                 .to_string()
         })?;
-    let store = store_dir(orch, db, project_id).await?;
     let head = &submission.head;
-    let approval = review_verdicts::require_approval(
-        db,
-        &store,
-        &head.execution_id,
-        project_id,
-        &head.branch,
-        &head.head_oid,
-    )
-    .await?;
+    let authority = match review_verdicts::recipe_review(db, &head.execution_id).await? {
+        RecipeReview::Reviewless => Authority::Reviewless {
+            execution_id: head.execution_id.clone(),
+        },
+        RecipeReview::NoSnapshot => {
+            return Err("the submitting execution's recipe snapshot is missing".to_string())
+        }
+        RecipeReview::Reviewed | RecipeReview::Ambiguous => {
+            let store = store_dir(orch, db, project_id).await?;
+            Authority::Approved(
+                review_verdicts::require_approval(
+                    db,
+                    &store,
+                    &head.execution_id,
+                    project_id,
+                    &head.branch,
+                    &head.head_oid,
+                )
+                .await?,
+            )
+        }
+    };
     Ok(Authorized {
         submission,
-        approval,
+        authority,
     })
 }
 
@@ -199,6 +212,7 @@ pub async fn check_in_authorized(
     authorized: &Authorized,
     authorization_ref: String,
     reentry: Option<&Reentry>,
+    precondition: Option<VerifiedPrecondition>,
 ) -> Result<CheckInOutcome, Refused> {
     let head = &authorized.submission.head;
     let exact = AuthorizedExactHead {
@@ -219,6 +233,7 @@ pub async fn check_in_authorized(
         submission_id: Some(head.submission_id.clone()),
         reentry_of: reentry.map(|reentry| reentry.ejected.id.clone()),
         fix_round: reentry.map_or(0, |reentry| reentry.ejected.fix_round + 1),
+        precondition,
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
     // Every refusal is decided by reads before anything is written, so a

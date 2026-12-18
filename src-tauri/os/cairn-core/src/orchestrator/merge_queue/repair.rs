@@ -1,14 +1,6 @@
 //! The harness's repair of an ejected merge-queue head (tenet 1547;
 //! docs/checks.md, "Harness: check-in, freeze and outcomes").
 //!
-//! A confirmed ejection opens one fix ([`open`]): a `merge_queue_fixes` row
-//! with a minted execution id and a deadline one `mergeQueue.breaker.window`
-//! away, then a `queue-fix` execution under that id on the checked-in branch
-//! itself (`ExecutionSnapshot::adopted_branch`), so it commits to that branch
-//! and updates that branch's PR. While the fix is open only that execution
-//! commits to the branch, holds a run-queue place for the issue, and leads the
-//! line as [`HeadOfLine::QueueFix`](crate::execution::placement::head_of_line).
-//!
 //! The fix ends exactly once. An `approved` review at the repaired head
 //! re-checks it in as the next fix round ([`on_review_verdict`]). Changes
 //! requested (the recipe's one round is spent), a `declined` result, the
@@ -20,12 +12,13 @@
 
 use std::sync::Arc;
 
-use cairn_db::storage::merge_queue::{self as store, EntryState, QueueEntry};
+use cairn_db::storage::merge_queue::{self as store, EntryPrecondition, EntryState, QueueEntry};
 use cairn_db::storage::merge_queue_fixes::{self as fixes, FixState, NewFix, Opened, QueueFix};
 use cairn_db::storage::LocalDb;
 
 use super::ingress;
 use super::ports::EjectionKind;
+use crate::execution::review_verdicts::Approval;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 
@@ -37,6 +30,7 @@ pub mod reason {
     pub const FIX_FAILED: &str = "fix_failed";
     pub const REENTRY_REFUSED: &str = "reentry_refused";
     pub const QUEUE_ESCALATED: &str = "queue_escalated";
+    pub const PIN_BUMP_RETURNED: &str = "pin_bump_returned";
 }
 
 /// The confirmed ejection a fix opens for.
@@ -90,6 +84,30 @@ pub async fn open(orch: &Orchestrator, entry_id: &str, ejection: Ejection) -> Re
             entry.state.as_str()
         );
         return Ok(());
+    }
+    if entry
+        .precondition
+        .as_ref()
+        .is_some_and(|precondition| precondition.kind == EntryPrecondition::PinBump)
+    {
+        let incident_ref = ejection
+            .incident_ref
+            .as_deref()
+            .or(entry.incident_ref.as_deref());
+        return notify_filer(
+            orch,
+            &db,
+            &entry,
+            &Notice {
+                reason: reason::PIN_BUMP_RETURNED,
+                history: &[],
+                incident_ref,
+                fix: None,
+                ejection: Some(&ejection),
+            },
+            &notice_key(&entry.id),
+        )
+        .await;
     }
     let opened_at_ms = now_ms();
     let new = NewFix {
@@ -164,6 +182,7 @@ fn brief_text(branch: &str, fix: &QueueFix) -> String {
         .unwrap_or_else(|| format!("{} ms", fix.deadline_ms));
     let what = match fix.ejection.as_str() {
         "merge_conflict" => "its changes conflict with what landed before it",
+        "base_moved" => "the base moved off the commit its evidence was verified on",
         _ => "a check failed on it together with what landed before it, and passes without it",
     };
     format!(
@@ -226,18 +245,23 @@ async fn brief(
     .map_err(|error| error.to_string())?
 }
 
-/// What the filer is told when a repair is escalated.
 struct Notice<'a> {
     reason: &'a str,
     history: &'a [String],
     incident_ref: Option<&'a str>,
     fix: Option<&'a QueueFix>,
+    ejection: Option<&'a Ejection>,
 }
 
 impl Notice<'_> {
     fn text(&self, issue_uri: &str, entry: &QueueEntry) -> String {
+        let lead = if self.fix.is_none() && self.ejection.is_some() {
+            format!("The merge queue ejected {issue_uri} and returned it to you")
+        } else {
+            format!("The merge queue stopped repairing {issue_uri} and needs you")
+        };
         let mut out = format!(
-            "The merge queue stopped repairing {issue_uri} and needs you: {reason}.\n\n\
+            "{lead}: {reason}.\n\n\
              - Entry: `{entry}` (`{branch}` at `{head}`, round {round})\n\
              - Incident: {incident}\n",
             reason = describe(self.reason),
@@ -260,14 +284,30 @@ impl Notice<'_> {
                 fix.execution_id,
                 fix.fix_round + 1,
             ));
+        } else if let Some(ejection) = self.ejection {
+            out.push_str(&format!(
+                "- Ejected as {} on `{}` at head `{}`: {}\n",
+                ejection.kind.as_str(),
+                short(&ejection.landed_sha),
+                short(&ejection.original_head),
+                if ejection.diagnostics.is_empty() {
+                    "no diagnostics recorded"
+                } else {
+                    &ejection.diagnostics
+                },
+            ));
         }
         for step in self.history {
             out.push_str(&format!("- {step}\n"));
         }
-        out.push_str(
+        out.push_str(if self.reason == reason::PIN_BUMP_RETURNED {
+            "\nThe branch is no longer frozen. Bring it onto the base, re-request the pin and \
+             contract verdicts at the new head, and merge again with precondition pinBump; or \
+             close the PR if the bump should not land."
+        } else {
             "\nThe branch is no longer frozen. Rework it and merge again, or withdraw: close \
-             the PR if the change should not land.",
-        );
+             the PR if the change should not land."
+        });
         out
     }
 }
@@ -282,6 +322,10 @@ fn describe(reason: &str) -> String {
         }
         reason::REVIEW_DECLINED => "the repair's one review round requested changes".into(),
         reason::FIX_FAILED => "the repair's execution failed or was cancelled".into(),
+        reason::PIN_BUMP_RETURNED => {
+            "a pin bump is not repaired by the queue; its exact-head evidence must be re-earned"
+                .into()
+        }
         other => other.to_string(),
     }
 }
@@ -417,6 +461,7 @@ async fn finish_escalation(
             history,
             incident_ref: fix.incident_ref.as_deref(),
             fix: Some(fix),
+            ejection: None,
         },
         &notice_key(&fix.entry_id),
     )
@@ -470,6 +515,7 @@ pub async fn on_queue_escalation(
             history,
             incident_ref,
             fix: None,
+            ejection: None,
         },
         &notice_key(entry_id),
     )
@@ -529,6 +575,9 @@ async fn reenter(orch: &Orchestrator, db: &LocalDb, fix: &QueueFix) -> Result<()
             return Ok(());
         }
     };
+    let Some(verdict) = authorized.approval().map(Approval::verdict_ref) else {
+        return Ok(());
+    };
     let open = match ingress::queue_open(orch, &fix.project_id).await {
         Ok(open) => open,
         Err(why) => {
@@ -546,13 +595,11 @@ async fn reenter(orch: &Orchestrator, db: &LocalDb, fix: &QueueFix) -> Result<()
         );
         return Ok(());
     }
-    let authorization = format!(
-        "{};reentry:{}",
-        ejected.authorization_ref,
-        authorized.verdict_ref()
-    );
+    let authorization = format!("{};reentry:{verdict}", ejected.authorization_ref);
     let reentry = ingress::Reentry { ejected };
-    match ingress::check_in_authorized(orch, db, &authorized, authorization, Some(&reentry)).await {
+    match ingress::check_in_authorized(orch, db, &authorized, authorization, Some(&reentry), None)
+        .await
+    {
         Ok(outcome) => {
             log::info!(
                 "merge queue: the repair of {} re-entered as {}",

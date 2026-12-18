@@ -1,9 +1,11 @@
 use cairn_core::internal::orchestrator::merge_queue::ingress;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::context::MergeMrContext;
-use cairn_db::storage::merge_queue::WithdrawReason;
+use cairn_db::models::HumanBaseMergePolicyReadState;
+use cairn_db::storage::merge_queue::{EntryPrecondition, VerifiedPrecondition, WithdrawReason};
 use cairn_db::storage::LocalDb;
 
+use super::merge::{load_stored_base_merge_policy, MergePrecondition};
 use super::PrResolutionAttribution;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,7 @@ pub(super) async fn route(
     merge_context: &MergeMrContext,
     resolved_default: &str,
     attribution: Option<&PrResolutionAttribution>,
+    precondition: Option<MergePrecondition>,
 ) -> Route {
     let Some(issue_id) = merge_context.issue_id.as_deref() else {
         return Route::Land;
@@ -75,13 +78,19 @@ pub(super) async fn route(
             };
             let attribution = attribution.expect("a queued requester has an attribution");
             Route::Answered(
-                check_in(orch, db, merge_context, issue_id, &open, attribution)
-                    .await
-                    .map_err(|refusal| {
-                        format!(
-                            "Not checked in to the merge queue: {refusal}. Nothing was written."
-                        )
-                    }),
+                check_in(
+                    orch,
+                    db,
+                    merge_context,
+                    resolved_default,
+                    &open,
+                    attribution,
+                    precondition,
+                )
+                .await
+                .map_err(|refusal| {
+                    format!("Not checked in to the merge queue: {refusal}. Nothing was written.")
+                }),
             )
         }
     }
@@ -91,23 +100,172 @@ async fn check_in(
     orch: &Orchestrator,
     db: &LocalDb,
     merge_context: &MergeMrContext,
-    issue_id: &str,
+    resolved_default: &str,
     open: &ingress::OpenQueue,
     attribution: &PrResolutionAttribution,
+    precondition: Option<MergePrecondition>,
 ) -> Result<String, String> {
+    let issue_id = merge_context
+        .issue_id
+        .as_deref()
+        .ok_or("the pull request belongs to no issue")?;
     let authorized = ingress::authorize(orch, db, &merge_context.project_id, issue_id).await?;
     let head = authorized.head().to_string();
     ingress::branch_gates_clear(orch, &authorized, &open.queue_lanes).await?;
-    let authorization = authorized.merge_authorization(&requester_ref(attribution));
-    let outcome = ingress::check_in_authorized(orch, db, &authorized, authorization, None)
-        .await
-        .map_err(|refused| refused.to_string())?;
+    let mut authorization = authorized.merge_authorization(&requester_ref(attribution));
+    let precondition = match precondition {
+        None => None,
+        Some(MergePrecondition::PinBump) => {
+            let stored = load_stored_base_merge_policy(db, &merge_context.project_id).await?;
+            let inputs = super::pin_bump::collect_inputs(
+                orch,
+                db,
+                merge_context,
+                resolved_default,
+                HumanBaseMergePolicyReadState::from_stored(&stored),
+            )
+            .await;
+            let evidence = super::pin_bump::pin_bump_gate(&inputs, &head)?;
+            authorization.push_str(&format!(
+                ";pinBump:{}@{}",
+                evidence.tool, evidence.to_version
+            ));
+            Some(VerifiedPrecondition {
+                kind: EntryPrecondition::PinBump,
+                base_sha: evidence.base_commit,
+            })
+        }
+    };
+    let outcome =
+        ingress::check_in_authorized(orch, db, &authorized, authorization, None, precondition)
+            .await
+            .map_err(|refused| refused.to_string())?;
     Ok(ingress::checked_in_reply(&outcome, &head))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::test_support::{migrated_db, test_orchestrator};
+    use cairn_core_base::services::testing::MockGitClient;
+    use cairn_db::storage::merge_queue as queue;
+    use cairn_db::storage::pr_submissions::{self, NewSubmission};
+    use cairn_workflow::models::{
+        ExecutionSnapshot, RecipeFile, RecipeSnapshot, TriggerContext, TriggerType,
+    };
+
+    const PROJECT: &str = "proj-pr-node";
+    const ISSUE: &str = "issue-pr-node";
+
+    fn build_snapshot() -> String {
+        let recipe =
+            RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
+                .unwrap()
+                .into_recipe(Some("default".into()), None);
+        ExecutionSnapshot::new(
+            RecipeSnapshot {
+                id: recipe.id,
+                name: recipe.name,
+                description: recipe.description,
+                trigger: recipe.trigger,
+                nodes: recipe.nodes,
+                edges: recipe.edges,
+            },
+            Default::default(),
+            Default::default(),
+            TriggerContext {
+                issue_id: Some(ISSUE.into()),
+                project_id: PROJECT.into(),
+                trigger_type: TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        )
+        .to_json()
+        .unwrap()
+    }
+
+    async fn submit(db: &LocalDb, head: &str) {
+        let new = NewSubmission {
+            project_id: PROJECT.into(),
+            issue_id: ISSUE.into(),
+            execution_id: "exec-pr-node".into(),
+            job_id: "builder-job".into(),
+            node_id: "builder".into(),
+            merge_request_id: "mr-pr-node".into(),
+            pr_number: None,
+            branch: "agent/proj-3-builder".into(),
+            head_oid: head.into(),
+            base_oid: None,
+            artifact_id: "create-pr".into(),
+            artifact_version: 1,
+            publish_attempt_id: None,
+            carried_from: None,
+            now_ms: 1,
+        };
+        db.write(move |conn| {
+            let new = new.clone();
+            Box::pin(async move { pr_submissions::submit_conn(conn, &new).await.map(drop) })
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reviewless_head_checks_in_on_its_requester_and_a_reviewed_one_needs_its_verdict() {
+        let db = migrated_db().await;
+        cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job(&db).await;
+        let orch = test_orchestrator(db, MockGitClient::new());
+        let db = &orch.db.local;
+        db.execute(
+            "UPDATE projects SET human_base_merge_policy = ?1 WHERE id = ?2",
+            (r#"{"version":1,"state":"disabled"}"#, PROJECT),
+        )
+        .await
+        .unwrap();
+
+        let missing = ingress::authorize(&orch, db, PROJECT, ISSUE)
+            .await
+            .unwrap_err();
+        assert!(
+            missing.contains("no head of this change has been submitted"),
+            "{missing}"
+        );
+
+        submit(db, "h1").await;
+        let authorized = ingress::authorize(&orch, db, PROJECT, ISSUE)
+            .await
+            .expect("a recipe with no review authorizes on the requester");
+        assert!(authorized.approval().is_none());
+        let authorization = authorized.merge_authorization("cairn://p/proj/3/1/builder");
+        assert_eq!(
+            authorization,
+            "merge:cairn://p/proj/3/1/builder;reviewless:exec-pr-node"
+        );
+        let outcome =
+            ingress::check_in_authorized(&orch, db, &authorized, authorization.clone(), None, None)
+                .await
+                .unwrap();
+        let entry = queue::get_entry(db, outcome.entry_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.authorization_ref, authorization);
+
+        db.execute(
+            "UPDATE executions SET snapshot = ?1 WHERE id = 'exec-pr-node'",
+            (build_snapshot(),),
+        )
+        .await
+        .unwrap();
+        let refused = ingress::authorize(&orch, db, PROJECT, ISSUE)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("No review verdict was recorded for head `h1`"),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn agents_and_recipes_queue_the_operator_lands_and_the_rest_are_unchanged() {

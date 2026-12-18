@@ -61,6 +61,18 @@ impl EntryPriority {
 }
 
 text_enum!(
+    EntryPrecondition {
+        PinBump => "pin_bump",
+    }
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPrecondition {
+    pub kind: EntryPrecondition,
+    pub base_sha: String,
+}
+
+text_enum!(
     /// The rule-based risk tier recorded at check-in. A high-risk head runs
     /// alone. Model scores are judgment's ledger, never this column.
     RiskTier {
@@ -250,6 +262,7 @@ pub struct NewEntry {
     pub node_id: Option<String>,
     /// The harness submission the head came from.
     pub submission_id: Option<String>,
+    pub precondition: Option<VerifiedPrecondition>,
     pub now_ms: i64,
 }
 
@@ -291,13 +304,31 @@ pub struct QueueEntry {
     pub incident_ref: Option<String>,
     /// The base a `base_red` wait holds the entry off.
     pub wait_base_sha: Option<String>,
+    pub precondition: Option<VerifiedPrecondition>,
 }
 
 const ENTRY_COLUMNS: &str = "id, project_id, issue_id, branch, head_sha, authorization_ref, \
      priority, risk_tier, risk_reason, scope_json, evaluated_base_sha, quarantine_ref, \
      reentry_of, fix_round, checked_in_at_ms, first_checked_in_at_ms, state, state_reason, \
      state_since_ms, owner_batch_id, publication_id, execution_id, node_id, submission_id, \
-     wait, wait_since_ms, wait_notified_ms, incident_ref, wait_base_sha";
+     wait, wait_since_ms, wait_notified_ms, incident_ref, wait_base_sha, precondition, \
+     precondition_base_sha";
+
+fn precondition_of(
+    kind: Option<String>,
+    base_sha: Option<String>,
+) -> DbResult<Option<VerifiedPrecondition>> {
+    match (kind, base_sha) {
+        (None, _) => Ok(None),
+        (Some(kind), Some(base_sha)) => Ok(Some(VerifiedPrecondition {
+            kind: EntryPrecondition::parse(&kind)?,
+            base_sha,
+        })),
+        (Some(kind), None) => Err(DbError::Row(format!(
+            "precondition {kind:?} has no verified base"
+        ))),
+    }
+}
 
 fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
     Ok(QueueEntry {
@@ -333,6 +364,7 @@ fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
         wait_notified_ms: row.opt_i64(26)?,
         incident_ref: row.opt_text(27)?,
         wait_base_sha: row.opt_text(28)?,
+        precondition: precondition_of(row.opt_text(29)?, row.opt_text(30)?)?,
     })
 }
 
@@ -342,6 +374,7 @@ pub enum CheckIn {
     Inserted(String),
     /// The same head is already active: check-in is idempotent.
     AlreadyActive(String),
+    ActiveUnderOtherPrecondition(String),
     /// The PR is active at another head; that entry must be withdrawn first.
     ActiveAtOtherHead {
         entry_id: String,
@@ -791,17 +824,20 @@ pub async fn check_in(db: &LocalDb, entry: &NewEntry) -> DbResult<CheckIn> {
 pub async fn check_in_tx(conn: &TrackedConnection, entry: &NewEntry) -> DbResult<CheckIn> {
     let mut rows = conn
         .query(
-            "SELECT id, head_sha FROM merge_queue_entries \
+            "SELECT id, head_sha, precondition, precondition_base_sha FROM merge_queue_entries \
              WHERE project_id = ?1 AND issue_id = ?2 AND state IN ('queued', 'batched')",
             vec![text(&entry.project_id), text(&entry.issue_id)],
         )
         .await?;
     if let Some(row) = rows.next().await? {
         let (entry_id, head_sha) = (row.text(0)?, row.text(1)?);
-        return Ok(if head_sha == entry.head_sha {
-            CheckIn::AlreadyActive(entry_id)
-        } else {
+        let active = precondition_of(row.opt_text(2)?, row.opt_text(3)?)?;
+        return Ok(if head_sha != entry.head_sha {
             CheckIn::ActiveAtOtherHead { entry_id, head_sha }
+        } else if active != entry.precondition {
+            CheckIn::ActiveUnderOtherPrecondition(entry_id)
+        } else {
+            CheckIn::AlreadyActive(entry_id)
         });
     }
     drop(rows);
@@ -825,9 +861,10 @@ pub async fn check_in_tx(conn: &TrackedConnection, entry: &NewEntry) -> DbResult
         "INSERT INTO merge_queue_entries (id, project_id, issue_id, branch, head_sha, \
          authorization_ref, priority, risk_tier, risk_reason, scope_json, reentry_of, \
          fix_round, checked_in_at_ms, first_checked_in_at_ms, state, state_since_ms, \
-         updated_ms, publication_id, execution_id, node_id, submission_id) \
+         updated_ms, publication_id, execution_id, node_id, submission_id, precondition, \
+         precondition_base_sha) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', \
-         ?13, ?13, ?15, ?16, ?17, ?18)",
+         ?13, ?13, ?15, ?16, ?17, ?18, ?19, ?20)",
         vec![
             text(&id),
             text(&entry.project_id),
@@ -847,6 +884,8 @@ pub async fn check_in_tx(conn: &TrackedConnection, entry: &NewEntry) -> DbResult
             opt_text(entry.execution_id.as_deref()),
             opt_text(entry.node_id.as_deref()),
             opt_text(entry.submission_id.as_deref()),
+            opt_text(entry.precondition.as_ref().map(|p| p.kind.as_str())),
+            opt_text(entry.precondition.as_ref().map(|p| p.base_sha.as_str())),
         ],
     )
     .await?;
@@ -2403,6 +2442,7 @@ mod tests {
             execution_id: None,
             node_id: None,
             submission_id: None,
+            precondition: None,
             now_ms,
         }
     }

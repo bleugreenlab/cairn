@@ -192,6 +192,63 @@ pub struct Approval {
     pub reviewer_node: String,
 }
 
+impl Approval {
+    pub fn verdict_ref(&self) -> String {
+        format!("verdict:{}@v{}", self.verdict_uri, self.version)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeReview {
+    Reviewed,
+    Reviewless,
+    Ambiguous,
+    NoSnapshot,
+}
+
+async fn produces_verdict_conn(
+    conn: &TrackedConnection,
+    snapshot: &crate::models::ExecutionSnapshot,
+    node_id: &str,
+) -> Result<bool, DbError> {
+    let contract =
+        super::jobs::find_downstream_artifact_schema_with_snapshot_conn(conn, snapshot, node_id)
+            .await?;
+    Ok(
+        matches!(contract.map(|contract| contract.schema), Some(crate::models::OutputSchema::Preset(preset)) if preset == VERDICT_TYPE),
+    )
+}
+
+async fn recipe_review_conn(
+    conn: &TrackedConnection,
+    snapshot: &crate::models::ExecutionSnapshot,
+) -> Result<RecipeReview, DbError> {
+    if verdict_node_conn(conn, snapshot).await?.is_some() {
+        return Ok(RecipeReview::Reviewed);
+    }
+    for node in &snapshot.recipe.nodes {
+        if produces_verdict_conn(conn, snapshot, &node.id).await? {
+            return Ok(RecipeReview::Ambiguous);
+        }
+    }
+    Ok(RecipeReview::Reviewless)
+}
+
+pub async fn recipe_review(db: &LocalDb, execution_id: &str) -> Result<RecipeReview, String> {
+    let execution_id = execution_id.to_string();
+    db.read(|conn| {
+        let execution_id = execution_id.clone();
+        Box::pin(async move {
+            match cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await? {
+                Some(snapshot) => recipe_review_conn(conn, &snapshot).await,
+                None => Ok(RecipeReview::NoSnapshot),
+            }
+        })
+    })
+    .await
+    .map_err(|error| format!("the submitting execution's recipe could not be read: {error}"))
+}
+
 enum Gate {
     Approved(Approval),
     Refused(String),
@@ -216,35 +273,52 @@ fn next_round(reviewer_node: &str, stopped: bool) -> String {
 /// A round has one builder and one such review, so a recipe with more than one
 /// node that ends the round, or more than one verdict-producing review of it,
 /// has no unambiguous review and gets `None`.
-pub(crate) async fn verdict_node_conn<'s>(
+pub(crate) async fn verdict_node_conn(
     conn: &TrackedConnection,
-    snapshot: &'s crate::models::ExecutionSnapshot,
-) -> Result<Option<&'s crate::models::RecipeNode>, DbError> {
-    let nodes = &snapshot.recipe.nodes;
+    snapshot: &crate::models::ExecutionSnapshot,
+) -> Result<Option<crate::models::RecipeNode>, DbError> {
+    // WHY: a launch outside stewardship keeps its PR node between builder and
+    // review, which `ends_contribution_round` cannot see past; reading it as a
+    // stewarding launch prunes it lets the merge queue find the same review.
+    let pruned;
+    let round = if snapshot
+        .recipe
+        .nodes
+        .iter()
+        .any(|node| node.node_type == crate::models::RecipeNodeType::Pr)
+    {
+        let mut copy = snapshot.clone();
+        match crate::execution::branch_target::prune_for_contribution(&mut copy) {
+            Ok(()) => {
+                pruned = copy;
+                &pruned
+            }
+            Err(_) => snapshot,
+        }
+    } else {
+        snapshot
+    };
+    let nodes = &round.recipe.nodes;
     let round_enders = nodes
         .iter()
-        .filter(|node| crate::execution::branch_target::ends_contribution_round(snapshot, &node.id))
+        .filter(|node| crate::execution::branch_target::ends_contribution_round(round, &node.id))
         .count();
     if round_enders != 1 {
         return Ok(None);
     }
     let mut found = None;
-    for node in nodes.iter().filter(|node| {
-        crate::execution::branch_target::reviews_contribution_round(snapshot, &node.id)
-    }) {
-        let contract = super::jobs::find_downstream_artifact_schema_with_snapshot_conn(
-            conn, snapshot, &node.id,
-        )
-        .await?;
-        if matches!(contract.map(|contract| contract.schema), Some(crate::models::OutputSchema::Preset(preset)) if preset == VERDICT_TYPE)
-        {
+    for node in nodes
+        .iter()
+        .filter(|node| crate::execution::branch_target::reviews_contribution_round(round, &node.id))
+    {
+        if produces_verdict_conn(conn, round, &node.id).await? {
             if found.is_some() {
                 return Ok(None);
             }
             found = Some(node);
         }
     }
-    Ok(found)
+    Ok(found.cloned())
 }
 
 /// The refusal for an execution stewarding an upstream PR on a recipe whose
@@ -328,7 +402,7 @@ pub async fn round_reviewer(
             let Some(node) = verdict_node_conn(conn, &snapshot).await? else {
                 return Ok(None);
             };
-            Ok(round_review_conn(conn, &execution_id, node, &branch)
+            Ok(round_review_conn(conn, &execution_id, &node, &branch)
                 .await?
                 .map(|(reviewer, _)| reviewer))
         })
@@ -403,7 +477,7 @@ pub async fn require_approval(
             ).await?;
             let Some(row) = rows.next().await? else {
                 drop(rows);
-                return missing_verdict(conn, &execution_id, node, &branch, &head).await;
+                return missing_verdict(conn, &execution_id, &node, &branch, &head).await;
             };
             drop(rows);
             let job_id = row.text(4)?;
@@ -486,6 +560,111 @@ pub async fn require_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bundled(yaml: &str) -> crate::models::ExecutionSnapshot {
+        let recipe = crate::models::RecipeFile::from_yaml(yaml)
+            .unwrap()
+            .into_recipe(Some("default".into()), None);
+        crate::models::ExecutionSnapshot::new(
+            crate::models::RecipeSnapshot {
+                id: recipe.id,
+                name: recipe.name,
+                description: recipe.description,
+                trigger: recipe.trigger,
+                nodes: recipe.nodes,
+                edges: recipe.edges,
+            },
+            Default::default(),
+            Default::default(),
+            crate::models::TriggerContext {
+                issue_id: Some("i".into()),
+                project_id: "p".into(),
+                trigger_type: crate::models::TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        )
+    }
+
+    fn duplicate(
+        snapshot: &crate::models::ExecutionSnapshot,
+        names: &[&str],
+    ) -> crate::models::ExecutionSnapshot {
+        let mut out = snapshot.clone();
+        let copied: std::collections::HashMap<String, String> = snapshot
+            .recipe
+            .nodes
+            .iter()
+            .filter(|node| names.contains(&node.name.as_str()))
+            .map(|node| (node.id.clone(), format!("{}-b", node.id)))
+            .collect();
+        for node in &snapshot.recipe.nodes {
+            if let Some(id) = copied.get(&node.id) {
+                let mut copy = node.clone();
+                copy.id = id.clone();
+                out.recipe.nodes.push(copy);
+            }
+        }
+        for edge in &snapshot.recipe.edges {
+            let (source, target) = (
+                copied.get(&edge.source_node_id),
+                copied.get(&edge.target_node_id),
+            );
+            if source.is_none() && target.is_none() {
+                continue;
+            }
+            let mut copy = edge.clone();
+            copy.id = format!("{}-b", edge.id);
+            copy.source_node_id = source.cloned().unwrap_or(copy.source_node_id);
+            copy.target_node_id = target.cloned().unwrap_or(copy.target_node_id);
+            out.recipe.edges.push(copy);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_recipe_is_reviewed_reviewless_or_ambiguous_by_the_verdicts_it_produces() {
+        let db = cairn_core_base::storage::migrated_test_db("recipe-review.db").await;
+        let build = bundled(include_str!("../../../../packs/core/recipes/build.yaml"));
+        let executions = [
+            (
+                "chore",
+                bundled(include_str!("../../../../packs/core/recipes/chore.yaml")),
+            ),
+            (
+                "queue-fix",
+                bundled(include_str!(
+                    "../../../../packs/core/recipes/queue-fix.yaml"
+                )),
+            ),
+            ("two-reviews", duplicate(&build, &["Review", "Verdict"])),
+            ("build", build),
+        ];
+        let mut script =
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','default','P','proj','/nonexistent','1','1');"
+                .to_string();
+        for (n, (id, snapshot)) in executions.iter().enumerate() {
+            let json = snapshot.to_json().unwrap().replace('\'', "''");
+            script.push_str(&format!(
+                "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+                   VALUES('i-{id}','p',{number},'I','active',1,1);
+                 INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot)
+                   VALUES('{id}','{id}','i-{id}','p','running',1,1,'{json}');",
+                number = n + 1
+            ));
+        }
+        db.execute_script(script).await.unwrap();
+        for (id, expected) in [
+            ("chore", RecipeReview::Reviewless),
+            ("build", RecipeReview::Reviewed),
+            ("queue-fix", RecipeReview::Reviewed),
+            ("two-reviews", RecipeReview::Ambiguous),
+            ("missing", RecipeReview::NoSnapshot),
+        ] {
+            assert_eq!(recipe_review(&db, id).await.unwrap(), expected, "{id}");
+        }
+    }
 
     #[tokio::test]
     async fn approval_requires_the_latest_verdict_and_proof_for_each_replay() {

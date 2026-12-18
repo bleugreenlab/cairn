@@ -1,16 +1,9 @@
 //! The harness's way into the queue: check an authorized exact head in,
 //! inside the caller's own transaction, and withdraw it.
-//!
-//! A check-in is refused unless the base-merge policy lets the queue land
-//! ([`super::policy`]) and the head's pull request targets the project's
-//! default branch. Both are read inside the caller's transaction, so the
-//! check-in and what the caller wrote commit or roll back together. What may
-//! not happen inside a transaction (waking the driver, the shadow risk
-//! evaluation) happens in [`after_check_in`], which the caller runs once its
-//! transaction committed.
 
 use cairn_db::storage::merge_queue::{
-    self as store, CheckIn, EntryPriority, NewEntry, RiskTier, WithdrawReason, Withdrawal,
+    self as store, CheckIn, EntryPriority, NewEntry, RiskTier, VerifiedPrecondition,
+    WithdrawReason, Withdrawal,
 };
 use cairn_db::storage::{RowExt, TrackedConnection};
 use cairn_db::turso::Value;
@@ -36,6 +29,7 @@ pub struct AuthorizedExactHead {
     /// The ejected entry this head re-enters after, as a fix round.
     pub reentry_of: Option<String>,
     pub fix_round: i64,
+    pub precondition: Option<VerifiedPrecondition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,11 +56,18 @@ pub enum CheckInRefusal {
     /// The base-merge policy does not let the queue land.
     Policy(String),
     /// The head's pull request targets another branch than the default.
-    NotDefaultTarget { target: String, default: String },
+    NotDefaultTarget {
+        target: String,
+        default: String,
+    },
     /// The branch has no open pull request.
     NoOpenPullRequest,
     /// The PR is active at another head, which must be withdrawn first.
-    ActiveAtOtherHead { entry_id: String, head_sha: String },
+    ActiveAtOtherHead {
+        entry_id: String,
+        head_sha: String,
+    },
+    ActiveUnderOtherPrecondition(String),
     /// The database could not answer.
     Store(String),
 }
@@ -84,6 +85,11 @@ impl std::fmt::Display for CheckInRefusal {
                 f,
                 "the pull request is already queued at {head_sha} (entry {entry_id}); withdraw \
                  it first"
+            ),
+            Self::ActiveUnderOtherPrecondition(entry_id) => write!(
+                f,
+                "the pull request is already queued at this head under another precondition \
+                 (entry {entry_id}); withdraw it first"
             ),
             Self::Store(error) => write!(f, "the merge queue is unreadable: {error}"),
         }
@@ -146,13 +152,22 @@ pub async fn check_in(
     if target != default {
         return Err(CheckInRefusal::NotDefaultTarget { target, default });
     }
+    let fixes_main = crate::execution::placement::head_of_line::main_break_conn(
+        conn,
+        std::slice::from_ref(&head.issue_id),
+    )
+    .await?
+    .get(&head.issue_id)
+    .is_some_and(|reasons| !reasons.is_empty());
     let entry = NewEntry {
         project_id: head.project_id.clone(),
         issue_id: head.issue_id.clone(),
         branch: head.branch.clone(),
         head_sha: head.head_sha.clone(),
         authorization_ref: head.authorization_ref.clone(),
-        priority: if head.fix_round > 0 {
+        priority: if fixes_main {
+            EntryPriority::P0Unblock
+        } else if head.fix_round > 0 {
             EntryPriority::QueueFix
         } else {
             EntryPriority::Ordinary
@@ -166,11 +181,15 @@ pub async fn check_in(
         execution_id: Some(head.execution_id.clone()),
         node_id: Some(head.node_id.clone()),
         submission_id: head.submission_id.clone(),
+        precondition: head.precondition.clone(),
         now_ms,
     };
     match store::check_in_tx(conn, &entry).await? {
         CheckIn::Inserted(entry_id) => Ok(CheckInOutcome::Inserted { entry_id }),
         CheckIn::AlreadyActive(entry_id) => Ok(CheckInOutcome::AlreadyActive { entry_id }),
+        CheckIn::ActiveUnderOtherPrecondition(entry_id) => {
+            Err(CheckInRefusal::ActiveUnderOtherPrecondition(entry_id))
+        }
         CheckIn::ActiveAtOtherHead { entry_id, head_sha } => {
             Err(CheckInRefusal::ActiveAtOtherHead { entry_id, head_sha })
         }
@@ -352,6 +371,7 @@ mod tests {
             submission_id: Some("sub-1".into()),
             reentry_of: None,
             fix_round: 0,
+            precondition: None,
         }
     }
 
@@ -392,6 +412,10 @@ mod tests {
             panic!("expected an insert, got {inserted:?}");
         };
         let entry = store::get_entry(&db, entry_id).await.unwrap().unwrap();
+        assert_eq!(
+            (entry.priority, entry.precondition),
+            (EntryPriority::Ordinary, None)
+        );
         assert_eq!(
             (
                 entry.publication_id.as_deref(),
@@ -443,6 +467,98 @@ mod tests {
 
     async fn db_with_target(target: &str) -> LocalDb {
         db(DISABLED, target).await
+    }
+
+    async fn eject(db: &LocalDb, entry_id: &str) {
+        db.execute(
+            "UPDATE merge_queue_entries SET state = 'ejected' WHERE id = ?1",
+            (entry_id.to_string(),),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_main_incident_fix_checks_in_as_a_p0_unblock_in_every_round() {
+        let db = db(DISABLED, "main").await;
+        db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('inc','project',1,'Incident','active',1,1),
+                     ('issue-a','project',2,'Fix','active',1,1);
+             INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+               VALUES('project','fp',1,'rust-tests:linux','sig','no-verdict','inc',1);
+             INSERT INTO main_incident_fixes(id,project_id,incident_issue_id,fix_issue_id,stamped_by_json,stamped_at,cleared_at)
+               VALUES('inc-issue-a','project','inc','issue-a','{}',1,NULL);",
+        )
+        .await
+        .unwrap();
+        let entry = |outcome: CheckInOutcome| {
+            let db = &db;
+            async move {
+                store::get_entry(db, outcome.entry_id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+
+        let verified = VerifiedPrecondition {
+            kind: store::EntryPrecondition::PinBump,
+            base_sha: "base".into(),
+        };
+        let mut bump = head("h1");
+        bump.precondition = Some(verified.clone());
+        let first = entry(check_in_with(&db, &bump, true).await.unwrap()).await;
+        assert_eq!(
+            (first.priority, first.precondition),
+            (EntryPriority::P0Unblock, Some(verified))
+        );
+        assert_eq!(
+            check_in_with(&db, &head("h1"), true).await,
+            Err(CheckInRefusal::ActiveUnderOtherPrecondition(
+                first.id.clone()
+            )),
+            "an ordinary request never stands for the pin bump's exact-base guarantee"
+        );
+
+        eject(&db, &first.id).await;
+        let mut round = head("h2");
+        round.reentry_of = Some(first.id.clone());
+        round.fix_round = 1;
+        let second = entry(check_in_with(&db, &round, true).await.unwrap()).await;
+        assert_eq!(second.priority, EntryPriority::P0Unblock, "a re-entry too");
+
+        db.execute("UPDATE main_incident_fixes SET cleared_at = 2", ())
+            .await
+            .unwrap();
+        eject(&db, &second.id).await;
+        let mut ordinary = head("h3");
+        ordinary.reentry_of = Some(second.id.clone());
+        ordinary.fix_round = 2;
+        let third = entry(check_in_with(&db, &ordinary, true).await.unwrap()).await;
+        assert_eq!(third.priority, EntryPriority::QueueFix);
+    }
+
+    #[tokio::test]
+    async fn a_pin_bump_request_is_refused_at_a_head_already_queued_without_one() {
+        let db = db(DISABLED, "main").await;
+        let ordinary = check_in_with(&db, &head("h1"), true).await.unwrap();
+        let mut bump = head("h1");
+        bump.precondition = Some(VerifiedPrecondition {
+            kind: store::EntryPrecondition::PinBump,
+            base_sha: "base".into(),
+        });
+        assert_eq!(
+            check_in_with(&db, &bump, true).await,
+            Err(CheckInRefusal::ActiveUnderOtherPrecondition(
+                ordinary.entry_id().to_string()
+            ))
+        );
+        let entry = store::get_entry(&db, ordinary.entry_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.precondition, None);
     }
 
     #[tokio::test]

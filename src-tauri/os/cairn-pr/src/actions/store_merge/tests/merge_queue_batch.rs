@@ -134,6 +134,7 @@ fn entry(issue: &str, head: &str) -> queue::NewEntry {
         execution_id: None,
         node_id: None,
         submission_id: None,
+        precondition: None,
         now_ms: 1,
     }
 }

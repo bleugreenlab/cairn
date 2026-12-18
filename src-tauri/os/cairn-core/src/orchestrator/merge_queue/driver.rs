@@ -20,8 +20,8 @@ use std::sync::Arc;
 use cairn_db::storage::check_in_risk::{OutcomeTarget, OutcomeWitnessKind};
 use cairn_db::storage::merge_queue::{
     self as store, BatchAssembly, BatchPurpose, BatchState, BatchTransition, BatchWait,
-    EntryDisposition, EntryState, EntryWait, Fenced, NewBatch, NewOutboxItem, OutboxItem, Pool,
-    QueueBatch, QueueEntry,
+    EntryDisposition, EntryPrecondition, EntryState, EntryWait, Fenced, NewBatch, NewOutboxItem,
+    OutboxItem, Pool, QueueBatch, QueueEntry,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -1503,14 +1503,22 @@ impl<'a> Driver<'a> {
         self.assemble(pool, admission.purpose, members).await
     }
 
-    /// Screen the admitted heads onto the tip, eject a head that conflicts
-    /// with the tip itself, and assemble, seal and submit the rest.
     async fn assemble(
         &mut self,
         pool: Pool,
         purpose: BatchPurpose,
         members: Vec<QueueEntry>,
     ) -> Result<(), String> {
+        let mut kept = Vec::with_capacity(members.len());
+        for member in members {
+            if !self.base_moved_off(&member).await? {
+                kept.push(member);
+            }
+        }
+        let members = kept;
+        if members.is_empty() {
+            return Ok(());
+        }
         let textual = match self.screen(&self.tip.clone(), &members).await {
             Ok(textual) => textual,
             Err(error) => {
@@ -1610,6 +1618,35 @@ impl<'a> Driver<'a> {
         });
         self.seal_and_submit(&batch_id, textual, admitted, None)
             .await
+    }
+
+    async fn base_moved_off(&mut self, entry: &QueueEntry) -> Result<bool, String> {
+        let Some(verified) = entry
+            .precondition
+            .as_ref()
+            .filter(|precondition| precondition.kind == EntryPrecondition::PinBump)
+        else {
+            return Ok(false);
+        };
+        if verified.base_sha == self.tip {
+            return Ok(false);
+        }
+        let (fork, tip) = (verified.base_sha.clone(), self.tip.clone());
+        self.eject_queued(
+            entry,
+            &format!("base_moved:{tip}"),
+            EjectionKind::BaseMoved,
+            &tip,
+            format!(
+                "the base moved from {fork} to {tip} after check-in, so the pin verdicts no \
+                 longer describe what would land. Rebase the branch onto the base (base advance \
+                 does it once the branch is unfrozen), let the pin and contract lanes rerun at \
+                 the new head (cached when their inputs are unchanged), and merge again with \
+                 precondition pinBump."
+            ),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn screen(&self, base: &str, members: &[QueueEntry]) -> Result<TextualCandidate, String> {

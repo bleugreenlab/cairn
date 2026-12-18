@@ -1,13 +1,5 @@
 //! Which checked-in heads form the next batch in a pool.
 //!
-//! Admission order is priority class (P0 unblock, then queue fix, then
-//! ordinary), then the original check-in time, so a fix round and a requeued
-//! head keep their place. A head that must run alone (a P0 unblock, a
-//! rule-flagged high-risk head, or a change to the inputs every lane reads)
-//! forms a batch of one when it is first in line; otherwise ordinary heads
-//! fill the batch up to the cap, passing over solo heads behind them, which
-//! then lead the next admission. Nothing here waits for a batch to fill.
-//!
 //! A head is passed over, keeping its place, while it cannot run: a platform
 //! lane it needs has no ready host, or a live batch is binding an identifier
 //! rule the head also binds (two batches never allocate the same sequence
@@ -17,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use cairn_db::storage::merge_queue::{
-    BatchPurpose, EntryPriority, EntryState, Pool, QueueEntry, RiskTier,
+    BatchPurpose, EntryPrecondition, EntryPriority, EntryState, Pool, QueueEntry, RiskTier,
 };
 
 use super::scope::ScopedLane;
@@ -49,6 +41,7 @@ impl EntryScope {
 pub enum SoloReason {
     P0Unblock,
     HighRisk,
+    PinBump,
     AllScopeBarrier,
 }
 
@@ -57,6 +50,12 @@ pub fn solo_reason(entry: &QueueEntry, scope: &EntryScope) -> Option<SoloReason>
         Some(SoloReason::P0Unblock)
     } else if entry.risk_tier == RiskTier::High {
         Some(SoloReason::HighRisk)
+    } else if entry
+        .precondition
+        .as_ref()
+        .is_some_and(|precondition| precondition.kind == EntryPrecondition::PinBump)
+    {
+        Some(SoloReason::PinBump)
     } else if scope.all_scope_barrier {
         Some(SoloReason::AllScopeBarrier)
     } else {
@@ -226,6 +225,7 @@ pub fn dispatch(
 mod tests {
     use super::*;
     use crate::config::project_settings::MergeQueueLaneRole;
+    use cairn_db::storage::merge_queue::VerifiedPrecondition;
 
     #[test]
     fn a_batch_below_its_cap_holds_for_the_window_from_its_oldest_first_check_in() {
@@ -302,6 +302,7 @@ mod tests {
             wait_notified_ms: None,
             incident_ref: None,
             wait_base_sha: None,
+            precondition: None,
         }
     }
 
@@ -378,6 +379,45 @@ mod tests {
         assert_eq!(
             (solo.members, solo.solo),
             (vec!["risky".to_string()], Some(SoloReason::HighRisk))
+        );
+    }
+
+    #[test]
+    fn a_pin_bump_runs_alone_ahead_of_the_heads_it_would_batch_with() {
+        let mut bump = entry("bump", EntryPriority::Ordinary, 10);
+        bump.precondition = Some(VerifiedPrecondition {
+            kind: EntryPrecondition::PinBump,
+            base_sha: "base".into(),
+        });
+        let entries = [
+            bump,
+            entry("a", EntryPriority::Ordinary, 20),
+            entry("b", EntryPriority::Ordinary, 30),
+        ];
+        let candidates: Vec<_> = entries
+            .iter()
+            .map(|entry| Candidate { entry, scope: h() })
+            .collect();
+        let admission = plan_next(Pool::H, &candidates, 4, &always, &none_busy())
+            .admission
+            .unwrap();
+        assert_eq!(
+            (admission.members, admission.solo, admission.purpose),
+            (
+                vec!["bump".to_string()],
+                Some(SoloReason::PinBump),
+                BatchPurpose::Ordinary
+            )
+        );
+        assert_eq!(
+            members(plan_next(
+                Pool::H,
+                &candidates[1..],
+                4,
+                &always,
+                &none_busy()
+            )),
+            ["a", "b"]
         );
     }
 

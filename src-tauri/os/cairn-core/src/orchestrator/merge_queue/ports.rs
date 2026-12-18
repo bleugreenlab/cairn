@@ -181,6 +181,7 @@ impl QueueOutcome {
 pub enum EjectionKind {
     CodeFailure,
     MergeConflict,
+    BaseMoved,
 }
 
 impl EjectionKind {
@@ -188,6 +189,7 @@ impl EjectionKind {
         match self {
             Self::CodeFailure => "code_failure",
             Self::MergeConflict => "merge_conflict",
+            Self::BaseMoved => "base_moved",
         }
     }
 }
