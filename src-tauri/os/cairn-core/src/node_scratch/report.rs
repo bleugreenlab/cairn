@@ -1,22 +1,3 @@
-//! What a batch's run result says about its node scratch, and what the runner
-//! learns from the report it came in.
-//!
-//! One line always, when the batch had a scratch:
-//!
-//! > Scratch: brought current on fedora (+61.2 MB in 3.4 s from local); wrote
-//! > back 1.2 MB in 0.3 s; 62.4 MB of 512 MiB.
-//!
-//! then whichever of these apply: conflicts, paths that do not travel, a
-//! refusal, a refusal an earlier batch met that this one cleared, a deferred
-//! bring-current, writes another machine holds that this batch could not see,
-//! and a warning once the scratch passes 80% of its ceiling. Every sentence
-//! names the machine, so an agent never has to guess where its data is.
-//!
-//! A refusal is a fact about the batch that met it. Each line says what this
-//! batch's write-back did; an earlier refusal on the same machine is named
-//! only once, by the first batch that leaves nothing held back there, as
-//! cleared.
-
 use cairn_common::executor_protocol::{
     ScratchEntrySize, ScratchRefusal, ScratchSyncReport, ScratchWriteBackOutcome,
     SCRATCH_STAGE_CREDENTIAL_REFUSED, SCRATCH_STAGE_NO_CREDENTIAL,
@@ -25,10 +6,8 @@ use cairn_common::executor_protocol::{
 use super::owner::{self, NodeScratch, Replica};
 use crate::orchestrator::Orchestrator;
 
-/// The share of the ceiling past which the run result warns.
 const WARN_AT_PERCENT: u64 = 80;
 
-/// Bytes the way the run result says them: decimal units, one decimal place.
 pub fn bytes(count: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if count < 1000 {
@@ -46,7 +25,6 @@ pub fn bytes(count: u64) -> String {
     format!("{value:.1} {unit}")
 }
 
-/// A ceiling the way a project writes it: whole MiB when it is one.
 pub fn ceiling(count: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     if count >= MIB && count.is_multiple_of(MIB) {
@@ -98,9 +76,6 @@ fn refusal_text(refusal: &ScratchRefusal, machine: &str) -> String {
     text
 }
 
-/// A failed write-back, said by what decides when it lands: a re-attach, when
-/// the machine has no credential or the runner refused the newest it holds;
-/// otherwise the executor's own retry.
 fn failed_text(stage: &str, detail: &str, machine: &str) -> String {
     let stranded = format!("The changes exist only on {machine} until they reach the runner");
     match stage {
@@ -116,8 +91,6 @@ fn failed_text(stage: &str, detail: &str, machine: &str) -> String {
     }
 }
 
-/// The paths that do not travel, the sized ones first and largest first, so
-/// the one worth deleting leads.
 fn not_synced_text(report: &ScratchSyncReport) -> String {
     let mut paths: Vec<(&str, Option<u64>)> = report
         .not_synced
@@ -142,12 +115,6 @@ fn not_synced_text(report: &ScratchSyncReport) -> String {
         .join(", ")
 }
 
-/// Everything the run result says about the scratch, given what the executor
-/// reported and what the authority holds now. `earlier_refusal` is the merged
-/// size the authority last recorded refusing from this machine, if that
-/// refusal still stood when the batch ended. `None` when there is nothing to
-/// say: the scratch was already current, the batch changed nothing in it, no
-/// earlier refusal cleared, and no warning applies.
 pub fn compose(
     report: &ScratchSyncReport,
     machine: &str,
@@ -169,8 +136,6 @@ pub fn compose(
         report.write_back.as_ref().map(|write| &write.outcome),
         Some(ScratchWriteBackOutcome::Refused(_))
     );
-    // Cleared exactly when `settle` stops recording it: this batch was not
-    // refused and left nothing on the machine the head lacks.
     let cleared = earlier_refusal.filter(|_| !refused_now && !report.dirty);
     if report.materialize.is_none()
         && report.write_back.is_none()
@@ -278,8 +243,6 @@ pub fn compose(
     Some(lines.join("\n"))
 }
 
-/// Record what a batch's report says about its machine's replica, learn that
-/// machine's sync throughput, and say it all in the run result.
 pub async fn settle(
     orch: &Orchestrator,
     scratch: &NodeScratch,
@@ -295,8 +258,6 @@ pub async fn settle(
     let known = owner::replicas(local, &scratch.id)
         .await
         .unwrap_or_default();
-    // Read before this report is recorded: a refusal this same batch met at
-    // its start (recorded as the runner refused it) counts as earlier.
     let earlier_refusal = known
         .iter()
         .find(|replica| replica.executor_id == executor_id)
@@ -313,7 +274,6 @@ pub async fn settle(
             (Some(synced), Some(mine)) if mine.synced_commit.as_ref() == Some(synced) => {
                 mine.synced_written_bytes
             }
-            // A head that is not the current one, synced at grant time.
             (Some(synced), _) if scratch.head_commit.as_ref() == Some(synced) => {
                 scratch.written_bytes
             }
@@ -367,9 +327,6 @@ pub async fn settle(
                 .executor_display_name(from)
                 .unwrap_or_else(|| from.to_owned())
         });
-    // Writes another machine holds that this batch could not see: a replica
-    // the authority knows is dirty, or one a live terminal or REPL holds
-    // there, which writes back only when it exits.
     let mut elsewhere: Vec<Replica> = known
         .into_iter()
         .filter(|replica| replica.executor_id != executor_id && replica.dirty)

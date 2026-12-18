@@ -1,7 +1,3 @@
-//! Where the forecast's labels and calibrations live: the private app
-//! database (`token_forecast_labels`, `token_forecast_calibrations`),
-//! readable through `cairn://db`. Nothing lives in a scratch directory.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -17,9 +13,7 @@ use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelStatus {
     Labelled,
-    /// Looked at and left out (maker, scrub); not reconsidered.
     Skipped,
-    /// The model declined a question; not re-asked for the same versions.
     Refused,
 }
 
@@ -48,14 +42,10 @@ impl LabelSource {
     }
 }
 
-/// Where a label's text came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextSource {
-    /// Handed over by the consumer at filing.
     Filing,
-    /// The creation call's own payload.
     Event,
-    /// The issue's text when it was labelled.
     Current,
 }
 
@@ -69,7 +59,6 @@ impl TextSource {
     }
 }
 
-/// One label row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelRecord {
     pub issue_id: String,
@@ -131,7 +120,6 @@ pub async fn upsert_label(db: &LocalDb, label: &LabelRecord, now: i64) -> DbResu
     Ok(())
 }
 
-/// Every issue with a label row of any status for these versions.
 pub async fn labelled_issue_ids(
     db: &LocalDb,
     answerer_version: &str,
@@ -148,7 +136,6 @@ pub async fn labelled_issue_ids(
     Ok(rows.into_iter().collect())
 }
 
-/// The answered labels for these versions, by issue id.
 pub async fn fit_labels(
     db: &LocalDb,
     answerer_version: &str,
@@ -175,7 +162,6 @@ pub async fn fit_labels(
     Ok(rows.into_iter().collect())
 }
 
-/// When the newest answered label for these versions landed.
 pub async fn newest_label_at(
     db: &LocalDb,
     answerer_version: &str,
@@ -190,8 +176,6 @@ pub async fn newest_label_at(
     .await
 }
 
-/// What the backfill has spent since `since`: each call's reported cost, or
-/// its reservation when none was reported.
 pub async fn backfill_spend_since(db: &LocalDb, since: i64) -> DbResult<f64> {
     db.query_one(
         "SELECT coalesce(sum(coalesce(settled_usd, reserved_usd)), 0.0)
@@ -202,7 +186,6 @@ pub async fn backfill_spend_since(db: &LocalDb, since: i64) -> DbResult<f64> {
     .await
 }
 
-/// Reserve `usd` for one call before it is sent.
 pub async fn reserve_spend(
     db: &LocalDb,
     id: &str,
@@ -219,7 +202,6 @@ pub async fn reserve_spend(
     Ok(())
 }
 
-/// Settle a reservation to the cost the reply reported.
 pub async fn settle_spend(db: &LocalDb, id: &str, usd: f64, now: i64) -> DbResult<()> {
     db.execute(
         "UPDATE token_forecast_spend SET settled_usd = ?2, settled_at = ?3 WHERE id = ?1",
@@ -234,7 +216,6 @@ fn decode<T: serde::de::DeserializeOwned>(column: &str, text: Option<String>) ->
     serde_json::from_str(&text).map_err(|error| DbError::Row(format!("{column}: {error}")))
 }
 
-/// The active calibration for these versions.
 pub async fn active_calibration(
     db: &LocalDb,
     answerer_version: &str,
@@ -294,7 +275,6 @@ pub async fn active_calibration(
     }))
 }
 
-/// When the newest refit for these versions, accepted or not, was recorded.
 pub async fn latest_refit_at(
     db: &LocalDb,
     answerer_version: &str,
@@ -313,9 +293,6 @@ fn json(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).expect("calibration fields serialize")
 }
 
-/// Record a refit. An accepted one becomes the active calibration for its
-/// versions in the same write, superseding the previous one; recording the
-/// same version twice changes nothing but its time.
 pub async fn record_refit(db: &LocalDb, refit: &Refit, now: i64) -> DbResult<()> {
     let exclusions = json(&refit.exclusions);
     let row = match &refit.verdict {
@@ -430,8 +407,6 @@ struct CalibrationRow {
     large_actuals_coverage: Option<f64>,
 }
 
-/// Every refit for these versions, newest first: (version, status, reason,
-/// exclusions). For reports and tests.
 pub async fn refit_history(
     db: &LocalDb,
     answerer_version: &str,
@@ -458,8 +433,6 @@ pub async fn refit_history(
         .collect()
 }
 
-/// The production [`ForecastStore`]: the private database, stamped by the
-/// orchestrator's clock.
 pub struct DbForecastStore {
     db: Arc<LocalDb>,
     clock: Arc<dyn Clock>,

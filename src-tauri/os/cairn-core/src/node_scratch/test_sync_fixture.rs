@@ -1,5 +1,3 @@
-//! Two executor replicas syncing through the runner's real scratch HTTP router.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,7 +44,6 @@ impl World {
             .unwrap()
     }
 
-    /// A grant as the runner would issue it now.
     pub(super) async fn grant(&self) -> NodeScratchGrant {
         let scratch = self.scratch().await;
         let ceiling = owner::ceiling_bytes(&self.orch, &scratch.project_id).await;
@@ -66,7 +63,6 @@ impl Machine {
     }
 }
 
-/// A project whose repository carries `config` as its `.cairn/config.yaml`.
 pub(super) async fn world(config: Option<&str>) -> World {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");

@@ -1,24 +1,11 @@
-//! Which scratch a job's work uses, and the rows that are its authority.
-//!
-//! A scratch belongs to a NODE: the owner URI is the job's home URI with any
-//! `/task/...` suffix stripped, found by walking `jobs.parent_job_id` up to the
-//! first ancestor that is not a task. A thread gives `cairn://p/rs/document`,
-//! an issue node `cairn://p/cairn/5253/1/planner`. A planner and a builder are
-//! separate nodes, and a new execution (`/2/...`) is a new node.
-//!
-//! The rows live in the runner's own database, because the store they describe
-//! is a directory on this runner and the replicas are its executors.
-
 use cairn_common::executor_protocol::NodeScratchGrant;
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// How far up `parent_job_id` a task may nest before resolution gives up.
 const MAX_TASK_DEPTH: usize = 16;
 
-/// One node's scratch, as its authority row holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeScratch {
     pub id: String,
@@ -47,7 +34,6 @@ impl NodeScratch {
     }
 }
 
-/// The node a job's scratch belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScratchOwner {
     pub job_id: String,
@@ -76,12 +62,10 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<NodeScratch> {
     })
 }
 
-/// Strip a `/task/...` suffix: what is left is the node itself.
 pub fn node_uri(uri: &str) -> &str {
     uri.split_once("/task/").map_or(uri, |(node, _)| node)
 }
 
-/// The node `job_id` belongs to, through the database its run routes to.
 pub async fn owner_for_job(db: &LocalDb, job_id: &str) -> Result<Option<ScratchOwner>, String> {
     let mut current = job_id.to_owned();
     for _ in 0..MAX_TASK_DEPTH {
@@ -130,7 +114,6 @@ pub async fn owner_for_job(db: &LocalDb, job_id: &str) -> Result<Option<ScratchO
     ))
 }
 
-/// Open scratch for a test fixture without seeding an issue generation.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn open_for_owner(local: &LocalDb, owner: &ScratchOwner) -> DbResult<NodeScratch> {
     open_for_generation(local, owner, None).await
@@ -156,8 +139,6 @@ async fn open_for_generation(
             )
             .await?;
     }
-    // One statement, so two first batches racing for the same node create one
-    // row; the partial unique index backs it.
     local
         .execute(
             "INSERT INTO node_scratches(id, project_id, owner_uri, thread_id, issue_id, created_at, owner_generation)
@@ -190,7 +171,6 @@ async fn open_for_generation(
         })
 }
 
-/// The open scratch of the node at `uri`, if it has one. Never creates one.
 pub async fn open_by_uri(local: &LocalDb, uri: &str) -> DbResult<Option<NodeScratch>> {
     local
         .query_opt(
@@ -214,7 +194,6 @@ pub async fn load(local: &LocalDb, scratch_id: &str) -> DbResult<Option<NodeScra
         .await
 }
 
-/// Open scratches of an issue's nodes, or a thread's.
 pub async fn open_for(
     local: &LocalDb,
     issue_id: Option<&str>,
@@ -233,7 +212,6 @@ pub async fn open_for(
         .await
 }
 
-/// Every scratch that has not closed.
 pub async fn open_all(local: &LocalDb) -> DbResult<Vec<NodeScratch>> {
     local
         .query_all(
@@ -244,8 +222,6 @@ pub async fn open_all(local: &LocalDb) -> DbResult<Vec<NodeScratch>> {
         .await
 }
 
-/// Every closed scratch whose tombstone remains: some machine has not yet
-/// acknowledged deleting its replica.
 pub async fn closed_all(local: &LocalDb) -> DbResult<Vec<NodeScratch>> {
     local
         .query_all(
@@ -256,23 +232,13 @@ pub async fn closed_all(local: &LocalDb) -> DbResult<Vec<NodeScratch>> {
         .await
 }
 
-/// Whether the node an issue or a thread stands for has ended, which is when
-/// everything it owns on disk ends with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerFate {
     Live,
-    /// Ended, and why, in words a log line can carry.
     Ended(&'static str),
-    /// The owner's database could not be asked: a team replica that is not
-    /// open, or a failed query. Never read as ended.
     Unknown(String),
 }
 
-/// The fate of the node `issue_id` (or, with no issue, `thread_id`) owns.
-///
-/// An issue decides when there is one: a job working an issue answers to the
-/// issue even when a thread parents it. A job tied to neither answers to
-/// nothing that ends, so it reads as live.
 pub async fn owner_fate(
     dbs: &cairn_core_base::db::DbState,
     issue_id: Option<&str>,
@@ -323,10 +289,6 @@ pub async fn open_in_project(local: &LocalDb, project_id: &str) -> DbResult<Vec<
         .await
 }
 
-/// The project's configured ceiling, read from its selected config source.
-///
-/// A project whose source cannot be resolved gets the default ceiling; the
-/// resolution failure is logged rather than guessed into a checkout read.
 pub async fn ceiling_bytes(orch: &Orchestrator, project_id: &str) -> u64 {
     let settings = match crate::config::project_source_context::ProjectSourceContext::load_in(
         &orch.db.local,
@@ -350,8 +312,6 @@ pub async fn ceiling_bytes(orch: &Orchestrator, project_id: &str) -> u64 {
     )
 }
 
-/// A job's scratch, resolved: the authority row, the project's ceiling, and
-/// the job that owns the node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedScratch {
     pub scratch: NodeScratch,
@@ -369,11 +329,6 @@ pub async fn writable_issue_generation(db: &LocalDb, issue: &str) -> Result<i64,
     .ok_or_else(|| "the node's issue is resolved or unreadable; it cannot open writable scratch".to_string())
 }
 
-/// Resolve the scratch a job's work uses, creating its row on first use.
-///
-/// `job_db` is the database the job's run routes to; the scratch rows are in
-/// the runner's own. `Ok(None)` for a job that belongs to no node (it has no
-/// home URI), which runs with a private `$TMPDIR` as before.
 pub async fn resolve_scratch(
     orch: &Orchestrator,
     job_db: &LocalDb,
@@ -401,8 +356,6 @@ pub async fn resolve_scratch(
     }))
 }
 
-/// Advance the head by compare-and-swap. `false` when the head is no longer
-/// `expected` or the scratch has closed.
 pub async fn advance_head(
     local: &LocalDb,
     scratch_id: &str,
@@ -432,7 +385,6 @@ pub async fn advance_head(
     Ok(updated == 1)
 }
 
-/// One machine's copy of a scratch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replica {
     pub scratch_id: String,
@@ -443,11 +395,6 @@ pub struct Replica {
     pub refused_bytes: Option<u64>,
 }
 
-/// Record everything settlement knows about a replica, its pending refusal
-/// included. Only [`super::report::settle`] calls this: it reports a refusal
-/// once, or reports it cleared once, and carries or clears `refused_bytes` in
-/// the same write. Every other writer of a replica's state uses
-/// [`record_state`].
 pub async fn record_replica(local: &LocalDb, replica: &Replica) -> DbResult<()> {
     local
         .execute(
@@ -474,13 +421,7 @@ pub async fn record_replica(local: &LocalDb, replica: &Replica) -> DbResult<()> 
         .map(|_| ())
 }
 
-/// Record a replica's current state: the commit it has synced, the monotonic
-/// byte count at that commit, and whether it holds writes the head lacks.
-///
-/// Never names `refused_bytes`. A refusal is a pending fact the report path
-/// owns until a settle has reported it, so an advertisement or a landed
-/// write-back that reaches the runner before the batch's settle must leave it
-/// for settle to report as cleared. A row this creates has no refusal.
+// WHY: Only settlement consumes a pending refusal; advertisements can arrive before it.
 pub async fn record_state(
     local: &LocalDb,
     scratch_id: &str,
@@ -512,8 +453,6 @@ pub async fn record_state(
         .map(|_| ())
 }
 
-/// Mark a replica as holding writes a refusal kept off the head, leaving the
-/// commit it last synced alone.
 pub async fn record_refusal(
     local: &LocalDb,
     scratch_id: &str,

@@ -1,12 +1,3 @@
-//! What a node scratch costs a placement: per connected machine, the bytes it
-//! is missing over its measured sync throughput.
-//!
-//! Missing bytes come from the authority alone, in O(1) per machine: zero for a
-//! replica already at the head; the monotonic `written_bytes` since its last
-//! sync (capped at the head's size) for an older one; the whole head for a
-//! machine with none. This is affinity, never a filter: a cold machine is
-//! priced by how long the sync would take and stays selectable.
-
 use cairn_common::executor_protocol::ScratchSyncEstimate;
 
 use super::owner::{self, ResolvedScratch};
@@ -19,7 +10,6 @@ fn transfer_ms(bytes: u64, bytes_per_second: f64) -> u64 {
     ((bytes as f64 / bytes_per_second) * 1000.0).ceil() as u64
 }
 
-/// Bytes a machine is missing, given what it last synced.
 pub fn missing_bytes(
     head_commit: Option<&str>,
     head_bytes: u64,
@@ -58,8 +48,6 @@ pub async fn estimate(orch: &Orchestrator, resolved: &ResolvedScratch) -> Scratc
         let recorded = recorded
             .iter()
             .find(|replica| replica.executor_id == executor_id);
-        // A machine's own advertisement is the freshest word on whether it is
-        // already at the head.
         let advertised_current = advertised.iter().any(|replica| {
             replica.executor_id == executor_id
                 && replica.replica.synced_commit.is_some()

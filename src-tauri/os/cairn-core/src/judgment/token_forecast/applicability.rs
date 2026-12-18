@@ -1,13 +1,3 @@
-//! Whether an issue is one the forecaster was validated on, decided before
-//! any model call. cairn/6271 validated the decide-score path on issues filed
-//! with an Anthropic model, and found a coordinator's own tokens unpredictable
-//! from its text (p90 coverage 0.47); judgment's 11-06 steer leaves both out.
-//! Whether an issue will fan out is unknowable at filing, so only the
-//! first-step role is checked.
-//!
-//! The recipe is carried for provenance only and is never a feature: the
-//! questions name no recipe, model, tier or project (tenet 1328).
-
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -18,8 +8,6 @@ pub const ANTHROPIC: &str = "anthropic";
 pub const OPENAI: &str = "openai";
 const COORDINATOR: &str = "coordinator";
 
-/// Name prefixes of open-weight families, checked on the model's leaf name
-/// and then on its vendor segment (`hf.co/<org>/<model>`, `~deepseek/...`).
 const FAMILY_PREFIXES: &[(&str, &str)] = &[
     ("deepseek", "deepseek"),
     ("dsv", "deepseek"),
@@ -32,9 +20,6 @@ const FAMILY_PREFIXES: &[(&str, &str)] = &[
     ("moonshot", "moonshot"),
 ];
 
-/// The maker of a model, from its name: the module's one name-to-maker rule,
-/// ported from `bench/token-forecast/extract.py::maker` so production and the
-/// bench group issues the same way. A bare maker name maps to itself.
 pub fn maker(model: Option<&str>) -> Option<String> {
     static OPENAI_LEAF: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(gpt|codex|o\d)\b").expect("valid regex"));
@@ -77,18 +62,13 @@ pub fn maker(model: Option<&str>) -> Option<String> {
     })
 }
 
-/// The filing-time maker of a request: its stated maker, else its model's.
 pub fn filing_maker(request: &ForecastRequest) -> Option<String> {
     maker(request.filing_maker.as_deref()).or_else(|| maker(request.filing_model.as_deref()))
 }
 
-/// The applicability verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applicability {
-    /// The issue is in scope; its filing maker.
-    Applies {
-        maker: String,
-    },
+    Applies { maker: String },
     NotApplicable(NotApplicable),
 }
 
@@ -104,9 +84,7 @@ pub fn check(request: &ForecastRequest) -> Applicability {
     if maker != ANTHROPIC {
         return refuse(
             NotApplicableReason::MakerNotAnthropic,
-            // The maker is the first step's model's, as the validation
-            // labelled it (the first job of the issue's first execution),
-            // not the filing agent's.
+            // WHY: The validation population is keyed to the first step's model, not the filing agent's.
             format!("its first step's model is made by {maker}, and the forecaster is validated only on issues whose first step runs an Anthropic model"),
         );
     }

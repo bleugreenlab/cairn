@@ -1,12 +1,3 @@
-//! The scratch sync end to end, without execution cells: two replicas (two
-//! machines' worth of `cairn_exec::node_scratch`, each with its own root and
-//! object-channel credential) against the runner's own `scratch/*` router over
-//! loopback HTTP, folding into the authority row and store.
-//!
-//! What a batch adds around this (placement, `$TMPDIR`, the run-result line)
-//! is covered by the two-machine acceptance suite; this is the transfer, the
-//! merge, and the ceiling, with nothing simulated.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -54,9 +45,9 @@ async fn held_scratch_checks_empty_cold_and_cached_heads_at_the_authority() {
         assert_eq!(
             refusal(result),
             if grant.head_commit.is_some() {
-                HeldScratchFailure::Temporary // The approved replica is already in use.
+                HeldScratchFailure::Temporary
             } else {
-                HeldScratchFailure::Changed // Empty is a head, not an absent grant.
+                HeldScratchFailure::Changed
             }
         );
     }
@@ -89,9 +80,6 @@ async fn held_scratch_checks_empty_cold_and_cached_heads_at_the_authority() {
 }
 
 impl World {
-    /// What one attach of `executor_id` leaves the runner holding: a fresh
-    /// object-channel credential for that connection generation, and the
-    /// scratch granted to it, as its advertisement grants a replica.
     fn attach(&self, executor_id: &str, generation: u64) -> ObjectChannelCredential {
         let (bearer_token, expires_at_unix_ms) = self
             .orch
@@ -115,14 +103,10 @@ impl World {
         }
     }
 
-    /// What a runner restart does to one machine's connection: every token
-    /// and grant it was issued is gone with the process.
     fn restart_runner(&self, executor_id: &str, generation: u64) {
         self.orch.object_plane.revoke(executor_id, generation);
     }
 
-    /// A machine whose transport presents whatever `held` holds when each call
-    /// goes out, as an executor presents the credential its link last set.
     fn live_machine(&self, held: Arc<Mutex<ObjectChannelCredential>>) -> Machine {
         Machine {
             replicas: Replicas::new(self._temp.path().join("c/node-scratch")),
@@ -166,15 +150,11 @@ async fn a_file_written_on_one_machine_is_read_on_another() {
     assert!(materialized.deferred_reason.is_none());
     assert!(report.write_back.is_none(), "nothing changed on b");
 
-    // Unchanged bytes never move twice: a again, already at the head.
     let again = world.a.prepare(&world.grant().await).await;
     let report = world.a.finish(again).await;
     assert!(report.materialize.is_none(), "{report:?}");
 }
 
-/// A file the runner puts (a host door's output) lands in the head as a
-/// write-back would: a batch that ran meanwhile keeps its own writes beside
-/// it, and the next machine reads both.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_the_runner_puts_is_read_on_a_machine_beside_a_concurrent_batchs_writes() {
     let world = world(None).await;
@@ -239,7 +219,6 @@ async fn concurrent_writers_to_one_path_both_survive_and_the_conflict_is_named()
     std::fs::write(seed.tree.join("report.md"), "draft\n").unwrap();
     world.a.finish(seed).await;
 
-    // Both machines start from the same head, as two task batches would.
     let grant = world.grant().await;
     let on_a = world.a.prepare(&grant).await;
     let on_b = world.b.prepare(&grant).await;
@@ -275,9 +254,6 @@ async fn concurrent_writers_to_one_path_both_survive_and_the_conflict_is_named()
     }
 }
 
-/// Git keeps no permission bits beyond the executable one, so a file other
-/// users could not read where it was written must not become readable on the
-/// next machine under whatever umask that machine runs with.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_file_stays_private_on_another_machine() {
@@ -317,7 +293,6 @@ async fn a_private_file_stays_private_on_another_machine() {
         "restoring the bits is not a change on b: {report:?}"
     );
 
-    // A chmod alone, the bytes unchanged, travels as well.
     let on_a = world.a.prepare(&world.grant().await).await;
     std::fs::set_permissions(
         on_a.tree.join("lab.key"),
@@ -373,13 +348,11 @@ async fn a_write_back_past_the_ceiling_is_refused_by_name_and_moves_nothing() {
     assert!(a.dirty);
     assert_eq!(a.refused_bytes, Some(big.len() as u64 + 5));
 
-    // Another machine meanwhile runs against the head as last synced.
     let on_b = world.b.prepare(&world.grant().await).await;
     assert!(!on_b.tree.join("export.bin").exists());
     assert_eq!(read(&on_b.tree, "small").as_deref(), Some("kept\n"));
     world.b.finish(on_b).await;
 
-    // The next batch on a sees its files and is refused again by name...
     let again = world.a.prepare(&world.grant().await).await;
     assert!(again.tree.join("export.bin").exists());
     let report = world.a.finish(again).await;
@@ -387,7 +360,6 @@ async fn a_write_back_past_the_ceiling_is_refused_by_name_and_moves_nothing() {
         applied(&report),
         ScratchWriteBackOutcome::Refused(_)
     ));
-    // ...until it shrinks the scratch, when it syncs.
     let shrunk = world.a.prepare(&world.grant().await).await;
     std::fs::remove_file(shrunk.tree.join("export.bin")).unwrap();
     std::fs::write(shrunk.tree.join("summary"), "2 MiB of sevens\n").unwrap();
@@ -411,12 +383,10 @@ async fn a_replica_is_never_moved_back_to_an_older_head() {
     let first = world.a.prepare(&world.grant().await).await;
     std::fs::write(first.tree.join("state"), "one\n").unwrap();
     world.a.finish(first).await;
-    // A grant built before a's next write-back lands...
     let stale = world.grant().await;
     let second = world.a.prepare(&stale).await;
     std::fs::write(second.tree.join("state"), "two\n").unwrap();
     world.a.finish(second).await;
-    // ...must not take a back to the head it names.
     let late = world.a.prepare(&stale).await;
     assert_eq!(read(&late.tree, "state").as_deref(), Some("two\n"));
     let report = world.a.finish(late).await;
@@ -431,8 +401,6 @@ async fn a_write_back_after_a_runner_restart_presents_the_credential_the_reattac
     let on_c = c.prepare(&world.grant().await).await;
     std::fs::write(on_c.tree.join("result.txt"), "kept\n").unwrap();
 
-    // The runner restarts while the batch runs, and the machine re-attaches
-    // before the batch ends.
     world.restart_runner("machine-c", 1);
     *held.lock().unwrap() = world.attach("machine-c", 2);
 
@@ -455,7 +423,6 @@ async fn a_refused_credential_is_named_and_the_first_retry_after_reattach_lands(
     let on_c = c.prepare(&world.grant().await).await;
     std::fs::write(on_c.tree.join("result.txt"), "owed\n").unwrap();
 
-    // The runner restarts and the batch ends before the machine re-attaches.
     world.restart_runner("machine-c", 1);
     let report = c.finish(on_c).await;
     let ScratchWriteBackOutcome::Failed { stage, detail } = applied(&report) else {
@@ -465,8 +432,6 @@ async fn a_refused_credential_is_named_and_the_first_retry_after_reattach_lands(
     assert!(report.dirty, "the writes stay owed on this machine");
     assert_eq!(world.scratch().await.head_commit, None, "nothing landed");
 
-    // The re-attach brings a new credential, and the retry it triggers is
-    // the one that lands.
     *held.lock().unwrap() = world.attach("machine-c", 2);
     assert_eq!(
         replica::retry_write_backs(&c.replicas, &c.transport, "resync").await,
@@ -490,8 +455,6 @@ async fn a_call_refused_while_a_newer_credential_arrived_is_sent_once_more() {
     let stale = world.attach("machine-c", 1);
     world.restart_runner("machine-c", 1);
     let fresh = world.attach("machine-c", 2);
-    // The first call goes out with the credential the work began with; a
-    // newer one has arrived by the time its 401 comes back.
     let reads = Arc::new(AtomicUsize::new(0));
     let c = Machine {
         replicas: Replicas::new(world._temp.path().join("c/node-scratch")),
@@ -577,9 +540,6 @@ async fn an_attach_grants_the_scratches_it_advertises_before_it_returns() {
             true,
         )
         .unwrap();
-    // Checked before this task yields once: the caller sends `Ready` as soon
-    // as attach returns, and the executor retries what it owes the moment
-    // Ready's credential arrives.
     assert!(world
         .orch
         .object_plane
@@ -603,8 +563,7 @@ async fn advertised_unknown_scratch_is_retained_but_known_closed_scratch_is_dele
     let mut advertisement = advertisement(&world.scratch_id);
     let mut unknown = advertisement.node_scratches[0].clone();
     unknown.scratch_id = "unknown-to-this-authority".into();
-    // Closed comes last: receiving its delete proves the preceding unknown
-    // advertisement was processed, without relying on a sleep for absence.
+    // WHY: The closed replica's deletion is a receipt for processing the preceding unknown advertisement.
     advertisement.node_scratches.insert(0, unknown);
     super::lifecycle::ensure_subscribed(&world.orch);
     let (sender, mut frames) = tokio::sync::mpsc::unbounded_channel();
@@ -633,9 +592,6 @@ async fn advertised_unknown_scratch_is_retained_but_known_closed_scratch_is_dele
     }
 }
 
-/// A delete the machine has not acknowledged is owed for as long as the
-/// tombstone stands: each maintenance pass asks again, with no advertisement
-/// change or reconnect to prompt it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unacknowledged_close_is_asked_again_on_every_maintenance_pass() {
     let world = world(None).await;

@@ -1,10 +1,3 @@
-//! Structural coupling helper ($\gamma_{ij}$ prior for Phase 2 Stage 3 FACF).
-//!
-//! Pure sync core (`compute_structural_coupling`) + store wrapper
-//! (`compute_structural_coupling_for_records`). Never called for merge-queue
-//! routing in Phase 1; provides a deterministic `[0.0, 1.0]` prior with explicit
-//! base-commit validity (`ExactBase` vs `CrossBaseApproximation`).
-
 use std::collections::BTreeSet;
 
 use cairn_db::storage::check_in_risk as db_store;
@@ -15,7 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use super::CheckInRiskError;
 
-/// Whether the two PR symbol deltas were computed against the exact same base commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CouplingValidity {
@@ -23,7 +15,6 @@ pub enum CouplingValidity {
     CrossBaseApproximation,
 }
 
-/// One directional API-to-importer structural coupling edge between two PRs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiCouplingHit {
@@ -37,12 +28,10 @@ pub struct ApiCouplingHit {
     pub importer_files: Vec<String>,
 }
 
-/// Pairwise structural coupling between two Check-In PRs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StructuralCoupling {
     pub validity: CouplingValidity,
-    /// Strictly bounded in `[0.0, 1.0]` (`0.0` when completely disjoint).
     pub score: f64,
     pub shared_edited_files: Vec<String>,
     pub shared_edited_crates: Vec<String>,
@@ -51,7 +40,6 @@ pub struct StructuralCoupling {
     pub mutual_reverse_importer_overlap: Vec<String>,
 }
 
-/// Compute pairwise structural coupling purely from two [`CheckInSymbolDelta`] snapshots.
 pub fn compute_structural_coupling(
     a: &CheckInSymbolDelta,
     b: &CheckInSymbolDelta,
@@ -94,8 +82,6 @@ pub fn compute_structural_coupling(
     let a_api_to_b_importers = directional_api_hits(a, b);
     let b_api_to_a_importers = directional_api_hits(b, a);
 
-    // Deterministic monotonic saturation 1 - exp(-w) in [0.0, 1.0].
-    // Completely disjoint PRs have w = 0.0 -> score = 0.0.
     let api_hits = (a_api_to_b_importers.len() + b_api_to_a_importers.len()) as f64;
     let shared_files = shared_edited_files.len() as f64;
     let shared_crates = shared_edited_crates.len() as f64;
@@ -150,8 +136,6 @@ fn match_symbol_to_consumer(
     let mut matched_files: BTreeSet<String> = BTreeSet::new();
     let mut matched_crates: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Source-qualified verified reverse-importer files targeting this symbol's
-    //    exact source file or defining crate (never falling back to unverified flat lists).
     let mut qualified_importers: BTreeSet<&str> = BTreeSet::new();
     if let Some(files) = modifier
         .reverse_importers_by_source_file
@@ -172,9 +156,7 @@ fn match_symbol_to_consumer(
         }
     }
 
-    // 2. Direct same-crate edit: consumer edited files in the symbol's own defining crate.
-    //    Transitive Cargo reverse-dependency crates WITHOUT verified import edges stay in
-    //    `mutual_reverse_importer_overlap` and never manufacture per-symbol API hits.
+    // WHY: Transitive crate overlap is not evidence of a per-symbol import.
     if consumer_crates.contains(sym.crate_name.as_str()) {
         matched_crates.insert(sym.crate_name.clone());
         for cf in &consumer.edited_files {
@@ -200,8 +182,6 @@ fn match_symbol_to_consumer(
     })
 }
 
-/// Load persisted `CheckInSymbolDelta`s for two evaluation records from `LocalDb`
-/// and compute their [`StructuralCoupling`].
 pub async fn compute_structural_coupling_for_records(
     db: &LocalDb,
     a: &RiskRecordId,

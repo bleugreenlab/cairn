@@ -1,6 +1,3 @@
-//! The forecast's contract, golden ports of the bench, and the refit on a
-//! seeded database. No test reaches the network: answerers are fakes.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,17 +19,13 @@ use super::*;
 use crate::models::decision::OptionProbability;
 use cairn_core_base::storage::LocalDb;
 
-// ---------------------------------------------------------------- fakes
-
 #[derive(Clone, Copy)]
 enum Behaviour {
     Score(f64),
-    /// A score whose reply reported no cost.
     ScoreUncosted(f64),
     Fail,
     Slow,
     Refuse,
-    /// A refusal the reply still charged for.
     RefusePaid(f64),
     Unanswerable,
 }
@@ -177,7 +170,6 @@ fn fixture_calibration() -> Calibration {
     }
 }
 
-/// Labels are written off the caller's path; wait for `n` to land.
 async fn labels_landed(store: &MemoryStore, n: usize) -> bool {
     for _ in 0..100 {
         if store.labels.lock().unwrap().len() >= n {
@@ -224,8 +216,6 @@ fn unavailable(outcome: ForecastOutcome) -> Unavailable {
     }
 }
 
-// ---------------------------------------------------------------- contract
-
 #[tokio::test]
 async fn an_applicable_issue_gets_the_calibrated_p50_and_p90_with_provenance() {
     let answerer = FakeAnswerer::new(Behaviour::Score(0.5));
@@ -233,7 +223,6 @@ async fn an_applicable_issue_gets_the_calibrated_p50_and_p90_with_provenance() {
     let ForecastOutcome::Available(forecast) = forecaster.forecast(request()).await else {
         panic!("expected a forecast");
     };
-    // 0.5 exceeds two edges: bin 2, [12, 13, 14] shifted by [0.1, 0.2].
     assert_eq!(forecast.p50_tokens, 12f64.exp().round() as u64);
     assert_eq!(forecast.p90_tokens, 14.2f64.exp().round() as u64);
     assert_eq!(forecast.answerer.kind, ANSWERER_KIND_DECIDE_SCORE);
@@ -262,10 +251,6 @@ async fn an_applicable_issue_gets_the_calibrated_p50_and_p90_with_provenance() {
     assert_eq!(labels[0].filing_maker.as_deref(), Some("anthropic"));
 }
 
-/// Recipe ids are user vocabulary that can be renamed under stored history
-/// (cairn/9027 swapped `build` to mean planned), so the recipe is provenance
-/// only: it never reaches the answerer and never moves p50 or p90, only the
-/// input hash that records what was asked.
 #[tokio::test]
 async fn the_recipe_named_changes_only_the_input_hash() {
     let mut outcomes = Vec::new();
@@ -494,8 +479,6 @@ fn a_forecast_breaking_its_invariants_does_not_deserialize() {
     assert!(Forecast::from_ln(10.0, 11.0, parts).is_ok());
 }
 
-// ---------------------------------------------------------------- golden ports
-
 #[test]
 fn the_filing_text_renders_as_features_py_does() {
     assert_eq!(
@@ -534,8 +517,6 @@ fn the_expected_score_renormalises_over_answered_levels() {
     assert_eq!(expected_score(&p(&[("x", 1.0)])), None);
 }
 
-/// Numbers produced by `bench/token-forecast/score.py` on the same pairs:
-/// `[(((i*37)%41)/40, 14 + 2*s + ((i*17)%11)/5) for i in range(40)]`.
 #[test]
 fn the_fit_math_matches_score_py() {
     let pairs: Vec<(f64, f64)> = (0..40)
@@ -576,7 +557,6 @@ fn the_fit_math_matches_score_py() {
         Some(9.0)
     );
     assert_eq!(monotone([3.0, 2.0, 1.0]), [3.0, 3.0, 3.0]);
-    // Bins under five issues take the pooled quantiles.
     let small = decide_table(&[(0.1, 1.0), (0.2, 2.0), (0.9, 3.0)]).unwrap();
     assert_eq!(
         small.edges,
@@ -624,8 +604,6 @@ fn job(id: &str, node: &str, started_at: Option<i64>) -> FirstJob {
     }
 }
 
-/// `test_score.FilingMaker`: jobs of one execution share a creation second
-/// and random ids, so the filing-time job comes from the recipe graph.
 #[test]
 fn the_filing_job_is_the_graph_root_not_the_first_by_id_or_time() {
     let nodes = json!([
@@ -661,8 +639,6 @@ fn a_write_reply_ties_creations_to_issue_numbers() {
     assert!(created_by_result("no json here").is_empty());
 }
 
-// ---------------------------------------------------------------- refit
-
 const DAY: i64 = 86_400;
 
 fn issue(id: usize, created_at: i64, resolved_at: Option<i64>, y: f64) -> PopulationIssue {
@@ -679,8 +655,6 @@ fn issue(id: usize, created_at: i64, resolved_at: Option<i64>, y: f64) -> Popula
     }
 }
 
-/// `n` issues spread evenly over the 100 days before `as_of`, each resolved
-/// a day after filing, with a score that tracks its tokens.
 fn population(n: usize, as_of: i64) -> (Vec<PopulationIssue>, HashMap<String, FitLabel>) {
     let mut issues = Vec::new();
     let mut labels = HashMap::new();
@@ -745,7 +719,6 @@ fn a_replay_scores_resolved_issues_and_counts_censored_misses() {
         let y = 13.0 + 4.0 * score + ((i * 7) % 11) as f64 / 10.0;
         let mut item = issue(5000 + i, as_of + DAY, Some(as_of + 2 * DAY), y);
         if i < 3 {
-            // Unresolved and already far past any p90.
             item.resolved_at = None;
             item.primary_billable = 30f64.exp() as i64;
         }
@@ -781,8 +754,6 @@ fn a_replay_scores_resolved_issues_and_counts_censored_misses() {
     assert_eq!(report.largest_fifth_by_actuals.n, 19);
     assert_eq!(report.p90_soft.n + report.p90_unflagged.n, 97);
 }
-
-// ---------------------------------------------------------------- storage
 
 async fn seeded(n: usize, as_of: i64) -> Arc<LocalDb> {
     seeded_with(n, as_of, true).await
@@ -866,7 +837,6 @@ async fn a_refit_from_the_database_activates_one_calibration_and_supersedes_the_
             .is_none(),
         "a fresh calibration is not refit"
     );
-    // The same data and as_of give the same version.
     let again = worker::refit_now(&dbs, &db, ANSWERER_VERSION, as_of, as_of)
         .await
         .unwrap();
@@ -940,7 +910,6 @@ async fn the_database_store_serves_the_forecaster() {
     let ForecastOutcome::Available(_) = forecaster.forecast(request).await else {
         panic!("expected a forecast");
     };
-    // The label is written off the caller's path.
     let mut labels = HashMap::new();
     for _ in 0..100 {
         labels = store::fit_labels(&db, ANSWERER_VERSION, question::question_version())
@@ -954,8 +923,6 @@ async fn the_database_store_serves_the_forecaster() {
     assert_eq!(labels["new-issue"].score, 0.42);
     assert_eq!(labels["new-issue"].text_source.as_deref(), Some("filing"));
 }
-
-// ---------------------------------------------------------------- backfill spend
 
 fn tight_budget() -> backfill::Budget {
     backfill::Budget {
@@ -974,12 +941,9 @@ async fn paid_refusals_count_against_the_daily_cap_across_passes() {
     let dbs = vec![db.clone()];
     let answerer = FakeAnswerer::new(Behaviour::RefusePaid(0.001));
     let now = as_of + DAY;
-    // Each refused call settles to $0.001; a fourth would pass $0.0045 once
-    // its $0.002 reservation is counted.
     let first = backfill::pass(&dbs, &db, answerer.as_ref(), now, tight_budget()).await;
     assert_eq!(first.refused, 3, "{first:?}");
     assert_eq!(first.labelled, 0);
-    // A later pass, as after a restart, reads the same ledger and makes no call.
     let second = backfill::pass(&dbs, &db, answerer.as_ref(), now + 60, tight_budget()).await;
     assert!(second.stopped.is_some(), "{second:?}");
     let spent = store::backfill_spend_since(&db, now - DAY).await.unwrap();
@@ -999,7 +963,6 @@ async fn a_reply_without_a_cost_keeps_its_reservation() {
     assert_eq!(second.labelled, 0, "{second:?}");
     let spent = store::backfill_spend_since(&db, now - DAY).await.unwrap();
     assert!((spent - 0.004).abs() < 1e-9, "{spent}");
-    // Labels landed with the filing maker the graph-less launch order gives.
     let labels = store::fit_labels(&db, ANSWERER_VERSION, question::question_version())
         .await
         .unwrap();
@@ -1016,8 +979,6 @@ async fn a_reply_without_a_cost_keeps_its_reservation() {
 fn a_weak_largest_actuals_stratum_softens_every_bin() {
     let as_of = FLOOR + 200 * DAY;
     let (mut issues, labels) = population(800, as_of);
-    // Make the shift window's largest 8% run far over what any bin says: few
-    // enough that the p90 shift stays ordinary, enough to break the top fifth.
     let shift_from = as_of - 21 * DAY;
     let mut window: Vec<&mut PopulationIssue> = issues
         .iter_mut()
@@ -1033,7 +994,6 @@ fn a_weak_largest_actuals_stratum_softens_every_bin() {
     else {
         panic!("expected acceptance");
     };
-    // The calibration-wide basis takes precedence, the top bin's included.
     assert!(calibration
         .bins
         .iter()

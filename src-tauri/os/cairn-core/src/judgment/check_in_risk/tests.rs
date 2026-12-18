@@ -48,7 +48,6 @@ fn write_file(root: &Path, rel: &str, content: &str) {
     std::fs::write(full, content).unwrap();
 }
 
-/// Create a minimal multi-crate Rust fixture repository with base and head commits.
 fn build_fixture_repo() -> (TempDir, String, String) {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
@@ -89,7 +88,6 @@ fn build_fixture_repo() -> (TempDir, String, String) {
     git(root, &["commit", "-m", "base"]);
     let base_sha = git(root, &["rev-parse", "HEAD"]);
 
-    // Head commit adds a field to `Job` without updating crate_b or its test.
     write_file(
         root,
         "crates/crate_a/src/lib.rs",
@@ -219,7 +217,6 @@ async fn end_to_end_shadow_evaluation_populates_findings_localization_and_delta(
         .await
         .unwrap();
 
-    // Idempotent second call returns exact same RiskRecordId.
     let same_id = service
         .evaluate_check_in(key, CheckInEvalMeta::default())
         .await
@@ -238,7 +235,6 @@ async fn end_to_end_shadow_evaluation_populates_findings_localization_and_delta(
     assert_eq!(row.p_joint, None);
     assert_eq!(row.p_compile, Some(0.88));
     assert!(row.arm0_finding_count >= 2);
-    // FlaggedFilesOnly sends only flagged untouched reverse-importer files (not clean edited lib.rs).
     let seen = fake.seen_units();
     assert_eq!(
         seen.len(),
@@ -295,14 +291,12 @@ async fn scoring_mode_small_pr_fallback_and_prefix_grouping() {
     git(root, &["commit", "-m", "base"]);
     let base_sha = git(root, &["rev-parse", "HEAD"]);
 
-    // Commit with 2 clean edited files (<= 4) -> small-PR fallback fires.
     write_file(root, "src/f1.rs", "pub fn f1() -> u32 { 10 }\n");
     write_file(root, "src/f2.rs", "pub fn f2() -> u32 { 20 }\n");
     git(root, &["add", "."]);
     git(root, &["commit", "-m", "two clean edits"]);
     let small_head = git(root, &["rev-parse", "HEAD"]);
 
-    // Commit with 5 clean edited files (> 4) -> silent Arm 0 skips decide.
     write_file(root, "src/f3.rs", "pub fn f3() -> u32 { 30 }\n");
     write_file(root, "src/f4.rs", "pub fn f4() -> u32 { 40 }\n");
     write_file(root, "src/f5.rs", "pub fn f5() -> u32 { 50 }\n");
@@ -362,7 +356,6 @@ async fn scoring_mode_small_pr_fallback_and_prefix_grouping() {
     assert_eq!(row_large.scored_unit_count, 0);
     assert!(fake_large.seen_units().is_empty());
 
-    // Prefix bucket ordering: largest bucket first.
     let make_unit = |id: &str, pkey: &str| RepSUnit {
         unit_id: id.to_string(),
         path: id.to_string(),
@@ -473,7 +466,6 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
         zero_data_retention: zdr,
     };
 
-    // Missing ZDR proof MUST be refused (tenet #1329).
     let no_zdr = parse_decide_outcome(&unit, &make_outcome(MeasuredBy::Native, None));
     assert!(no_zdr.is_err());
 
@@ -482,7 +474,6 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
         satisfied_by: ZdrBasis::OperatorHardware,
         detail: "operator hardware".to_string(),
     });
-    // Both MeasuredBy::Native and MeasuredBy::Logprobs parse identically.
     let native =
         parse_decide_outcome(&unit, &make_outcome(MeasuredBy::Native, zdr.clone())).unwrap();
     let logprobs = parse_decide_outcome(&unit, &make_outcome(MeasuredBy::Logprobs, zdr)).unwrap();
@@ -490,8 +481,6 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
     assert_eq!(native.p_lint, logprobs.p_lint);
     assert_eq!(native.p_test, logprobs.p_test);
 
-    // Unreachable model endpoint fails open: evaluate_check_in returns Ok(RiskRecordId) and
-    // marks row `failed` asynchronously without failing Check-In.
     let (repo_dir, base_sha, head_sha) = build_fixture_repo();
     let db = setup_db_with_project("check-in-failopen.db", repo_dir.path()).await;
     let svc = CheckInRiskService::with_custom_scorer(
@@ -550,7 +539,6 @@ async fn calibrator_slot_applies_matching_model_and_falls_back_on_mismatch() {
     .await
     .unwrap();
 
-    // Matching answerer_model produces calibrated p_joint = Some(...).
     let svc_match = CheckInRiskService::with_custom_scorer(
         db.clone(),
         CheckInRiskSettings {
@@ -579,7 +567,6 @@ async fn calibrator_slot_applies_matching_model_and_falls_back_on_mismatch() {
         .expect("matching calibrator must produce p_joint");
     assert!((0.0..=1.0).contains(&pj) && pj > 0.5);
 
-    // Mismatched answerer_model falls back safely to uncalibrated (p_joint = None).
     let svc_mismatch = CheckInRiskService::with_custom_scorer(
         db,
         CheckInRiskSettings {
@@ -673,7 +660,6 @@ async fn structural_coupling_pure_and_store_wrapper() {
     assert!(disjoint.shared_edited_files.is_empty());
     assert!(disjoint.a_api_to_b_importers.is_empty());
 
-    // Store wrapper round-trip via LocalDb
     let db = migrated_test_db("check-in-coupling-store.db").await;
     db.execute_script(cairn_db::storage::TEST_PROJECT_SQL)
         .await
@@ -757,7 +743,6 @@ async fn calibrator_fallback_does_not_occupy_requested_calibrated_profile() {
     let (repo_dir, base_sha, head_sha) = build_fixture_repo();
     let db = setup_db_with_project("check-in-cal-profile.db", repo_dir.path()).await;
 
-    // Request "platt-v2" before it exists in DB -> must fall back under `uncalibrated` profile.
     let svc = CheckInRiskService::with_custom_scorer(
         db.clone(),
         CheckInRiskSettings {
@@ -781,8 +766,6 @@ async fn calibrator_fallback_does_not_occupy_requested_calibrated_profile() {
     assert!(row_uncal.evaluator_profile_id.ends_with("|uncalibrated"));
     assert_eq!(row_uncal.p_joint, None);
 
-    // Install matching "platt-v2" calibrator later -> same commit pair MUST re-evaluate
-    // under a new calibrated RiskRecordId.
     let mut weights = BTreeMap::new();
     weights.insert("p_compile_max".to_string(), 2.0);
     let spec = JointCalibratorSpec {
@@ -821,8 +804,6 @@ async fn calibrator_fallback_does_not_occupy_requested_calibrated_profile() {
 
 #[test]
 fn coupling_uses_source_qualified_importers_and_does_not_bleed_across_crates() {
-    // PR A edits APIs in crate `a` (`Job`) AND crate `x` (`Other`), with verified
-    // importer edge ONLY from `crates/b/src/consumer.rs` -> `crates/a/src/lib.rs`.
     let delta_a = CheckInSymbolDelta {
         base_commit_sha: "base1".to_string(),
         head_sha: "head-a".to_string(),
@@ -864,7 +845,6 @@ fn coupling_uses_source_qualified_importers_and_does_not_bleed_across_crates() {
         )]),
     };
 
-    // PR B edits ONLY `crates/b/src/consumer.rs` (importing `a`, NOT `x`).
     let delta_b = CheckInSymbolDelta {
         base_commit_sha: "base1".to_string(),
         head_sha: "head-b".to_string(),
@@ -930,8 +910,6 @@ async fn bucket_scoring_cancels_queued_buckets_on_early_error() {
         in_test_code: false,
     };
 
-    // 4 separate buckets (> CROSS_BUCKET_CONCURRENCY=2), so queued buckets must never run
-    // once bucket "fail:1" fails immediately.
     let arm0 = cairn_symbols::symbols::rust_arm0::Arm0Output {
         preparer_version: PREPARER_VERSION.to_string(),
         findings: Vec::new(),
@@ -964,7 +942,6 @@ async fn bucket_scoring_cancels_queued_buckets_on_early_error() {
     .await;
     assert!(res.is_err());
 
-    // Wait briefly and confirm queued buckets did NOT keep issuing requests after error.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let total_calls = scorer.calls.load(Ordering::SeqCst);
     assert!(
@@ -993,7 +970,6 @@ async fn cargo_only_change_populates_symbol_delta_without_rust_scoring_units() {
     git(root, &["commit", "-m", "base"]);
     let base_sha = git(root, &["rev-parse", "HEAD"]);
 
-    // Cargo-only edit: add a feature flag in crates/crate_a/Cargo.toml.
     write_file(
         root,
         "crates/crate_a/Cargo.toml",
@@ -1038,7 +1014,6 @@ async fn cargo_only_change_populates_symbol_delta_without_rust_scoring_units() {
         Some("crate_a")
     );
 
-    // Coupling against another PR editing the same manifest or crate must be non-zero.
     let other_delta = CheckInSymbolDelta {
         base_commit_sha: base_sha,
         head_sha: "other-head".to_string(),
@@ -1104,7 +1079,6 @@ async fn preparer_to_coupling_end_to_end_prevents_substring_bleed_across_crates(
     git(root, &["commit", "-m", "base"]);
     let base_sha = git(root, &["rev-parse", "HEAD"]);
 
-    // PR A edits both crate_a::RemoteConfig and crate_x::Config.
     write_file(
         root,
         "crates/crate_a/src/lib.rs",
@@ -1119,7 +1093,6 @@ async fn preparer_to_coupling_end_to_end_prevents_substring_bleed_across_crates(
     git(root, &["commit", "-m", "pr-a"]);
     let head_a = git(root, &["rev-parse", "HEAD"]);
 
-    // PR B (from same base) edits ONLY crate_b/src/lib.rs (consumer of crate_a::RemoteConfig).
     git(root, &["checkout", "-b", "pr-b", &base_sha]);
     write_file(
         root,
@@ -1200,7 +1173,6 @@ async fn unverified_method_call_does_not_create_directional_api_coupling() {
     git(root, &["commit", "-m", "base"]);
     let base_sha = git(root, &["rev-parse", "HEAD"]);
 
-    // Single-crate PR A edits ONLY crate_x::Client::rebalance_queue (0 -> 1 args).
     write_file(
         root,
         "crates/crate_x/src/lib.rs",
@@ -1210,7 +1182,6 @@ async fn unverified_method_call_does_not_create_directional_api_coupling() {
     git(root, &["commit", "-m", "pr-a"]);
     let head_a = git(root, &["rev-parse", "HEAD"]);
 
-    // PR B edits crate_b/src/lib.rs (which has no `use crate_x::...`, only `local.rebalance_queue()`).
     git(root, &["checkout", "-b", "pr-b", &base_sha]);
     write_file(
         root,
@@ -1243,7 +1214,6 @@ async fn unverified_method_call_does_not_create_directional_api_coupling() {
     .await
     .unwrap();
 
-    // Heuristic omission candidate is kept for Arm-0 scoring, with no directional provenance.
     let heuristic_hits: Vec<_> = prep_a
         .arm0
         .findings
@@ -1255,7 +1225,6 @@ async fn unverified_method_call_does_not_create_directional_api_coupling() {
     assert!(heuristic_hits[0].origin_crate_name.is_none());
     assert!(prep_a.arm0.symbol_delta.reverse_importer_files.is_empty());
 
-    // Coupling MUST NOT report a directional API hit from crate_x to crate_b.
     let coupling =
         compute_structural_coupling(&prep_a.arm0.symbol_delta, &prep_b.arm0.symbol_delta);
     assert_eq!(coupling.validity, CouplingValidity::ExactBase);
@@ -1265,7 +1234,6 @@ async fn unverified_method_call_does_not_create_directional_api_coupling() {
         coupling.a_api_to_b_importers
     );
 
-    // Flat reverse_importer_files alone (without source-qualified maps) must not promote either.
     let mut flat_only = prep_a.arm0.symbol_delta.clone();
     flat_only.reverse_importer_files = vec!["crates/crate_b/src/lib.rs".to_string()];
     let flat_coupling = compute_structural_coupling(&flat_only, &prep_b.arm0.symbol_delta);

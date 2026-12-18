@@ -1,27 +1,3 @@
-//! The refit: cairn/6271's validation-then-test protocol
-//! (`bench/token-forecast/score.py::run_protocol`) re-run on a rolling
-//! window, from resolved issues and their stored labels.
-//!
-//! At `as_of` T:
-//!
-//! - **Shift stage.** Fit score bins on eligible issues resolved before
-//!   T - 21 days; predict eligible issues created in [T - 21 days, T); take
-//!   the p80 and p90 split-conformal shifts and each bin's shifted p90
-//!   coverage on those issues. This is the bench's validation window shape,
-//!   so a replay at T = 2026-10-19 is 6271's test protocol.
-//! - **Table stage.** Refit the bins on every eligible issue and apply the
-//!   shift stage's shifts.
-//!
-//! A bin's p90 is soft when it is the top score bin, or its held-out coverage
-//! fell below [`SOFT_COVERAGE`], or (for every bin) the largest fifth of the
-//! shift window by actual tokens fell below it: the stratum 6271 found weak
-//! (0.77) cannot be told apart at filing, and the replay showed the score
-//! bins do not isolate it. The flag is decided by data at fit time and known
-//! at filing.
-//!
-//! Everything here is pure: the population and labels come in, a
-//! [`Refit`] comes out, and the same inputs give the same version.
-
 use std::collections::{BTreeMap, HashMap};
 
 use super::applicability::{ANTHROPIC, OPENAI};
@@ -31,40 +7,26 @@ use super::calibration::{
 use super::contract::SoftBasis;
 use super::question::sha256_hex;
 
-/// 2026-02-01 00:00 America/Los_Angeles: token rollups are partial before.
+// WHY: Token rollups before this cutoff are incomplete.
 pub const FLOOR: i64 = 1_769_932_800;
-/// cairn/6271's test cut, 2026-10-19 00:00 America/Los_Angeles.
 pub const BENCH_CUT: i64 = 1_792_393_200;
-/// The end of 6271's test window, 2026-11-02 00:00 America/Los_Angeles.
 pub const BENCH_TEST_TO: i64 = 1_793_606_400;
-/// The shift window: 6271's validation span, and judgment's rolling
-/// recalibration (11-06).
 pub const SHIFT_WINDOW_SECS: i64 = 21 * 86_400;
-/// An open execution counts as live work only if the issue spent tokens this
-/// close to the snapshot; older open rows are stale status.
 pub const IN_FLIGHT_WINDOW_SECS: i64 = 48 * 3_600;
-/// The fewest issues the shift stage may fit on.
 pub const MIN_FIT: usize = 200;
-/// The fewest shift-window issues the shifts may come from.
 pub const MIN_SHIFT: usize = 50;
-/// A bin whose held-out shifted p90 coverage is below this is soft.
 pub const SOFT_COVERAGE: f64 = 0.85;
-/// Bumped whenever the refit's rules change, so a version names its code.
 pub const FIT_CODE_VERSION: &str = "refit.v2";
 
-/// One issue as the population reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PopulationIssue {
     pub issue_id: String,
     pub project_key: Option<String>,
     pub number: i64,
     pub created_at: i64,
-    /// When it was merged or closed; `None` while unresolved.
     pub resolved_at: Option<i64>,
     pub open_executions: i64,
-    /// The newest token rollup bucket attributed to it.
     pub last_bucket: Option<i64>,
-    /// Billable tokens of its primary (most-spending) maker.
     pub primary_billable: i64,
     pub primary_maker: Option<String>,
 }
@@ -75,12 +37,10 @@ impl PopulationIssue {
             && self.last_bucket.unwrap_or(0) >= snapshot - IN_FLIGHT_WINDOW_SECS
     }
 
-    /// The target: ln of the primary maker's billable tokens.
     pub fn y(&self) -> Option<f64> {
         (self.primary_billable > 0).then(|| (self.primary_billable as f64).ln())
     }
 
-    /// `project/number`, the bench's item id.
     pub fn item_id(&self) -> String {
         format!(
             "{}/{}",
@@ -90,7 +50,6 @@ impl PopulationIssue {
     }
 }
 
-/// A stored label as the refit reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitLabel {
     pub score: f64,
@@ -107,7 +66,6 @@ fn group_of(maker: Option<&str>) -> &'static str {
     }
 }
 
-/// A refit that was not activated, with why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RejectedRefit {
     pub version: String,
@@ -121,7 +79,6 @@ pub struct RejectedRefit {
     pub reason: String,
 }
 
-/// What a refit came to, with the population it counted.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefitVerdict {
     Accepted(Calibration),
@@ -131,7 +88,6 @@ pub enum RefitVerdict {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refit {
     pub verdict: RefitVerdict,
-    /// Issues left out, by reason.
     pub exclusions: BTreeMap<String, u64>,
 }
 
@@ -141,7 +97,6 @@ struct Eligible<'a> {
     y: f64,
 }
 
-/// Why an issue is out of the population at `as_of`, or its score and target.
 fn eligibility<'a>(
     issue: &'a PopulationIssue,
     labels: &HashMap<String, FitLabel>,
@@ -179,8 +134,6 @@ fn eligibility<'a>(
     })
 }
 
-/// The deterministic name of a refit: what it was asked and every issue it
-/// read, with the stage each was used in.
 fn version_digest(
     answerer_version: &str,
     question_version: &str,
@@ -197,8 +150,6 @@ fn version_digest(
     format!("tfc-{}", &digest[..16])
 }
 
-/// Refit at `as_of`, reading in-flight status against `snapshot` (the time
-/// the population was read).
 pub fn refit(
     issues: &[PopulationIssue],
     labels: &HashMap<String, FitLabel>,
@@ -263,9 +214,7 @@ pub fn refit(
     let Some(table) = decide_table(&pairs(&all)) else {
         return reject("the table stage fit no table".into(), exclusions);
     };
-    // Each shift-window issue is predicted by the shift-stage table, which
-    // never saw it, and counted in the final table's bin for its score, so a
-    // bin's held-out coverage describes the interval forecasts are made in.
+    // WHY: Held-out coverage uses shift-stage predictions but final-table bins, the intervals used at filing.
     let predicted: Vec<(usize, [f64; 3], f64)> = shift_set
         .iter()
         .map(|e| {
@@ -298,9 +247,7 @@ pub fn refit(
         }
     }
 
-    // The stratum cairn/6271 found weakest (its largest fifth by actuals),
-    // measured the same held-out way. Size is unknowable at filing, so a weak
-    // reading softens every p90 of this calibration rather than one bin's.
+    // WHY: Actual size is unavailable at filing, so weak coverage on the largest issues softens every bin.
     let shift_ys: Vec<f64> = predicted.iter().map(|(_, _, y)| *y).collect();
     let large_actuals_coverage = quantile(&shift_ys, 0.8).and_then(|edge| {
         let large: Vec<_> = predicted.iter().filter(|(_, _, y)| *y > edge).collect();
@@ -320,7 +267,6 @@ pub fn refit(
         .map(|(bin, quantiles)| {
             let heldout_coverage =
                 (counted[bin] > 0).then(|| covered[bin] as f64 / counted[bin] as f64);
-            // The precedence `SoftBasis` documents: calibration-wide first.
             let soft_basis = if large_actuals_weak {
                 Some(SoftBasis::LargestActualsHeldoutCoverageBelow085)
             } else if bin == BINS - 1 {
@@ -358,7 +304,6 @@ pub fn refit(
     }
 }
 
-/// Error and coverage over one set of scored issues.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Cut {
     pub n: u64,
@@ -366,28 +311,21 @@ pub struct Cut {
     pub p90_coverage: Option<f64>,
 }
 
-/// A calibration scored on a later window, the way 6271's test was scored.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct ReplayReport {
-    /// Resolved, settled issues scored.
     pub n: u64,
-    /// In-flight or unresolved issues, scored only as lower bounds.
     pub censored_n: u64,
-    /// Censored issues whose tokens so far already exceed the p90.
     pub censored_misses: u64,
     pub mdale: Option<f64>,
     pub p50_coverage: Option<f64>,
     pub p80_coverage: Option<f64>,
     pub p90_coverage: Option<f64>,
-    /// Resolved hits over resolved issues plus censored misses: the bar's count.
     pub bar_p90_coverage: Option<f64>,
-    /// Median p90 - p50 (ln).
     pub width: Option<f64>,
     pub largest_fifth_by_actuals: Cut,
     pub p90_soft: Cut,
     pub p90_unflagged: Cut,
     pub event_text: Cut,
-    /// Issues in the window left out, by reason.
     pub exclusions: BTreeMap<String, u64>,
 }
 
@@ -412,8 +350,6 @@ fn cut<'a>(items: impl Iterator<Item = &'a Scored>) -> Cut {
     }
 }
 
-/// Score `calibration` on Anthropic-filed, labelled issues created in
-/// `[from, to)`, reading in-flight status against `snapshot`.
 pub fn replay(
     calibration: &Calibration,
     issues: &[PopulationIssue],

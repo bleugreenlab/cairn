@@ -1,14 +1,3 @@
-//! Files the runner writes into a node's scratch itself.
-//!
-//! A door that runs on the host can make data its caller works on next (the
-//! embed door's vectors). A put lands that data in the node's scratch the way
-//! a machine's write-back does, with the runner as the writer: under the
-//! scratch's write lock it folds the files into the head through the same
-//! merge and ceiling, commits, and advances the head by compare-and-swap. The
-//! node's next batch, terminal or REPL brings the files into `$TMPDIR` on
-//! whatever machine it runs; work already running sees them as it sees
-//! another machine's writes, from its next sync on.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_codec::scratch_tree::ScratchRepo;
@@ -22,19 +11,13 @@ use super::{owner, report};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::node_scratch::{merge, store};
 
-/// A regular file's Git mode.
 const FILE_MODE: u32 = 0o100644;
 
-/// One file to put, at a `/`-separated path relative to the scratch root.
 pub struct PutFile {
     pub path: String,
     pub bytes: Vec<u8>,
 }
 
-/// Put `files` into scratch `scratch_id`, refused by name past the project's
-/// ceiling (a refusal moves nothing). `writer` names the runner-side writer:
-/// the next batch's sync line names it as where the head came from, and a
-/// conflict name ends with it, so it must be a single path segment.
 pub async fn put(
     orch: &Orchestrator,
     scratch_id: &str,
@@ -56,8 +39,6 @@ pub async fn put(
             for file in files {
                 let path = file.path.into_bytes();
                 changes.push(ScratchChange {
-                    // The head's own entry as the base: only this put changes
-                    // the path, so the merge applies it.
                     base: head.get(&path).cloned(),
                     new: Some(ScratchBlob {
                         oid: store::write_blob(&repo, &file.bytes)?,
@@ -117,8 +98,7 @@ async fn publish(
     }
     if scratch.head_commit.as_ref() != Some(&head) {
         let advanced = if check_sequence {
-            // Commits are content-addressed and can recur after intervening
-            // updates. A preview must not accept an A -> B -> A head.
+            // WHY: A content-addressed head can recur after intervening writes.
             orch.db
                 .local
                 .execute(
@@ -156,8 +136,6 @@ async fn publish(
             )
         })?;
         if !advanced {
-            // Only another runner process moves the head while this one
-            // holds the lock.
             return Err(format!(
                 "the scratch of {} moved during the put",
                 scratch.owner_uri
@@ -198,17 +176,11 @@ pub struct PutOptions {
 
 #[derive(Debug)]
 pub struct PutBatch {
-    /// The snapshot read under lock, before applying any item in this batch.
     pub head_seq: u64,
-    /// The head left by this publication, including no-op replaces.
     pub resulting_head_seq: u64,
-    /// In input order. Atomic failure leaves every item unapplied.
     pub results: Vec<Result<(), String>>,
 }
 
-/// Stage whole-file writes in input order against the current head. Replace
-/// also creates a missing file. Dry run does not create a store or write any
-/// objects. Non-atomic publication includes only items that staged successfully.
 pub async fn put_checked(
     orch: &Orchestrator,
     scratch_id: &str,
@@ -406,8 +378,7 @@ fn stage(
     (staged, results)
 }
 
-/// Scratch can sync to a case-insensitive filesystem. Check file/ancestor
-/// collisions there as well as on the case-sensitive authority tree.
+// WHY: Replicas can use case-insensitive filesystems even when the authority does not.
 fn portable_key(path: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(path.len());
     for (index, part) in path.split(|byte| *byte == b'/').enumerate() {

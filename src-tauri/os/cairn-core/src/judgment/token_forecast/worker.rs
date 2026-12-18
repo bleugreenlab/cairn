@@ -1,11 +1,3 @@
-//! The background worker: each pass backfills a bounded batch of labels,
-//! then refits when one is due. A refit is due weekly once a calibration is
-//! active (at startup too, when the active one is older than a week), and,
-//! while none is, whenever labels have landed since the last attempt. Every
-//! refit is recorded, accepted or rejected.
-//!
-//! Nothing here decides capacity, admission or placement.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,9 +9,7 @@ use super::{population, question, store, ANSWERER_VERSION};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// How often a pass runs. The first runs at startup.
 pub const PASS_INTERVAL: Duration = Duration::from_secs(3_600);
-/// How old the active calibration may grow before a refit.
 pub const REFIT_EVERY_SECS: i64 = 7 * 86_400;
 
 pub fn spawn(orch: Orchestrator) {
@@ -76,7 +66,6 @@ async fn run_pass(orch: &Orchestrator) {
     }
 }
 
-/// Refit and record it when one is due.
 pub async fn refit_if_due(
     dbs: &[Arc<LocalDb>],
     labels_db: &LocalDb,
@@ -114,7 +103,6 @@ pub async fn refit_if_due(
     Ok(Some(refit))
 }
 
-/// The population of every database and the stored labels, refit at `as_of`.
 pub async fn refit_now(
     dbs: &[Arc<LocalDb>],
     labels_db: &LocalDb,

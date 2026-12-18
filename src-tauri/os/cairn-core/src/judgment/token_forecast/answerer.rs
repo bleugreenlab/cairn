@@ -1,13 +1,3 @@
-//! The decide-score answerer: cairn/6271's two score questions asked through
-//! the models facet's `decide`, on the one model the calibration was fit on.
-//!
-//! The model is a constant tied to [`super::ANSWERER_VERSION`], not the
-//! workspace `decisionModel`, because a calibration is valid only for the
-//! model it was fit on. Every call requires zero data retention and a reply
-//! that does not say how it was kept is refused (tenet 1329). The call goes
-//! through `Orchestrator::decide_named`, the crate-internal door behind
-//! `run cairn://models/decide`.
-
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -22,7 +12,7 @@ use super::{
 use crate::models::decision::{Decision, DecisionAnswer};
 use crate::orchestrator::{DecideRequest, DecisionFailure, Orchestrator};
 
-/// The calibrated fast named ZDR offer; placement shares its identity.
+// WHY: Calibration is valid only for the model used to fit it.
 pub(crate) fn fast_zdr_request(
     input: String,
     questions: Vec<crate::models::decision::DecisionQuestion>,
@@ -64,8 +54,6 @@ impl ScoreAnswerer for DecideAnswerer {
         ANSWERER_VERSION
     }
 
-    /// Every underlying request is clamped to the absolute deadline. Late
-    /// transport replies retain their permits and accounting.
     async fn answer(
         &self,
         input: &AnswerInput,
@@ -111,9 +99,6 @@ impl ScoreAnswerer for DecideAnswerer {
     }
 }
 
-/// The score of a decision: the mean of the questions' expected scores
-/// (`score.py`: `(effort + scope) / 2`). A refused or unmeasured question
-/// refuses the whole answer, as the bench dropped such labels.
 pub fn score_answer(
     decision: &Decision,
     provenance: AnswerProvenance,

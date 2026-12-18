@@ -1,10 +1,3 @@
-//! Zero-checkout git ODB + commit-keyed `CodeMap.imports` snapshot loader for
-//! Arm-0 preparation.
-//!
-//! Reads diffs, `Cargo.toml` manifests, crate `base_tree_oid`s, and candidate
-//! `.rs` blobs directly through `cairn_codec::ObjectStore` inside
-//! `tokio::task::spawn_blocking` — no worktree checkout, zero `rustc`.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -23,16 +16,12 @@ const MAX_CHANGED_SYMBOLS: usize = 64;
 const MAX_BASE_PREFIX_FILES_PER_CRATE: usize = 24;
 const OBJECT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Result of preparing a commit pair via the git object store.
 #[derive(Debug, Clone)]
 pub struct SnapshotPrepResult {
     pub arm0: Arm0Output,
     pub has_rust_changes: bool,
 }
 
-/// Load base/head snapshots for `(base_commit_sha, head_sha)` directly from
-/// `repo_path`'s git ODB (combined with commit-keyed `CodeMap.imports` when
-/// cached) and execute the pure Rust Arm-0 preparer.
 pub async fn prepare_check_in_snapshot(
     db: &LocalDb,
     repo_path: PathBuf,
@@ -104,7 +93,6 @@ fn prepare_snapshot_blocking(
     let blob_limits =
         ObjectReadLimits::new(None, None, Some(MAX_SCAN_BLOB_BYTES), OBJECT_READ_TIMEOUT);
 
-    // Index base and head trees for Cargo.toml manifests and .rs blob OIDs.
     let base_items = store
         .walk_commit(base_sha, "", &walk_limits)
         .map_err(|e| format!("walking base commit {base_sha}: {e}"))?;
@@ -160,7 +148,6 @@ fn prepare_snapshot_blocking(
         crate_name: Option<String>,
     }
 
-    // Read base/head blobs for edited .rs files and compute preliminary API deltas.
     let mut edited_files: Vec<EditedFileInput> = Vec::with_capacity(edited_rs_diffs.len());
     let mut edited_set: BTreeSet<String> = BTreeSet::new();
     let mut edited_crates: BTreeSet<String> = BTreeSet::new();
@@ -216,8 +203,6 @@ fn prepare_snapshot_blocking(
         .collect();
     let affected_crates = prelim_deltas.affected_crates(&head_layout);
 
-    // Hybrid reverse-importer candidate discovery:
-    // 1) Commit-keyed CodeMap.imports (exact reverse edges on base)
     let mut candidate_paths: BTreeSet<String> = BTreeSet::new();
     let mut relevant_edges: Vec<(String, String)> = Vec::new();
     if let Some(edges) = codemap_imports {
@@ -238,7 +223,6 @@ fn prepare_snapshot_blocking(
         }
     }
 
-    // Load CodeMap candidates into head_module_sources.
     for p in &candidate_paths {
         if !head_module_sources.contains_key(p) {
             if let Some(oid) = head_rs_oids.get(p) {
@@ -249,7 +233,6 @@ fn prepare_snapshot_blocking(
         }
     }
 
-    // 2) Union with untouched .rs files in transitive reverse_deps containing any changed symbol.
     if !changed_symbols.is_empty() && !affected_crates.is_empty() {
         for (path, oid) in &head_rs_oids {
             if candidate_paths.len() >= MAX_CANDIDATE_FILES {
@@ -274,8 +257,6 @@ fn prepare_snapshot_blocking(
         }
     }
 
-    // 3) Load head module sources referenced by edited files' `use` imports (for
-    //    `unresolved_import_leaf` visibility checks and cross-crate E0063 resolution).
     let mut crates_to_load_modules: BTreeSet<String> = edited_crates.clone();
     for entry in &prelim_parsed {
         if let Some(ref h_pf) = entry.head {
@@ -283,7 +264,6 @@ fn prepare_snapshot_blocking(
                 if let Some(root_seg) = u.full_path.split("::").next() {
                     if let Some(ci) = head_layout.crate_by_import_name(root_seg) {
                         crates_to_load_modules.insert(ci.name.clone());
-                        // One hop of dependencies for `pub use` re-exports (e.g. crate_c -> crate_b -> crate_a).
                         for dep in &ci.deps {
                             if let Some(dep_ci) = head_layout.crate_by_import_name(dep) {
                                 crates_to_load_modules.insert(dep_ci.name.clone());
@@ -313,7 +293,6 @@ fn prepare_snapshot_blocking(
         }
     }
 
-    // 4) Resolve crate base_tree_oids and up to 24 base src/ files per active crate for KV prefixes.
     let mut prefix_crates: BTreeSet<String> = edited_crates;
     for p in &candidate_paths {
         if let Some(ci) = head_layout

@@ -1,15 +1,3 @@
-//! A node scratch's end, on every machine that held it.
-//!
-//! Closing a node (its issue resolves, or its thread closes) closes its
-//! scratch: the row is stamped `closed_at`, the runner's store is deleted, and
-//! every connected machine holding a replica is told to remove it. The row
-//! stays as a tombstone until each of those machines acknowledges, and a
-//! machine that was offline is told the next time its advertisement names the
-//! closed scratch. An unknown scratch is retained: absence from this runner's
-//! database is not evidence that the owner has ended.
-//! A node that ended while the runner was down has its scratch closed by
-//! [`close_ended`] at the next start.
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,8 +11,7 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::node_scratch::store;
 
-/// What scratch lifecycle work touches. Deliberately not the orchestrator: the
-/// fleet's subscriber must not keep the fleet (or anything holding it) alive.
+// WHY: The fleet owns the subscription, so its captured state cannot own the fleet.
 #[derive(Clone)]
 struct Lifecycle {
     db: Arc<DbState>,
@@ -42,9 +29,6 @@ impl Lifecycle {
     }
 }
 
-/// Subscribe the fleet's scratch events to this module, once per orchestrator.
-/// Called when a grant is issued and at host start, so a machine that
-/// reconnects with replicas before any work arrives is still reconciled.
 pub fn ensure_subscribed(orch: &Orchestrator) {
     if orch
         .object_plane
@@ -57,13 +41,7 @@ pub fn ensure_subscribed(orch: &Orchestrator) {
     let lifecycle = Lifecycle::of(orch);
     orch.fleet
         .subscribe_node_scratch_events(move |fleet, event| {
-            // Granted as the event is emitted, not in the reconcile spawned
-            // below: an attach emits it before the runner sends `Ready`, and
-            // the executor retries the write-backs it owes the moment Ready's
-            // credential arrives, which a spawned grant could trail. A grant
-            // for a closed or unknown scratch confers nothing, because every
-            // scratch route refuses one. Reconciliation deletes only known
-            // closed scratches; unknown replicas remain untouched.
+            // WHY: Ready can trigger a write-back before asynchronous reconciliation runs.
             if let NodeScratchEvent::Advertised {
                 executor_id,
                 generation,
@@ -107,12 +85,6 @@ async fn handle_event(lifecycle: &Lifecycle, fleet: &Fleet, event: NodeScratchEv
     }
 }
 
-/// Bring the authority in line with what a machine says it holds.
-///
-/// A replica of an open scratch has its state recorded; the connection was
-/// granted it when the advertisement arrived (see [`ensure_subscribed`]), so a
-/// dirty replica can finish its write-back after a link bounce. A replica of a
-/// known closed scratch is told to go; an unknown one is left alone.
 async fn reconcile_advertised(
     lifecycle: &Lifecycle,
     fleet: &Fleet,
@@ -158,8 +130,6 @@ async fn reconcile_advertised(
             .unwrap_or_default()
             .into_iter()
             .find(|known| known.executor_id == executor_id);
-        // The monotonic byte count at the commit this machine says it holds:
-        // known exactly when that is the head or what was last recorded.
         let synced_written_bytes = match (&known, &replica.synced_commit) {
             (Some(known), Some(synced)) if known.synced_commit.as_ref() == Some(synced) => {
                 known.synced_written_bytes
@@ -170,9 +140,6 @@ async fn reconcile_advertised(
             (Some(known), _) => known.synced_written_bytes,
             _ => 0,
         };
-        // The replica's current state only: a refusal stays pending for the
-        // next settle on this machine to report, whatever order this
-        // advertisement and that settle reach the runner in.
         let _ = owner::record_state(
             local,
             &scratch.id,
@@ -185,7 +152,6 @@ async fn reconcile_advertised(
     }
 }
 
-/// Drop a closed scratch's row once no machine holds a replica.
 async fn retire_tombstone(lifecycle: &Lifecycle, scratch_id: &str) {
     let local = &lifecycle.db.local;
     let remaining = owner::replicas(local, scratch_id)
@@ -222,7 +188,6 @@ async fn retire_tombstone(lifecycle: &Lifecycle, scratch_id: &str) {
     }
 }
 
-/// Close one scratch everywhere.
 pub async fn close_scratch(orch: &Orchestrator, scratch: &NodeScratch) {
     ensure_subscribed(orch);
     let lifecycle = Lifecycle::of(orch);
@@ -243,9 +208,7 @@ pub async fn close_scratch(orch: &Orchestrator, scratch: &NodeScratch) {
         Ok(Err(error)) => log::warn!("delete node scratch store {}: {error}", scratch.id),
         Err(error) => log::warn!("delete node scratch store {}: {error}", scratch.id),
     }
-    // Every machine the authority knows of, and every connected machine that
-    // advertises one: a replica exists from its first sync, before any
-    // write-back records it.
+    // WHY: A replica can be advertised before its first write-back records it.
     let mut holders: Vec<String> = owner::replicas(local, &scratch.id)
         .await
         .unwrap_or_default()
@@ -283,7 +246,6 @@ pub async fn close_scratch(orch: &Orchestrator, scratch: &NodeScratch) {
     retire_tombstone(&lifecycle, &scratch.id).await;
 }
 
-/// Close the scratches of an issue's nodes, as its resolution tears it down.
 pub async fn close_for_issue(orch: &Orchestrator, issue_id: &str) {
     match owner::open_for(&orch.db.local, Some(issue_id), None).await {
         Ok(scratches) => {
@@ -295,11 +257,6 @@ pub async fn close_for_issue(orch: &Orchestrator, issue_id: &str) {
     }
 }
 
-/// Close every open scratch whose node has ended: its issue resolved or its
-/// thread closed while the runner was down, or by a path that never reached
-/// [`close_for_issue`] or [`close_for_thread`]. Runs at runner start and on
-/// every scratch maintenance tick. A scratch whose owner cannot be judged (a
-/// team replica that is not open) stays open. Returns how many closed.
 pub async fn close_ended(orch: &Orchestrator) -> usize {
     let open = match owner::open_all(&orch.db.local).await {
         Ok(open) => open,
@@ -357,16 +314,7 @@ pub async fn close_ended(orch: &Orchestrator) -> usize {
     closed
 }
 
-/// Ask every connected machine still holding a closed scratch's replica to
-/// delete it again. Returns how many asks went out.
-///
-/// The tombstone is the durable record of what is owed, and an advertisement
-/// only prompts a retry when what a machine holds changes. A delete that
-/// failed on a machine whose replicas did not change (a disk error, a tree a
-/// process still held open) would otherwise wait for that machine's next
-/// attach. Runs on every scratch maintenance tick, with no deadline: a
-/// replica the machine cannot remove stays recorded, and asked for, until it
-/// is gone.
+// WHY: Unchanged advertisements do not trigger reconciliation after a failed deletion.
 pub async fn retry_closed(orch: &Orchestrator) -> usize {
     let local = &orch.db.local;
     let closed = match owner::closed_all(local).await {
@@ -403,7 +351,6 @@ pub async fn retry_closed(orch: &Orchestrator) -> usize {
     asked
 }
 
-/// Close every scratch of a project, as the project is deleted.
 pub async fn close_for_project(orch: &Orchestrator, project_id: &str) {
     match owner::open_in_project(&orch.db.local, project_id).await {
         Ok(scratches) => {
@@ -415,8 +362,6 @@ pub async fn close_for_project(orch: &Orchestrator, project_id: &str) {
     }
 }
 
-/// Close a thread's scratch, as the thread closes. A reopened thread gets a
-/// fresh one.
 pub async fn close_for_thread(orch: &Orchestrator, thread_id: &str) {
     match owner::open_for(&orch.db.local, None, Some(thread_id)).await {
         Ok(scratches) => {
@@ -428,8 +373,6 @@ pub async fn close_for_thread(orch: &Orchestrator, thread_id: &str) {
     }
 }
 
-/// The subscription flag, kept with the plane state so one orchestrator
-/// subscribes once however many clones of it issue grants.
 #[derive(Clone, Default)]
 pub struct Subscribed(Arc<AtomicBool>);
 
@@ -441,9 +384,6 @@ impl Subscribed {
 
 #[cfg(test)]
 mod tests {
-    //! Who may erase a write-back refusal. An advertisement and a batch's
-    //! settle reach the runner in either order; each order is driven here
-    //! directly, so the outcome never depends on which task ran first.
 
     use std::sync::Arc;
 
@@ -511,7 +451,6 @@ mod tests {
         }
     }
 
-    /// The batch that deleted the oversized file: nothing left to write back.
     fn shrunk() -> ScratchSyncReport {
         ScratchSyncReport::default()
     }
@@ -572,7 +511,6 @@ mod tests {
         settle(&orch, &scratch, &refused(), MACHINE).await.unwrap();
         settle(&orch, &scratch, &shrunk(), MACHINE).await.unwrap();
 
-        // Sent by the same generation before that settle, arriving after it.
         advertise_clean(&orch, &scratch).await;
         assert_eq!(mine(&orch, &scratch).await.refused_bytes, None);
         assert_eq!(settle(&orch, &scratch, &shrunk(), MACHINE).await, None);

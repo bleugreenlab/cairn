@@ -1,41 +1,3 @@
-//! The production token forecast: an issue at filing in, billable-token
-//! p50/p90 with provenance out, or an explicit `unavailable` or
-//! `not_applicable` (cairn/7356). cairn/6268's queue placement is the
-//! consumer; the contract is [`contract`], and nothing here decides capacity,
-//! windows or admission.
-//!
-//! # The path
-//!
-//! cairn/6271 measured it (`bench/token-forecast/`, `FINDINGS.md`): two
-//! option-independent score questions about the filing text (effort and
-//! scope, [`question`]) asked through `decide` on a zero-retention model
-//! ([`answerer`]); their mean expected score falls in one of five equal-count
-//! bins whose p50/p80/p90 of ln billable tokens were fit on resolved
-//! Anthropic-filed issues, with p80 and p90 raised by split-conformal shifts
-//! taken on a later window ([`calibration`], [`fit`]). On 6271's test window
-//! that gave MdALE 0.78 against the global median's 1.16, with p90 coverage
-//! 0.94.
-//!
-//! # Seams
-//!
-//! [`TokenForecaster`] is the whole contract. The production implementation,
-//! [`DecideScoreForecaster`], is built from a [`ScoreAnswerer`] (text in,
-//! score out) and a [`ForecastStore`] (the active calibration, and where
-//! labels go). An answerer that replaces decide (cairn/6284's embedding head)
-//! replaces only the [`ScoreAnswerer`]; one that predicts tokens directly
-//! replaces the whole [`TokenForecaster`]. Calibrations are keyed by answerer
-//! and question version, so a new answerer has none until it is refit and
-//! forecasts `no_active_calibration` rather than mis-scaled numbers.
-//!
-//! # Where the artifacts live
-//!
-//! Labels and calibrations are rows in the private app database
-//! (`token_forecast_labels`, `token_forecast_calibrations`, readable through
-//! `cairn://db`). Every answered filing call stores a label; the background
-//! [`worker`] backfills labels for resolved issues and refits weekly from the
-//! database alone ([`population`], [`backfill`]). Replay reports are
-//! aggregate-only, in `bench/token-forecast/reports/production-replay.md`.
-
 pub mod answerer;
 pub mod applicability;
 pub mod backfill;
@@ -64,23 +26,16 @@ use self::contract::{
 use self::store::{LabelRecord, LabelSource, LabelStatus, TextSource};
 use crate::orchestrator::Orchestrator;
 
-/// The decide-score answerer's version. Bumped with the model or anything
-/// about how it is asked, which leaves production without an active
-/// calibration until a refit.
+// WHY: Model or answerer changes need a new version so they cannot reuse an incompatible calibration.
 pub const ANSWERER_VERSION: &str = "decide_score.jev-1.14.v1";
-/// The model cairn/6271 measured and every calibration of this answerer is
-/// fit on.
 pub const DECIDE_MODEL: &str = "typesafe/jev-1.14";
 pub const DECIDE_PROVIDER: &str = "openrouter";
 
-/// The forecast seam cairn/6268 consumes.
 #[async_trait]
 pub trait TokenForecaster: Send + Sync {
     async fn forecast(&self, request: ForecastRequest) -> ForecastOutcome;
 }
 
-/// What an answerer is shown: the scrubbed filing text, and the decide input
-/// rendered from it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnswerInput {
     pub text: String,
@@ -96,14 +51,11 @@ impl AnswerInput {
     }
 }
 
-/// An answerer's reading of one filing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoreAnswer {
     pub effort: f64,
     pub scope: f64,
-    /// The calibrated quantity: the mean of `effort` and `scope`.
     pub score: f64,
-    /// Each question's level probabilities as answered.
     pub distributions: serde_json::Value,
     pub provenance: AnswerProvenance,
 }
@@ -118,26 +70,18 @@ pub struct AnswerProvenance {
     pub latency_ms: u64,
 }
 
-/// Why an answerer produced no score.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnswerError {
-    /// Reached and failed; asking again may work.
     Failed(String),
-    /// Nothing configured can answer as asked (zero retention unmet, no
-    /// offer, context exceeded).
     Unanswerable(String),
-    /// The model declined or left a question unmeasured. The call was still
-    /// made, so its cost is carried when the reply reported one.
     Refused {
         reason: String,
         cost_usd: Option<f64>,
     },
 }
 
-/// Text in, score out: the part of the forecast a cheaper answerer replaces.
 #[async_trait]
 pub trait ScoreAnswerer: Send + Sync {
-    /// The version calibrations of this answerer are keyed by.
     fn version(&self) -> &str;
     async fn answer(
         &self,
@@ -146,7 +90,6 @@ pub trait ScoreAnswerer: Send + Sync {
     ) -> Result<ScoreAnswer, AnswerError>;
 }
 
-/// The active calibration, and where answered labels go.
 #[async_trait]
 pub trait ForecastStore: Send + Sync {
     async fn active_calibration(
@@ -157,7 +100,6 @@ pub trait ForecastStore: Send + Sync {
     async fn record_label(&self, label: LabelRecord) -> Result<(), String>;
 }
 
-/// sha256 over everything that determines a forecast's input.
 pub fn input_hash(
     rendered: &str,
     question_version: &str,
@@ -170,8 +112,6 @@ pub fn input_hash(
     question::sha256_hex(&parts.to_string())
 }
 
-/// The production forecaster: applicability, scrub, active calibration,
-/// one bounded answer, lookup.
 pub struct DecideScoreForecaster {
     answerer: Arc<dyn ScoreAnswerer>,
     store: Arc<dyn ForecastStore>,
@@ -199,8 +139,6 @@ impl TokenForecaster for DecideScoreForecaster {
                 return ForecastOutcome::unavailable(ScrubUnavailable, refused.to_string())
             }
         };
-        // The deadline bounds everything after this point, the store reads
-        // included: the filing path never waits on the forecast past it.
         let remaining = request.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return ForecastOutcome::unavailable(DeadlineExceeded, "the deadline had passed");
@@ -225,7 +163,7 @@ impl DecideScoreForecaster {
         use UnavailableReason::*;
         let answerer_version = self.answerer.version().to_string();
         let question_version = question::question_version();
-        // Read before any model call, so an uncalibrated answerer spends nothing.
+        // WHY: Without an active calibration, a paid answer cannot produce a forecast.
         let calibration = match self
             .store
             .active_calibration(&answerer_version, question_version)
@@ -276,9 +214,7 @@ impl DecideScoreForecaster {
             filing_maker_method: Some("filing".to_string()),
             source: LabelSource::Filing,
         };
-        // The answer is paid for, so its label is kept even when the store is
-        // slow: written off the caller's path, finishing after the forecast
-        // returns if it must.
+        // WHY: Persist the paid label without holding up the filing path.
         let store = self.store.clone();
         let uri = request.issue.uri.clone();
         cairn_common::task::spawn(async move {
@@ -336,13 +272,10 @@ fn available(
     }
 }
 
-/// The production forecaster for `orch`: decide on the private database's
-/// active calibration.
 pub(crate) fn production(orch: &Orchestrator) -> Arc<dyn TokenForecaster> {
     production_with_accounting(orch, Default::default())
 }
 
-/// Same forecast contract and calibrated answerer, with job-owned accounting.
 pub(crate) fn production_with_accounting(
     orch: &Orchestrator,
     accounting: crate::orchestrator::DecisionAccounting,

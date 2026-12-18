@@ -1,15 +1,3 @@
-//! Merge Queue Phase 1 (`judgment`, tenet #1547): shadow Check-In risk
-//! evaluation, crate/file localization, symbol-delta ledger, counterfactual
-//! outcome attachment, and structural coupling helper.
-//!
-//! Strict Phase 1 guardrails:
-//! - `shadow_only` is always `true`.
-//! - `evaluate_check_in` inserts `pending` synchronously, spawns the background
-//!   Arm-0 + Rep S worker, and returns `RiskRecordId` immediately (never blocks
-//!   Check-In or fails Check-In if a model endpoint is unreachable).
-//! - Never refuses `create-pr`, never wakes builders on a probabilistic score
-//!   (tenet #1545), and never waives or skips any real check (tenet #1547).
-
 pub mod calibrator;
 pub mod coupling;
 pub mod scorer;
@@ -64,8 +52,6 @@ pub enum CheckInRiskError {
     OutcomeTargetNotFound,
 }
 
-/// Build the deterministic canonical `evaluator_profile_id` from active
-/// preparer, answerer model, scoring mode, and calibrator version.
 pub fn evaluator_profile_id(
     preparer_version: &str,
     answerer_model: &str,
@@ -75,7 +61,6 @@ pub fn evaluator_profile_id(
     format!("{preparer_version}|{answerer_model}|{scoring_mode}|{calibrator_version}")
 }
 
-/// Service handle implementing the signed-off `cairn/9427` <-> `cairn/9432` seam.
 #[derive(Clone)]
 pub struct CheckInRiskService {
     db: Arc<LocalDb>,
@@ -86,7 +71,6 @@ pub struct CheckInRiskService {
 }
 
 impl CheckInRiskService {
-    /// Construct a production service backed by `Orchestrator` and its `LocalDb`.
     pub fn new(orch: crate::orchestrator::Orchestrator) -> Self {
         let (_tx, rx) = watch::channel(false);
         let db = orch.db.local.clone();
@@ -101,15 +85,11 @@ impl CheckInRiskService {
         }
     }
 
-    /// Attach a cooperative shutdown signal so spawned shadow evaluations stop
-    /// promptly on daemon shutdown.
     pub fn with_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
         self.shutdown = shutdown;
         self
     }
 
-    /// Construct a service with an injected [`CheckInRiskScorer`] and explicit
-    /// settings (for deterministic end-to-end integration tests).
     pub fn with_custom_scorer(
         db: Arc<LocalDb>,
         settings: CheckInRiskSettings,
@@ -135,12 +115,6 @@ impl CheckInRiskService {
         CheckInRiskSettings::default()
     }
 
-    /// Start (or return an existing) shadow Check-In risk evaluation for
-    /// `(project_id, head_sha, base_commit_sha)` under the active evaluator profile.
-    ///
-    /// Inserts the `pending` row synchronously, spawns the Arm-0 + Rep S shadow
-    /// task asynchronously, and returns `RiskRecordId` immediately. Never blocks
-    /// Check-In on model availability.
     pub async fn evaluate_check_in(
         &self,
         key: CheckInRiskKey,
@@ -153,9 +127,7 @@ impl CheckInRiskService {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_ANSWERER_MODEL.to_string());
         let scoring_mode = settings.scoring_mode.as_str().to_string();
-        // Resolve and validate the effective calibrator BEFORE claiming a profile identity
-        // so an absent or incompatible calibrator falls back under `uncalibrated` instead
-        // of occupying the requested calibrated profile key.
+        // WHY: An unavailable calibrator must not claim the calibrated profile key.
         let calibrator = calibrator::load_calibrator(&self.db, &settings, &answerer_model).await;
         let calibrator_version = calibrator.version().to_string();
         let profile_id = evaluator_profile_id(
@@ -241,7 +213,6 @@ impl CheckInRiskService {
         Ok(record_id)
     }
 
-    /// Append a verified counterfactual outcome witness idempotently.
     pub async fn attach_outcome(
         &self,
         outcome: VerifiedOutcome,
@@ -253,8 +224,6 @@ impl CheckInRiskService {
         }
     }
 
-    /// Load two Check-In evaluation records' persisted symbol deltas and compute
-    /// their [`StructuralCoupling`].
     pub async fn compute_structural_coupling_for_records(
         &self,
         a: &RiskRecordId,
@@ -263,7 +232,6 @@ impl CheckInRiskService {
         coupling::compute_structural_coupling_for_records(&self.db, a, b).await
     }
 
-    /// Fetch a stored evaluation row by ID.
     pub async fn get_evaluation(
         &self,
         id: &RiskRecordId,
@@ -278,7 +246,6 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
             return;
         }
         if shutdown.changed().await.is_err() {
-            // Sender dropped without signaling true: wait forever rather than cancelling.
             std::future::pending::<()>().await;
         }
     }

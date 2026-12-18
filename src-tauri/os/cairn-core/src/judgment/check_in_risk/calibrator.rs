@@ -1,10 +1,3 @@
-//! Pluggable versioned joint calibrator slot for Check-In risk scoring.
-//!
-//! Ships uncalibrated in Phase 1 (`UncalibratedCalibrator`, `p_joint = None`,
-//! `calibrator_version = "uncalibrated"`), while supporting data-driven JSON
-//! Platt/logistic and isotonic specs (loaded from `check_in_risk_calibrators`
-//! or `calibratorSpecPath`) with strict answerer-model compatibility checking.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 pub const UNCALIBRATED_VERSION: &str = "uncalibrated";
 
-/// Named features extracted from Arm 0 and Rep S for joint calibration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalibratorFeatures {
@@ -58,7 +50,6 @@ impl CalibratorFeatures {
     }
 }
 
-/// Output of a [`JointCalibrator`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalibratedScores {
     pub calibrator_version: String,
@@ -68,7 +59,6 @@ pub struct CalibratedScores {
     pub p_joint: Option<f64>,
 }
 
-/// Pluggable calibrator seam.
 pub trait JointCalibrator: Send + Sync {
     fn version(&self) -> &str;
     fn calibrate(
@@ -80,7 +70,6 @@ pub trait JointCalibrator: Send + Sync {
     ) -> CalibratedScores;
 }
 
-/// Phase 1 default: returns raw aggregated dimensions and `p_joint = None`.
 #[derive(Debug, Clone, Default)]
 pub struct UncalibratedCalibrator;
 
@@ -106,7 +95,6 @@ impl JointCalibrator for UncalibratedCalibrator {
     }
 }
 
-/// Data-driven calibrator model family.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CalibratorModelSpec {
@@ -116,13 +104,10 @@ pub enum CalibratorModelSpec {
     },
     Isotonic {
         feature: String,
-        /// Sorted `(x, y)` knots with `y in [0.0, 1.0]`.
         knots: Vec<(f64, f64)>,
     },
 }
 
-/// Serialized calibrator artifact stored in `check_in_risk_calibrators.spec_json`
-/// or loaded from `calibratorSpecPath`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JointCalibratorSpec {
@@ -133,7 +118,6 @@ pub struct JointCalibratorSpec {
     pub model: CalibratorModelSpec,
 }
 
-/// Data-driven calibrator backed by a [`JointCalibratorSpec`].
 #[derive(Debug, Clone)]
 pub struct DataDrivenJointCalibrator {
     spec: JointCalibratorSpec,
@@ -237,10 +221,6 @@ fn eval_isotonic(x: f64, knots: &[(f64, f64)]) -> f64 {
     last.1.clamp(0.0, 1.0)
 }
 
-/// Resolve the active [`JointCalibrator`]: checks DB `check_in_risk_calibrators`
-/// first, then `settings.calibrator_spec_path`. Enforces exact `answerer_model`
-/// and `calibrator_version` match (both on DB metadata and inside parsed JSON)
-/// and falls back fail-open to [`UncalibratedCalibrator`] on mismatch or error.
 pub async fn load_calibrator(
     db: &LocalDb,
     settings: &CheckInRiskSettings,
@@ -251,7 +231,6 @@ pub async fn load_calibrator(
         return Arc::new(UncalibratedCalibrator);
     }
 
-    // 1. Check DB table first.
     match db_store::get_calibrator(db, requested).await {
         Ok(Some(row)) => {
             if row.answerer_model != active_answerer_model {
@@ -299,7 +278,6 @@ pub async fn load_calibrator(
         }
     }
 
-    // 2. Fallback to optional JSON file path from settings.
     if let Some(ref path_str) = settings.calibrator_spec_path {
         let path = Path::new(path_str);
         match tokio::fs::read_to_string(path).await {

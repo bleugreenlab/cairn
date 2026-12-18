@@ -1,6 +1,3 @@
-//! Shadow Rep S `decide` scorer, KV-prefix cache bucketing, score aggregation,
-//! and crate/file localization ranking.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,7 +41,6 @@ const QUESTION_SPECS: [(&str, &str); 3] = [
 
 const CROSS_BUCKET_CONCURRENCY: usize = 2;
 
-/// One scored Rep S unit result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnitScore {
     pub unit_id: String,
@@ -58,7 +54,6 @@ pub struct UnitScore {
     pub measured_by: MeasuredBy,
 }
 
-/// Ranked localized file entry combining Arm-0 findings and Rep S probabilities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalizedFile {
@@ -77,10 +72,6 @@ pub struct LocalizedFile {
     pub is_unedited_reverse_importer: bool,
 }
 
-/// Ranked localized crate entry rolled up from [`LocalizedFile`]s.
-///
-/// `in_test_code` and `is_unedited_reverse_importer` tell Phase 2 Pool M bounce
-/// checks whether to run `cargo check -p <crate>` vs `cargo check -p <crate> --tests`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalizedCrate {
@@ -99,7 +90,6 @@ pub struct LocalizedCrate {
     pub files: Vec<String>,
 }
 
-/// Aggregated patch-level scoring + localization result.
 #[derive(Debug, Clone)]
 pub struct PatchScoreReport {
     pub calibrated: CalibratedScores,
@@ -111,7 +101,6 @@ pub struct PatchScoreReport {
     pub total_cost_usd: Option<f64>,
 }
 
-/// Pluggable per-unit Rep S scorer seam (enables deterministic unit testing).
 #[async_trait]
 pub trait CheckInRiskScorer: Send + Sync {
     async fn score_unit(
@@ -122,8 +111,6 @@ pub trait CheckInRiskScorer: Send + Sync {
     ) -> Result<UnitScore, String>;
 }
 
-/// Production Rep S scorer backed by `Orchestrator::decide_named_bounded` with
-/// strict zero-data-retention enforcement (tenet #1329).
 #[derive(Clone)]
 pub struct DecideRepSScorer {
     orch: Orchestrator,
@@ -139,7 +126,6 @@ impl DecideRepSScorer {
     }
 }
 
-/// Build the three binary-choice Rep S `decide` questions matching `score.ts:24-43`.
 pub fn rep_s_decision_questions() -> Vec<DecisionQuestion> {
     QUESTION_SPECS
         .iter()
@@ -165,7 +151,6 @@ pub fn rep_s_decision_questions() -> Vec<DecisionQuestion> {
         .collect()
 }
 
-/// Build the exact `DecideRequest` for one Rep S unit.
 pub fn build_rep_s_decide_request(unit: &RepSUnit, answerer_model: &str) -> DecideRequest {
     let trimmed = answerer_model.trim();
     DecideRequest {
@@ -180,10 +165,6 @@ pub fn build_rep_s_decide_request(unit: &RepSUnit, answerer_model: &str) -> Deci
     }
 }
 
-/// Parse and validate a [`DecideOutcome`] for a Rep S unit:
-/// - Enforces tenet #1329 ZDR proof (`outcome.zero_data_retention.is_some()`).
-/// - Accepts both `MeasuredBy::Native` and `MeasuredBy::Logprobs`.
-/// - Extracts `yes` probabilities in `[0.0, 1.0]` for `compile`, `lint`, `test_logic`.
 pub fn parse_decide_outcome(unit: &RepSUnit, outcome: &DecideOutcome) -> Result<UnitScore, String> {
     if outcome.zero_data_retention.is_none() {
         return Err(
@@ -288,12 +269,6 @@ impl CheckInRiskScorer for DecideRepSScorer {
     }
 }
 
-/// Select which Rep S units to score under [`CheckInRiskSettings`].
-///
-/// - `FlaggedFilesOnly`: selects units whose `path` has >= 1 Arm-0 finding.
-///   If zero files were flagged by Arm 0 and `small_pr_fallback_max_files` is
-///   `Some(k)` with `arm0.edited_rust_files <= k`, falls back to edited units.
-/// - `AllEditedAndFlagged`: selects all Rep S units.
 pub fn select_units_for_scoring<'a>(
     arm0: &'a Arm0Output,
     settings: &CheckInRiskSettings,
@@ -325,7 +300,6 @@ pub fn select_units_for_scoring<'a>(
     }
 }
 
-/// Bucket units by `prefix_key` and sort buckets largest-first for KV-prefix cache reuse.
 pub fn group_units_by_prefix<'a>(units: Vec<&'a RepSUnit>) -> Vec<Vec<&'a RepSUnit>> {
     let mut by_key: BTreeMap<&'a str, Vec<&'a RepSUnit>> = BTreeMap::new();
     for u in units {
@@ -336,10 +310,6 @@ pub fn group_units_by_prefix<'a>(units: Vec<&'a RepSUnit>) -> Vec<Vec<&'a RepSUn
     buckets.into_iter().map(|(_, v)| v).collect()
 }
 
-/// Execute Rep S scoring across selected units (grouped by `(crate, base_tree_oid)`
-/// prefix with sequential execution within each bucket and bounded cross-bucket
-/// concurrency), aggregate scores, run joint calibration, and rank localized
-/// files and crates.
 pub async fn score_and_localize(
     arm0: &Arm0Output,
     settings: &CheckInRiskSettings,
@@ -355,8 +325,7 @@ pub async fn score_and_localize(
     let eval_deadline = started + Duration::from_millis(settings.eval_timeout_ms.max(1_000));
 
     let sem = Arc::new(Semaphore::new(CROSS_BUCKET_CONCURRENCY));
-    // Own bucket futures directly (no detached spawn) so an early error or parent
-    // shutdown cancellation drops every queued and in-flight bucket immediately.
+    // WHY: Dropping the parent future must cancel in-flight model requests.
     let bucket_futs = buckets.into_iter().map(|bucket| {
         let bucket_owned: Vec<RepSUnit> = bucket.into_iter().cloned().collect();
         let scorer = scorer.clone();
@@ -393,7 +362,6 @@ pub async fn score_and_localize(
         }
     }
 
-    // Chunk -> file aggregation (max per path).
     let mut per_file_scores: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
     for us in &unit_scores {
         let entry = per_file_scores
@@ -602,7 +570,6 @@ fn build_localization(
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    // Roll up into LocalizedCrate.
     let mut by_crate: BTreeMap<String, Vec<&LocalizedFile>> = BTreeMap::new();
     for f in &files {
         by_crate.entry(f.crate_name.clone()).or_default().push(f);

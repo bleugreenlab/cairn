@@ -1,22 +1,3 @@
-//! Labels for resolved issues that were filed before the forecaster existed,
-//! so a refit has a population to fit on.
-//!
-//! Each pass labels at most [`Budget::calls`] issues, oldest first, under a
-//! daily spend cap read back from the labels themselves, so a restart cannot
-//! reset it. An issue is labelled from what was known at filing:
-//!
-//! - **Filing maker**: the maker selected for the agent node the issue's own
-//!   trigger starts in its first execution's recipe graph (ported from
-//!   `extract.py::filing_job`), else the earliest launched job's.
-//! - **Filing text**: the creation call's own payload, read through the event
-//!   history seam so archived runs answer too, and tied to the issue by the
-//!   number its tool result returned or, failing that, by an exact title in
-//!   the call's window (ported from `extract.py::creation_texts`). Without a
-//!   tie, the issue's current text, recorded as such.
-//!
-//! An issue not filed with an Anthropic model, or whose text would not scrub,
-//! is recorded as skipped and never reconsidered for the same versions.
-
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -33,25 +14,16 @@ use super::{AnswerError, AnswerInput, ScoreAnswer, ScoreAnswerer};
 use cairn_core_base::storage::events::history::{EventFilter, HistoryReader};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// How much one pass may do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Budget {
-    /// Model calls.
     pub calls: usize,
-    /// Unlabelled issues looked at (each costs a few reads).
     pub examined: usize,
-    /// Dollars the backfill may spend in any 24 hours.
     pub daily_cap_usd: f64,
-    /// What each call is charged until its reply reports a cost, and for
-    /// good when none does.
     pub reserve_usd: f64,
     pub call_timeout: Duration,
 }
 
 impl Default for Budget {
-    /// About 7k issues at cairn/6271's $0.000064 a call is under $0.50, so the
-    /// cap only matters if the price moves. The reservation is about 30 times
-    /// the measured price, so an uncosted call is never under-counted.
     fn default() -> Self {
         Self {
             calls: 50,
@@ -63,7 +35,6 @@ impl Default for Budget {
     }
 }
 
-/// What one pass did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BackfillReport {
     pub examined: usize,
@@ -71,13 +42,10 @@ pub struct BackfillReport {
     pub skipped: usize,
     pub refused: usize,
     pub failed: usize,
-    /// Why the pass stopped before its budget, when it did.
     pub stopped: Option<String>,
 }
 
-/// A creation call may run this long before the issue row it creates.
 const CREATE_LOOKBACK_SECS: i64 = 600;
-/// How many events after a creation call its tool result is looked for in.
 const RESULT_SCAN: i64 = 400;
 
 static CREATE_TARGET: LazyLock<Regex> =
@@ -88,7 +56,6 @@ static CREATED_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
 static ISSUE_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^cairn://p/([^/]+)/(\d+)$").expect("valid regex"));
 
-/// An issue the backfill may label.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub issue_id: String,
@@ -99,8 +66,6 @@ pub struct Candidate {
     pub created_at: i64,
 }
 
-/// Resolved issues created on or after `floor` with an execution, oldest
-/// first.
 pub async fn resolved_issue_ids(db: &LocalDb, floor: i64) -> DbResult<Vec<String>> {
     db.query_all(
         concat!(
@@ -137,8 +102,6 @@ pub async fn candidate(db: &LocalDb, issue_id: &str) -> DbResult<Option<Candidat
     .await
 }
 
-/// A top-level agent job of an issue's first execution, with what its launch
-/// selected.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FirstJob {
     pub id: String,
@@ -150,15 +113,7 @@ pub struct FirstJob {
     pub selection_model: Option<String>,
 }
 
-/// The job of the agent node the issue's trigger starts, and how it was
-/// found.
-///
-/// Roots are the agent nodes reached from the recipe's trigger along control
-/// edges without passing another agent (delegated-task triggers, added to
-/// the snapshot later, are not the issue's trigger). Several roots run in
-/// parallel; the earliest launched is taken. Without a graph root, the
-/// earliest launched job stands in. Jobs of one execution are created in the
-/// same second with random ids, so neither says which ran first.
+// WHY: The recipe graph identifies the filing agent because execution jobs share creation timestamps and have random IDs.
 pub fn filing_job<'a>(
     nodes: Option<&Value>,
     edges: Option<&Value>,
@@ -237,8 +192,6 @@ pub fn filing_job<'a>(
     }
 }
 
-/// The maker selected for an issue's filing-time agent, and how the agent
-/// was found; `None` when its first execution ran no job.
 pub async fn filing_selection(
     db: &LocalDb,
     issue_id: &str,
@@ -250,8 +203,6 @@ pub async fn filing_selection(
             |row| Ok((row.opt_i64(1)?, row.i64(2)?, row.text(0)?)),
         )
         .await?;
-    // The first execution by start (unstarted first, as SQL orders NULL),
-    // then sequence, then id.
     let Some((_, _, execution_id)) = executions.into_iter().min() else {
         return Ok(None);
     };
@@ -300,17 +251,14 @@ pub async fn filing_selection(
     )
 }
 
-/// An issue's filing text and where it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilingText {
     pub title: String,
     pub description: String,
     pub source: TextSource,
-    /// How an event text was tied to the issue.
     pub method: Option<&'static str>,
 }
 
-/// The write call's input: `toolInput`, or the matching entry of `toolUses`.
 pub fn call_input<'a>(event: &'a Value, tool_use_id: Option<&str>) -> Option<&'a Value> {
     let uses: Vec<&Value> = event
         .get("toolUses")
@@ -334,8 +282,6 @@ pub fn call_input<'a>(event: &'a Value, tool_use_id: Option<&str>) -> Option<&'a
     }
 }
 
-/// Change index -> (title, description) of every issue creation in a write
-/// call.
 fn creations(call: &Value) -> Vec<(usize, String, String)> {
     let Some(changes) = call.get("changes").and_then(Value::as_array) else {
         return Vec::new();
@@ -366,7 +312,6 @@ fn creations(call: &Value) -> Vec<(usize, String, String)> {
         .collect()
 }
 
-/// Change index -> (project key, issue number) from a write reply.
 pub fn created_by_result(result_text: &str) -> HashMap<usize, (String, i64)> {
     let mut out = HashMap::new();
     let reply = result_text.find('{').and_then(|start| {
@@ -411,8 +356,6 @@ struct WriteCall {
     event_id: String,
 }
 
-/// The creation call's text for `candidate`, when one can be decoded and
-/// tied to it.
 async fn creation_text(db: &LocalDb, candidate: &Candidate) -> Result<Option<FilingText>, String> {
     let calls = db
         .query_all(
@@ -528,8 +471,6 @@ async fn creation_text(db: &LocalDb, candidate: &Candidate) -> Result<Option<Fil
     Ok(None)
 }
 
-/// The issue's filing text: the creation call's payload when it can be tied,
-/// else its current text.
 pub async fn filing_text(db: &LocalDb, candidate: &Candidate) -> FilingText {
     match creation_text(db, candidate).await {
         Ok(Some(text)) => text,
@@ -553,7 +494,6 @@ fn current_text(candidate: &Candidate) -> FilingText {
     }
 }
 
-/// One backfill pass over every database, recording labels in `labels_db`.
 pub async fn pass(
     dbs: &[Arc<LocalDb>],
     labels_db: &LocalDb,
@@ -681,8 +621,7 @@ pub async fn pass(
                     return report;
                 }
             }
-            // Reserved before the call and never released, so a refusal, a
-            // failure, a timeout or a reply without a cost still counts.
+            // WHY: Uncosted responses must keep their reservation in the persistent spend ledger.
             let spend_id = format!("{issue_id}:{now}:{calls}");
             if let Err(error) =
                 store::reserve_spend(labels_db, &spend_id, issue_id, budget.reserve_usd, now).await
@@ -732,8 +671,6 @@ pub async fn pass(
                     report.refused += 1;
                 }
                 Ok(Err(AnswerError::Unanswerable(reason))) => {
-                    // Every call would be refused the same way until the
-                    // configuration changes.
                     report.stopped = Some(reason);
                     return report;
                 }

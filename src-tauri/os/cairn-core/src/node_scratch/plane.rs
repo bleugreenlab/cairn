@@ -1,23 +1,3 @@
-//! The object channel's `scratch/*` routes: how every machine brings a node
-//! scratch current and writes it back.
-//!
-//! Mounted beside the CAS object routes on the loopback router and on the
-//! executor listener, so a colocated machine and a remote one sync the same
-//! way. Each request is authenticated by the executor's object-channel
-//! credential and authorized for one `scratch_id`, which the runner grants an
-//! executor connection when it hands that connection work carrying the
-//! scratch, or when the connection advertises a replica of it.
-//!
-//! Transfers move blobs by identity, in packs of at most
-//! [`NODE_SCRATCH_TRANSFER_BATCH_BYTES`]. Every installed pack is kept, so an
-//! interrupted transfer resumes by asking only for what is still missing.
-//!
-//! A write-back is three calls. `upload/begin` plans the merge from the change
-//! list alone and checks the ceiling against the merged size before any byte
-//! moves; `upload/pack` stages blob packs; `upload/complete` installs them and,
-//! under the scratch's write lock, re-plans against the head as it is now,
-//! writes the result, and advances the authority by compare-and-swap.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,9 +19,7 @@ use super::owner::{self, NodeScratch};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::node_scratch::{merge, store};
 
-/// An upload begun and not completed within this long is abandoned.
 const UPLOAD_TTL_MS: i64 = 60 * 60 * 1000;
-/// The most paths one write-back may name.
 const MAX_CHANGES: usize = 1_000_000;
 
 struct UploadSession {
@@ -55,25 +33,18 @@ struct UploadSession {
     created_at_ms: i64,
 }
 
-/// The scratch plane's live state: which executor connections may touch
-/// which scratches, the write-backs in flight, and one write lock per scratch.
 #[derive(Clone, Default)]
 pub struct ScratchPlaneState {
     grants: Arc<Mutex<HashSet<(String, u64, String)>>>,
     uploads: Arc<Mutex<HashMap<String, UploadSession>>>,
     locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     subscribed: super::lifecycle::Subscribed,
-    /// Each machine's measured sync throughput, bytes per second, as an
-    /// exponentially weighted moving average of what its reports moved.
     throughput: Arc<Mutex<HashMap<String, f64>>>,
 }
 
-/// Throughput assumed for a machine nothing has measured yet.
 pub const UNMEASURED_REMOTE_BYTES_PER_SECOND: f64 = 10.0 * 1024.0 * 1024.0;
 pub const UNMEASURED_COLOCATED_BYTES_PER_SECOND: f64 = 100.0 * 1024.0 * 1024.0;
-/// How much one observation moves the average.
 const THROUGHPUT_WEIGHT: f64 = 0.3;
-/// Transfers too small to say anything about a link are not observed.
 const THROUGHPUT_MIN_BYTES: u64 = 256 * 1024;
 
 impl ScratchPlaneState {
@@ -87,7 +58,6 @@ impl ScratchPlaneState {
         *average = *average * (1.0 - THROUGHPUT_WEIGHT) + observed * THROUGHPUT_WEIGHT;
     }
 
-    /// What placement prices a machine's sync at.
     pub fn throughput(&self, executor_id: &str, colocated: bool) -> f64 {
         self.throughput
             .lock()
@@ -121,7 +91,6 @@ impl ScratchPlaneState {
         ))
     }
 
-    /// A connection ended: nothing it was granted survives it.
     pub fn revoke_connection(&self, executor_id: &str, generation: u64) {
         self.grants
             .lock()
@@ -145,7 +114,6 @@ impl ScratchPlaneState {
         }
     }
 
-    /// A scratch closed: no connection may touch it again.
     pub fn revoke_scratch(&self, scratch_id: &str) {
         self.grants
             .lock()
@@ -154,8 +122,6 @@ impl ScratchPlaneState {
         self.locks.lock().unwrap().remove(scratch_id);
     }
 
-    /// The write lock of one scratch. Held from a write-back's re-plan through
-    /// its compare-and-swap, its ref update, and any gc.
     pub fn lock(&self, scratch_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.locks
             .lock()
@@ -182,9 +148,6 @@ impl ScratchPlaneState {
         }
     }
 
-    /// Remove write-back staging an earlier process left under
-    /// `node-scratch-store/.uploads/`: older than an upload may live and named
-    /// by no session in flight here.
     pub(crate) fn reclaim_orphaned_uploads(&self, config_dir: &Path) {
         let live: HashSet<PathBuf> = self
             .uploads
@@ -206,7 +169,6 @@ fn uploads_root(config_dir: &Path) -> PathBuf {
     store::store_root(config_dir).join(".uploads")
 }
 
-/// The scratch routes, to be mounted at `<object channel>/scratch`.
 pub fn router(orch: Orchestrator) -> Router {
     Router::new()
         .route(
@@ -271,7 +233,6 @@ fn authenticate(
     Ok((session.executor_id, session.generation))
 }
 
-/// The open scratch `scratch_id`, if this connection may touch it.
 async fn authorized_scratch(
     orch: &Orchestrator,
     executor_id: &str,
@@ -540,7 +501,6 @@ async fn begin(
     )
 }
 
-/// The session `upload_id`, checked against the connection presenting it.
 fn session_paths(
     orch: &Orchestrator,
     upload_id: &str,
@@ -579,8 +539,6 @@ async fn upload_pack(
             let (scratch_id, staging) = session_paths(&orch, &upload_id, &executor, generation)?;
             authorized_scratch(&orch, &executor, generation, &scratch_id).await?;
             let path = blocking(move || {
-                // Validated on arrival so a corrupt pack is refused here, on
-                // the call that sent it, rather than at complete.
                 cairn_codec::transfer::validate_pack(
                     &body,
                     cairn_codec::transfer::PackLimits::default(),
@@ -621,8 +579,6 @@ async fn complete(
             let (scratch_id, _) = session_paths(&orch, &request.upload_id, &executor, generation)?;
             let lock = orch.object_plane.scratch.lock(&scratch_id);
             let _held = lock.lock().await;
-            // Re-read under the lock: the head this write-back folds into is the
-            // head as it is now, not as it was at begin.
             let scratch = authorized_scratch(&orch, &executor, generation, &scratch_id).await?;
             let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
             let (changes, writer, packs) = {
@@ -726,16 +682,13 @@ async fn complete(
                 .map_err(|error| refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?
             };
             if !advanced {
-                // Only another runner process could move the head while this
-                // one holds the lock; complete again folds into the new head.
+                // WHY: The write lock is process-local; another runner can still advance the head.
                 return Err(refuse(
                     StatusCode::CONFLICT,
                     "the node scratch head moved during this write-back; complete again",
                 ));
             }
             let written_bytes = scratch.written_bytes + added;
-            // A refusal an earlier batch met stays recorded: the batch this
-            // write-back belongs to reports it cleared when it settles.
             if let Err(error) = owner::record_state(
                 &orch.db.local,
                 &scratch.id,

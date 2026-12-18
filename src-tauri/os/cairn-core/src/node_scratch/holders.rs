@@ -1,34 +1,18 @@
-//! Who holds a node scratch: the node's live terminals and REPLs.
-//!
-//! A live terminal or REPL makes the scratch on its machine its `$TMPDIR`. Its
-//! writes reach the head when it exits and, while it lives, on the executor's
-//! periodic write-back pass, so its machine usually holds the newest state.
-//! That is affinity, never a lock (tenets #290, #314): a batch that names no
-//! machine is placed beside a holder whose machine can take it, and anywhere
-//! else otherwise. No live process ever refuses another: concurrent residents
-//! on two machines merge per path at write-back, exactly as concurrent batches
-//! do (`node_scratch::merge`).
-
 use cairn_common::executor_protocol::{ResidencyHolder, ScratchSyncEstimate};
 
 use super::owner;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// How far below the node its tasks may nest.
 const MAX_TASK_DEPTH: usize = 16;
 
-/// One live process holding a node's scratch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScratchHolder {
-    /// Named the way an agent addresses it: ``terminal `dev` ``.
     pub process: String,
     pub executor_id: String,
     pub job_id: String,
 }
 
-/// The node's own job and every task beneath it: the jobs that share its
-/// scratch.
 pub async fn sharing_jobs(db: &LocalDb, owner_job_id: &str) -> Vec<String> {
     let mut jobs = vec![owner_job_id.to_owned()];
     let mut frontier = vec![owner_job_id.to_owned()];
@@ -44,8 +28,6 @@ pub async fn sharing_jobs(db: &LocalDb, owner_job_id: &str) -> Vec<String> {
                 .await
                 .unwrap_or_default();
             for child in children {
-                // Only a task shares its parent's scratch; anything else under a
-                // job is a node of its own.
                 let is_task = cairn_core_base::jobs::queries::home_uri_for_job(db, &child)
                     .await
                     .ok()
@@ -65,8 +47,6 @@ pub async fn sharing_jobs(db: &LocalDb, owner_job_id: &str) -> Vec<String> {
     jobs
 }
 
-/// Every live terminal and REPL of the jobs sharing the scratch owned by
-/// `owner_job_id`, with the machine each runs on.
 pub async fn holders(orch: &Orchestrator, db: &LocalDb, owner_job_id: &str) -> Vec<ScratchHolder> {
     let mut holders = Vec::new();
     for job_id in sharing_jobs(db, owner_job_id).await {
@@ -106,7 +86,6 @@ pub async fn holders(orch: &Orchestrator, db: &LocalDb, owner_job_id: &str) -> V
     holders
 }
 
-/// The processes in `holders` on one machine, as a phrase.
 pub fn named(holders: &[ScratchHolder]) -> String {
     match holders {
         [only] => only.process.clone(),
@@ -118,8 +97,6 @@ pub fn named(holders: &[ScratchHolder]) -> String {
     }
 }
 
-/// The live processes on each machine, machines in the order their first
-/// process was found.
 fn by_machine(holders: Vec<ScratchHolder>) -> Vec<(String, Vec<ScratchHolder>)> {
     let mut machines: Vec<(String, Vec<ScratchHolder>)> = Vec::new();
     for holder in holders {
@@ -134,11 +111,6 @@ fn by_machine(holders: Vec<ScratchHolder>) -> Vec<(String, Vec<ScratchHolder>)> 
     machines
 }
 
-/// The holder machine a batch prefers, among those that can take it: the one
-/// whose replica is cheapest to bring current (the placement price, bytes
-/// missing over measured sync throughput), then the machine holding the
-/// batch's own job environment, which spares the batch a detached cell, then
-/// the first found.
 fn preferred<'a>(
     machines: &'a [(String, Vec<ScratchHolder>)],
     can_take: impl Fn(&str) -> bool,
@@ -159,15 +131,9 @@ fn preferred<'a>(
         .map(|(_, machine)| machine)
 }
 
-/// Where a batch that named no machine goes for its node's scratch, and the
-/// note its result carries saying so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Affinity {
-    /// The holder machine preferred among fitting rooms, never required.
     pub executor_id: Option<String>,
-    /// Why it went there, or why it did not. Rides on every outcome, refusals
-    /// included, so a batch that cannot run beside a holder says why it was
-    /// sent there.
     pub note: String,
 }
 
@@ -206,11 +172,6 @@ pub(crate) fn affinity_among(
     })
 }
 
-/// Where a batch of `job_id` that named no machine of its own should go for
-/// its node's scratch, when a live process holds the scratch anywhere. A
-/// holder's machine can take the batch when
-/// [`Fleet::scratch_holder_can_take`](crate::fleet::Fleet::scratch_holder_can_take)
-/// says so; beyond that, placement decides as it would for any batch.
 pub async fn affinity(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -224,7 +185,6 @@ pub async fn affinity(
     let job_holder = ResidencyHolder::Job {
         job_id: job_id.to_owned(),
     };
-    // Only priced when two machines compete; one holder needs no estimate.
     let estimate = match machines.len() {
         1 => ScratchSyncEstimate::default(),
         _ => super::placement::estimate(orch, scratch).await,

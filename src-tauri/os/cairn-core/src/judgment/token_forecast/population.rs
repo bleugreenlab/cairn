@@ -1,14 +1,3 @@
-//! The refit's population, read from the database: every issue created on or
-//! after a floor that has an execution, with its resolution, open executions,
-//! and the billable tokens of its primary maker.
-//!
-//! Ports `bench/token-forecast/sql/issues.sql`, `sql/tokens.sql`, and the
-//! primary-maker rule of `extract.py::build`: tokens join `token_rollup.job_id`
-//! to `jobs.issue_id` (sub-agent jobs carry the same issue), every execution
-//! counts, the rollup's model column is the selected model, so the maker comes
-//! from its name, and the primary maker is the one that spent the most
-//! billable tokens.
-
 use std::collections::{BTreeMap, HashMap};
 
 use cairn_db::turso::params;
@@ -17,7 +6,6 @@ use super::applicability::maker;
 use super::fit::PopulationIssue;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// Every issue created on or after `floor` with at least one execution.
 pub async fn load(db: &LocalDb, floor: i64) -> DbResult<Vec<PopulationIssue>> {
     let mut issues = db
         .query_all(
@@ -65,8 +53,7 @@ pub async fn load(db: &LocalDb, floor: i64) -> DbResult<Vec<PopulationIssue>> {
             |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.opt_i64(3)?)),
         )
         .await?;
-    // Billable per maker per issue; a BTreeMap so a tie names the same maker
-    // on every read.
+    // WHY: Stable iteration breaks spend ties consistently across refits.
     let mut by_issue: HashMap<String, (BTreeMap<String, i64>, Option<i64>)> = HashMap::new();
     for (issue_id, model, billable, last_bucket) in tokens {
         let entry = by_issue.entry(issue_id).or_default();
