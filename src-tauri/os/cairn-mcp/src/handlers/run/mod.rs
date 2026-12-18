@@ -6310,13 +6310,9 @@ mod tests {
     use super::*;
     use cairn_common::executor_protocol::CellCommandClass;
 
-    /// cairn/8669: a batch rejoining its job's existing home names the machine
-    /// and what that machine says it waits behind, and is refused only once
-    /// that wait outlasts its own declared bound; an undeclared batch keeps
-    /// the ceiling.
     #[test]
     fn a_rejoining_batch_names_what_it_waits_behind_and_is_answered_past_its_bound() {
-        let since = 1_765_234_480_000; // 2025-12-08T22:54:40Z
+        let since = 1_765_234_480_000;
         let blocked = cairn_core::internal::fleet::HomeReattachment {
             executor_name: "bginf-studio".into(),
             since_unix_ms: since,
@@ -6354,15 +6350,6 @@ mod tests {
             .contains("bginf-studio has not answered yet"));
     }
 
-    /// cairn/9392: an orderly stop meets a detached batch running on a remote
-    /// machine. Its row written through [`record_detached`] holds it for the
-    /// next runner, so the stop keeps it running, its resolver writes nothing
-    /// for the stop's `RunnerStopping` answer, and a fresh runner over the
-    /// same database adopts the result the machine resends: acknowledged,
-    /// settled once with the real output, and a resend changes nothing. With
-    /// the same row written behind the batch's back (no hold), the stop
-    /// cancels it and the resolver settles the row with the stop's failure,
-    /// so the resent result finds no claim and delivers nothing.
     #[tokio::test]
     async fn an_orderly_stop_leaves_a_detached_remote_batch_for_the_next_runner_to_deliver_once() {
         use cairn_common::executor_protocol::{
@@ -6463,7 +6450,6 @@ mod tests {
                 assert_eq!(state, detached::DetachedState::Settled);
             }
 
-            // The next runner: a fresh fleet over the same database.
             let second = detached::testing::orch_with_db(db.clone());
             let mut frames = second
                 .fleet
@@ -6531,8 +6517,6 @@ mod tests {
         }
     }
 
-    /// A committing batch behind an occupant that has not got the home yet
-    /// says so, rather than that the occupant is running.
     #[test]
     fn a_home_wait_behind_an_unstarted_occupant_says_it_has_not_started() {
         let acquiring = occupancy::Occupant {
@@ -6544,10 +6528,6 @@ mod tests {
         assert!(!waiting.contains("running"), "{waiting}");
     }
 
-    /// A service's default branch is not a `branch:` the service asked for: it
-    /// places a tree-bound batch on the base tip and leaves a host batch (an
-    /// MCP tool, a machine service's included) on the host, verdict-only either way. A
-    /// branch a caller names is still refused on a host batch.
     #[test]
     fn a_service_default_branch_applies_only_to_a_tree_bound_batch() {
         let main = || Some("main".to_string());
@@ -6615,14 +6595,9 @@ mod tests {
             Some("colocated".to_string())
         );
     }
-    /// The environment on `bglab-mac`, which a selector for `local` does not
-    /// match, with whatever is running in its tree.
     fn home_elsewhere(resident_processes: &[&str]) -> HomeFacts {
         HomeFacts::for_test("bglab-mac", Some(false), resident_processes)
     }
-    /// An absent home asked for something only its live advertisement can say:
-    /// a verdict batch goes where it asked, and a committing batch beside a live
-    /// process stays home so acquisition can answer, never a refusal on a guess.
     #[test]
     fn uncertainty_about_an_absent_home_is_never_a_refusal() {
         let unknown = home_elsewhere(&["terminal `dev`"]).with_selector_match_for_test(None);
@@ -6655,14 +6630,11 @@ mod tests {
             BatchResidence::decide(Some(&named("bglab-mac")), Some(&matching), true),
             Ok(BatchResidence::Home)
         );
-        // No machine known to hold the environment: nothing to share.
         assert_eq!(
             BatchResidence::decide(Some(&named("local")), None, true),
             Ok(BatchResidence::Detached)
         );
     }
-    /// cairn/4931 specimen B: bgsrv-ub, which holds the environment, can never
-    /// hold this cargo test, and bglab-mac can. No selector is involved.
     fn home_too_small(resident_processes: &[&str]) -> HomeFacts {
         HomeFacts::for_test("bgsrv-ub", Some(true), resident_processes)
             .with_capacity_limit_for_test(
@@ -6676,8 +6648,6 @@ mod tests {
             )
     }
 
-    /// fedora holds the environment and speaks the protocol just below what
-    /// agent batches rely on; nothing about the batch's selector is involved.
     fn home_updating(resident_processes: &[&str]) -> HomeFacts {
         let mut home = HomeFacts::for_test("fedora", Some(true), resident_processes);
         home.outdated_protocol = Some(OutdatedHome {
@@ -6687,10 +6657,6 @@ mod tests {
         home
     }
 
-    /// An executor update keeps the home and moves the batch: it leaves for
-    /// the machine that can run it, pinned there, unless it would strand a live
-    /// process, its selector names the machine, or no machine can; then it
-    /// waits for the update saying what binds it, never refused.
     #[test]
     fn a_batch_leaves_a_home_too_old_for_it_unless_bound_and_then_waits_saying_why() {
         for (commit, live) in [(false, &["terminal `dev`"][..]), (true, &[][..])] {
@@ -6707,8 +6673,6 @@ mod tests {
                 })
             );
         }
-        // The colocated home of a single-machine setup: nowhere else to go,
-        // so the batch stays warm and waits instead of a cold cell beside it.
         let mut alone = home_updating(&[]);
         alone
             .outdated_protocol
@@ -6753,9 +6717,6 @@ mod tests {
             "{note}"
         );
     }
-    /// A home that cannot hold the batch is a reason to leave exactly as a
-    /// selector it fails is: verdict batches and committing batches with
-    /// nothing live in the tree both run where placement says they fit.
     #[test]
     fn a_batch_its_home_cannot_hold_detaches_unless_it_would_strand_a_live_process() {
         assert_eq!(
@@ -6767,8 +6728,6 @@ mod tests {
             Ok(BatchResidence::Detached)
         );
     }
-    /// The one binding constraint is a live process sharing the tree, and the
-    /// refusal names it and the numbers, never an "execution home".
     #[test]
     fn a_committing_batch_its_home_cannot_hold_beside_a_live_process_is_refused_by_name() {
         let refusal =
@@ -6776,10 +6735,6 @@ mod tests {
                 .expect_err("a commit elsewhere would strand the terminal's tree");
         assert!(refusal.contains("terminal `dev` is running"), "{refusal}");
     }
-    /// cairn/6426 (a): a commitless batch whose job's home is running another
-    /// batch is placed at once on a cell of its own: no environment to
-    /// acquire, its edits discarded, pinned beside the home when it named no
-    /// machine, and its result saying why.
     #[test]
     fn a_commitless_batch_beside_a_busy_home_runs_on_a_cell_of_its_own() {
         let mut placement = test_placement(false);
@@ -6807,7 +6762,6 @@ mod tests {
         assert_eq!(notes.executed().as_deref(), Some(note.as_str()));
         assert_eq!(notes.claimed().as_deref(), Some(note.as_str()));
 
-        // One that named a machine keeps its own selector and gets no pin.
         let mut named = test_placement(false);
         named.go_hermetic(&busy_home(), Some("bgsrv-mac".into()), None);
         let request = named.attempt(None, false, named.residence, PinBasis::Warmth);
@@ -6832,8 +6786,6 @@ mod tests {
         };
         let request = committing.attempt(Some(&home), true, BatchResidence::Home, bound.clone());
         assert_eq!(request.pin_basis, Some(bound));
-        // Detached, with no machine named and none to sit beside: free to
-        // move, never held to the colocated machine.
         committing.template.executor = None;
         let detached = committing.attempt(
             Some(&home),
@@ -6850,9 +6802,6 @@ mod tests {
         assert_eq!(detached.mutation_policy, MutationPolicy::AllowDelta);
     }
 
-    /// tenet 1395: only a live process beside a committing batch, or a
-    /// selector naming the machine, binds the home pin. Anything else is
-    /// warmth.
     #[test]
     fn only_a_live_process_beside_a_commit_or_a_named_selector_binds_the_home_pin() {
         let quiet = HomeFacts::for_test("exec-a", Some(true), &[]);
@@ -6890,10 +6839,6 @@ mod tests {
         )
     }
 
-    /// A home that could not take the batch on one pass is left as a home
-    /// that cannot hold it is, except that what binds the batch there now (a
-    /// process started since, a selector naming it) keeps it waiting there
-    /// rather than refusing it: time fixes this one.
     #[test]
     fn a_home_that_could_not_take_the_batch_on_a_pass_is_left_unless_something_binds_it() {
         assert_eq!(
@@ -6927,8 +6872,6 @@ mod tests {
         .expect("a release is read as one")
     }
 
-    /// A ceiling holds for the whole batch, a pass's unavailability for one
-    /// attempt, and the result names both machines and the home's reason.
     #[test]
     fn a_release_is_sticky_only_for_a_ceiling_and_its_note_names_both_machines() {
         use cairn_common::executor_protocol::{HomeShortfall, MemoryCeiling};
@@ -6957,13 +6900,6 @@ mod tests {
             ceiling.ran_elsewhere_note("exec-a")
         );
     }
-    /// cairn/5360's acceptance, as the run path decides it: the job's
-    /// environment is on bginf-halo and a batch names fedora. It goes to fedora
-    /// (unpinned and carrying fedora's selector, so placement can choose nothing
-    /// else), or it is refused naming bginf-halo and the live process. It is
-    /// never pinned to bginf-halo while asking for fedora, except in the one
-    /// uncertain case, where it still carries the selector and placement refuses
-    /// the mismatch (`fleet::tests::a_batch_naming_another_machine_than_its_environment_runs_there_or_nowhere`).
     #[test]
     fn a_batch_pinning_b_beside_an_environment_on_a_runs_on_b_or_is_refused_naming_a() {
         let fedora = named("fedora");
@@ -6977,7 +6913,6 @@ mod tests {
             placement
         };
 
-        // A verdict-only batch goes where it asked, even beside a live terminal.
         let residence =
             BatchResidence::decide(Some(&fedora), Some(&on_halo(&["terminal `lab`"])), false)
                 .unwrap();
@@ -6987,14 +6922,12 @@ mod tests {
         assert_eq!(request.executor.as_ref(), Some(&fedora));
         assert_eq!(request.mutation_policy, MutationPolicy::PureVerdict);
 
-        // A committing batch with nothing live in the environment goes too.
         let residence = BatchResidence::decide(Some(&fedora), Some(&on_halo(&[])), true).unwrap();
         assert_eq!(residence, BatchResidence::Detached);
         let request = placement(true).attempt(Some(&halo), true, residence, PinBasis::Warmth);
         assert_eq!(request.pinned_executor_id, None);
         assert_eq!(request.executor.as_ref(), Some(&fedora));
 
-        // A committing batch beside a live terminal is refused naming both.
         let refusal =
             BatchResidence::decide(Some(&fedora), Some(&on_halo(&["terminal `lab`"])), true)
                 .unwrap_err();
@@ -7003,7 +6936,6 @@ mod tests {
             "{refusal}"
         );
 
-        // Uncertain: the batch stays home, but its attempt keeps the selector.
         let unknown = on_halo(&["terminal `lab`"]).with_selector_match_for_test(None);
         let residence = BatchResidence::decide(Some(&fedora), Some(&unknown), true).unwrap();
         assert_eq!(residence, BatchResidence::Home);
@@ -7029,26 +6961,17 @@ mod tests {
             _ => None,
         }
     }
-    /// The single clamp, stated as the contract it enforces: an omitted bound
-    /// means "run to completion", an explicit bound is honored, and only the
-    /// batch ceiling shortens anything. A second, smaller bound underneath the
-    /// ceiling is exactly the defect this replaces.
     #[test]
     fn an_omitted_timeout_runs_to_completion_and_only_the_ceiling_clamps() {
         assert_eq!(
             clamp_run_item_timeout_ms(Some(u32::MAX)),
             MAX_RUN_ITEM_TIMEOUT_MS
         );
-        // The item bound and the batch ceiling are one number, so no layer can
-        // kill an item before the batch's own loud guard would.
         assert_eq!(
             std::time::Duration::from_millis(u64::from(MAX_RUN_ITEM_TIMEOUT_MS)),
             RUN_BATCH_CEILING
         );
     }
-    /// Every process item leaves the resolver carrying a settled bound, so no
-    /// layer below re-derives one. An omitted bound becomes the ceiling; a
-    /// fleet-configured default never appears.
     #[test]
     fn run_item_timeouts_settle_once_and_never_undercut_an_explicit_bound() {
         let mut resolved = vec![
@@ -7065,12 +6988,6 @@ mod tests {
         assert_eq!(process_timeout(&resolved[2]), Some(1_800));
         assert_eq!(process_timeout(&resolved[3]), Some(3_600_000));
     }
-    /// A host-executed item (MCP tool call, REPL send) never enters the routed,
-    /// suspendable path, so the ceiling above it is the grace window rather than
-    /// the batch ceiling. Advertising the batch ceiling over it would promise a
-    /// bound the transport underneath cannot honor: the call would still be
-    /// attached when the socket gave up, and the whole batch's output would be
-    /// discarded — the original defect, reached by a different door.
     #[test]
     fn a_host_item_is_bounded_by_what_its_transport_can_actually_honor() {
         assert_eq!(
@@ -7078,21 +6995,14 @@ mod tests {
             RUN_GRACE_WINDOW
         );
 
-        // An explicit bound is clamped to what the host path can deliver, so an
-        // over-long ask becomes an honest item timeout instead of a transport
-        // death that discards every other item's output too.
         assert_eq!(
             clamp_host_item_timeout_ms(Some(u32::MAX)),
             Some(MAX_HOST_ITEM_TIMEOUT_MS)
         );
         assert_eq!(clamp_host_item_timeout_ms(Some(5_000)), Some(5_000));
 
-        // `None` is preserved, not filled: "runs to completion" is a promise only
-        // the suspendable path can keep, and these items have their own defaults.
         assert_eq!(clamp_host_item_timeout_ms(None), None);
 
-        // A response or decide item keeps its ask through the seam, so its
-        // timeout can name both the ask and the cap that overrode it.
         let mut resolved = vec![(
             "response".into(),
             Ok(RunSpec::ResponseCall {
@@ -7112,8 +7022,6 @@ mod tests {
             })
         ));
     }
-    /// A model call's bound is the cap whenever the cap is what holds it, and
-    /// then carries the ask it overrode; an ask under the cap is its own bound.
     #[test]
     fn a_model_items_bound_records_whether_the_cap_or_the_caller_set_it() {
         use std::time::Duration;
@@ -7131,10 +7039,6 @@ mod tests {
         assert_eq!(under.limit, Duration::from_millis(300));
         assert_eq!(under.cap, None);
     }
-    /// `CellRequest.timeout_ms` is the request's own bound. Sequential items add
-    /// up, parallel items overlap, and neither may exceed the ceiling the host
-    /// enforces — a request claiming more time than the batch can legally take
-    /// is the same class of disagreement that lost the original suite's output.
     fn payload(value: serde_json::Value) -> RunPayload {
         serde_json::from_value(value).expect("a run payload")
     }
@@ -7159,8 +7063,6 @@ mod tests {
         placement.capacity_wait_budget = Some(std::time::Duration::from_secs(1));
         placement.ceiling_horizon_unix_ms = batch_ceiling_horizon_unix_ms();
         placement.template.wait_horizon_unix_ms = placement.ceiling_horizon_unix_ms;
-        // Provisioning time passes before the home is in hand. None of it may
-        // come out of the declared second.
         std::thread::sleep(std::time::Duration::from_millis(50));
         let before = cairn_core::internal::fleet::unix_time_ms();
         let wait = placement.begin_waiting_for_room();
@@ -7171,7 +7073,6 @@ mod tests {
             "horizon {horizon} not one second from [{before}, {after}]"
         );
         assert_eq!(wait.budget, Some(std::time::Duration::from_secs(1)));
-        // Every later presentation carries the same number.
         let home = HomeExecutor {
             executor_id: "local".into(),
         };
@@ -7191,14 +7092,6 @@ mod tests {
             room_wait_horizon_unix_ms(Some(std::time::Duration::from_millis(1)), now + 60_000);
         assert!(declared < now + 60_000, "{declared}");
     }
-    /// Waiting for room is bounded by what the agent itself declared, and only
-    /// by that. "Run to completion" is a willingness to wait out a busy machine,
-    /// so a batch that bounded nothing is held to the ceiling alone; a batch
-    /// that bounded every item said what it is worth, and queueing past that
-    /// would keep the letter of the bound and none of its meaning.
-    /// The typed payload the host holds and the raw payload the client sent
-    /// must yield the same need, or the two sides of the socket disagree about
-    /// how long the call may stay open.
     #[test]
     fn the_host_and_the_client_compute_the_same_declared_need() {
         for (raw, sequential) in [
@@ -7259,33 +7152,16 @@ mod tests {
             batch_execution_budget_ms(&[shell(None)], false),
             MAX_RUN_ITEM_TIMEOUT_MS
         );
-        // Three no-timeout items sequentially would be eighteen hours; the host
-        // kills the batch at six, so the request may not claim more.
         assert_eq!(
             batch_execution_budget_ms(&[shell(None), shell(None), shell(None)], true),
             MAX_RUN_ITEM_TIMEOUT_MS
         );
     }
-    /// The ceiling exists so a command that never exits fails loudly instead of
-    /// parking its agent forever. Its failure must classify as a run failure (an
-    /// action run reads outcomes by text) and must name the remedy, since the
-    /// only batch that reaches six hours is one that should have been a terminal.
     #[test]
     fn the_batch_ceiling_fails_loudly_and_names_the_remedy() {
-        // Far above any legitimate suite, and strictly below the transport
-        // ceilings above it (a 6-day callback, a 7-day agent tool timeout), so a
-        // wedged batch is always the layer that gives up first.
         assert!(RUN_BATCH_CEILING > RUN_GRACE_WINDOW);
         assert!(RUN_BATCH_CEILING < std::time::Duration::from_secs(6 * 24 * 60 * 60));
     }
-    /// The grace window decides the shape of the call and nothing else, so a
-    /// dev/test override must move it without touching any item's kill bound.
-    /// The two sides of correlation never share a spelling: the transcript holds
-    /// the JSON the model emitted, with every optional it did not use simply
-    /// absent, while the callback payload arrives re-serialized by cairn-cmd,
-    /// which writes those optionals out as explicit nulls. Identity has to be the
-    /// batch itself, or a suspension would find no call and the whole grace
-    /// contract would silently fall back to the inline await it replaced.
     #[test]
     fn a_batch_correlates_with_its_call_across_encodings() {
         let model_emitted = serde_json::json!({
@@ -7333,9 +7209,6 @@ mod tests {
             }
         }
     }
-    /// Correlation stays an identity, not a category. Another `run` call in the
-    /// same turn is a different call, and answering it would deliver this
-    /// batch's result to the wrong tool use.
     #[test]
     fn a_different_batch_in_the_same_turn_is_not_this_call() {
         let expected = batch_identity(&serde_json::json!({
@@ -7400,8 +7273,6 @@ mod tests {
         assert_eq!(command_class, CellCommandClass::CargoTest);
     }
 
-    /// cairn/8888: a stated class at or below the command's own states
-    /// nothing, and is taken off with an `Adjusted:` line; one above it stays.
     #[test]
     fn a_stated_class_that_does_not_raise_is_taken_off_and_named() {
         let mut payload = serde_json::json!({"commands": [
@@ -7434,7 +7305,6 @@ mod tests {
             "{lines:?}"
         );
 
-        // A call-level class is judged against the heaviest command.
         let call = |class: &str, items: serde_json::Value| {
             let mut payload = serde_json::json!({"commands": items, "admission": {"class": class}});
             let mut adjustments = Vec::new();
@@ -7467,9 +7337,6 @@ mod tests {
         assert!(lines.is_empty(), "{lines:?}");
     }
 
-    /// A raw call taken as `handle_run` takes it, through the grammar, the
-    /// class check, item resolution and the carry: the batch's statement (what
-    /// the ledger records and placement prices) and each resolved item's.
     async fn stated_through_resolution(
         orch: &cairn_core::internal::orchestrator::Orchestrator,
         raw: serde_json::Value,
@@ -7508,9 +7375,6 @@ mod tests {
         )
     }
 
-    /// cairn/9605: a call-level floor survives resolution as the batch's floor,
-    /// never multiplied over parallel items, and raises the items' combined
-    /// floor only when it is larger; item floors alone combine as before.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_level_floor_is_the_batch_floor_after_resolution() {
         const GIB: u64 = 1 << 30;
@@ -7573,8 +7437,6 @@ mod tests {
         assert_eq!(floor(&sequential), Some(4 * GIB));
     }
 
-    /// cairn/8888: inline code is classified by its program, never by its
-    /// body, and a stated class raises the batch's class and never lowers it.
     #[test]
     fn a_batch_class_is_raised_by_a_stated_class_and_never_read_from_code() {
         use cairn_common::executor_protocol::StatedAdmission;
@@ -7630,7 +7492,6 @@ mod tests {
                 "{program}"
             );
         }
-        // Raise-only, and a mixed batch resolves by rank.
         assert_eq!(
             class(vec![shell(
                 "cargo test",
@@ -7665,9 +7526,6 @@ mod tests {
     }
 }
 
-/// `run cairn://models/decide` (and the response door beside it): resolution,
-/// the batch it may sit in, the body it returns, and how a timeout releases the
-/// caller and names what bounded it.
 #[cfg(test)]
 mod decide_door_tests {
     use super::resolve::resolve_run_item;
@@ -7707,7 +7565,6 @@ mod decide_door_tests {
         })
     }
 
-    /// The run result's text, out of its envelope.
     async fn run(
         orch: &cairn_core::internal::orchestrator::Orchestrator,
         commands: Value,
@@ -7736,8 +7593,6 @@ mod decide_door_tests {
         );
     }
 
-    /// Every advertised run target reaches its own dispatch arm, never the
-    /// skill-script fallback: the table and the resolver cannot drift apart.
     #[tokio::test(flavor = "multi_thread")]
     async fn every_run_target_resolves_to_its_own_spec() {
         let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
@@ -7790,9 +7645,6 @@ mod decide_door_tests {
         assert_eq!(server.calls(), 2, "a refused batch asks nothing");
     }
 
-    /// An embed item answers whole in the envelope's `data`, which is what the
-    /// SDKs read. This call has no run, so no node scratch to save into, and
-    /// its text is the whole reply too (the saved case is `run/embed.rs`'s).
     #[tokio::test(flavor = "multi_thread")]
     async fn an_embed_item_returns_its_vectors_in_the_text_and_the_envelope_data() {
         use cairn_core::internal::orchestrator::embed::testing::{hub_reply, workspace_with_hub};
@@ -7817,7 +7669,6 @@ mod decide_door_tests {
         });
         assert_eq!(text, outcome);
 
-        // A refused item carries no data, so a script sees the refusal text.
         let envelope = super::handle_run(
             &orch,
             &request(json!({"commands": [{"target": "cairn://models/embed",
@@ -7829,9 +7680,6 @@ mod decide_door_tests {
         assert_eq!(envelope.data, None);
     }
 
-    /// An unsaved embed reply is never truncated or summarised: three
-    /// 1536-wide vectors run well past the cap that keeps command output
-    /// readable, and the item's text still carries every number and parses.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_embed_reply_past_the_run_result_cap_arrives_whole_in_the_text() {
         use cairn_core::internal::orchestrator::embed::testing::workspace_with_hub_of;
@@ -7875,10 +7723,7 @@ mod decide_door_tests {
     }
 }
 
-/// A batch holding a response item takes the durable-suspend path a long shell
-/// batch takes, driven here directly with a short grace window and a stand-in
-/// provider, against a seeded run whose turn can park.
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
+// WHY: `cairn-resources` tests import these fixtures through cairn-mcp's `test-utils` feature.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod host_batch_testing {
 
@@ -7889,9 +7734,6 @@ pub mod host_batch_testing {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    /// Run one host item for `run-1` as a parkable `run` call whose window
-    /// closes after `grace`: the composed answer, or the suspended marker when
-    /// it parked.
     pub async fn run_parkable_item(
         orch: &Orchestrator,
         header: &str,
@@ -7902,8 +7744,6 @@ pub mod host_batch_testing {
         run_suspendable_host_batch(orch, settlement, batch, grace).await
     }
 
-    /// A machine-service call already routed to `machine`, for a test outside
-    /// this module (whose fields it cannot name) to run through a batch.
     pub fn machine_service_spec(
         server: &str,
         tool: &str,
@@ -7936,7 +7776,6 @@ pub mod host_batch_testing {
             .unwrap()
     }
 
-    /// One item of any host kind, parkable as [`batch`] describes.
     pub async fn batch_of(
         orch: &Orchestrator,
         (header, spec): (String, RunSpec),
@@ -7959,9 +7798,6 @@ pub mod host_batch_testing {
         let context = cairn_core_base::run_context::lookup_run_by_id(&orch.db.local, "run-1")
             .await
             .unwrap();
-        // A live job's batch settles against its branch resolution, which needs
-        // a repository this fixture does not have. Verdict-only settles through
-        // the same publication-free tail a host batch's result reaches anyway.
         let settlement = RunBatchSettlement {
             compile_coordinates: None,
             compile_attempt: None,
@@ -8002,13 +7838,10 @@ pub mod host_batch_testing {
         (settlement, batch)
     }
 
-    /// What a scripted tool's first call answers once its delay has passed.
     #[derive(Clone)]
     pub enum FirstAnswer {
         Complete,
-        /// The tool answers with this text.
         Text(String),
-        /// The tool answers with this whole result, images and all.
         Result(cairn_core::internal::gateway::McpToolCallResult),
         InputRequired {
             input_requests: serde_json::Value,
@@ -8016,28 +7849,14 @@ pub mod host_batch_testing {
         },
     }
 
-    /// What a continuation round answers with, and what a polled task finishes
-    /// with: the tool's final answer once it has what it asked for.
     pub const TOOL_FINISHED: &str = "the tool finished with its input";
 
     pub const TASK_FINISHED: &str = "the task finished its work";
 
-    /// The message of the latest progress every scripted tool reports, as a
-    /// careless or hostile server might send it: control and bidirectional
-    /// characters, and far more than a progress line shows.
     pub fn slow_tool_progress() -> String {
         format!("thinking\u{7}\n hard\u{202E} {}", "x".repeat(300))
     }
 
-    /// A stand-in external server. A tool named in `scripts` answers its first
-    /// call after that delay with that answer; any other tool answers after
-    /// `delay` with "the tool answered". Before it waits, a first call reports
-    /// progress twice, the second ([`slow_tool_progress`]) the latest, so every
-    /// test that checks an answer also checks progress stayed out of it. It
-    /// records the bound the gateway was handed, whether the call asked for
-    /// progress, whether a call was abandoned (its future dropped unanswered,
-    /// which is what cancels the request at a real server), every continuation
-    /// round it was sent, and every task poll.
     pub struct SlowTool {
         pub delay: Duration,
         pub scripts: std::collections::HashMap<String, (Duration, FirstAnswer)>,
@@ -8156,8 +7975,6 @@ pub mod host_batch_testing {
         async fn close_session(&self, _: &str) {}
     }
 
-    /// Install a [`SlowTool`] whose tools answer as `scripts` say (any other
-    /// tool answers after `delay`), and hand it back for its records.
     pub fn scripted_tool<'a>(
         orch: &Orchestrator,
         delay: Duration,
@@ -8198,11 +8015,6 @@ pub mod host_batch_testing {
 
     pub const REMINDER: &str = "\n\n<system-reminder>\nnote\n</system-reminder>";
 
-    /// `result` from a tool called `look`, through the whole run path as an
-    /// agent receives it: a model-facing host batch (alone, or before a
-    /// text-only `after` item), durable promotion, composition and
-    /// settlement, then the MCP edge's split of the envelope around its
-    /// images, after the edge appends a reminder.
     pub async fn delivered(
         result: cairn_core::internal::gateway::McpToolCallResult,
         beside_text: bool,
@@ -8241,7 +8053,6 @@ pub mod host_batch_testing {
         (envelope, edge)
     }
 
-    /// Poll for up to `limit` until `found` yields something.
     pub async fn eventually<T, F, Fut>(limit: Duration, mut found: F) -> Option<T>
     where
         F: FnMut() -> Fut,
@@ -8276,7 +8087,6 @@ pub mod host_batch_testing {
         Duration::from_millis(millis)
     }
 
-    /// A `run` call from the fixture's live turn, bound to its tool call.
     pub fn call_request(mut payload: serde_json::Value) -> McpCallbackRequest {
         use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
         stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
@@ -8339,9 +8149,6 @@ pub mod host_batch_testing {
         .await
     }
 
-    /// Settle a detached batch and wait for its notice: the still-open row
-    /// (parked without a grant, or running) settles with the batch's output,
-    /// and exactly one notice reaches the job.
     pub async fn deliver_and_expect_one_notice(
         orch: &Orchestrator,
         request_id: &str,
@@ -8394,12 +8201,6 @@ pub mod host_batch_testing {
             .unwrap()
     }
 
-    /// A routed batch's own task as `handle_run` spawns it, reduced to what a
-    /// cancel meets. It is live in this runner until it has answered. Its
-    /// machine work ends when the batch is stopped, as the fleet's `Cancel`
-    /// ends it, or with `finish`'s text; and it settles through the routed
-    /// tail's own detail ([`routed_cancel_detail`]), failure composition,
-    /// gate, and verdict.
     pub fn simulated_routed_batch(
         control: std::sync::Arc<BatchControl>,
         tx: tokio::sync::oneshot::Sender<BatchAnswer>,
@@ -8434,7 +8235,6 @@ pub mod host_batch_testing {
         })
     }
 
-    /// Park a commit-capable `run` call on `tool` whose batch is simulated.
     pub async fn park_simulated_batch(
         orch: &Orchestrator,
         tool: &str,
@@ -8477,8 +8277,6 @@ pub(crate) mod host_batch_tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    /// That report as the operator and the batch page see it: cleaned, cut to
-    /// the display length, with its fraction.
     fn slow_tool_progress_line() -> String {
         let shown: String = format!("thinking hard {}", "x".repeat(300))
             .chars()
@@ -8486,7 +8284,6 @@ pub(crate) mod host_batch_tests {
             .collect();
         format!("{shown}\u{2026} (2/5)")
     }
-    /// Install a [`SlowTool`] and hand back its records.
     fn slow_tool(
         orch: &Orchestrator,
         delay: Duration,
@@ -8503,9 +8300,6 @@ pub(crate) mod host_batch_tests {
     fn was(abandoned: &std::sync::atomic::AtomicBool) -> bool {
         abandoned.load(std::sync::atomic::Ordering::SeqCst)
     }
-    /// A tool's JSON reply past the model-context cap reaches a code caller
-    /// (an `@cairn/sdk` script, which stamps no origin) whole, so it parses; a
-    /// model-facing call of the same batch still arrives capped.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_mcp_item_result_past_45k_reaches_a_code_caller_whole() {
         let reports: Vec<serde_json::Value> = (0..600)
@@ -8546,7 +8340,6 @@ pub(crate) mod host_batch_tests {
             }
         }
     }
-    /// Blocks as `T:<text>` / `I:<data>` labels.
     fn block_labels(edge: &cairn_common::read::AnchoredText) -> Vec<String> {
         edge.blocks()
             .into_iter()
@@ -8556,7 +8349,6 @@ pub(crate) mod host_batch_tests {
             })
             .collect()
     }
-    /// The text blocks joined the way a model client keeps tool-result text.
     fn joined_text(edge: &cairn_common::read::AnchoredText) -> String {
         edge.blocks()
             .into_iter()
@@ -8571,8 +8363,6 @@ pub(crate) mod host_batch_tests {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfixture")
     }
-    /// What the gateway renders for `[image, text]`: the image anchored at the
-    /// start of the text that followed it.
     fn image_then_text() -> cairn_core::internal::gateway::McpToolCallResult {
         cairn_core::internal::gateway::McpToolCallResult {
             text: "its description".into(),
@@ -8582,8 +8372,6 @@ pub(crate) mod host_batch_tests {
             links: Vec::new(),
         }
     }
-    /// What the gateway renders for `[text, image, resource_link, text]`: the
-    /// parts joined by newlines, the image anchored where the link starts.
     fn text_image_link_text() -> cairn_core::internal::gateway::McpToolCallResult {
         let text = "summary\n[linked resource] res://report\ntrailing prose";
         cairn_core::internal::gateway::McpToolCallResult {
@@ -8595,7 +8383,6 @@ pub(crate) mod host_batch_tests {
             links: Vec::new(),
         }
     }
-    /// The citation the run path wrote for the delivered image.
     fn citation(envelope: &cairn_common::read::RunBatchEnvelope) -> String {
         let uri = envelope.images[0]
             .uri
@@ -8665,8 +8452,6 @@ pub(crate) mod host_batch_tests {
             [format!("T:AX tree\n{cite}{REMINDER}"), format!("I:{png}")]
         );
     }
-    /// A tool that asks for an approval 800 ms in, well after a 100 ms grace
-    /// window has parked its batch.
     fn asks_after_park() -> (&'static str, Duration, FirstAnswer) {
         (
             "ask",
@@ -8677,8 +8462,6 @@ pub(crate) mod host_batch_tests {
             },
         )
     }
-    /// Wait for the batch's own row to leave `pending`, assert it handed its
-    /// call over, and return the one active row that answers `tool-1` now.
     async fn handed_over(orch: &Orchestrator) -> String {
         let (id, state, kind, turn, resolution) = eventually(Duration::from_secs(10), || async {
             let row = orch
@@ -8706,10 +8489,6 @@ pub(crate) mod host_batch_tests {
         );
         id
     }
-    /// The stop reaches the batch's one interrupter after a handoff too: an
-    /// item still running beside the one that handed its call over is ended
-    /// at once, rather than left to its own bound because the batch's row now
-    /// reads resolved instead of cancelled.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stop_after_a_handoff_still_interrupts_the_rest_of_its_batch() {
         let orch = env().await;
@@ -8739,24 +8518,21 @@ pub(crate) mod host_batch_tests {
         .await
         .expect("the stop interrupts the batch's other item");
     }
-    /// A declared `timeout` kills the call at that bound, and the failure names
-    /// it. An omitted one is handed the run-item ceiling, so a slow server is
-    /// never cut off at a guessed bound and its work is never thrown away.
-    /// Time is paused so the minutes pass at once.
     #[tokio::test]
     async fn an_mcp_call_runs_to_its_declared_bound_or_else_to_the_ceiling() {
         for timeout in [Some(45_000), None] {
             let orch = env().await;
             let (abandoned, sent) = slow_tool(&orch, Duration::from_secs(600));
             let (_, mut batch) = batch_of(&orch, mcp_item(timeout), true).await;
-            // No run context: the item touches no database, so paused time
-            // can advance freely.
+            // WHY: a paused clock auto-advances whenever the runtime idles, so any database
+            // await in the item would race it.
             batch.run_context = None;
 
             tokio::time::pause();
             let started = tokio::time::Instant::now();
             let outcomes = run_host_items(&orch, batch, None, None).await;
-            // Paused time advances to the timer wheel's next tick, a hair past.
+            // WHY: a paused clock fires a timer a wheel tick past its deadline, so the elapsed
+            // bounds below leave slack.
             let elapsed = started.elapsed();
             tokio::time::resume();
             assert_eq!(outcomes.len(), 1);
@@ -8790,19 +8566,6 @@ pub(crate) mod host_batch_tests {
             }
         }
     }
-    /// Past its window, an MCP call that declared a `timeout` suspends with its
-    /// batch. While it runs, its row's live stream and its batch's page both
-    /// show the latest progress its server reported, cleaned and cut for
-    /// display. A stop cancels the suspension row and nothing else: the batch's
-    /// task notices, interrupts the MCP item, and the gateway call is dropped,
-    /// which cancels the request at the server and ends the row's live stream.
-    /// The stop already answered the call, so nothing resumes.
-    ///
-    /// One that declared no `timeout` is never killed for it. Its call answers
-    /// with the batch's handle, which is not an error, its page shows its
-    /// latest progress while it runs, and the result reaches the job as a
-    /// notice. One that asked for `background: true` answers at once, and a
-    /// cancel through its handle drops the call at the server.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_mcp_call_past_its_window_suspends_when_declared_and_goes_to_the_background_otherwise(
     ) {
@@ -8877,7 +8640,6 @@ pub(crate) mod host_batch_tests {
             .expect("the background batch settles");
         };
 
-        // Undeclared: inline through the window, then the handle.
         let orch = env().await;
         let (abandoned, sent) = slow_tool(&orch, Duration::from_millis(1_500));
         let (settlement, batch) = batch_of(&orch, mcp_item(None), true).await;
@@ -8927,8 +8689,6 @@ pub(crate) mod host_batch_tests {
         assert!(!was(&abandoned), "the call ran to its own answer");
         assert_eq!(sent(), Some(Some(MAX_RUN_ITEM_TIMEOUT_MS)));
 
-        // Asked for the background: the handle at once, even with a declared
-        // bound, and a cancel through it ends the call at the server.
         let orch = env().await;
         let (abandoned, _) = slow_tool(&orch, Duration::from_secs(30));
         let (header, mut spec) = mcp_item(Some(60_000));
@@ -8971,9 +8731,6 @@ pub(crate) mod host_batch_tests {
             "the cancel reaches the job"
         );
     }
-    /// A host item cancelled by a principal names them in its own body, and
-    /// that name survives composition for a model's context and for code alike,
-    /// even beside a sibling large enough that the context budget elides it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_principal_cancel_names_its_canceller_under_either_output_budget() {
         let orch = env().await;
@@ -9022,8 +8779,6 @@ pub(crate) mod host_batch_tests {
             assert_eq!(composed.over_ceiling, None, "{budget:?}");
         }
     }
-    /// A nested `cairn.run` has nothing to park on, so an MCP call it makes
-    /// ends at the window with the same why a response gets, and is cancelled.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_that_cannot_park_ends_its_mcp_call_at_the_window_and_says_why() {
         let orch = env().await;
@@ -9040,8 +8795,6 @@ pub(crate) mod host_batch_tests {
             .unwrap();
         assert_eq!(parked, 0, "nothing was parked");
     }
-    /// Responses take the run-item ceiling; decide keeps the 120 s host-item
-    /// cap and never makes its batch suspendable.
     #[test]
     fn a_response_is_bounded_by_the_ceiling_and_decide_by_the_host_item_cap() {
         let ceiling = Duration::from_millis(u64::from(MAX_RUN_ITEM_TIMEOUT_MS));
@@ -9102,10 +8855,6 @@ pub(crate) mod host_batch_tests {
         .may_outlive_grace());
         assert!(host(mcp_item(None).1).may_outlive_grace());
     }
-    /// A call goes to the background at once when an MCP-tool or response item
-    /// asks for it, past its window when an MCP-tool item declared neither
-    /// `timeout` nor `background`, and otherwise never. One item decides it for
-    /// the whole batch, whose handle it shares.
     #[test]
     fn a_host_batch_goes_to_the_background_when_asked_or_when_an_mcp_call_declared_no_bound() {
         let host = |specs: Vec<RunSpec>| {
@@ -9193,10 +8942,6 @@ pub(crate) mod host_batch_tests {
         )
         .await
     }
-    /// Tenet 1297's main path: a batch that declared more than grace runs past
-    /// grace on its socket under a durable hold, answers with its real result,
-    /// and leaves nothing behind that could wake the turn later, even once the
-    /// boot-time wait reconciler has run.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_declared_batch_past_grace_answers_on_its_socket_and_leaves_no_wake() {
         let orch = env().await;
@@ -9251,10 +8996,6 @@ pub(crate) mod host_batch_tests {
         cairn_core::internal::runs::durable_suspend::reconcile(&orch).await;
         check(orch.clone()).await;
     }
-    /// cairn/6145 requirement 1: a park whose admission cannot get the store
-    /// cannot park, and its batch is detached rather than cancelled. The call
-    /// answers in time with the handle, nothing parks, and the batch's result
-    /// reaches the job as one notice when it settles.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_park_the_store_refuses_detaches_the_batch_and_delivers_its_result() {
         let orch = env().await;
@@ -9308,11 +9049,6 @@ pub(crate) mod host_batch_tests {
         )
         .await;
     }
-    /// cairn/6145 requirement 2: a call with no tool call of its own that a
-    /// park could resume in place (the Codex `functions.exec` carrier) never
-    /// parks, though it carries Codex's `callId`. Its batch has a durable row
-    /// from grace, the turn never yields, no wait is written, and at its work
-    /// deadline it detaches.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_codex_nested_call_never_parks_and_detaches() {
         let orch = env().await;
@@ -9358,8 +9094,6 @@ pub(crate) mod host_batch_tests {
         );
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "tests passed").await;
     }
-    /// A JavaScript cell's child host batch with an item that may run long, as
-    /// its call answers it, and the child request that carries it.
     fn inline_child_host_batch() -> (std::sync::Arc<BatchControl>, McpCallbackRequest) {
         let control = BatchControl::new(false);
         let _ = control.nested.set(NestedAnswer::InlineChild);
@@ -9375,9 +9109,6 @@ pub(crate) mod host_batch_tests {
         (control, request)
     }
 
-    /// A JavaScript cell's child batch is never parked, capped or cancelled to
-    /// answer the cell: at the cell's deadline its call answers with the
-    /// batch's handle, and the result reaches the job exactly once.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_inline_childs_batch_answers_its_handle_at_the_cells_deadline() {
         let orch = env().await;
@@ -9396,9 +9127,6 @@ pub(crate) mod host_batch_tests {
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "tests passed").await;
     }
 
-    /// When the cell drops its child's call first (a cancel, an exception),
-    /// the admitted batch, host items included, runs on and its late result
-    /// reaches the job exactly once.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dropped_inline_childs_batch_runs_on_and_reports_once() {
         let orch = env().await;
@@ -9423,9 +9151,6 @@ pub(crate) mod host_batch_tests {
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "late result").await;
     }
 
-    /// What a JavaScript cell cannot do inline is refused before anything is
-    /// admitted or armed, naming the top-level call; a wait that fits the
-    /// cell's time answers inline and arms nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_inline_child_refuses_durable_work_and_waits_inline_without_arming() {
         let orch = env().await;
@@ -9466,9 +9191,6 @@ pub(crate) mod host_batch_tests {
         );
         assert_eq!(count(&orch, "SELECT COUNT(*) FROM agent_waits").await, 0);
     }
-    /// A nested run filed without waiting answers with its handle once its
-    /// batch is prepared, even when the batch's result is ready at the same
-    /// moment; one refused before preparation answers inline.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_nested_run_filed_without_waiting_prefers_its_handle_to_a_ready_result() {
         use cairn_core::internal::runs::batches::control::{NestedAnswer, FILED_WITHOUT_WAIT};
@@ -9529,11 +9251,6 @@ pub(crate) mod host_batch_tests {
             .answered_detached
             .load(std::sync::atomic::Ordering::SeqCst));
     }
-    /// Whether a call can park rests on its backend, never on a carried id:
-    /// the native loop's call with its own id resumes in place, and a Codex
-    /// call carrying its `callId` still cannot, read from the live process or,
-    /// once that is gone, from the run's session. Either is its turn's own
-    /// call.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_carried_id_leaves_a_native_call_parkable_and_a_codex_call_not() {
         let orch = env().await;
@@ -9547,12 +9264,6 @@ pub(crate) mod host_batch_tests {
         orch.process_state.processes.lock().unwrap().remove("run-1");
         assert!(cannot_resume_in_place(&orch, &request).await);
     }
-    /// Sink #857: one turn holds two calls, a Codex nested `run` and a sibling
-    /// `waitFor` that outlives its inline budget and parks the turn. The batch
-    /// answers after the park and inside its window, so its call is still on
-    /// its socket, but the park ended the cell it came from. The answer is not
-    /// written there as delivered: the batch is detached, its output is kept on
-    /// its row, and one notice reaches the job.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_answering_after_a_sibling_parked_its_codex_turn_reaches_the_job() {
         let orch = env().await;
@@ -9574,7 +9285,6 @@ pub(crate) mod host_batch_tests {
             async move { answer_call(&orch, &request, deadlines, control, rx).await }
         });
         tokio::time::sleep(ms(100)).await;
-        // The sibling's park: its wait row and the turn's yield, in one write.
         orch.db
             .local
             .execute_script(
@@ -9621,8 +9331,6 @@ pub(crate) mod host_batch_tests {
             "the batch's result does not ride the sibling's resume"
         );
     }
-    /// Home occupancy alone is not a machine grant. Even a vacant home leaves
-    /// a committing batch parked and unheld until the fleet binds it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_committing_batch_with_a_vacant_home_waits_for_grant() {
         let orch = env().await;
@@ -9665,8 +9373,6 @@ pub(crate) mod host_batch_tests {
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "committed").await;
         drop(tenancy);
     }
-    /// A commitless batch on a cell of its own holds no branch even once a
-    /// machine has it: it reads the committed tip and keeps nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_commitless_batch_on_its_own_cell_never_holds_its_branch() {
         let control = BatchControl::new(false);
@@ -9681,9 +9387,6 @@ pub(crate) mod host_batch_tests {
             "a commitless batch in the home never holds it"
         );
     }
-    /// No phantom rows: a parked row whose batch task is gone (nothing in this
-    /// process will ever hand it to a machine) is settled lost by the sweep,
-    /// naming what it waited for, never left reading parked or running.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_parked_row_nothing_will_place_is_settled_never_placed() {
         let orch = env().await;
@@ -9710,8 +9413,6 @@ pub(crate) mod host_batch_tests {
         let evidence = evidence.unwrap();
         assert!(evidence.contains("running `batch-1`"), "{evidence}");
     }
-    /// The same carrier's batch that answers on its socket after grace settles
-    /// its row quietly: the call has the result, so no notice follows.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_codex_nested_call_answered_on_its_socket_sends_no_notice() {
         let orch = env().await;
@@ -9740,9 +9441,6 @@ pub(crate) mod host_batch_tests {
         tokio::time::sleep(ms(300)).await;
         assert_eq!(run_batch_notices(&orch).await, 0);
     }
-    /// An identical reissue while a batch runs detached is refused with its
-    /// handle, so "do not re-run it" holds; once it settles, a re-run is not
-    /// a reissue.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reissue_of_a_running_detached_batch_is_refused_with_its_handle() {
         let orch = env().await;
@@ -9773,10 +9471,6 @@ pub(crate) mod host_batch_tests {
         detached::settle_answered_inline(&orch, &orch.db.local, "req-d", "passed", "done").await;
         assert_eq!(reissue_refusal(&orch, &call_request(payload)).await, None);
     }
-    /// A committing re-run's detached row is written from the batch's own
-    /// request, which carries the expanded commands, yet keeps the identity of
-    /// the `from` call as sent: the same call reissued while the batch runs is
-    /// refused, so its work and its commit are never queued twice.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_running_rerun_refuses_its_own_reissue_by_the_call_as_sent() {
         let orch = env().await;
@@ -9803,9 +9497,6 @@ pub(crate) mod host_batch_tests {
         );
     }
 
-    /// A re-run that clears its grants with `grants: []` asks for a different
-    /// fence from one that inherits them, so neither is the other's reissue,
-    /// while for an ordinary batch the two spellings stay one call.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rerun_clearing_its_grants_is_not_the_reissue_of_one_inheriting_them() {
         let orch = env().await;
@@ -9844,9 +9535,6 @@ pub(crate) mod host_batch_tests {
     fn pin_status_payload() -> serde_json::Value {
         json!({"commands": [{"command": "bun run codex:pin status", "timeout": 90_000}]})
     }
-    /// The cairn/6349 specimen's start: a call whose transport closes before
-    /// it answers, for a batch the fleet already has. Dropping the call's
-    /// future detaches it, `running` with nothing yet settling it.
     async fn a_call_whose_transport_closed(
         orch: &Orchestrator,
     ) -> (
@@ -9904,8 +9592,6 @@ pub(crate) mod host_batch_tests {
             .await
             .unwrap()
     }
-    /// (a) The batch lived on after its call: its own result settles the row
-    /// with its own verdict.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_transport_closed_batch_settles_with_its_own_verdict_when_its_result_arrives() {
         let orch = env().await;
@@ -9916,10 +9602,6 @@ pub(crate) mod host_batch_tests {
         assert_eq!(verdict, "succeeded");
         assert!(output.contains("codex pin is current"), "{output}");
     }
-    /// (b) The specimen: admitted, the batch sits in the queue under its
-    /// project's provisioning hold; a reissue is told which request to wait
-    /// on and what holds it; and when the run ends before any machine claims
-    /// it the row settles never placed, naming the hold.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_transport_closed_batch_stopped_while_queued_settles_never_placed_naming_its_hold() {
         let orch = env().await;
@@ -9948,7 +9630,6 @@ pub(crate) mod host_batch_tests {
         );
         assert!(refusal.contains("holder-request"), "{refusal}");
 
-        // The run ends: its supervisor stops the batches it still holds.
         cairn_core::internal::project_services::authority::BatchStop::stop(&*control, &orch);
         let _ = tx.send(batch_answer(&RunFailure::Cancelled(None).text()));
         let (verdict, output) = settled_verdict_and_output(&orch, &control.request_id).await;
@@ -9960,8 +9641,6 @@ pub(crate) mod host_batch_tests {
         assert!(verdict.contains("holder-request"), "{verdict}");
         assert!(output.contains("none of its commands ran"), "{output}");
     }
-    /// A batch stopped while still parked (before the fleet had it) settles
-    /// never placed with the stage's own wait.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_stopped_before_admission_settles_never_placed_with_its_stage_wait() {
         let orch = env().await;
@@ -9975,8 +9654,6 @@ pub(crate) mod host_batch_tests {
         assert!(verdict.starts_with("it was never placed"), "{verdict}");
         assert!(verdict.contains("running `batch-1`"), "{verdict}");
     }
-    /// The control: a batch a machine had claimed may have run, so stopping
-    /// it settles as cancelled, never as never placed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_transport_closed_batch_a_machine_claimed_settles_cancelled() {
         let orch = env().await;
@@ -9997,8 +9674,6 @@ pub(crate) mod host_batch_tests {
         let (verdict, _) = settled_verdict_and_output(&orch, &control.request_id).await;
         assert_eq!(verdict, "it was cancelled");
     }
-    /// A one-item committing batch of job-1's, resolved as the run tool
-    /// resolves it before placement.
     async fn real_placement_batch(orch: &Orchestrator) -> (RunBatchSettlement, ResolvedRunBatch) {
         let snapshot = json!({
             "recipe": {"id":"recipe", "name":"Recipe", "trigger":"manual", "nodes":[], "edges":[]},
@@ -10044,8 +9719,6 @@ pub(crate) mod host_batch_tests {
         };
         (settlement, batch)
     }
-    /// Start at routing rather than synthesizing a cancellation outcome: the
-    /// real attempt loop must return before the routed settlement can answer.
     async fn park_real_placement(
         orch: &Orchestrator,
         control: &Arc<BatchControl>,
@@ -10091,11 +9764,8 @@ pub(crate) mod host_batch_tests {
         control: &Arc<BatchControl>,
         task: tokio::task::JoinHandle<()>,
     ) {
-        // The settle includes the parked call's resolution, which first waits
-        // out the park's fixed handoff grace and then resumes the job: about
-        // 0.3 s on an idle host, and an order of magnitude more under a full
-        // suite. The bound is the one an operator's cancel gets, so `settled`
-        // here asserts the product's contract rather than a test-local guess.
+        // WHY: the parked call's resolution waits out `SUSPEND_HANDOFF_GRACE`, so the cancel
+        // needs the operator's own `CANCEL_SETTLE_WAIT`.
         let report = cancel::cancel_batch(
             orch,
             &orch.db.local,
@@ -10290,16 +9960,10 @@ pub(crate) mod host_batch_tests {
         }
         assert!(orch.fleet.snapshot().queued_requests.is_empty());
     }
-    /// The cairn/8397 specimen: a batch queued under its job's residency
-    /// reaches the machine after that residency was re-established, and the
-    /// machine refuses the old fence. The batch is presented again under the
-    /// current residency's fence instead of settling.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_whose_home_machine_is_gone_runs_on_a_machine_with_room_without_rejoining() {
         use cairn_common::executor_protocol::{CellUnavailableReason, ExecutorMessage};
         let orch = env().await;
-        // The job's home is routed to exec-a, which is not connected; exec-b
-        // is attached and announces room.
         route_job_home_on(&orch, "exec-a").await;
         let mut frames = orch.fleet.attach_reported_machine_for_test("exec-b", &[]);
         let control = BatchControl::new(false);
@@ -10386,7 +10050,6 @@ pub(crate) mod host_batch_tests {
                 && note.contains("exec-a is not connected"),
             "{note}"
         );
-        // The route was left as it was, for the next batch.
         assert_eq!(
             orch.fleet
                 .residency_route_executor(&cairn_common::executor_protocol::ResidencyHolder::Job {
@@ -10397,8 +10060,6 @@ pub(crate) mod host_batch_tests {
         );
     }
 
-    /// Route job-1's home to `executor_id`, holding the repository the job's
-    /// own acquisition asks for, as a home acquired there earlier would.
     async fn route_job_home_on(orch: &Orchestrator, executor_id: &str) {
         let request = cairn_core::internal::fleet::residency::job_residency_request(
             &orch.db.local,
@@ -10413,9 +10074,6 @@ pub(crate) mod host_batch_tests {
             .route_job_home_for_test(executor_id, "job-1", request.repository);
     }
 
-    /// The home's machine is gone and no other machine exists yet, so the
-    /// batch waits on its home's acquisition. A machine that attaches with
-    /// room meanwhile ends that wait: the batch runs there, detached.
     #[tokio::test]
     async fn a_batch_waiting_on_a_gone_home_moves_to_a_machine_that_attaches() {
         use cairn_common::executor_protocol::{CellUnavailableReason, ExecutorMessage};
@@ -10453,7 +10111,6 @@ pub(crate) mod host_batch_tests {
                 place_and_run_batch(&orch, placement, batch, control).await
             })
         };
-        // Waiting on exec-a when exec-b appears.
         tokio::time::sleep(ms(3_000)).await;
         let waiting = control.unplaced();
         let mut frames = orch.fleet.attach_joining_machine_for_test("exec-b");
@@ -10504,9 +10161,6 @@ pub(crate) mod host_batch_tests {
         assert_eq!(residence, BatchResidence::Detached);
     }
 
-    /// The home's machine is gone and the only other machine is full: the
-    /// batch waits on a real placement, and when its home returns first it
-    /// rejoins the home under its fence rather than running there detached.
     #[tokio::test]
     async fn a_batch_waiting_away_from_a_gone_home_rejoins_it_when_it_returns_first() {
         use cairn_common::executor_protocol::{
@@ -10516,7 +10170,6 @@ pub(crate) mod host_batch_tests {
         route_job_home_on(&orch, "exec-a").await;
         let mut full = orch.fleet.attach_reported_machine_for_test("exec-b", &[]);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        // exec-b is eligible but has no room: it declines every offer.
         let declining = {
             let orch = orch.clone();
             let seen = seen.clone();
@@ -10579,7 +10232,6 @@ pub(crate) mod host_batch_tests {
             })
         };
         tokio::time::sleep(ms(1_500)).await;
-        // The home returns, with room.
         let mut frames = orch.fleet.attach_joining_machine_for_test("exec-a");
         let mut repository = None;
         let machine = async {
@@ -10704,7 +10356,6 @@ pub(crate) mod host_batch_tests {
             base_commit: "base".into(),
         });
         placement.template.request_id = control.request_id.clone();
-        // The scripted machine serves project `p`, and the batch names it.
         placement.template.project_id = "p".into();
         placement.template.repository = RepositoryLocator::ColocatedPath {
             project_id: "p".into(),
@@ -10714,8 +10365,8 @@ pub(crate) mod host_batch_tests {
         placement.template.executor = Some(named("exec-a"));
         placement.template.wait_horizon_unix_ms = u64::MAX;
         let (settlement, batch) = real_placement_batch(&orch).await;
-        // What `run_routed_batch` installs before placement, so the grant has
-        // a settlement to bind.
+        // WHY: mirrors what `run_routed_batch` installs before placement, so the grant has a
+        // settlement to bind.
         control.set_facts(BatchFacts {
             store_lock: settlement.store_lock.clone(),
             host: false,
@@ -10753,8 +10404,6 @@ pub(crate) mod host_batch_tests {
                         operation,
                         ..
                     } => {
-                        // The home holds whatever repository its acquisition
-                        // named, as a machine's would.
                         if let ResidencyOperation::Acquire { request } = operation {
                             repository = Some(request.repository);
                         }
@@ -10784,7 +10433,6 @@ pub(crate) mod host_batch_tests {
                                 .map(|fence| fence.incarnation_id),
                         );
                         let outcome = if granted.len() == 1 {
-                            // Re-established while the batch waited.
                             incarnation = "incarnation-2";
                             CellOutcome::Unavailable {
                                 reason: CellUnavailableReason::ResidencySuperseded,
@@ -10894,10 +10542,6 @@ pub(crate) mod host_batch_tests {
             );
         }
     }
-    /// A cancel that arrives once the runner's object server has seen the
-    /// batch's result upload is recorded, not sent: the machine is not told to
-    /// stop, nothing durable is invented for a parked call, and the call
-    /// resumes once with the batch's own result.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancel_after_the_upload_was_observed_leaves_the_result_to_settle() {
         let orch = env().await;
@@ -10939,9 +10583,6 @@ pub(crate) mod host_batch_tests {
             "the result is delivered once"
         );
     }
-    /// Every item reporting finished names the publishing phase before any
-    /// upload is seen, an upload then adds its size from the same start, and
-    /// a cancel in that phase is recorded rather than sent.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_last_finished_item_names_the_publishing_phase() {
         let orch = env().await;
@@ -11009,10 +10650,6 @@ pub(crate) mod host_batch_tests {
         assert_eq!(report, cancel::CancelReport::AlreadySettling);
         assert!(!control.stop_placement.is_stopped());
     }
-    /// A retried attempt runs its commands again: the lost attempt's finished
-    /// items and upload do not make the retry's commands uncancellable, a late
-    /// report from the lost attempt does not promote it, and a cancel that was
-    /// left to the lost attempt's publication cancels the retry.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lost_attempts_upload_leaves_its_retry_cancellable() {
         let orch = env().await;
@@ -11026,7 +10663,6 @@ pub(crate) mod host_batch_tests {
         orch.fleet
             .observe_result_upload(&control.request_id, "attempt-1", Some(1_000_000));
         assert!(control.commands_ended());
-        // Its wait ends without an answer: the attempt is lost.
         orch.fleet
             .retire_attempt_publication(&control.request_id, "attempt-1");
 
@@ -11065,10 +10701,6 @@ pub(crate) mod host_batch_tests {
         );
         assert_eq!(control.late_cancel_note(), None);
     }
-    /// The mixed fleet: a cancel reaches a machine before its upload is seen,
-    /// and a machine without the publication fence still uploads and then
-    /// answers Cancelled. The upload names the phase while it runs; the verdict
-    /// comes from the Cancelled result and names the cancel, never a 403.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_upload_seen_after_a_cancel_names_the_phase_and_the_cancelled_result_names_the_cancel(
     ) {
@@ -11110,9 +10742,6 @@ pub(crate) mod host_batch_tests {
         .unwrap();
         assert!(text.contains("cancelled by operator at "), "{text}");
     }
-    /// 4741's case: a batch still queued for admission, cancelled by the
-    /// operator, settles as never placed with nothing run, naming the
-    /// canceller, and the session and job are untouched.
     #[tokio::test(flavor = "multi_thread")]
     async fn cancelling_a_queued_batch_says_nothing_ran_and_who_cancelled_it() {
         let orch = env().await;
@@ -11152,9 +10781,6 @@ pub(crate) mod host_batch_tests {
             1
         );
     }
-    /// Comment 2's case: the batch's call is gone (it ran on detached). The
-    /// cancel settles its row as cancelled and queues one notice for the job;
-    /// it resolves no wait and mints no turn, so a live turn is undisturbed.
     #[tokio::test(flavor = "multi_thread")]
     async fn cancelling_a_detached_batch_queues_its_notice_and_wakes_no_turn() {
         let orch = env().await;
@@ -11193,11 +10819,6 @@ pub(crate) mod host_batch_tests {
             "the live turn is not interrupted"
         );
     }
-    /// A batch an earlier runner placed has no task here, only the fleet's
-    /// request (what cairn/6612 makes common across an orderly restart). The
-    /// cancel still reaches it, through the same `Cancel`, and its machine's
-    /// report settles it. One with no task, no fleet binding and no durable
-    /// record is refused as not live.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_held_only_by_the_fleet_is_cancelled_through_its_request() {
         let orch = env().await;
@@ -11222,10 +10843,6 @@ pub(crate) mod host_batch_tests {
             cancel::CancelReport::NotLive
         );
     }
-    /// Abandonment retains the identity of work still running, so a reissue is
-    /// refused. Compact cancels that work, but until its cancellation lands the
-    /// batch still runs in the residence, so the refusal holds there too and
-    /// ends with the batch's settlement.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reissue_after_abandonment_is_refused_until_the_batch_settles() {
         for compact in [false, true] {
@@ -11240,8 +10857,6 @@ pub(crate) mod host_batch_tests {
                 "identity": batch_identity(&payload).unwrap().to_string(),
             })
             .to_string();
-            // A reconstructed call has a new run: provider call IDs are unique
-            // within a run even after its previous wait becomes terminal.
             orch.db
                 .local
                 .execute(
@@ -11275,8 +10890,6 @@ pub(crate) mod host_batch_tests {
                 .await
                 .unwrap();
             } else {
-                // The same provider call held on a later turn is direct
-                // evidence of supersession, even if its batch is still live.
                 let next = durable_suspend::Record {
                     id: "wait-next".into(),
                     job_id: "job-1".into(),
@@ -11334,8 +10947,6 @@ pub(crate) mod host_batch_tests {
             );
         }
     }
-    /// The only cancel left: a batch that can neither park nor be recorded as
-    /// detached (it belongs to no run) is cancelled before it publishes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_that_cannot_be_recorded_is_still_cancelled_unpublished() {
         let orch = env().await;
@@ -11361,7 +10972,6 @@ pub(crate) mod host_batch_tests {
             )
             .await
             .unwrap();
-        // The batch never answers: it is still running when the call gives up.
         let (_tx, rx) = tokio::sync::oneshot::channel();
 
         let started = Instant::now();
@@ -11389,8 +10999,6 @@ pub(crate) mod host_batch_tests {
             "nothing was parked"
         );
     }
-    /// The answer a batch's task hands its call when this runner's stop ends
-    /// the batch's wait on its machine.
     fn runner_stopped_answer() -> BatchAnswer {
         let stopped = CellOutcome::Unavailable {
             reason: cairn_common::executor_protocol::CellUnavailableReason::RunnerStopping {
@@ -11403,7 +11011,6 @@ pub(crate) mod host_batch_tests {
         BatchAnswer::from_envelope(failure.envelope())
     }
 
-    /// A wait's state and its resolution text.
     async fn wait_by_id(db: &cairn_core_base::storage::LocalDb, wait_id: &str) -> (String, String) {
         let column = |sql: &'static str| async move {
             db.query_opt_text(sql, (wait_id.to_string(),))
@@ -11417,10 +11024,6 @@ pub(crate) mod host_batch_tests {
         )
     }
 
-    /// The next runner over `db` boots (reconciliation, then adoption), its
-    /// machine attaches listing `request_id` as still held and resends the
-    /// result twice. The wait `wait_id` resolves once with the real output,
-    /// both resends are acknowledged, and the turn resumes once.
     async fn next_runner_resumes_once(
         db: Arc<cairn_core_base::storage::LocalDb>,
         request_id: &str,
@@ -11511,10 +11114,6 @@ pub(crate) mod host_batch_tests {
         );
     }
 
-    /// cairn/9392: a call held on its socket under its durable record when
-    /// this runner stops. The stop keeps its remote batch running, the call
-    /// answers with the suspension marker and leaves its row pending, and the
-    /// next runner resumes the turn once with the machine's real result.
     #[tokio::test]
     async fn an_orderly_stop_leaves_a_held_remote_batch_for_the_next_runner_to_resume_once() {
         let orch = env().await;
@@ -11567,9 +11166,6 @@ pub(crate) mod host_batch_tests {
         next_runner_resumes_once(db, "held-stopped", &record.id).await;
     }
 
-    /// cairn/9392: a parked call when this runner stops. Its resolver writes
-    /// nothing for the stop's answer, so the row stays pending and the next
-    /// runner resumes the turn once with the machine's real result.
     #[tokio::test]
     async fn an_orderly_stop_leaves_a_parked_remote_batch_for_the_next_runner_to_resume_once() {
         let orch = env().await;
@@ -11607,10 +11203,6 @@ pub(crate) mod host_batch_tests {
         next_runner_resumes_once(db, "parked-stopped", &record.id).await;
     }
 
-    /// A hold taken for a row whose write never reported back (its future
-    /// was dropped, possibly after the row committed) is kept, so a stop
-    /// still leaves the batch running rather than cancelling work a
-    /// committed row may claim.
     #[tokio::test]
     async fn a_hold_whose_write_outcome_is_unknown_keeps_the_batch_through_a_stop() {
         let orch = env().await;
@@ -11666,10 +11258,6 @@ pub(crate) mod host_batch_tests {
             );
         }
     }
-    /// A client that states no answer bound is an older one whose socket was
-    /// sized for grace, so even a batch that declared ten minutes parks at
-    /// grace. Stating the bound the declared need implies is what lets the
-    /// same batch hold past grace.
     #[test]
     fn an_unstated_bound_parks_a_declared_batch_at_grace() {
         let arrival = tokio::time::Instant::now();
@@ -11685,9 +11273,6 @@ pub(crate) mod host_batch_tests {
         assert!(deadlines.holds_past_grace());
         assert!(deadlines.work - arrival >= Duration::from_secs(600));
 
-        // The SDK states that it listens as long as the host takes. That
-        // never holds a call past what its batch declared; it moves only the
-        // answer deadline, which a call that cannot park waits until.
         let mut sdk = call_request(json!({"commands": [{"command": "bun test"}]}));
         sdk.tool_use_id = None;
         sdk.answer_bound_ms = Some(u64::MAX);
@@ -11702,10 +11287,6 @@ pub(crate) mod host_batch_tests {
         let deadlines = CallDeadlines::for_request(arrival, &sdk);
         assert_eq!(deadlines.work - arrival, Duration::from_secs(600));
     }
-    /// An SDK call has no tool call of its own to park on. Its sender states
-    /// that it can wait, so an undeclared batch that outlives grace is waited
-    /// for and answers with its result, rather than being cancelled when the
-    /// call fails to park.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_that_cannot_park_waits_for_its_batch_while_its_sender_listens() {
         let orch = env().await;
@@ -11738,10 +11319,6 @@ pub(crate) mod host_batch_tests {
             "there was nothing to park on"
         );
     }
-    /// Arming a hold waits on the project store lock, which the issue's
-    /// specimens show held for minutes. A batch that answers meanwhile answers
-    /// at once, and the arming it overtook writes nothing, even once the lock
-    /// frees.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_that_answers_while_its_hold_waits_on_the_store_answers_at_once() {
         let orch = env().await;
@@ -11787,9 +11364,6 @@ pub(crate) mod host_batch_tests {
             "the overtaken arming wrote no row"
         );
     }
-    /// A reissue of a batch still held for its turn (its answer was lost on
-    /// the way back) is refused before anything is placed; a different batch,
-    /// or the same batch once the first has answered, is not.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_reissued_while_its_twin_is_held_is_refused() {
         let orch = env().await;
@@ -11843,9 +11417,6 @@ pub(crate) mod host_batch_tests {
             "a sequential re-run after an answered call is not a reissue"
         );
     }
-    /// The transport dropping a held call converts its hold to a park in
-    /// place, and the batch's result then reaches the resumed turn exactly
-    /// once: one tool result and one successor turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dropped_held_call_parks_and_delivers_its_result_exactly_once() {
         let orch = env().await;
@@ -11897,9 +11468,7 @@ pub(crate) mod host_batch_tests {
         })
         .await
         .expect("the parked call resumes with the batch's result");
-        // The resolver stores the result before it builds the successor turn,
-        // so the turn's arrival is awaited; the window after it is only for a
-        // duplicate of either to show up.
+        // WHY: the resolver stores the result before it builds the successor turn.
         eventually(Duration::from_secs(10), || async {
             (successor_turns(&orch).await == 1).then_some(())
         })
@@ -11910,8 +11479,6 @@ pub(crate) mod host_batch_tests {
         assert_eq!(successor_turns(&orch).await, 1);
     }
 
-    /// The message `durable_suspend::testing::seed_direct` stores, as the
-    /// lookup names it.
     fn escalation() -> cairn_core::messages::delivery::MessageRef {
         cairn_core::messages::delivery::MessageRef {
             from: "cairn://p/prj/1/1/coordinator".into(),
@@ -11919,8 +11486,6 @@ pub(crate) mod host_batch_tests {
         }
     }
 
-    /// The turn's transcript records its open `run` call `tool-1`, as a nudge
-    /// reads a turn in a tool call.
     async fn seed_open_run_call(orch: &Orchestrator) {
         orch.db
             .local
@@ -11935,10 +11500,6 @@ pub(crate) mod host_batch_tests {
             .unwrap();
     }
 
-    /// A declared-timeout call held past grace on its socket, with a direct
-    /// message sent to its job at `steer`, the urgency agents send at by
-    /// default: the nudge's outcome, the call's answer, how long it took to
-    /// come, and the held row's id.
     async fn escalate_to_a_held_call(
         orch: &Orchestrator,
         control: &std::sync::Arc<BatchControl>,
@@ -11979,10 +11540,6 @@ pub(crate) mod host_batch_tests {
         (outcome, envelope_text(&text), escalated.elapsed(), held)
     }
 
-    /// A `run` call open when its turn ends, ended through the real completion
-    /// entry once `ready` says the call is where the test wants it: the call's
-    /// answer, and every `tool_result` the transcript then holds as
-    /// `(raw.reason, text)`, read the moment the turn is released.
     async fn end_the_turn_of_an_open_call(
         orch: &Orchestrator,
         control: &std::sync::Arc<BatchControl>,
@@ -12013,7 +11570,6 @@ pub(crate) mod host_batch_tests {
             })
             .await
             .expect("the call is open");
-            // Past grace, where a capped host batch waits out its window.
             tokio::time::sleep(ms(400)).await;
         }
         let completed = tokio::task::spawn_blocking({
@@ -12044,10 +11600,6 @@ pub(crate) mod host_batch_tests {
         (envelope_text(&text), answers)
     }
 
-    /// A `run` call held on its socket when its turn ends cleanly detaches:
-    /// before the turn is released its call is answered `turn_ended` with the
-    /// batch's handle, the batch is not cancelled, and its result reaches the
-    /// job as exactly one notice.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_end_detaches_a_held_run_call_and_its_batch_reports_once() {
         let orch = env().await;
@@ -12070,10 +11622,6 @@ pub(crate) mod host_batch_tests {
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "the build finished").await;
     }
 
-    /// A host batch of only items capped at the window keeps its call for a
-    /// message, but the end of its turn leaves no tool boundary for that
-    /// answer to reach: it detaches too, and its result reaches the job as
-    /// exactly one notice.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_end_detaches_a_capped_host_batch_and_it_reports_once() {
         let orch = env().await;
@@ -12095,9 +11643,6 @@ pub(crate) mod host_batch_tests {
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "labelled").await;
     }
 
-    /// A call whose handler is gone from both live registries, which the
-    /// provider never answered (a read here), is found from the turn's own
-    /// transcript and answered `turn_ended` before the turn is released.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_end_answers_a_call_only_its_transcript_still_shows_open() {
         let orch = env().await;
@@ -12145,12 +11690,6 @@ pub(crate) mod host_batch_tests {
         );
     }
 
-    /// Bug sink #865: an escalated message to a turn whose `run` call declared
-    /// a timeout. The call is held open on its socket rather than parked, so
-    /// only answering it early lets the turn reach the tool boundary that
-    /// carries the message. It answers with the batch's handle, its held row
-    /// settles as answered so nothing resumes the turn for it, the batch is
-    /// not cancelled, and its result reaches the job as exactly one notice.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_escalation_answers_a_held_run_call_early_and_its_batch_reports_once() {
         let orch = env().await;
@@ -12212,10 +11751,6 @@ pub(crate) mod host_batch_tests {
         assert_eq!(tool_results_for_the_call(&orch).await, 0);
     }
 
-    /// The same with a `commit_msg`: answering the call early hands the
-    /// branch hold from the held row to the batch's detached row, which keeps
-    /// it until the batch settles, and the commit the batch reports is the
-    /// one its row and notice record.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_escalation_keeps_a_committing_batchs_branch_hold_until_it_settles() {
         let orch = env().await;
@@ -12270,8 +11805,6 @@ pub(crate) mod host_batch_tests {
         assert_eq!(holder().await, None, "settling released the hold");
     }
 
-    /// `run-1` as a Claude CLI session: its `run` calls reach Cairn with no
-    /// tool use id, and only its transcript says which call is the turn's own.
     fn as_claude_session(orch: &Orchestrator) {
         let mut handle = cairn_core::internal::agent_process::process::RunHandle::new(
             Arc::new(std::sync::Mutex::new(None)),
@@ -12288,7 +11821,6 @@ pub(crate) mod host_batch_tests {
             .register("run-1".to_string(), handle);
     }
 
-    /// A call as a Claude CLI session sends it, held past grace on its socket.
     fn spawn_claude_call(
         orch: &Orchestrator,
         control: &std::sync::Arc<BatchControl>,
@@ -12311,12 +11843,6 @@ pub(crate) mod host_batch_tests {
         })
     }
 
-    /// The specimen of cairn/8426: a Claude session's `run` call whose batch
-    /// is still waiting for a machine, bound for the colocated executor or a
-    /// remote one. An escalated message answers the call with the batch's
-    /// handle at once; the batch is not cancelled and keeps its place in the
-    /// queue, its row reads parked until its placement admits it, and once it
-    /// runs and settles its result reaches the job as one notice.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_escalation_answers_a_claude_call_whose_batch_is_still_queued() {
         use cairn_core::messages::delivery::{nudge_job_for_urgency, NudgeOutcome};
@@ -12429,7 +11955,6 @@ pub(crate) mod host_batch_tests {
                 tx.send(BatchAnswer::from_envelope(envelope)).ok().unwrap();
             }
         });
-        // Withhold the executor claim until the callback has answered.
         let entry_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let ExecutorMessage::Offer { entry_id, .. } = frames.recv().await.unwrap() {
@@ -12593,8 +12118,6 @@ pub(crate) mod host_batch_tests {
             control.set_interrupter(interrupter);
             let record_guard = control.record_gate.lock().await;
             control.prepared_for_steering.notify_one();
-            // Poll registration with both signals possible before the answer
-            // owner takes either. There is only one receiver to detach.
             tokio::select! {
                 biased;
                 reply = &mut call => panic!("the first registration poll cannot answer: {reply}"),
@@ -12657,8 +12180,6 @@ pub(crate) mod host_batch_tests {
         eventually(Duration::from_secs(5), || held_row(&orch))
             .await
             .expect("the batch remains held on the socket after registration");
-        // A wake at this urgency with no steered message behind it must not
-        // be mistaken for steering, even with other pending rows.
         nudge_job_for_urgency(&orch, "job-1", Delivery::Steer).unwrap();
         assert!(control.steered_by().is_none());
         assert!(!call.is_finished());
@@ -12712,9 +12233,6 @@ pub(crate) mod host_batch_tests {
         assert_eq!(run_batch_notices(&orch).await, 0);
     }
 
-    /// A `cairn.run` from @cairn/sdk nested in a shell item is not a call its
-    /// turn issued: nothing in the transcript records it, so an escalation
-    /// leaves it to its script and answers nothing early.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_escalation_leaves_a_nested_sdk_call_to_its_script() {
         let orch = env().await;
@@ -12724,7 +12242,7 @@ pub(crate) mod host_batch_tests {
         let (_tx, rx) = tokio::sync::oneshot::channel();
         let call = spawn_claude_call(&orch, &control, rx);
         eventually(Duration::from_secs(3), || held_row(&orch)).await;
-        // The transcript read retries for a second before it settles on none.
+        // WHY: the transcript claim retries for about a second, so the sleep outlasts it.
         tokio::time::sleep(Duration::from_millis(1_500)).await;
 
         assert!({
@@ -12735,11 +12253,6 @@ pub(crate) mod host_batch_tests {
         call.abort();
     }
 
-    /// A turn that already parked on a batch still waiting for a machine:
-    /// the escalation resumes it, the call's result says the batch has not
-    /// started and keeps its place, the batch's new row reads parked until
-    /// its own placement admits it, and its settlement reaches the job as a
-    /// notice.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_escalation_steers_a_turn_parked_on_a_queued_batch() {
         use cairn_core::internal::runs::durable_suspend::{
@@ -12838,10 +12351,6 @@ pub(crate) mod host_batch_tests {
         assert_eq!(run_batch_notices(&orch).await, 1);
     }
 
-    /// A host batch with an item allowed past the window (an MCP-tool call)
-    /// is set aside like a routed one: its call answers with the handle, its
-    /// items are never interrupted (the call has answered, so dropping it
-    /// does not abandon them), and its result reaches the job as one notice.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_steered_message_answers_a_host_batchs_call_early_and_it_reports_once() {
         let orch = env().await;
@@ -12877,9 +12386,6 @@ pub(crate) mod host_batch_tests {
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "the review finished").await;
     }
 
-    /// A host batch of only items capped at the window (decide, embed, REPL)
-    /// keeps its call, and the sender is told which call holds the message,
-    /// why, and for how long.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_steered_message_keeps_a_capped_host_batchs_call_and_says_why() {
         let orch = env().await;
@@ -12916,9 +12422,6 @@ pub(crate) mod host_batch_tests {
         );
     }
 
-    /// An inline wait in the registry ends for a steered message: a `waitFor`
-    /// is reported by its label and a task wait by its tasks' addresses, and
-    /// one that has closed is not reached.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_steered_message_ends_the_inline_waits_open_in_its_run() {
         let orch = env().await;
@@ -12946,8 +12449,6 @@ pub(crate) mod host_batch_tests {
             },
         );
 
-        // A notice cuts short only a duration: a terminal wait and a task
-        // wait of the same turn keep waiting.
         let (timer, terminal, task) = (
             orch.steerable_calls().open_wait(
                 "run-3",
