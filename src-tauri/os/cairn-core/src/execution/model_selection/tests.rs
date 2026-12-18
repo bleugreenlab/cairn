@@ -4,7 +4,6 @@ use cairn_config::allotment::{parse_allotment, parse_model_ref, ExpandedAllotmen
 use cairn_models::supply::SupplyInputs;
 use cairn_models::types::catalog::{ServedVerb, VerbKind, Wire};
 use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
-/// A requirement that sets an effort on top of [`TopOfAllotment`]'s choice.
 struct TopAtEffort(f64);
 impl RequirementResolver for TopAtEffort {
     fn requirement(&self, allotment: &ExpandedAllotment) -> Requirement {
@@ -14,9 +13,6 @@ impl RequirementResolver for TopAtEffort {
         }
     }
 }
-/// Effort is the requirement's alone: set, it is placed on the chosen
-/// model's scale; unset, the launch runs at the provider's default and the
-/// provenance says so.
 #[test]
 fn effort_comes_from_the_requirement_else_the_providers_default() {
     let catalog = catalog();
@@ -43,7 +39,6 @@ fn effort_comes_from_the_requirement_else_the_providers_default() {
         )
         .unwrap()
     };
-    // 0.5 on sol's five-level scale lands on the third level.
     let placed = select_with(&TopAtEffort(0.5));
     assert_eq!(placed.extras.reasoning_effort.as_deref(), Some("high"));
 
@@ -65,10 +60,7 @@ fn the_top_of_the_allotment_runs_and_supply_orders_the_band() {
     )
     .unwrap();
     assert_eq!(record.band.as_deref(), Some("lg"));
-    // Codex's expiring week beats Claude's headroom, despite Claude leading
-    // the provider order.
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
-    // Without usage, both are unpriced metered and provider order decides.
     let flat = run(
         &["sm", "md", "lg"],
         &ResolvedConstraints::default(),
@@ -80,8 +72,6 @@ fn the_top_of_the_allotment_runs_and_supply_orders_the_band() {
     assert_eq!(small.band.as_deref(), Some("md"));
     assert_eq!(chosen(&small), "claude/sonnet");
 }
-/// Two models in one band at equal cost: provider order decides, then the
-/// model id. Nothing else about a model ranks it inside its band.
 #[test]
 fn equal_cost_in_one_band_orders_by_provider_then_model_id() {
     let catalog = catalog();
@@ -145,9 +135,6 @@ fn a_model_in_no_band_sits_at_the_top() {
     );
     assert_eq!(chosen(&record), "claude/fable");
 }
-/// A named model in no band takes the band the shipped benchmarks suggest
-/// from the bands' own members, instead of counting as the top; a band the
-/// operator set is never replaced.
 #[test]
 fn a_named_model_in_no_band_takes_its_suggested_band() {
     let mut catalog = catalog();
@@ -198,8 +185,6 @@ fn a_named_model_in_no_band_takes_its_suggested_band() {
             .unwrap()
     };
 
-    // No band has a benchmarked member: nothing is suggested, and the named
-    // model counts as the top, as a model in no band always has.
     let mut models = models();
     let record = select_in(&models);
     assert_eq!(
@@ -207,14 +192,10 @@ fn a_named_model_in_no_band_takes_its_suggested_band() {
         (None, None)
     );
 
-    // Benchmarked members calibrate: lg's threshold is gpt-5.5's solve rate,
-    // md's is opus 4.5's.
     models.ladder.push(rung("openrouter/openai/gpt-5.5", "lg"));
     models
         .ladder
         .push(rung("openrouter/anthropic/claude-opus-4.5", "md"));
-    // Below lg's threshold it is md: either md's threshold is met, or md is
-    // the lowest band with one.
     let expected = if opus_46 >= gpt_55 { "lg" } else { "md" };
     let record = select_in(&models);
     assert_eq!(record.band.as_deref(), Some(expected));
@@ -233,7 +214,6 @@ fn a_named_model_in_no_band_takes_its_suggested_band() {
         record.provenance
     );
 
-    // A band the operator set stands, whatever the benchmarks say.
     models
         .ladder
         .push(rung("openrouter/anthropic/claude-opus-4.6", "sm"));
@@ -259,7 +239,6 @@ fn a_named_model_is_never_substituted() {
     let alone = run(&["claude/opus"], &ResolvedConstraints::default(), &windows).unwrap();
     assert_eq!(chosen(&alone), "claude/opus");
 }
-/// Every provider spent, each resetting at its own hour: Codex soonest.
 fn exhausted(key: &str) -> Option<(Vec<ProviderUsageWindow>, i64)> {
     let hours = match key {
         "codex" => 14,
@@ -342,18 +321,13 @@ fn a_reviewer_takes_its_builders_band_from_another_maker() {
 }
 #[test]
 fn the_band_relaxes_up_then_down_but_never_the_maker() {
-    // md's other-maker model is glm; drop it from the allotment by naming only
-    // Anthropic's md model and lg: the reviewer must go up to lg.
     let up = reviewing(builder("claude/sonnet", Some("md"), Some("anthropic")));
     let record = run(&["claude/sonnet", "claude/haiku", "lg"], &up, &no_windows).unwrap();
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
-    // A builder at lg whose band holds only Anthropic here: down to md's glm.
     let down = reviewing(builder("claude/opus", Some("lg"), Some("anthropic")));
     let record = run(&["md", "claude/opus"], &down, &no_windows).unwrap();
     assert_eq!(chosen(&record), "opencode-go/glm-5.3");
 }
-/// With no other maker in any band, the maker rule gives way: the node
-/// selects as if it were absent, keeping the band rules, and says so.
 #[test]
 fn no_other_maker_or_an_unknown_maker_selects_as_if_unconstrained() {
     let anthropic = reviewing(builder("claude/opus", Some("lg"), Some("anthropic")));
@@ -361,7 +335,6 @@ fn no_other_maker_or_an_unknown_maker_selects_as_if_unconstrained() {
     assert_eq!(chosen(&record), "claude/opus");
     assert_eq!(record.band.as_deref(), Some("lg"));
 
-    // The band rule still holds: the builder's md, not the allotment's top.
     let md = reviewing(builder("claude/sonnet", Some("md"), Some("anthropic")));
     let record = run(&["claude/sonnet", "claude/opus"], &md, &no_windows).unwrap();
     assert_eq!(chosen(&record), "claude/sonnet");
@@ -378,8 +351,6 @@ fn the_record_round_trips_through_json() {
     let back: SelectionRecord = serde_json::from_str(&json).unwrap();
     assert_eq!(back, record);
 }
-/// A record stored before bands became sets carries a requirement
-/// `capability` and candidate `level`s; it still reads, without them.
 #[test]
 fn a_record_stored_with_levels_still_reads() {
     let stored = r#"{
@@ -511,7 +482,6 @@ fn every_candidate_ruled_out_refuses_naming_the_requirement_and_each_candidate()
     }
 }
 
-/// The workspace's own readiness rule, over these managed CLIs.
 struct CliOnDisk(cairn_models::managed::ManagedTools);
 
 impl LaunchRequirements for CliOnDisk {
@@ -523,10 +493,6 @@ impl LaunchRequirements for CliOnDisk {
     }
 }
 
-/// A provider whose CLI has no release on disk is set aside with why, and
-/// another provider is selected; a release behind the pin still launches
-/// until the follow loop swaps it. With nothing installed, the refusal names
-/// the missing CLI. Nothing here installs.
 #[test]
 fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
     use cairn_models::managed::{agy::AGY, claude::CLAUDE, codex::CODEX, testing};
@@ -534,7 +500,6 @@ fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
     let nothing = |spec| Arc::new(ManagedTool::for_host(spec));
-    // Codex is on disk at its embedded pin while a newer pin is current.
     let older_codex = testing::installed_release(&CODEX, dir.path(), "echo 'codex-cli 0.0.1'")
         .with_embedded_pin(testing::pin_for(&CODEX, "999.0.0", b"newer"));
     assert!(older_codex.installed().is_some());
@@ -543,7 +508,6 @@ fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
         codex: Arc::new(older_codex),
         agy: nothing(&AGY),
     };
-    // Claude and Codex serve sessions over their CLIs' wires, as they do.
     let mut catalog = catalog();
     for provider in &mut catalog.providers {
         let wire = match provider.descriptor.key.as_ref() {
@@ -606,10 +570,6 @@ fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
     assert!(refused.contains("Codex is not installed"), "{refused}");
 }
 
-/// An added Claude with no account Cairn holds is set aside in its band, so a
-/// ready Ollama beside it selects; alone, Claude refuses naming the missing
-/// sign-in. The first-run wizard relies on exactly this: it offers a model
-/// for threads whenever the preview refuses, rather than guessing readiness.
 #[test]
 fn a_signed_out_claude_gives_way_to_ollama_in_its_band_and_alone_refuses() {
     let store = cairn_models::accounts::CredentialStore {

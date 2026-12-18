@@ -1,6 +1,3 @@
-//! Placement proposes permutations of existing owner-local positions; the run
-//! queue remains the only membership and admission authority.
-
 pub mod projection;
 
 pub mod protection;

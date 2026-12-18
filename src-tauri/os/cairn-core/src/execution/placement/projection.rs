@@ -1,16 +1,8 @@
-//! Projection onto movable positions, never insertion into the fleet vector.
-
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// A fact that orders entries above value, without teaching the value scorer
-/// to infer facts from prose: head of line first, then derived demand, then
-/// exact endorsement support. Pairwise placement permutes only within an equal
-/// (head, demand, support) tier.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FactTier {
-    /// A head-of-line fact holds (`placement::head_of_line`). Leads the
-    /// derived order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub head: bool,
     pub demand: u32,
@@ -25,7 +17,6 @@ pub struct Owner {
 
 impl Owner {
     pub fn key(&self) -> String {
-        // JSON preserves the distinction between absent and empty identities.
         serde_json::to_string(self).expect("owner contains only strings")
     }
 }
@@ -43,8 +34,6 @@ pub struct Entry {
     pub text_version: String,
 }
 
-/// An immutable bracket including every fleet position. Unknown entries are
-/// frozen, even when their last recorded owner happens to match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Projection {
     pub entries: Vec<Entry>,
@@ -56,8 +45,6 @@ impl Projection {
         self.movable(owner, Some(tier))
     }
 
-    /// Every movable position of `owner`, whatever its tier: the bracket an
-    /// owner-wide rescore ranks, one band at a time.
     pub fn movable_positions_in_every_tier(&self, owner: &Owner) -> Vec<usize> {
         self.movable(owner, None)
     }
@@ -78,9 +65,6 @@ impl Projection {
             .collect()
     }
 
-    /// Validate an owner-wide order of every movable entry, all tiers, and
-    /// apply it band by band: each tier's positions receive that tier's
-    /// entries in the order `ordered` gives them, so no entry crosses a band.
     pub fn permute_bands(&self, owner: &Owner, ordered: &[String]) -> Result<Vec<Entry>, String> {
         let positions = self.movable_positions_in_every_tier(owner);
         let expected: HashSet<&str> = positions
@@ -113,8 +97,6 @@ impl Projection {
         Ok(result)
     }
 
-    /// The tier a placement job ranks in: its insertion subject's, or the
-    /// default tier for an owner-wide rescore (no subject).
     pub fn lease_tier(&self, subject: Option<&str>) -> FactTier {
         subject
             .and_then(|id| self.entries.iter().find(|e| e.execution_id == id))
@@ -122,8 +104,6 @@ impl Projection {
             .unwrap_or_default()
     }
 
-    /// Validate a complete permutation before assigning any identities. The
-    /// caller must separately revalidate this entire snapshot under queue authority.
     pub fn permute(
         &self,
         owner: &Owner,
@@ -250,7 +230,6 @@ mod tests {
             support: "1/3".parse().unwrap(),
         };
         let p = Projection { entries, cap: 0 };
-        // Ranked as one list, interleaved across bands; each band keeps its slots.
         let out = p
             .permute_bands(
                 &a,

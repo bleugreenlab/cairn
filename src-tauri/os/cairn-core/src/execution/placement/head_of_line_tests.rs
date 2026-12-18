@@ -1,6 +1,3 @@
-//! What grants head of line and what never does, read against a migrated
-//! store seeded the way main cadence and the merge queue write it.
-
 use cairn_db::storage::merge_queue::{
     self as mq, BatchAssembly, BatchPurpose, BatchState, BatchTransition, CheckIn,
     EntryDisposition, EntryPriority, Fenced, NewBatch, NewEntry, NewOutboxItem, Pool, RiskTier,
@@ -29,8 +26,6 @@ async fn issue(db: &LocalDb, id: &str, number: i64) {
     .unwrap();
 }
 
-/// An incident of `class` filed on `issue_id`, with one evidence row whose
-/// observation carries compiler diagnostics when `compile`.
 async fn incident(db: &LocalDb, issue_id: &str, class: &str, lane: &str, compile: bool) {
     let fp = format!("fp-{issue_id}");
     let diagnostics = if compile { "'{\"crates\":[]}'" } else { "NULL" };
@@ -69,7 +64,6 @@ async fn facts(db: &LocalDb, ids: &[&str], now_ms: i64) -> Facts {
     .unwrap()
 }
 
-/// The main-break reason each issue stores.
 async fn heads(db: &LocalDb, ids: &[&str]) -> HashMap<String, HeadOfLine> {
     facts(db, ids, 0)
         .await
@@ -79,8 +73,6 @@ async fn heads(db: &LocalDb, ids: &[&str]) -> HashMap<String, HeadOfLine> {
         .collect()
 }
 
-/// Each lookup seeks its table by the issue id, never a project-wide index
-/// prefix or an intersection of the two.
 #[tokio::test]
 async fn every_lookup_seeks_by_issue() {
     let db = fixture().await;
@@ -243,7 +235,6 @@ async fn a_stamped_fix_qualifies_until_cleared_or_the_incident_closes() {
     );
 }
 
-/// Nothing a filer can write about its own issue grants the tier.
 #[tokio::test]
 async fn self_promotion_never_qualifies() {
     let db = fixture().await;
@@ -329,7 +320,6 @@ fn transition(batch: &str, generation: i64, to: BatchState) -> BatchTransition {
     }
 }
 
-/// A solo batch of `entry_id` that runs red and ejects it.
 async fn eject(db: &LocalDb, entry_id: &str) {
     let batch = batch(db, entry_id).await;
     let sealed = mq::seal_candidate(db, &batch, 0, "cand", "tree", "{}", 11)
@@ -354,8 +344,6 @@ async fn eject(db: &LocalDb, entry_id: &str) {
     );
 }
 
-/// The harness's open fix for an ejected entry, repaired by `x-{issue}` until
-/// `deadline_ms`.
 async fn open_fix(db: &LocalDb, entry_id: &str, issue: &str, deadline_ms: i64) {
     use cairn_db::storage::merge_queue_fixes as fixes;
     let opened = fixes::open(
@@ -397,7 +385,6 @@ async fn only_the_open_unexpired_repair_of_a_latest_ejected_entry_leads() {
     let spent = check_in(&db, entry("spent", 3, 2, None)).await;
     eject(&db, &spent).await;
     open_fix(&db, &spent, "spent", 100).await;
-    // The breaker escalated the incident it was ejected under.
     let incident = mq::open_incident(&db, "p", "[]", 3).await.unwrap();
     mq::attach_incident(&db, std::slice::from_ref(&spent), &incident, 3)
         .await
@@ -435,8 +422,6 @@ async fn only_the_open_unexpired_repair_of_a_latest_ejected_entry_leads() {
     .await;
     let mut qualified: Vec<&str> = found.by_execution.keys().map(String::as_str).collect();
     qualified.sort();
-    // A passed deadline, no fix, an escalated incident and a later entry each
-    // take the grant away.
     assert_eq!(qualified, ["x-round0", "x-round1"]);
     assert_eq!(
         found.for_entry("round0", "x-round0"),
@@ -456,8 +441,6 @@ async fn only_the_open_unexpired_repair_of_a_latest_ejected_entry_leads() {
     );
 }
 
-/// A queue fix is stored ahead of a main-break fix on the same issue, and a
-/// compile break ahead of a no-verdict.
 #[test]
 fn one_reason_is_stored_when_several_hold() {
     let nv = break_fix(

@@ -1,4 +1,3 @@
-//! Explicit queue acts and their durable protection, shared by all mutation doors.
 use std::collections::HashMap;
 
 use cairn_db::turso::params;
@@ -48,7 +47,6 @@ impl Mutation {
     }
 }
 
-/// Called only with fresh facts while the queue lock is held.
 pub fn validate(
     actor: &Actor,
     mutation: &Mutation,
@@ -57,8 +55,6 @@ pub fn validate(
     if mutation.ids().is_empty() {
         return Err("Name at least one protected execution.".into());
     }
-    // Unavailable owning databases leave stored members in the queue. Only
-    // scoped actors need live ownership facts; apply still requires membership.
     if actor.project_id.is_none() && actor.thread_id.is_none() {
         return Ok(());
     }
@@ -84,8 +80,6 @@ pub fn validate(
     Ok(())
 }
 
-/// Apply a park or unpin. A move is planned in the shown order by
-/// `queue::plan_shown_move` or within an own slice, never here.
 pub fn apply(rows: &mut Vec<StoredRow>, mutation: &Mutation) -> Result<(), String> {
     let found = match mutation {
         Mutation::Move { .. } => return Err("A move is planned in the shown order.".into()),
@@ -102,13 +96,9 @@ pub fn apply(rows: &mut Vec<StoredRow>, mutation: &Mutation) -> Result<(), Strin
         .ok_or_else(|| "Execution is absent or parked; unpark it before moving it.".into())
 }
 
-/// One side of an override's evidence. Both ranks are one-based.
 #[derive(Serialize)]
 struct Position {
-    /// The stored `run_queue.rank`: unparked entries first, then parked ones,
-    /// so a parked entry still has one.
     rank: Option<usize>,
-    /// Place among unparked entries, the number a move names; `None` when parked.
     listed_rank: Option<usize>,
     visible: Option<queue::QueuePlace>,
     owner_ordinal: Option<usize>,
@@ -157,8 +147,7 @@ fn position(
     .expect("position is serializable")
 }
 
-/// Must run in the same private transaction as the rank writes. Even a no-op
-/// move creates protection and evidence; parking never releases protection.
+// WHY: Commit protection and evidence with rank writes, even for a no-op move.
 pub async fn record_conn(
     conn: &TrackedConnection,
     actor: &Actor,

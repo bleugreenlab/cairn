@@ -1,11 +1,3 @@
-//! Manual measurement harness for `bench/queue-placement`: the realistic cost
-//! fixture's exact production decide inputs, and a replay of what the live
-//! driver recorded through production `combine`.
-//!
-//! The live calls themselves cannot run here: a test orchestrator has no
-//! provider credentials. `bench/queue-placement/measure.ts` sends these exact
-//! requests through the `cairn://models/decide` door instead, which is
-//! `decide_named`, not the deadline-bounded worker path.
 use super::context::{hash, ContextSnapshot, ContextTenet};
 use super::scorer::{combine, question, IssueText};
 use crate::judgment::token_forecast::{answerer::fast_zdr_request, question as forecast};
@@ -34,8 +26,6 @@ struct Fixture {
     new_filing: Issue,
 }
 
-/// Set by the operator running the measurement (the repository's
-/// `bench/queue-placement`); an ignored harness is no lane's input.
 fn bench_dir() -> PathBuf {
     PathBuf::from(
         std::env::var("QUEUE_PLACEMENT_BENCH")
@@ -69,8 +59,6 @@ fn wire(request: DecideRequest) -> Value {
     })
 }
 
-/// Writes `out/inputs.json`: every ordered pair's production pairwise request
-/// and the new filing's production forecast request.
 #[test]
 #[ignore = "measurement input export; see bench/queue-placement/README.md"]
 fn export_production_inputs() {
@@ -112,8 +100,6 @@ fn export_production_inputs() {
     .unwrap();
 }
 
-/// Every recorded comparison was asked with today's production input and
-/// resolves, through production `combine`, to the outcome the driver applied.
 #[test]
 #[ignore = "replays bench/queue-placement/results/comparisons.jsonl after a measurement"]
 fn replay_recorded_outcomes() {

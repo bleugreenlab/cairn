@@ -1,4 +1,3 @@
-//! Queue application owns the obligation; attention owns proof of delivery.
 use super::projection::Owner;
 use crate::orchestrator::Orchestrator;
 use cairn_attention::push::{self, QueuePlacementSummary};
@@ -6,8 +5,6 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 use std::sync::Arc;
 
-/// Resolve only an existing session. Passive completion must not create one or
-/// wake a dormant owner. The obligation survives until its next session exists.
 pub async fn recipient_for_owner(
     orch: &Orchestrator,
     owner_key: &str,
@@ -43,7 +40,6 @@ pub async fn recipient_for_owner(
     Ok(None)
 }
 
-/// Render ranking facts without changing their existing space-separated form.
 pub fn summary_text(summary: &serde_json::Value, notes: &[serde_json::Value]) -> String {
     let ranking = if let Some(items) = summary.get("items").and_then(|v| v.as_object()) {
         items
@@ -75,8 +71,6 @@ pub fn summary_text(summary: &serde_json::Value, notes: &[serde_json::Value]) ->
         .join("\n")
 }
 
-/// Persist facts on the existing owner carrier; never create a session or wake.
-/// The caller's transaction can commit the fact and its source evidence together.
 pub async fn queue_note(
     conn: &TrackedConnection,
     owner: &Owner,
@@ -188,17 +182,8 @@ async fn summary_page(db: &LocalDb, pending: bool) -> Result<Vec<SummaryCarrier>
     .map_err(|e| e.to_string())
 }
 
-/// Call after application, on recovery/sweep, and before rebuilding a seed.
-/// Application atomically increments a single owner carrier row's
-/// summary_generation and merges payload.queue_summary = {"text":"..."}.
-/// Delivered generation is only a projection of the reversible carrying receipt.
-/// Even fully acknowledged carriers must be reconciled: failed handoffs can
-/// reverse that receipt after its projection was written. Enumeration uses only
-/// the partial covering carrier index; payload is fetched separately by identity.
 pub async fn publish_pending_summaries(orch: &Orchestrator) -> Result<usize, String> {
-    // Independent cursors reserve capacity for pending work without starving
-    // receipt reversals on acknowledged carriers. Advance before external I/O:
-    // a missing session or failing destination cannot monopolize a page.
+    // WHY: Separate cursors keep pending delivery and receipt reversals from starving each other; advance before fallible delivery.
     let mut summaries = summary_page(&orch.db.local, true).await?;
     for row in summary_page(&orch.db.local, false).await? {
         if !summaries.iter().any(|pending| pending.0 == row.0) {
@@ -208,7 +193,6 @@ pub async fn publish_pending_summaries(orch: &Orchestrator) -> Result<usize, Str
     publish_summaries(orch, summaries).await
 }
 
-/// Targeted seed publication cannot wait for a fleet reconciliation page.
 pub async fn publish_summary_for_owner(
     orch: &Orchestrator,
     owner: &Owner,
@@ -228,8 +212,6 @@ pub async fn publish_summary_for_owner(
     publish_summaries(orch, summaries).await
 }
 
-/// Derive novelty from reversible carrying receipts, never from a generation
-/// projection: an unrelated note can advance that generation.
 async fn delivered_placements(
     db: &LocalDb,
     recipient: &str,
@@ -274,8 +256,6 @@ async fn delivered_placements(
                         delivered.insert(id, placement.position);
                     }
                 }
-                // Historic bundles have execution-keyed prose only on their carrier.
-                // Match exact sentences, rather than guessing identity from a title.
                 if let Some(items) = carrier.get("items").and_then(|v| v.as_object()) {
                     for (id, value) in items {
                         if !remaining.contains(id) {
@@ -312,8 +292,7 @@ async fn publish_summaries(
     let mut queue = None;
     let mut references = std::collections::BTreeMap::new();
     for (job_id, owner_key, generation, _delivered_generation) in summaries {
-        // A newer application may commit between enumeration and this lookup.
-        // Its payload must never be published under the older generation.
+        // WHY: Application can advance between the index read and payload lookup; never publish the new payload under an older generation.
         let Some(payload) = orch
             .db
             .local
@@ -345,7 +324,7 @@ async fn publish_summaries(
             .and_then(|v| v.as_object())
             .filter(|items| !items.is_empty())
         {
-            // Keep the queue reconciliation future out of callers' launch stacks.
+            // WHY: Box reconciliation to keep its future off callers' launch stacks.
             let queue = match &queue {
                 Some(queue) => queue,
                 None => queue.insert(Box::pin(crate::execution::queue::read(orch)).await?),
@@ -393,8 +372,6 @@ async fn publish_summaries(
             )
             .await?
         };
-        // Retire absent memberships on the carrier too, so a later session or
-        // unrelated note cannot resurrect their old placement.
         let mut retained = summary.clone();
         if let Some(items) = retained.get_mut("items").and_then(|v| v.as_object_mut()) {
             items.retain(|id, _| placements.contains_key(id));
@@ -444,7 +421,6 @@ async fn publish_summaries(
     Ok(published)
 }
 
-/// Read the already published obligation without consuming it.
 pub async fn pending_summary_for_owner(
     orch: &Orchestrator,
     owner_key: &str,

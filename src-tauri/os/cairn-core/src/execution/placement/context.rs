@@ -1,4 +1,3 @@
-//! Immutable direction snapshots. Queue facts never enter the model context.
 use cairn_core_base::storage::{LocalDb, RowExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,8 +46,6 @@ impl ContextSnapshot {
             tenets,
         }
     }
-    /// No authored project-direction store exists; do not substitute the
-    /// general thread's intent for explicitly empty project direction.
     pub async fn load(
         db: &LocalDb,
         project_id: &str,
@@ -80,8 +77,6 @@ impl ContextSnapshot {
         } else {
             (format!("empty:project:{project_key}"), String::new())
         };
-        // Select affected identities from a covering index, then fetch prose
-        // by primary key. The two owner shapes have distinct indexed queries.
         let ids = if let Some(thread_id) = thread_id {
             db.query_all(
                 THREAD_TENETS,

@@ -1,5 +1,4 @@
-//! Private-store obligations. Call membership hooks in the same transaction as
-//! run_queue; execution insertion may have committed in a different database.
+// WHY: Execution creation can commit in a different database; keep membership obligations atomic with runner-local queue writes.
 use super::projection::Owner;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
@@ -27,8 +26,6 @@ pub async fn join_conn(
     };
     let old = row.text(0)?;
     let old_owner = row.text(1)?;
-    // The one-based stored rank, the same quantity demand and endorsement
-    // receipts call `from_rank`/`to_rank`.
     let rank = row.i64(2)?;
     drop(rows);
     let joining = old.is_empty();
@@ -63,7 +60,6 @@ pub async fn join_conn(
             ],
         )
         .await?;
-        // An explicit placement stays protected when its issue is reparented.
         conn.execute(
             "UPDATE queue_position_locks SET project_id=?3,owner_key=?4
              WHERE execution_id=?1 AND membership_id=?2",
@@ -76,14 +72,11 @@ pub async fn join_conn(
         )
         .await?;
     }
-    // Existing rows receive identity metadata at upgrade, not new ranking work.
     if !joining || !new_entry {
         return Ok(());
     }
     let job_id = format!("insertion:{execution_id}:{membership_id}");
     if let Some(sibling) = inherited_from {
-        // Forecast accounting needs a durable carrier, but inherited positions
-        // must never become pending ranking work.
         conn.execute(
             "INSERT INTO queue_placement_jobs
              (id,project_id,owner_key,kind,state,execution_id,membership_id,completed_at,created_at,updated_at,payload)
@@ -145,8 +138,6 @@ pub async fn join_conn(
     Ok(())
 }
 
-/// Reopen the existing membership obligation without changing queue order.
-/// Call in the queue transaction after checking the current movable projection.
 pub async fn request_reinsertion(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -207,7 +198,6 @@ pub struct Lease {
     pub progress: String,
 }
 
-/// Pending and expired work use separate covering seeks, not an OR scan.
 pub async fn due(db: &LocalDb, now: i64, limit: i64) -> DbResult<Vec<String>> {
     db.read(move |conn| Box::pin(async move {
         let mut ids = Vec::new();
@@ -275,8 +265,6 @@ pub async fn release(
     }).await
 }
 
-/// One durable row per owner carries both throttle state and the newest desired
-/// version. Invalidating a lease never resets the last actual rescore start.
 pub async fn request_rescore(db: &LocalDb, owner: &Owner, context: &str, now: i64) -> DbResult<()> {
     let (owner, context) = (owner.clone(), context.to_owned());
     db.write(move |conn| {
@@ -299,8 +287,6 @@ pub async fn request_rescore(db: &LocalDb, owner: &Owner, context: &str, now: i6
     }).await
 }
 
-/// A reverted source withdraws its desired ranking, including a live holder.
-/// Generation fencing prevents late work from restoring progress or applying.
 pub async fn cancel_rescore(db: &LocalDb, owner: &Owner, context: &str, now: i64) -> DbResult<()> {
     db.execute(
         "UPDATE queue_placement_jobs SET state='cancelled',context_version=?2,

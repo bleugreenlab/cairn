@@ -1,4 +1,3 @@
-//! Exact shares derived from active endorsement stamps.
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::{
     sql::{placeholders, IN_LIST_CHUNK},
@@ -18,7 +17,6 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Support(Ratio<BigInt>);
 impl Support {
-    /// Human-facing shares omit a denominator of one; the wire form never does.
     pub fn display_share(&self) -> String {
         if self.0.denom() == &BigInt::from(1) {
             self.0.numer().to_string()
@@ -94,8 +92,7 @@ pub fn issue_sql(n: usize) -> String {
     format!("SELECT issue_id,principal_key FROM issue_endorsements WHERE issue_id IN ({}) AND ended_at IS NULL",placeholders(n))
 }
 pub fn denominator_sql(n: usize) -> String {
-    // Turso sorts GROUP BY even when the partial index covers it. Each requested
-    // principal instead gets one covering count seek, with no stamp table scan.
+    // WHY: Turso sorts GROUP BY even with the covering index; per-principal counts avoid that sort.
     let wanted = vec!["(?)"; n].join(",");
     format!("WITH wanted(principal_key) AS (VALUES {wanted}) SELECT principal_key,(SELECT COUNT(*) FROM issue_endorsements e WHERE e.principal_key=w.principal_key AND e.ended_at IS NULL) FROM wanted w")
 }
@@ -139,7 +136,6 @@ async fn snapshot_conn<F: std::future::Future<Output = ()>>(
             out.stamps.insert((row.text(0)?, row.text(1)?));
         }
     }
-    // The test seam commits another connection here, after this snapshot is fixed.
     between.await;
     let mut keys = requested;
     keys.extend(out.stamps.iter().map(|(_, key)| key.clone()));
@@ -165,7 +161,6 @@ async fn snapshot_conn<F: std::future::Future<Output = ()>>(
     Ok(out)
 }
 
-/// The shared batch read used by queue ordering, receipts and issue surfaces.
 pub async fn read_endorsers(
     dbs: &[Arc<LocalDb>],
     issue_ids: &[String],
@@ -210,9 +205,6 @@ where
         {
             break snapshots;
         }
-        // Another store introduced a principal. Re-read short per-store snapshots
-        // with that frontier so every denominator includes every store. Today's
-        // single private store completes in the first pass, without discovery reads.
         requested.extend(found);
     };
     let mut stamps = BTreeSet::new();
@@ -230,8 +222,6 @@ where
         let Some(id) = key.strip_prefix("thread:") else {
             continue;
         };
-        // A returned active stamp and its local count share one snapshot, so its
-        // contribution to the aggregated denominator is necessarily positive.
         let n = denominators[&key];
         let (name, uri) = names
             .get(id)
@@ -425,8 +415,6 @@ mod tests {
             Support::share(1)
         );
 
-        // A later store discovers a principal whose other endorsement is in an
-        // earlier store but outside the requested issue set.
         db.execute("INSERT INTO issue_endorsements(issue_id,principal_key,since) VALUES('b','thread:two',4)", ()).await.unwrap();
         let remote = Arc::new(cairn_db::storage::migrated_test_db("endorsement_remote").await);
         remote.execute_script("INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w2','W',1,1);

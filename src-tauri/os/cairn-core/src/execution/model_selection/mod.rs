@@ -1,22 +1,3 @@
-//! Model selection: which model in an allotment a launch runs on, at what
-//! effort, on which account, and why.
-//!
-//! [`select`] is the one entry point. It expands the allotment against the
-//! workspace's pools and ladder, keeps the candidates the catalog serves for
-//! the verb and workspace launch requirements allow, asks the
-//! [`RequirementResolver`] for a requirement, takes the eligible top band,
-//! applies node constraints, ranks the band by supply, and sets effort. The
-//! members of a band are equally capable by the operator's word, so nothing
-//! but supply, provider order and the model id orders them. The result is
-//! a [`SelectionRecord`] stored on the job, so a constrained reviewer reads
-//! its builder's choice and a resumed job never re-selects.
-//!
-//! A model named directly is never replaced: when it is the allotment's only
-//! candidate and cannot be served, the launch is refused naming why. A refusal
-//! whose only cause is supply (every account out of usage, blocked, or out of
-//! credits) is [`SelectionRefusal::NoSupply`], which holds the node until
-//! supply returns rather than failing it.
-
 pub mod constraints;
 pub mod requirement;
 
@@ -40,44 +21,28 @@ use crate::models::{ModelSelection, RuntimeExtras};
 pub use constraints::ResolvedConstraints;
 pub use requirement::{Requirement, RequirementResolver, RequirementSource, TopOfAllotment};
 
-/// One candidate as the selection saw it.
-///
-/// Records stored before bands became sets also carry `level` and
-/// `levelSource`, and their requirement a `capability`; serde skips them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RankedCandidate {
-    /// `provider/model`.
     pub model: String,
-    /// The observed identity of a floating alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_note: Option<String>,
     pub band: Option<String>,
-    /// `benchmarks` when the band is the shipped fit's suggestion for a
-    /// model no band holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub band_source: Option<BandSource>,
     pub maker: Option<String>,
-    /// The supply class, absent when the candidate was set aside before
-    /// ranking (outside the band, or excluded by a constraint).
     pub class: Option<CostClass>,
-    /// What it costs now, or why it was set aside.
     pub note: String,
 }
 
-/// What a selection chose, and everything that explains it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectionRecord {
     pub allotment: Vec<AllotmentEntry>,
     pub requirement: Requirement,
-    /// The band the choice came from. `None` when nothing in the allotment
-    /// is on the ladder.
     pub band: Option<String>,
-    /// The band's members in supply order, then every candidate set aside.
     pub candidates: Vec<RankedCandidate>,
     pub chosen: ModelSelection,
-    /// The chosen model's maker, which a `differentMakerFrom` reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,18 +50,12 @@ pub struct SelectionRecord {
     pub extras: RuntimeExtras,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relaxations: Vec<String>,
-    /// The one line that answers "why this model".
     pub provenance: String,
-    /// The work this selection was made for, so a later judgment (a rubric,
-    /// an escalation) can replay the same question against it.
     #[serde(default)]
     pub subject: SelectionSubject,
 }
 
 impl SelectionRecord {
-    /// What was asked for and what was chosen at what effort, without the
-    /// supply clause: the account a launch will run on is decided at the
-    /// launch, and an agent filing work has no use for it.
     pub fn pick_line(&self) -> String {
         supply::pick_line(
             &self.requirement.note,
@@ -106,7 +65,6 @@ impl SelectionRecord {
     }
 }
 
-/// Where a selection was made. Set by the launch that stores the record.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectionSubject {
@@ -120,12 +78,9 @@ pub struct SelectionSubject {
     pub job_id: Option<String>,
 }
 
-/// A launch the selection cannot place.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectionRefusal {
-    /// Nothing waiting cures: said so it can be fixed.
     Misconfigured { message: String },
-    /// Something could serve this launch but nothing can now.
     NoSupply(CapacityRefusal),
 }
 
@@ -137,7 +92,6 @@ impl SelectionRefusal {
         }
     }
 
-    /// The same refusal, its text led by `context`.
     pub fn context(self, context: impl fmt::Display) -> Self {
         match self {
             Self::Misconfigured { message } => Self::Misconfigured {
@@ -163,7 +117,6 @@ impl From<SelectionRefusal> for String {
     }
 }
 
-/// Every other launch error is one waiting does not cure.
 impl From<String> for SelectionRefusal {
     fn from(message: String) -> Self {
         Self::Misconfigured { message }
@@ -176,8 +129,6 @@ fn refuse(message: impl Into<String>) -> SelectionRefusal {
     }
 }
 
-/// The allotment a node selects within: its own (a recipe node's override, a
-/// spawn's `models`), else its agent's, else the workspace default.
 pub fn effective_allotment(
     node: Option<&[AllotmentEntry]>,
     agent: &[AllotmentEntry],
@@ -190,25 +141,11 @@ pub fn effective_allotment(
     }
 }
 
-/// What `cairn://models/ladder` says when no band has a benchmarked member,
-/// so the benchmarks cannot suggest a band for anything.
 pub const CALIBRATE_BENCHMARKS: &str =
     "place a benchmarked model in a band to calibrate suggestions";
 
-/// Where the shipped benchmark fit suggests a band for a model no band holds.
-///
-/// The bands calibrate it with their own members: a band's threshold is the
-/// lowest measured solve rate among its benchmarked members. A floor (a
-/// release placed at its predecessor's level for want of results of its own)
-/// calibrates nothing: it was not measured. A model's suggestion is the
-/// highest band whose threshold its solve rate reaches, else the lowest band
-/// that has a threshold; with no benchmarked member in any band there is no
-/// suggestion. A suggestion is never stored and never places a model on the
-/// Models page; selection reads it only for a candidate with no ladder band.
 pub struct BenchmarkPlacer<'a> {
     catalog: &'a Catalog,
-    /// (band id, threshold), highest band first, for each band with a
-    /// benchmarked member.
     thresholds: Vec<(String, f64)>,
 }
 
@@ -238,12 +175,10 @@ impl<'a> BenchmarkPlacer<'a> {
         }
     }
 
-    /// Whether any band has a benchmarked member to calibrate suggestions.
     pub fn is_calibrated(&self) -> bool {
         !self.thresholds.is_empty()
     }
 
-    /// The raw shipped placement of `model` on `provider`.
     pub fn placement(&self, provider: &str, model: &str) -> Option<BenchmarkPlacement> {
         self.catalog.benchmark(provider, model)
     }
@@ -256,7 +191,6 @@ impl<'a> BenchmarkPlacer<'a> {
             .identity_note(model)
     }
 
-    /// The band the benchmarks suggest for `model` on `provider`.
     pub fn suggest(&self, provider: &str, model: &str) -> Option<String> {
         let rate = self.placement(provider, model)?.level;
         self.thresholds
@@ -266,19 +200,14 @@ impl<'a> BenchmarkPlacer<'a> {
             .map(|(band, _)| band.clone())
     }
 
-    /// [`Self::suggest`] for a selection, as [`ModelsConfig::expand`] asks it.
     pub fn suggested_band(&self, model: &ModelSelection) -> Option<String> {
         self.suggest(&model.backend, model.model.as_str())
     }
 }
 
-/// Workspace launch requirements known before a candidate is ranked.
 pub trait LaunchRequirements {
     fn rules_out(&self, provider: &str, model: &str) -> Option<RuledOut>;
 
-    /// Why `provider` cannot carry a launch over `wire` on this host now,
-    /// when the CLI that wire runs is not installed. A candidate this names
-    /// is set aside, so another provider can still be selected.
     fn unready(
         &self,
         _provider: &str,
@@ -302,10 +231,8 @@ impl LaunchRequirements for NoLaunchRequirements {
     }
 }
 
-/// What selection reads.
 pub struct SelectionContext<'a> {
     pub models: &'a ModelsConfig,
-    /// Installed providers first, in the workspace's order.
     pub catalog: &'a Catalog,
     pub requirements: &'a dyn LaunchRequirements,
     pub supply: SupplyInputs<'a>,
@@ -328,7 +255,6 @@ struct Live<'a> {
     maker: Option<String>,
 }
 
-/// Choose the model `allotment` runs `verb` on.
 pub fn select(
     ctx: &SelectionContext<'_>,
     allotment: &[AllotmentEntry],
@@ -352,7 +278,6 @@ pub fn select(
         )));
     }
 
-    // 1. Keep candidates that serve the verb and meet launch requirements.
     let mut set_aside: Vec<RankedCandidate> = Vec::new();
     let mut ruled_out = Vec::new();
     let mut live: Vec<Live<'_>> = Vec::new();
@@ -446,7 +371,6 @@ pub fn select(
             .collect(),
     };
 
-    // 2. The requirement, and the allotment's top band.
     let requirement = resolver.requirement(&served);
     let mut relaxations: Vec<String> = Vec::new();
     let mut band: Option<String> = served.top().map(|band| band.id.clone());
@@ -454,10 +378,6 @@ pub fn select(
         band = same_band(ctx.models, &served, node, record, &mut relaxations);
     }
 
-    // 3. A different maker, relaxing the band to find one. When no band of
-    // the allotment holds one, the maker rule gives way and the node selects
-    // as if it were absent: a review by the same lab beats no review, and a
-    // single-maker workspace must still be able to run a constrained recipe.
     let mut in_band = members(&served, &live, band.as_deref());
     let mut maker = MakerOutcome::Unconstrained;
     if let Some((node, record)) = &constraints.different_maker_from {
@@ -538,7 +458,6 @@ pub fn select(
         }
     }
 
-    // 4. Supply, inside the band.
     let mut ranked: Vec<(&Live<'_>, Result<Supply, Shortfall>)> = in_band
         .iter()
         .map(|l| {
@@ -575,9 +494,6 @@ pub fn select(
             "{model} cannot run now: {why}. A model named directly is never replaced by another; name a pool or another model beside it"
         )));
     }
-    // Ranking puts every candidate that can run first, so an unrunnable
-    // first means none in the band can. Supply never moves work across
-    // bands, so the launch waits for one of these.
     let Ok(first_supply) = first_supply else {
         let shortfalls: Vec<(String, &Shortfall)> = ranked
             .iter()
@@ -638,8 +554,6 @@ pub fn select(
         }
     }
 
-    // 5. Effort and options. Effort belongs to the work, so it comes from the
-    // requirement alone; a ladder entry contributes only its other options.
     let chosen = first.candidate.model.clone();
     let mut extras = first
         .candidate
@@ -664,7 +578,6 @@ pub fn select(
     let passed_over = ruled_out
         .iter()
         .filter(|(candidate, _)| match candidate.band.as_deref() {
-            // Unbanded candidates would have competed at the top.
             None => true,
             Some(id) => band_rank(id).is_some_and(|rank| rank <= chosen_rank),
         })
@@ -718,12 +631,8 @@ pub fn select(
     })
 }
 
-/// The provenance note of a launch whose requirement sets no effort.
 pub const PROVIDER_DEFAULT_EFFORT: &str = "effort: provider default";
 
-/// The record a pinned job stores: the pin itself, in the band of its ladder
-/// entry (none when it is off the ladder) and with the catalog's maker, so a
-/// constraint naming the job reads what it runs on.
 pub fn pinned(models: &ModelsConfig, catalog: &Catalog, pin: &ModelSelection) -> SelectionRecord {
     let placer = BenchmarkPlacer::new(models, catalog);
     let stored = models
@@ -773,19 +682,10 @@ pub fn pinned(models: &ModelsConfig, catalog: &Catalog, pin: &ModelSelection) ->
     }
 }
 
-/// What a `differentMakerFrom` did to the choice.
 enum MakerOutcome<'a> {
     Unconstrained,
-    /// The choice is by another maker than the referenced node's.
-    Differs {
-        node: &'a str,
-        theirs: String,
-    },
-    /// No band of the allotment held another maker, so the rule gave way.
-    Waived {
-        node: &'a str,
-        theirs: String,
-    },
+    Differs { node: &'a str, theirs: String },
+    Waived { node: &'a str, theirs: String },
 }
 
 fn key<'a>(live: &'a Live<'_>, supply: &'a Supply) -> SupplyKey<'a> {
@@ -819,7 +719,6 @@ fn members<'a, 'b>(
         .collect()
 }
 
-/// The band `record` ran in, or the nearest band of this allotment to it.
 fn same_band(
     models: &ModelsConfig,
     served: &ExpandedAllotment,
@@ -859,7 +758,6 @@ fn same_band(
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -975,8 +873,6 @@ pub mod testing {
         }
     }
 
-    /// A Codex week with expiring allotment, as OpenCode-style windows: no
-    /// credential store, so each provider's windows come from the usage book.
     pub fn windows(key: &str) -> Option<(Vec<ProviderUsageWindow>, i64)> {
         let week = |used: f64, hours: i64| ProviderUsageWindow {
             id: "week".into(),
@@ -1008,7 +904,6 @@ pub mod testing {
         )
     }
 
-    /// [`run`] over parsed entries, for callers that hold an allotment already.
     pub fn run_entries(
         allotment: &[AllotmentEntry],
         constraints: &ResolvedConstraints,

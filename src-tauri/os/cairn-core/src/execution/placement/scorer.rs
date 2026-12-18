@@ -1,4 +1,3 @@
-//! Pairwise value ordering. No admission facts or absolute importance scores.
 use super::context::{hash, sanitize, ContextSnapshot, ISSUE_CHAR_CAP};
 use crate::deadline::Deadline;
 use crate::models::decision::{
@@ -52,16 +51,10 @@ pub enum Comparison {
     Before,
     After,
     Tie,
-    /// The provider could not answer: an error, its own timeout, a refusal or
-    /// a malformed distribution.
     Unavailable,
-    /// The caller's own deadline (a placement slice or the filing budget) cut
-    /// the comparison off. Not a provider outcome; the row is kept because it
-    /// carries the accounting of requests already sent.
     SliceExpired,
 }
 impl Comparison {
-    /// An answer that orders the pair and may be reused.
     pub fn answered(self) -> bool {
         matches!(self, Self::Before | Self::After | Self::Tie)
     }
@@ -116,7 +109,6 @@ pub fn validate(probabilities: &[OptionProbability]) -> Result<[f64; 3], String>
     Ok(result)
 }
 fn winner(p: [f64; 3]) -> usize {
-    // Ambiguous maxima are ties, not a direction inferred from label order.
     if p[0] > p[1] && p[0] > p[2] {
         0
     } else if p[1] > p[0] && p[1] > p[2] {
@@ -144,7 +136,7 @@ pub fn combine(forward: [f64; 3], reverse: [f64; 3]) -> (Comparison, [f64; 3], f
             "order-dependent directional winners",
         );
     }
-    // The tolerance only absorbs binary floating-point representation at 0.1.
+    // WHY: The tolerance absorbs binary floating-point error at the 0.1 threshold.
     if margin < 0.1 && (margin - 0.1).abs() > 4.0 * f64::EPSILON {
         return (
             Comparison::Tie,
@@ -196,8 +188,6 @@ impl PairwiseScorer {
             let deadline = deadline.clone();
             async move {
                 let outcome = call.await;
-                // Judged as the call returns: a failure at or past the
-                // caller's deadline was cut off by it, whatever its text says.
                 let cut_off = outcome.is_err() && deadline.expired();
                 (outcome, cut_off)
             }
@@ -245,7 +235,6 @@ impl PairwiseScorer {
         let (r, rp) = parse(reverse);
         evidence.forward = f;
         evidence.reverse = r;
-        // A leg the provider failed on its own outranks one the deadline cut.
         let expired = (forward_cut || reverse_cut)
             && (fp.is_ok() || forward_cut)
             && (rp.is_ok() || reverse_cut);

@@ -1,19 +1,3 @@
-//! Derived demand: how many distinct other threads have held work waiting on
-//! a run queue entry's issue.
-//!
-//! The edge is the gate row itself: `execution_gates.waits_on_issue`, set by
-//! the one gate writer from the predicate's wait edge. Whether an edge still
-//! counts, and whose thread it belongs to, is derived at read time from facts
-//! every transition already writes: a satisfied or foreclosed gate leaves the
-//! partial index, a released, withdrawn or superseded waiter fails the
-//! execution conjuncts, a waiter whose own issue resolved is no longer
-//! `gate_standing = 'held'`, and a reparented issue is walked to its root
-//! thread afresh. So there is no second edge table to keep in step.
-//!
-//! [`derive`] runs once per settle pass, under the queue lock, between
-//! membership and the decision; [`record_conn`] writes what it found in the
-//! same private transaction as the list.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -32,12 +16,8 @@ use crate::execution::queue::{
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
-/// How far up `parent_issue_id` a root-thread walk goes before giving up.
 pub const ROOT_THREAD_DEPTH: i64 = 16;
 
-/// Each issue's root thread: its own `parent_thread_id`, else the nearest
-/// ancestor's by `parent_issue_id`, at most [`ROOT_THREAD_DEPTH`] hops up. An
-/// issue with none is absent. Each step is a primary-key seek.
 pub fn root_threads_sql(n: usize) -> String {
     format!(
         "WITH RECURSIVE up(start, parent, thread, depth) AS (
@@ -52,7 +32,6 @@ pub fn root_threads_sql(n: usize) -> String {
     )
 }
 
-/// The canonical-URI parts of each listed entry's issue, by primary key.
 pub fn refs_sql(n: usize) -> String {
     format!(
         "SELECT i.id, p.key, i.number FROM issues i JOIN projects p ON p.id = i.project_id
@@ -61,9 +40,7 @@ pub fn refs_sql(n: usize) -> String {
     )
 }
 
-/// The open gates of held, startable work waiting on any of `n` issues. The
-/// `waits_on_issue IS NOT NULL` conjunct spells the partial index's
-/// predicate so the planner can prove it.
+// WHY: Spell out the partial index predicate so the planner can prove it.
 pub fn demand_sql(n: usize) -> String {
     format!(
         "SELECT g.waits_on_issue, g.id, g.execution_id, g.predicate_json, e.issue_id
@@ -106,7 +83,6 @@ async fn pairs_conn(
     Ok(out)
 }
 
-/// Every issue's root thread among `issue_ids`, in one database.
 pub async fn root_threads_conn(
     conn: &TrackedConnection,
     issue_ids: &[String],
@@ -117,7 +93,6 @@ pub async fn root_threads_conn(
         .collect())
 }
 
-/// One open gate of another thread's held work on an entry's issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Edge {
     pub gate_id: String,
@@ -125,11 +100,8 @@ pub struct Edge {
     pub fact: String,
 }
 
-/// The demand on one entry: the distinct waiting root threads (other than
-/// the entry's own) and the edges that carry them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Demand {
-    /// Thread id to its name, as the note names it.
     pub threads: BTreeMap<String, String>,
     pub edges: Vec<Edge>,
 }
@@ -140,16 +112,13 @@ impl Demand {
     }
 }
 
-/// The blocker side of an entry: where its issue lives and whose it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Blocker {
     uri: String,
-    /// `cairn/8448`, as notes write an issue.
     label: String,
     thread: Option<String>,
 }
 
-/// One waiting gate as its own database reads it.
 struct Waiter {
     uri: String,
     edge: Edge,
@@ -246,25 +215,18 @@ async fn waiters_conn(conn: &TrackedConnection, refs: &[String]) -> DbResult<Vec
         .collect())
 }
 
-/// What the read found: each listed execution's demand (absent when none)
-/// and its blocker label, for the notes.
 #[derive(Debug, Default)]
 pub struct Read {
     pub demand: HashMap<String, Demand>,
     labels: HashMap<String, String>,
 }
 
-/// Read the demand on every known entry of `rows` across the open databases
-/// `dbs`: one refs read per database that holds entries, and, when any entry
-/// has an issue, one demand read per database (a waiter may live in another
-/// database than the issue it waits on).
 pub async fn read(
     dbs: &[Arc<LocalDb>],
     rows: &[StoredRow],
     facts: &HashMap<String, ExecutionFact>,
     located: &HashMap<String, (Arc<LocalDb>, Option<String>)>,
 ) -> Result<Read, String> {
-    // Each blocker issue's canonical URI and root thread, read where it lives.
     let mut blockers: HashMap<String, Blocker> = HashMap::new();
     for db in dbs {
         let issues: Vec<String> = rows
@@ -348,7 +310,6 @@ pub async fn read(
     Ok(out)
 }
 
-/// `1 thread waiting`, `2 threads waiting`: the plain fact every surface shows.
 pub fn phrase(count: u32) -> String {
     match count {
         1 => "1 thread waiting".into(),
@@ -356,26 +317,19 @@ pub fn phrase(count: u32) -> String {
     }
 }
 
-/// One entry whose count or position the demand step changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub execution_id: String,
-    /// The count recorded before this pass, so a passed entry (unchanged
-    /// count, lower place) reads apart from one that lost its demand.
     pub from_count: u32,
     pub count: u32,
     pub threads: Vec<String>,
     pub edges: Vec<Edge>,
-    /// Held a seat before this pass: demand found it already running.
     pub seated: bool,
-    /// Holds a seat after this pass, by any route (a seat this pass freed
-    /// and demand gave it included).
     pub seated_after: bool,
     pub from_rank: i64,
     pub to_rank: i64,
 }
 
-/// Exact endorsement evidence, separate from demand's measurement contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EndorsementReceipt {
     pub execution_id: String,
@@ -390,7 +344,6 @@ pub struct EndorsementReceipt {
     pub reason: String,
 }
 
-/// One entry whose head-of-line fact changed, or that a head entry passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadReceipt {
     pub execution_id: String,
@@ -417,7 +370,6 @@ fn endorsement_phrase(names: &[String]) -> String {
     }
 }
 
-/// What one demand step owes the private store, written beside the list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Effects {
     pub receipts: Vec<Receipt>,
@@ -425,12 +377,8 @@ pub struct Effects {
     pub endorsement_reinsertions: Vec<String>,
     pub heads: Vec<HeadReceipt>,
     pub head_reinsertions: Vec<String>,
-    /// Passive notes to blockers' owners whose count rose above zero.
     pub notes: Vec<(Owner, String)>,
-    /// Owners of entries the step passed: their existing summary republishes.
     pub passed: Vec<Owner>,
-    /// Movable entries whose tier changed into one their owner already holds
-    /// another movable entry in: pairwise ranks them there.
     pub reinsertions: Vec<String>,
 }
 
@@ -454,9 +402,6 @@ fn owner_of(fact: &ExecutionFact) -> Owner {
     }
 }
 
-/// The effects of one step: `pre` is the list before it, `rows` after,
-/// `before` the stored list (whose counts are the last recorded), `state` the
-/// decision on `rows`.
 #[allow(clippy::too_many_arguments)]
 pub fn effects(
     pre: &[StoredRow],
@@ -501,8 +446,6 @@ pub fn effects(
         let support_changed = from_support != row.support;
         let head_changed = from_head != row.head_of_line;
         let rank_changed = from_rank != row.rank;
-        // Attribute a merely passed entry by actual relative-order flips, not
-        // by whether some unrelated fact happened to change in this pass.
         let passed_by = |changed: &dyn Fn(&StoredRow) -> bool| {
             rank_changed
                 && rows.iter().any(|other| {
@@ -533,9 +476,6 @@ pub fn effects(
         let only_passed = !demand_changed && !support_changed && !head_changed && rank_changed;
         let seated = step.seated_before.contains(&row.execution_id);
         let seated_after = state.runs(&row.execution_id);
-        // A receipt records the entry's own reason changing; an entry a head
-        // entry merely passed gets none, so a non-empty `to` with an empty
-        // `from` is exactly one gain.
         if head_changed {
             out.heads.push(HeadReceipt {
                 execution_id: row.execution_id.clone(),
@@ -680,12 +620,9 @@ pub fn effects(
     out
 }
 
-/// The entries an explicit move protects, by their current membership.
 pub const PINNED_SQL: &str = "SELECT l.execution_id FROM queue_position_locks l
      JOIN run_queue q ON q.execution_id = l.execution_id AND q.membership_id = l.membership_id";
 
-/// The demand step of one settle pass: read the demand, reorder `rows`, and
-/// say what the private store owes for it.
 #[allow(clippy::too_many_arguments)]
 pub async fn derive(
     orch: &Orchestrator,
@@ -751,11 +688,6 @@ pub async fn derive(
     ))
 }
 
-/// Write `effects` in the transaction that stores the list: one
-/// `scorer='demand'`, `'endorsement'` or `'head_of_line'` receipt per changed
-/// entry, the owners' passive notes
-/// (never a wake), the passed owners' summary republication, and the
-/// reinsertion requests.
 pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) -> DbResult<()> {
     for receipt in &effects.receipts {
         let mut rows = conn

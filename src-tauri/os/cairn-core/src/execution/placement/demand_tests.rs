@@ -1,7 +1,3 @@
-//! Derived demand on a migrated database, through the settle pass: what
-//! counts, what each transition does to the count, how a count moves an entry
-//! and never a seat, and what the pass records for it.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -55,12 +51,10 @@ async fn fixture(cap: i64) -> Orchestrator {
     orch
 }
 
-/// `ta` as project `p`'s thread id.
 fn thread(short: Option<&str>) -> String {
     short.map_or("NULL".into(), |short| format!("'p-{short}'"))
 }
 
-/// Runnable entry `id` on issue `i-{id}`, number `n`, in `thread`.
 async fn entry(db: &LocalDb, n: usize, id: &str, short: Option<&str>) {
     db.execute_script(format!(
         "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at)
@@ -73,7 +67,6 @@ async fn entry(db: &LocalDb, n: usize, id: &str, short: Option<&str>) {
     .unwrap();
 }
 
-/// The canonical clause waiting on issue `number` of project `p`.
 fn on(number: usize) -> String {
     format!(r#"{{"fact":"issue_resolution","issue":"cairn://p/p/{number}","resolution":"merged"}}"#)
 }
@@ -90,9 +83,6 @@ async fn gate(db: &LocalDb, execution: &str, predicates: Vec<String>) -> Vec<Str
     .unwrap()
 }
 
-/// Held execution `id` on its own issue (number `n`, in `thread`, or under
-/// `parent`), gated on `predicates`. Seeded under the queue lock so no pass
-/// sees it before its gates.
 async fn held(
     db: &LocalDb,
     n: usize,
@@ -141,7 +131,6 @@ async fn listed(db: &LocalDb) -> Vec<String> {
     .unwrap()
 }
 
-/// `(reason, payload)` of each demand receipt for `id`, oldest first.
 async fn receipts(db: &LocalDb, id: &str) -> Vec<(String, serde_json::Value)> {
     db.query_all(
         "SELECT reason, payload FROM queue_placements
@@ -185,7 +174,6 @@ async fn demand_counts_distinct_other_root_threads() {
         "the blocker's own thread and an unthreaded waiter count nothing"
     );
 
-    // A sub-issue's waiter counts under its root thread.
     write(
         &db,
         "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at)
@@ -202,7 +190,6 @@ async fn demand_is_one_hop() {
     let orch = fixture(1).await;
     let db = orch.db.local.clone();
     entry(&db, 1, "y", Some("ta")).await;
-    // x (thread tb) waits on y; w (thread tc) waits on x.
     held(&db, 2, "x", Some("tb"), None, vec![on(1)]).await;
     held(&db, 3, "w", Some("tc"), None, vec![on(2)]).await;
     settle(&orch).await;
@@ -210,8 +197,6 @@ async fn demand_is_one_hop() {
     assert_eq!(demand_of(&db, "x").await, -1, "held work is not listed");
 }
 
-/// Each transition that ends an edge writes the fact the read joins on, so
-/// the next settle's count follows it with no edge bookkeeping of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_transition_ends_or_restores_an_edge() {
     let orch = fixture(1).await;
@@ -356,7 +341,6 @@ async fn each_transition_ends_or_restores_an_edge() {
     .unwrap();
     assert_eq!(step(String::new()).await, expected, "waiter issue reopened");
 
-    // A gate replaced by one on another blocker moves its demand there.
     expected -= 1;
     let replaced = gates["replaced"].clone();
     db.write(move |conn| {
@@ -426,8 +410,6 @@ async fn a_seated_blocker_shows_its_count_and_its_owner_gets_a_note() {
         "a note is passive: nothing is woken"
     );
 
-    // d becomes demanded below the line, then takes the seat s frees; the
-    // seat does not write its count back to zero.
     held(&db, 11, "wd", Some("tc"), None, vec![on(3)]).await;
     settle(&orch).await;
     assert_eq!(listed(&db).await, ["s", "d", "a"]);
@@ -445,8 +427,6 @@ async fn a_seated_blocker_shows_its_count_and_its_owner_gets_a_note() {
     assert!(after.iter().all(|(_, payload)| payload["count"] != 0));
 }
 
-/// The measurement's 'lost demand while still queued' predicate, as the PR's
-/// query states it: the receipts for `id` it matches.
 async fn lost_demand(db: &LocalDb, id: &str) -> i64 {
     db.query_opt_i64(
         "SELECT COUNT(*) FROM queue_placements WHERE scorer = 'demand' AND execution_id = ?1
@@ -459,8 +439,6 @@ async fn lost_demand(db: &LocalDb, id: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// A passed entry and an entry that lost its demand both write a count-0
-/// receipt; `from_count` tells them apart, so only the second reads as lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_passed_entry_does_not_read_as_lost_demand() {
     let orch = fixture(1).await;
@@ -488,7 +466,6 @@ async fn a_passed_entry_does_not_read_as_lost_demand() {
         assert!(receipt["to_rank"].as_i64() > receipt["from_rank"].as_i64());
     }
 
-    // Its only waiter withdraws: d's count falls to zero while it waits.
     write(
         &db,
         "UPDATE executions SET lifecycle = 'withdrawn', status = 'withdrawn', gate_standing = NULL WHERE id = 'w';
@@ -503,9 +480,6 @@ async fn a_passed_entry_does_not_read_as_lost_demand() {
     }
 }
 
-/// At the freed-seat boundary an entry that first gains demand in the pass
-/// that frees a seat takes that seat, and its receipt says demand placed it:
-/// not seated before the pass, seated after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_freed_seat_taken_by_new_demand_is_not_recorded_as_already_seated() {
     let orch = fixture(1).await;
@@ -576,10 +550,8 @@ async fn demand_moves_waiting_work_ahead_and_records_its_evidence() {
         assert_eq!(receipt[0].0, "");
         assert!(receipt[0].1["to_rank"].as_i64() > receipt[0].1["from_rank"].as_i64());
     }
-    // The value-reason reader ignores demand receipts.
     let (_, _, placement) = queue::filing_snapshot(&orch, "d").await.unwrap();
     assert!(placement.is_some_and(|placement| !placement.id.starts_with("demand:")));
-    // A settle that changes nothing records nothing.
     settle(&orch).await;
     assert_eq!(receipts(&db, "d").await.len(), 1);
     assert_eq!(
@@ -589,15 +561,12 @@ async fn demand_moves_waiting_work_ahead_and_records_its_evidence() {
         Some(0)
     );
 
-    // More threads go first: two threads on the sibling put it ahead of d.
     held(&db, 11, "ws", Some("td"), None, vec![on(4)]).await;
     held(&db, 12, "ws2", Some("tb"), None, vec![on(4)]).await;
     settle(&orch).await;
     assert_eq!(listed(&db).await, ["s", "sibling", "d", "a", "b"]);
 }
 
-/// Authoring a cross-thread gate settles, so the blocker's count and place
-/// are recorded by the time the call returns, with no sweep in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authoring_a_gate_records_its_demand_without_a_sweep() {
     let orch = fixture(1).await;
@@ -627,8 +596,6 @@ async fn authoring_a_gate_records_its_demand_without_a_sweep() {
 async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
     let orch = fixture(1).await;
     let db = orch.db.local.clone();
-    // One unthreaded owner (project p) holds a1..a3, so its placement context
-    // opens no thread store.
     entry(&db, 1, "s", Some("ta")).await;
     entry(&db, 2, "a1", None).await;
     entry(&db, 3, "a2", None).await;
@@ -672,8 +639,6 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
         .as_deref(),
         Some("demand")
     );
-    // The placement bracket carries each entry's tier, so a pairwise ranking
-    // permutes one band and never moves an entry across it.
     let owner = Owner {
         project_id: "p".into(),
         thread_id: None,
@@ -768,7 +733,6 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
         .is_err());
 }
 
-/// A waiter in one database demands a blocker listed from another.
 #[tokio::test]
 async fn a_waiter_in_another_database_counts() {
     let temp = tempfile::tempdir().unwrap();
@@ -821,13 +785,10 @@ async fn a_waiter_in_another_database_counts() {
     assert_eq!(demand.count(), 1);
     assert_eq!(demand.threads.get("q-tb").map(String::as_str), Some("beta"));
     assert_eq!(demand.edges[0].execution_id, "w");
-    // An empty list reads nothing.
     let none = read(&[private, team], &[], &facts, &located).await.unwrap();
     assert!(none.demand.is_empty());
 }
 
-/// The query plans the demand step relies on, from the migrated schema. Each
-/// is printed for the record; the assertions hold the seeks.
 #[tokio::test]
 async fn the_demand_reads_seek() {
     let temp = tempfile::tempdir().unwrap();
@@ -885,8 +846,6 @@ async fn the_demand_reads_seek() {
     println!("BACKFILL EXPLAIN: {backfill_plan:?}");
 }
 
-/// The migration's backfill statement, read from the migration file (whose
-/// number is bound when it lands).
 fn backfill_sql() -> String {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../turso_migrations");
     let file = std::fs::read_dir(&dir)
@@ -912,8 +871,6 @@ fn backfill_sql() -> String {
         .to_string()
 }
 
-/// The backfill sets every issue-naming gate row, satisfied and foreclosed
-/// included, and leaves `tenet_verdict` and `clock` rows NULL.
 #[tokio::test]
 async fn the_backfill_covers_every_issue_naming_gate() {
     let temp = tempfile::tempdir().unwrap();
@@ -992,7 +949,6 @@ async fn the_backfill_covers_every_issue_naming_gate() {
             ("clock".into(), None),
         ]
     );
-    // The one writer agrees with the backfill on every row.
     for (_, predicate, _, _) in &rows {
         let written = cairn_workflow::gates::store::waited_edge(predicate).map(|(_, issue)| issue);
         let backfilled = db
@@ -1015,9 +971,6 @@ async fn endorse_fixture(db: &LocalDb, issue: &str, thread: &str) {
     .unwrap();
 }
 
-/// Statements copied from cairn/8507/1/builder/artifact's Measurement query.
-/// Keep these as measurements over the production receipts, not an imitation
-/// of their predicates in Rust.
 const DEMAND_MEASUREMENTS: &[(&str, usize)] = &[
     ("SELECT COUNT(*) receipts, COUNT(DISTINCT execution_id) entries FROM queue_placements
  WHERE scorer='demand' AND created_at >= :merge AND json_extract(payload,'$.to_rank') < json_extract(payload,'$.from_rank')", 2),
@@ -1064,15 +1017,13 @@ async fn measure_demand(db: &LocalDb) -> Vec<Vec<Vec<String>>> {
 }
 
 async fn measurement_fixture(endorsed: bool) -> Vec<Vec<Vec<String>>> {
-    // update_settings spawns a settle with its own services clone. Configure the
-    // cap directly so every pass uses the measurement clock installed below.
     let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    // WHY: update_settings spawns a detached settle that races hand-seeded rows and held leases.
     orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
         max_concurrent_executions: Some(1),
         ..Default::default()
     });
     seed_project(&orch.db.local, "p").await;
-    // The measurement starts at 100; the default test clock is zero.
     let mut clock = cairn_core_base::services::testing::MockClock::new();
     clock.expect_now().return_const(200_i64);
     clock.expect_now_u64().return_const(200_u64);
@@ -1193,8 +1144,6 @@ async fn measurement_fixture(endorsed: bool) -> Vec<Vec<Vec<String>>> {
             Some(0)
         );
     }
-    // A hand act is audited after the demand placement; the real tier goes
-    // into both sides of its protection evidence.
     queue::move_to(&orch, "d", 2).await.unwrap();
     db.execute(
         "UPDATE queue_overrides SET created_at=(SELECT MAX(created_at)+1 FROM queue_placements)",
@@ -1240,10 +1189,8 @@ async fn endorsement_receipts_preserve_every_8507_measurement() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn support_tier_change_reinserts_only_into_equal_support_bands() {
-    // Build without host workers and set the cap without update_settings's
-    // spawned settle. No sweep or run_job is started in this fixture, so the
-    // reinsertion obligations stay observable without racing a value scorer.
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    // WHY: update_settings spawns a detached settle that races hand-seeded rows and held leases.
     orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
         max_concurrent_executions: Some(1),
         ..Default::default()
@@ -1295,7 +1242,6 @@ async fn support_tier_change_reinserts_only_into_equal_support_bands() {
             .collect::<Vec<_>>(),
         ["s", "a3", "a1", "a2"]
     );
-    // Withdrawal leaves a3 at the head of its new support band.
     write(
         &db,
         "UPDATE issue_endorsements SET ended_at=2,ended_by='withdrawn' WHERE issue_id='i-a3'",
@@ -1317,9 +1263,6 @@ async fn heads_of(db: &LocalDb, id: &str) -> Vec<(String, serde_json::Value)> {
     .unwrap()
 }
 
-/// A stamped fix of an open no-verdict incident passes ordinary waiting work
-/// but no seat; resolving the incident drops the fact on the next settle,
-/// and each change leaves a `head_of_line` receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_main_break_fix_leads_until_its_incident_resolves() {
     let orch = fixture(1).await;

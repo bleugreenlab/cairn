@@ -1,5 +1,3 @@
-//! Advisory filing work shares one deadline; all displayed positions come from
-//! the canonical queue, never from a scorer's proposed ordinal.
 use crate::deadline::Deadline;
 use crate::execution::queue::{
     in_line_phrase, ordinal, seat_cost_phrase, QueueItem, QueueState, SlicePositions,
@@ -24,25 +22,16 @@ static FOREGROUND: LazyLock<tokio::sync::Semaphore> =
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilingSnapshot {
     pub execution_id: String,
-    /// What the reply tells the filer to name the execution by.
     pub execution_uri: String,
     pub as_of: i64,
-    /// Audit only; this is not the visible queued number.
     pub raw_index: Option<usize>,
     pub queued: Option<usize>,
-    /// Its position in the list as a queue read shows it: the number a move
-    /// names.
     #[serde(default)]
     pub position: Option<usize>,
     pub owner_ordinal: Option<usize>,
     pub owner_queued: usize,
-    /// The front of the owner's line ([`SlicePositions::front`]): the earliest
-    /// position a move to which, on an unchanged queue, needs no approval and
-    /// costs no other entry its seat.
     #[serde(default)]
     pub front: Option<usize>,
-    /// The owner's free positions a move to which would cost other entries
-    /// their seats, each with those entries as `project/number`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seat_taking: Vec<(usize, Vec<String>)>,
     pub owner: String,
@@ -53,18 +42,14 @@ pub struct FilingSnapshot {
     pub reason: Option<String>,
     pub forecast: Option<ForecastOutcome>,
     pub project_key: String,
-    /// The issue as the filing reply names it: `project/number`.
     #[serde(default)]
     pub issue: String,
     #[serde(default)]
     pub recipe: String,
-    /// What a held filing waits on, from its gates' census phrases. Set by the
-    /// filing door from its creation-time evaluation, never captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until: Option<String>,
 }
 
-/// Where a held filing stands, for the issue-filing reply.
 pub fn held_standing(held_until: Option<&str>) -> String {
     match held_until {
         Some(until) => format!("held until {until}"),
@@ -73,12 +58,6 @@ pub fn held_standing(held_until: Option<&str>) -> String {
 }
 
 impl FilingSnapshot {
-    /// The issue-filing reply this snapshot speaks for: one sentence naming the
-    /// issue, its recipe and where it stands, with move guidance when queued,
-    /// then a missing forecast only when the filer can change why
-    /// (its text would not scrub of secrets). It leads with the issue, so
-    /// within a batch each filing's provisional text is unique and resolves
-    /// to its own enriched text.
     pub fn filing_line(&self) -> String {
         let standing = match (self.state.as_str(), self.position, self.queued) {
             ("held", ..) => held_standing(self.held_until.as_deref()),
@@ -177,16 +156,13 @@ impl FilingSnapshot {
 #[derive(Default)]
 struct Batch {
     deadline: Option<Deadline>,
-    /// When the batch's filing receipts stop being waited for, set by the first.
     receipt_deadline: Option<tokio::time::Instant>,
     tasks: Vec<tokio::task::JoinHandle<Vec<(String, String)>>>,
     replacements: Vec<(String, String)>,
 }
 tokio::task_local! { static BATCH: Arc<Mutex<Batch>>; }
-/// Mutations stay ordered; only advisory enrichment runs concurrently.
 pub fn scope<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
-    // Box before constructing either async frame: inline write futures are large,
-    // and capturing them again in the task-local wrapper multiplies stack use.
+    // WHY: Box before entering the task-local wrapper so the large write future is not captured inline twice.
     let future = Box::pin(future);
     async move {
         if BATCH.try_with(|_| ()).is_ok() {
@@ -209,9 +185,6 @@ pub fn deadline() -> Deadline {
         })
         .unwrap_or_else(|_| (Instant::now() + BUDGET).into())
 }
-/// When a filing receipt stops being waited for: `wait` after the batch's
-/// first receipt began, shared by every receipt in the batch. Outside a filing
-/// batch, `wait` from now.
 pub fn receipt_deadline(wait: Duration) -> tokio::time::Instant {
     BATCH
         .try_with(|batch| {
@@ -224,8 +197,6 @@ pub fn receipt_deadline(wait: Duration) -> tokio::time::Instant {
         .unwrap_or_else(|_| tokio::time::Instant::now() + wait)
 }
 
-/// Join before sealing the final replay report. Interrupted checkpoints retain
-/// truthful provisional sentences, not unresolved response markers.
 pub async fn finish() {
     let Ok(tasks) = BATCH
         .try_with(|batch| std::mem::take(&mut batch.lock().expect("filing batch poisoned").tasks))
@@ -286,8 +257,6 @@ pub async fn filed(
     filed_held(orch, execution_id, project_id, None).await
 }
 
-/// [`filed`] for a door that knows what a held filing waits on, so both the
-/// provisional and the enriched snapshot say it.
 pub async fn filed_held(
     orch: &Orchestrator,
     execution_id: &str,
@@ -304,9 +273,6 @@ pub async fn filed_held(
     .await
 }
 
-/// The filing's first placement capture. It reads the run queue, which stores
-/// what it reconciles, under the filing deadline: that deadline may stop
-/// waiting for the write but must not cut it off.
 async fn shielded_capture(
     orch: &Orchestrator,
     execution_id: &str,
@@ -341,7 +307,6 @@ async fn filed_with_capture_mode(
     held_until: Option<String>,
 ) -> Option<FilingSnapshot> {
     let deadline = deadline();
-    // Capture the ranking fact before waiting on any advisory work.
     let mut provisional = deadline.timeout(initial).await.ok()?.ok()?;
     provisional.held_until = held_until.clone();
     let held = provisional.state == "held";
@@ -366,7 +331,6 @@ async fn filed_with_capture_mode(
                 .and_then(Result::ok)
                 .unwrap_or_else(|| before.clone());
             after.held_until = before.held_until.clone();
-            // Each door shows one of the two renderings; both resolve.
             vec![
                 (before.line(), after.line()),
                 (before.filing_line(), after.filing_line()),
@@ -451,9 +415,7 @@ async fn enrich_admitted(
         ))
     };
     if let Some(outcome) = &forecast {
-        // Awaited, so the stored forecast is the returned one and no write from
-        // this filing lands after it returns; a caller's deadline may stop
-        // waiting, but the write still runs to its end.
+        // WHY: Await the shielded write so a completed filing cannot leave its forecast write behind.
         let (persist_orch, persist_id, persist_outcome) =
             (orch.clone(), execution_id.to_owned(), outcome.clone());
         let persisted = cairn_common::task::to_completion(async move {
@@ -538,8 +500,7 @@ async fn forecast(
     if let Some(job_id) = job_id {
         let orch = orch.clone();
         cairn_common::task::spawn(async move {
-            // Read before the snapshot, as in the pairwise evidence task: a
-            // call settling during this write must still be followed up.
+            // WHY: Read settlement before the snapshot so settlement during persistence still triggers a follow-up.
             let settled = accounting.is_settled();
             if let Err(error) = persist_forecast_accounting(&orch, &job_id, &accounting).await {
                 log::error!("forecast accounting: {error}");
@@ -794,8 +755,6 @@ pub(super) async fn assert_forecast_roundtrip(
     project_id: &str,
 ) {
     let execution_id = filed.execution_id.as_str();
-    // The filing's own forecast is stored by the time its reply exists, so no
-    // write from it can overtake the fixtures injected below.
     let stored = orch
         .db
         .local
@@ -877,8 +836,6 @@ pub(super) async fn assert_forecast_roundtrip(
     }
 }
 
-/// The insertion job owns one filing forecast; cumulative deltas make a late
-/// usage receipt idempotent without inventing a pairwise comparison.
 async fn persist_forecast_accounting(
     orch: &Orchestrator,
     job_id: &str,
@@ -967,7 +924,6 @@ mod tests {
         let state = QueueState {
             global_cap: 1,
             items: vec![
-                // The incumbent is shown first despite a lower stored priority.
                 item("seat", 4, Some(QueuePlace::Seat { place: 1, of: 1 })),
                 item("before", 2, Some(QueuePlace::Line { place: 1 })),
                 item("other", 1, Some(QueuePlace::Line { place: 2 })),
@@ -982,8 +938,6 @@ mod tests {
             .map(|s| (s.to_string(), format!("p/{s}")))
             .collect();
         let uri = || "cairn://p/p/5/executions/1".to_string();
-        // As the move computes it: position 1 is the seat whose holder a move
-        // there would push out; 2 is the front of the line.
         let positions = SlicePositions {
             seat_free: vec![2, 4, 5, 6],
             seat_taking: vec![crate::execution::queue::SeatTaking {
@@ -1050,9 +1004,6 @@ mod tests {
         assert!(seated.line().starts_with("It is running 1/1"));
         assert_eq!(seated.owner_ordinal, None);
     }
-    /// The issue-filing reply names the issue, recipe and standing. Queued
-    /// work offers a move with its approval boundary; running work stays terse.
-    /// No epoch and no forecast it cannot change.
     #[test]
     fn filing_line_offers_moves_for_queued_work_and_keeps_running_work_terse() {
         use crate::judgment::token_forecast::contract::NotApplicableReason;
@@ -1089,8 +1040,6 @@ mod tests {
             "cairn/8639 on recipe build; it is running 1/1."
         );
         let queued = snapshot("line");
-        // Both numbers are named: the list position a move takes, and the
-        // place in line for a seat.
         assert!(queued.filing_line().starts_with(
             "cairn/8639 on recipe build; it is at position 2, 3rd in line for a seat."
         ));
@@ -1104,7 +1053,6 @@ mod tests {
             "cairn/8639 on recipe build; it is held until after cairn://p/cairn/8629 resolves (no verdict yet)."
         );
 
-        // A forecast missing for a reason the filer can change is said.
         let mut unscrubbed = snapshot("seat");
         unscrubbed.forecast = Some(ForecastOutcome::unavailable(
             UnavailableReason::ScrubUnavailable,
@@ -1118,8 +1066,6 @@ mod tests {
         }
     }
 
-    /// The filer copies the move hint; a raw id is the one name it can neither
-    /// reconstruct nor recognise later.
     #[test]
     fn filing_line_names_the_execution_by_its_uri_and_never_its_id() {
         let id = "8f753730-5a2b-4c80-9f21-47a5d6b23910";
@@ -1172,7 +1118,6 @@ mod tests {
             assert!(!reply.to_lowercase().contains("overlap"), "{reply}");
         })
         .await;
-        // Filings get the lexical filing receipt; no overlap job is queued.
         assert_eq!(
             orch.db
                 .local

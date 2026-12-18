@@ -1,12 +1,3 @@
-//! Acceptance for placement through the one queue authority, on a migrated
-//! database: `queue::apply_placement` permutes only one owner's movable
-//! positions, refuses anything a stale snapshot or a dead lease proposes, and
-//! applies a lease's permutation at most once; first membership creates its
-//! insertion obligation in the same private transaction as the row.
-//!
-//! Owners are unthreaded (project `p` against project `q`), so direction is
-//! the explicit empty project block and no thread store is opened.
-
 use std::collections::HashMap;
 
 use cairn_db::turso::params;
@@ -43,21 +34,14 @@ async fn seed_projects(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// Stores the cap without `update_settings`'s spawned settle. On a bare
-/// orchestrator that pass runs on its own detached thread, which a loaded
-/// machine can start at any later point of the test: between a hand-written
-/// row and the executions filed after it, or right after a reparent, where it
-/// reinserts the moved subject and reopens a job the test holds leased. Every
-/// pass these tests depend on, they run themselves.
 fn set_cap(orch: &Orchestrator, cap: i64) {
+    // WHY: update_settings spawns a detached settle that races hand-seeded rows and held leases.
     orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
         max_concurrent_executions: Some(cap as _),
         ..Default::default()
     });
 }
 
-/// Runnable execution `id` on issue `i-{id}` in `project`; `n` is both its
-/// issue number and when it became runnable, so it orders joiners.
 async fn file(db: &LocalDb, n: usize, id: &str, project: &str) {
     db.execute_script(format!(
         "INSERT INTO issues(id,project_id,number,title,description,status,created_at,updated_at)
@@ -69,7 +53,6 @@ async fn file(db: &LocalDb, n: usize, id: &str, project: &str) {
     .unwrap();
 }
 
-/// The unparked list in stored order.
 async fn listed(db: &LocalDb) -> Vec<String> {
     db.query_all(
         "SELECT execution_id FROM run_queue WHERE parked_at IS NULL ORDER BY rank, execution_id",
@@ -124,9 +107,6 @@ fn reversed(ids: &[String]) -> Vec<String> {
     ids.iter().rev().cloned().collect()
 }
 
-/// Protect `id` where the list shows it: an operator's move before the entry
-/// shown after it, or after the one shown before it when it is last. A move
-/// names a shown place, so a stored rank would not pin it in place.
 async fn pin_in_place(orch: &Orchestrator, id: &str) {
     let shown: Vec<String> = queue::read(orch)
         .await
@@ -158,10 +138,6 @@ async fn pin_in_place(orch: &Orchestrator, id: &str) {
     .unwrap();
 }
 
-/// Interleaved owners with a seat, an unknown row, a pin, a parked entry and
-/// a displaced (active, unseated) entry: the owner's dormant and displaced
-/// entries trade places among their own positions, and every other index,
-/// the seated set and the protection stay exactly where they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn placement_permutes_only_the_owners_movable_positions() {
     let orch = fixture().await;
@@ -178,7 +154,6 @@ async fn placement_permutes_only_the_owners_movable_positions() {
     crate::execution::queue::tests::seed_job(&db, "a2", "j-a2", "running").await;
     crate::execution::queue::tests::seed_stored_status(&db).await;
     queue::read(&orch).await.unwrap();
-    // A row no open database knows, recorded under owner p: never movable.
     db.execute(
         "INSERT INTO run_queue(execution_id,issue_id,rank,added_at,project_id,owner_key,membership_id)
          VALUES('ghost','i-ghost',100,1,'p',?1,'m-ghost')",
@@ -254,7 +229,6 @@ async fn placement_permutes_only_the_owners_movable_positions() {
         "ranking seats and unseats no one"
     );
     assert!(state.item("parked").unwrap().parked);
-    // Owner q's own view is untouched by p's ranking.
     let other = queue::placement_snapshot(&orch, &b).await.unwrap();
     assert_eq!(movable(&other), ["b1", "b2", "b3"]);
     assert_eq!(
@@ -289,8 +263,6 @@ async fn placement_permutes_only_the_owners_movable_positions() {
     for id in ["a1", "a2", "a3", "new"] {
         pin_in_place(&orch, id).await;
     }
-    // p now has only a seat, pins, a parked row and an unknown identity.
-    // None warrants even a direction read; q is returned once, not per row.
     let eligible = queue::placement_context_owners(&orch).await.unwrap();
     assert_eq!(
         eligible.iter().map(|(o, _)| o.key()).collect::<Vec<_>>(),
@@ -298,9 +270,6 @@ async fn placement_permutes_only_the_owners_movable_positions() {
     );
 }
 
-/// Dropping out of the list ends a membership: its job is cancelled, the
-/// rejoin gets a new incarnation and a new obligation, and a lease from the
-/// old incarnation cannot apply even to a fresh, valid snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lease_from_a_prior_membership_cannot_apply_after_drop_and_rejoin() {
     let orch = fixture().await;
@@ -361,8 +330,6 @@ async fn a_lease_from_a_prior_membership_cannot_apply_after_drop_and_rejoin() {
     assert_eq!(listed(&db).await, ["seat", "a1", "a2"]);
 }
 
-/// Two concurrent applications of one leased proposal move the list once,
-/// and replaying the same lease against a fresh snapshot is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leased_proposal_applies_exactly_once() {
     let orch = fixture().await;
@@ -406,9 +373,6 @@ async fn a_leased_proposal_applies_exactly_once() {
     );
 }
 
-/// A proposal computed before a cap change, an issue text edit, a reparent
-/// or a manual move is refused without touching any rank, while the same
-/// lease applies a proposal computed afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     let orch = fixture().await;
@@ -432,8 +396,6 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     queue::read(&orch).await.unwrap();
     let lease = lease(&orch, "a4").await;
 
-    // A fresh snapshot of the former owner is not authority to complete an
-    // insertion whose subject has just moved to another owner.
     db.execute(
         "UPDATE issues SET parent_thread_id=?1 WHERE id='i-a4'",
         params![thread_id.as_str()],
@@ -509,7 +471,6 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     })
     .await;
 
-    // a1 now belongs to thread t and a3 is pinned: only a2 and a4 move.
     let snapshot = queue::placement_snapshot(&orch, &a).await.unwrap();
     assert_eq!(movable(&snapshot), ["a2", "a4"]);
     let ordered = reversed(&movable(&snapshot));
@@ -520,8 +481,6 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     );
     assert_eq!(listed(&db).await, ["seat", "a1", "b1", "a4", "a3", "a2"]);
 
-    // Reuse this fixture for the real committed context sources. A thread's
-    // working notes and touch timestamps are not its direction.
     use crate::threads::db_store::{self, WriteScope, WriteStatement};
     let scope = WriteScope {
         thread_id: thread_id.clone(),
@@ -726,9 +685,6 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     );
     assert_eq!(listed(&db).await, unchanged);
 
-    // The cross-store window is intentional: a commit after the final read
-    // may race the rank transaction, but its applied version cannot hide the
-    // newer direction from the next sweep.
     let ranked = reversed(&movable(&approved));
     assert!(queue::apply_placement_with_precommit(&orch,&approved,&rescore,&ranked,async {
         write_direction(&orch,&scope,&["UPDATE intent SET current_intent='Persist every recovery obligation before acting' WHERE id=1"]).await.unwrap();
@@ -749,8 +705,6 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
         ("pending", latest.context.version.as_str())
     );
     assert_eq!(pending.2, pending.3 + 1800);
-    // A source change observed on one sweep and reverted on another must
-    // withdraw the desired ranking, rather than spending at the throttle edge.
     write_direction(
         &orch,
         &scope,
@@ -767,7 +721,6 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
         .await
         .unwrap()
         .is_none());
-    // Re-observing a later committed version schedules normally again.
     write_direction(
         &orch, &scope,
         &["UPDATE intent SET current_intent='Persist every recovery obligation before acting' WHERE id=1"],
@@ -810,17 +763,10 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     );
 }
 
-/// A crash inside the membership transaction leaves neither the row nor its
-/// obligation; the next pass recreates both. After a restart an expired lease
-/// is reclaimed under a new generation, and the stale holder can neither
-/// apply nor release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn membership_and_its_obligation_commit_together_and_expired_leases_are_reclaimed() {
     let orch = fixture().await;
     let db = orch.db.local.clone();
-    // The executions are filed only after the rollback is checked: the
-    // fixture's cap change spawns a settle, which must find nothing to join
-    // while the crashed transaction's absence is being asserted.
     let now = orch.services.clock.now();
     let rows: Vec<StoredRow> = ["seat", "a1", "a2"]
         .iter()
@@ -962,7 +908,6 @@ async fn count(
         .unwrap()
 }
 
-/// Each listed row's identity and version, by execution.
 async fn identities(db: &LocalDb) -> Vec<String> {
     db.query_all(
         "SELECT execution_id||' '||membership_id||' '||owner_key||' '||version
@@ -974,17 +919,10 @@ async fn identities(db: &LocalDb) -> Vec<String> {
     .unwrap()
 }
 
-/// The rollout and steady state of membership identity. Rows listed before
-/// placement existed (membership `''`) gain identity on their next pass with
-/// no ranking work, no movement and no first-sweep rescore; a pass that
-/// changes nothing opens no write; a reparent refreshes identity and pin in
-/// place; a rerun inherits its sibling's place and protection as an applied
-/// receipt on a completed carrier, never as pending ranking work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     let orch = fixture().await;
     let db = orch.db.local.clone();
-    // Listed by an earlier build, by hand out of filing order.
     db.execute_script(
         "INSERT INTO run_queue(execution_id,issue_id,rank,added_at)
            VALUES('seat','i-seat',1,1),('a2','i-a2',2,1),('a1','i-a1',3,1);",
@@ -1023,7 +961,6 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
         0
     );
 
-    // Nothing changed: the pass reads and decides, and opens no write.
     let before = identities(&db).await;
     crate::execution::jobs::parked_writes::journal_startup_writes_landed(&orch);
     let writes = db.write_transaction_count();
@@ -1035,8 +972,6 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     );
     assert_eq!(identities(&db).await, before);
 
-    // A pinned entry reparented to another project keeps its membership; its
-    // identity and its pin follow the new owner.
     let a1 = membership(&db, "a1").await;
     pin_in_place(&orch, "a1").await;
     pin_in_place(&orch, "a2").await;
@@ -1069,9 +1004,6 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     );
     assert_eq!(listed(&db).await, ["seat", "a2", "a1"]);
 
-    // A rerun of a2's issue (its pending successor, beside the canonical
-    // run) joins directly behind it and inherits its place and its pin; the
-    // sibling keeps its own.
     db.execute_script(
         "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,lifecycle,started_at,seq)
            VALUES('a2r','recipe-default','i-a2','p','running','pending',4,2);",
@@ -1161,8 +1093,6 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
         "protection is membership-local: the sibling keeps its pin"
     );
 
-    // An unpinned sibling passes on its place and nothing else, and a sweep
-    // leaves both inherited places where they are.
     db.execute_script(
         "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,lifecycle,started_at,seq)
            VALUES('seatr','recipe-default','i-seat','p','running','pending',5,2);",
@@ -1198,19 +1128,12 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The worker through the production scorer, over an injected decide transport
-// ---------------------------------------------------------------------------
-
 use cairn_models::interface::complete::{
     Complete, CompletionCall, CompletionError, CompletionReply,
 };
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
-/// Answers each pairwise question for the issue filed later, whichever side
-/// of the prompt it is on: the inverse of filing order, so any movement is
-/// the scorer's doing. Only placement prompts are scripted.
 struct Inverted {
     filed: HashMap<String, i64>,
     blocked: std::sync::Mutex<bool>,
@@ -1218,12 +1141,9 @@ struct Inverted {
     calls: AtomicUsize,
     started: tokio::sync::Notify,
     on_call: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// The provider answers every placement prompt with an error.
     failing: std::sync::atomic::AtomicBool,
 }
 
-/// Unblocks the scripted provider when dropped, so a failing test cannot
-/// leave its calls parked.
 struct ReleaseProvider(Arc<Inverted>);
 impl Drop for ReleaseProvider {
     fn drop(&mut self) {
@@ -1248,7 +1168,6 @@ impl Inverted {
         })
     }
 
-    /// The ids behind `A:` and `B:` in the rendered placement prompt.
     fn pair(body: &serde_json::Value) -> Option<(String, String)> {
         fn input(value: &serde_json::Value) -> Option<&str> {
             match value {
@@ -1315,8 +1234,6 @@ impl Complete for Inverted {
 
 use std::sync::Arc;
 
-/// Records each placement prompt as the provider received it, then answers
-/// through the wrapped transport.
 struct Recorder {
     inner: Arc<Inverted>,
     prompts: std::sync::Mutex<Vec<String>>,
@@ -1345,8 +1262,6 @@ async fn transport_fixture(scorer: Arc<Inverted>) -> Orchestrator {
     orch
 }
 
-/// A held launch of `id`: below the line it wants a seat, so it has a place
-/// in the one line.
 async fn want(db: &LocalDb, id: &str) {
     db.execute_script(format!(
         "INSERT INTO jobs(id,execution_id,project_id,status,created_at,updated_at)
@@ -1361,7 +1276,6 @@ async fn want(db: &LocalDb, id: &str) {
     .unwrap();
 }
 
-/// `held` were placed before this test begins; `new` is the filing.
 async fn lane(orch: &Orchestrator, held: &[(&str, usize)], new: (&str, usize)) {
     let db = &orch.db.local;
     file(db, 1, "seat", "p").await;
@@ -1383,14 +1297,6 @@ async fn lane(orch: &Orchestrator, held: &[(&str, usize)], new: (&str, usize)) {
     queue::read(orch).await.unwrap();
 }
 
-/// The deadline for a foreground placement whose outcome, not its timing, is
-/// under test: the production budget, injected and never fired. Every budget
-/// miss in placement returns `Ok` with the order unapplied, so a clock expiry
-/// on a loaded machine reads as a wrong order. An injected bound survives
-/// `earlier` (the reply reserve and the worker `SLICE`) without regaining a
-/// clock, so ranking cannot expire; only the forecast keeps `at` as its clock.
-/// Expiry itself is tested by firing this bound under a scorer that never
-/// answers.
 fn unexpiring() -> crate::deadline::Deadline {
     let (deadline, _never_fired) = crate::deadline::Deadline::injected(
         Instant::now() + super::filing::BUDGET,
@@ -1399,8 +1305,6 @@ fn unexpiring() -> crate::deadline::Deadline {
     deadline
 }
 
-/// Polls `probe` until `done` holds. A condition that can never hold fails
-/// here with its last observation instead of spinning to the harness timeout.
 async fn settles<T, Fut>(what: &str, mut probe: impl FnMut() -> Fut, done: impl Fn(&T) -> bool) -> T
 where
     T: std::fmt::Debug,
@@ -1420,22 +1324,12 @@ where
     }
 }
 
-/// One gate sweep with every job it dispatches run to the end. Each job's
-/// slice is `unexpiring()`: dispatch and the throttle are under test, and a
-/// wall-clock slice on a loaded machine would defer the job instead.
 async fn sweep_to_completion(orch: &Orchestrator) {
     for worker in super::jobs::sweep_within(orch, unexpiring).await.unwrap() {
         worker.await.unwrap();
     }
 }
 
-/// The production scorer over an inverted transport: the filing lands first
-/// among the lane's held work and the reply names that place; a rescore
-/// through the sweep re-sorts the unpinned entries and leaves the pin at its
-/// index; every evidence table reads through `cairn://db`.
-/// Both transport tests share the process-wide placement permits
-/// (`jobs::permits`); one's background sweep must not starve the other's
-/// foreground attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(placement_permits)]
 async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin() {
@@ -1463,8 +1357,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
         "{}",
         filed.line()
     );
-    // Binary search over three held entries: two comparisons, each asked in
-    // both orders.
     assert_eq!(scorer.calls.load(SeqCst), 4);
     let job = insertion_job(&db, "new").await;
     let (calls, status) = db
@@ -1490,8 +1382,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
         .as_deref(),
         Some("Ranked by pairwise v1")
     );
-    // The evidence replays exactly what reached the provider: each stored
-    // comparison's sanitized inputs, in both orders, were sent.
     let stored = db
         .query_all(
             "SELECT json_extract(payload,'$.forward_input'), json_extract(payload,'$.reverse_input')
@@ -1512,7 +1402,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
             );
         }
     }
-    // The forecast half of the same filing reply, through all three outcomes.
     super::filing::assert_forecast_roundtrip(&orch, &filed, "p").await;
 
     pin_in_place(&orch, "a1").await;
@@ -1523,7 +1412,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
             |row| row.text(0),
         )
     };
-    // First observation establishes a baseline without moving existing work.
     let before_baseline = listed(&db).await;
     let calls_before_baseline = scorer.calls.load(SeqCst);
     super::jobs::reconcile_contexts(&orch).await.unwrap();
@@ -1531,7 +1419,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     assert_eq!(listed(&db).await, before_baseline);
     assert_eq!(scorer.calls.load(SeqCst), calls_before_baseline);
     assert!(open_rescores().await.unwrap().is_empty());
-    // An actual later approved tenet triggers the first ranking around the pin.
     approve_direction(&orch, "Rank by value within factual equals.").await;
     sweep_to_completion(&orch).await;
     assert_eq!(listed(&db).await, ["seat", "new", "a1", "a3", "a2"]);
@@ -1542,7 +1429,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
         "an unchanged context schedules no rescore"
     );
 
-    // Out of order by hand, then released: only a context change re-sorts it.
     queue::move_to(&orch, "a2", 3).await.unwrap();
     queue::apply_override(
         &orch,
@@ -1561,9 +1447,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     let disturbed = ["seat", "new", "a2", "a1", "a3"];
     assert_eq!(listed(&db).await, disturbed);
 
-    // A committed project tenet changes the unthreaded owner's context; the
-    // sweep finds it by comparison and schedules the re-sort under the
-    // thirty-minute bound.
     let now = orch.services.clock.now();
     approve_direction(&orch, "Newer work matters more.").await;
     sweep_to_completion(&orch).await;
@@ -1580,7 +1463,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     assert_eq!(state, "pending", "the approved tenet schedules a rescore");
     assert!(next >= now + 1_700, "deferred to the thirty-minute bound");
     assert_eq!(listed(&db).await, disturbed);
-    // The bound passes.
     db.execute(
         "UPDATE queue_placement_jobs SET next_attempt_at = 0 WHERE id = ?1",
         params![rescore.as_str()],
@@ -1616,12 +1498,9 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
             .await
             .unwrap()
             .len();
-        // That each table reads through cairn://db is proven at the surface:
-        // cairn-resources `placement_evidence_tables_read_through_the_db_resource`.
         assert!(n > 0, "{table} holds evidence");
     }
 
-    // Membership also creates obligations for subjects that cannot move.
     for subject in ["seat", "a1"] {
         let job = insertion_job(&db, subject).await;
         db.execute(
@@ -1671,10 +1550,6 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     }
 }
 
-/// A scorer slower than the filing budget: the reply returns inside the
-/// deadline at the tail with `ranking pending`; the sweep later applies the
-/// ranking once, a repeated sweep or foreground attempt applies nothing more,
-/// and the late request's usage is recorded, not counted as zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(placement_permits)]
 async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
@@ -1691,16 +1566,12 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
     *scorer.on_call.lock().unwrap() = Some(Arc::new(move || {
         let orch = callback_orch.clone();
         let runtime = runtime.clone();
-        // A real settle must finish before this transport call can return.
-        // A helper thread also works when the transport runs on a runtime thread.
         std::thread::spawn(move || runtime.block_on(queue::read(&orch)).unwrap())
             .join()
             .unwrap();
         reads.fetch_add(1, SeqCst);
     }));
 
-    // Fire all derived bounds together. This tests cancellation and accounting,
-    // not the relative ordering of the reply reserve and the worker slice.
     let (deadline, expire) = crate::deadline::Deadline::injected(
         Instant::now() + super::filing::BUDGET,
         super::filing::BUDGET,
@@ -1749,11 +1620,6 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
     let job = insertion_job(&db, "new").await;
     assert_eq!(job_state(&db, &job).await.as_deref(), Some("pending"));
 
-    // The cancelled decision records its evidence before its blocked transport
-    // returns; provider completion may update usage, never that answer. The
-    // deadline cut it off, so the record says so rather than blaming the
-    // provider, and the job is due again at the next sweep rather than after
-    // the provider backoff.
     let next = db
         .query_one(
             "SELECT next_attempt_at FROM queue_placement_jobs WHERE id=?1",
@@ -1792,7 +1658,6 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
                 .contains("deadline"));
         }
     }
-    // At the next sweep, with a prompt provider.
     drop(release);
     db.execute(
         "UPDATE queue_placement_jobs SET next_attempt_at = 0 WHERE id = ?1",
@@ -1800,16 +1665,12 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
     )
     .await
     .unwrap();
-    // The durable job, claimed on its own before any sweep.
     super::jobs::enrich(&orch, "new", unexpiring())
         .await
         .unwrap();
     assert_eq!(listed(&db).await, ["seat", "new", "a1", "a2"]);
     assert_eq!(job_state(&db, &job).await.as_deref(), Some("completed"));
 
-    // One late comparison (two requests) and two prompt ones (four). The
-    // late pair settles while its first accounting write may be in flight;
-    // its tokens must still land.
     settles(
         "late usage on the insertion job's account",
         move || async move {
@@ -1855,9 +1716,6 @@ async fn a_slow_scorer_falls_back_at_the_deadline_and_completes_once_later() {
         assert_eq!(record["completed"], true);
     }
 
-    // The first sweep baselines this owner's context instead of ranking it:
-    // no provider call, no movement, no open rescore. Sweeps never re-apply
-    // the completed insertion, and every provider call is on some account.
     super::jobs::sweep(&orch).await.unwrap();
     let calls = &scorer.calls;
     let (open, sent, accounted) = settles(
@@ -1966,8 +1824,6 @@ async fn passive_summaries_merge_disjoint_pending_moves() {
     }
 }
 
-/// Approve a standing tenet for project `p`: a real direction change, which
-/// the next context reconciliation turns into a rescore obligation.
 async fn approve_direction(orch: &Orchestrator, statement: &str) {
     use crate::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
     use cairn_common::identity::PrincipalRef;
@@ -2018,9 +1874,6 @@ async fn approve_direction(orch: &Orchestrator, statement: &str) {
     .unwrap();
 }
 
-/// An owner-wide rescore value-ranks every fact tier, each on its own: two
-/// waiting entries in demand band 1 are reordered by the scorer, the band-0
-/// entries are reordered among themselves, and no comparison crosses bands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(placement_permits)]
 async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
@@ -2028,7 +1881,6 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
     let orch = transport_fixture(scorer.clone()).await;
     let db = orch.db.local.clone();
     lane(&orch, &[("a1", 2), ("a2", 3), ("a3", 4)], ("a4", 5)).await;
-    // Other threads' held work waits on a1 and on a2, so both join band 1.
     queue::seeded_under_lock(async {
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,created_at,updated_at)
@@ -2058,20 +1910,14 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
     })
     .await;
     queue::settle(&orch).await.unwrap();
-    // Placement jobs run only when a test sweeps or runs one: a bare
-    // orchestrator never starts the gate sweep loop that dispatches them. So
-    // the band change's reinsertions wait here, and the order changes only
-    // through the job this test runs below.
     let unranked = ["seat", "a1", "a2", "a3", "a4"];
     assert_eq!(listed(&db).await, unranked);
-    // Only the rescore ranks here: retire the band change's reinsertions.
     db.execute(
         "UPDATE queue_placement_jobs SET state='completed' WHERE kind='insertion'",
         (),
     )
     .await
     .unwrap();
-    // The first observation records the context baseline and requests nothing.
     super::jobs::reconcile_contexts(&orch).await.unwrap();
     let calls_before = scorer.calls.load(SeqCst);
     let comparisons = || {
@@ -2088,10 +1934,6 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
         .map(|(id, ..)| id)
         .collect();
     approve_direction(&orch, "Rank by value within factual equals.").await;
-    // The approved tenet changes the owner's context, which requests the
-    // rescore. Run that one job directly: a sweep shares its two permits with
-    // the filings' other due work and cuts each job into wall-clock slices,
-    // and a slice that expires mid-comparison defers the job to a later sweep.
     super::jobs::reconcile_contexts(&orch).await.unwrap();
     let rescore = format!("rescore:{}", owner("p").key());
     assert_eq!(job_state(&db, &rescore).await.as_deref(), Some("pending"));
@@ -2104,7 +1946,6 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
         .await
         .unwrap();
     assert_eq!(job_state(&db, &rescore).await.as_deref(), Some("completed"));
-    // Inverted: the later filing goes first within each band.
     assert_eq!(listed(&db).await, ["seat", "a2", "a1", "a4", "a3"]);
     let pairs: Vec<_> = comparisons()
         .await
@@ -2129,7 +1970,6 @@ async fn a_rescore_value_ranks_every_demand_band_on_its_own() {
     );
 }
 
-/// The job's retry time, its run of slice expiries, and its backoff reason.
 async fn retry_record(db: &LocalDb, job: &str) -> (i64, Option<i64>, Option<String>) {
     db.query_one(
         "SELECT next_attempt_at, json_extract(payload,'$.slice_expiries'), json_extract(payload,'$.backoff_reason')
@@ -2141,11 +1981,6 @@ async fn retry_record(db: &LocalDb, job: &str) -> (i64, Option<i64>, Option<Stri
     .unwrap()
 }
 
-/// A provider that fails keeps `unavailable` evidence and the provider
-/// backoff. A slice its own deadline cuts off mid-comparison is retried at the
-/// next sweep, until enough slices in a row land no answer; then the job backs
-/// off under a reason that names its slow comparisons, not the provider. A
-/// slice that lands an answer ends the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(placement_permits)]
 async fn only_a_provider_failure_or_repeated_slice_expiries_back_a_job_off() {
@@ -2170,8 +2005,6 @@ async fn only_a_provider_failure_or_repeated_slice_expiries_back_a_job_off() {
     assert!(next >= now + 60, "a provider failure keeps its backoff");
     assert_eq!((expiries, reason), (None, None));
 
-    // Each slice's comparison is cut off with both orders at the provider.
-    // Blocked calls hold decision permits (eight process-wide) until released.
     *scorer.blocked.lock().unwrap() = true;
     let release = ReleaseProvider(scorer.clone());
     for expiry in 1..=SLICE_EXPIRY_LIMIT {
@@ -2209,7 +2042,6 @@ async fn only_a_provider_failure_or_repeated_slice_expiries_back_a_job_off() {
             assert_eq!(reason.as_deref(), Some(SLOW_COMPARISONS));
         }
     }
-    // A cut-off comparison may record after its slice has returned.
     let (rows, job_id) = (&db, job.as_str());
     let mut outcomes = settles(
         "every comparison's evidence",
@@ -2239,9 +2071,6 @@ async fn only_a_provider_failure_or_repeated_slice_expiries_back_a_job_off() {
     assert_eq!((expiries, reason), (None, None));
 }
 
-/// A slice that runs out while its apply's write transaction is open does not
-/// cut the write off: the apply commits, the job records it as applied, and no
-/// transaction is left behind for the next AUTOINCREMENT insert to wait on.
 #[tokio::test]
 async fn a_slice_that_runs_out_mid_apply_leaves_the_apply_to_commit_and_be_recorded() {
     let orch = transport_fixture(Inverted::new(&[("a1", 2), ("a2", 3), ("new", 4)])).await;
@@ -2270,8 +2099,6 @@ async fn a_slice_that_runs_out_mid_apply_leaves_the_apply_to_commit_and_be_recor
         _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("the apply never began writing"),
     }
     expire.fire();
-    // Before the fix the slice dropped the apply here, mid-transaction, and
-    // released the job as an expired slice.
     let ended_mid_write = tokio::time::timeout(Duration::from_millis(200), &mut slice)
         .await
         .is_ok();

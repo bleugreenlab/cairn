@@ -1,4 +1,3 @@
-//! Durable, sliced pairwise ordering. Only queue authority installs a permutation.
 use super::{
     context::hash,
     projection::Owner,
@@ -18,27 +17,14 @@ use std::{
 
 const SLICE: Duration = Duration::from_secs(5);
 pub(super) const MAX_COMPARISONS: usize = 32;
-/// The retry delay, in seconds, after a provider could not answer, and after
-/// `SLICE_EXPIRY_LIMIT` slices in a row lost to their own deadline.
 const BACKOFF_SECS: i64 = 60;
-/// Slices in a row a job may lose to its own deadline mid-comparison, landing
-/// no answer, before it backs off: a comparison that always outlives the slice
-/// would otherwise retry at every sweep.
 pub(super) const SLICE_EXPIRY_LIMIT: i64 = 3;
-/// The job record's `backoff_reason` for that backoff, so it never reads as
-/// provider trouble.
 pub(super) const SLOW_COMPARISONS: &str = "its comparisons take longer than the placement slice";
 
-/// How a slice that ended without finishing its job is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retry {
-    /// At the next sweep: the slice used its comparison allowance, landed an
-    /// answer before its deadline, or the job released itself.
     Prompt,
-    /// After `BACKOFF_SECS`: the provider could not answer.
     ProviderBackoff,
-    /// The job's own deadline cut a comparison off before the slice landed
-    /// any answer. Retried at the next sweep until `SLICE_EXPIRY_LIMIT`.
     SliceExpired,
 }
 pub(super) fn permits() -> &'static Arc<tokio::sync::Semaphore> {
@@ -55,10 +41,6 @@ struct Progress {
     hi: usize,
     #[serde(default)]
     compared: bool,
-    /// An owner-wide rescore's fact tier per entry. `sorted` stays grouped by
-    /// tier, highest first, and each entry is searched for only within its
-    /// own band, so every band is value-ranked and none is compared across.
-    /// Empty for an insertion, which ranks within its subject's band only.
     #[serde(default)]
     tiers: std::collections::BTreeMap<String, super::projection::FactTier>,
 }
@@ -178,7 +160,6 @@ pub async fn enrich(
     let Ok(Ok(permit)) = permit else {
         return Ok(());
     };
-    // A filing that stops waiting must not cut the job's own writes off.
     let (orch, id) = (
         orch.clone(),
         format!("insertion:{execution_id}:{membership}"),
@@ -189,15 +170,12 @@ pub async fn enrich(
     })
     .await
 }
-/// How a slice of a job's work ends: with its outcome, or with a placement to
-/// apply, which [`apply_outside_slice`] runs.
 pub(super) enum Step {
     Done((bool, String, Retry)),
     Apply {
         snapshot: Box<PlacementSnapshot>,
         ordered: Vec<String>,
         reason: &'static str,
-        /// The progress the job records when the placement applies.
         progress: String,
     },
 }
@@ -281,13 +259,7 @@ pub(super) async fn run_job(
         }
     }
 }
-/// Applies the placement a slice settled on, outside the slice. An expired
-/// slice does not begin one. Once begun it runs on its own task to its end, so
-/// neither the slice nor a caller that stops waiting can cut its write off
-/// between `BEGIN` and `COMMIT`, and the job records what it did. The whole
-/// apply is the task, queue lock included: awaiting a spawned write while
-/// holding the lock can starve it. A late apply that lost its lease is a no-op:
-/// its write rechecks the lease and generation inside the transaction.
+// WHY: Shield the whole apply, including lock acquisition, so cancellation cannot strand a transaction or starve a spawned writer under the queue lock.
 async fn apply_outside_slice(
     orch: &Orchestrator,
     lease: &Lease,
@@ -299,7 +271,6 @@ async fn apply_outside_slice(
 ) -> Result<(bool, String, Retry), String> {
     let snapshot = *snapshot;
     if deadline.expired() {
-        // Not a comparison cut off, so it does not count toward the backoff.
         let progress = current_progress(orch, lease).await?;
         return Ok((false, progress, Retry::Prompt));
     }
@@ -315,8 +286,6 @@ async fn apply_outside_slice(
     ))
 }
 
-/// The progress this holder last checkpointed, or the lease's own when it
-/// checkpointed none.
 async fn current_progress(orch: &Orchestrator, lease: &Lease) -> Result<String, String> {
     Ok(orch.db.local.query_opt(
         "SELECT progress FROM queue_placement_jobs WHERE id=?1 AND lease_owner=?2 AND lease_generation=?3",
@@ -324,11 +293,6 @@ async fn current_progress(orch: &Orchestrator, lease: &Lease) -> Result<String, 
     ).await.map_err(|e|e.to_string())?.unwrap_or_else(||lease.progress.clone()))
 }
 
-/// The slice ran out while the job worked, most often while a spawned
-/// comparison was settling; that comparison records its own outcome. A
-/// ranking that checkpointed an answer this slice advanced. An overlap check
-/// decides all its candidates at once, so its slice running out means one
-/// outlived it.
 async fn slice_ran_out(
     orch: &Orchestrator,
     lease: &Lease,
@@ -355,8 +319,6 @@ async fn slice_ran_out(
     Ok((false, progress, retry))
 }
 
-/// Counts a slice lost to its own deadline mid-comparison and returns the
-/// retry delay; any other slice ending breaks the run and clears the count.
 async fn settle_slice(db: &LocalDb, lease: &Lease, retry: Retry) -> Result<i64, String> {
     let lease = lease.clone();
     db.write(move |conn| {
@@ -380,7 +342,6 @@ async fn settle_slice(db: &LocalDb, lease: &Lease, retry: Retry) -> Result<i64, 
                     params![lease.id.as_str(), lease.holder.as_str(), lease.lease_generation, lease.generation],
                 )
                 .await?;
-            // A fenced-out holder's release is fenced out too.
             let Some(row) = rows.next().await? else {
                 return Ok(1);
             };
@@ -405,8 +366,6 @@ const CACHED_COMPARISON_SQL: &str =
 
 async fn work(orch: &Orchestrator, lease: &Lease, deadline: Deadline) -> Result<Step, String> {
     let owner: Owner = serde_json::from_str(&lease.owner_key).map_err(|e| e.to_string())?;
-    // The snapshot cancels a rescore whose owner left the queue: a write the
-    // deadline may stop waiting for but must not cut off.
     let (owned, held, of) = (orch.clone(), lease.clone(), owner.clone());
     let snapshot = match deadline
         .timeout(cairn_common::task::to_completion(async move {
@@ -421,8 +380,6 @@ async fn work(orch: &Orchestrator, lease: &Lease, deadline: Deadline) -> Result<
         Err(_) => return Ok(Step::Done((false, lease.progress.clone(), Retry::Prompt))),
     };
     let key = snapshot_key(&snapshot);
-    // An insertion ranks within its subject's fact tier; an owner-wide
-    // rescore ranks every tier, each band on its own.
     let rescore = lease.kind == "rescore";
     let positions = if rescore {
         snapshot.projection.movable_positions_in_every_tier(&owner)
@@ -447,7 +404,6 @@ async fn work(orch: &Orchestrator, lease: &Lease, deadline: Deadline) -> Result<
     } else {
         Default::default()
     };
-    // A subject outside the movable set cannot be automatically moved.
     if lease.kind == "insertion" && !ids.iter().any(|id| Some(id) == lease.execution_id.as_ref()) {
         return Ok(Step::Apply {
             snapshot: Box::new(snapshot),
@@ -532,9 +488,6 @@ async fn work(orch: &Orchestrator, lease: &Lease, deadline: Deadline) -> Result<
                 a.clone(),
                 b.clone(),
             );
-            // The evidence task owns only provider work and recording, never
-            // application authority. Dropping a scheduling slice cannot lose
-            // accounting for a request already sent.
             let deadline = deadline.clone();
             cairn_common::task::spawn(async move {
                 let evidence_lease = lease.clone();
@@ -552,9 +505,7 @@ async fn work(orch: &Orchestrator, lease: &Lease, deadline: Deadline) -> Result<
                     orch.services.clock.now(),
                 )
                 .await?;
-                // Read before the snapshot: a call settling during the write
-                // below is then followed up instead of lost between a stale
-                // snapshot and a fresh settled check.
+                // WHY: Read settlement before the snapshot so settlement during persistence still triggers a follow-up.
                 let settled = accounting.is_settled();
                 persist_accounting(&orch.db.local, &lease, &comparison_id, &accounting).await?;
                 if !settled {
@@ -589,8 +540,6 @@ async fn work(orch: &Orchestrator, lease: &Lease, deadline: Deadline) -> Result<
             }
             Comparison::Before | Comparison::After | Comparison::Tie => {}
         }
-        // Evidence that arrives after the slice deadline is retained, but only
-        // a later lease may reuse it after revalidating the full snapshot.
         if deadline.expired() {
             break;
         }
@@ -696,8 +645,6 @@ async fn applied_rescore_context(db: &LocalDb, key: &str) -> Result<Option<Strin
     .map_err(|e| e.to_string())
 }
 
-/// Baseline initialization and the applied-context read share one private
-/// transaction. Summary-only carriers retain every receipt and throttle field.
 async fn ranked_or_baseline_context(
     db: &LocalDb,
     owner: &Owner,
@@ -748,8 +695,6 @@ async fn ranked_or_baseline_context(
     .map_err(|e| e.to_string())
 }
 
-/// Compare canonical sources with completed full rankings before dispatch.
-/// Scheduling observations never stand in for the applied context version.
 pub(super) async fn reconcile_contexts(orch: &Orchestrator) -> Result<(), String> {
     for (owner, db) in queue::placement_context_owners(orch).await? {
         let context = async {
@@ -808,16 +753,12 @@ pub(super) async fn reconcile_contexts(orch: &Orchestrator) -> Result<(), String
     Ok(())
 }
 
-/// The gate loop invokes this after settle, at startup and every cadence.
 pub async fn sweep(orch: &Orchestrator) -> Result<(), String> {
     sweep_within(orch, || (Instant::now() + SLICE).into())
         .await
         .map(drop)
 }
 
-/// The sweep, with each dispatched job's slice deadline taken from `slice`.
-/// Returns the dispatched workers; production detaches them, while a test
-/// awaits them under a deadline it controls instead of the wall clock.
 pub(super) async fn sweep_within(
     orch: &Orchestrator,
     slice: impl Fn() -> Deadline,
@@ -1011,7 +952,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // An unknown stored member is offline, not absent: retain retryability.
         assert!(queue::placement_job_snapshot(&orch, &owner, &active)
             .await
             .is_err());
@@ -1060,8 +1000,6 @@ mod tests {
             !seek.contains("SCAN ") && !cairn_core_base::storage::plan_has_sort(&seek),
             "{seek}"
         );
-        // Returning membership can request the same unapplied version again,
-        // but cancellation must not reset the last actual start's throttle.
         store::request_rescore(db, &owner, "v4", 3794)
             .await
             .unwrap();
@@ -1073,7 +1011,6 @@ mod tests {
             .await
             .unwrap()
             .is_some());
-        // UUID ordering deliberately places unavailable evidence first.
         db.execute_script(
             r#"INSERT INTO queue_comparisons(id,payload) VALUES
             ('000-valid','{"outcome":"before"}'),
@@ -1146,9 +1083,6 @@ mod tests {
         assert_eq!(p.next(), None);
         assert_eq!(p.sorted, ["new", "a", "b"]);
     }
-    /// A rescore searches each entry only within its own band, so the first
-    /// entry of a band is placed without a comparison and bands stay grouped,
-    /// highest tier first.
     #[test]
     fn a_rescore_compares_only_within_a_band() {
         let tiers = [("lo1", 0), ("hi1", 1), ("lo2", 0), ("hi2", 1)]
