@@ -1,13 +1,7 @@
-//! Durable recovery fences on the branch preparer: a budgeted transaction's
-//! unverified rollback, persisted through [`persist_preparation_recoveries`],
-//! refuses every demand at its locked boundary and is cleared only by the
-//! targeted repair the periodic upkeep pass runs. A real store and real Git.
-
 use super::preparation::tests::{git, harness_or_skip, Harness, BRANCH, MAIN_LINE};
 use super::preparation::{persist_preparation_recoveries, PreparationPurpose, PreparationRefusal};
 use crate::orchestrator::branch_recovery;
 
-/// One periodic upkeep pass, as the orchestrator runs it.
 async fn upkeep(h: &Harness) {
     super::retirement::upkeep_pass(&h.orch, &super::retirement::LegacyQueue::default()).await;
 }
@@ -40,9 +34,6 @@ async fn fenced_refusal(h: &Harness, purpose: PreparationPurpose) -> String {
     }
 }
 
-/// A recovery the database refuses survives a restart. The fallback marker
-/// refuses the preparer after this process forgets the failure, stays until
-/// the upkeep pass has recorded it, and only then leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_unrecorded_recovery_survives_a_restart_until_upkeep_records_it() {
@@ -67,11 +58,9 @@ async fn an_unrecorded_recovery_survives_a_restart_until_upkeep_records_it() {
     let marker = h.store.join(".jj/cairn-unrecorded-recoveries.json");
     assert!(marker.exists());
 
-    // A restart: the process-lifetime refusal is gone, the marker is not.
     branch_recovery::forget_process_state_for_test();
     fenced_refusal(&h, PreparationPurpose::Check).await;
 
-    // While the table is still unwritable, the pass keeps the marker.
     upkeep(&h).await;
     assert!(
         marker.exists(),
@@ -91,7 +80,6 @@ async fn an_unrecorded_recovery_survives_a_restart_until_upkeep_records_it() {
     assert_eq!(fences[0].scope, cairn_core_base::jj::RecoveryScope::Store);
     fenced_refusal(&h, PreparationPurpose::OwnerCommit).await;
 
-    // An unreadable marker refuses rather than reading as absent.
     std::fs::write(&marker, "not json").unwrap();
     branch_recovery::refuse_if_fenced(&h.db, &h.store, &["agent/other"], "Probe")
         .await
@@ -99,8 +87,6 @@ async fn an_unrecorded_recovery_survives_a_restart_until_upkeep_records_it() {
     std::fs::remove_file(&marker).unwrap();
 }
 
-/// A recovery that cannot be persisted is reported as such, never as an
-/// unchanged branch, and keeps the store refused for this process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_recovery_that_cannot_be_persisted_keeps_the_store_refused() {
@@ -129,7 +115,6 @@ async fn a_recovery_that_cannot_be_persisted_keeps_the_store_refused() {
 
 const RETIRED: &str = "agent/retired";
 
-/// `refs/heads/{bookmark}` in Git, or `None` when the ref is absent.
 fn git_ref(h: &Harness, bookmark: &str) -> Option<String> {
     let out = crate::env::git()
         .args([
@@ -146,10 +131,6 @@ fn git_ref(h: &Harness, bookmark: &str) -> Option<String> {
         .then(|| String::from_utf8(out.stdout).unwrap().trim().to_string())
 }
 
-/// A two-bookmark rollback whose export failed after a squash merge: `BRANCH`
-/// was carried to the squash, and the retired head `RETIRED` (same commit as
-/// `BRANCH` before) is gone from Git. Its recovery is recorded as a branch
-/// fence. Returns the original commit both bookmarks are to be restored to.
 async fn merged_missing_recovery_fixture(h: &Harness) -> String {
     let own = h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
     let squash = h.commit(&h.main_ws, MAIN_LINE, "own.txt", "own\n");
@@ -163,7 +144,6 @@ async fn merged_missing_recovery_fixture(h: &Harness) -> String {
         &[(RETIRED, &own), ("main", &squash)],
     )
     .unwrap();
-    // The squash has the source tree but not its commit in its ancestry.
     assert!(!h.is_ancestor(&own, &squash));
     assert_eq!(
         git(&h.repo, &["rev-parse", &format!("{own}^{{tree}}")]),
@@ -220,7 +200,6 @@ async fn merged_missing_recovery_fixture(h: &Harness) -> String {
     own
 }
 
-/// The retired head's owner: a finished job whose pull request merged.
 async fn record_retired_owner(h: &Harness, issue_status: &str) {
     h.db.execute_script(format!(
         "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)

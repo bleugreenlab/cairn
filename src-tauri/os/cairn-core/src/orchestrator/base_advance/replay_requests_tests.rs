@@ -1,6 +1,3 @@
-//! Real-store explicit replay tests, on the preparation harness: a jj store, a
-//! migrated database, and an orchestrator pointed at both.
-
 use super::*;
 use crate::orchestrator::base_advance::load_reconcile_quarantine;
 use crate::orchestrator::base_advance::preparation::tests::{
@@ -22,7 +19,6 @@ fn deferred_increments() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     DEFERRED.get_or_init(Default::default)
 }
 
-/// Make every following round in `store` find its parent's budget spent.
 pub(super) fn defer_increments(store: &Path) {
     deferred_increments()
         .lock()
@@ -34,7 +30,6 @@ pub(super) fn increment_deferred(store: &Path) -> bool {
     deferred_increments().lock().unwrap().contains(store)
 }
 
-/// Called after the carry is planned, before the preparer captures.
 pub(super) fn after_carry_plan(store: &Path, attempt: u32) {
     let mut hook = hooks().lock().unwrap().remove(store);
     if let Some(hook) = hook.as_mut() {
@@ -102,7 +97,6 @@ async fn concurrent_servers_attempt_one_request_once() {
         serve_pending_replay_requests(&h.orch, Some((&h.store, BRANCH))),
     );
 
-    // The conflict is recorded by exactly one attempt.
     let attempts =
         h.db.query_text(
             "SELECT CAST(MAX(attempt_count) AS TEXT) FROM jj_reconcile_items
@@ -124,9 +118,6 @@ async fn concurrent_servers_attempt_one_request_once() {
     assert_eq!(h.tip(BRANCH), own);
 }
 
-/// A duplicate claim is refused at once, never touches the held one, and the
-/// holder's release admits the next. Bounded on its own thread: the defect
-/// this pins was a self-deadlock.
 #[test]
 fn a_held_serving_claim_refuses_a_second_without_releasing_the_first() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -162,12 +153,9 @@ async fn an_explicit_resolved_replay_lands_past_the_bound_session_shortcut_on_it
     let sibling = h.commit(&sibling_ws, SIBLING, "dormant.txt", "dormant\n");
     let (d1, _) = resolved_conflict(&h).await;
 
-    // An ordinary commit resolving the recorded conflict binds to the session
-    // and is not carried onto the base.
     let bound = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
     assert!(!bound.advanced && bound.session.is_some());
 
-    // The owner's explicit request is never answered by that shortcut.
     let answer = request_branch_replay(&h.orch, &h.db, JOB, BRANCH, None, true, None)
         .await
         .unwrap();
@@ -189,8 +177,6 @@ async fn an_explicit_resolved_replay_lands_past_the_bound_session_shortcut_on_it
         h.wakes()
             .await
             .iter()
-            // A Steer delivery is stored at the `wake` level; the clean
-            // replay's note is `passive`.
             .filter(|wake| *wake == "wake")
             .count(),
         1,
@@ -202,15 +188,11 @@ const SIBLING: &str = "agent/dormant";
 
 use crate::orchestrator::conflict_session::load_active_session;
 
-/// The branch appends X where D1 appends A; the owner's commit records the
-/// session, and the owner commits the resolution A-then-X on the old fork.
 async fn resolved_conflict(h: &Harness) -> (String, String) {
     h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nX\n");
     let d1 = h.advance_main("shared.txt", "original\nA\n");
     match h.prepare(PreparationPurpose::OwnerCommit).await {
         Err(PreparationRefusal::Conflict(_)) => {}
-        // Merge mode: the commit publishes under the session it recorded,
-        // with the catch-up merge left pending.
         Ok(prepared) if prepared.session.is_some() && !prepared.advanced => {}
         Ok(_) => panic!("the owner's commit records the conflict, not an advance"),
         Err(refusal) => panic!("the owner's commit records the conflict: {refusal}"),
@@ -261,11 +243,6 @@ async fn sample_count(h: &Harness) -> usize {
         .len()
 }
 
-/// cairn/6456: an explicit replay whose detached computation exhausted its
-/// budget leaves a typed sample and a blocker; the identical request is then
-/// refused before computing (no new sample), names what would change it and
-/// the operator-approved exit, and survives a newer request. A new commit is a
-/// different attempt, and its install clears the record.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computing() {
@@ -274,8 +251,6 @@ async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computin
         ReplayAdmissionObservation, ReplayAllowances,
     };
     crate::orchestrator::base_advance::preparation::tests::trace_replay(&h.store);
-    // Equal wall-clock deadlines can leave materially different compute allowances.
-    // This fixture exercises an identical allowance, not elapsed host time.
     let allowances =
         ReplayAllowances::new(&h.store, Duration::from_secs(58), Duration::from_secs(58));
     let head = h.commit(&h.branch_ws, BRANCH, "own.txt", "one\n");
@@ -316,7 +291,6 @@ async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computin
     assert_eq!(blockers[0].key.mode, cost::ReplayMode::Replay);
     let samples = sample_count(&h).await;
 
-    // The identical request: a newer request record, same coordinates.
     let second = request_branch_replay(&h.orch, &h.db, JOB, BRANCH, None, false, None).await;
     let trace = crate::orchestrator::base_advance::preparation::tests::replay_trace(&h.store);
     eprintln!("replay admission: {trace:#?}");
@@ -345,7 +319,6 @@ async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computin
         "the blocker survives a newer request"
     );
 
-    // A new commit is a different attempt; it installs and clears the record.
     drop(allowances);
     starve_compute(&h.store, false);
     h.commit(&h.branch_ws, BRANCH, "own.txt", "two\n");
@@ -367,8 +340,6 @@ async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computin
     );
 }
 
-/// The execution thread's binding: a timeout under the 10 s background budget
-/// never blocks an explicit attempt at the same coordinates.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_background_timeout_never_blocks_an_explicit_replay() {
@@ -445,10 +416,6 @@ fn timed_out_at(refusal: &PreparationRefusal, at: &str) -> bool {
     matches!(refusal, PreparationRefusal::TimedOut { head, .. } if head == at)
 }
 
-/// cairn/7237: an automatic timeout's cooldown holds automatic preparation of
-/// the unchanged head (cairn/6070), but never the owner's commit. That commit
-/// publishes on the branch's own head with the advance pending and named, and
-/// the new head it makes releases the cooldown: automatic preparation retries.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_owner_commit_passes_an_automatic_timeout_cooldown_with_the_advance_pending() {
@@ -488,8 +455,6 @@ async fn an_owner_commit_passes_an_automatic_timeout_cooldown_with_the_advance_p
         .expect("the advance is owed");
     assert_eq!(h.tip(BRANCH), head, "preparing the commit moved nothing");
 
-    // The commit lands on the branch's own head, and that new head is no
-    // longer the one the cooldown holds.
     let next = h.commit(&h.branch_ws, BRANCH, "own.txt", "two\n");
     assert!(h.is_ancestor(&head, &next) && !h.is_ancestor(&base, &next));
     let retried = h.prepare(PreparationPurpose::Run).await.unwrap_err();
@@ -499,8 +464,6 @@ async fn an_owner_commit_passes_an_automatic_timeout_cooldown_with_the_advance_p
     );
 }
 
-/// The owner's commit that meets a fresh timeout, not only the cooldown after
-/// one, publishes with the advance pending.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_owner_commit_meeting_a_fresh_timeout_publishes_with_the_advance_pending() {
@@ -526,9 +489,6 @@ async fn an_owner_commit_meeting_a_fresh_timeout_publishes_with_the_advance_pend
     );
 }
 
-/// An owner's commit whose computed advance expires before it installs
-/// publishes pending, and its cost sample records a timeout outside
-/// computation, not a conflict: nothing conflicted.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_owner_commit_whose_install_expires_records_a_timeout_not_a_conflict() {
@@ -549,9 +509,6 @@ async fn an_owner_commit_whose_install_expires_records_a_timeout_not_a_conflict(
     assert_eq!(newest_sample(&h).await.outcome, CostOutcome::TimedOut);
 }
 
-/// The specimen: an explicit replay records a session at H while an automatic
-/// timeout row stands at H (an ordering race). The owner's resolution write
-/// prepares at H under that session, and the cooldown never refuses it.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_owner_commit_under_its_open_session_is_never_held_by_a_timeout_cooldown() {
@@ -585,9 +542,6 @@ async fn an_owner_commit_under_its_open_session_is_never_held_by_a_timeout_coold
     assert!(owner.advance_pending.is_none(), "nothing was deferred");
 }
 
-/// An explicit replay that records a session retires the automatic timeout
-/// cooldown at that head, and the session takes over what the cooldown did:
-/// automatic preparation of the head is answered from it, without computing.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_explicit_replay_session_replaces_the_timeout_cooldown_at_its_head() {
@@ -607,7 +561,6 @@ async fn an_explicit_replay_session_replaces_the_timeout_cooldown_at_its_head() 
         .expect("the explicit replay records the conflict");
     assert_eq!(quarantine(&h).await, None, "the cooldown is retired");
 
-    // Starved again: anything that computed would time out.
     starve_compute(&h.store, true);
     for purpose in [PreparationPurpose::Run, PreparationPurpose::Check] {
         let answered = h.prepare(purpose).await.unwrap_err();
@@ -628,9 +581,6 @@ async fn an_explicit_replay_session_replaces_the_timeout_cooldown_at_its_head() 
     assert_eq!(h.tip(BRANCH), head);
 }
 
-/// cairn/7237 changes cairn/6752's merge-mode rule for the timeout class: an
-/// owner's commit that meets a cooldown publishes with the catch-up pending
-/// even with no session open.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_merge_mode_owner_commit_passes_a_cooldown_without_a_session() {
@@ -661,9 +611,6 @@ async fn a_merge_mode_owner_commit_passes_a_cooldown_without_a_session() {
     owner.advance_pending.as_deref().unwrap();
 }
 
-/// Detached computation holds no store lock: while one branch's explicit
-/// replay computes, an unrelated branch's preparation takes the lock and
-/// installs.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_unrelated_branch_installs_while_a_detached_computation_runs() {
@@ -851,7 +798,6 @@ fn exhausted_assessments() -> &'static Mutex<std::collections::HashSet<PathBuf>>
 
 pub(super) fn after_budgeted_assessment(store: &Path, budget: &Budget) {
     if exhausted_assessments().lock().unwrap().contains(store) {
-        // Charge the assessment without making the test wait a minute.
         let mut steps = budget.steps.lock().unwrap();
         let step = steps.last_mut().unwrap();
         step.elapsed = Duration::from_millis(59_900);
@@ -907,7 +853,6 @@ async fn replay_allowance_at_capture_controls_whether_a_repeat_is_identical() {
     trace_replay(&h.store);
     starve_compute(&h.store, true);
 
-    // Charge two seconds between admission and compute, without a sleep.
     {
         let _allowances =
             ReplayAllowances::new(&h.store, Duration::from_secs(58), Duration::from_secs(56));
@@ -943,8 +888,6 @@ async fn replay_allowance_at_capture_controls_whether_a_repeat_is_identical() {
         1
     );
 
-    // The strict boundary is exceeded by one millisecond: this must compute
-    // even at unchanged coordinates, and still reports a normal timeout.
     let _allowances = ReplayAllowances::new(
         &h.store,
         Duration::from_millis(57_001),
@@ -966,11 +909,6 @@ async fn replay_allowance_at_capture_controls_whether_a_repeat_is_identical() {
     starve_compute(&h.store, false);
 }
 
-/// A write-check fixer runs on the pre-replay tip, so its rewrite of a
-/// conflicting file can only put back the recorded side. Folded whole, that
-/// undoes the resolution and take-committed-tip finds nothing to take. The fold
-/// withholds the pending conflict's files, so the resolution survives, the
-/// fixer's other changes land, and take-committed-tip carries both.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_fold_that_withholds_the_conflict_leaves_the_resolution_for_take_committed_tip() {
@@ -984,9 +922,6 @@ async fn a_fold_that_withholds_the_conflict_leaves_the_resolution_for_take_commi
         std::collections::BTreeSet::from(["shared.txt".to_string()])
     );
 
-    // The fixer's output on the resolution commit: the recorded side of the
-    // conflicting file, as a regeneration from pre-replay inputs produces it,
-    // and a fix to a file outside the conflict.
     let scratch = tempfile::tempdir().unwrap();
     let worktree = scratch.path().join("fixer");
     let worktree_arg = worktree.to_string_lossy().to_string();

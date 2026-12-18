@@ -1,7 +1,3 @@
-//! The managed publisher against a real store and a real origin: what it may
-//! publish sideways, what it refuses, and what an accepted or unknown push
-//! leaves behind.
-
 use super::*;
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
@@ -22,8 +18,6 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A project whose job owns `BRANCH`, with an open pull request on it, a
-    /// store, and an origin holding `main`.
     async fn new(db_name: &str) -> Option<Self> {
         let bin = jj_bin()?;
         let (home, project, origin, workspaces) = (
@@ -118,7 +112,6 @@ impl Fixture {
         tip
     }
 
-    /// Seal a new file onto the branch, exported.
     fn commit(&self, file: &str) -> String {
         std::fs::write(self.workspace.join(file), format!("{file}\n")).unwrap();
         cairn_core_base::jj::seal(&self.jj, &self.workspace, &format!("edit {file}"), None)
@@ -126,7 +119,6 @@ impl Fixture {
         self.export_tip()
     }
 
-    /// Origin's `BRANCH`, or empty when origin has none.
     fn origin_tip(&self) -> String {
         git_stdout(
             &self.origin,
@@ -151,16 +143,12 @@ macro_rules! fixture_or_skip {
     };
 }
 
-/// The publication is admitted against its project's journal: an install the
-/// branch still owes refuses it before anything is sent.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_owed_install_refuses_the_publication() {
     let f = fixture_or_skip!("publish-owed");
     let first = f.commit("first.rs");
     let original = cairn_core_base::jj::bookmark_commit(&f.jj, &f.store, "main").unwrap();
-    // Reuse the publication fixture: a foreign default tip must not escape by
-    // either demand preparation or an explicit replay before publication.
     let prepare = |explicit_replay| {
         let mut request = preparation::PreparationRequest::new(
             "proj-1",

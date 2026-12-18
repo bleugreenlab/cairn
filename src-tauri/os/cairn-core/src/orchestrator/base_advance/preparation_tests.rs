@@ -1,13 +1,8 @@
-//! Real-store preparation tests: a jj store, a migrated database and an
-//! orchestrator pointed at both, with a barrier between detached computation
-//! and installation so tests can move the owner, the base or the relationship.
-
 pub use super::testing::*;
 use super::*;
 use cairn_core_base::storage::DbError;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-/// Called after detached computation, before the install lock is taken.
 pub(in crate::orchestrator::base_advance) fn before_install(store: &Path, attempt: u32) {
     let mut barrier = barriers().lock().unwrap().remove(store);
     if let Some(barrier) = barrier.as_mut() {
@@ -24,8 +19,6 @@ fn basis_barriers() -> &'static Mutex<HashMap<PathBuf, Barrier>> {
     static BARRIERS: OnceLock<Mutex<HashMap<PathBuf, Barrier>>> = OnceLock::new();
     BARRIERS.get_or_init(Default::default)
 }
-/// Called after an owner conflict's basis was assessed off-lock, before the
-/// lock under which it is recorded. The argument counts calls per store.
 pub(super) fn after_basis_assessment(store: &Path) {
     let mut barrier = basis_barriers().lock().unwrap().remove(store);
     if let Some(barrier) = barrier.as_mut() {
@@ -83,7 +76,6 @@ fn failing_acceptances() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static FAILING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     FAILING.get_or_init(Default::default)
 }
-/// Fault injection: every acceptance journal transition of `store` fails.
 pub(super) fn acceptance_write_fails(store: &Path) -> bool {
     failing_acceptances().lock().unwrap().contains(store)
 }
@@ -91,14 +83,9 @@ fn failing_exports() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static FAILING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     FAILING.get_or_init(Default::default)
 }
-/// Fault injection: every Git export a preparation of `store` attempts fails
-/// without touching Git.
 pub(super) fn export_fails(store: &Path) -> bool {
     failing_exports().lock().unwrap().contains(store)
 }
-/// Called on the blocking worker as detached computation starts, with no
-/// store lock held. A hook is taken out while it runs, so a preparation it
-/// starts does not run it again.
 pub(in crate::orchestrator::base_advance) fn during_compute(store: &Path) {
     let hook = compute_hooks().lock().unwrap().remove(store);
     if let Some(mut hook) = hook {
@@ -115,8 +102,6 @@ pub(in crate::orchestrator::base_advance) fn on_compute(store: &Path, hook: Barr
         .unwrap()
         .insert(store.to_path_buf(), hook);
 }
-/// Store-scoped so spawned owner preparations inherit the fixture's allowance.
-/// The harness removes it on drop; other stores keep their production budgets.
 pub(super) fn compute_unbounded(store: &Path) -> bool {
     unbounded_computes().lock().unwrap().contains(store)
 }
@@ -130,9 +115,6 @@ fn starved_computes() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static STARVED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     STARVED.get_or_init(Default::default)
 }
-/// Fault injection: every detached computation of `store` runs with no time
-/// at all and reports its budget exhausted, while the allowance its cost
-/// evidence records stays the real one.
 pub(super) fn compute_starved(store: &Path) -> bool {
     starved_computes().lock().unwrap().contains(store)
 }
@@ -148,8 +130,6 @@ fn expired_installs() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static EXPIRED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     EXPIRED.get_or_init(Default::default)
 }
-/// Fault injection: every computed candidate of `store` expires before its
-/// install, as one held behind lock or reservation waits does.
 pub(super) fn install_expired(store: &Path) -> bool {
     expired_installs().lock().unwrap().contains(store)
 }
@@ -165,9 +145,6 @@ fn refused_heals() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static REFUSED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     REFUSED.get_or_init(Default::default)
 }
-/// Fault injection: every detached computation of `store` that would install
-/// a new head answers instead as the ancestry heal guard refusing it, with the
-/// candidate as the pre-heal tip and a fixed healed tip and tree.
 pub(in crate::orchestrator::base_advance) fn refuse_heal(store: &Path, refused: bool) {
     let mut stores = refused_heals().lock().unwrap();
     if refused {
@@ -205,7 +182,6 @@ pub(super) fn substituted_heal_refusal(
         healed_tree: Some(REFUSED_HEALED_TREE.to_string()),
         paths: vec!["shared.rs".to_string()],
     };
-    // The three-way coordinates the engine's own refusal carries.
     let bin =
         cairn_core_base::jj::tests::jj_bin().expect("a heal refusal is substituted only under jj");
     let fork = cairn_core_base::jj::merge_bases(
@@ -224,10 +200,6 @@ pub(super) fn substituted_heal_refusal(
         Box::new(diagnostic),
     ))
 }
-/// Two suites of one `cairn check run` prepare the same branch at once. The
-/// one that reaches the install while its sibling's preparation still holds
-/// the branch's reservation waits for it and then installs, rather than
-/// refusing as busy.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_check_waits_for_a_sibling_preparation_holding_the_branch() {
@@ -252,7 +224,6 @@ async fn a_check_waits_for_a_sibling_preparation_holding_the_branch() {
         )
         .await
     });
-    // A preparation that does not wait refuses well inside this window.
     if let Ok(early) = tokio::time::timeout(Duration::from_secs(3), &mut waiting).await {
         panic!(
             "the check must wait on its sibling's reservation, not end: {:?}",
@@ -316,9 +287,6 @@ async fn an_unmanaged_or_ambiguous_branch_is_refused_before_touching_the_store()
         op
     );
 }
-/// cairn/6114 item 6, by shape: no resolution-basis read runs inside an
-/// `under_guard` closure, and an owner's conflict assesses its inherited basis
-/// before it takes the store lock, through the bounded offload.
 #[test]
 fn the_preparer_reads_resolution_bases_only_through_the_bounded_offload() {
     const SOURCE: &str = include_str!("preparation.rs");
@@ -338,9 +306,6 @@ fn the_preparer_reads_resolution_bases_only_through_the_bounded_offload() {
         }
     }
 }
-/// Two sub-agent tasks of the harness's owner, delegated onto the owner's own
-/// branch, newer than the owner, each with a live run of its own: one that
-/// commits and one that never does.
 const TASK: &str = "job-prep-task";
 const TASK_RUN: &str = "run-prep-task";
 const IDLE_TASK_RUN: &str = "run-prep-idle";
@@ -357,7 +322,6 @@ async fn add_tasks(h: &Harness) {
     .await
     .unwrap();
 }
-/// Every queued direct message, as `(recipient run, urgency, content)`.
 async fn directs(h: &Harness) -> Vec<(String, String, String)> {
     h.db.read(|conn| {
         Box::pin(async move {
@@ -386,9 +350,6 @@ fn to(directs: &[(String, String, String)], run: &str) -> Vec<(String, String)> 
         .map(|(_, urgency, content)| (urgency.clone(), content.clone()))
         .collect()
 }
-/// A conflict is the owner's to resolve. A task sharing the branch hears
-/// nothing unless its own commit tripped it, and then only that its commit
-/// did not land and who resolves it: never a blocking "yours to merge".
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_conflict_steers_only_the_branch_owner_not_a_task_sharing_its_branch() {
@@ -405,7 +366,6 @@ async fn a_conflict_steers_only_the_branch_owner_not_a_task_sharing_its_branch()
     h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nX\n");
     h.advance_main("shared.txt", "original\nA\n");
 
-    // The task's own commit is the one that meets the conflict.
     match prepare_branch(
         &h.orch,
         PreparationRequest::new(
@@ -437,8 +397,6 @@ async fn a_conflict_steers_only_the_branch_owner_not_a_task_sharing_its_branch()
         "its tool result already refused: {note}"
     );
 }
-/// A clean carry is noted to the owner; the task that shares its branch is
-/// not told its branch was carried.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_clean_carry_notes_only_the_branch_owner() {
@@ -466,8 +424,6 @@ fn patch_compare_budgets() -> &'static Mutex<HashMap<PathBuf, Duration>> {
 pub(super) fn patch_compare_budget(store: &Path) -> Option<Duration> {
     patch_compare_budgets().lock().unwrap().remove(store)
 }
-/// Fault the comparison, not the replay: a real accepted branch advance keeps
-/// the in-flight wave and records the failed measurement on its durable row.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn unreadable_replay_comparison_keeps_a_real_wave_and_records_the_row() {
@@ -500,7 +456,6 @@ async fn unreadable_replay_comparison_keeps_a_real_wave_and_records_the_row() {
         "keeping a wave does not terminalize it"
     );
 
-    // The next advance really compares again instead of caching unreadability.
     h.advance_main("another.txt", "next\n");
     assert!(h.prepare(PreparationPurpose::Check).await.unwrap().advanced);
     assert!(!wave.is_cancelled());
@@ -537,8 +492,6 @@ fn replay_allowances() -> &'static Mutex<HashMap<PathBuf, (Duration, Duration)>>
     static ALLOWANCES: OnceLock<Mutex<HashMap<PathBuf, (Duration, Duration)>>> = OnceLock::new();
     ALLOWANCES.get_or_init(Default::default)
 }
-/// Pins the two measured allowances without sleeping or starving the host.
-/// The worker's starvation hook remains independent of recorded allowance.
 pub(in crate::orchestrator::base_advance) struct ReplayAllowances(PathBuf);
 impl ReplayAllowances {
     pub(in crate::orchestrator::base_advance) fn new(
@@ -1294,7 +1247,6 @@ fn check_request(h: &Harness, named: &str, requester: &str) -> PreparationReques
     )
 }
 
-/// The detached computations a traced store ran, by their allowance.
 fn computed_allowances(h: &Harness) -> Vec<Option<Duration>> {
     replay_trace(&h.store)
         .into_iter()
@@ -1305,7 +1257,6 @@ fn computed_allowances(h: &Harness) -> Vec<Option<Duration>> {
         .collect()
 }
 
-/// Every held-check notice the branch owner has been sent.
 async fn held_check_notes(h: &Harness) -> Vec<String> {
     h.messages()
         .await
@@ -1315,11 +1266,6 @@ async fn held_check_notes(h: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// A check request's carry computes under the background budget, not the
-/// automatic 10 s one an inline carry keeps, so a carry that needs longer than
-/// 10 s still produces a prepared head (and so a verdict). The budget clock
-/// starts inside the worker, so the test pins the allowance that decides the
-/// outcome rather than sleeping past it.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_check_requests_carry_computes_under_the_background_budget() {
@@ -1340,7 +1286,6 @@ async fn a_check_requests_carry_computes_under_the_background_budget() {
     );
     assert!(CHECK_REQUEST_COMPUTE_BUDGET > cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET);
 
-    // A plain check capture, the inline kind, keeps the automatic bound.
     h.advance_main("base2.txt", "base\n");
     trace_replay(&h.store);
     h.prepare(PreparationPurpose::Check).await.unwrap();
@@ -1350,9 +1295,6 @@ async fn a_check_requests_carry_computes_under_the_background_budget() {
     );
 }
 
-/// A request inside the cooldown is answered with a time still ahead, and the
-/// owner is told once; one filed after it tries again and carries the branch.
-/// The owner filing on its own branch is not told what its own answer says.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_check_request_meets_a_future_cooldown_and_tries_again_once_it_ends() {
@@ -1402,7 +1344,6 @@ async fn a_check_request_meets_a_future_cooldown_and_tries_again_once_it_ends() 
     assert!(notes[0].contains("request 1"), "{}", notes[0]);
     assert!(notes[0].contains(&unix_rfc3339(retry_at)), "{}", notes[0]);
 
-    // The owner's own request and a repeat tell nobody again.
     let own = prepare_for_check_request(&h.orch, check_request(&h, "request 2", JOB))
         .await
         .unwrap_err();
@@ -1428,10 +1369,6 @@ async fn a_check_request_meets_a_future_cooldown_and_tries_again_once_it_ends() 
     assert!(h.is_ancestor(&base, &prepared.head_after));
 }
 
-/// The suites of one filing share one preparation: three requests on a
-/// behind branch run one detached computation, and when it times out every
-/// one is answered with that timeout and its budget, none with the cooldown
-/// the timeout armed.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn concurrent_check_requests_share_one_preparation() {
@@ -1440,7 +1377,6 @@ async fn concurrent_check_requests_share_one_preparation() {
     h.advance_main("base.txt", "base\n");
     trace_replay(&h.store);
     starve_compute(&h.store, true);
-    // Keep the first preparation in flight while the others arrive.
     on_compute(
         &h.store,
         Box::new(|_| std::thread::sleep(Duration::from_millis(1500))),
@@ -1487,8 +1423,6 @@ fn refused(why: &str) -> Result<PreparedBranch, PreparationRefusal> {
     Err(PreparationRefusal::Repository(why.to_string()))
 }
 
-/// A shared preparation whose only waiter is cancelled before it settles
-/// leaves nothing behind for a later capture to join.
 #[tokio::test]
 async fn a_cancelled_sole_waiter_leaves_no_shared_preparation() {
     let shared = Arc::new(SharedPreparations::default());
@@ -1509,8 +1443,6 @@ async fn a_cancelled_sole_waiter_leaves_no_shared_preparation() {
     );
 }
 
-/// A capture that arrives after the shared preparation settled runs its own
-/// preparation rather than reading the settled result.
 #[tokio::test]
 async fn an_arrival_after_settlement_prepares_again() {
     let shared = SharedPreparations::default();
@@ -1524,7 +1456,6 @@ async fn an_arrival_after_settlement_prepares_again() {
     );
 }
 
-/// A turn-end review wave's capture of [`JOB`]'s branch under `carry`.
 fn review_capture(carry: CarryPolicy) -> PreparationRequest {
     PreparationRequest {
         capturing_review_of: Some(JOB.to_string()),
@@ -1533,10 +1464,6 @@ fn review_capture(carry: CarryPolicy) -> PreparationRequest {
     }
 }
 
-/// A handed-off head whose own patch replays onto a newer base unchanged is
-/// judged as it stands: nothing installs, and it is measured against the base
-/// it already contains, the coordinate its previous wave keyed every lane on.
-/// The same carry before handoff installs, as it always has.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
@@ -1549,8 +1476,6 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
     assert!(!judged.advanced && judged.declined_carry.is_none());
     let onto = h.advance_main("incoming.txt", "theirs\n");
 
-    // Launch orientation is read-only: it sees the original fork, not the
-    // newer default tip, and cannot carry the branch just to assemble a prompt.
     let launch = crate::orchestrator::session::capture_launch_branch(
         &h.orch, &h.db, "proj-1", &h.repo, JOB, BRANCH, None,
     )
@@ -1621,8 +1546,6 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
     );
 }
 
-/// A base change that reaches the branch's own patch (here a context line of
-/// its hunk) is news: the handed-off wave carries and judges the new head.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_handed_off_wave_carries_when_the_base_changes_its_patch() {
@@ -1655,8 +1578,6 @@ async fn a_handed_off_wave_carries_when_the_base_changes_its_patch() {
     assert_ne!(h.tip(BRANCH), head);
 }
 
-/// A conflict with the base is reported as before handoff, and a comparison
-/// that cannot be read proves nothing unchanged, so that carry installs.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_handed_off_wave_still_conflicts_and_carries_an_unreadable_comparison() {
@@ -1697,9 +1618,6 @@ async fn a_handed_off_wave_still_conflicts_and_carries_an_unreadable_comparison(
     );
 }
 
-/// The decline is decided outside the lock. A base that moves to a
-/// conflicting commit meanwhile is not judged clean: the attempt races and
-/// the retry meets the conflict.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_base_that_moves_during_a_decline_is_prepared_again() {
@@ -1750,8 +1668,7 @@ async fn preparation_futures_stay_small() {
     use crate::execution::checks::write_check_stack_headroom::assert_state;
     use crate::runs::branch::{CapturePurpose, RevisionAuthority, TypedRevision};
 
-    // WHY: Linux debug state, measured: 504 capture, 2,240 shared, 2,192 prepare,
-    // 2,776 unobserved (2,824 on macOS), 1,152 prepare_in, 5,472 attempt.
+    // WHY: Debug future layouts differ by platform; these ceilings guard stack usage, not exact sizes.
     const CAPTURE_STATE: usize = 528;
     const PREPARE_FOR_CHECK_REQUEST_STATE: usize = 2368;
     const PREPARE_STATE: usize = 2304;

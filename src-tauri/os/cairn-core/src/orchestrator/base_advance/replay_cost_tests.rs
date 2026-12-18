@@ -1,5 +1,3 @@
-//! Storage and rendering of replay cost evidence and timeout blockers.
-
 use super::*;
 use cairn_core_base::jj::{CarriedContent, ResolutionCarry};
 
@@ -105,7 +103,6 @@ fn render(
     render_in_mode(samples, engine, blockers, live, ReplayMode::Replay).0
 }
 
-/// The cost section and the next action that replaces the replay command.
 fn render_in_mode(
     samples: Result<Vec<StoredSample>, String>,
     engine: Result<Vec<StoredSample>, String>,

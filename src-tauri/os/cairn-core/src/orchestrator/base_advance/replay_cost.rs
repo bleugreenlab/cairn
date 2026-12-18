@@ -1,50 +1,3 @@
-//! What a branch replay actually cost, and the one durable consequence a cost
-//! may have (cairn/6456).
-//!
-//! # Samples
-//!
-//! Every preparation that reaches detached computation records one versioned
-//! [`ReplayCostEvidence`]: the coordinate it computed at, the native engine's
-//! own observation of where its time went ([`cairn_core_base::jj::ReplayCostObservation`]),
-//! the preparation's phase timings, the budget it ran under, the host and its
-//! load, and how it ended. Fields that could not be measured stay `None` and are
-//! rendered as unknown, never invented. Samples are kept per project with
-//! bounded retention and are descriptive only: nothing is refused because of a
-//! sample. A prediction-based refusal waits for a validated, conservative bound
-//! (the issue's benchmark), which samples alone do not supply.
-//!
-//! # Timeout blockers
-//!
-//! An explicit replay whose detached computation exhausted its compute budget
-//! at exact coordinates records a [`TimeoutBlocker`] keyed by [`TimeoutKey`]:
-//! project and store, branch, captured head, destination base, replay versus
-//! merge mode, the effective resolution, and the engine version. The next
-//! explicit request at an identical key is refused before any expensive work,
-//! because the same work under the same budget would end the same way. Any
-//! change to a key part is a different attempt; host and load are recorded for
-//! attribution but are not part of the key, so they never become an unlimited
-//! retry escape.
-//!
-//! A blocker never outlives its coordinates: the key holds the head and the
-//! destination base, so a new commit or a moved base is always a new attempt,
-//! stale rows are deleted when the branch is next looked up, and an install of
-//! the branch deletes them all. No hand or operator step is needed to clear one.
-//!
-//! Only explicit-budget exhaustion blocks, and only an explicit retry: the
-//! automatic 10 s preparation never records one (its own coordinate-keyed
-//! cooldown governs automatic retries) and never consults one. A blocker also
-//! holds the compute allowance that ran out, and an attempt whose computation
-//! can run materially longer ([`MATERIALLY_LONGER`]) is a different attempt:
-//! time lost to lock or reservation waits that have since cleared never turns
-//! into a refusal. Lock waiting, contention, export failure, stale coordinates
-//! and incomplete recovery never record one at all: they are not compute
-//! exhaustion.
-//!
-//! [`TimeoutBlocker::eligibility`] is the one decision of whether a blocker
-//! refuses an attempt. Admission asks it with the full key, the rebase page
-//! with what a page can know (the live head, base and mode), and the timeout
-//! answer carries the exact blocker its own preparation recorded.
-
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -55,23 +8,16 @@ use sha2::{Digest, Sha256};
 use cairn_core_base::jj::{ComputePhase, ReplayCostObservation, REPLAY_ENGINE_VERSION};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The shape of a stored [`ReplayCostEvidence`]. A row of another version is
-/// shown as unreadable rather than guessed at.
 pub(crate) const EVIDENCE_VERSION: u32 = 1;
 
-/// Samples kept per project, newest first. Blockers are never evicted by it.
 const SAMPLES_KEPT_PER_PROJECT: i64 = 500;
 
-/// Samples of the same engine a page summarizes beside the branch's own.
 const COMPARABLE_SAMPLES: i64 = 50;
 
-/// Which allowance a computation ran under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BudgetClass {
-    /// An owner's explicit replay request: one cumulative 60 s deadline.
     Explicit,
-    /// Automatic preparation for a commit, check, run or landing: 10 s.
     Background,
 }
 
@@ -87,9 +33,7 @@ impl BudgetClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplayMode {
-    /// The branch's commits are replayed onto the base and healed.
     Replay,
-    /// Operator-approved catch-up: one merge commit of the base.
     Merge,
 }
 
@@ -110,21 +54,14 @@ impl ReplayMode {
     }
 }
 
-/// How the measured preparation ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "detail")]
 pub(crate) enum CostOutcome {
-    /// A new head was installed.
     Installed,
-    /// Computation produced the head the branch already had.
     AlreadyCurrent,
-    /// The replay conflicts with the base.
     Conflicted,
-    /// Detached computation ran out of its compute budget.
     ComputeExhausted,
-    /// A budgeted step outside detached computation ran out of time.
     TimedOut,
-    /// Anything else, by the refusal's stable kind.
     Refused(String),
 }
 
@@ -152,37 +89,23 @@ impl CostOutcome {
     }
 }
 
-/// Wall time of each preparation phase, in milliseconds. `None` is a phase the
-/// preparation never reached.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PhaseTimings {
-    /// Explicit requests only: base resolution, the take-committed-tip proof,
-    /// the carry plan and the request's acceptance, before preparation began.
     pub(crate) proof_ms: Option<u64>,
-    /// From the attempt's start to detached computation: lock and reservation
-    /// waits, the snapshot, recovery, the already-current probe and repairs.
     pub(crate) capture_ms: Option<u64>,
-    /// Detached computation: rebase, validation and ancestry heal.
     pub(crate) compute_ms: Option<u64>,
-    /// Reservation, lock and the local install.
     pub(crate) install_ms: Option<u64>,
-    /// The verified Git export and its settlement.
     pub(crate) export_ms: Option<u64>,
-    /// From the start of the request's budget to the outcome.
     pub(crate) total_ms: u64,
 }
 
-/// One measured preparation. Serialized whole into its row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayCostEvidence {
     pub(crate) version: u32,
     pub(crate) engine_version: u32,
-    /// The recording executable's identity, for attribution. Engine
-    /// comparability is [`Self::engine_version`]'s alone.
     pub(crate) build: Option<String>,
     pub(crate) recorded_at: i64,
     pub(crate) host: Option<String>,
-    /// The host's one-minute load average when the outcome was recorded.
     pub(crate) load1: Option<f64>,
     pub(crate) branch: String,
     pub(crate) head: String,
@@ -190,25 +113,18 @@ pub struct ReplayCostEvidence {
     pub(crate) base: String,
     pub(crate) mode: ReplayMode,
     pub(crate) budget_class: BudgetClass,
-    /// [`resolution_fingerprint`] of what the computation carried.
     pub(crate) resolution: String,
     pub(crate) observed: ReplayCostObservation,
     pub(crate) phases: PhaseTimings,
-    /// The whole request's budget.
     pub(crate) budget_ms: u64,
-    /// What was left of it for detached computation.
     pub(crate) compute_allowance_ms: Option<u64>,
     pub(crate) outcome: CostOutcome,
-    /// The step that ran out of time, for a timeout.
     pub(crate) failure_phase: Option<String>,
-    /// The exact refusal returned before detached computation, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diagnostic: Option<String>,
 }
 
 impl ReplayCostEvidence {
-    /// Healing time per commit the heal found conflict-flagged: a description
-    /// of this one sample, never a prediction.
     pub(crate) fn heal_ms_per_flagged(&self) -> Option<f64> {
         let flagged = self
             .observed
@@ -218,7 +134,6 @@ impl ReplayCostEvidence {
     }
 }
 
-/// What a timeout blocker is keyed by: an identical explicit attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutKey {
     pub(crate) project_id: String,
@@ -232,11 +147,9 @@ pub struct TimeoutKey {
     pub(crate) engine_version: u32,
 }
 
-/// A recorded explicit compute-budget exhaustion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimeoutBlocker {
     pub(crate) key: TimeoutKey,
-    /// Where computation was when its budget ran out.
     pub(crate) phase: Option<ComputePhase>,
     pub(crate) compute_ms: u64,
     pub(crate) allowance_ms: u64,
@@ -247,25 +160,16 @@ pub struct TimeoutBlocker {
     pub(crate) recorded_at: i64,
 }
 
-/// The explicit request a preparation serves, as its cost evidence needs it.
 #[derive(Debug, Clone)]
 pub(crate) struct ExplicitCost {
-    /// When the request's cumulative budget started.
     pub(crate) started: Instant,
     pub(crate) budget: Duration,
     pub(crate) take_committed_tip: bool,
     pub(crate) drop_incoming: bool,
 }
 
-/// How much longer an attempt's computation must be able to run than an
-/// exhausted one's before it is a different attempt: one step's minimum. Less
-/// is the scheduling jitter between two identical requests.
 pub(crate) const MATERIALLY_LONGER: Duration = super::replay_requests::EXPLICIT_STEP_MINIMUM;
 
-/// What is known about an attempt a blocker might refuse. `None` is a
-/// dimension the asker cannot know; an unreadable head or base makes the
-/// answer unknown, while an unknown mode, resolution or allowance is answered
-/// for the blocker's own.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Attempt<'a> {
     pub(crate) head: Option<&'a str>,
@@ -275,19 +179,14 @@ pub(crate) struct Attempt<'a> {
     pub(crate) allowance: Option<Duration>,
 }
 
-/// Whether a blocker refuses an attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Eligibility {
-    /// The attempt would repeat the exhausted one.
     Refused,
-    /// The attempt differs; the reason says how.
     Different(String),
-    /// Whether it differs cannot be told; the reason says why.
     Unknown(String),
 }
 
 impl TimeoutBlocker {
-    /// The one decision of whether this blocker refuses `attempt`.
     pub(crate) fn eligibility(&self, attempt: &Attempt) -> Eligibility {
         let key = &self.key;
         if key.engine_version != REPLAY_ENGINE_VERSION {
@@ -338,9 +237,6 @@ impl TimeoutBlocker {
     }
 }
 
-/// The effective resolution an explicit replay carries, as one stable string.
-/// Take-committed-tip, an attested drop of incoming work, and the exact carried
-/// paths and contents each change it; the reason's wording does not.
 pub(crate) fn resolution_fingerprint(
     take_committed_tip: bool,
     drop_incoming: bool,
@@ -376,7 +272,6 @@ pub(crate) fn resolution_fingerprint(
     format!("tip={take_committed_tip};drop={drop_incoming};carry={short}")
 }
 
-/// This host's name and one-minute load, each `None` when unavailable.
 pub(crate) fn host_context() -> (Option<String>, Option<f64>) {
     let host = hostname::get()
         .ok()
@@ -385,8 +280,6 @@ pub(crate) fn host_context() -> (Option<String>, Option<f64>) {
     (host, load)
 }
 
-/// The recording executable's identity, hashed once per process off the
-/// async runtime.
 pub(crate) async fn build_identity() -> Option<String> {
     tokio::task::spawn_blocking(|| crate::merge_requests::merge_metrics::build_id().to_string())
         .await
@@ -401,8 +294,6 @@ fn store_key(store: &Path) -> String {
     store.to_string_lossy().into_owned()
 }
 
-/// Record a refusal before detached computation without changing request
-/// acceptance or creating a compute-timeout blocker. Missing coordinates stay unknown.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_pre_rebase_refusal(
     db: &LocalDb,
@@ -451,7 +342,6 @@ pub(crate) async fn record_pre_rebase_refusal(
     record_sample(db, project_id, store, &evidence).await
 }
 
-/// Persist one sample and trim the project's samples to the retention bound.
 pub(crate) async fn record_sample(
     db: &LocalDb,
     project_id: &str,
@@ -507,7 +397,6 @@ pub(crate) async fn record_sample(
     .map_err(|error| format!("record replay cost sample: {error}"))
 }
 
-/// A stored sample, or why it cannot be read.
 pub(crate) type StoredSample = Result<ReplayCostEvidence, String>;
 
 fn parse_sample(json: &str) -> StoredSample {
@@ -543,7 +432,6 @@ async fn samples(
     .map_err(|error| format!("read replay cost samples: {error}"))
 }
 
-/// The branch's newest samples, newest first.
 pub async fn branch_samples(
     db: &LocalDb,
     project_id: &str,
@@ -575,7 +463,6 @@ pub async fn branch_samples(
     .map_err(|error| format!("read replay cost samples: {error}"))
 }
 
-/// The project's newest samples taken by this engine version, any branch.
 pub async fn engine_samples(db: &LocalDb, project_id: &str) -> Result<Vec<StoredSample>, String> {
     samples(
         db,
@@ -591,7 +478,6 @@ pub async fn engine_samples(db: &LocalDb, project_id: &str) -> Result<Vec<Stored
     .await
 }
 
-/// Record (or refresh) the blocker for its key.
 pub(crate) async fn record_blocker(db: &LocalDb, blocker: &TimeoutBlocker) -> Result<(), String> {
     let json = serde_json::to_string(blocker).map_err(|error| error.to_string())?;
     let key = blocker.key.clone();
@@ -630,11 +516,6 @@ pub(crate) async fn record_blocker(db: &LocalDb, blocker: &TimeoutBlocker) -> Re
     .map_err(|error| format!("record replay timeout blocker: {error}"))
 }
 
-/// The blocker an explicit attempt at `key`, whose computation would have
-/// `allowance`, would repeat, if any, decided by
-/// [`TimeoutBlocker::eligibility`]. Rows of the branch at any other head or
-/// base, or of another engine, can never refuse again and are deleted here,
-/// so no blocker outlives its coordinates.
 pub(crate) async fn matching_blocker(
     db: &LocalDb,
     key: &TimeoutKey,
@@ -714,7 +595,6 @@ pub(crate) async fn matching_blocker(
         .find(|blocker| blocker.eligibility(&attempt) == Eligibility::Refused))
 }
 
-/// Every blocker recorded for the branch, newest first, for display.
 pub async fn branch_blockers(
     db: &LocalDb,
     project_id: &str,
@@ -747,7 +627,6 @@ pub async fn branch_blockers(
     .map_err(|error| format!("read replay timeout blockers: {error}"))
 }
 
-/// The branch moved onto a new head: none of its blockers can match again.
 pub(crate) async fn clear_blockers(
     db: &LocalDb,
     project_id: &str,
@@ -780,7 +659,6 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// The fixed budgets, stated wherever a cost is.
 pub(crate) fn budgets_line() -> String {
     format!(
         "An explicit replay request has {} in total, shared by the proof, the carry plan, the \
@@ -795,9 +673,6 @@ pub(crate) fn budgets_line() -> String {
     )
 }
 
-/// The operational exit for a branch whose replay cannot fit its budget or
-/// whose ancestry heal cannot be made exact, as the replay answer, the owner's
-/// wake and the rebase page all name it.
 pub fn merge_catch_up_exit() -> &'static str {
     "The operational exit for a branch whose replay cannot fit, or whose ancestry heal cannot \
      be made exact, is merge catch-up mode \
@@ -809,12 +684,8 @@ pub fn merge_catch_up_exit() -> &'static str {
      not bypass an incomplete rollback."
 }
 
-/// Why an identical explicit replay is refused, what would make a different
-/// attempt, and the exit; the same words on the page and in the refusal.
 pub(crate) fn blocked_guidance(blocker: &TimeoutBlocker) -> String {
     let key = &blocker.key;
-    // Only when the budget leaves room for a materially longer computation
-    // can a request with more time exist at all.
     let longer = blocker.allowance_ms + millis(MATERIALLY_LONGER);
     let waited = if longer < blocker.budget_ms {
         format!(
@@ -864,8 +735,6 @@ pub(crate) fn blocked_guidance(blocker: &TimeoutBlocker) -> String {
     )
 }
 
-/// The answer's guidance after an explicit timeout: what now holds for a
-/// repeat, depending on whether this timeout was recorded as a blocker.
 pub(crate) fn timeout_guidance(blocker: Option<&TimeoutBlocker>) -> String {
     match blocker {
         Some(blocker) => format!(
@@ -882,16 +751,13 @@ pub(crate) fn timeout_guidance(blocker: Option<&TimeoutBlocker>) -> String {
     }
 }
 
-/// The live coordinates a page compares stored evidence against.
 pub struct LiveCoordinates<'a> {
     pub head: Option<&'a str>,
     pub base_tip: &'a dyn Fn(&str) -> Option<String>,
-    /// The branch's catch-up mode, `None` when it could not be read.
     pub mode: Option<ReplayMode>,
 }
 
 impl LiveCoordinates<'_> {
-    /// The attempt a fresh request would make, as far as a page can know it.
     fn eligibility(&self, blocker: &TimeoutBlocker) -> Eligibility {
         let base = (self.base_tip)(&blocker.key.base_branch);
         blocker.eligibility(&Attempt {
@@ -904,8 +770,6 @@ impl LiveCoordinates<'_> {
     }
 }
 
-/// What the page's replay next action becomes: `None` when nothing recorded
-/// refuses a fresh request, else the guidance that replaces the command.
 pub fn blocked_next_action(
     blockers: &Result<Vec<TimeoutBlocker>, String>,
     live: &LiveCoordinates,
@@ -1024,7 +888,6 @@ fn describe_sample(sample: &ReplayCostEvidence, now: i64, live: &LiveCoordinates
     out
 }
 
-/// A one-line summary of the project's other samples on this engine.
 fn comparable_line(engine: &[StoredSample]) -> String {
     let per: Vec<f64> = engine
         .iter()
@@ -1047,7 +910,6 @@ fn comparable_line(engine: &[StoredSample]) -> String {
     )
 }
 
-/// The page's cost section, from stored evidence only: no store scan.
 pub fn render_cost_section(
     samples: &Result<Vec<StoredSample>, String>,
     engine: &Result<Vec<StoredSample>, String>,

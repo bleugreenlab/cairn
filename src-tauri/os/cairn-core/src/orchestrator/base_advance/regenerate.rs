@@ -1,67 +1,3 @@
-//! Declared regenerable paths after a base advance (cairn/7110).
-//!
-//! Two branches that both regenerate a committed build output (the URI
-//! grammar's wasm pair) conflict on every replay even when their sources merge
-//! cleanly, because no line merge can settle a derived file. A project declares
-//! such outputs in `.cairn/config.yaml`'s `landing.regenerate`, read at the
-//! commit being landed onto and never at the branch, so no branch chooses the
-//! command Cairn runs on its behalf. The check impact that annotates a failed
-//! lane is read at that same base commit, never from the live checkout.
-//!
-//! # The replay
-//!
-//! When every conflict of a replay falls inside declared globs, preparation
-//! recomputes with the engine taking the branch's bytes for those paths
-//! ([`cairn_core_base::jj::RegenerablePaths`]), inside the replay's own compute budget.
-//! Before installing, it writes one `pending` row per rule under the store lock
-//! ([`record_pending`]), so a branch never carries a taken side without its
-//! marker. A conflict anywhere outside the globs stays a conflict exactly as
-//! before. A check or run capture never installs: it asks for one owner
-//! preparation ([`request_owner_preparation`]) and reports the regeneration as
-//! pending.
-//!
-//! # The batch
-//!
-//! After the install and outside every lock, [`dispatch`] spawns the
-//! regeneration; nothing in the replay awaits it (tenet 1442). It is one cell
-//! at the installed head, admitted and counted like any lane, on a machine the
-//! rule's selector matches and, when the rule names its proving lane, only on
-//! a platform that lane's verdict counts on ([`placement_platforms`]); a
-//! selector nothing matches is refused by name. The
-//! cell runs `regenerate`, then `check`. What they changed is sealed onto the
-//! branch as a Cairn-authored commit, `regenerate <globs> after base advance`,
-//! and only when it touches nothing outside the rule's globs. Like any check
-//! output it is valid only for the head it ran on: a branch that moved
-//! meanwhile supersedes it, and the row is run once more only when the stale
-//! paths still hold the bytes that were taken.
-//!
-//! A result that cannot land because the branch's own run batch holds the
-//! branch is no failure: that batch carries a commit_msg, and is often the
-//! owner regenerating the same outputs by hand. The install's rows step aside
-//! as `superseded`, which releases the hold that batch's own commit would wait
-//! on, and are revived once it settles unless a later install replaced them
-//! ([`defer`], [`revive`]). The revived row runs once more at the branch's
-//! head even when the batch changed the stale paths: its check is the proof,
-//! and outputs the batch already made fresh settle it `succeeded` with nothing
-//! to commit. A row deferred when the process stops stays superseded.
-//!
-//! Trust: the commands are the base's, but they run the BRANCH's scripts in
-//! the branch's checkout, exactly as a write-cadence lane does. The glob
-//! restriction on the sealed delta is the containment, and nothing wider.
-//!
-//! # The hold
-//!
-//! A `pending` or `running` row holds the branch at the mutation boundary like
-//! an in-flight run batch: every writer is refused ([`holding_except`]) save the
-//! row's own sealed result, and a merge waits for the row to settle
-//! ([`wait_for_settle`]) instead of being refused. A failed row releases the
-//! hold and stays as a named fact: the owner is told once, and the merge reply,
-//! the PR's checks block and the red lane say the paths are stale
-//! ([`Regeneration::stale_line`]). A merge judges that at the head it lands,
-//! by the lanes its producing job recorded there ([`merge_notes`]). Whether a
-//! stale-marked branch may merge is the operator's approval policy, never this
-//! module's.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -92,44 +28,27 @@ pub(crate) const FAILED: &str = "failed";
 pub(crate) const SUPERSEDED: &str = "superseded";
 pub(crate) const CLEARED: &str = "cleared";
 
-/// Each command's bound when the rule names none.
 const DEFAULT_TIMEOUT_SECONDS: u32 = 600;
-/// What the wait on a whole batch adds to its two commands' bounds: queueing,
-/// placement, materialization and the seal.
 pub(crate) const BATCH_SLACK: Duration = Duration::from_secs(300);
-/// How much of a failing command's output the row and the notice keep.
 const OUTPUT_TAIL_CHARS: usize = 4_000;
-/// How many batches one row may run: its first, and one more after the branch
-/// moved under it with the stale paths unchanged.
 const MAX_DISPATCHES: i64 = 2;
-/// How long a deferred install waits for the branch's own run batch to
-/// settle: a run batch's own ceiling.
 const OWNER_BATCH_WAIT: Duration = Duration::from_secs(6 * 60 * 60);
-/// How often that wait looks again: a run batch settling raises no signal.
 const OWNER_BATCH_POLL: Duration = Duration::from_secs(2);
 
-/// One path a replay landed with the branch's bytes, and those bytes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StalePath {
     pub(crate) path: String,
-    /// The branch's blob that was taken; `None` when the branch deleted it.
     pub(crate) blob: Option<String>,
 }
 
-/// Why a regeneration failed, as the owner and the merge are told.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RegenerationFailure {
-    /// The command that failed, or the regenerate command when none ran.
     pub(crate) command: String,
     pub(crate) exit: Option<i32>,
     pub(crate) output_tail: String,
-    /// Set when no exit code says what happened: nothing was placed, the
-    /// batch was lost or outlived its bound, or its result could not land.
     pub(crate) reason: Option<String>,
-    /// The public name of the machine the failing command ran on; `None` when
-    /// no command ran or its result named no machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) executor: Option<String>,
 }
@@ -148,14 +67,12 @@ impl RegenerationFailure {
     }
 }
 
-/// One rule's stale paths on one branch, and the batch regenerating them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Regeneration {
     pub(crate) id: i64,
     pub(crate) project_id: String,
     pub(crate) store_path: String,
     pub(crate) bookmark: String,
-    /// The install that took these paths, shared by one row per rule.
     pub(crate) install_group: String,
     pub(crate) rule: LandingRegenerateRule,
     pub(crate) stale: Vec<StalePath>,
@@ -171,12 +88,10 @@ pub struct Regeneration {
 }
 
 impl Regeneration {
-    /// Whether this row holds its branch at the mutation boundary.
     pub(crate) fn holds(&self) -> bool {
         self.state == PENDING || self.state == RUNNING
     }
 
-    /// The rule's globs, as the hold and the stale line name them.
     pub(crate) fn globs(&self) -> String {
         self.rule
             .paths
@@ -186,7 +101,6 @@ impl Regeneration {
             .join(", ")
     }
 
-    /// The commit title the regeneration seals under.
     pub(crate) fn commit_message(&self) -> String {
         format!(
             "regenerate {} after base advance",
@@ -194,7 +108,6 @@ impl Regeneration {
         )
     }
 
-    /// Where the hold settles: the batch once it has one.
     pub(crate) fn batch(&self) -> String {
         match &self.request_id {
             Some(request) => format!("batch `{request}` (regeneration #{})", self.id),
@@ -202,7 +115,6 @@ impl Regeneration {
         }
     }
 
-    /// What a writer held by this row is told.
     pub(crate) fn hold_text(&self) -> String {
         format!(
             "regenerating {} after base advance; settles at {}",
@@ -211,7 +123,6 @@ impl Regeneration {
         )
     }
 
-    /// The named fact a failed row leaves wherever a merge is decided.
     pub(crate) fn stale_line(&self) -> Option<String> {
         let failure = self.failure.as_ref().filter(|_| self.state == FAILED)?;
         Some(format!(
@@ -223,27 +134,19 @@ impl Regeneration {
         ))
     }
 
-    /// How long a batch of this row may take before it is given up on, and
-    /// how long a merge waits on it.
     pub(crate) fn settle_bound(&self) -> Duration {
         rule_settle_bound(&self.rule, BATCH_SLACK)
     }
 }
 
-/// Each command of `rule`'s bound.
 fn command_timeout(rule: &LandingRegenerateRule) -> Duration {
     Duration::from_secs(u64::from(rule.timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS)))
 }
 
-/// How long one regeneration of `rule` may take before it is given up on: its
-/// two commands' bounds, and `slack` for queueing, placement, materialization
-/// and reading back what they changed.
 pub(crate) fn rule_settle_bound(rule: &LandingRegenerateRule, slack: Duration) -> Duration {
     command_timeout(rule) * 2 + slack
 }
 
-/// The job id a regeneration's cell is requested under. Its sealed result is
-/// minted with it, which is how the row recognizes its own seal.
 pub(crate) fn batch_job_id(id: i64) -> String {
     format!("regenerate:{id}")
 }
@@ -295,11 +198,6 @@ fn parse_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<R
     })
 }
 
-/// The rows this process recorded and is answerable for. A restart's recovery
-/// ([`recover_after_restart`]) settles only rows outside it: one inside may be
-/// between its record and its install right now.
-/// Keyed by project as well as row: a row id is local to its database, and
-/// the local database and every team replica number their rows alike.
 type LiveRows = Mutex<HashSet<(String, i64)>>;
 
 fn live_rows() -> &'static LiveRows {
@@ -321,17 +219,12 @@ fn live(project_id: &str, ids: &[i64], held: bool) {
     }
 }
 
-/// Forget every row this process recorded, as a restart does.
 #[cfg(test)]
 pub(crate) fn forget_live_rows() {
     live_rows().lock().unwrap().clear();
 }
 
-/// Mark the paths one install takes as awaiting their rules' regeneration,
-/// one row per rule in one write, before the install that carries them; and
-/// retire every earlier row still holding the branch, whose install is no
-/// longer the branch's. Siblings of this install never supersede each other.
-#[allow(clippy::too_many_arguments)] // One install's coordinates, named at the one writer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_install(
     db: &LocalDb,
     project_id: &str,
@@ -417,7 +310,6 @@ pub(crate) async fn record_install(
     Ok(ids)
 }
 
-/// Remove rows whose install did not happen: nothing carries their paths.
 pub(crate) async fn abandon(db: &LocalDb, project_id: &str, ids: &[i64]) {
     live(project_id, ids, false);
     for id in ids {
@@ -433,7 +325,6 @@ pub(crate) async fn abandon(db: &LocalDb, project_id: &str, ids: &[i64]) {
     }
 }
 
-/// The head the install actually left, when it differs from the candidate's.
 pub(crate) async fn set_installed_head(db: &LocalDb, ids: &[i64], head: &str) {
     for id in ids {
         if let Err(error) = db
@@ -458,8 +349,6 @@ pub(crate) async fn load(db: &LocalDb, id: i64) -> Result<Option<Regeneration>, 
     .map_err(|error| format!("read regeneration #{id}: {error}"))
 }
 
-/// The newest row of `branch` in any state, the one that says whether its
-/// declared outputs are fresh.
 pub async fn latest(
     db: &LocalDb,
     project_id: &str,
@@ -477,8 +366,6 @@ pub async fn latest(
     .map_err(|error| format!("read the regenerations of `{branch}`: {error}"))
 }
 
-/// The newest failed row of each rule on `branch` that no later row of that
-/// rule settled: the stale facts a merge of `branch` is told.
 pub(crate) async fn stale_failures(
     db: &LocalDb,
     project_id: &str,
@@ -503,11 +390,6 @@ pub(crate) async fn stale_failures(
         .collect())
 }
 
-/// The row holding `branch` of `project_id`, newest first, except those of the
-/// install whose regeneration's own sealed result is `exempt` (`(job,
-/// request)` as the seal was minted): a regeneration's commit is the one write
-/// its install's holds admit, its siblings' included, since they run one after
-/// another and each needs the branch the others hold.
 pub(crate) async fn holding_except(
     db: &LocalDb,
     project_id: &str,
@@ -601,7 +483,6 @@ async fn move_to_head(db: &LocalDb, id: i64, head: &str) -> Result<bool, String>
     .await
 }
 
-/// A failed row whose paths a passing lane has since shown fresh.
 async fn clear(db: &LocalDb, id: i64) -> Result<bool, String> {
     transition(
         db,
@@ -613,8 +494,6 @@ async fn clear(db: &LocalDb, id: i64) -> Result<bool, String> {
     .await
 }
 
-/// Settle a holding row. `false` when it no longer held (a later install
-/// superseded it), in which case nothing about it is announced.
 async fn settle(
     db: &LocalDb,
     id: i64,
@@ -637,10 +516,8 @@ async fn settle(
     .await
 }
 
-/// Each branch's settle signal, by `(project, branch)`.
 type SettleSignals = Mutex<HashMap<(String, String), Arc<tokio::sync::Notify>>>;
 
-/// One signal per branch, raised whenever one of its rows settles.
 fn settled_signal(project_id: &str, branch: &str) -> Arc<tokio::sync::Notify> {
     static SIGNALS: LazyLock<SettleSignals> = LazyLock::new(Default::default);
     SIGNALS
@@ -651,9 +528,6 @@ fn settled_signal(project_id: &str, branch: &str) -> Arc<tokio::sync::Notify> {
         .clone()
 }
 
-/// Wait, holding nothing, until no row holds `branch`, and return the row
-/// that held it when the wait began as it settled. `Ok(None)` when nothing
-/// held it; an error when it still holds after `bound`.
 pub(crate) async fn wait_for_settle(
     db: &LocalDb,
     project_id: &str,
@@ -664,7 +538,6 @@ pub(crate) async fn wait_for_settle(
     let Some(first) = held.first().cloned() else {
         return Ok(None);
     };
-    // Held rows run one after another, so the wait is their bounds' sum.
     let bound = bound.unwrap_or_else(|| serial_bound(&held));
     let deadline = Instant::now() + bound;
     let signal = settled_signal(project_id, branch);
@@ -685,8 +558,6 @@ pub(crate) async fn wait_for_settle(
                         bound.as_secs()
                     ));
                 }
-                // The row re-read is the authority; the signal only shortens
-                // the wait, so a settlement in another process is still seen.
                 let _ =
                     tokio::time::timeout((deadline - now).min(Duration::from_secs(5)), notified)
                         .await;
@@ -695,12 +566,6 @@ pub(crate) async fn wait_for_settle(
     }
 }
 
-// --- what the branch's surfaces say -----------------------------------------
-
-/// Wait, holding nothing, for a regeneration holding `branch` to settle before
-/// a merge lands it, and say so. `Ok(None)` when nothing held it. The merge
-/// waits rather than reserving the branch: the regeneration's own commit
-/// needs the reservation the landing would hold.
 pub(crate) async fn wait_before_landing(
     db: &LocalDb,
     project_id: &str,
@@ -719,7 +584,6 @@ fn refuse_to_land(error: String) -> String {
     format!("Refusing to merge yet: {error}. Nothing changed; merge again.")
 }
 
-/// What a merge that waited on `row` says of it.
 fn settled_note(row: &Regeneration) -> String {
     format!(
         "Waited for regeneration of {} after base advance ({}): {}.",
@@ -736,7 +600,6 @@ fn settled_note(row: &Regeneration) -> String {
     )
 }
 
-/// The rows of `branch` recorded after row `after`, oldest first.
 async fn rows_after(
     db: &LocalDb,
     project_id: &str,
@@ -755,7 +618,6 @@ async fn rows_after(
     .map_err(|error| format!("read the regenerations of `{branch}`: {error}"))
 }
 
-/// Every row holding `branch`, oldest first.
 async fn all_holding(
     db: &LocalDb,
     project_id: &str,
@@ -774,14 +636,10 @@ async fn all_holding(
     .map_err(|error| format!("read the regenerations holding `{branch}`: {error}"))
 }
 
-/// How long rows that run one after another may take together: the sum of
-/// their own bounds, never the largest one alone.
 fn serial_bound(rows: &[Regeneration]) -> Duration {
     rows.iter().map(Regeneration::settle_bound).sum()
 }
 
-/// Wait, holding nothing, until none of `rows` holds its branch, however
-/// early they settled; each one as it settled.
 async fn wait_for_rows(db: &LocalDb, rows: &[Regeneration]) -> Result<Vec<Regeneration>, String> {
     wait_for_rows_within(db, rows, serial_bound(rows)).await
 }
@@ -820,13 +678,6 @@ async fn wait_for_rows_within(
     }
 }
 
-/// Run a landing `attempt` of `branch`, first waiting, holding nothing, on a
-/// regeneration that holds it, and once more on the rows the attempt itself
-/// recorded: a landing whose own preparation takes regenerable paths installs
-/// them, dispatches their regeneration and refuses, and lands after they
-/// settle. The retry is keyed on those rows, so one that settles before this
-/// looks is still waited past. Returns the attempt's result and what was
-/// waited for; an error only when a wait outlived its bound.
 pub async fn land_after_regenerations<F, Fut>(
     db: &LocalDb,
     project_id: &str,
@@ -860,10 +711,6 @@ where
     }
 }
 
-/// Whether the lanes that passed at the branch's head clear `row`: only the
-/// lane its rule names as the proof of its outputs ([`LandingRegenerateRule::lane`])
-/// does, and it proves the rule's whole output. A lane whose impact merely
-/// includes the paths reads them as inputs and proves nothing about them.
 fn cleared_by(row: &Regeneration, passing: &[String]) -> bool {
     row.rule
         .lane
@@ -871,7 +718,6 @@ fn cleared_by(row: &Regeneration, passing: &[String]) -> bool {
         .is_some_and(|lane| passing.contains(lane))
 }
 
-/// The lanes that passed at `head` of `branch`.
 async fn passing_lanes(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -900,7 +746,6 @@ async fn passing_lanes(
         .collect()
 }
 
-/// The blob each path holds at `commit`.
 async fn tree_at(
     orch: &Orchestrator,
     store: &Path,
@@ -916,7 +761,6 @@ async fn tree_at(
     .map_err(|error| error.to_string())?
 }
 
-/// `branch`'s head and the blob each path holds there.
 async fn read_head(
     orch: &Orchestrator,
     store: &Path,
@@ -934,18 +778,12 @@ async fn read_head(
     .map_err(|error| error.to_string())?
 }
 
-/// Whether `blobs` still holds exactly what the replay took for `row`.
 fn taken_bytes_stand(row: &Regeneration, blobs: &HashMap<String, String>) -> bool {
     row.stale
         .iter()
         .all(|stale| blobs.get(&stale.path).map(String::as_str) == stale.blob.as_deref())
 }
 
-/// The failed regenerations of `branch` that still stand, each with its stale
-/// line. A row whose rule's proving lane passed at the branch's head is
-/// cleared first: that lane is the gate, so its green is the evidence the
-/// outputs are fresh, whether the owner regenerated them by hand or they
-/// never needed it. A branch that changed the paths without it says so.
 async fn standing_failures(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -990,7 +828,6 @@ async fn standing_failures(
     Ok(standing)
 }
 
-/// The stale lines `branch` carries now ([`standing_failures`]).
 pub(crate) async fn stale_lines(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1005,18 +842,12 @@ pub(crate) async fn stale_lines(
     }
 }
 
-/// One thing a merge says of the declared outputs it landed: `agent` in full,
-/// for whoever called the merge, and `operator`, only when the person who
-/// merged can act on it, as one plain sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeNote {
     pub agent: String,
     pub operator: Option<String>,
 }
 
-/// The commit a merge of `branch` is about to land, read before it lands: a
-/// squash then re-points the bookmark at the landing commit, which no lane ran
-/// on. `None` when the branch has no regeneration for a merge to judge.
 pub async fn merging_head(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1032,15 +863,6 @@ pub async fn merging_head(
         .flatten()
 }
 
-/// What a merge says of `branch`'s failed regenerations, judged at `head`, the
-/// commit it landed ([`merging_head`]), by the lanes `lanes_of`, the pull
-/// request's producing job, recorded there. Never the branch's live owner or
-/// its bookmark: the merge settles the one and moves the other.
-///
-/// A row whose proving lane passed at `head` is cleared and says nothing. One
-/// whose lane is still running says so to the caller alone: there is nothing
-/// for the operator to do until it ends. Any other is stale, and the operator
-/// is told in one sentence that `target` may carry stale outputs.
 pub async fn merge_notes(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1133,8 +955,6 @@ pub async fn merge_notes(
     notes
 }
 
-/// What the PR shows of `branch`'s declared outputs: the hold while one is
-/// regenerating, else the stale lines. `None` when there is nothing to say.
 pub async fn pull_request_note(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1157,8 +977,6 @@ pub async fn pull_request_note(
     })
 }
 
-/// The lines a failed lane of `job_id` carries: each stale line of the job's
-/// branch, under every failed lane whose declared impact covers a stale path.
 pub(crate) async fn failed_lane_lines(
     orch: &Orchestrator,
     job_id: &str,
@@ -1252,7 +1070,6 @@ pub(crate) async fn failed_lane_lines(
     out
 }
 
-/// The rebase page's account of `row`, the branch's newest regeneration.
 pub fn page_section(row: &Regeneration) -> String {
     let state = match row.state.as_str() {
         PENDING | RUNNING => format!(
@@ -1308,8 +1125,6 @@ pub fn page_section(row: &Regeneration) -> String {
     )
 }
 
-/// Run `branch`'s newest regeneration again at its current head, at its
-/// owner's request: after a failure, or to confirm a hand regeneration.
 pub async fn redispatch(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -1354,36 +1169,25 @@ pub async fn redispatch(
     ))
 }
 
-// --- dispatch ---------------------------------------------------------------
-
-/// Where a regeneration's lease runs and whose work it is counted as. It names
-/// no branch and no row: a merge-queue candidate is regenerated at a commit no
-/// bookmark carries ([`regenerate_at`]).
 #[derive(Debug, Clone)]
 pub(crate) struct CandidateRegenerationJob {
     pub(crate) project_id: String,
-    /// The project's repository, which the lease's delta is imported into.
     pub(crate) repository: PathBuf,
     pub(crate) store: PathBuf,
     pub(crate) project_key: String,
-    /// The job the cell is counted as; `None` for work no job owns.
     pub(crate) owner_job_id: Option<String>,
 }
 
-/// What a regeneration batch is asked to do.
 pub(crate) struct RegenerationJob {
     pub(crate) row: Regeneration,
-    /// Where it runs; its owner is the branch's.
     pub(crate) lease: CandidateRegenerationJob,
 }
 
-/// How one command of the batch ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommandEnding {
     pub(crate) exit: Option<i32>,
     pub(crate) timed_out: bool,
     pub(crate) output: String,
-    /// The public name of the machine it ran on, when its result says.
     pub(crate) executor: Option<String>,
 }
 
@@ -1393,27 +1197,19 @@ impl CommandEnding {
     }
 }
 
-/// What a regeneration batch came back with.
 pub(crate) enum BatchOutcome {
-    /// The cell ran. Each command's ending, or why it has none; and what the
-    /// commands changed, when anything.
     Ran {
         request_id: Option<String>,
         regenerate: Result<CommandEnding, String>,
         check: Result<CommandEnding, String>,
         delta: Option<Box<dyn RegeneratedDelta>>,
     },
-    /// Nothing ran, for this reason: no machine matches, or the batch could
-    /// not be submitted.
-    NotRun { reason: String },
+    NotRun {
+        reason: String,
+    },
 }
 
-/// A regeneration's changes, not yet on the branch.
 pub(crate) trait RegeneratedDelta: Send + Sync {
-    /// Seal onto `branch` as a Cairn-authored commit titled `message`, only if
-    /// every changed path is one `admits` accepts and only onto the head the
-    /// batch ran at. `Ok(Some(commit))` landed (or found already landed) at
-    /// `commit`; `Ok(None)` was superseded by a branch that moved.
     fn seal<'a>(
         self: Box<Self>,
         orch: &'a Orchestrator,
@@ -1423,8 +1219,6 @@ pub(crate) trait RegeneratedDelta: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<String>, String>>;
 }
 
-/// How a regeneration batch runs. Production places it through the fleet
-/// ([`FleetRunner`]); a test runs it in a local checkout.
 pub(crate) trait RegenerationRunner: Send + Sync {
     fn run<'a>(
         &'a self,
@@ -1440,7 +1234,6 @@ fn test_runners() -> &'static Mutex<HashMap<String, Arc<dyn RegenerationRunner>>
     &RUNNERS
 }
 
-/// Run regenerations of `store` with `runner` instead of the fleet.
 #[cfg(test)]
 pub(crate) fn install_test_runner(store: &Path, runner: Arc<dyn RegenerationRunner>) {
     test_runners()
@@ -1458,10 +1251,6 @@ fn runner_for(store: &str) -> Arc<dyn RegenerationRunner> {
     Arc::new(FleetRunner)
 }
 
-/// Start the regeneration of one install's rows, one after another in one
-/// task: each seals onto the head its predecessor left, so siblings never
-/// supersede each other. Returns at once: the replay that installed the rows
-/// never waits on their batches.
 pub(crate) fn dispatch(orch: &Orchestrator, db: Arc<LocalDb>, project_id: &str, ids: &[i64]) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         log::warn!(
@@ -1479,11 +1268,8 @@ pub(crate) fn dispatch(orch: &Orchestrator, db: Arc<LocalDb>, project_id: &str, 
     });
 }
 
-/// One orphaned install: its project, its group and its rows in order.
 type Orphan = (String, String, Vec<i64>);
 
-/// The installs among `rows` that no task of this process answers for,
-/// `owned` being the `(project, row)` pairs it does.
 fn orphan_installs(rows: Vec<Regeneration>, owned: &HashSet<(String, i64)>) -> Vec<Orphan> {
     let mut groups: Vec<Orphan> = Vec::new();
     for row in rows
@@ -1501,14 +1287,6 @@ fn orphan_installs(rows: Vec<Regeneration>, owned: &HashSet<(String, i64)>) -> V
     groups
 }
 
-/// Settle or resume what a previous process left holding a branch. Its tasks
-/// died with it, so a row it recorded and never settled would otherwise hold
-/// its branch forever. Each such install's rows run again from `pending`:
-/// one whose install never happened, or whose paths someone has since
-/// changed, is superseded before anything runs, and the rest regenerate at
-/// the branch's head. A batch of the old process that is still running
-/// somewhere is not waited for: its result has nobody left to deliver it to.
-/// Rows this process recorded are left to it.
 pub(crate) async fn recover_after_restart(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         let rows = match db
@@ -1575,25 +1353,15 @@ async fn run_row(orch: &Orchestrator, db: &LocalDb, id: i64) {
 enum Next {
     Done,
     Again,
-    /// The result met the branch's own run batch; wait it out and run again.
     Deferred(Box<Deferral>),
 }
 
-/// An install that stepped aside for the branch's own run batch ([`defer`]).
 struct Deferral {
     row: Regeneration,
-    /// The install's rows that stepped aside, to be revived.
     ids: Vec<i64>,
     owner: Option<String>,
 }
 
-/// Bring `row` to its branch's head before it runs. The head it was recorded
-/// at moves only by its siblings' commits (the hold admits nothing else), or
-/// it may never have been installed (a restart between record and install).
-/// A row whose install the branch does not contain, or whose taken bytes the
-/// head no longer holds, is superseded; otherwise it runs at the head. After
-/// waiting out the branch's own run batch, changed bytes are that batch's
-/// work, and the row runs to prove them rather than presuming them fresh.
 async fn catch_up(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1622,7 +1390,6 @@ async fn catch_up(
         .current_dir(&job.lease.repository)
         .status()
         .map(|status| status.success())
-        // An unreadable ancestry is not evidence the install never happened.
         .unwrap_or(true);
     if !contains_install || (!after_owner_batch && !taken_bytes_stand(&row, &blobs)) {
         log::info!(
@@ -1719,7 +1486,6 @@ async fn run_once(
         }
     }
     let Some(delta) = delta else {
-        // The branch's bytes were already what its sources derive.
         succeed(orch, db, &row, None).await;
         return Next::Done;
     };
@@ -1739,8 +1505,6 @@ async fn run_once(
         }
         Ok(None) => superseded(orch, db, &row).await,
         Err(reason) => {
-            // `row` was read before this dispatch was counted, as in
-            // `superseded`: a deferral spends the row's second dispatch.
             if row.dispatches < MAX_DISPATCHES - 1 {
                 let owner = job.lease.owner_job_id.clone();
                 if let Some(next) = defer(orch, db, &row, owner, &reason).await {
@@ -1760,10 +1524,6 @@ async fn run_once(
     }
 }
 
-/// The batch's result arrived after the branch moved. Run once more: the
-/// next run's [`catch_up`] moves it to the new head when the stale paths
-/// still hold exactly the bytes that were taken, and supersedes it when
-/// someone changed them.
 async fn superseded(orch: &Orchestrator, db: &LocalDb, row: &Regeneration) -> Next {
     if row.dispatches >= MAX_DISPATCHES - 1 {
         let failure = RegenerationFailure {
@@ -1786,10 +1546,6 @@ async fn superseded(orch: &Orchestrator, db: &LocalDb, row: &Regeneration) -> Ne
     }
 }
 
-/// `row`'s result could not land, for `reason`. When a run batch on its branch
-/// holds the branch, every row of `row`'s install still holding steps aside as
-/// superseded, which releases the hold that batch's own commit would wait on.
-/// `None` when no batch holds it, or nothing stepped aside: a real failure.
 async fn defer(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1850,10 +1606,6 @@ async fn defer(
     })))
 }
 
-/// Wait, holding nothing, until no run batch holds `row`'s branch, or the
-/// wait outlives a run batch's own ceiling. Either way the install is revived
-/// and runs again: a batch still there then refuses it, and it fails as any
-/// unlandable result does.
 async fn wait_out_owner_batch(db: &LocalDb, row: &Regeneration, owner: Option<&str>) {
     let deadline = Instant::now() + OWNER_BATCH_WAIT;
     while Instant::now() < deadline {
@@ -1875,8 +1627,6 @@ async fn wait_out_owner_batch(db: &LocalDb, row: &Regeneration, owner: Option<&s
     }
 }
 
-/// Return a deferred install's rows `ids` to `pending`, unless a later install
-/// of the branch replaced them while they waited.
 async fn revive(db: &LocalDb, row: &Regeneration, ids: &[i64]) {
     match latest(db, &row.project_id, &row.bookmark).await {
         Ok(Some(newest)) if newest.install_group != row.install_group => return,
@@ -1901,7 +1651,6 @@ async fn revive(db: &LocalDb, row: &Regeneration, ids: &[i64]) {
     }
 }
 
-/// How `command` failed, ending as `ending`; `None` when it passed.
 fn command_failure(
     command: &str,
     ending: &Result<CommandEnding, String>,
@@ -2000,8 +1749,6 @@ async fn fail(orch: &Orchestrator, db: &LocalDb, row: &Regeneration, failure: Re
     released(orch, row);
 }
 
-/// A row settled: wake whoever waits on the branch and serve what its hold
-/// deferred.
 fn released(orch: &Orchestrator, row: &Regeneration) {
     settled_signal(&row.project_id, &row.bookmark).notify_waiters();
     let (orch, project_id, branch) = (orch.clone(), row.project_id.clone(), row.bookmark.clone());
@@ -2021,7 +1768,6 @@ fn released(orch: &Orchestrator, row: &Regeneration) {
     });
 }
 
-/// `project_id`'s key and repository.
 async fn project_repository(db: &LocalDb, project_id: &str) -> Result<(String, PathBuf), String> {
     let (key, repository) = db
         .query_opt(
@@ -2057,8 +1803,6 @@ async fn job_for(db: &LocalDb, row: &Regeneration) -> Result<RegenerationJob, St
     })
 }
 
-/// Where `project_id`'s merge-queue candidates regenerate: its repository and
-/// the store production derives for it. No job owns the work.
 pub(crate) async fn candidate_job(
     orch: &Orchestrator,
     project_id: &str,
@@ -2076,9 +1820,6 @@ pub(crate) async fn candidate_job(
     })
 }
 
-/// Asks for a branch's owner preparation, once per base coordinate, on behalf
-/// of a capture that met a conflict only regeneration settles: captures never
-/// install, so the owner's replay does, and dispatches the batch.
 pub(crate) fn request_owner_preparation(
     orch: &Orchestrator,
     project_id: &str,
@@ -2114,7 +1855,6 @@ pub(crate) fn request_owner_preparation(
         );
         if let Err(refusal) = prepare_branch(&orch, request).await {
             log::info!("the owner preparation a capture asked for on `{branch}` did not install: {refusal}");
-            // A later capture at this base may ask again.
             REQUESTED
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2123,9 +1863,6 @@ pub(crate) fn request_owner_preparation(
     });
 }
 
-// --- the fleet ---------------------------------------------------------------
-
-/// Places the regeneration as one two-item cell whose changes come back.
 struct FleetRunner;
 
 impl RegenerationRunner for FleetRunner {
@@ -2138,12 +1875,6 @@ impl RegenerationRunner for FleetRunner {
     }
 }
 
-/// Why the project's regeneration rule is not in force, or `None` when it is.
-///
-/// The rule's commands are the declaration of the project's selected config
-/// source: an untrusted InTree checkout has none in force, while a Workspace
-/// store's are trusted by construction whatever the checkout's trust. A source
-/// that cannot be resolved refuses rather than falling back to the checkout.
 async fn regeneration_refusal(db: &LocalDb, home: &Path, project_id: &str) -> Option<String> {
     let config =
         match crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -2184,12 +1915,6 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
     }
 }
 
-/// Run `rule` at `commit`, a commit no branch need carry, and read back what it
-/// changed: each changed path's new content, or `None` for a deletion. Nothing
-/// is recorded and no ref moves: the delta's objects are imported into the
-/// project repository as a publication imports them and read through git.
-/// A command that failed or timed out, a lease that did not run, and a delta
-/// that cannot be read are each `Err`.
 pub(crate) async fn regenerate_at(
     orch: &Orchestrator,
     job: &CandidateRegenerationJob,
@@ -2236,16 +1961,12 @@ pub(crate) async fn regenerate_at(
         .map_err(|error| format!("reading the regeneration's changes failed: {error}"))?
 }
 
-/// The job a candidate's lease is requested under: one per rule, so two rules
-/// regenerating the same commit never share a lease's identity.
 fn candidate_requester(rule: &LandingRegenerateRule) -> String {
     let rule = serde_json::to_string(rule).unwrap_or_else(|_| rule.paths.join("\n"));
     let digest = cairn_codec::transfer::content_sha256(rule.as_bytes());
     format!("merge-queue-regenerate:{}", &digest[..16])
 }
 
-/// One regeneration lease: the job its cell is requested under, the commit
-/// it runs at, the commit whose config places it, and the rule it runs.
 struct LeaseAt<'a> {
     requester: &'a str,
     commit: &'a str,
@@ -2253,8 +1974,6 @@ struct LeaseAt<'a> {
     rule: &'a LandingRegenerateRule,
 }
 
-/// What a lease came back with: each command's ending, or why it has none,
-/// and what the commands changed, sealed nowhere yet.
 struct LeaseRan {
     request_id: Option<String>,
     regenerate: Result<CommandEnding, String>,
@@ -2262,9 +1981,6 @@ struct LeaseRan {
     delta: Option<FleetDelta>,
 }
 
-/// The one lease path: run `lease`'s rule as a two-item cell whose changes
-/// come back, a branch's regeneration ([`run_in_fleet`]) and a merge-queue
-/// candidate's ([`regenerate_at`]) alike. `Err` says why nothing ran.
 async fn run_lease(
     orch: &Orchestrator,
     job: &CandidateRegenerationJob,
@@ -2290,8 +2006,7 @@ async fn run_lease(
     )
     .await
     .map_err(|error| format!("its regeneration rule did not run: {error}"))?;
-    // A Workspace project's lease runs under one sealed store snapshot, as its
-    // checks do; dispatch refuses a Workspace check-class cell without one.
+    // WHY: Dispatch refuses Workspace check-class cells without a sealed store snapshot.
     let sealed_workspace_check = crate::execution::checks::seal_workspace_command(
         orch,
         &db,
@@ -2391,7 +2106,6 @@ async fn run_lease(
     })
 }
 
-/// A scripted answer to a regeneration lease, standing in for the fleet.
 #[cfg(test)]
 pub(crate) type ScriptedLease = dyn Fn(PlannedCheckBatchRequest) -> BoxFuture<'static, Result<PlannedCheckBatchOutcome, String>>
     + Send
@@ -2404,7 +2118,6 @@ fn test_leases() -> &'static Mutex<HashMap<String, Arc<ScriptedLease>>> {
     &LEASES
 }
 
-/// Answer the regeneration leases of `store` with `lease` instead of the fleet.
 #[cfg(test)]
 pub(crate) fn install_test_lease(store: &Path, lease: Arc<ScriptedLease>) {
     test_leases()
@@ -2431,7 +2144,6 @@ async fn submit_lease(
     submit_regeneration_lease(orch, lease).await
 }
 
-/// One command of `row`'s lease ([`lease_item_at`]).
 #[cfg(test)]
 fn lease_item(
     row: &Regeneration,
@@ -2457,9 +2169,6 @@ fn lease_item(
     )
 }
 
-/// One command of a lease. It is placed where the rule's selector matches
-/// and, through `verdict_platforms`, only on a platform in `platforms`
-/// ([`placement_platforms`]): placement refuses a machine on any other.
 fn lease_item_at(
     lease: &LeaseAt<'_>,
     platforms: &[String],
@@ -2492,12 +2201,6 @@ fn lease_item_at(
     }
 }
 
-/// The platforms a lease of `rule` may be placed on: those its proving lane's
-/// verdict counts on, read from the config at `commit` (for a branch's row,
-/// the base commit the rule was read at). A regeneration on a platform whose
-/// answer its own lane would not count proves nothing that lane accepts, and
-/// a generator may not run there at all. Empty, so anywhere the selector
-/// matches, for a rule naming no lane.
 async fn placement_platforms(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2525,7 +2228,6 @@ async fn placement_platforms(
     lane_platforms(&lane, &checks)
 }
 
-/// The checks `source` declares at `commit` in `store`.
 fn checks_at(
     source: &crate::config::project_source::ProjectConfigSource<'_>,
     jj: &cairn_core_base::jj::JjEnv,
@@ -2551,7 +2253,6 @@ fn checks_at(
     }
 }
 
-/// The verdict platforms of `lane`, resolved as the lane itself resolves them.
 fn lane_platforms(
     lane: &str,
     checks: &HashMap<String, CheckCommand>,
@@ -2589,8 +2290,6 @@ fn describe_failure(failure: &CheckExecutionFailure) -> String {
     }
 }
 
-/// A fleet cell's delta, sealed through the same publication path a
-/// write-check fix folds through.
 struct FleetDelta {
     store_dir: PathBuf,
     request: cairn_common::executor_protocol::CellRequest,
@@ -2627,9 +2326,6 @@ impl RegeneratedDelta for FleetDelta {
 }
 
 impl FleetDelta {
-    /// Import the delta's objects into the project repository, the step a
-    /// publication takes first, and read what it changed against its base.
-    /// Nothing is sealed and no ref moves.
     fn changed_paths(self, orch: &Orchestrator) -> Result<RegeneratedPaths, String> {
         let (repository, _pin) =
             crate::runs::publication::import_routed_delta(orch, &self.request, &self.delta)?;
@@ -2641,9 +2337,6 @@ impl FleetDelta {
     }
 }
 
-/// Each path `delta` changes against `base` in `repository`, with its new
-/// content, or `None` where it was deleted. A submodule is refused: its
-/// content is not bytes a regeneration could have written.
 fn delta_paths(repository: &Path, base: &str, delta: &str) -> Result<RegeneratedPaths, String> {
     let git = |args: &[&str], what: &str| -> Result<Vec<u8>, String> {
         let output = crate::env::git()
@@ -2663,8 +2356,6 @@ fn delta_paths(repository: &Path, base: &str, delta: &str) -> Result<Regenerated
         &["diff-tree", "-r", "--no-renames", "-z", base, delta],
         "read the regeneration's changed paths",
     )?;
-    // `-z` records are `:<old mode> <new mode> <old blob> <new blob> <status>`
-    // then the path, each NUL-terminated.
     let mut fields = raw
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty());
@@ -2748,7 +2439,6 @@ mod tests {
     async fn the_regeneration_rule_is_gated_by_the_selected_source_not_the_checkout() {
         let db = db("regenerate-selected-source.db").await;
         let home = tempfile::tempdir().unwrap();
-        // Nothing recorded trust for the checkout `/r`.
         let in_tree = regeneration_refusal(&db, home.path(), PROJECT).await;
         assert!(
             in_tree
@@ -2814,15 +2504,12 @@ mod tests {
                 .is_some(),
             "only that batch's own seal"
         );
-        // A later install of the branch replaces both.
         install(&db, &["gen-a/**"]).await;
         for id in &ids {
             assert_eq!(load(&db, *id).await.unwrap().unwrap().state, SUPERSEDED);
         }
     }
 
-    /// The landing's own preparation recorded rows and refused; they settle
-    /// before the loop looks, and the landing is retried all the same.
     async fn lands_after_rows_that_settled_before_the_wait(state: &'static str) -> Vec<String> {
         let db = db(&format!("regenerate-merge-{state}.db")).await;
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -2887,9 +2574,6 @@ mod tests {
         let db = db("regenerate-clear.db").await;
         let ids = install(&db, &["packages/ui/src/uri-wasm/**"]).await;
         let row = load(&db, ids[0]).await.unwrap().unwrap();
-        // `git-init-branch` and `dead-code` have impacts that include the
-        // pair in this repository; their green proves nothing about it while
-        // `uri-wasm` itself is red.
         let overlapping = ["git-init-branch".to_string(), "dead-code".to_string()];
         assert!(!cleared_by(&row, &overlapping));
         assert!(cleared_by(
@@ -2902,7 +2586,6 @@ mod tests {
             !cleared_by(&unproven, &["uri-wasm".to_string()]),
             "a rule naming no proving lane is cleared only by its own regeneration"
         );
-        // Only a failed row clears.
         assert!(!clear(&db, row.id).await.unwrap());
         settle(&db, row.id, FAILED, None, None).await.unwrap();
         assert!(clear(&db, row.id).await.unwrap());
@@ -2933,11 +2616,6 @@ mod tests {
         }
     }
 
-    /// A rule's lease goes only where its proving lane's verdict counts: the
-    /// workspace-hack lane counts linux and macos, so the bgsrv-win machine
-    /// that once ran its generator (which cannot run on Windows) is never a
-    /// candidate. A rule naming no lane is placed wherever its selector
-    /// matches, as before.
     #[test]
     fn a_lease_is_placed_only_on_its_proving_lanes_platforms() {
         let (settings, _) = crate::config::project_settings::parse_project_settings(
@@ -3003,8 +2681,6 @@ landing:
         assert_eq!(item.executor, laneless.rule.executor);
     }
 
-    /// The local database and a team replica both number their rows from 1;
-    /// recovering one database's row #1 must not pass for owning another's.
     #[test]
     fn an_orphan_is_owned_by_project_and_row_never_by_row_alone() {
         let owned = HashSet::from([("local-project".to_string(), 1)]);
@@ -3026,8 +2702,6 @@ landing:
         );
     }
 
-    /// Two rows of one install settling one after another are waited past
-    /// within the sum of their budgets, though not within one row's.
     #[tokio::test]
     async fn a_serial_group_settles_within_its_summed_budget() {
         let db = db("regenerate-serial-wait.db").await;

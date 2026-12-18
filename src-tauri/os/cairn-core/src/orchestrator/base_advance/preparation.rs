@@ -1,80 +1,3 @@
-//! Demand-driven, branch-addressed base preparation.
-//!
-//! A branch is carried onto its base only when work needs the current base: a
-//! commit, a requested check or run capture, or a merge. Preparing one branch
-//! never enumerates, replays, notifies or resumes any other branch.
-//!
-//! # Protocol
-//!
-//! Each attempt runs three phases. The canonical store writer lock is held only
-//! for the first and the last, and never across network I/O or a wait for
-//! anything except the lock itself:
-//!
-//! 1. **Snapshot** (under the lock): read the declared base relationship from
-//!    the database, refuse a branch held by an in-flight run batch (an owner's
-//!    file commit instead defers the advance and lands on the branch's own
-//!    head beside it; see [`PreparationRequest::beside_run_batches`]), recover an
-//!    accepted install whose Git export never completed, and capture head `H`
-//!    and base `B` from one exact operation. The relationship is read under the
-//!    lock because every writer of `jobs.base_branch` and of the project default
-//!    holds the same lock ([`crate::projects::default_branch`]).
-//! 2. **Compute** (no lock): the detached replay runs on a blocking worker under
-//!    an absolute cooperative deadline and publishes nothing.
-//! 3. **Install** (under the lock): re-read the relationship and compare it with
-//!    the snapshot's, then install, which compares both `H` and `B` in a fresh
-//!    transaction. Any movement discards the candidate and the attempt restarts
-//!    from a new snapshot, up to [`PREPARATION_ATTEMPTS`]. An owner's concurrent
-//!    commit therefore always wins over a candidate computed before it.
-//!
-//! Every store mutation runs on a blocking worker that OWNS the writer guard, so
-//! a caller that stops awaiting (a timeout, a cancelled request) cannot release
-//! the lock while the mutation is still running.
-//!
-//! # Outcomes and their records
-//!
-//! A clean advance sends one passive note per base coordinate to the jobs on the
-//! branch; it never resumes anyone. A conflict leaves the bookmark unchanged and
-//! is recorded according to [`PreparationPurpose`]:
-//!
-//! - `Check`/`Run` persist non-actionable evidence on the branch's item. They
-//!   never open a conflict session or materialize markers.
-//! - `OwnerCommit`/`OwnerMerge` open (or keep) the existing conflict session.
-//!
-//! Every confirmed conflict observation shares the durable branch episode in
-//! `conflict_wake`. Coordinates may change while it is open, but the owner receives
-//! one notice until a proven clean result or terminal PR closes the episode.
-//!
-//! A branch whose immediate parent has an open conflict session of its own is
-//! held wherever it would move, for every purpose
-//! ([`PreparationRefusal::HeldByParentConflict`]): the refusal names the parent
-//! and its session, nothing is recorded on the branch and nobody is woken. The
-//! hold is read from the parent's session ([`held_by_parent_conflict`]) and ends
-//! with it.
-//!
-//! Durable records reuse the reconcile tables: an outcome is keyed on the intent
-//! row for the exact `(base branch, base commit)` coordinate plus this branch's
-//! item. A demand-minted intent row is created `completed`, so the legacy sweep
-//! (which claims only `pending` and lease-expired `running` rows) never expands
-//! it into siblings. An existing intent row is reused only when it is already
-//! `completed` or `superseded`; one that the legacy worker may still own
-//! (`pending`/`running`) refuses the preparation as busy rather than risk
-//! completing or editing accepted legacy work. Recovery is always by the exact
-//! branch and coordinate.
-//!
-//! A timeout records the existing coordinate-keyed cooldown, which later
-//! demands at the same head respect under the explicit-replay policy.
-//!
-//! # Recovery fences
-//!
-//! Every locked boundary that may mutate (the snapshot's repairs and export
-//! recovery, the install, a conflict's record, a name repair, operation-head
-//! settlement) first refuses a branch or store that a durable recovery fence
-//! covers ([`crate::orchestrator::branch_recovery`]), as
-//! [`PreparationRefusal::Fenced`]. Each budgeted transaction the preparer runs
-//! hands its ledger's recoveries to [`persist_preparation_recoveries`] before
-//! its guard is released; a fence recorded there means the branch is fenced and
-//! not known to be unchanged, and its notices go out once every guard is.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -100,28 +23,15 @@ use crate::orchestrator::conflict_session::{
 use crate::orchestrator::{JjStoreGuard, Orchestrator, StoreLockClass};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// How many snapshot/compute/install rounds one preparation may take before a
-/// branch or base that keeps moving is reported instead of chased.
 pub const PREPARATION_ATTEMPTS: u32 = cairn_core_base::project_config_store::PUBLICATION_ATTEMPTS;
 
-/// How long one phase waits for the store writer lock before refusing as busy.
 pub(crate) const DEFAULT_LOCK_WAIT: Duration = crate::orchestrator::STORE_LOCK_TIMEOUT;
 
-/// The bound on a check request's detached computation: the owner's explicit
-/// replay budget. A check request is a background act (its requester ends its
-/// turn and is woken), so its carry has no reason to share the short bound of
-/// a carry that blocks an agent's own turn. Only the detached computation,
-/// which holds no store lock, takes it; every phase under the lock keeps the
-/// automatic bound.
 pub(crate) const CHECK_REQUEST_COMPUTE_BUDGET: Duration =
     super::replay_requests::EXPLICIT_REPLAY_BUDGET;
 
-/// The bound on re-exporting an accepted install whose export failed. The jj
-/// side is already durable; this only brings the Git ref to it.
 const EXPORT_RECOVERY_BUDGET: Duration = Duration::from_secs(30);
 
-/// Bounds on the follow-up work after an accepted install. Exceeding one is a
-/// warning on the accepted coordinate, never a refusal.
 const RESIDENCY_REFRESH_BUDGET: Duration = Duration::from_secs(30);
 const PATCH_COMPARE_BUDGET: Duration = Duration::from_secs(30);
 
@@ -131,17 +41,11 @@ pub(super) const OUTCOME_EXPORT_SUPERSEDED: &str = "export_superseded";
 const OUTCOME_CHECK_CONFLICT: &str = "check_conflict";
 const OUTCOME_CONFLICTED: &str = "conflicted";
 
-/// Why a branch is being prepared. Only an owner's own commit or merge is
-/// actionable: it may open a conflict session and wake the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparationPurpose {
-    /// A committing write or a run batch's sealed publication.
     OwnerCommit,
-    /// Landing the branch.
     OwnerMerge,
-    /// A requested check capture, on this owner's branch or another's.
     Check,
-    /// A verdict-only `run branch:`.
     Run,
 }
 
@@ -161,8 +65,6 @@ impl PreparationPurpose {
 }
 
 impl PreparationRequest {
-    /// What asked for this preparation, specifically enough that the owner can
-    /// tell its own check request from its turn-end wave or a commit.
     fn trigger(&self) -> String {
         if let Some(named) = &self.check_request {
             return format!("check request {named}");
@@ -180,8 +82,6 @@ impl PreparationRequest {
     }
 }
 
-/// One demand for a managed branch's current base.
-/// What a cross-crate test reads back from a request it had built.
 #[cfg(any(test, feature = "test-utils"))]
 impl PreparationRequest {
     pub fn compute_budget(&self) -> Option<Duration> {
@@ -201,123 +101,42 @@ impl PreparationRequest {
 pub struct PreparationRequest {
     pub(crate) project_id: String,
     pub(crate) branch: String,
-    /// The job whose commit, merge or capture asks for this preparation; its
-    /// declaration governs the relationship. It may be a task sharing its
-    /// parent's branch, which a conflict tells that the owner resolves. `None`
-    /// resolves the branch's live owner; a terminal job's stale declaration
-    /// never decides.
     pub(crate) owner_job_id: Option<String>,
-    /// Prepare against this branch instead of the declared base: the actual
-    /// landing target. The declaration is still captured and revalidated.
     pub(crate) target_override: Option<String>,
-    /// The invoking run batch's own sealed result, which must not hold its own
-    /// preparation; minted only by the run module from its proofs, and exempt
-    /// only on the project, store and branch it was sealed for. Every other
-    /// batch still does.
     pub(crate) sealed: Option<crate::runs::publication::SealedPublication>,
     pub(crate) purpose: PreparationPurpose,
-    /// The compute bound this preparation sizes for itself (an explicit
-    /// replay's). `None` keeps the orchestrator's automatic bound
-    /// ([`Orchestrator::automatic_compute_budget`]).
     pub(crate) compute_budget: Option<Duration>,
-    /// The bound on the detached computation alone, the one phase that holds
-    /// no store lock. `None` uses the compute budget. A check request sizes it
-    /// for a background act ([`CHECK_REQUEST_COMPUTE_BUDGET`]) while every
-    /// phase under the lock keeps the automatic bound, so a longer carry never
-    /// holds the lock longer.
     pub(crate) detached_compute_budget: Option<Duration>,
     pub(crate) lock_wait: Duration,
-    /// An already-authorized resolution carry for the captured head. This
-    /// module never computes one.
     pub(crate) carry: Option<Arc<cairn_core_base::jj::ResolutionCarry>>,
-    /// The job whose turn-end review wave is capturing this preparation. An
-    /// install keeps that wave (it is the one judging the prepared head);
-    /// every other wave on the branch follows the patch rule.
     pub(crate) capturing_review_of: Option<String>,
-    /// The check request whose capture asks for this preparation, as the
-    /// owner's note names it: its `cairn://p/.../check-requests/N` address,
-    /// suite and filer, since the filer need not be the branch's owner.
     pub(crate) check_request: Option<String>,
-    /// The job that filed `check_request`, when a job did. A refusal the
-    /// owner alone can act on is told to the owner unless this is the owner.
     pub(crate) requester_job_id: Option<String>,
-    /// The owner explicitly requested this replay (cairn/6197). An automatic
-    /// timeout cooldown never blocks it, and its own timeout is reported to
-    /// the requester instead of cooling the branch down. The caller sizes
-    /// `compute_budget` for it; demand preparation keeps the automatic bound.
     pub(crate) explicit_replay: bool,
-    /// The exact base commit `carry` was planned onto.
     pub(crate) carry_base: Option<String>,
-    /// Prepare onto this exact commit of the base's history instead of the
-    /// base's live target, in either catch-up mode: a committed resolution
-    /// lands on the session base it resolves, never a newer base it has not
-    /// seen. Only an owner's commit may set it, and a commit that is not in
-    /// the live base's history is refused at capture. An owner's commit with
-    /// an open session behind the live base is pinned to that session's base
-    /// even without it (see [`Context::pin_session_base`]).
     pub(crate) exact_destination: Option<String>,
-    /// A reservation the caller already holds (a landing reserving source and
-    /// target). It must cover this branch, and preparation never re-acquires.
-    /// Without one, preparation reserves the branch itself before any store
-    /// guard under which it would mutate: bounded for an owner's commit or
-    /// merge, a single try for a check or run (busy, never a wait or a wake).
     pub(crate) reservation: Option<Arc<crate::orchestrator::BranchReservation>>,
-    /// Reserved landing of committed store state. Executor cells must not be
-    /// refreshed or receive conflict markers while their admitted batches run.
     pub(crate) landing_issue: Option<String>,
-    /// The write whose replay this preparation serves. Checked under every
-    /// mutating guard before any mutation: an already-published write
-    /// installs, exports and repairs nothing.
     pub write_replay: Option<crate::callback::write_replay::WriteReplayProbe>,
-    /// An absolute bound on the whole preparation. Every reservation wait,
-    /// store-lock wait and compute phase takes the smaller of its own bound
-    /// and the time left; it bounds acquisition and the cooperative compute
-    /// deadline only, so a held guard is never dropped mid-mutation.
     pub(crate) deadline: Option<std::time::Instant>,
-    /// The exact head this preparation is for. A capture at any other head is
-    /// refused as moved under the snapshot guard, before anything else answers:
-    /// a request accepted at one tip never applies to commits made after it.
     pub(crate) expected_head: Option<String>,
-    /// The explicit request this preparation serves, for its cost evidence and
-    /// its timeout key: when its budget started, how large it is, and the
-    /// resolution semantics the carry alone does not show.
     pub(crate) explicit_cost: Option<super::replay_cost::ExplicitCost>,
-    /// An owner's file commit, which lands beside a running committing batch
-    /// rather than being refused by it: the batch's delta is merged onto
-    /// whatever head it finds when it publishes. The base advance itself still
-    /// never runs under the batch; it is deferred (`advance_pending`) at the
-    /// snapshot, and a hold that appears before install restarts the attempt.
     pub beside_run_batches: bool,
-    /// Whether a carry this preparation computes is installed whatever it
-    /// shows. A handed-off node's turn-end wave asks for
-    /// [`CarryPolicy::WhenPatchChanges`].
     pub(crate) carry_policy: CarryPolicy,
 }
 
-/// When a computed carry onto the base is installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CarryPolicy {
-    /// Every clean carry installs.
     #[default]
     Always,
-    /// A carry installs only when it tells someone something: the branch's
-    /// own patch changed, or the comparison could not prove it unchanged. A
-    /// carry that would only rebase an unchanged patch onto a newer base is
-    /// declined, and the branch head is judged as it stands, against the base
-    /// it already contains ([`DeclinedCarry`]). A conflict is unaffected.
     WhenPatchChanges,
 }
 
-/// A clean carry computed and deliberately not installed under
-/// [`CarryPolicy::WhenPatchChanges`], because the branch's own patch replays
-/// onto `onto_base` unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeclinedCarry {
-    /// The base commit the carry was computed onto.
     pub(crate) onto_base: String,
 }
 
-/// `bound`, clamped to what is left of the request's deadline.
 fn within_deadline(request: &PreparationRequest, bound: Duration) -> Duration {
     match request.deadline {
         Some(deadline) => bound.min(deadline.saturating_duration_since(std::time::Instant::now())),
@@ -368,10 +187,6 @@ impl PreparationRequest {
         Self::new(project_id, branch, owner_job_id, PreparationPurpose::Check)
     }
 
-    /// A durable check request's capture: `named` as the owner's notes name
-    /// it, filed by `requester_job_id`. Its detached computation runs under
-    /// [`CHECK_REQUEST_COMPUTE_BUDGET`], or the orchestrator's automatic bound
-    /// when that is larger (a fixture's).
     pub(crate) fn for_check_request(
         orch: &Orchestrator,
         project_id: impl Into<String>,
@@ -399,30 +214,21 @@ impl PreparationRequest {
     }
 }
 
-/// The integration relationship a preparation was performed against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BaseRelationship {
     pub(crate) owner_job_id: String,
-    /// The owner's `jobs.base_branch`, when it declares one.
     pub(crate) declared: Option<String>,
-    /// The project's effective default, which an undeclared base follows.
     pub(crate) project_default: String,
     pub(crate) target_override: Option<String>,
-    /// The branch actually prepared onto.
     pub(crate) base_branch: String,
-    /// The Cairn home the project's config source was selected under, so a
-    /// revalidation selects it from the same one.
     pub(crate) home: PathBuf,
 }
 
 impl BaseRelationship {
-    /// A branchless job's own integration target: the branch is its base.
     pub(crate) fn is_direct_target(&self, branch: &str) -> bool {
         self.base_branch == branch
     }
 
-    /// Equal for installation purposes. Owner identity may change (another live
-    /// job on the same branch) without changing what the base is.
     fn same_base(&self, other: &Self) -> bool {
         self.declared == other.declared
             && self.project_default == other.project_default
@@ -431,23 +237,16 @@ impl BaseRelationship {
     }
 }
 
-/// Whether the Git side of the store reflects the prepared head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreparedExport {
-    /// Nothing was installed and no earlier export was pending.
     NotNeeded,
     Exported,
-    /// The install is durable in jj but its Git export failed. `recorded` names
-    /// the intent row holding the durable pending-export record the next
-    /// preparation of this branch recovers, or `None` when no record could be
-    /// kept; the pull request's cached verdict was downgraded either way.
     Failed {
         error: String,
         recorded: Option<String>,
     },
 }
 
-/// An immutable prepared coordinate.
 #[derive(Debug, Clone)]
 pub struct PreparedBranch {
     pub project_id: String,
@@ -455,53 +254,26 @@ pub struct PreparedBranch {
     pub branch: String,
     pub head_before: String,
     pub head_after: String,
-    /// The jj/Git tree object id of `head_after`.
     pub(crate) tree: String,
-    /// How this coordinate came to be: carried by the canonical preparer
-    /// along a declared relationship, or taken exactly as it stands.
     pub(crate) provenance: Provenance,
     pub base_commit: String,
-    /// `base_commit` is an open session's recorded base, deliberately behind
-    /// the live base: revalidation then compares only the branch, since a
-    /// newer base does not change what this coordinate was prepared against.
     pub(crate) pinned_base: bool,
     pub(crate) advanced: bool,
     pub(crate) export: PreparedExport,
     pub(crate) attempts: u32,
-    /// The open conflict session an owner's resolution commit is bound to,
-    /// when the branch was deliberately NOT carried onto the base because the
-    /// commit resolves that recorded conflict.
     pub(crate) session: Option<BoundSession>,
-    /// Follow-up work after an accepted install that did not complete. The
-    /// coordinate above is accepted regardless.
     pub(crate) warnings: Vec<String>,
-    /// The base advance an owner's commit was published without (see
-    /// [`Context::with_advance_pending`]): what was deferred, why, and how to
-    /// run it now. `None` when nothing is owed.
     pub advance_pending: Option<String>,
-    /// The carry this preparation computed and declined to install. Then
-    /// `head_after` is the unmoved head, `base_commit` is the base that head
-    /// contains, behind the live base, and `pinned_base` is set.
     pub(crate) declined_carry: Option<DeclinedCarry>,
 }
 
-/// How a [`PreparedBranch`] coordinate came to be.
 #[derive(Debug, Clone)]
 pub(crate) enum Provenance {
-    /// [`prepare_branch`] carried the branch onto its base along the declared
-    /// relationship its owner holds; revalidation reads that relationship again.
     Prepared { relationship: BaseRelationship },
-    /// Taken exactly as it stands, never prepared: an operator request's
-    /// branch (`cairn_core_base::jj::REQUEST_BRANCH_PREFIX`), whose head is the run's
-    /// base and which lands only onto `target` while `target` is at `tip`. It
-    /// has no owner and no relationship; revalidation compares `tip` and the
-    /// head alone.
     Exact { target: String, tip: String },
 }
 
 impl PreparedBranch {
-    /// The declared relationship preparation carried the branch along, or
-    /// `None` for an exact coordinate, which was never prepared.
     pub(crate) fn relationship(&self) -> Option<&BaseRelationship> {
         match &self.provenance {
             Provenance::Prepared { relationship } => Some(relationship),
@@ -509,8 +281,6 @@ impl PreparedBranch {
         }
     }
 
-    /// The branch this coordinate is based on: the prepared base, or an exact
-    /// coordinate's target.
     pub fn base_branch(&self) -> &str {
         match &self.provenance {
             Provenance::Prepared { relationship } => &relationship.base_branch,
@@ -518,8 +288,6 @@ impl PreparedBranch {
         }
     }
 
-    /// The base as its owner declared it. An exact coordinate's target is the
-    /// one base it names.
     pub(crate) fn declared_base(&self) -> Option<String> {
         match &self.provenance {
             Provenance::Prepared { relationship } => relationship.declared.clone(),
@@ -527,8 +295,6 @@ impl PreparedBranch {
         }
     }
 
-    /// The project default the coordinate was read against. An exact
-    /// coordinate only ever targets the project default.
     pub(crate) fn project_default(&self) -> &str {
         match &self.provenance {
             Provenance::Prepared { relationship } => &relationship.project_default,
@@ -537,19 +303,15 @@ impl PreparedBranch {
     }
 }
 
-/// The recorded conflict a resolution commit proceeds under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundSession {
     pub(crate) intent_id: String,
     pub(crate) diagnostic_version: i64,
     pub(crate) fingerprint: String,
-    /// The tip the conflict was recorded at; the head descends from it.
     pub(crate) ours: String,
 }
 
 impl PreparedBranch {
-    /// Whether the bound session is still the branch's open session. Part of
-    /// every revalidation; a coordinate with no bound session passes.
     async fn revalidate_session(&self, db: &LocalDb) -> Result<(), PreparationRefusal> {
         let Some(bound) = &self.session else {
             return Ok(());
@@ -576,9 +338,6 @@ impl PreparedBranch {
 }
 
 impl PreparedBranch {
-    /// Compare this coordinate with the store and database under the caller's
-    /// own writer guard: the final check before a seal, publication or landing
-    /// that was interpreted against it.
     pub async fn revalidate(
         &self,
         db: &LocalDb,
@@ -588,11 +347,6 @@ impl PreparedBranch {
             .await
     }
 
-    /// Revalidate after this writer has integrated held deltas under the same
-    /// guard. The prepared capture remains immutable; `expected_head` is the
-    /// exact head that writer produced, not permission to follow a moving name.
-    /// Callers must revalidate the original capture before the first mutation
-    /// and retain their guard through the sequence of delta publications.
     pub async fn revalidate_for_publication(
         &self,
         db: &LocalDb,
@@ -633,8 +387,6 @@ impl PreparedBranch {
                 what: format!("`{}` moved from {expected_head} to {head}", self.branch),
             });
         }
-        // A direct target is its own base: the writer's own publications
-        // legitimately advance both, and the head check above covers it.
         if !prepared.is_direct_target(&self.branch) && !self.pinned_base && base != self.base_commit
         {
             return Err(PreparationRefusal::Moved {
@@ -647,9 +399,6 @@ impl PreparedBranch {
         self.revalidate_session(db).await
     }
 
-    /// An exact coordinate holds while `target` is still at `tip` and the
-    /// branch is at `expected_head`, or, before the seal creates it, absent.
-    /// No relationship or owner is read: the coordinate never had one.
     async fn revalidate_exact(
         &self,
         target: &str,
@@ -682,20 +431,16 @@ impl PreparedBranch {
     }
 }
 
-/// What a conflict refusal left on the record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConflictRecord {
-    /// Non-actionable evidence on this branch's item: no session opened. The
-    /// branch's owner is told through its conflict episode, and `owner_notice`
-    /// is how far that notice had got when this refusal was made (`None` when
-    /// no episode is open, so nobody was told).
     CheckEvidence {
         intent_id: String,
         owner_notice: Option<crate::orchestrator::conflict_wake::OwnerNotice>,
     },
-    /// The owner's conflict session. `reopened` is false when the same
-    /// conflict was already open and was left as it was.
-    Session { intent_id: String, reopened: bool },
+    Session {
+        intent_id: String,
+        reopened: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -704,31 +449,19 @@ pub enum BusyReason {
         holder: Option<String>,
     },
     RunBatch(String),
-    /// A placed batch is regenerating declared outputs this branch carries
-    /// stale ([`super::regenerate`]); the text names the paths and the batch.
-    /// A merge waits on it rather than being refused.
     Regenerating(String),
-    /// The legacy sweep may still own this coordinate's intent row.
     LegacyIntent {
         intent_id: String,
         status: String,
     },
-    /// Another operation reserves the branch (or, for a store-wide
-    /// mutation, a branch of the store).
     Reservation(String),
-    /// An install's acceptance is not settled: the branch's head is not
-    /// exactly what the journal row can prove. No writer may move the branch
-    /// until it is (a repair when `status` is `unknown`).
     AcceptanceDebt {
         acceptance_id: String,
         status: String,
     },
-    /// Internal: the attempt needs to mutate and holds no reservation yet.
-    /// [`prepare_branch`] reserves and retries; it never escapes.
     ReservationRequired,
 }
 
-/// Where a branch conflicts with its base, and what preparation recorded of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseConflict {
     pub(crate) branch: String,
@@ -739,117 +472,69 @@ pub struct BaseConflict {
     pub(crate) record: ConflictRecord,
 }
 
-/// A preparation that installed nothing. The branch bookmark is unchanged by
-/// this preparation in every case but a [`Self::Fenced`] this preparation
-/// recorded itself, which says the branch is not known to be unchanged.
 #[derive(Debug, Clone)]
 pub enum PreparationRefusal {
-    /// No live job manages this branch (or the named owner is not on it).
     Unmanaged {
         branch: String,
     },
-    /// An operator request's branch (`cairn_core_base::jj::REQUEST_BRANCH_PREFIX`): its
-    /// one commit lands exactly on the tip it was sealed on, or is discarded
-    /// and sealed again, so nothing ever carries it onto a newer base.
     RequestBranch {
         branch: String,
     },
-    /// A coordinate or relationship that cannot be read.
     Unresolved {
         coordinate: String,
         reason: String,
     },
-    /// A named bookmark does not exist in the project store. Typed apart from
-    /// [`Self::Unresolved`] because absence is terminal: a caller whose own
-    /// minted branch is the absent name answers with the lost-branch refusal
-    /// its reads give, not a resolution failure that reads like a retryable typo.
     Absent {
         coordinate: String,
     },
-    /// Live jobs on the branch declare different bases.
     RelationshipAmbiguous {
         branch: String,
         bases: Vec<String>,
     },
     Busy(BusyReason),
-    /// An earlier attempt at this exact head timed out and its cooldown holds.
     Cooldown {
         fingerprint: String,
         retry_at: i64,
     },
-    /// A check request's refusal that only the branch's owner can act on (a
-    /// timeout or cooldown), which the owner, `owner`, has been told with the
-    /// same detail. Only [`prepare_for_check_request`] makes one, for a
-    /// requester that is not the owner.
     OwnerTold {
         owner: String,
         refusal: Box<PreparationRefusal>,
     },
-    /// The branch conflicts with its base. Boxed: it is by far the largest
-    /// refusal, and every preparation result carries the refusal's size.
     Conflict(Box<BaseConflict>),
-    /// A check or run capture met a conflict only declared regeneration
-    /// settles. Captures never install, so the owner's preparation was asked
-    /// for instead; the branch is unchanged by this one.
     RegenerationPending(Box<BaseConflict>),
     BaseConflicted {
         base_branch: String,
         base: String,
     },
-    /// The branch's immediate parent has an open conflict session with its
-    /// own base: the branch waits for that resolution instead of being carried
-    /// onto the parent's unresolved tip. Nothing was recorded or woken.
     HeldByParentConflict(Box<ParentConflictHold>),
     TimedOut {
         head: String,
         base_branch: String,
         base_commit: String,
         budget: Duration,
-        /// The blocker this timeout recorded, when it was an explicit replay's
-        /// compute exhaustion: what an identical repeat now meets.
         blocker: Option<Box<super::replay_cost::TimeoutBlocker>>,
     },
-    /// An explicit replay identical to one whose detached computation already
-    /// exhausted its compute budget (cairn/6456). Refused before computing;
-    /// nothing was recorded or changed. Boxed for the refusal's size.
     RepeatTimeout(Box<super::replay_cost::TimeoutBlocker>),
-    /// The replay rebased with a clean tip, and the ancestry heal's guard
-    /// refused it. The branch's session now holds condition `heal_refused`
-    /// with the refusal; nothing was installed.
     HealRefused {
         conflict: Box<BaseConflict>,
         refusal: Box<cairn_core_base::jj::HealRefusal>,
     },
-    /// An explicit replay identical to one the ancestry heal's guard already
-    /// refused, which the open session records. The heal is deterministic, so
-    /// it was refused before computing; nothing was recorded or changed.
     RepeatHealRefused(Box<crate::orchestrator::conflict_session::RecordedHealRefusal>),
     RetriesExhausted {
         attempts: u32,
         last: String,
     },
-    /// A prepared coordinate no longer holds (from [`PreparedBranch::revalidate`]).
     Moved {
         what: String,
     },
-    /// The write this preparation serves was already published; nothing was
-    /// done, and the caller answers from its recorded result.
     AlreadyPublished,
-    /// A merge in the branch's history cannot be attributed to the branch or
-    /// to one of its dependents. Nothing is installed or repaired.
     AmbiguousOwnership {
         branch: String,
         commit: String,
     },
-    /// A durable recovery fence covers the branch or its store, or a budgeted
-    /// step of this preparation left one: the refusal names the recovery, the
-    /// budget class and the one supported route.
     Fenced {
         refusal: String,
     },
-    /// The merge queue holds the branch (tenet 1547): the head it checked in
-    /// is the exact head the queue tests, so nothing carries it until it lands
-    /// or is escalated. Not terminal; nothing was installed.
     InMergeQueue {
         refusal: String,
     },
@@ -857,7 +542,6 @@ pub enum PreparationRefusal {
 }
 
 impl PreparationRefusal {
-    /// A short, stable name for the outcome, for result rows and logs.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Unmanaged { .. } => "unmanaged",
@@ -1037,8 +721,6 @@ impl std::fmt::Display for PreparationRefusal {
                 conflict.head,
                 conflict.base_branch,
                 conflict.base_commit,
-                // Only an owner's preparation records a session; a check or
-                // run capture leaves evidence and names no page.
                 match conflict.record {
                     ConflictRecord::Session { .. } => {
                         "; its rebase session (`cairn:~/rebase` on its owner's node) holds this \
@@ -1074,29 +756,15 @@ impl std::fmt::Display for PreparationRefusal {
     }
 }
 
-/// A branch held behind its immediate parent's open conflict session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentConflictHold {
     pub branch: String,
     pub parent: String,
-    /// The parent's session: its reconcile intent id.
     pub session: String,
-    /// What the parent conflicts with: its own base and that base's commit.
     pub parent_base: String,
     pub parent_destination: String,
 }
 
-/// Whether `branch` is held because `parent`, its immediate base, has an open
-/// conflict session in `store`.
-///
-/// This is the one source of the held-descendant rule. The hold is derived
-/// from the parent's live session row on every read, never from a recorded
-/// per-descendant intent, so resolving or superseding the parent's session
-/// releases every descendant at its next demand with nothing to clean up.
-/// The preparer consults it wherever it would move a branch, for every
-/// purpose. Any other surface that would move or rebuild a descendant, such
-/// as a rebase resource `rebuild` action, reads this same function rather
-/// than keeping a hold of its own.
 pub async fn held_by_parent_conflict(
     db: &LocalDb,
     store: &Path,
@@ -1142,17 +810,6 @@ pub async fn held_by_parent_conflict(
     ))
 }
 
-/// Prepare one managed branch onto its current base. See the module docs.
-///
-/// Every preparation is reported to the merge attempt whose task it runs on,
-/// if any (`merge_requests::merge_metrics`); elsewhere the report is a no-op.
-///
-/// A carry this installs is published when an open remote pull request needs
-/// the branch on origin ([`super::publish_carried_branch`]), once every guard
-/// and the preparation's own reservation are released. A caller that passed
-/// its own reservation (a landing) publishes what it lands itself. A failed
-/// publication is a warning on the prepared branch, never a refusal of the
-/// carry, which is already installed.
 pub async fn prepare_branch(
     orch: &Orchestrator,
     request: PreparationRequest,
@@ -1160,12 +817,8 @@ pub async fn prepare_branch(
     use crate::merge_requests::merge_metrics::{note_preparation, PreparationNote};
     let branch = request.branch.clone();
     let caller_reserved = request.reservation.is_some();
-    // The publication this preparation serves still holds the branch with its
-    // own batch row, so the carry's push names it as the landing will.
     let sealed = request.sealed.clone();
     let started = std::time::Instant::now();
-    // Before the relationship is read: the owner check would otherwise answer
-    // first, and a request branch has no owner to find.
     let mut result = if cairn_core_base::jj::is_request_branch(&branch) {
         Err(PreparationRefusal::RequestBranch {
             branch: branch.clone(),
@@ -1194,7 +847,6 @@ pub async fn prepare_branch(
                 let project = prepared.project_id.clone();
                 let orch = orch.clone();
                 cairn_common::task::spawn(async move {
-                    // Failures are logged; the next evidence edge rechecks.
                     let _ = crate::execution::checks_base_compile::recheck_compile_holds(
                         &orch,
                         Some(&project),
@@ -1218,8 +870,6 @@ pub async fn prepare_branch(
             .await
             {
                 Ok(published) => {
-                    // A submitted head carried onto the new base stays
-                    // submitted, as the next generation.
                     if let Ok(db) =
                         cairn_core_base::routing::owning_db_for_job(&orch.db, &owner).await
                     {
@@ -1250,20 +900,13 @@ pub async fn prepare_branch(
     result
 }
 
-/// The preparation a check request's capture is waiting on, shared by every
-/// concurrent capture of the same branch for the same owner.
 type SharedPreparation = Arc<tokio::sync::OnceCell<Result<PreparedBranch, PreparationRefusal>>>;
 
-/// Project, branch and named owner of a shared check-request preparation.
 type SharedPreparationKey = (String, String, Option<String>);
 
-/// The in-flight check-request preparations of one orchestrator
-/// ([`Orchestrator::check_request_preparations`]). An entry lives only while
-/// its preparation is in flight and some capture is attached to it.
 pub(crate) type SharedPreparations =
     std::sync::Mutex<std::collections::HashMap<SharedPreparationKey, SharedPreparation>>;
 
-/// Remove `key`'s entry if it is still `cell`.
 fn forget_preparation(
     shared: &SharedPreparations,
     key: &SharedPreparationKey,
@@ -1278,9 +921,6 @@ fn forget_preparation(
     }
 }
 
-/// One capture's attachment to a shared preparation. Dropping the last one
-/// (cancelled before the preparation settled) removes the entry, so a
-/// preparation every waiter abandoned never leaks or answers a later arrival.
 struct AttachedPreparation<'a> {
     shared: &'a SharedPreparations,
     key: &'a SharedPreparationKey,
@@ -1290,8 +930,6 @@ struct AttachedPreparation<'a> {
 impl Drop for AttachedPreparation<'_> {
     fn drop(&mut self) {
         let mut entries = self.shared.lock().unwrap();
-        // Under the map's lock no capture can attach, so two references are
-        // exactly the map's and this capture's.
         if entries
             .get(self.key)
             .is_some_and(|current| Arc::ptr_eq(current, self.cell))
@@ -1302,12 +940,6 @@ impl Drop for AttachedPreparation<'_> {
     }
 }
 
-/// Run `prepare` once for every overlapping caller with the same `key`.
-///
-/// The entry is removed inside the shared computation just before it
-/// returns, so callers already attached read the result through their own
-/// `Arc` and any later arrival starts a fresh preparation; a settled result is
-/// never served to a caller that arrived after it.
 async fn shared_preparation<F, Fut>(
     shared: &SharedPreparations,
     key: SharedPreparationKey,
@@ -1337,18 +969,6 @@ where
     .clone()
 }
 
-/// Prepare a branch for a check request's capture.
-///
-/// Captures of the same branch that overlap share one preparation: the suites
-/// of one filing ask for the same carry, and a second preparation would at
-/// best find the branch already carried and at worst meet the cooldown the
-/// first one's timeout armed. The first capture runs [`prepare_branch`]; the
-/// others await its result. Only the preparation is shared, so a capture that
-/// arrives after it settled prepares again.
-///
-/// A timeout or cooldown only the branch's owner can act on is told to the
-/// owner, once per head and base, and answered as
-/// [`PreparationRefusal::OwnerTold`], unless the requester is the owner.
 pub(crate) async fn prepare_for_check_request(
     orch: &Orchestrator,
     request: PreparationRequest,
@@ -1368,11 +988,6 @@ pub(crate) async fn prepare_for_check_request(
     }
 }
 
-/// Tell the branch's owner that a check request filed by someone else could
-/// not carry its branch, when only the owner can change that (a timeout or a
-/// cooldown), and say so in the refusal. Any other refusal, a requester that
-/// owns the branch, or an owner that cannot be reached returns `refusal` as
-/// it was.
 async fn tell_owner_of_held_check(
     orch: &Orchestrator,
     request: &PreparationRequest,
@@ -1422,8 +1037,6 @@ async fn tell_owner_of_held_check(
         "prepare-held-check:{}:{}:{owner}:{coordinate}",
         request.project_id, request.branch
     );
-    // Queued, not passive: the owner is the only party that can move the
-    // branch, and its requester is waiting on it.
     if let Err(error) = queue_system_direct_once(orch, &run_id, &note, DeliveryUrgency::Queue, &key)
     {
         log::warn!("tell job {owner} its check request was held: {error}");
@@ -1491,9 +1104,7 @@ async fn prepare_branch_unobserved(
         cost: std::sync::Mutex::new(AttemptCost::default()),
     };
     let result = off_frame(|| prepare_in(&context)).await;
-    // Durable before the result is served to anyone.
     off_frame(|| context.record_cost_sample(&result)).await;
-    // Every guard is released by now; each fence was durable before its was.
     if context.recorded.load(std::sync::atomic::Ordering::SeqCst) {
         off_frame(|| crate::orchestrator::branch_recovery::deliver_pending_notices(orch, &db))
             .await;
@@ -1504,8 +1115,6 @@ async fn prepare_branch_unobserved(
 async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, PreparationRefusal> {
     let request = context.request;
     if !cairn_core_base::jj::is_jj_dir(&context.store) {
-        // Only an owner's own commit or merge may create the store; a check,
-        // a run or a read of a project with no store has nothing to prepare.
         if !request.purpose.actionable() {
             return Err(PreparationRefusal::Unmanaged {
                 branch: request.branch.clone(),
@@ -1519,11 +1128,7 @@ async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, Preparation
     let mut settle_tried = false;
     let (mut attempt, mut races) = (0, 0);
     while races < PREPARATION_ATTEMPTS {
-        // A round that stopped only to reserve is not an attempt: the next
-        // round reuses its number.
         let outcome = match off_frame(|| context.attempt(attempt + 1, settlement.clone())).await {
-            // The attempt stopped before mutating, its guards released, so
-            // reserving now never happens under the store lock.
             Err(PreparationRefusal::Busy(BusyReason::ReservationRequired))
                 if context.reserved().is_none() =>
             {
@@ -1547,8 +1152,6 @@ async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, Preparation
                 );
                 races += 1;
                 last = why;
-                // A plan proven at the old coordinate proves nothing at a new
-                // one; the next conflict may prove a fresh one.
                 settlement = Settlement::default();
                 settle_tried = false;
             }
@@ -1569,15 +1172,6 @@ async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, Preparation
     })
 }
 
-/// Persist what one budgeted transaction of `branch`'s preparation could not
-/// verify, while the caller still holds the store guard, and say what it means
-/// for the branch. `None` when every rollback in it was verified, or none ran,
-/// and no writer it killed may survive.
-///
-/// A recorded fence is reported as [`cairn_core_base::jj::ROLLBACK_INCOMPLETE`]: the
-/// branch is fenced, never "unchanged". A recovery the database refuses is
-/// reported as such, and the store stays refused for this process (see
-/// [`crate::orchestrator::branch_recovery::record_recoveries`]).
 pub(super) async fn persist_preparation_recoveries(
     db: &LocalDb,
     project_id: &str,
@@ -1621,7 +1215,6 @@ pub(super) async fn persist_preparation_recoveries(
     ))
 }
 
-/// The part of a conflict session row a basis assessment depends on.
 #[derive(PartialEq)]
 struct SessionProof {
     intent_id: String,
@@ -1655,17 +1248,12 @@ impl SessionProof {
     }
 }
 
-/// How many removed-from-branch claims (its own and inherited) one row may
-/// carry.
 const INHERITED_DROP_CAP: usize = 4096;
 
-/// How many of the newest accepted anchors inheritance considers, and how
-/// much claim text one row may hold before it fails by name.
 const ACCEPTED_ROWS_READ: i64 = 64;
 const ACCEPTED_CLAIM_BYTES: i64 = 4 * 1024 * 1024;
 
 enum Inherited {
-    /// The snapshot is boxed: it dwarfs the timeout variant.
     Claims(
         JjStoreGuard,
         Box<cairn_core_base::jj::BranchAdvanceSnapshot>,
@@ -1674,21 +1262,17 @@ enum Inherited {
     TimedOut,
 }
 
-/// An acceptance journal row still owed: `pending` or `unknown`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AcceptanceDebt {
     pub id: String,
     pub status: String,
     pub head_before: String,
     pub head_after: String,
-    /// A store-wide mutation's fence, if one is set: its id and the bookmark
-    /// and Git ref it read before mutating (`None` = absent).
     pub bracket_id: Option<String>,
     pub bracket_bookmark: Option<String>,
     pub bracket_git_ref: Option<String>,
 }
 
-/// One owed row a store-wide mutation fences before it mutates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AcceptanceFence {
     pub(crate) id: String,
@@ -1697,8 +1281,6 @@ pub(crate) struct AcceptanceFence {
     pub(crate) git_ref: Option<String>,
 }
 
-/// Fence `fences` in one transaction, only on rows still pending or unknown.
-/// An error means nothing was fenced and the caller must not mutate.
 pub(crate) async fn fence_acceptances(
     db: &LocalDb,
     fences: &[AcceptanceFence],
@@ -1732,9 +1314,6 @@ pub(crate) async fn fence_acceptances(
     .map_err(|error| format!("fence owed acceptances: {error}"))
 }
 
-/// Finish a bracket in one transaction: the rows in `moved_ids` become
-/// `unknown` (when pending), and every row of `bracket_id` loses its fence.
-/// If this fails the fence stays, and settlement resolves it from the copies.
 pub(crate) async fn resolve_acceptance_fences(
     db: &LocalDb,
     bracket_id: &str,
@@ -1770,13 +1349,6 @@ pub(crate) async fn resolve_acceptance_fences(
     .map_err(|error| format!("finish the acceptance fence {bracket_id}: {error}"))
 }
 
-/// An operator's explicit dismissal of an `unknown` row, the only way one
-/// leaves `unknown`. Under the store guard and the branch's reservation, it
-/// requires the row's exact identity, an `unknown` status and the branch's
-/// literal head equal to `expected_head`; it records that head and `reason`
-/// and never moves, pushes, exports or wakes anything. The row stays as
-/// history and never authorizes a claim. Repeating the same dismissal (same
-/// head and reason) is a no-op; anything else is refused.
 #[allow(clippy::too_many_arguments)]
 pub async fn dismiss_unknown_acceptance(
     db: &LocalDb,
@@ -1879,18 +1451,12 @@ pub async fn dismiss_unknown_acceptance(
     Ok(AcceptanceDismissal::Dismissed)
 }
 
-/// What [`dismiss_unknown_acceptance`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcceptanceDismissal {
     Dismissed,
     AlreadyDismissed,
 }
 
-/// The one store identity the acceptance journal is written and read under:
-/// the canonical path, as the store-lock and reservation registries key it,
-/// so an alias, `..` or symlink spelling of a store finds the same rows. An
-/// existing store that cannot be resolved fails closed rather than fall back
-/// to the raw spelling, which could miss outstanding debt.
 pub fn journal_store_key(store: &Path) -> Result<String, String> {
     std::fs::canonicalize(store)
         .map(|path| path.to_string_lossy().into_owned())
@@ -1902,8 +1468,6 @@ pub fn journal_store_key(store: &Path) -> Result<String, String> {
         })
 }
 
-/// The branch's unsettled acceptance rows. A writer of the branch's bookmark
-/// must not move it while any exists (except the preparation that settles it).
 pub async fn outstanding_acceptances(
     db: &LocalDb,
     project_id: &str,
@@ -1948,16 +1512,6 @@ pub async fn outstanding_acceptances(
     .map_err(|error| format!("read the acceptance journal: {error}"))
 }
 
-/// The branch's newest accepted install as `(head_after, dropped ∪
-/// inherited)`, or nothing: the claims a publication's supersession proof
-/// may use when that `head_after` is in the published tip's history. Never
-/// pending, unknown or dismissed rows.
-///
-/// One row's claim text is read, bounded by [`ACCEPTED_CLAIM_BYTES`]. Reading
-/// only the newest is sound because each accepted row inherits the claims of
-/// the newest accepted row its starting head descends from, so the newest row
-/// carries the chain. A branch rewound behind it finds no anchor and its proof
-/// refuses; nothing passes on a partial set.
 pub async fn accepted_drop_claims(
     db: &LocalDb,
     project_id: &str,
@@ -1974,17 +1528,12 @@ pub async fn accepted_drop_claims(
     Ok(vec![(head_after, acceptance_claims(db, &id).await?)])
 }
 
-/// [`accepted_anchors`]'s read. It must seek
-/// `idx_branch_advance_acceptances_branch`, whose four equality columns bound
-/// it to one branch's accepted rows.
 const ACCEPTED_ANCHORS_SQL: &str = "SELECT id, head_after FROM branch_advance_acceptances
       WHERE project_id = ?1 AND store_path = ?2 AND branch = ?3
         AND status = 'accepted'
       ORDER BY created_at DESC, id DESC
       LIMIT ?4";
 
-/// The newest accepted rows' `(id, head_after)`, newest first, at most
-/// [`ACCEPTED_ROWS_READ`]: identities only, never claim text.
 async fn accepted_anchors(
     db: &LocalDb,
     project_id: &str,
@@ -2021,8 +1570,6 @@ async fn accepted_anchors(
     .map_err(|error| format!("read accepted installs: {error}"))
 }
 
-/// One accepted row's claims, `dropped ∪ inherited`, bounded by
-/// [`ACCEPTED_CLAIM_BYTES`] before it is parsed.
 async fn acceptance_claims(db: &LocalDb, id: &str) -> Result<Vec<String>, String> {
     let id = id.to_string();
     let (dropped, inherited, bytes): (String, String, i64) = db
@@ -2064,11 +1611,6 @@ async fn acceptance_claims(db: &LocalDb, id: &str) -> Result<Vec<String>, String
     Ok(claims.into_iter().collect())
 }
 
-/// Settle the branch's outstanding acceptance rows before a first write, for
-/// every bookmark writer that does not go through [`prepare_branch`] (landing
-/// fold, retirement, origin fast-forward, collapse). `guard` witnesses the
-/// store writer lock; the branch's literal head is read once under it. Returns
-/// the row still owed, if any: the caller must then not move the branch.
 pub(crate) async fn settle_branch_acceptances(
     db: &LocalDb,
     guard: &JjStoreGuard,
@@ -2088,7 +1630,6 @@ pub(crate) async fn settle_branch_acceptances(
     };
     match cairn_vcs::resolve_coordinate(store, branch).await {
         Ok(head) => settle_acceptances_at(db, project_id, store, branch, &head).await,
-        // An unreadable head proves nothing: the debt stands as recorded.
         Err(error) => {
             log::warn!("settle `{branch}`'s acceptances: its head is unreadable: {error}");
             Ok(Some(first))
@@ -2096,14 +1637,6 @@ pub(crate) async fn settle_branch_acceptances(
     }
 }
 
-/// Record a confirmed publication of `branch` at exactly `published` as the
-/// claims reset point, on the newest accepted row, once. The caller holds the
-/// store guard and the branch's reservation and must have proven that origin's
-/// copy is exactly `published` (a read-back of the accepted lease, not a
-/// fetch or a webhook); without that proof it must not call this, and the
-/// publication is still accepted. `published` must be the branch's literal
-/// head. Never for an integration base such as the project default.
-/// Repeating it is a no-op; a row already checkpointed keeps its first one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_publication_checkpoint(
     db: &LocalDb,
@@ -2120,8 +1653,6 @@ pub(crate) async fn record_publication_checkpoint(
             "recording `{branch}`'s publication requires its writer lock and reservation"
         ));
     }
-    // Enforced, not left to callers: an integration base never resets
-    // claims, and only a managed branch (one with a live owner) has them.
     if load_project_default_branch(db, home, project_id)
         .await?
         .as_deref()
@@ -2183,10 +1714,6 @@ async fn acceptance_checkpoint(db: &LocalDb, id: &str) -> Result<Option<String>,
     .map_err(|error| format!("read a publication checkpoint: {error}"))
 }
 
-/// The single settlement rule for a `pending` row, against a head read once
-/// under the lock: == `head_after` accepts, == `head_before` abandons,
-/// anything else is unknown. Never decided by ancestry; `unknown` is final
-/// until repaired.
 async fn settle_acceptances_at(
     db: &LocalDb,
     project_id: &str,
@@ -2196,8 +1723,6 @@ async fn settle_acceptances_at(
 ) -> Result<Option<AcceptanceDebt>, String> {
     let mut owed = None;
     let rows = outstanding_acceptances(db, project_id, store, branch).await?;
-    // A fence left by a store-wide mutation that never finished is resolved
-    // first, from its stored copies against the bookmark and Git ref now.
     let state = if rows.iter().any(|row| row.bracket_id.is_some()) {
         let (store, branch) = (store.to_path_buf(), branch.to_string());
         tokio::task::spawn_blocking(move || {
@@ -2237,9 +1762,6 @@ async fn settle_acceptances_at(
                 }
             }
         }
-        // An unknown row was seen somewhere neither of its heads names, or
-        // was moved by a store-wide mutation: no later head is evidence. It
-        // leaves only by an explicit dismissal.
         if row.status == "unknown" {
             owed.get_or_insert(row);
             continue;
@@ -2277,8 +1799,6 @@ async fn settle_acceptances_at(
     Ok(owed)
 }
 
-/// The branch's accepted installs whose export is still owed, oldest first,
-/// bounded.
 async fn accepted_unexported(
     db: &LocalDb,
     project_id: &str,
@@ -2319,7 +1839,6 @@ async fn accepted_unexported(
     .map_err(|error| format!("read owed exports: {error}"))
 }
 
-/// The export transition, once, out of `pending`.
 async fn set_export_state(db: &LocalDb, id: &str, state: &str) -> Result<(), String> {
     db.execute(
         "UPDATE branch_advance_acceptances
@@ -2332,9 +1851,6 @@ async fn set_export_state(db: &LocalDb, id: &str, state: &str) -> Result<(), Str
     .map_err(|error| format!("record the export state of acceptance {id}: {error}"))
 }
 
-/// The one settlement transition, and only out of `pending`: an `unknown` row
-/// can never become accepted or abandoned, whatever a future caller asks, and
-/// a fenced row cannot be accepted or abandoned until its fence is resolved.
 async fn set_acceptance_status(
     db: &LocalDb,
     id: &str,
@@ -2366,8 +1882,6 @@ async fn set_acceptance_status(
             };
             let accepted = (status == "accepted").then_some(changed).flatten();
             drop(rows);
-            // Acceptance and its PR coordinate are one database fact, including
-            // settlement after a crash between the jj install and this write.
             if let Some((project, branch, head)) = accepted {
                 conn.execute(
                     "UPDATE merge_requests SET head_sha = ?3, updated_at = ?4
@@ -2383,8 +1897,6 @@ async fn set_acceptance_status(
     .map_err(|error| format!("settle acceptance {id}: {error}"))
 }
 
-/// The immutable conflict inventory survives a quarantined retry without
-/// constructing a second merge object. A newer destination bypasses it.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedMergeConflict {
     base: Option<String>,
@@ -2495,25 +2007,17 @@ impl CachedMergeConflict {
     }
 }
 
-/// What the base's declared merge rules make of a conflict.
 enum DeclaredOutcome {
     Plan(cairn_core_base::jj::DeclaredMergeEdits),
-    /// The rules do not settle it.
     None,
-    /// Proving the plan exceeded the request's budget.
     TimedOut,
 }
 
-/// The base's declared regenerable outputs, pinned to the base they were
-/// read at.
 struct RegenerablePlan {
     base: String,
     rules: crate::orchestrator::landing::RegenerateRules,
 }
 
-/// What the base's declarations settle of a conflict, carried into a
-/// recompute from a fresh capture: proven structural merges, and the paths
-/// the engine may take the branch's side of.
 #[derive(Clone, Default)]
 struct Settlement {
     declared: Option<Arc<cairn_core_base::jj::DeclaredMergeEdits>>,
@@ -2526,10 +2030,8 @@ impl Settlement {
     }
 }
 
-/// What the base's declarations make of a conflict.
 enum SettleOutcome {
     Settle(Settlement),
-    /// A capture's conflict that only declared regeneration settles.
     Pending,
     None,
     TimedOut,
@@ -2538,55 +2040,30 @@ enum SettleOutcome {
 enum Attempt {
     Prepared(Box<PreparedBranch>),
     Raced(String),
-    /// The conflict is settled by the base's declarations; recompute from a
-    /// fresh capture with this settlement pinned.
     Settle(Settlement),
 }
 
 struct Context<'a> {
     orch: &'a Orchestrator,
     db: &'a LocalDb,
-    /// The same database, owned, for a store-wide mutation's bracket.
     shared_db: Arc<LocalDb>,
     observation_ticket: std::sync::atomic::AtomicI64,
     jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
     repo_path: String,
     request: &'a PreparationRequest,
-    /// The request's own compute budget, or the orchestrator's automatic one.
-    /// It bounds every phase under the store lock.
     compute_budget: Duration,
-    /// The bound on the detached computation, which holds no lock: the
-    /// request's [`PreparationRequest::detached_compute_budget`], or
-    /// `compute_budget`.
     detached_budget: Duration,
-    /// The reservation this preparation holds: inherited, or taken by
-    /// [`Context::ensure_reserved`]. Released when preparation returns.
     owned: std::sync::Mutex<Option<Arc<crate::orchestrator::BranchReservation>>>,
-    /// The exact base commit the current attempt captured against instead of
-    /// the live base, if any: the request's own or an open session's.
     pinned: std::sync::Mutex<Option<String>>,
-    /// Set once a recovery this preparation took was recorded, or failed to
-    /// be, so its notices are delivered after every guard is released.
     recorded: std::sync::atomic::AtomicBool,
-    /// The fence this preparation recorded itself. Nothing more is spawned
-    /// against the store through it: a writer it killed may still run.
     fenced_here: std::sync::Mutex<Option<String>>,
-    /// The run batch holding the branch at the latest held-branch check, when
-    /// the request lands beside it ([`PreparationRequest::beside_run_batches`])
-    /// instead of being refused: its hold clause.
     held_by_batch: std::sync::Mutex<Option<String>>,
-    /// The candidate a [`CarryPolicy::WhenPatchChanges`] capture compared
-    /// before installing it, with that comparison.
     compared: std::sync::Mutex<Option<(String, super::ReplayComparison)>>,
     started: std::time::Instant,
-    /// What the latest attempt cost, for its replay cost sample.
     cost: std::sync::Mutex<AttemptCost>,
 }
 
-/// What one attempt has cost so far. `coordinate` is set only once the
-/// attempt reaches detached computation; an attempt that never computes
-/// records no sample.
 #[derive(Default)]
 struct AttemptCost {
     attempt_started: Option<std::time::Instant>,
@@ -2597,22 +2074,14 @@ struct AttemptCost {
     phases: super::replay_cost::PhaseTimings,
     compute_exhausted: bool,
     failure_phase: Option<String>,
-    /// What the refusal an owner's commit was published past would have
-    /// recorded (see [`Context::with_advance_pending`]).
     deferred: Option<super::replay_cost::CostOutcome>,
 }
 
-/// Where a preparation ran out of time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimeoutPhase {
-    /// The already-current probe under the snapshot guard.
     Probe,
-    /// Reading earlier installs' drop claims.
     InheritedDrops,
-    /// Detached computation: the only exhaustion that may block a repeat.
     Compute,
-    /// The candidate expired before its install, behind lock or reservation
-    /// waits.
     InstallExpiry,
 }
 
@@ -2634,7 +2103,6 @@ impl Context<'_> {
         }
     }
 
-    /// The effective resolution of this preparation, as a timeout key holds it.
     fn resolution(&self) -> String {
         let (take, drop) = self
             .request
@@ -2664,7 +2132,6 @@ impl Context<'_> {
         }
     }
 
-    /// All compute phases share the fixture allowance, including spawned requests.
     fn compute_allowance(&self, bound: Duration) -> cairn_core_base::jj::ComputeBudget {
         #[cfg(test)]
         if self.request.deadline.is_none() && tests::compute_unbounded(&self.store) {
@@ -2673,8 +2140,6 @@ impl Context<'_> {
         within_deadline(self.request, bound).into()
     }
 
-    /// The budget the whole request was given: the explicit request's, or this
-    /// preparation's own compute budget.
     fn request_budget(&self) -> Duration {
         self.request
             .explicit_cost
@@ -2682,10 +2147,6 @@ impl Context<'_> {
             .map_or(self.detached_budget, |cost| cost.budget)
     }
 
-    /// Record that an explicit replay's detached computation exhausted the
-    /// allowance it had at `coordinate`. The blocker refuses only an attempt
-    /// that could not compute materially longer, so time this attempt lost to
-    /// waits never refuses a later one with that time back.
     async fn record_timeout_blocker(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
@@ -2723,8 +2184,6 @@ impl Context<'_> {
         Ok(Some(blocker))
     }
 
-    /// Persist what the last attempt that reached detached computation cost.
-    /// A failure is logged: a sample is evidence, never a gate.
     async fn record_cost_sample(&self, result: &Result<PreparedBranch, PreparationRefusal>) {
         use super::replay_cost::{self, BudgetClass, CostOutcome, ReplayCostEvidence};
         let Ok(mut cost) = self.cost.lock().map(|mut cost| std::mem::take(&mut *cost)) else {
@@ -2744,8 +2203,6 @@ impl Context<'_> {
         cost.phases.total_ms = replay_cost::millis(started.elapsed());
         let outcome = match result {
             Ok(prepared) if prepared.advanced => CostOutcome::Installed,
-            // An owner's commit published with its advance pending records
-            // what became of the advance it deferred, never "already current".
             Ok(_) => cost.deferred.take().unwrap_or(CostOutcome::AlreadyCurrent),
             Err(refusal) => refusal_outcome(refusal, cost.compute_exhausted),
         };
@@ -2799,9 +2256,6 @@ impl Context<'_> {
         }
     }
 
-    /// Refuse under `_guard`, before any mutation, when a recovery fence
-    /// covers any of `bookmarks` or the whole store. Checked under the lock,
-    /// so a fence the previous holder recorded is seen; fails closed.
     async fn refuse_fenced(
         &self,
         _guard: &JjStoreGuard,
@@ -2817,8 +2271,6 @@ impl Context<'_> {
         .map_err(|refusal| PreparationRefusal::Fenced { refusal })
     }
 
-    /// [`Self::refuse_fenced`] for a store-wide mutation, which may move any
-    /// bookmark: every fence on the store refuses it.
     async fn refuse_any_fence(&self, guard: &JjStoreGuard) -> Result<(), PreparationRefusal> {
         let fences = crate::orchestrator::branch_recovery::fences(self.db, &self.store)
             .await
@@ -2835,8 +2287,6 @@ impl Context<'_> {
         self.refuse_fenced(guard, &fenced).await
     }
 
-    /// Persist one budgeted transaction's `recoveries` under `_guard`; see
-    /// [`persist_preparation_recoveries`].
     async fn persist_recoveries(
         &self,
         _guard: &JjStoreGuard,
@@ -2867,8 +2317,6 @@ impl Context<'_> {
         self.owned.lock().unwrap().clone()
     }
 
-    /// Refuse a mutation of this branch that has no reservation yet; the
-    /// attempt loop reserves and retries. Call under a guard, before mutating.
     fn require_reserved(&self) -> Result<(), PreparationRefusal> {
         match self.reserved() {
             Some(_) => Ok(()),
@@ -2876,8 +2324,6 @@ impl Context<'_> {
         }
     }
 
-    /// Admission for a store-wide mutation (operation-head settlement, a base
-    /// name repair, store creation): no foreign reservation may be held.
     fn refuse_foreign(&self, guard: &JjStoreGuard) -> Result<(), PreparationRefusal> {
         let owned = self.reserved();
         self.orch
@@ -2885,8 +2331,6 @@ impl Context<'_> {
             .map_err(|holder| PreparationRefusal::Busy(BusyReason::Reservation(holder)))
     }
 
-    /// Refuse under `guard` when the write this preparation serves is
-    /// already published.
     async fn refuse_published(&self, guard: &JjStoreGuard) -> Result<(), PreparationRefusal> {
         let Some(probe) = &self.request.write_replay else {
             return Ok(());
@@ -2900,11 +2344,6 @@ impl Context<'_> {
         }
     }
 
-    /// Reserve this branch, never while holding a store guard. Every purpose
-    /// waits within the same bound it waits for the store lock: a reservation
-    /// is held only across one preparation or publication, and the suites of
-    /// one `cairn check run` prepare the same branch concurrently, so a check
-    /// or run that refused at once would fail on its own sibling.
     async fn ensure_reserved(
         &self,
     ) -> Result<Arc<crate::orchestrator::BranchReservation>, PreparationRefusal> {
@@ -2960,7 +2399,6 @@ impl Context<'_> {
         });
 
         *self.pinned.lock().unwrap() = request.exact_destination.clone();
-        // Phase 1: snapshot under the writer lock.
         let guard = self.lock("snapshot").await?;
         let ticket =
             crate::orchestrator::conflict_wake::begin(self.db, &request.project_id, branch)
@@ -2969,9 +2407,6 @@ impl Context<'_> {
         self.observation_ticket
             .store(ticket, std::sync::atomic::Ordering::SeqCst);
         self.refuse_published(&guard).await?;
-        // Resolve mode even on the already-current and bound-session paths.
-        // This read owns no connection once it returns; snapshot and jj work
-        // below never run inside a database closure.
         let merge_mode = crate::orchestrator::catch_up::mode_for(
             self.db,
             &request.project_id,
@@ -2981,12 +2416,8 @@ impl Context<'_> {
         .await
         .map_err(PreparationRefusal::Repository)?
         .is_some();
-        // Before every repair and export recovery this phase may make.
         self.refuse_fenced(&guard, &[branch]).await?;
         let relationship = self.relationship().await?;
-        // A contribution branch catches up only by merge; with no mode in
-        // force it is refused here, the one place a replay is computed, and
-        // never falls back to replay.
         if !merge_mode {
             crate::execution::contribution_branch::refuse_replay(
                 self.db,
@@ -2999,8 +2430,6 @@ impl Context<'_> {
                 reason,
             })?;
         }
-        // Under the snapshot guard, before any path can answer: the install
-        // re-checks under its own guard, since compute runs without one.
         self.refuse_held_branch(&relationship).await?;
         if relationship.is_direct_target(branch) {
             return self.direct_target(guard, relationship, attempt).await;
@@ -3021,9 +2450,6 @@ impl Context<'_> {
                 });
             }
         }
-        // Settlement first: an unsettled earlier install blocks every writer of
-        // this branch. An owner's commit or merge is refused; a check or run
-        // may still judge an up-to-date coordinate, flagged, but never installs.
         let debt = self.settle_acceptance_debt(&coordinate.head).await?;
         if let Some(debt) = &debt {
             if request.purpose.actionable() {
@@ -3033,9 +2459,6 @@ impl Context<'_> {
                 }));
             }
         }
-        // Then the exports accepted installs still owe, before the fast path
-        // can answer: a just-settled row's export is covered too. Only on a
-        // debt-free branch; with a row owed they are reported, not attempted.
         let (guard, recovered_export) = self
             .recover_pending_export(guard, &coordinate.head, debt.is_none())
             .await?;
@@ -3043,9 +2466,6 @@ impl Context<'_> {
             drop(guard);
             return Err(PreparationRefusal::Fenced { refusal });
         }
-        // The hot path: already on its base with nothing to heal. Answered from
-        // the captured index under this same guard, before any repair,
-        // cooldown, session or compute work.
         let (guard, (snapshot, prepared)) = {
             let budget = self.compute_allowance(self.compute_budget);
             under_guard(guard, "check already prepared", move || {
@@ -3056,8 +2476,6 @@ impl Context<'_> {
         };
         let prepared = match prepared {
             Ok(prepared) => prepared,
-            // The probe ran out of the request's budget: the same typed timeout
-            // and coordinate-keyed cooldown as a timed-out replay.
             Err(cairn_core_base::jj::AdvanceComputeError::TimedOut) => {
                 drop(guard);
                 let timed_out = self
@@ -3098,8 +2516,6 @@ impl Context<'_> {
             )
             .await
             .map_err(PreparationRefusal::Repository)?;
-            // Reported only: the branch write permit is the one gate, and it
-            // refuses every writer while the row is owed.
             let warnings = match &debt {
                 Some(debt) => vec![format!(
                     "acceptance {} of this branch is {}; no writer may publish onto it until it \
@@ -3133,17 +2549,7 @@ impl Context<'_> {
                 status: debt.status,
             }));
         }
-        // An already-current branch imports nothing from the default. Only a
-        // replay needs its source to agree with origin; install checks again
-        // because computation releases this guard.
         self.refuse_unpublished_default(&relationship).await?;
-        // A replay is needed. First the same safe repair the locked replay
-        // always made: track origin's copy of this branch when it shares the
-        // branch's lineage. It tracks only a remote the local bookmark equals or
-        // descends from, so the bookmark's own target never moves (a check may
-        // do it); it is metadata on one branch, not a store-wide import, and it
-        // runs only once the branch owes no acceptance (refused above). Detached computation never touches tracking, so a
-        // repair that changed anything is followed by a fresh capture.
         self.require_reserved()?;
         let (jj, store, own) = (self.jj.clone(), self.store.clone(), branch.to_string());
         let (guard, tracked) = under_guard(guard, "track own remote", move || {
@@ -3167,10 +2573,6 @@ impl Context<'_> {
                 (guard, snapshot)
             }
         };
-        // An ordinary resolution commit proceeds under its recorded session
-        // before any cooldown is consulted: it never replays, so a timeout at
-        // this head has nothing to hold. An explicit replay request is asking
-        // for the catch-up itself.
         let guard =
             if request.purpose == PreparationPurpose::OwnerCommit && !request.explicit_replay {
                 let (returned, bound) = self.bound_session(guard, &coordinate, false).await?;
@@ -3225,9 +2627,6 @@ impl Context<'_> {
             } else {
                 guard
             };
-        // A replay is needed and a committing batch holds the branch, bound to
-        // its current history: an owner's file commit lands on the branch's own
-        // head and the advance waits for the batch, computing nothing here.
         if let Some(clause) = self.held_by_batch() {
             drop(guard);
             return off_frame(|| {
@@ -3242,12 +2641,6 @@ impl Context<'_> {
             })
             .await;
         }
-        // A session recorded at exactly this head and base already holds what
-        // a replay here would compute: the same conflict. It is answered from
-        // the record, so automatic preparation of the head the session holds
-        // costs nothing and never times out again. This, not the timeout
-        // cooldown, is what stops automatic retries at a head an explicit
-        // replay recorded a session for (see [`Self::conflicted`]).
         if !request.explicit_replay && request.carry.is_none() && !settlement.applied() {
             if let Some(conflict) = self.session_at(&coordinate).await? {
                 self.refuse_parent_conflict(&relationship).await?;
@@ -3278,16 +2671,11 @@ impl Context<'_> {
                 .await
                 .map_err(PreparationRefusal::Repository)?
         {
-            // Demand preparation respects the coordinate-keyed timeout
-            // cooldown; an owner's explicit replay request is never held by it,
-            // and an owner's commit it meets publishes with the advance pending.
             if !request.explicit_replay
                 && quarantine.failure_kind == cairn_core_base::jj::RECONCILE_TIMEOUT
                 && quarantine_blocks_automatic_replay(
                     &quarantine,
                     Some(&coordinate.head),
-                    // `replay_is_explicit` keys on this label's prefix, so it
-                    // must not read as an owner's request.
                     &format!("automatic preparation of {branch}"),
                 )
             {
@@ -3334,7 +2722,7 @@ impl Context<'_> {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)] // One captured phase state, carried unchanged into compute/install.
+    #[allow(clippy::too_many_arguments)]
     async fn continue_attempt(
         &self,
         attempt: u32,
@@ -3349,8 +2737,6 @@ impl Context<'_> {
         let branch = request.branch.as_str();
         let coordinate = snapshot.coordinate().clone();
         let declared = settlement.declared.clone();
-        // The branch would move from here on: before any cached conflict, a
-        // session, a wake or compute, a parent mid-conflict holds it.
         self.refuse_parent_conflict(&relationship).await?;
         if merge_mode {
             if let Some(quarantine) =
@@ -3374,8 +2760,6 @@ impl Context<'_> {
                 }
             }
         }
-        // A plan is pinned to the coordinate it was proven at; the engine also
-        // refuses a mismatch, but a moved coordinate is a race, not an error.
         if let Some(edits) = &declared {
             if edits.expected_head != coordinate.head || edits.expected_base != coordinate.base {
                 return Ok(Attempt::Raced(format!(
@@ -3404,8 +2788,6 @@ impl Context<'_> {
                 });
             }
         }
-        // A carry planned onto one base can drop another base's incoming
-        // hunks; the caller re-plans at the new exact coordinate.
         if let Some(planned) = &request.carry_base {
             if *planned != coordinate.base {
                 return Err(PreparationRefusal::Moved {
@@ -3416,11 +2798,6 @@ impl Context<'_> {
                 });
             }
         }
-        // An owner's explicit replay identical to one whose computation
-        // already exhausted its budget would do the same work under the same
-        // budget: refused here, before the dependent traversal and every
-        // expensive step after it. Recovery and pending exports were handled
-        // above, so they still take precedence.
         if request.explicit_replay {
             let key = self.timeout_key(&coordinate, merge_mode);
             let allowance = within_deadline(request, self.compute_budget);
@@ -3433,9 +2810,6 @@ impl Context<'_> {
                 drop(guard);
                 return Err(PreparationRefusal::RepeatTimeout(Box::new(blocker)));
             }
-            // The heal is deterministic: the same head, destination,
-            // resolution and engine meet the same guard. Refused before
-            // computing, so a repeat never re-records the session.
             if let Some(recorded) = load_active_session(self.db, branch)
                 .await
                 .map_err(PreparationRefusal::Repository)?
@@ -3449,15 +2823,9 @@ impl Context<'_> {
                 return Err(PreparationRefusal::RepeatHealRefused(Box::new(recorded)));
             }
         }
-        // Only now is a replay certain: the fast path and the bound-session
-        // shortcut have both passed, so an up-to-date branch never pays for,
-        // or is refused by, the dependent traversal.
         #[cfg(test)]
         tests::observe_replay(&self.store, tests::ReplayAdmissionObservation::Dependents);
         let snapshot = snapshot.with_dependent_bookmarks(self.dependents().await?);
-        // Drop claims of earlier accepted installs this head descends from
-        // travel into this attempt's row, so a chain of local advances keeps
-        // every claim until the branch publishes.
         let (guard, snapshot, inherited) = match self.inherited_drops(guard, snapshot).await? {
             Inherited::Claims(guard, snapshot, claims) => (guard, *snapshot, claims),
             Inherited::TimedOut => {
@@ -3468,8 +2836,6 @@ impl Context<'_> {
         };
         drop(guard);
 
-        // Phase 2: detached computation, no lock held. The worker is awaited
-        // to completion; its deadline is cooperative and it publishes nothing.
         let jj = self.jj.clone();
         let carry = request.carry.clone();
         let budget = self.compute_allowance(self.detached_budget);
@@ -3505,8 +2871,6 @@ impl Context<'_> {
             cost.allowance = budget.duration();
             cost.probe = Some(probe);
         });
-        // Fault injection: the computation itself gets no time, while the
-        // allowance recorded above stays the real one.
         #[cfg(test)]
         let budget = if tests::compute_starved(&self.store) {
             Duration::ZERO.into()
@@ -3606,9 +2970,6 @@ impl Context<'_> {
                     commit,
                 });
             }
-            // The content is resolved and the rebase landed; only the heal of
-            // the branch's own history was refused. It is recorded as its own
-            // condition, never as a content conflict.
             Err(cairn_core_base::jj::AdvanceComputeError::HealRefused(diagnostic)) => {
                 let Some(refusal) = diagnostic.heal_refusal.clone() else {
                     return Err(PreparationRefusal::Repository(
@@ -3641,8 +3002,6 @@ impl Context<'_> {
                         .to_string(),
                 ));
             }
-            // Evidence the engine could not account for refuses; it is never
-            // read as an answer.
             Err(
                 error @ (cairn_core_base::jj::AdvanceComputeError::UnknownEvidence { .. }
                 | cairn_core_base::jj::AdvanceComputeError::UnaccountedRemoteCommits {
@@ -3665,8 +3024,6 @@ impl Context<'_> {
                         }
                         SettleOutcome::Pending => {
                             let paths = diagnostic.conflicting_paths();
-                            // The owner hears of the conflict through its episode
-                            // before the regeneration it is about to get runs.
                             if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
                                 self.orch,
                                 self.db,
@@ -3705,11 +3062,6 @@ impl Context<'_> {
                                 },
                             )));
                         }
-                        // The plan only saves the owner a resolution; failing to
-                        // prove one in time leaves an ordinary conflict, never a
-                        // stranded commit. The session-basis assessment would
-                        // re-read the basis this probe just ran out of time on,
-                        // so the reopened session keeps the earlier basis.
                         SettleOutcome::TimedOut => {
                             log::warn!(
                                 "declared merge plan for `{branch}` timed out at {}:{}; \
@@ -3759,8 +3111,6 @@ impl Context<'_> {
             )
             .await
             .map_err(PreparationRefusal::Repository)?;
-            // Already on its base with nothing to heal: the snapshot taken
-            // under the lock is the coherent coordinate. Nothing replays.
             return Ok(Attempt::Prepared(Box::new(PreparedBranch {
                 project_id: request.project_id.clone(),
                 store: self.store.clone(),
@@ -3784,8 +3134,6 @@ impl Context<'_> {
         #[cfg(test)]
         tests::before_install(&self.store, attempt);
 
-        // Phase 3: install under the writer lock, holding the branch's
-        // reservation (taken before the lock).
         let install_started = std::time::Instant::now();
         self.ensure_reserved().await?;
         let guard = self.lock("install").await?;
@@ -3797,8 +3145,6 @@ impl Context<'_> {
         self.refuse_held_branch(&current).await?;
         self.refuse_merge_queue_hold(&current).await?;
         if let Some(clause) = self.held_by_batch() {
-            // Bound to the branch while this candidate computed: the next
-            // attempt defers the advance at its snapshot.
             return Ok(Attempt::Raced(format!(
                 "{} took the branch during computation",
                 hold_clause_batch(&clause)
@@ -3821,14 +3167,9 @@ impl Context<'_> {
                 "the branch catch-up mode changed during computation".to_string(),
             ));
         }
-        // A taken side is marked before the install that carries it, so the
-        // branch never holds stale outputs without the row that holds it.
         let regenerations = self
             .record_regenerations(&candidate, &settlement, &coordinate)
             .await?;
-        // The journal row is written before the local install, so an install
-        // that lands and a crash before it is recorded still leaves a row the
-        // next preparation settles from the literal head.
         let acceptance = match self.record_pending_acceptance(&candidate, &inherited).await {
             Ok(acceptance) => acceptance,
             Err(refusal) => {
@@ -3837,7 +3178,6 @@ impl Context<'_> {
             }
         };
         let jj = self.jj.clone();
-        // Fault injection: the candidate expires before it installs.
         #[cfg(test)]
         let expired = tests::install_expired(&self.store);
         #[cfg(not(test))]
@@ -3867,11 +3207,6 @@ impl Context<'_> {
                     .timed_out(&relationship, &coordinate, TimeoutPhase::InstallExpiry)
                     .await;
             }
-            // Whether the install committed is unknown: the row stays pending
-            // and the next preparation settles it from the literal head. A
-            // regeneration row is dropped: one that holds a branch nothing
-            // will dispatch for would hold it forever, and the declared
-            // output's own lane still says whether it is fresh.
             Err(cairn_core_base::jj::AdvanceInstallError::Repository(error)) => {
                 super::regenerate::abandon(self.db, &request.project_id, &regenerations).await;
                 return Err(PreparationRefusal::Repository(error));
@@ -3880,16 +3215,11 @@ impl Context<'_> {
         if !regenerations.is_empty() {
             super::regenerate::set_installed_head(self.db, &regenerations, &local.head).await;
         }
-        // From here the install is accepted: nothing below may turn it into a
-        // refusal. Bookkeeping that fails is reported on the coordinate.
         self.with_cost(|cost| {
             cost.phases.install_ms = Some(super::replay_cost::millis(install_started.elapsed()));
         });
         let export_started = std::time::Instant::now();
         let mut warnings = Vec::new();
-        // A changed candidate always commits an operation; none means the
-        // install did not happen as journaled, so the row stays pending and
-        // the literal head settles it.
         let accepted = match local.accepted_operation.as_deref() {
             Some(operation) => self.accept_acceptance(&acceptance, operation).await,
             None => Err("the install reported no operation".to_string()),
@@ -3900,7 +3230,6 @@ impl Context<'_> {
                  ({error}); no writer may publish onto the branch until it is settled"
             ));
         }
-        // The lease stays alive through the journal transition and the export.
         let jj = self.jj.clone();
         #[cfg(test)]
         let inject_export_failure = tests::export_fails(&self.store);
@@ -3908,8 +3237,6 @@ impl Context<'_> {
         let inject_export_failure = false;
         let (guard, installed) = under_guard(guard, "export prepared branch", move || {
             if inject_export_failure {
-                // A crash between acceptance and export: jj holds the
-                // install and Git never saw it.
                 return cairn_core_base::jj::InstalledBranchAdvance {
                     coordinate: local.coordinate,
                     head: local.head,
@@ -3936,13 +3263,9 @@ impl Context<'_> {
         self.with_cost(|cost| {
             cost.phases.export_ms = Some(super::replay_cost::millis(export_started.elapsed()));
         });
-        // The install stands; a fence left by its export is reported on it,
-        // and every publication of the branch refuses until it is repaired.
         if let Some(fenced) = self.take_fenced_here() {
             warnings.push(fenced);
         }
-        // The branch absorbed this base: whatever session it had is finished,
-        // and a timeout cooldown at the old head no longer describes it.
         keep(
             &mut warnings,
             "close the absorbed conflict session",
@@ -3983,8 +3306,6 @@ impl Context<'_> {
             .dispatch_regenerations(&regenerations, &mut warnings)
             .await
         {
-            // An owner's merge never lands outputs it just took stale: it
-            // waits on their regeneration, which this install dispatched.
             if request.purpose == PreparationPurpose::OwnerMerge {
                 return Err(PreparationRefusal::Busy(BusyReason::Regenerating(hold)));
             }
@@ -4009,15 +3330,6 @@ impl Context<'_> {
         })))
     }
 
-    /// Under [`CarryPolicy::WhenPatchChanges`], the judged head when the clean
-    /// carry `candidate` would only rebase an unchanged patch onto a newer
-    /// base: the branch's own head, measured against the base it contains.
-    /// `None` when the carry must install: the patch changed, the comparison
-    /// could not read it (nothing proves it untouched), or the head already
-    /// contains the base and the carry only heals its history. Compared
-    /// exactly as an installed carry's review rule compares it, and before any
-    /// install, export, publication or withdrawal, so a declined carry leaves
-    /// nothing behind.
     async fn decline_unchanged_carry(
         &self,
         attempt: u32,
@@ -4043,14 +3355,10 @@ impl Context<'_> {
         let fork = match (&comparison, fork) {
             (super::ReplayComparison::Unchanged, Some(fork)) if fork != coordinate.base => fork,
             _ => {
-                // The measurement that authorized this install is the one its
-                // follow-up records and withdraws by.
                 *self.compared.lock().unwrap() = Some((candidate, comparison));
                 return Ok(None);
             }
         };
-        // Compared without the lock: a base or relationship that moved since
-        // may conflict where the compared base did not, so it is computed again.
         let guard = self.lock("judge the handed-off head").await?;
         if let Some(raced) = self.moved_since(relationship, coordinate).await? {
             drop(guard);
@@ -4058,7 +3366,6 @@ impl Context<'_> {
         }
         let (guard, tree) = self.tree_of(guard, &coordinate.head).await?;
         drop(guard);
-        // The replay is clean, so this head is not in conflict with the base.
         crate::orchestrator::conflict_wake::clean_ordered(
             self.orch,
             self.db,
@@ -4102,8 +3409,6 @@ impl Context<'_> {
         }))))
     }
 
-    /// Mark each rule's taken paths of `candidate` stale, under the install
-    /// guard and before the install. Nothing when the candidate took none.
     async fn record_regenerations(
         &self,
         candidate: &cairn_core_base::jj::BranchAdvanceCandidate,
@@ -4154,10 +3459,6 @@ impl Context<'_> {
         .map_err(PreparationRefusal::Repository)
     }
 
-    /// Start the regeneration of each row an accepted install marked, and say
-    /// so on the result. Returns what the first row now is, for an owner's
-    /// merge, which must not land the head this install left whether or not
-    /// the row has already settled. Never waits on a batch.
     async fn dispatch_regenerations(
         &self,
         ids: &[i64],
@@ -4190,10 +3491,6 @@ impl Context<'_> {
         first
     }
 
-    /// Lock-free follow-up of an accepted install, each step bounded: refresh
-    /// vacant checkouts to the captured head; occupied homes defer until release
-    /// and then resolve the current head. Keep or withdraw review waves and leave the
-    /// owner one passive note.
     async fn after_install(
         &self,
         jobs: &[super::SiblingJob],
@@ -4203,7 +3500,6 @@ impl Context<'_> {
     ) {
         let request = self.request;
         let branch = request.branch.as_str();
-        // Landing must not rewrite a cell under its admitted process.
         if request.landing_issue.is_none() {
             match tokio::time::timeout(
                 RESIDENCY_REFRESH_BUDGET,
@@ -4240,8 +3536,6 @@ impl Context<'_> {
             }
         }
 
-        // Only evidence of a changed patch withdraws an existing review. A
-        // failed comparison keeps its verdicts at the tree it actually ran on.
         let jj = self.jj.clone();
         let (store, before, after, base) = (
             self.store.clone(),
@@ -4307,9 +3601,6 @@ impl Context<'_> {
                 warnings.push(format!("recording replay comparison failed: {error}"));
             }
         }
-        // The carried head owes its cheap lanes, never its handoff suites: each
-        // applicable write-cadence suite is filed at it, and one whose inputs
-        // the replay left unchanged is answered from the ledger.
         {
             let (orch, job_id) = (self.orch.clone(), relationship.owner_job_id.clone());
             cairn_common::task::spawn(async move {
@@ -4366,8 +3657,6 @@ impl Context<'_> {
         }
     }
 
-    /// The exact coordinate of a branchless job's integration target: its
-    /// literal head, captured under the lock, with the target as its own base.
     async fn direct_target(
         &self,
         guard: JjStoreGuard,
@@ -4413,7 +3702,6 @@ impl Context<'_> {
         })))
     }
 
-    /// Create the project store under the writer lock, for an owner's demand.
     async fn initialize_store(&self) -> Result<(), PreparationRefusal> {
         let guard = self.lock("initialize store").await?;
         self.refuse_published(&guard).await?;
@@ -4423,8 +3711,6 @@ impl Context<'_> {
             self.store.clone(),
             PathBuf::from(&self.repo_path),
         );
-        // Store-wide: the import can move other branches' bookmarks, so it
-        // runs inside the bracket that marks any moved owed branch unknown.
         let owned = self.reserved();
         let (guard, ()) = self
             .orch
@@ -4449,13 +3735,6 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// The open session an owner's commit at `coordinate` resolves: recorded
-    /// for this project, store and exact base coordinate, with the head at or
-    /// past the tip it was recorded at. A session recorded against an older
-    /// base binds nothing; the commit then prepares, and a conflict reopens
-    /// the session at the current base. `any_base` drops only the exact-base
-    /// requirement, for a merge-mode commit whose catch-up stays pending (see
-    /// [`Self::with_advance_pending`]).
     async fn bound_session(
         &self,
         guard: JjStoreGuard,
@@ -4497,17 +3776,10 @@ impl Context<'_> {
         Ok((guard, descends.then_some(bound)))
     }
 
-    /// Whether this attempt captured against `base` as an exact commit rather
-    /// than the base's live target.
     fn is_pinned(&self, base: &str) -> bool {
         self.pinned.lock().unwrap().as_deref() == Some(base)
     }
 
-    /// The open session's recorded base, when it is still this branch's next
-    /// catch-up step: recorded for this project, store and base, an ancestor
-    /// of the live base, and not yet in the branch's ancestry. A commit the
-    /// store no longer knows (a rewritten base) is no step at all, and the
-    /// branch is judged against the live base as before.
     async fn session_base_ahead(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
@@ -4542,17 +3814,6 @@ impl Context<'_> {
         }
     }
 
-    /// An open conflict session's recorded base X is the branch's next
-    /// catch-up step until it lands, so an owner's commit is judged against X
-    /// even after the base moved on. A resolution then binds the session at X
-    /// (or lands on X), and a conflict refreshes that same `(base, X)` session
-    /// instead of recording one against the newer base and superseding the
-    /// resolution's own. The newer base's commits are a later round.
-    ///
-    /// A landing (`OwnerMerge`) still needs the live base, so with an older
-    /// session open it is refused naming that session and records nothing:
-    /// at most one session is open per branch, the oldest that has not
-    /// landed. Checks and runs judge the live base untouched.
     async fn pin_session_base(
         &self,
         guard: JjStoreGuard,
@@ -4596,10 +3857,6 @@ impl Context<'_> {
         Ok((guard, snapshot))
     }
 
-    /// The open session recorded at exactly `coordinate`'s head and base, as
-    /// the conflict it holds. A heal refusal is not a content conflict and
-    /// answers nothing here; neither does a session recorded at another head
-    /// or base, or by an older diagnostic version.
     async fn session_at(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
@@ -4629,29 +3886,6 @@ impl Context<'_> {
         )))
     }
 
-    /// An owner's ordinary commit whose base advance could not be taken now:
-    /// published on the branch's own head, with the advance left pending.
-    ///
-    /// The commit does not depend on the advance, and publishing it without
-    /// one is safe. A coordinate with `advanced: false` records nothing as
-    /// absorbed: the durable base, the session close and the quarantine
-    /// release all happen only at an install. Revalidation still refuses a
-    /// base that moved after this answer (and, under a session, a session that
-    /// closed). And the commit is a new head, which releases a timeout
-    /// cooldown keyed on the old one, so the next automatic preparation
-    /// retries the advance. Holding the commit instead strands the owner's
-    /// work while the base keeps moving.
-    ///
-    /// Relief covers the timeout class (a fresh timeout or the cooldown one
-    /// left) in either catch-up mode, under the open session when there is
-    /// one and without one when there is not. In merge mode it also covers a
-    /// recorded conflict, under the open session the head descends from: the
-    /// catch-up there is one merge on top of the owner's history, and the
-    /// session tells the owner it is outstanding. A replay-mode conflict keeps
-    /// its refusal, since the owner resolves it through its session. Every
-    /// other refusal (a fence, a busy store, a moved branch), every other
-    /// purpose and an explicit replay keep theirs, so automatic preparation of
-    /// an unchanged head stays on its cooldown.
     async fn with_advance_pending(
         &self,
         merge_mode: bool,
@@ -4678,7 +3912,6 @@ impl Context<'_> {
             );
         let batch_hold = request.beside_run_batches
             && matches!(refusal, PreparationRefusal::Busy(BusyReason::RunBatch(_)));
-        // Classes deferred with or without a bound session.
         let unconditional = timeout_class || batch_hold;
         if request.purpose != PreparationPurpose::OwnerCommit
             || request.explicit_replay
@@ -4784,9 +4017,6 @@ impl Context<'_> {
     }
 
     async fn lock(&self, phase: &str) -> Result<JjStoreGuard, PreparationRefusal> {
-        // An explicit replay's locked phases (snapshot, install, export) run
-        // under its larger budget; its detached computation holds no lock. The
-        // hold line names the explicit replay and the budget it ran under.
         let purpose = if self.request.explicit_replay {
             format!("explicit replay, budget={}s", self.compute_budget.as_secs())
         } else {
@@ -4826,23 +4056,6 @@ impl Context<'_> {
         .await
     }
 
-    /// An owner's commit or merge is excluded by in-flight run work on its
-    /// branch on every path that hands back a coordinate it will write onto,
-    /// the up-to-date and session-bound answers included. A check or run is a
-    /// snapshot, never a writer: the writer's branch permit decides later.
-    /// The invoking batch's own verified sealed publication is the single
-    /// exemption. An owner's file commit
-    /// ([`PreparationRequest::beside_run_batches`]) is not refused by a run
-    /// batch: the hold is recorded ([`Self::held_by_batch`]), and the callers
-    /// defer the advance at the snapshot and restart an install it appeared
-    /// under, so the branch is never carried under the batch.
-    /// Refuse to install onto a branch the merge queue holds: a carry from a
-    /// check request, `run branch:`, an owner's `/rebase` or a fast-forward
-    /// would move the exact head the queue checked in. The same predicate as
-    /// the commit gate ([`crate::runs::branch::merge_queue_hold`]), asked for
-    /// the requesting job when there is one, so a queue-fix repair's own
-    /// preparations still install. Asked under the install lock, so the carried
-    /// branch's push after it never runs either.
     async fn refuse_merge_queue_hold(
         &self,
         relationship: &BaseRelationship,
@@ -4934,16 +4147,10 @@ impl Context<'_> {
         }
     }
 
-    /// The hold clause of the run batch the latest held-branch check let this
-    /// owner's file commit land beside, if any.
     fn held_by_batch(&self) -> Option<String> {
         self.held_by_batch.lock().unwrap().clone()
     }
 
-    /// Every purpose that would move the branch is held while its immediate
-    /// parent's own conflict session is open ([`held_by_parent_conflict`]).
-    /// Checked where a move becomes certain and again under the install guard,
-    /// since a parent's session can open during computation.
     async fn refuse_parent_conflict(
         &self,
         relationship: &BaseRelationship,
@@ -4962,14 +4169,6 @@ impl Context<'_> {
         }
     }
 
-    /// Capture both coordinates, repairing a conflicted branch or base NAME
-    /// once under the lock this phase already holds. Pure reads never repair;
-    /// this explicit demand applies the same authority the mutating resolver
-    /// always has: the store for a managed branch, origin for the default.
-    /// Settle this branch's unsettled acceptance rows against its literal head,
-    /// under the caller's guard. Exact head comparisons only: `head_after`
-    /// may be a commit that already existed (the base itself), so reachability
-    /// is never acceptance proof. Returns the row still owed, if any.
     async fn settle_acceptance_debt(
         &self,
         head: &str,
@@ -4985,16 +4184,11 @@ impl Context<'_> {
         .map_err(PreparationRefusal::Repository)
     }
 
-    /// The union of drop claims of accepted rows whose head this attempt's
-    /// starting head descends from, read from the captured snapshot.
     async fn inherited_drops(
         &self,
         guard: JjStoreGuard,
         snapshot: cairn_core_base::jj::BranchAdvanceSnapshot,
     ) -> Result<Inherited, PreparationRefusal> {
-        // Anchors only (ids and heads, no claim text); the newest reachable
-        // one's union already carries every earlier ancestor's claims, so
-        // its claims are the only ones read.
         let anchors = accepted_anchors(
             self.db,
             &self.request.project_id,
@@ -5024,17 +4218,12 @@ impl Context<'_> {
                 )))
             }
         };
-        // Newest first: the first reachable anchor is the one to inherit.
         let Some((anchor, _)) = anchors
             .into_iter()
             .find(|(_, head_after)| reachable.contains(head_after))
         else {
             return Ok(Inherited::Claims(guard, Box::new(snapshot), Vec::new()));
         };
-        // The reset: a confirmed publication recorded on the anchor that this
-        // head descends from means origin holds none of what earlier claims
-        // covered, so nothing is inherited. Not descending from it (origin was
-        // rewound or moved externally) keeps the full claims.
         let checkpoint = acceptance_checkpoint(self.db, &anchor)
             .await
             .map_err(PreparationRefusal::Repository)?;
@@ -5069,9 +4258,6 @@ impl Context<'_> {
             .await
             .map_err(PreparationRefusal::Repository)?;
         if claims.len() > INHERITED_DROP_CAP {
-            // Refused before install: a row that silently lost claims would
-            // let a later publication fail to prove what it replaced. There
-            // is no claims reset yet, so this bound is the outcome.
             return Err(PreparationRefusal::Repository(format!(
                 "`{}` has accumulated more than {INHERITED_DROP_CAP} removed-from-branch claims \
                  since its last confirmed publication; publish it (a confirmed publication \
@@ -5089,11 +4275,6 @@ impl Context<'_> {
     ) -> Result<String, PreparationRefusal> {
         let id = format!("acceptance-{}", uuid::Uuid::new_v4());
         let coordinate = candidate.coordinate();
-        // The row's own claims (newly empty commits and commits a squash
-        // receipt represents) count with what it inherits: the next install
-        // inherits all of them, and the reader stops by name past the byte
-        // bound. Refused here, before the install, so nothing lands with a
-        // claim set a later publication could not read back whole.
         let claimed = candidate.dropped_commit_ids().len() + inherited.len();
         if claimed > INHERITED_DROP_CAP {
             return Err(PreparationRefusal::Repository(format!(
@@ -5154,18 +4335,12 @@ impl Context<'_> {
         set_acceptance_status(self.db, id, "accepted", Some(operation)).await
     }
 
-    /// A refused install leaves the branch at its starting head; a failure to
-    /// record that leaves the row pending, which settles the same way later.
     async fn abandon_acceptance(&self, id: &str) {
         if let Err(error) = set_acceptance_status(self.db, id, "abandoned", None).await {
             log::warn!("abandon acceptance {id}: {error}");
         }
     }
 
-    /// The branches that declare this one as their base (transitively), read
-    /// under the caller's guard. Ownership evidence for a replay only: never
-    /// replayed, enqueued or notified, and never part of the install
-    /// comparison. Read only once a replay will actually run.
     async fn dependents(&self) -> Result<Vec<String>, PreparationRefusal> {
         let deadline =
             std::time::Instant::now() + within_deadline(self.request, DEPENDENT_LOOKUP_BUDGET);
@@ -5193,18 +4368,11 @@ impl Context<'_> {
             Err(error) => error,
         };
         if let cairn_core_base::jj::AdvanceCaptureError::UnsettledOperations { heads } = &error {
-            // Concurrent operations left more than one head. Settling them is
-            // the same merge jj's own loader performs, done here explicitly
-            // under the lock rather than by any read. Settlement unions the
-            // heads' targets (a bookmark set differently by each becomes a
-            // conflicted name) and never chooses one, so a check may settle.
             let heads = *heads;
             self.refuse_any_fence(&guard).await?;
             self.refuse_foreign(&guard)?;
             self.require_reserved()?;
             let (jj, store) = (self.jj.clone(), self.store.clone());
-            // Store-wide: settlement can move other branches' bookmarks, so it
-            // runs inside the bracket that marks any moved owed branch unknown.
             let owned = self.reserved();
             let (returned, settled) = self
                 .orch
@@ -5239,8 +4407,6 @@ impl Context<'_> {
             cairn_core_base::jj::AdvanceCaptureError::UnresolvedCoordinate { name } => name,
             other => return Err(capture_refusal(other, &self.store)),
         };
-        // One named bookmark did not resolve to a single commit. Only a
-        // conflicted NAME is repairable; absence is an answer.
         match cairn_vcs::resolve_coordinate(&self.store, &name).await {
             Err(cairn_vcs::CoordinateResolutionError::Conflicted { .. }) => {}
             Err(cairn_vcs::CoordinateResolutionError::Absent { .. }) => {
@@ -5259,10 +4425,6 @@ impl Context<'_> {
                 });
             }
         }
-        // Repairing a name chooses one of its targets, which changes the
-        // bookmark, so a check or run refuses before it, for every name
-        // including the default (whose repair belongs to origin sync); an
-        // owner's commit or merge repairs.
         if !self.request.purpose.actionable() {
             return Err(PreparationRefusal::Unresolved {
                 coordinate: name,
@@ -5273,9 +4435,6 @@ impl Context<'_> {
                 ),
             });
         }
-        // A repair chooses a target, so it must never run on a name with an
-        // outstanding acceptance: choosing that row's candidate head would
-        // let settlement accept what nothing proved. Refused before moving.
         if let Some(debt) =
             outstanding_acceptances(self.db, &self.request.project_id, &self.store, &name)
                 .await
@@ -5288,8 +4447,6 @@ impl Context<'_> {
                 status: debt.status,
             }));
         }
-        // Repairing this branch's own name needs its reservation; repairing
-        // the base's moves a branch it does not hold.
         if name == branch {
             self.require_reserved()?;
         } else {
@@ -5311,8 +4468,6 @@ impl Context<'_> {
             coordinate: name.clone(),
             reason: format!("its competing targets could not be repaired: {reason}"),
         })?;
-        // A repaired branch name may leave the base conflicted too; the next
-        // attempt repairs that one, bounded by the attempt loop.
         let (guard, captured) = self.capture_once(guard, &branch, &base).await?;
         match captured {
             Ok(snapshot) => Ok((guard, snapshot)),
@@ -5336,8 +4491,6 @@ impl Context<'_> {
         PreparationRefusal,
     > {
         let destination = self.pinned.lock().unwrap().clone();
-        // Only an owner's commit catches up onto a session's recorded base; a
-        // check, a run or a landing judges the live base.
         if destination.is_some() && self.request.purpose != PreparationPurpose::OwnerCommit {
             return Err(PreparationRefusal::Repository(
                 "an exact destination is only for an owner's commit".to_string(),
@@ -5357,8 +4510,6 @@ impl Context<'_> {
         .await
     }
 
-    /// Bring owed exports up to date: the journal's accepted installs, then
-    /// any legacy reconcile-item record retirement left for the branch.
     async fn recover_pending_export(
         &self,
         guard: JjStoreGuard,
@@ -5367,7 +4518,6 @@ impl Context<'_> {
     ) -> Result<(JjStoreGuard, PreparedExport), PreparationRefusal> {
         let (guard, journal) = self.recover_journal_exports(guard, head, debt_free).await?;
         let (guard, legacy) = self.recover_legacy_export(guard, head).await?;
-        // The worse outcome is reported: a failure anywhere is a failure.
         let outcome = match (journal, legacy) {
             (failed @ PreparedExport::Failed { .. }, _)
             | (_, failed @ PreparedExport::Failed { .. }) => failed,
@@ -5379,8 +4529,6 @@ impl Context<'_> {
         Ok((guard, outcome))
     }
 
-    /// Legacy: an export retirement recorded as a reconcile item for an
-    /// old-worker install. No new install writes one; this drains them.
     async fn recover_legacy_export(
         &self,
         guard: JjStoreGuard,
@@ -5395,8 +4543,6 @@ impl Context<'_> {
         .await
         {
             Ok(pending) => pending,
-            // Unknown is not "none": an accepted install may still be waiting
-            // for its export, so the coordinate says so.
             Err(error) => {
                 log::warn!(
                     "branch preparation: pending exports of `{}` unreadable: {error}",
@@ -5414,14 +4560,11 @@ impl Context<'_> {
         if pending.is_empty() {
             return Ok((guard, PreparedExport::NotNeeded));
         }
-        // Re-exporting moves this branch's Git ref.
         self.require_reserved()?;
         let mut guard = guard;
         let mut outcome = PreparedExport::NotNeeded;
         for (intent_id, observed) in pending {
             if observed != head {
-                // A later operation moved the bookmark and owns its own
-                // export; this record no longer describes the branch.
                 let _ = set_item_outcome(
                     self.db,
                     &intent_id,
@@ -5454,7 +4597,6 @@ impl Context<'_> {
     }
 
     async fn export(&self, guard: JjStoreGuard, head: &str) -> (JjStoreGuard, Result<(), String>) {
-        // A writer an earlier export killed may still run: spawn nothing more.
         if let Some(fenced) = self.fenced_here.lock().unwrap().clone() {
             return (guard, Err(fenced));
         }
@@ -5469,18 +4611,13 @@ impl Context<'_> {
             self.request.branch.clone(),
             head.to_string(),
         );
-        // Construct the result outside so a join failure still returns a guard
-        // the caller can drop deliberately.
         let outcome = under_guard(guard, "recover prepared branch export", move || {
-            // Exports only while the bookmark is exactly this head.
             cairn_core_base::jj::export_accepted_branch(&jj, &store, &branch, &head)
         })
         .await;
         let (guard, result) = match outcome {
             Ok((guard, result)) => (guard, result),
             Err(error) => {
-                // The worker panicked and released the guard with it; take the
-                // lock again so the caller's phase keeps its exclusion.
                 let guard = self
                     .lock("export recovery")
                     .await
@@ -5497,11 +4634,6 @@ impl Context<'_> {
         }
     }
 
-    /// Retry a failed export once under the same guard, then keep a durable
-    /// pending-export record the next preparation recovers.
-    /// Record the export of this install in its journal row. The row has said
-    /// `pending` since before the install, so a failure here, or a crash
-    /// before it, leaves a durable record the next preparation recovers.
     async fn settle_export(
         &self,
         guard: JjStoreGuard,
@@ -5511,7 +4643,6 @@ impl Context<'_> {
         let branch = &self.request.branch;
         let (guard, outcome) = match &installed.export {
             Ok(()) => (guard, Ok(())),
-            // A fenced export is not retried: its writer may still run.
             Err(fenced) if self.fenced_here.lock().unwrap().is_some() => {
                 (guard, Err(fenced.clone()))
             }
@@ -5526,8 +4657,6 @@ impl Context<'_> {
         match outcome {
             Ok(()) => {
                 if let Err(error) = set_export_state(self.db, acceptance, "exported").await {
-                    // The export landed; the row still says pending, so the
-                    // next preparation re-verifies it, which is harmless.
                     log::warn!("record the export of acceptance {acceptance}: {error}");
                 }
                 (guard, PreparedExport::Exported)
@@ -5559,9 +4688,6 @@ impl Context<'_> {
         }
     }
 
-    /// Export every accepted install of this branch whose export is still
-    /// owed, while the literal head is exactly its `head_after`; a row whose
-    /// branch has since moved is superseded (that writer owns its export).
     async fn recover_journal_exports(
         &self,
         guard: JjStoreGuard,
@@ -5577,7 +4703,6 @@ impl Context<'_> {
         .await
         {
             Ok(owed) => owed,
-            // Unknown is not "none".
             Err(error) => {
                 return Ok((
                     guard,
@@ -5611,8 +4736,6 @@ impl Context<'_> {
                 }
                 continue;
             }
-            // A check or run never waits for the branch's reservation: the
-            // owed export is reported and left for the next owner demand.
             if self.reserved().is_none() && !self.request.purpose.actionable() {
                 outcome = PreparedExport::Failed {
                     error: "an accepted export is owed; a check or run does not hold the \
@@ -5680,8 +4803,6 @@ impl Context<'_> {
         if let Some(raced) = self.moved_since(relationship, coordinate).await? {
             return Ok(Attempt::Raced(raced));
         }
-        // The budget of the phase that ran out: only the detached computation
-        // runs under the detached bound.
         let budget = if phase == TimeoutPhase::Compute {
             self.detached_budget
         } else {
@@ -5706,8 +4827,6 @@ impl Context<'_> {
         });
         let mut blocker = None;
         if self.request.explicit_replay {
-            // Only the explicit budget's own compute exhaustion blocks an
-            // identical explicit repeat; the automatic cooldown never does.
             let blocked = if phase == TimeoutPhase::Compute {
                 self.record_timeout_blocker(coordinate).await
             } else {
@@ -5755,12 +4874,6 @@ impl Context<'_> {
         })
     }
 
-    /// What the base's declarations make of `diagnostic`'s conflict: the
-    /// paths it declares regenerable, and a proven structural merge of every
-    /// other conflicting path. Only a content conflict is settled this way; a
-    /// result that does not parse or carries conflict scaffolding stays one.
-    /// A capture never takes a side, so for a check or run a conflict that
-    /// regeneration would settle is pending on its owner instead.
     async fn settle_conflict(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
@@ -5772,9 +4885,6 @@ impl Context<'_> {
             == cairn_core_base::jj::ConflictCondition::ContentConflict
             && diagnostic.validation.is_none()
             && diagnostic.scaffolding.is_none();
-        // One selected config source for both readings of the base's
-        // declarations. One that cannot be selected declares nothing, as an
-        // unreadable config does: the conflict stands.
         let config = match crate::config::project_source_context::ProjectSourceContext::load_in(
             self.db,
             &self.orch.config_dir,
@@ -5840,9 +4950,6 @@ impl Context<'_> {
         )
     }
 
-    /// The regenerable outputs declared at the captured base, read off-lock
-    /// at the captured operation; `None` when it declares none or cannot be
-    /// read in what is left of the budget, which leaves the conflict standing.
     async fn regenerate_rules_at(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
@@ -5885,10 +4992,6 @@ impl Context<'_> {
         }
     }
 
-    /// The base's declared element-wise merges, proven off-lock from the
-    /// pinned sides of `diagnostic`: the same proof the locked replay used. A
-    /// plan exists only when every conflicting path is declared and proven,
-    /// those `regenerable` covers aside.
     async fn declared_plan(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
@@ -5897,8 +5000,6 @@ impl Context<'_> {
         config: Arc<crate::config::project_source_context::ProjectSourceContext>,
     ) -> Result<DeclaredOutcome, PreparationRefusal> {
         use crate::orchestrator::conflict_session::{bounded_store_assessment, AssessmentScope};
-        // An unreadable session must not silently drop the basis the plan
-        // would be proven against.
         let session = load_active_session(self.db, &self.request.branch)
             .await
             .map_err(PreparationRefusal::Repository)?;
@@ -5913,11 +5014,6 @@ impl Context<'_> {
             coordinate.head.clone(),
             coordinate.base.clone(),
         );
-        // The same bounded, off-runtime basis assessment the replay uses, at
-        // the pinned head and base, under what is left of this request's
-        // budget. Expiry is a timeout, never a stored-basis fallback.
-        // Pinned to the captured operation: an unpinned read could settle
-        // divergent operation heads outside the store guard.
         let planned = bounded_store_assessment(
             &self.jj.at_operation(&coordinate.operation),
             self.compute_allowance(self.compute_budget),
@@ -5958,8 +5054,6 @@ impl Context<'_> {
             Err(error) if cairn_core_base::jj::is_jj_timeout_error(&error) => {
                 return Ok(DeclaredOutcome::TimedOut);
             }
-            // A plan that cannot be proven leaves the conflict a conflict:
-            // nothing is installed, and the session or evidence says so.
             Err(error) => {
                 log::warn!(
                     "declared merge plan for `{}` unreadable: {error}",
@@ -5993,15 +5087,6 @@ impl Context<'_> {
         ))
     }
 
-    /// The resolution basis a session reopened at `diagnostic` inherits from
-    /// `previous`, assessed off-lock under the request's remaining budget.
-    ///
-    /// Any failure, a timeout included, keeps the earlier basis. The
-    /// assessment only ever adds entries to it (`basis_after`), so the earlier
-    /// basis is a subset of the assessed one: it can make a later
-    /// take-committed-tip replay refuse a path, never lose one. A timeout must
-    /// not end the preparation: refusing here would strand the owner's commit
-    /// at every base move, for an answer that only ever adds credit.
     async fn bounded_inherited_basis(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
@@ -6015,9 +5100,6 @@ impl Context<'_> {
                 .unwrap_or_default();
         };
         let (session, store) = (previous.clone(), self.store.clone());
-        // Read on the previous session's sides, then narrowed to what the new
-        // session's base has not superseded, so the stored row stays as small
-        // as what it still claims.
         let mut reopened = previous.clone();
         reopened.base = diagnostic.base.clone();
         let assessed = bounded_store_assessment(
@@ -6048,10 +5130,6 @@ impl Context<'_> {
         }
     }
 
-    /// Record a conflict only once the coordinates it describes are proved
-    /// current, under the lock. `assess_basis` false keeps the open session's
-    /// basis without reading it again, after a probe of the same basis has
-    /// already run out of time.
     async fn conflicted(
         &self,
         relationship: &BaseRelationship,
@@ -6060,16 +5138,11 @@ impl Context<'_> {
         assess_basis: bool,
     ) -> Result<Attempt, PreparationRefusal> {
         let branch = self.request.branch.as_str();
-        // What still conflicts is the answer; what the session records is that
-        // plus every path the carry placed, so the next request carries them
-        // again instead of conflicting on them.
         let paths = diagnostic.conflicting_paths();
         let diagnostic = match self.request.carry.as_deref() {
             Some(carry) => with_carried_paths(diagnostic, carry),
             None => diagnostic,
         };
-        // An owner's session inherits a basis; assess it before the lock,
-        // bounded, so no expensive read runs under the store guard.
         let (open, basis) = if self.request.purpose.actionable() {
             let open = load_active_session(self.db, branch)
                 .await
@@ -6126,21 +5199,14 @@ impl Context<'_> {
             .await?;
         }
         let record = if self.request.purpose.actionable() {
-            // The basis was read from `open`; a session that changed since is
-            // a race, not something to record over.
             let now_open = load_active_session(self.db, branch)
                 .await
                 .map_err(PreparationRefusal::Repository)?;
-            // Everything the basis proof read, not only the coordinates: an
-            // attestation or a replay request recorded on the same session
-            // while it was assessed must not be overwritten by the older read.
             if now_open.as_ref().map(SessionProof::of) != open.as_ref().map(SessionProof::of) {
                 return Ok(Attempt::Raced(
                     "the open conflict session changed while its basis was assessed".to_string(),
                 ));
             }
-            // The same conflict, unless this attempt found a path the open
-            // session does not list yet, or a different condition or refusal.
             let already_open = open.as_ref().is_some_and(|session| {
                 let listed: std::collections::BTreeSet<&str> = session
                     .conflicting()
@@ -6191,10 +5257,6 @@ impl Context<'_> {
                     .await
                     .map_err(PreparationRefusal::Repository)?;
             }
-            // The session this explicit replay holds now stops automatic
-            // retries at this head ([`Self::session_at`]), so the automatic
-            // timeout cooldown that led here no longer has to, and must not
-            // outlive the session as a second, stale answer.
             if self.request.explicit_replay {
                 if let Err(error) = release_timeout_cooldown_at(
                     self.db,
@@ -6290,8 +5352,6 @@ impl Context<'_> {
         })))
     }
 
-    /// Non-actionable evidence: never a session or markers; wake delivery is separate.
-    /// An item that already carries an owner's session keeps it untouched.
     async fn record_check_evidence(
         &self,
         intent_id: &str,
@@ -6346,8 +5406,6 @@ impl Context<'_> {
         .map_err(PreparationRefusal::Repository)
     }
 
-    /// Project markers and route owner delivery through the durable conflict episode.
-    /// Runs without the store lock: materialization talks to the executor.
     async fn steer_owner(
         &self,
         intent_id: &str,
@@ -6426,9 +5484,6 @@ impl Context<'_> {
                 log::warn!("steer owner about `{branch}`'s conflict: {error}");
             }
         }
-        // A task sharing the branch whose own commit met the conflict learns
-        // that it did not land and who resolves it. Its tool result already
-        // carries the refusal, so this rides along rather than waking it.
         let Some(requester) = request.owner_job_id.as_deref() else {
             return Ok(());
         };
@@ -6517,7 +5572,6 @@ impl Context<'_> {
         }
     }
 
-    /// What moved since `coordinate` was captured, read under the caller's lock.
     async fn moved_since(
         &self,
         relationship: &BaseRelationship,
@@ -6527,8 +5581,6 @@ impl Context<'_> {
         if !current.same_base(relationship) {
             return Ok(Some(relationship_change(relationship, &current)));
         }
-        // A pinned coordinate is against one commit, which never moves: only
-        // the branch can.
         let observed = if self.is_pinned(&coordinate.base) {
             cairn_vcs::resolve_coordinate(&self.store, &coordinate.branch)
                 .await
@@ -6547,7 +5599,6 @@ impl Context<'_> {
         }
     }
 
-    /// The intent row that keys this exact base coordinate's outcomes.
     async fn outcome_intent(
         &self,
         base_branch: &str,
@@ -6565,9 +5616,7 @@ impl Context<'_> {
     }
 }
 
-/// Run blocking store work on a worker that owns the writer guard, returning
-/// the guard with the result. If the awaiting future is dropped, the worker
-/// still finishes its mutation before the guard is released.
+// WHY: The worker owns the writer guard so cancelling the caller cannot unlock an in-flight mutation.
 async fn under_guard<T: Send + 'static>(
     guard: JjStoreGuard,
     phase: &'static str,
@@ -6613,9 +5662,6 @@ fn relationship_change(before: &BaseRelationship, after: &BaseRelationship) -> S
     )
 }
 
-/// The live job that owns `branch`, by the same predicate preparation uses to
-/// pick an owner when none is named. `None` means the name is not a managed
-/// branch for preparation: at most an exact, unmanaged snapshot.
 pub async fn live_branch_owner(
     db: &LocalDb,
     project_id: &str,
@@ -6628,26 +5674,15 @@ pub async fn live_branch_owner(
         .map(|owner| owner.job_id))
 }
 
-/// How deep, how many, and for how long declared dependents are followed
-/// before the traversal fails closed rather than hand the engine incomplete
-/// evidence. It runs under the snapshot guard, so every bound is hard.
 const DEPENDENT_DEPTH_CAP: usize = 32;
 const DEPENDENT_COUNT_CAP: usize = 512;
 const DEPENDENT_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 
-/// One parent's direct dependents. Seeks `idx_jobs_project_base_branch`
-/// (migration 0267); the plan is pinned by
-/// `base_advance::tests::the_dependent_lookup_seeks_project_and_base_branch`.
 pub(super) const DEPENDENT_BRANCHES_SQL: &str = "SELECT DISTINCT TRIM(j.branch) FROM jobs j
       WHERE j.project_id = ?1 AND j.base_branch = ?2
         AND TRIM(COALESCE(j.branch, '')) <> ''
       LIMIT ?3";
 
-/// Every branch whose job declares `branch` as its base, and theirs in turn:
-/// one `jobs(project_id, base_branch)`-indexed lookup per parent, never an
-/// enumeration of open branches. Finished jobs count too: their bookmarks can
-/// still anchor history, and the engine ignores names with no bookmark.
-/// Sorted and distinct, excluding `branch` itself.
 pub(super) async fn dependent_branches(
     db: &LocalDb,
     project_id: &str,
@@ -6669,7 +5704,6 @@ pub(super) async fn dependent_branches(
                     "reading the branches built on it ran out of time".into(),
                 ));
             }
-            // Never materialize more rows than could still fit under the cap.
             let remaining = DEPENDENT_COUNT_CAP.saturating_sub(seen.len()) + 1;
             let (project, parent_owned) = (project_id.to_string(), parent.clone());
             let children: Vec<String> = db
@@ -6717,11 +5751,6 @@ struct Owner {
     branchless: bool,
 }
 
-/// The live jobs on branch `?2` in project `?1`, owners first ([`OWNS_BRANCH`]:
-/// a task on its parent's branch never displaces the parent), then newest
-/// first: who a preparation that names no owner acts for. Its plan is pinned
-/// by `live_job_lookups_by_branch_seek_project_and_branch` (migration
-/// `0403_index_jobs_project_branch`).
 pub(super) fn live_owners_on_branch_sql() -> String {
     format!(
         "SELECT j.id, j.base_branch, 0 FROM jobs j {DELEGATOR_ON_BRANCH_JOIN}
@@ -6743,12 +5772,8 @@ async fn live_owners(
         let (project, branch, owner) = (project.clone(), branch_owned.clone(), owner.clone());
         Box::pin(async move {
             let mut rows = match &owner {
-                // A named owner may be branchless: it works directly on its
-                // recorded integration target.
                 Some(owner) => {
                     conn.query(
-                        // A whitespace-only branch is no branch, as the write
-                        // path's own resolution treats it.
                         "SELECT id, base_branch, TRIM(COALESCE(branch, '')) = '' FROM jobs
                           WHERE id = ?1 AND project_id = ?2
                             AND (branch = ?3 OR TRIM(COALESCE(branch, '')) = '')",
@@ -6784,7 +5809,6 @@ fn normalized(name: Option<String>) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// Read the relationship from the owner's declaration and the project default.
 pub(crate) async fn load_relationship(
     db: &LocalDb,
     home: &Path,
@@ -6831,8 +5855,6 @@ pub(crate) async fn load_relationship(
             reason: "the project records no default branch".to_string(),
         })?;
     if branchless {
-        // A branchless job's coordinate is its target itself: the exact head,
-        // never a replay of the target onto itself. Only its own target.
         let target = declared.clone().unwrap_or_else(|| project_default.clone());
         if target != branch {
             return Err(PreparationRefusal::Unmanaged {
@@ -6853,8 +5875,6 @@ pub(crate) async fn load_relationship(
         .clone()
         .or_else(|| declared.clone())
         .unwrap_or_else(|| project_default.clone());
-    // Ancestry and catch-up accept a read-only upstream base only for the job
-    // it was admitted for.
     crate::execution::contribution_branch::admit_upstream_base(
         db,
         Some(owner_job_id.as_str()),
@@ -6881,8 +5901,6 @@ pub(crate) async fn load_relationship(
     })
 }
 
-/// The intent row for one exact base coordinate, minted `completed` when
-/// absent so no legacy sweep ever claims or expands it.
 pub(super) async fn demand_intent(
     db: &LocalDb,
     project_id: &str,
@@ -7075,13 +6093,6 @@ fn capture_refusal(
     }
 }
 
-/// `diagnostic` with every path `carry` placed recorded as conflicting.
-///
-/// A carried attempt that still conflicts reports only the residual paths,
-/// because the carried ones merged. Recording only those would make the next
-/// request carry only the residue, so the paths this attempt carried would
-/// conflict again, and the session's list would oscillate between the two
-/// sets without ever landing.
 fn with_carried_paths(
     mut diagnostic: cairn_core_base::jj::ConflictDiagnostic,
     carry: &cairn_core_base::jj::ResolutionCarry,
@@ -7105,8 +6116,6 @@ fn with_carried_paths(
     diagnostic
 }
 
-/// The conflict refusal an open session answers with: what it lists as
-/// conflicting at `base_commit`, recorded on that session and left as it was.
 fn session_conflict(
     branch: &str,
     head: String,
@@ -7130,10 +6139,6 @@ fn session_conflict(
     })
 }
 
-/// Why an owner's commit was published with its base advance pending.
-/// The cost outcome a refusal records. `compute_exhausted` separates detached
-/// computation running out from a budgeted step outside it (the probe, an
-/// install that expired waiting) running out.
 fn refusal_outcome(
     refusal: &PreparationRefusal,
     compute_exhausted: bool,
@@ -7164,16 +6169,12 @@ fn deferral_reason(refusal: &PreparationRefusal) -> String {
     }
 }
 
-/// The batch a run-batch hold clause describes, without its release text
-/// ("which carries a commit_msg and may commit…; cancel it with …").
 fn hold_clause_batch(clause: &str) -> &str {
     clause
         .split_once(super::HOLD_CLAUSE_RELEASE)
         .map_or(clause, |(batch, _)| batch)
 }
 
-/// What a cooldown refusal says before any guidance: the head and base that
-/// timed out and the future time automatic preparation tries again.
 fn cooldown_clause(fingerprint: &str, retry_at: i64) -> String {
     format!(
         "automatic preparation of this unchanged head timed out at {fingerprint} and is cooling \
@@ -7182,7 +6183,6 @@ fn cooldown_clause(fingerprint: &str, retry_at: i64) -> String {
     )
 }
 
-/// A held check request's refusal without guidance addressed to anyone.
 fn held_detail(refusal: &PreparationRefusal) -> String {
     match refusal {
         PreparationRefusal::Cooldown {
@@ -7193,8 +6193,6 @@ fn held_detail(refusal: &PreparationRefusal) -> String {
     }
 }
 
-/// The owner's notice that a check request filed by someone else could not
-/// carry its branch.
 fn build_held_check_note(branch: &str, named: &str, refusal: &PreparationRefusal) -> String {
     format!(
         "[Check request without a verdict] {named} needed `{branch}` carried onto its current \
@@ -7225,14 +6223,10 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-// The key becomes a globally unique message id, so it names the recipient job:
-// each recipient hears each note once, not just the first.
 fn clean_delivery_key(project_id: &str, branch: &str, job_id: &str, base_commit: &str) -> String {
     format!("prepare:{project_id}:{branch}:{job_id}:clean:{base_commit}")
 }
 
-/// What a regenerable conflict's owner notice adds: the owner preparation the
-/// capture dispatches regenerates the paths, so there is nothing to merge by hand.
 const REGENERABLE_CONFLICT_DETAIL: &str = "All conflicting paths are declared regenerable. Cairn \
      has started your branch's preparation, which regenerates them; no manual merge of these \
      outputs is needed.";
@@ -7281,8 +6275,6 @@ fn build_preparation_conflict_note(
     )
 }
 
-/// The owner's wake for a replay whose heal the guard refused. Its content is
-/// resolved, so it never asks for content work.
 fn build_preparation_heal_refused_note(
     branch: &str,
     base_branch: &str,
@@ -7302,8 +6294,6 @@ fn build_preparation_heal_refused_note(
     )
 }
 
-/// The conflict as told to a task whose own commit met it on the branch it
-/// shares with `owners`: never a request to resolve what the owner resolves.
 fn build_preparation_conflict_sharer_note(
     branch: &str,
     base_branch: &str,
@@ -7326,7 +6316,6 @@ fn build_preparation_conflict_sharer_note(
 #[path = "preparation_tests.rs"]
 pub(super) mod tests;
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -7351,8 +6340,6 @@ pub mod testing {
 
     pub const MAIN_LINE: &str = "agent/main-line";
 
-    /// A real store, migrated database and orchestrator; shared with sibling
-    /// real-store test modules under `base_advance`.
     pub struct Harness {
         pub _home: TempDir,
         pub _repo: TempDir,
@@ -7401,9 +6388,6 @@ pub mod testing {
         let store = cairn_core_base::jj::project_store_dir(home.path(), repo.path());
         let main_ws = workspaces.path().join("main-line");
         let branch_ws = workspaces.path().join("branch");
-        // `main` holding shared.txt, the store over it, and a workspace each
-        // for the main line and the branch: the same for every test, so it is
-        // built once per run and copied (`VcsTemplate`).
         cairn_vcs::jj::testing::VcsTemplate::get(
             bin,
             "cairn_core::orchestrator::base_advance::preparation::testing::harness",
@@ -7502,8 +6486,6 @@ pub mod testing {
             std::fs::write(workspace.join(file), content).unwrap();
             let message = format!("edit {file}");
             if let Err(error) = cairn_core_base::jj::seal(&self.jj, workspace, &message, None) {
-                // An installed advance moved the bookmark past this workspace and
-                // seal refuses from behind its tip: commit on the tip instead.
                 let error = error.to_string();
                 assert!(error.contains("behind its branch tip"), "seal: {error}");
                 self.jj
@@ -7537,7 +6519,6 @@ pub mod testing {
                 .unwrap();
         }
 
-        /// Land `content` in `file` on main through the main line.
         pub fn advance_main(&self, file: &str, content: &str) -> String {
             let tip = self.commit(&self.main_ws, MAIN_LINE, file, content);
             self.set_bookmark("main", &tip);

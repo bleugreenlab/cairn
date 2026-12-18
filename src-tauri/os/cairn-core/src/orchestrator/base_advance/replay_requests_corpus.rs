@@ -1,10 +1,3 @@
-//! cairn/4987's acceptance corpus, end to end: the real request path against
-//! a real store and database. Sessions are recorded the way lazy advance
-//! records them, by the owner's commit demanding its base
-//! ([`owner_commit_conflicts`]); the agent commits a linear resolution, the
-//! base may advance again, and the replay must never land a tree missing what
-//! the newer base added.
-
 use super::*;
 use crate::orchestrator::conflict_session::{load_active_session, ConflictSession};
 use std::path::PathBuf;
@@ -26,16 +19,11 @@ struct Fixture {
     store: PathBuf,
 }
 
-/// A repository whose `main` declares the migration registry an ordered-set
-/// merge, so replays onto it read the same landing rules production does, with
-/// its store and a main-line workspace (plus the branch's workspace when
-/// `with_branch`), copied from this run's template.
 fn fixture(bin: &str, with_branch: bool) -> (Fixture, PathBuf, Option<PathBuf>) {
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     let workspaces = tempfile::tempdir().unwrap();
     let jj = cairn_core_base::jj::environment(bin, home.path());
-    // Where an orchestrator configured at `home` looks for this repo's store.
     let store = cairn_core_base::jj::project_store_dir(home.path(), repo.path());
     let main_ws = workspaces.path().join("main-line");
     let branch_ws = with_branch.then(|| workspaces.path().join("replay"));
@@ -92,8 +80,6 @@ fn fixture(bin: &str, with_branch: bool) -> (Fixture, PathBuf, Option<PathBuf>) 
     (fixture, main_ws, branch_ws)
 }
 
-/// The project checkout itself: the migration registry, its migrations, and
-/// the landing config, committed as `main`.
 fn build_repository(repo: &Path) {
     let registry = repo.join(MIGRATIONS);
     std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
@@ -165,16 +151,11 @@ struct Replay {
     branch_ws: PathBuf,
 }
 
-/// A store, a database holding one job on `BRANCH`, and an orchestrator
-/// pointed at both. `base_files` are committed to main before the branch is
-/// cut.
 async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> Replay {
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::SearchIndex;
 
-    // With no base files the branch is cut from the template's own `main`, so
-    // its workspace comes with the template; otherwise it is cut after them.
     let (fx, main_ws, branch_ws) = fixture(bin, base_files.is_empty());
     let branch_ws = branch_ws.unwrap_or_else(|| {
         let base = commit(&fx, &main_ws, MAIN_LINE, base_files, "base files");
@@ -222,8 +203,6 @@ async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> R
     }
 }
 
-/// Write `files` in a workspace, seal them, and return the bookmark's new
-/// commit.
 fn commit(
     fx: &Fixture,
     workspace: &Path,
@@ -231,8 +210,6 @@ fn commit(
     files: &[(&str, &str)],
     message: &str,
 ) -> String {
-    // A store-side operation since the last seal advanced the op log under
-    // this workspace.
     let _ = cairn_core_base::jj::update_stale(&fx.jj, workspace);
     let write = || {
         for (path, content) in files {
@@ -243,8 +220,6 @@ fn commit(
     };
     write();
     if let Err(error) = cairn_core_base::jj::seal(&fx.jj, workspace, message, None) {
-        // A landed replay moved the bookmark past this workspace: commit on
-        // the tip, as the agent's next write would.
         assert!(
             error.to_string().contains("behind its branch tip"),
             "seal: {error}"
@@ -262,9 +237,6 @@ fn branch_tip(r: &Replay) -> String {
     cairn_core_base::jj::bookmark_commit(&r.fx.jj, &r.fx.store, BRANCH).unwrap()
 }
 
-/// The owner's commit demanding its current base: under lazy advance, what
-/// records the session (or re-records it over a resolution made against an
-/// older base), in place of the retired automatic base advance.
 async fn owner_commit_conflicts(r: &Replay) {
     let refusal = prepare_branch(
         &r.orch,
@@ -297,9 +269,6 @@ fn carries(r: &Replay, commit: &str) -> bool {
     cairn_core_base::jj::branch_carries_commit(&r.fx.jj, &r.fx.store, BRANCH, commit)
 }
 
-/// Scenario 1's shared start: the branch appends X, D1 appends A at the same
-/// spot, the owner's commit records a session, and the agent commits the
-/// resolution A-then-X as an ordinary linear commit on the old fork.
 async fn same_spot_resolution(bin: &str, name: &str) -> (Replay, String, String) {
     let r = replay_harness(bin, name, &[(LIST, "head\n")]).await;
     commit(
@@ -348,12 +317,6 @@ macro_rules! jj_or_skip {
     };
 }
 
-/// Scenario 1a, the specimen path: the session recorded against D1 is still
-/// open when the request lands, and main is already at D2.
-///
-/// cairn/7095: the resolution of D1 lands on D1, and D2's same-spot append is
-/// a following round with its own session. The guarantee is unchanged: no
-/// tree missing D2's append ever lands.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_resolution_against_d1_is_not_restored_over_d2s_same_spot_append() {
@@ -389,7 +352,6 @@ async fn a_resolution_against_d1_is_not_restored_over_d2s_same_spot_append() {
     assert_eq!(session.ours.as_deref(), Some(landed.as_str()));
     assert_eq!(conflicting(&session), vec![LIST]);
 
-    // The agent resolves D2's append and the replay lands it.
     commit(
         &r.fx,
         &r.branch_ws,
@@ -406,14 +368,6 @@ async fn a_resolution_against_d1_is_not_restored_over_d2s_same_spot_append() {
     );
 }
 
-// ── cairn/6019: the ancestry heal ─────────────────────────────────────────────
-
-/// cairn/6019's specimen through the request: the branch changes a file main
-/// also changed, the session is recorded, and the agent integrates main's
-/// version by content in one commit (not a merge) and commits on. The
-/// take-committed-tip replay leaves both the branch's change and its
-/// integration conflict-flagged under a clean tip; the heal repairs them
-/// without undoing main's change, so the replay lands.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn take_committed_tip_lands_over_an_integrated_main_resolution() {
@@ -472,12 +426,6 @@ async fn take_committed_tip_lands_over_an_integrated_main_resolution() {
     );
 }
 
-/// cairn/6019: a resolved replay the ancestry heal guard refuses is its own
-/// condition end to end. The session records `heal_refused` with the refusal;
-/// the answer names the guard's finding, both trees and merge catch-up, and
-/// never a content conflict; the page reads the same finding. An identical
-/// request is refused before computing and leaves the session as it was, and
-/// a new commit is a different attempt.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_refused_heal_is_its_own_condition_and_an_identical_repeat_is_refused() {
@@ -533,8 +481,6 @@ async fn a_refused_heal_is_its_own_condition_and_an_identical_repeat_is_refused(
     assert_eq!(unchanged(&after), before, "the session is not re-recorded");
     assert_eq!(branch_tip(&r), resolved);
 
-    // A base advance is not a different attempt: the take-committed-tip
-    // replay still lands on the recorded base, so it meets the same refusal.
     let moved = commit(
         &r.fx,
         &r.main_ws,
@@ -552,7 +498,6 @@ async fn a_refused_heal_is_its_own_condition_and_an_identical_repeat_is_refused(
         "still not re-recorded"
     );
 
-    // A new commit is a different attempt, and with the guard lifted it lands.
     refuse_heal(&r.fx.store, false);
     commit(
         &r.fx,
@@ -569,8 +514,6 @@ async fn a_refused_heal_is_its_own_condition_and_an_identical_repeat_is_refused(
     );
     assert!(open_session(&r).await.is_none(), "{third}");
 }
-
-// ── cairn/7095: land on the recorded base, then the increment ──────────────────
 
 const OTHER: &str = "other.txt";
 const UNRELATED: &str = "unrelated.txt";
@@ -641,8 +584,6 @@ async fn count(r: &Replay, sql: &str) -> i64 {
         .unwrap()
 }
 
-/// Every intent is keyed by the relationship's base name, never by a commit
-/// standing in for it.
 async fn assert_no_commit_named_intents(r: &Replay) {
     assert_eq!(
         count(
@@ -662,9 +603,6 @@ async fn following_rounds(r: &Replay) -> i64 {
     .await
 }
 
-/// The branch changes `LIST` and `OTHER`; X appends at `LIST`'s same spot, so
-/// the owner's commit records a session at X naming only `LIST`, which the
-/// agent then resolves with an ordinary linear commit.
 async fn resolved_at_x(bin: &str, name: &str, merge: bool) -> (Replay, String, String) {
     resolved_at_x_with(bin, name, merge, "head\nA\nX\n").await
 }
@@ -699,7 +637,6 @@ async fn resolved_at_x_with(
         "X appends A",
     );
     set_main(&r.fx, &x);
-    // In merge mode the commit itself publishes with the catch-up pending.
     let _ = prepare_as(&r, PreparationPurpose::OwnerCommit).await;
     let session = open_session(&r).await.expect("X records a session");
     assert_eq!(session.destination_commit, x);
@@ -714,7 +651,6 @@ async fn resolved_at_x_with(
     (r, x, resolved)
 }
 
-/// Y edits `OTHER` where the branch did, so its round conflicts there alone.
 fn main_moves_to_y(r: &Replay) -> String {
     let y = commit(
         &r.fx,
@@ -744,9 +680,6 @@ async fn assert_y_round_open(r: &Replay, x: &str, y: &str) {
     );
 }
 
-/// A recovered request whose following round finds the budget spent: the
-/// recovery server still holds the branch's claim, so it serves the child
-/// itself, with no further trigger.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_deferred_round_of_a_recovered_request_is_served_by_its_own_server() {
@@ -772,14 +705,10 @@ async fn a_deferred_round_of_a_recovered_request_is_served_by_its_own_server() {
     assert_eq!(following_rounds(&r).await, 1);
 }
 
-/// A plain request is accepted at the session base it is prepared against,
-/// so its following round is its own row and the landing stays readable.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_plain_request_landing_the_session_base_keeps_its_own_row() {
     let bin = jj_or_skip!();
-    // Dropping the branch's own edit to LIST makes merge(tip, X) clean while
-    // the session at X is still open.
     let (r, x, _) = resolved_at_x_with(&bin, "plain-increment.db", true, "head\n").await;
     let y = main_moves_to_y(&r);
     request_branch_replay(&r.orch, &r.db, JOB, BRANCH, None, false, None)
@@ -804,9 +733,6 @@ async fn a_plain_request_landing_the_session_base_keeps_its_own_row() {
     );
 }
 
-/// A request accepted against X before this change, whose session an
-/// owner's commit then superseded by recording one against Y: recovery
-/// serves it against its own session, lands X, and opens Y's round.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_recovered_request_lands_its_own_session_after_an_old_style_supersession() {
@@ -826,8 +752,6 @@ async fn a_recovered_request_lands_its_own_session_after_an_old_style_supersessi
     )
     .await
     .unwrap();
-    // What the old owner-commit preparation did: judge the commit against Y,
-    // record a session there and supersede X's.
     let mut old_style = PreparationRequest::new(
         "proj-1",
         BRANCH,
@@ -921,7 +845,6 @@ async fn a_merge_when_main_did_not_move_is_one_round() {
     one_round_when_main_did_not_move(true, "one-round-merge.db").await;
 }
 
-/// A clean increment lands in the same request: X, then Y.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_clean_increment_lands_in_the_same_request() {
@@ -947,10 +870,6 @@ async fn a_clean_increment_lands_in_the_same_request() {
     );
 }
 
-/// M1: an owner's commit after main moved is judged against the open
-/// session's base instead of recording a session against the new main and
-/// superseding the one its resolution answers. A landing in the same state is
-/// refused naming that session and records nothing.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn an_owner_commit_after_main_moves_keeps_the_session_it_resolves() {
@@ -1003,10 +922,6 @@ async fn an_owner_commit_after_main_moves_keeps_the_session_it_resolves() {
     );
 }
 
-/// M2: main adds `F` between the fork and X; the session at X lists only
-/// `LIST`, and the owner's linear hand merge also brings in `F`. The carry
-/// must place the whole inventory of merging the tip with X, not only the
-/// list recorded at an earlier tip.
 async fn hand_merge_with_an_extra_path(
     name: &str,
     tip_f: &str,
@@ -1088,5 +1003,3 @@ async fn a_hand_merge_that_drops_the_bases_file_is_refused_by_name_and_keeps_eve
     );
     assert_no_commit_named_intents(&r).await;
 }
-
-// ── cairn/5473: a branch's deletion of a file the base edited ──────────────

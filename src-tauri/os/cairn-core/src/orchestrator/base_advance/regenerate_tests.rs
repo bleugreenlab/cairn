@@ -1,8 +1,3 @@
-//! Declared regenerable paths (cairn/7110) on a real store: the replay takes
-//! the branch's side and marks it, the hold, and how a regeneration settles.
-//! The batch itself is a fake runner installed for the store; it seals the way
-//! a branch commit does, so what the branch ends with is real.
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,26 +18,17 @@ const SETTLE: Duration = Duration::from_secs(60);
 const CONFIG: &str = "landing:\n  regenerate:\n  - paths: ['*.gen']\n    regenerate: derive\n    \
                       check: derive --check\n    timeout: 30\n";
 
-/// What the fake batch does on one dispatch.
 enum Plan {
-    /// Both commands pass and the regeneration writes `out.gen`.
     Pass(&'static str),
-    /// The regenerate command exits with this code.
     Fail(i32),
-    /// Before the result lands, the branch moves: by an owner commit to
-    /// `out.gen` when given, else to an unrelated path.
     Supersede(Option<&'static str>),
-    /// Both commands pass, and the result cannot land: the branch could not
-    /// be prepared for its publication.
     Held,
-    /// Both commands pass and change nothing: the outputs were fresh.
     Fresh,
 }
 
 struct Fake {
     plans: Mutex<VecDeque<Plan>>,
     runs: AtomicUsize,
-    /// Each run takes one permit first, so a test decides when it starts.
     gate: Option<Arc<tokio::sync::Semaphore>>,
     jj: cairn_core_base::jj::JjEnv,
     ws: PathBuf,
@@ -63,7 +49,6 @@ impl Fake {
             ws: h.branch_ws.clone(),
             store: h.store.clone(),
         });
-        // These fixtures prove settlement, not the production replay deadline.
         super::preparation::tests::unbound_compute(&h.store);
         regenerate::install_test_runner(&h.store, fake.clone());
         fake
@@ -151,7 +136,6 @@ impl RegenerationRunner for Fake {
 }
 
 struct FakeDelta {
-    /// The row's stale path, which a passing regeneration rewrites.
     path: String,
     jj: cairn_core_base::jj::JjEnv,
     ws: PathBuf,
@@ -159,11 +143,9 @@ struct FakeDelta {
     head: String,
     content: Option<&'static str>,
     superseding: Option<Option<&'static str>>,
-    /// The seal is refused as a run batch holding the branch refuses it.
     refused: bool,
 }
 
-/// Commit `content` to `file` in the branch workspace, on the branch's tip.
 fn seal_file(
     jj: &cairn_core_base::jj::JjEnv,
     ws: &std::path::Path,
@@ -245,9 +227,6 @@ fn show(h: &Harness, commit: &str, path: &str) -> String {
     git(&h.repo, &["show", &format!("{commit}:{path}")])
 }
 
-/// Main declares `*.gen` regenerable and regenerates `out.gen` from `src-a`;
-/// the branch regenerates it from `src-b`. With `shared`, both also change
-/// `shared.txt`, a conflict no rule covers.
 fn diverge(h: &Harness, shared: bool) {
     std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
     h.advance_main(".cairn/config.yaml", CONFIG);
@@ -263,8 +242,6 @@ fn diverge(h: &Harness, shared: bool) {
     }
 }
 
-/// The branch's newest regeneration once it settled; an ungated fake may
-/// settle it before the wait begins.
 async fn settled(h: &Harness) -> regenerate::Regeneration {
     if let Some(row) = regenerate::wait_for_settle(&h.db, PROJECT, BRANCH, Some(SETTLE))
         .await
@@ -295,7 +272,6 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
     assert_eq!(show(&h, &prepared.head_after, "out.gen"), "derived from b");
     assert_eq!(show(&h, &prepared.head_after, "src-a.txt"), "a");
     assert_eq!(show(&h, &prepared.head_after, "src-b.txt"), "b");
-    // The replay returned with the batch not yet started: it never waits.
     assert_eq!(fake.runs(), 0);
     let row = regenerate::holding(&h.db, PROJECT, BRANCH)
         .await
@@ -310,7 +286,6 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
     );
     assert_eq!(row.installed_head, prepared.head_after);
 
-    // Every writer is held meanwhile, and told why.
     let merge = h.prepare(PreparationPurpose::OwnerMerge).await.unwrap_err();
     assert!(
         matches!(&merge, PreparationRefusal::Busy(BusyReason::Regenerating(hold))
@@ -325,12 +300,9 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
     let head = h.tip(BRANCH);
     assert_eq!(row.commit.as_deref(), Some(head.as_str()));
     assert_eq!(show(&h, &head, "out.gen"), "derived from a and b");
-    // Settled, the hold is gone.
     h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
 }
 
-/// The `landing:` section of the repository's own `.cairn/config.yaml`: from
-/// its key to the next top-level key.
 fn repository_landing_section() -> String {
     let config = include_str!("../../../../../../.cairn/config.yaml");
     let mut lines = config.lines().skip_while(|line| *line != "landing:");
@@ -348,10 +320,6 @@ fn repository_landing_section() -> String {
     section
 }
 
-/// The repository's own rule: when a branch and main both move a lockfile,
-/// the third-party inventory's fingerprint is the replay's only conflict. It
-/// lands the branch's bytes and one batch regenerates them, under the
-/// third-party-notices lane, instead of stopping for the owner.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn the_repositorys_third_party_outputs_regenerate_instead_of_conflicting() {
@@ -477,10 +445,8 @@ async fn a_failed_regeneration_releases_the_hold_and_leaves_the_named_fact() {
         .collect();
     assert_eq!(notices.len(), 1, "the owner is told once: {notices:?}");
     assert!(notices[0].contains(line) && notices[0].contains("wasm32"));
-    // The marker never refuses a merge.
     h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
 
-    // The owner runs it again from the rebase page.
     regenerate::redispatch(&h.orch, h.db.clone(), PROJECT, &h.store, BRANCH)
         .await
         .unwrap();
@@ -492,10 +458,6 @@ async fn a_failed_regeneration_releases_the_hold_and_leaves_the_named_fact() {
         .await
         .is_empty());
 
-    // A result that cannot land because the owner's own run batch holds the
-    // branch is no failure. The row steps aside, which releases its hold so
-    // that batch can commit, and once the batch settles it runs again at the
-    // head the batch left, proving outputs the batch made fresh.
     use crate::orchestrator::base_advance::preparation::tests::{JOB, RUN};
     h.db.execute_script(format!(
         "INSERT INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
@@ -627,7 +589,6 @@ async fn a_capture_never_takes_a_side_and_asks_for_the_owner_replay() {
         "the capture's regenerable conflict opened the owner's episode"
     );
 
-    // The owner preparation it asked for installs and regenerates.
     let row = tokio::time::timeout(SETTLE, async {
         loop {
             match regenerate::latest(&h.db, PROJECT, BRANCH).await.unwrap() {
@@ -755,8 +716,6 @@ async fn every_rule_of_one_install_regenerates_one_after_another() {
     );
 }
 
-/// A rule the restart tests record rows for directly, as a dead process left
-/// them.
 fn orphan_rule() -> crate::config::project_settings::LandingRegenerateRule {
     crate::config::project_settings::LandingRegenerateRule {
         paths: vec!["*.gen".into()],
@@ -791,7 +750,6 @@ async fn orphan(h: &Harness, installed_head: &str) -> i64 {
     )
     .await
     .unwrap();
-    // The process that recorded it is gone.
     regenerate::forget_live_rows();
     ids[0]
 }
@@ -818,7 +776,6 @@ async fn a_restart_retires_a_row_whose_install_never_happened() {
         0,
         "nothing ran for an install that never happened"
     );
-    // The branch is free again, and the owner may regenerate on demand.
     h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
 }
 

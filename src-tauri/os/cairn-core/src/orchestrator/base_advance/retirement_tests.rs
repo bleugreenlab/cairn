@@ -1,6 +1,3 @@
-//! Retirement of the old runtime's queue against a real store: what it
-//! records, what it never touches, and how the next exact demand recovers.
-
 use super::*;
 
 fn item(status: &str, outcome: Option<&str>, observed: Option<&str>) -> LegacyItem {

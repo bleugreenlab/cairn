@@ -1,9 +1,3 @@
-//! Branch write admission against the acceptance journal: the permit a writer
-//! that names its branch mints under the store guard, and the bracket around a
-//! store-wide mutation, against a real store and real journal rows. The source
-//! contract that keeps every production store-wide mutation inside one or the
-//! other is a source audit (`src-tauri/source-audits`, `store_admission`).
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,8 +10,6 @@ use cairn_core_base::storage::RowExt;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-/// Record an install of `BRANCH` from `head_before` to `head_after` the way the
-/// journal does, in `status`.
 async fn owe(h: &Harness, status: &str, head_before: &str, head_after: &str) -> String {
     let id = format!("acceptance-{}", uuid::Uuid::new_v4());
     let key = journal_store_key(&h.store).unwrap();
@@ -60,8 +52,6 @@ async fn status(h: &Harness, id: &str) -> String {
     .unwrap()
 }
 
-/// A writer of `branch` as production admits one: reserve, take the store
-/// lock, mint the permit.
 async fn admit(
     orch: &Orchestrator,
     h: &Harness,
@@ -107,7 +97,6 @@ async fn an_unknown_acceptance_refuses_the_writer_even_at_its_installed_head() {
     assert_eq!(status(&h, &id).await, "unknown");
     assert_eq!(h.tip(BRANCH), tip, "the refused writer moved nothing");
 
-    // The gate is per branch: another branch's writer is admitted.
     admit(&h.orch, &h, MAIN_LINE)
         .await
         .expect("one branch's debt never blocks another branch");
@@ -189,9 +178,6 @@ async fn an_in_flight_run_batch_refuses_every_writer_but_its_own_exact_sealed_pu
         "an ordinary writer is held by the batch: {ordinary:?}"
     );
 
-    // Landing alone consumes committed store state while this issue's cells
-    // run. A different issue is not an exemption, and ordinary writers remain
-    // held even after a landing permit has been minted under this guard.
     for (issue, admitted) in [("issue-1", true), ("another-issue", false)] {
         let result = guard
             .branch_write_permit(
@@ -212,8 +198,6 @@ async fn an_in_flight_run_batch_refuses_every_writer_but_its_own_exact_sealed_pu
         Err(BranchAdmissionRefusal::InFlightBatch { .. })
     ));
 
-    // Only the exact job and request, sealed for this project, store and
-    // branch, are exempt; the same store under a dotted spelling is the same.
     for (admitted, capability, why) in [
         (
             true,
@@ -271,7 +255,6 @@ async fn an_in_flight_run_batch_refuses_every_writer_but_its_own_exact_sealed_pu
         }
     }
 
-    // A store deleted after minting matches nothing, even spelled as minted.
     let gone = tempfile::tempdir().unwrap();
     let gone_path = gone.path().to_path_buf();
     let stale = sealed(JOB, "req-own", "proj-1", &gone_path, BRANCH);
@@ -284,8 +267,6 @@ async fn an_in_flight_run_batch_refuses_every_writer_but_its_own_exact_sealed_pu
     drop(guard);
     drop(reservation);
 
-    // The same durable wait without commit authority must admit a sibling
-    // writer and must not make preparation Busy.
     h.db.execute(
         "UPDATE agent_waits SET condition_json='{\"kind\":\"run_batch\",\"request_id\":\"req-own\",\"commits\":false}' WHERE id='wait-batch'",
         (),
@@ -298,7 +279,6 @@ async fn an_in_flight_run_batch_refuses_every_writer_but_its_own_exact_sealed_pu
         .unwrap_or_else(|refusal| panic!("a commitless wait cannot hold preparation: {refusal}"));
 }
 
-/// A committing run batch of the harness job, in flight on `BRANCH`.
 fn committing_batch_sql(request: &str) -> String {
     use crate::orchestrator::base_advance::preparation::tests::{JOB, RUN};
     format!(
@@ -346,8 +326,6 @@ async fn a_file_write_is_admitted_beside_a_running_batch_but_not_a_regeneration(
         .map(|_| ())
         .expect("a file write lands beside a running committing batch");
 
-    // A regeneration still holds the branch against a file write: its install
-    // took stale outputs the write would build on.
     let store = h.store.to_string_lossy().replace('\'', "''");
     h.db.execute_script(format!(
         "INSERT INTO branch_regenerations
@@ -417,7 +395,6 @@ async fn an_owners_file_commit_defers_the_advance_beside_a_running_batch() {
     );
     assert_eq!(h.tip(BRANCH), own, "nothing was carried under the batch");
 
-    // Once the batch settles, the next commit carries the branch normally.
     h.db.execute("DELETE FROM agent_waits WHERE id = 'wait-batch'", ())
         .await
         .unwrap();

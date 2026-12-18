@@ -1,68 +1,3 @@
-//! Retirement of the legacy base-scoped reconcile queue, and the upkeep loop
-//! that replaced its sweep.
-//!
-//! Before base advance became lazy, a base movement minted a
-//! `jj_reconcile_intents` row for its `(base, commit)` coordinate and a durable
-//! sweep replayed every live branch cut from that base onto it, one
-//! `jj_reconcile_items` row per branch. Nothing mints such work any more: a
-//! branch is carried onto its base only at a demand boundary
-//! ([`super::preparation`]), whose outcome rows are created `completed`. What
-//! the old runtime left queued or in flight is settled here, without replaying
-//! it.
-//!
-//! # Which rows are legacy
-//!
-//! The set of intents still `pending` or `running` is captured by id the first
-//! time the upkeep loop reads a database: at startup for the local database,
-//! and when a team database is first seen. Only captured ids are retired. The
-//! capture is by id rather than by timestamp, so a row the old process wrote in
-//! the same second as this one started, or stamped from a skewed clock, is
-//! still legacy. It is exact under a single-orchestrator stop, upgrade, start,
-//! which is the supported upgrade: no old worker holds a lease once its
-//! process has stopped. Running an old and a new orchestrator against one
-//! database is not supported; the old one would keep sweeping.
-//!
-//! # What a retired intent leaves behind
-//!
-//! The intent becomes `superseded`. It is never expanded into the branches it
-//! would have replayed, and no note or wake is sent for it. Its own item rows
-//! are inspected, never the live job set:
-//!
-//! - An item the old worker installed (`graph_moved`, outcome `rebased_clean`
-//!   or `silent`) but had not finished delivering is an accepted publication
-//!   whose Git export may not have completed. When the branch's literal head
-//!   is still that install, the item is recorded `export_pending` at it, so
-//!   the next preparation of exactly that branch re-verifies the export. When
-//!   the head has moved on, the later operation owns its own export and the
-//!   item is recorded `export_superseded`. The accepted install is kept,
-//!   neither replayed nor rolled back. A closed session or a replay request
-//!   on the row is history (the install itself served the request) and does
-//!   not stop the recovery.
-//! - An unfinished item (`pending`/`running`) whose literal head differs from
-//!   what the old worker observed may have been installed without being
-//!   recorded, and is recorded `export_pending` at the literal head for the
-//!   same exact-branch recovery. One whose head is unchanged installed
-//!   nothing and stays as history.
-//! - An item with an open conflict session, or an unfinished item carrying an
-//!   owner's replay request, is left verbatim. The session keeps resolving
-//!   through `cairn:~/rebase`, and the request is recovered by its exact branch
-//!   through the replay-request path, never from here.
-//! - A held-descendant intent (`trigger_sources_json` naming
-//!   `held_descendant`: the eager design's record of a conflicted parent's
-//!   descendant) is superseded like any other, and each branch it held is
-//!   named with its parent and session in the log and the `retired:`
-//!   diagnostic. The hold itself is not lost: the preparer derives it from the
-//!   parent's own open session at the branch's next demand
-//!   ([`super::preparation::held_by_parent_conflict`]).
-//!
-//! A rewritten item changes only its outcome, status and (for an unfinished
-//! item) observed tip; what it held before is prepended to `last_diagnostic`,
-//! and session and request columns are never written. Literal heads are read
-//! in-process under the store writer lock, after reserving exactly the
-//! inspected bookmarks. The read never settles concurrent operation heads or
-//! repairs a name: a store it cannot read literally defers the intent to the
-//! next pass.
-
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,26 +9,19 @@ use super::preparation::{OUTCOME_EXPORT_PENDING, OUTCOME_EXPORT_SUPERSEDED};
 use crate::orchestrator::{Orchestrator, StoreLockClass};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// How often the upkeep loop runs.
 pub(crate) const UPKEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-/// How long a retirement waits for the inspected bookmarks' reservations, and
-/// then for the store writer lock. A busy store defers one intent to the next
-/// pass rather than holding up the intents behind it.
 const RESERVATION_WAIT: Duration = Duration::from_secs(10);
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
-/// The prefix of a retired intent's `last_diagnostic`.
 pub(crate) const RETIRED: &str = "retired:";
 
-/// The legacy intent ids captured per database, keyed by the database handle.
 #[derive(Default)]
 pub(crate) struct LegacyQueue {
     captured: tokio::sync::Mutex<HashMap<usize, HashSet<String>>>,
 }
 
 impl LegacyQueue {
-    /// The legacy ids of `db` still to retire, capturing them on first sight.
     async fn remaining(&self, db: &Arc<LocalDb>) -> Result<HashSet<String>, String> {
         let key = Arc::as_ptr(db) as usize;
         let mut captured = self.captured.lock().await;
@@ -125,19 +53,9 @@ impl LegacyQueue {
     }
 }
 
-/// One upkeep pass over every database: attempt the recovery fences whose
-/// repair backoff has elapsed, retire what the previous process queued, then
-/// retry marker materializations still pending. Nothing here replays a branch
-/// or wakes anyone; the one thing it sends is a fence's outcome notice to its
-/// owning issue (and, for a store fence, the fleet threads). Returns whether
-/// every open database's captured queue is now fully retired, which is when
-/// the explicit replay requests the previous process accepted may be served.
 pub(crate) async fn upkeep_pass(orch: &Orchestrator, queue: &LegacyQueue) -> bool {
     let mut complete = true;
     for db in orch.db.all_dbs().await {
-        // First, so a due repair runs on its persisted backoff from startup and
-        // every pass, with no operator in the loop. It reads and changes only
-        // fenced records, and delivers their pending notices.
         crate::orchestrator::branch_recovery::run_due_recoveries(orch, &db).await;
         match queue.remaining(&db).await {
             Ok(ids) if !ids.is_empty() => {
@@ -162,12 +80,9 @@ pub(crate) async fn upkeep_pass(orch: &Orchestrator, queue: &LegacyQueue) -> boo
 pub(crate) struct RetirementReport {
     pub(crate) retired: usize,
     pub(crate) export_recovery: usize,
-    /// Intents left for the next pass because their store was busy or a head
-    /// could not be read literally.
     pub(crate) deferred: usize,
 }
 
-/// The ids of every intent `pending` or `running` now.
 pub(crate) async fn capture_legacy_intents(db: &LocalDb) -> Result<HashSet<String>, String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -188,9 +103,6 @@ pub(crate) async fn capture_legacy_intents(db: &LocalDb) -> Result<HashSet<Strin
     .map_err(|error| error.to_string())
 }
 
-/// Retire every captured intent still `pending` or `running`. Returns the
-/// report and the ids that need no further pass (retired, or settled by
-/// someone else).
 pub(crate) async fn retire_legacy_reconcile_intents(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -259,8 +171,6 @@ struct LegacyIntent {
 }
 
 impl LegacyIntent {
-    /// One line per branch a held-descendant intent held, naming the branch,
-    /// its parent and its session, so none is superseded silently.
     fn held_descendants(&self, items: &[LegacyItem]) -> Vec<String> {
         if !self.held_descendant {
             return Vec::new();
@@ -324,12 +234,10 @@ impl LegacyItem {
 struct Settlement {
     outcome: &'static str,
     observed_tip: String,
-    /// `None` keeps the item's status.
     status: Option<&'static str>,
     note: String,
 }
 
-/// What one inspected item records, given its branch's literal head.
 fn settle(item: &LegacyItem, head: Option<&str>) -> Option<Settlement> {
     let head = head?;
     let observed = item.observed_tip.as_deref();
@@ -436,8 +344,6 @@ async fn load_items(db: &LocalDb, intent_id: &str) -> Result<Vec<LegacyItem>, St
     .map_err(|error| format!("read items: {error}"))
 }
 
-/// The literal head of `branch`, read in-process without settling operation
-/// heads or repairing the name. `None` when the bookmark is absent.
 async fn literal_head(store: &std::path::Path, branch: &str) -> Result<Option<String>, String> {
     match cairn_vcs::resolve_coordinate(store, branch).await {
         Ok(head) => Ok(Some(head)),
@@ -446,8 +352,6 @@ async fn literal_head(store: &std::path::Path, branch: &str) -> Result<Option<St
     }
 }
 
-/// Retire one intent. `Ok(Some(n))` is retired with `n` exports left for
-/// recovery; `Ok(None)` means another writer settled it first.
 async fn retire_intent(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -482,7 +386,6 @@ async fn retire_intent(
             format!("the store writer lock stayed busy for {LOCK_WAIT:?}")
         })?;
 
-    // A store that no longer exists has no head to export.
     let mut heads = HashMap::new();
     if store.exists() {
         let _phase = guard.phase("read literal heads");
@@ -517,11 +420,9 @@ async fn retire_intent(
     }
     let intent_id = intent.id.clone();
     let now = chrono::Utc::now().timestamp();
-    // Recorded under the guard so no writer moves an inspected head between
-    // the read and the record.
+    // WHY: No writer may move an inspected head between the literal read and the record.
     let retired = db
         .write(move |conn| {
-            // Each retry owns its inputs: the future outlives this call.
             let (intent_id, diagnostic, settlements) =
                 (intent_id.clone(), diagnostic.clone(), settlements.clone());
             Box::pin(async move {

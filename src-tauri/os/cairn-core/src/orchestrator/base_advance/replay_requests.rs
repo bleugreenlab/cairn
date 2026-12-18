@@ -1,52 +1,3 @@
-//! The owner-requested replay: `write cairn:~/rebase {action:"replay"}`.
-//!
-//! An explicit replay is one branch-addressed preparation
-//! ([`super::preparation::prepare_branch`]) performed inside the request, under
-//! one cumulative explicit budget. Nothing is queued, no worker is woken, and no
-//! other branch is enumerated: the request names one branch and its answer is
-//! that branch's terminal outcome. A restart mid-request leaves either the
-//! compare-and-swap install or nothing; the requester sees the error and asks
-//! again, so no request accepted by this path can be stranded.
-//!
-//! # Authority
-//!
-//! The request carries the same authority it always has, re-derived at the
-//! exact coordinate each attempt prepares:
-//!
-//! - A fingerprint pins the open session the request was composed against.
-//! - `take-committed-tip` is accepted only on the exhaustive proof that the
-//!   committed tip keeps every incoming hunk, or on the requester's stated
-//!   reason, and deletions that reason attests are recorded only once the
-//!   request is accepted.
-//! - The resolution carry is planned for exactly the head that proof judged and
-//!   laid onto the session's recorded base X, in both catch-up modes, however
-//!   far the live base has moved since: a resolution of X lands on X. The
-//!   preparer captures X exactly and refuses a capture at any other head; the
-//!   request then re-assesses and re-plans at the new head, a bounded number of
-//!   times. Paths the carry refuses are left to the merge, so the replay
-//!   conflicts and the session at X is re-recorded. A conflict at X on a path
-//!   the session did not list re-records the session with it and re-plans, so
-//!   the carry ends up placing the whole inventory of merging the committed tip
-//!   with X.
-//! - Once X lands, the live base's commits since X are a following round: a
-//!   plain request onto the live base, queued as this request's child and
-//!   served within what is left of its budget (or by the recovery server). A
-//!   conflict there opens its own session, naming only what those commits
-//!   conflict on. A request is never retargeted onto a newer base and judged
-//!   there.
-//!
-//! # Budget
-//!
-//! [`EXPLICIT_REPLAY_BUDGET`] is one deadline shared by the proof, the carry
-//! plan and the detached rebase/export/heal, not a fresh allowance per step. A
-//! step is not started with less than [`EXPLICIT_STEP_MINIMUM`] left; the answer
-//! names the step and what it had. An explicit timeout never records the
-//! automatic cooldown, and an automatic cooldown never blocks an explicit
-//! request (both enforced by the preparer on `explicit_replay`). An explicit
-//! compute exhaustion does record a blocker that refuses only an identical
-//! repeat ([`super::replay_cost`]); the answer and the rebase page say so in
-//! the same words.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,47 +15,18 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// One cumulative allowance for an owner-requested replay: proof, resolution
-/// carry, rebase, export and ancestry heal together. cairn/6197 measured the
-/// affected resolved replays end to end at 14.9 s and 12.5 s including the
-/// heal; 60 s is four times the larger. Automatic preparation keeps the
-/// background bound.
 pub(crate) const EXPLICIT_REPLAY_BUDGET: Duration = Duration::from_secs(60);
 
-/// A step is not started with less than this left: each spawns several jj
-/// subprocesses, and starting one only to have it killed reports a timeout
-/// that names the wrong step.
 pub(crate) const EXPLICIT_STEP_MINIMUM: Duration = Duration::from_secs(1);
 
-/// How many times the request re-assesses and re-plans after the branch or
-/// its base moves under it before reporting the race instead of chasing it.
 const REPLAY_ATTEMPTS: u32 = 3;
 
-/// The close kind of a request refused as an identical repeat of an explicit
-/// compute timeout; the rebase page reads it back.
 pub const REPEAT_REFUSED: &str = "repeat_refused";
 
-/// The failure kind of a request whose replay the ancestry heal's guard
-/// refused; the rebase page reads it back from the served verdict.
 pub const HEAL_REFUSED: &str = "ancestry_heal_refused";
 
-/// The close kind of a request refused as an identical repeat of one the
-/// ancestry heal's guard already refused.
 pub const HEAL_REPEAT_REFUSED: &str = "heal_repeat_refused";
 
-/// The sanctioned store-side replay of one branch onto its current base.
-///
-/// The only surface that can move a branch's ancestry: an agent's slot is a
-/// plain worktree whose refs are exports of the runner's store. It is needed
-/// after every content conflict, because resolving the files with ordinary
-/// writes fixes content, not the ancestry the rolled-back rebase left behind.
-///
-/// An open conflict session is not a precondition. Without one the branch is
-/// replayed onto the base its job declares, and a conflict opens the session
-/// on the way through, which is how a branch nothing ever advanced gets one.
-///
-/// `Err` is a refusal before anything was attempted. `Ok` is the outcome of an
-/// attempted replay, landed or not, written for the requester.
 pub async fn request_branch_replay(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -140,29 +62,20 @@ struct ExplicitReplay<'a> {
     drop_incoming_reason: Option<&'a str>,
     budget: Duration,
     step_minimum: Duration,
-    /// An accepted request recovered from its durable marker. Its tip was
-    /// checked against the branch before this attempt, and it is never
-    /// re-proven at another tip: a move closes it as superseded.
     recovered: Option<PendingReplayRequest>,
-    /// For the following round of a request that landed a session's base:
-    /// that base, which the branch now carries.
     increment_from: Option<&'a str>,
 }
 
-/// How an attempt settles the request's durable marker.
 enum Settle {
-    /// A verdict was reached on `base_branch` at `base_commit`. `record` is
-    /// the verdict to persist there, when preparation did not already persist
-    /// one (it does for a conflict).
     Served {
         base_branch: String,
         base_commit: String,
         record: Option<Verdict>,
     },
-    /// A run batch holds the branch; the batch's release serves it.
     Held,
-    /// Nothing was attempted to a verdict; the requester is told to ask again.
-    Closed { kind: &'static str },
+    Closed {
+        kind: &'static str,
+    },
 }
 
 struct Verdict {
@@ -171,7 +84,6 @@ struct Verdict {
     tip: Option<String>,
 }
 
-/// The one explicit deadline every step draws on.
 struct Budget {
     deadline: Instant,
     total: Duration,
@@ -241,8 +153,6 @@ impl Budget {
     }
 
     fn start_attempt(&self) {
-        // Work on a discarded coordinate cannot prove that repeating the final
-        // head and base would exhaust the budget.
         for step in self.steps.lock().unwrap().iter_mut() {
             step.deterministic = Duration::ZERO;
         }
@@ -299,7 +209,6 @@ impl Budget {
         }
     }
 
-    /// What `step` may spend, or the answer that it was not started.
     fn admit(&self, branch: &str, step: &str) -> Result<Duration, String> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         #[cfg(test)]
@@ -337,8 +246,6 @@ async fn replay(
     }
 }
 
-/// Read only the exact request accepted by this call, never the branch's latest
-/// request: another caller may already have replaced it.
 async fn replay_receipt(db: &LocalDb, request: &PendingReplayRequest) -> String {
     let (intent, bookmark, id) = (
         request.intent_id.clone(),
@@ -416,8 +323,6 @@ async fn replay_attempt(
     receipt: &mut Option<PendingReplayRequest>,
 ) -> Result<String, String> {
     let branch = ask.branch;
-    // A recovered request refused before its attempt is closed with the
-    // reason, so recovery does not find it again at every start.
     let refuse = |text: String| async move {
         if let Some(recovered) = ask.recovered.as_ref() {
             if let Err(error) = conflict_session::close_replay_request(
@@ -455,8 +360,6 @@ async fn replay_attempt(
         Ok(project) => project,
         Err(error) => return Err(refuse(error).await),
     };
-    // A team project's synced path names another machine's checkout; the
-    // replay runs in this machine's clone or not at all.
     project.repo_path = match cairn_core_base::projects::crud::resolve_local_repo_path_and_key(
         &orch.db,
         &project.id,
@@ -478,8 +381,6 @@ async fn replay_attempt(
     let merge_mode = crate::orchestrator::catch_up::mode_for(db, &project.id, &store, branch)
         .await?
         .is_some();
-    // The deadline starts before any wait: base resolution's lock wait, the
-    // preparer's reservation and lock waits, and every compute phase draw on it.
     let budget = Budget::start(ask.budget, ask.step_minimum);
     let base_resolution_started = Instant::now();
     let preamble = match repoint_superseded_base(
@@ -506,13 +407,7 @@ async fn replay_attempt(
     let with_preamble = |text: String| format!("{preamble}{text}");
     let mut caveats: Vec<String> = Vec::new();
     let mut last_move = String::new();
-    // The durable record of this accepted request: queued once the request is
-    // accepted, consumed only by a verdict or an honest close.
     let mut marker = ask.recovered.clone();
-    // Only a run-batch hold leaves a request unserved: that batch's release
-    // serves it. Every other attempt that could not run closes it with the
-    // answer, live or recovered, so nothing waits quietly for a trigger that
-    // will not come.
     let (store_ref, project_ref) = (&store, &project.id);
     let budget_ref = &budget;
     let recovered = ask.recovered.is_some();
@@ -541,8 +436,6 @@ async fn replay_attempt(
             if let Some(marker) = marker {
                 let closed = matches!(how, Settle::Closed { .. });
                 settle_marker(db, &project_id, &store, &marker, how, &answer).await;
-                // A following round answered inline is part of its parent's
-                // answer; only a deferred one tells the owner separately.
                 if closed && recovered && ask.increment_from.is_none() {
                     note_owner_closed(orch, db, ask.job_id, &marker, &answer);
                 }
@@ -631,9 +524,6 @@ async fn replay_attempt(
                     literal_coordinates(db, &orch.config_dir, &project.id, &store, ask)
                         .await
                         .map_err(with_preamble)?;
-                // Accepted at the base the preparer will judge it against: an
-                // open session's base still ahead of the branch, else the
-                // live base. Its following round is then its own row.
                 let base = session_base_ahead(&store, session.as_ref(), &base_branch, &live, &head)
                     .await
                     .unwrap_or(live);
@@ -680,8 +570,6 @@ async fn replay_attempt(
             take_committed_tip: ask.take_committed_tip,
             drop_incoming: ask.drop_incoming_reason.is_some(),
         });
-        // A recovered request is for exactly the tip it was accepted at,
-        // checked under the snapshot guard.
         request.expected_head = ask
             .recovered
             .as_ref()
@@ -725,8 +613,6 @@ async fn replay_attempt(
                     }),
                 };
                 if prepared.advanced && prepared.pinned_base {
-                    // Settled first, so the following round is the branch's
-                    // newest request and its parent is already served.
                     let parent = marker.clone();
                     let mut out = preamble.clone();
                     out.push_str(&answer);
@@ -749,7 +635,6 @@ async fn replay_attempt(
                 }
                 (answer, how)
             }
-            // A recovered request is never re-proven at another tip.
             Err(PreparationRefusal::Moved { what }) if ask.recovered.is_some() => {
                 let answer = with_preamble(format!(
                     "`{branch}` moved since this replay request was accepted ({what}), so nothing \
@@ -757,17 +642,11 @@ async fn replay_attempt(
                 ));
                 return Ok(settle(marker, Settle::Closed { kind: "superseded" }, answer).await);
             }
-            // The carry was proven for a head or base that no longer holds:
-            // re-derive the proof and the plan at the new coordinate.
             Err(PreparationRefusal::Moved { what }) if ask.take_committed_tip => {
                 log::info!("explicit replay of `{branch}` (attempt {attempt}) re-plans: {what}");
                 last_move = what;
                 continue;
             }
-            // The landing at the session's base conflicted on a path the plan
-            // did not place: the session now lists it, so prove and plan again
-            // over the whole inventory rather than answering with a gap the
-            // owner's tip may already have resolved.
             Err(PreparationRefusal::Conflict(conflict))
                 if attempt < REPLAY_ATTEMPTS
                     && placed.as_ref().is_some_and(|placed| {
@@ -793,8 +672,6 @@ async fn replay_attempt(
                     PreparationRefusal::RepeatHealRefused(_) => Settle::Closed {
                         kind: HEAL_REPEAT_REFUSED,
                     },
-                    // The session holds the condition; the request's own row
-                    // freezes the verdict the page shows for it.
                     PreparationRefusal::HealRefused { conflict, .. } => Settle::Served {
                         base_branch: conflict.base_branch.clone(),
                         base_commit: conflict.base_commit.clone(),
@@ -865,9 +742,6 @@ async fn replay_attempt(
     .await)
 }
 
-/// Tell the owner, once and without waking it, that a deferred request it
-/// was told would be served was closed instead, and why. Keyed by the
-/// request, so a repeat close delivers nothing.
 fn note_owner_closed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -896,8 +770,6 @@ fn note_owner_closed(
     }
 }
 
-/// Record an accepted request durably at the literal coordinate it was
-/// accepted against. A recovered request already has its marker.
 async fn accept(
     db: &LocalDb,
     project_id: &str,
@@ -924,11 +796,6 @@ async fn accept(
     })
 }
 
-/// The session a request answers to: for an accepted request, the one it was
-/// accepted against, open or superseded by a newer recording (a session
-/// recorded before captures kept the base's name keys a commit-named intent,
-/// so the open session at the same base stands for it); otherwise the
-/// branch's open session.
 async fn request_session(
     db: &LocalDb,
     branch: &str,
@@ -945,11 +812,6 @@ async fn request_session(
         .filter(|session| session.destination_commit == accepted.destination_commit))
 }
 
-/// An open session's recorded base when it is still the branch's next
-/// catch-up step: on `base_branch`, behind the live base in its history, and
-/// not yet in the branch's ancestry. The same rule the preparer pins an
-/// owner's commit by, read here without the lock to choose where a request is
-/// accepted.
 async fn session_base_ahead(
     store: &Path,
     session: Option<&ConflictSession>,
@@ -971,8 +833,6 @@ async fn session_base_ahead(
     (on_base && !landed).then(|| recorded.to_string())
 }
 
-/// The branch's literal head and its declared base's literal commit, read
-/// without the lock: the coordinate a plain request is accepted against.
 async fn literal_coordinates(
     db: &LocalDb,
     home: &Path,
@@ -993,9 +853,6 @@ async fn literal_coordinates(
     Ok((relationship.base_branch, base, head))
 }
 
-/// Settle `marker` the way the attempt ended. Failures are logged and leave
-/// the marker unserved, which recovery reads again; they never change the
-/// answer the requester gets.
 async fn settle_marker(
     db: &LocalDb,
     project_id: &str,
@@ -1022,9 +879,6 @@ async fn settle_marker(
             base_commit,
             record,
         } => {
-            // The verdict lives on the item at the coordinate actually judged,
-            // and nowhere else: without that row the request stays unserved,
-            // with the reason on its own row, for the next trigger.
             let serving = match demand_intent(
                 db,
                 project_id,
@@ -1085,16 +939,6 @@ async fn settle_marker(
     }
 }
 
-/// Serve accepted explicit replay requests left unserved, in every open
-/// project database (the local one and each open team replica): the newest
-/// request of each branch, or of the one branch `only` names. Never by base,
-/// never a sibling.
-///
-/// A request is replayed only while its branch is still at the tip it was
-/// accepted at, for its live owner, with a readable resolution; otherwise it
-/// is closed with the reason and nothing is replayed. Requests run one after
-/// another, each under its own explicit budget and the preparer's normal
-/// reservation and lock waits.
 pub async fn serve_pending_replay_requests(orch: &Orchestrator, only: Option<(&Path, &str)>) {
     let (mut served, mut closed, mut held) = (0usize, 0usize, 0usize);
     for db in orch.db.all_dbs().await {
@@ -1109,8 +953,6 @@ pub async fn serve_pending_replay_requests(orch: &Orchestrator, only: Option<(&P
     }
 }
 
-/// [`serve_pending_replay_requests`] over one database, each request under
-/// `budget`: (served, closed, held).
 async fn serve_in(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1151,13 +993,9 @@ async fn serve_in(
                 continue;
             }
         }
-        // One server per branch at a time; a second finds it claimed and
-        // leaves the request to the first.
         let Some(_claim) = ServingClaim::take(&store_key, &listed.bookmark) else {
             continue;
         };
-        // Under the claim, the request must still be the branch's newest
-        // unserved one: another server may have served or superseded it.
         match conflict_session::load_pending_replay_request(
             db,
             Path::new(&listed.store_path),
@@ -1167,7 +1005,6 @@ async fn serve_in(
         {
             Ok(Some(current)) if current.id == listed.id => {}
             Ok(_) => continue,
-            // An unreadable resolution is the malformed case, closed below.
             Err(_) if listed.request.is_err() => {}
             Err(error) => {
                 log::warn!("explicit replay recovery of `{}`: {error}", listed.bookmark);
@@ -1182,10 +1019,6 @@ async fn serve_in(
                 continue;
             }
         };
-        // A following round the served request opened is served here, under
-        // the same claim: a server spawned for it while this one holds the
-        // claim would find the branch claimed and leave it, and nothing else
-        // would wake it before the next start.
         loop {
             match serve_one(orch, db, &request, budget).await {
                 ServeOutcome::Served => served += 1,
@@ -1231,16 +1064,12 @@ async fn close_request(db: &LocalDb, id: &str, bookmark: &str, kind: &str, reaso
     }
 }
 
-/// Serve one recovered request under its branch's serving claim: only while
-/// its branch is still at the tip it was accepted at, for its live owner.
 async fn serve_one(
     orch: &Orchestrator,
     db: &LocalDb,
     request: &PendingReplayRequest,
     budget: Duration,
 ) -> ServeOutcome {
-    // From here the request's live owner is known: every close tells it,
-    // once, through the one path.
     let close_noted = |kind: &'static str, reason: String, owner: String| async move {
         close_request(db, &request.id, &request.bookmark, kind, &reason).await;
         note_owner_closed(orch, db, &owner, request, &reason);
@@ -1292,7 +1121,6 @@ async fn serve_one(
         close_noted("superseded", reason, owner).await;
         return ServeOutcome::Closed;
     }
-    // A following round is worded against the base its parent landed.
     let landed_base = match request.parent_request_id.as_deref() {
         Some(parent) => conflict_session::replay_request_destination(db, parent)
             .await
@@ -1336,7 +1164,6 @@ async fn serve_one(
     }
 }
 
-/// The (canonical store, branch) pairs a recovery server is serving now.
 fn serving() -> &'static std::sync::Mutex<std::collections::HashSet<(String, String)>> {
     static SERVING: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashSet<(String, String)>>,
@@ -1344,7 +1171,6 @@ fn serving() -> &'static std::sync::Mutex<std::collections::HashSet<(String, Str
     SERVING.get_or_init(Default::default)
 }
 
-/// A claim on serving one branch's request, released on drop.
 struct ServingClaim((String, String));
 
 impl ServingClaim {
@@ -1354,8 +1180,6 @@ impl ServingClaim {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key.clone());
-        // Built only after the guard is released and only on success: a claim
-        // dropped here would lock the set again and release the holder's key.
         if claimed {
             Some(Self(key))
         } else {
@@ -1373,14 +1197,6 @@ impl Drop for ServingClaim {
     }
 }
 
-/// The one seam a released branch hold calls: a run batch's wait resolved,
-/// was abandoned, or was cancelled by a Stop, or was settled because its node
-/// cannot resume; or a detached batch ended.
-///
-/// Spawned, so it never runs inside the releasing batch's guard, reservation
-/// or permit; it takes its own through normal preparation. It finds the job's
-/// own database and exact branch, does nothing while any batch still holds
-/// that branch, and otherwise serves that branch's newest unserved request.
 pub fn on_branch_hold_released(orch: &Orchestrator, job_id: &str) {
     let (orch, job_id) = (orch.clone(), job_id.to_string());
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -1390,7 +1206,6 @@ pub fn on_branch_hold_released(orch: &Orchestrator, job_id: &str) {
     cairn_common::task::spawn_on(&runtime, async move { release_hold(&orch, &job_id).await });
 }
 
-/// [`on_branch_hold_released`] for the run whose waits were cancelled.
 pub fn on_branch_hold_released_for_run(orch: &Orchestrator, run_id: &str) {
     let (orch, run_id) = (orch.clone(), run_id.to_string());
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -1457,7 +1272,6 @@ async fn release_hold(orch: &Orchestrator, job_id: &str) {
     };
     match super::inflight_run_batch_on_branch(&db, job_id, &branch).await {
         Ok(None) => {}
-        // Another batch still holds the branch: its own release serves it.
         Ok(Some(_)) => return,
         Err(error) => {
             log::warn!("hold release of `{branch}`: {error}");
@@ -1474,9 +1288,6 @@ async fn release_hold(orch: &Orchestrator, job_id: &str) {
     }
 }
 
-/// Both of these name a session's own artifacts. A request carrying one
-/// without a session describes a world that does not exist, so it is answered
-/// with which artifact is missing rather than reinterpreted.
 fn refuse_sessionless_artifacts(
     branch: &str,
     session: Option<&ConflictSession>,
@@ -1502,10 +1313,6 @@ fn refuse_sessionless_artifacts(
     Ok(())
 }
 
-/// Re-point a recorded base the store has proven gone (usually a parent that
-/// merged and was deleted) before anything is prepared against it, and say so
-/// with every answer: an agent told only the replay's outcome learns nothing
-/// about the base that changed underneath it.
 #[allow(clippy::too_many_arguments)]
 async fn repoint_superseded_base(
     orch: &Orchestrator,
@@ -1529,8 +1336,6 @@ async fn repoint_superseded_base(
     let candidates = crate::orchestrator::replay_base::load_base_candidates_for_job(db, ask.job_id)
         .await?
         .with_session_fallback(session_base);
-    // An undeclared base follows the project default, as the preparer reads
-    // it; there is no recorded name that could have vanished.
     if candidates.recorded.is_none() {
         return Ok(String::new());
     }
@@ -1557,8 +1362,6 @@ async fn repoint_superseded_base(
             crate::orchestrator::replay_base::resolve_base(&jj, store, branch, &candidates);
         (resolved, jj.take_recoveries())
     };
-    // Persisted before the guard is released: a resolution read that killed a
-    // writer not proven gone fences the store.
     if let Some(fenced) = super::preparation::persist_preparation_recoveries(
         db,
         project_id,
@@ -1595,28 +1398,19 @@ async fn repoint_superseded_base(
     ))
 }
 
-/// A take-committed-tip carry proven at one exact head and planned onto one
-/// exact base commit.
 struct PlannedCarry {
     base_branch: String,
     base: String,
-    /// `base` is the session's recorded base, captured exactly however far the
-    /// live base has moved.
     exact: bool,
-    /// Every path the plan places or deliberately leaves to the merge.
     placed: std::collections::BTreeSet<String>,
     plan: CarryPlan,
 }
 
 enum PlanStop {
-    /// Refused before acceptance: the proof does not hold.
     Refused(String),
-    /// Accepted, but a step ran out of the explicit budget.
     Answer(String),
 }
 
-/// Prove the committed tip, record what the proof accepted, and plan the carry
-/// onto the base the preparer will capture.
 #[allow(clippy::too_many_arguments)]
 async fn plan_take_committed_tip(
     db: &LocalDb,
@@ -1631,10 +1425,6 @@ async fn plan_take_committed_tip(
 ) -> Result<PlannedCarry, PlanStop> {
     let branch = ask.branch;
     const ASSESSMENT: &str = "the take-committed-tip assessment";
-    // EXHAUSTIVE, not the read path's capped form: the restore covers every
-    // conflicting path, so the decision has to. A stated reason is also the
-    // resolution of every file the tip deletes, entered before the assessment.
-    // Read once: the guard judges exactly what this replay will place.
     let merge_mode = crate::orchestrator::catch_up::mode_for(db, project_id, store, branch)
         .await
         .map_err(PlanStop::Refused)?
@@ -1720,7 +1510,6 @@ async fn plan_take_committed_tip(
             }
         }
     }
-    // Only an accepted request records its statement.
     if let RestoreProof::Assessed(assessment) = &proof {
         if !assessment.newly_attested.is_empty() {
             let mut stored = session.resolution_basis.clone();
@@ -1746,11 +1535,6 @@ async fn plan_take_committed_tip(
         }
     }
 
-    // The base the preparer will capture: the session's recorded base, which
-    // this resolution was made against, while it is still in the declared
-    // base's history. The relationship is read here without the lock only to
-    // choose what to plan onto; the preparer re-reads it under the lock,
-    // captures exactly this commit and refuses a carry planned onto any other.
     let relationship = load_relationship(db, home, project_id, branch, Some(ask.job_id), None)
         .await
         .map_err(|refusal| PlanStop::Refused(refusal.to_string()))?;
@@ -1763,8 +1547,6 @@ async fn plan_take_committed_tip(
             ))
         })?;
     let recorded = session.destination_commit.clone();
-    // A session recorded before captures kept the base's name has the commit
-    // standing in for it.
     let same_base =
         session.target_branch == relationship.base_branch || session.target_branch == recorded;
     let exact = same_base
@@ -1772,12 +1554,8 @@ async fn plan_take_committed_tip(
             || cairn_vcs::history::contains(store, &recorded, &live)
                 .await
                 .unwrap_or(false));
-    // A base rewritten under the session has no recorded commit left to land
-    // on: the resolution is judged against the live base, as it always was.
     let base = if exact { recorded } else { live };
     *budget.coordinate.lock().unwrap() = Some((tip.clone(), base.clone()));
-    // What this plan places, and so what a conflict at the same base already
-    // accounts for: anything else is an inventory the session did not list.
     let mut placed: std::collections::BTreeSet<String> = session
         .replay_paths(&session.resolution_basis, placed_scope(merge_mode))
         .into_iter()
@@ -1798,8 +1576,6 @@ async fn plan_take_committed_tip(
             },
         });
     }
-    // The plan's committed side is the tip just proven, whatever an earlier
-    // request recorded. The request itself is recorded once, by its marker.
     session.replay_requested_tip = Some(tip.clone());
 
     const CARRY: &str = "the resolution carry plan";
@@ -1814,8 +1590,6 @@ async fn plan_take_committed_tip(
             )
             .len(),
     };
-    // The landing rules the carry settles by come from the project's selected
-    // config source; an unknown source is a refusal, never an in-tree guess.
     let config =
         crate::config::project_source_context::ProjectSourceContext::load_in(db, home, project_id)
             .await
@@ -1918,11 +1692,6 @@ fn placed_scope(merge_mode: bool) -> conflict_session::ReplayScope {
     }
 }
 
-/// The following round of a request that landed `landed` on its session's
-/// base X: when the live base has moved past X, its commits since X are
-/// judged as a plain request onto the live base, queued as the parent's child
-/// and served here if the parent's budget still admits it, otherwise by the
-/// recovery server for this branch. `None` when the live base is X: one round.
 #[allow(clippy::too_many_arguments)]
 async fn increment_round(
     orch: &Orchestrator,
@@ -1949,7 +1718,6 @@ async fn increment_round(
     if live == recorded {
         return None;
     }
-    // A child on its parent's own coordinate would replace the parent's row.
     let Some(parent) = parent.filter(|parent| parent.destination_commit != live) else {
         return Some(format!(
             "`{base_branch}` is now `{live}`; request a plain replay to judge its commits since \
@@ -1990,9 +1758,6 @@ async fn increment_round(
         admitted
     };
     let Ok(left) = admitted else {
-        // A recovered parent's server holds the branch's claim and drains
-        // this child itself. Otherwise the branch's own serving seam serves
-        // the newest request, this one, unless a run batch still holds it.
         if ask.recovered.is_none() {
             on_branch_hold_released(orch, ask.job_id);
         }
@@ -2034,7 +1799,6 @@ fn timed_out_step(branch: &str, step: &str, error: &str) -> String {
     )
 }
 
-/// The answer for an installed (or already carried) coordinate.
 async fn landed(
     db: &LocalDb,
     branch: &str,
@@ -2061,9 +1825,6 @@ async fn landed(
             prepared.base_commit, prepared.head_before, prepared.head_after, prepared.tree
         )
     } else {
-        // Nothing to replay. An open session describes a conflict this
-        // ancestry already absorbed, so it is closed rather than left to
-        // demand a replay that cannot do anything.
         if had_session {
             if let Err(error) = conflict_session::close_open_sessions_for_branch(db, branch).await {
                 log::warn!("close the absorbed rebase session of `{branch}`: {error}");
@@ -2088,8 +1849,6 @@ async fn landed(
     out
 }
 
-/// The answer for a replay that ran and did not install, or the refusal (as
-/// `Err`) for one that could not be attempted.
 fn not_landed(
     branch: &str,
     refusal: PreparationRefusal,
@@ -2113,9 +1872,6 @@ fn not_landed(
                 }
                 _ => "cairn:~/rebase still holds this conflict.",
             };
-            // A stale resolution never reads as a wrong one: a following
-            // round names only what the base's newer commits conflict on, and
-            // a resolution judged at its own base names what it leaves open.
             let mut out = if let Some(landed) = ask.increment_from {
                 format!(
                     "Resolved against `{landed}`; `{base_branch}` is now `{base_commit}`; these \
@@ -2148,8 +1904,6 @@ fn not_landed(
             }
             Ok(out)
         }
-        // Guidance from the exact blocker this attempt recorded, never one
-        // matched by head and base alone.
         PreparationRefusal::TimedOut {
             head,
             base_branch,
@@ -2211,8 +1965,6 @@ fn not_landed(
              budget, so no replay was accepted and `{branch}` is unchanged. No automatic cooldown \
              was recorded; request it again once that operation finishes."
         )),
-        // A fence may have been left by this replay itself, so the branch is
-        // never called unchanged here.
         PreparationRefusal::Fenced { refusal } => Err(format!(
             "Explicit replay of `{branch}` was not installed. {refusal}"
         )),

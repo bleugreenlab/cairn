@@ -1,4 +1,3 @@
-//! Durable observations of actual replay comparisons, independent of review-wave sharing.
 use std::path::Path;
 
 use cairn_db::turso::params;
@@ -6,8 +5,6 @@ use cairn_db::turso::params;
 use super::ReplayComparison;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Call once after measuring, never once per consumer of the measured result.
-/// The owning project's database must be supplied, not the machine-local overlay.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record(
     db: &LocalDb,
@@ -52,9 +49,6 @@ struct Unreadable {
     observed_ms: i64,
 }
 
-/// A branch scope follows its durable bookmark across stores/executors. The
-/// project scope includes every store, even when this reader has no local repo.
-/// One statement pins counts and recent reasons to the same database snapshot.
 pub async fn health(
     db: &LocalDb,
     project_id: &str,
