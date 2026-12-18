@@ -1,22 +1,3 @@
-//! The sanitized seed a branch preview runs over.
-//!
-//! A seed is a copy of the operator's database made by main's code, never the
-//! branch's: `cairn-orch preview-seed`, run by the census window
-//! (`scripts/db-census-window.ts --kind preview-seed`) against its clone of the
-//! live database. It holds nothing that acts as the operator outside the
-//! preview (`docs/previews.md`, "The data rule").
-//!
-//! Every table is classified ([`SeedClass`]). Only [`SeedClass::Copy`] tables
-//! carry rows; every other table exists empty, with its schema, counters,
-//! views and triggers, so a runner boots over the seed as over any database.
-//! A table with no class refuses the whole seed rather than being copied or
-//! dropped by default, and `every_table_has_a_seed_class` fails the build
-//! first, the way `every_table_has_a_retention_rule` does.
-//!
-//! The device identity lives in `anon_device`, a credential table, so a runner
-//! over a seed mints a fresh one on first boot; anything it records is
-//! distinguishable from the live installation's history.
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,27 +8,16 @@ use cairn_core_base::storage::reclaim::{copy_selected, CopyProgress, ReclaimLimi
 use cairn_core_base::storage::retention::{is_thread_namespace, table_names};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The seed's database file, inside its directory.
 pub const SEED_DB: &str = "cairn.db";
-/// What [`build_seed`] did, beside [`SEED_DB`]. A seed directory without it is
-/// not a seed.
 pub const SEED_MANIFEST: &str = "seed.json";
 
-/// Resident memory past which the copy stops. The copy folds its destination
-/// every 16 MiB, so the measured peak is near 1 GB (`docs/database.md`).
 const MEMORY_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// What a seed does with a table's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeedClass {
-    /// Content and display: what the app renders. Rows are copied.
     Copy,
-    /// Credentials, grants, operator requests and security evidence. Never
-    /// copied, and never blanked column by column instead.
     Credential,
-    /// Queues, outboxes, wakes, caches, fleet and inference state. Not copied,
-    /// so nothing replays in a preview and nothing stale steers it.
     Operational,
 }
 
@@ -236,8 +206,6 @@ const OPERATIONAL: &[&str] = &[
     "ask_conditions",
     "attention_pushes",
     "attention_read_cursors",
-    // A preview must never inherit the install's backup instance id, or its
-    // passes would write and prune the real install's snapshots.
     "backup_instance",
     "backup_runs",
     "branch_advance_acceptances",
@@ -331,8 +299,6 @@ const OPERATIONAL: &[&str] = &[
     "job_presence",
     "job_repls",
     "job_terminals",
-    // Agent-written JavaScript cell state, which can hold anything a cell
-    // computed; a preview's cells start with none.
     "js_cell_state",
     "js_cell_state_owners",
     "landing_allocations",
@@ -374,15 +340,10 @@ const OPERATIONAL: &[&str] = &[
     "pr_publish_attempts",
     "prepared_ordinary_launches",
     "prepared_runtime_calls",
-    // A copied definition would be read on schedule by the preview's runner
-    // and alert its copied threads.
     "metric_alert_events",
     "metric_readings",
     "metrics",
-    // A copied criterion would be judged by the preview's scheduler and
-    // deliver its verdict to copied threads.
     "issue_criteria",
-    // Filing receipt telemetry: the preview's own filings record their own.
     "issue_filing_candidates",
     "issue_filing_lookups",
     "preview_captures",
@@ -423,8 +384,7 @@ const OPERATIONAL: &[&str] = &[
     "route_firings",
     "run_batch_adopted_outcomes",
     "run_batch_detached",
-    // What agents' batches ran, agent-authored command text that can hold a
-    // credential; a preview re-runs nothing of the operator's.
+    // WHY: Agent-authored command text can include credentials.
     "run_batch_payloads",
     "run_queue",
     "runner_events",
@@ -435,8 +395,6 @@ const OPERATIONAL: &[&str] = &[
     "search_reads",
     "outbound_calls",
     "search_results",
-    // What this install's index last ingested per source; a preview indexes
-    // from scratch, so a copied cursor would claim documents it lacks.
     "search_source_cursors",
     "search_id_watermark",
     "service_log",
@@ -470,7 +428,6 @@ const OPERATIONAL: &[&str] = &[
     "write_replay_ledger",
 ];
 
-/// The class of `table`, or `None` for a table this build does not know.
 pub fn seed_class(table: &str) -> Option<SeedClass> {
     [
         (COPY, SeedClass::Copy),
@@ -481,47 +438,32 @@ pub fn seed_class(table: &str) -> Option<SeedClass> {
     .find_map(|(tables, class)| tables.contains(&table).then_some(class))
 }
 
-/// What [`build_seed`] wrote beside the seed's database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeedManifest {
     pub built_at_unix_ms: u64,
-    /// The database the seed was copied from: the census window's clone.
     pub source: String,
-    /// The copied tables and their row counts.
     pub tables: Vec<(String, u64)>,
     pub rows: u64,
     pub bytes: u64,
     pub dest_bytes: u64,
     pub copy_ms: u64,
     pub peak_resident_bytes: u64,
-    /// The content identity of the `cairn-orch` that made the seed. A runner
-    /// owes a refresh while the newest seed names another build, so a seed
-    /// made before this field existed is owed one too.
     #[serde(default)]
     pub build_id: Option<String>,
-    /// The commit that build was made from, when the build was stamped.
     #[serde(default)]
     pub source_commit: Option<String>,
-    /// The host's 1-, 5- and 15-minute load averages as the copy started and
-    /// ended: the census window checks load only to admit a seed, so these
-    /// say what the copy actually ran under.
     #[serde(default)]
     pub load_start: Option<[f64; 3]>,
     #[serde(default)]
     pub load_end: Option<[f64; 3]>,
 }
 
-/// Which build is making a seed; [`build_seed`] records it in the manifest.
 #[derive(Debug, Clone, Default)]
 pub struct SeedProvenance {
     pub build_id: Option<String>,
     pub source_commit: Option<String>,
 }
 
-/// How far a copy has got, written beside its output while it runs
-/// ([`progress_path`]). It sits outside the staging directory, so it outlives
-/// a copy the census window kills at its deadline, and says how much of the
-/// seed that copy had made.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SeedProgress {
     pub tables_done: u64,
@@ -530,7 +472,6 @@ pub struct SeedProgress {
     pub elapsed_ms: u64,
 }
 
-/// `<out>.progress.json`, beside the seed directory `out`.
 pub fn progress_path(out: &Path) -> PathBuf {
     let name = out
         .file_name()
@@ -539,11 +480,9 @@ pub fn progress_path(out: &Path) -> PathBuf {
     out.with_file_name(format!("{name}.progress.json"))
 }
 
-/// The least time between two progress writes.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 impl SeedManifest {
-    /// The manifest of the seed in `dir`, if `dir` holds a finished seed.
     pub fn read(dir: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(dir.join(SEED_MANIFEST)).ok()?;
         let manifest = serde_json::from_str(&text).ok()?;
@@ -565,11 +504,7 @@ pub enum SeedError {
     Copy(String),
 }
 
-/// Copy the classified content of `source` into a new seed directory at
-/// `out`, which must not exist. The seed is staged beside `out` and renamed
-/// into place only once its manifest is written, so a seed directory is
-/// either whole or absent. `source` must be a clone nothing else has open:
-/// the copy folds its log, a write to its files though not to its rows.
+// WHY: The copier folds the source log, so the source must be an exclusive clone.
 pub async fn build_seed(
     source: &Path,
     out: &Path,
@@ -655,7 +590,6 @@ fn staging_dir(out: &Path) -> Result<PathBuf, SeedError> {
     )))
 }
 
-/// Writes [`SeedProgress`] atomically, at most once per [`PROGRESS_EVERY`].
 struct ProgressWriter {
     path: PathBuf,
     started: Instant,
@@ -671,7 +605,6 @@ impl ProgressWriter {
                 self.progress.rows += table.rows;
                 self.progress.bytes += table.bytes;
             }
-            // A fold inside a large table counts the bytes copied so far.
             CopyProgress::Fold(fold) => {
                 self.progress.bytes = self.progress.bytes.max(fold.after_bytes);
             }
@@ -689,7 +622,6 @@ impl ProgressWriter {
             return;
         };
         let tmp = self.path.with_extension("json.tmp");
-        // Progress is evidence, never a condition on the copy.
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, &self.path);
         }
@@ -756,8 +688,6 @@ mod tests {
     use cairn_core_base::storage::retention::TABLE_RETENTION;
     use cairn_core_base::storage::RowExt;
 
-    /// Every table either lineage creates has exactly one class, and no class
-    /// names a table that no longer exists.
     #[test]
     fn every_table_has_a_seed_class() {
         let known: BTreeSet<&str> = TABLE_RETENTION.iter().map(|entry| entry.table).collect();
@@ -778,7 +708,6 @@ mod tests {
         assert!(stale.is_empty(), "classified but gone: {stale:?}");
     }
 
-    /// The tables the data rule names outright are never copied.
     #[test]
     fn the_named_credential_and_evidence_tables_are_never_copied() {
         for table in [
@@ -867,7 +796,6 @@ mod tests {
         if cfg!(unix) {
             assert!(read.load_start.is_some() && read.load_end.is_some());
         }
-        // The progress file sits beside the seed, outside its staging.
         let progress: SeedProgress =
             serde_json::from_slice(&std::fs::read(progress_path(&out)).unwrap()).unwrap();
         assert!(progress.tables_done > 0);
@@ -917,8 +845,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inserted, "new!");
-        // The table exists, so the runner's device identity is minted fresh
-        // in it at first boot rather than carried from the live install.
         assert_eq!(count(&seed, "anon_device").await, 0);
         assert!(count(&seed, "cairn_schema_migrations").await > 0);
         assert!(!manifest

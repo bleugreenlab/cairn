@@ -6,7 +6,6 @@ use cairn_core_base::services::RealGitClient;
 use cairn_core_base::storage::SearchIndex;
 use std::process::Command;
 
-/// A 1x1 PNG, as the desktop's snapshot would answer.
 const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 const QUICK: CaptureBudgets = CaptureBudgets {
@@ -45,7 +44,6 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
-/// Write `path` and commit it; returns the new head.
 fn commit(repo: &Path, path: &str, body: &str) -> String {
     let file = repo.join(path);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -88,8 +86,6 @@ fn orchestrator(
     (orch, config)
 }
 
-/// Stand in for the desktop: an `OpenForRead` is acked and its page loads at
-/// once, a `Capture` answers with a PNG, and every `Close` is noted.
 fn fake_desktop(
     orch: &Orchestrator,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<BrowserCommand>,
@@ -174,8 +170,6 @@ fn capture_runs_first_is_skipped_at_an_unchanged_hash_and_reruns_when_it_changes
     assert!(needs_capture(Some("a"), "b"), "the hash changed");
 }
 
-/// The hash covers `src/` and `packages/ui/` and nothing else, so a backend
-/// commit neither retakes the screenshots nor invalidates them.
 #[test]
 fn the_ui_tree_hash_moves_with_the_frontend_only() {
     let repo = repo();
@@ -199,8 +193,6 @@ fn the_ui_tree_hash_moves_with_the_frontend_only() {
     );
 }
 
-/// A branch keeps one pass: recording at hash B after A leaves B's set, in
-/// route order, and a route added since the last pass is not yet captured.
 #[tokio::test]
 async fn the_latest_pass_is_the_branch_s_captures() {
     let db = cairn_core_base::storage::migrated_test_db("preview-captures.db").await;
@@ -286,9 +278,6 @@ async fn the_latest_pass_is_the_branch_s_captures() {
         .is_empty());
 }
 
-/// The ready hook's own decision: the first ready captures every route in a
-/// hidden webview it closes, a second at the same head or at a backend-only
-/// commit is skipped, and a frontend commit captures again.
 #[tokio::test]
 async fn the_ready_hook_captures_once_per_ui_tree_hash() {
     let repo = repo();
@@ -315,7 +304,7 @@ async fn the_ready_hook_captures_once_per_ui_tree_hash() {
             .all(|uri| uri.starts_with("cairn://p/proj/images/")),
         "{images:?}"
     );
-    // The last Close is sent as the pass returns; let the desktop drain it.
+    // WHY: The close is queued on drop; let the desktop fixture drain it before asserting.
     for _ in 0..100 {
         if desktop.lock().unwrap().1.len() >= 2 {
             break;
@@ -372,8 +361,6 @@ async fn the_ready_hook_captures_once_per_ui_tree_hash() {
         .all(|capture| capture.ui_tree_hash == changed));
 }
 
-/// A runner with no webview layer records nothing, so a later ready retries,
-/// and says why in words that name Cairn.
 #[tokio::test]
 async fn a_headless_runner_records_nothing() {
     let repo = repo();
@@ -441,7 +428,6 @@ async fn a_headless_runner_records_nothing() {
         .await
         .unwrap()
         .is_none());
-    // A late result for the old head must not change or release the new one.
     let mut next = record.clone();
     next.commit_id = Some("new-head".into());
     next.failure_attribution = None;
@@ -471,7 +457,6 @@ async fn a_headless_runner_records_nothing() {
             .unwrap(),
         vec!["cairn_unavailable"],
     );
-    // A branch that never loads a named route is not recorded as a Cairn outage.
     let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
     orch.browser_command_tx = Some(tx);
     let responses = orch.browser_bridge_responses.clone();
@@ -494,7 +479,6 @@ async fn a_headless_runner_records_nothing() {
                         phase: NavPhase::Finished,
                     });
                 }
-                // Other routes never load; snapshots never answer.
             }
         }
     });
@@ -529,7 +513,6 @@ async fn a_headless_runner_records_nothing() {
         vec!["cairn_unavailable"],
         "a branch timeout must not record another Cairn event"
     );
-    // Loaded branch content can also stall the renderer's snapshot response.
     let mut snapshot_stall = ready(&head);
     snapshot_stall.routes = vec![route("/snapshot-timeout", "stalled")];
     store::save(&orch.db.local, &snapshot_stall).await.unwrap();
@@ -556,7 +539,6 @@ async fn a_headless_runner_records_nothing() {
             .unwrap()
             .is_none()
     );
-    // No routes is missing branch evidence, never a Cairn outage.
     next.routes.clear();
     store::save(&orch.db.local, &next).await.unwrap();
     assert_eq!(

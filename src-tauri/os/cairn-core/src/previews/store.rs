@@ -1,10 +1,3 @@
-//! The durable record of branch previews: one `previews` row per project and
-//! branch, which every transition rewrites, and the `preview_events`
-//! instrument (`docs/previews.md`, "Lifecycle" and "Instrument").
-//!
-//! Both tables are on the private lineage, so they live in the runner's local
-//! database. Every time is unix milliseconds.
-
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +5,6 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::lifecycle::{failure_summary, PreviewFailure};
 
-/// A route an agent asked the preview to open, shown as a link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Route {
@@ -20,7 +12,6 @@ pub struct Route {
     pub label: String,
 }
 
-/// One `previews` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewRecord {
     pub id: String,
@@ -29,14 +20,10 @@ pub struct PreviewRecord {
     pub issue_id: Option<String>,
     pub job_id: Option<String>,
     pub commit_id: Option<String>,
-    /// `shared` or `branch`.
     pub runner_kind: String,
     pub runner_commit: Option<String>,
     pub backend_key: Option<String>,
-    /// `building`, `starting`, `ready`, `failed` or `stopped`.
     pub state: String,
-    /// `branch` or `cairn` for launch failures; `cairn` also marks a capture
-    /// harness outage on a still-ready preview.
     pub failure_attribution: Option<String>,
     pub failure: Option<PreviewFailure>,
     pub routes: Vec<Route>,
@@ -52,7 +39,6 @@ pub struct PreviewRecord {
 }
 
 impl PreviewRecord {
-    /// A preview that has not settled into `failed` or `stopped`.
     pub fn is_live(&self) -> bool {
         matches!(self.state.as_str(), "building" | "starting" | "ready")
     }
@@ -131,7 +117,6 @@ pub async fn load_by_id(db: &LocalDb, id: &str) -> Result<Option<PreviewRecord>,
     .map_err(|error| format!("read preview {id}: {error}"))
 }
 
-/// A project's previews, most recently touched first.
 pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<PreviewRecord>, String> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM previews WHERE project_id = ?1 ORDER BY touched_at DESC"),
@@ -142,7 +127,6 @@ pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<PreviewRecord>, 
     .map_err(|error| format!("list previews of {project_id}: {error}"))
 }
 
-/// Every preview not yet `stopped`, across projects.
 pub async fn list_unstopped(db: &LocalDb) -> Result<Vec<PreviewRecord>, String> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM previews WHERE state != 'stopped' ORDER BY touched_at"),
@@ -153,8 +137,6 @@ pub async fn list_unstopped(db: &LocalDb) -> Result<Vec<PreviewRecord>, String> 
     .map_err(|error| format!("list unstopped previews: {error}"))
 }
 
-/// Write the whole row, inserting it or replacing the one for its project and
-/// branch.
 pub async fn save(db: &LocalDb, record: &PreviewRecord) -> Result<(), String> {
     let record = record.clone();
     let id = record.id.clone();
@@ -220,7 +202,6 @@ pub async fn save(db: &LocalDb, record: &PreviewRecord) -> Result<(), String> {
     .map_err(|error| format!("write preview {id}: {error}"))
 }
 
-/// Move a preview's idle clock to `at`. Returns whether a row was there.
 pub async fn touch(db: &LocalDb, project_id: &str, branch: &str, at: u64) -> Result<bool, String> {
     db.execute(
         "UPDATE previews SET touched_at = MAX(touched_at, ?3) WHERE project_id = ?1 AND branch = ?2",
@@ -231,7 +212,6 @@ pub async fn touch(db: &LocalDb, project_id: &str, branch: &str, at: u64) -> Res
     .map_err(|error| format!("touch preview {project_id}/{branch}: {error}"))
 }
 
-/// What happened to a preview, as `preview_events.kind` spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     Started,
@@ -255,7 +235,6 @@ impl EventKind {
     }
 }
 
-/// One `preview_events` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewEvent {
     pub project_id: String,
@@ -264,9 +243,7 @@ pub struct PreviewEvent {
     pub commit_id: Option<String>,
     pub kind: EventKind,
     pub actor: Option<String>,
-    /// `pr_card`, `agent` or `resource`.
     pub source: &'static str,
-    /// Non-secret particulars as JSON.
     pub detail: Option<serde_json::Value>,
     pub at: u64,
 }
@@ -294,7 +271,6 @@ pub async fn record_event(db: &LocalDb, event: &PreviewEvent) -> Result<(), Stri
     .map_err(|error| format!("record preview event: {error}"))
 }
 
-/// The detail of the newest event of `kind` for a branch at or after `since`.
 pub async fn latest_event_detail(
     db: &LocalDb,
     project_id: &str,
@@ -321,8 +297,6 @@ pub async fn latest_event_detail(
     Ok(detail.and_then(|detail| serde_json::from_str(&detail).ok()))
 }
 
-/// The kinds of a branch's events, oldest first: what tests and the
-/// instrument read.
 pub async fn event_kinds(
     db: &LocalDb,
     project_id: &str,
@@ -337,9 +311,6 @@ pub async fn event_kinds(
     .map_err(|error| format!("read preview events: {error}"))
 }
 
-/// Trusted failure evidence for this attempt and commit, including a capture
-/// failure on an otherwise running preview. Callers must still compare this
-/// commit's UI tree with the landing head; evidence never carries across UI trees.
 pub async fn current_cairn_unavailable(
     db: &LocalDb,
     record: &PreviewRecord,
@@ -372,9 +343,6 @@ pub async fn current_cairn_unavailable(
     .map_err(|error| format!("read trusted preview failure: {error}"))
 }
 
-/// Record a harness failure without stopping a usable preview. The conditional
-/// update prevents a late capture from poisoning a new head, route set or start.
-/// The event and visible attribution commit together.
 pub(crate) async fn record_capture_failure(
     db: &LocalDb,
     record: &PreviewRecord,
@@ -431,7 +399,6 @@ pub(crate) async fn record_capture_failure(
     }).await.map_err(|error| format!("record preview capture failure: {error}"))
 }
 
-/// A recovered harness no longer makes the current preview unavailable.
 pub(crate) async fn clear_capture_failure(
     db: &LocalDb,
     record: &PreviewRecord,

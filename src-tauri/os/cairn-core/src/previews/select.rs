@@ -1,25 +1,6 @@
-//! Runner selection: whether a branch can be previewed on the runner built
-//! from main, or needs a `cairn-orch` built from itself.
-//!
-//! A branch is UI-only when its diff against the merge-base with the main
-//! runner's commit touches no backend-owned path ([`BACKEND_OWNED`]). The list
-//! lives here because the selector is its only reader, and because the running
-//! orchestrator is main's build, a branch cannot reclassify itself by editing
-//! it.
-//!
-//! The shared main binary is keyed by [`backend_tree_key`], a digest of the
-//! tree ids of those paths, so a commit on main that changes only the UI never
-//! rebuilds it.
-
 use cairn_codec::objects::{ObjectReadLimits, ObjectStore, TreeEntryKind};
 use sha2::{Digest, Sha256};
 
-/// What a built `cairn-orch` carries: `src-tauri/` (the Rust and every resource
-/// it bundles), the SDK and harness packages it stages, and each file outside
-/// them that its build reads. cairn-core's build script compiles the frontend's
-/// action manifest; the rest are `include_str!`ed by production code, and
-/// `every_file_rust_embeds_from_outside_src_tauri_is_backend_owned` fails when
-/// one is missing.
 pub const BACKEND_OWNED: BackendOwnedPaths = BackendOwnedPaths {
     prefixes: &["src-tauri/", "packages/sdk/", "packages/harness/"],
     files: &[
@@ -42,22 +23,17 @@ pub const BACKEND_OWNED: BackendOwnedPaths = BackendOwnedPaths {
     ],
 };
 
-/// Repository paths a built runner carries.
 #[derive(Debug, Clone, Copy)]
 pub struct BackendOwnedPaths {
-    /// Directory prefixes, each ending in `/`.
     prefixes: &'static [&'static str],
-    /// Individual files outside those prefixes.
     files: &'static [&'static str],
 }
 
 impl BackendOwnedPaths {
-    /// The list this binary was built with.
     pub fn shipped() -> &'static Self {
         &BACKEND_OWNED
     }
 
-    /// Whether a built runner carries `path` (repository-relative, `/`-separated).
     pub fn owns(&self, path: &str) -> bool {
         self.prefixes
             .iter()
@@ -65,7 +41,6 @@ impl BackendOwnedPaths {
             || self.files.contains(&path)
     }
 
-    /// The changed paths a built runner carries, sorted.
     pub fn backend_changes<'a>(&self, changed: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let mut owned: Vec<String> = changed
             .into_iter()
@@ -77,7 +52,6 @@ impl BackendOwnedPaths {
         owned
     }
 
-    /// Every listed path, prefixes without their trailing `/`.
     fn roots(&self) -> impl Iterator<Item = &str> {
         self.prefixes
             .iter()
@@ -86,12 +60,9 @@ impl BackendOwnedPaths {
     }
 }
 
-/// Which runner a branch's preview talks to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerChoice {
-    /// The one runner built from main, shared by every UI-only preview.
     Shared,
-    /// A runner built from the branch, because it changes these backend paths.
     Branch { backend_changes: Vec<String> },
 }
 
@@ -104,8 +75,6 @@ impl RunnerChoice {
     }
 }
 
-/// Choose a runner from the paths a branch changed since its merge-base with
-/// the main runner's commit.
 pub fn select_runner<'a>(changed: impl IntoIterator<Item = &'a str>) -> RunnerChoice {
     let backend_changes = BackendOwnedPaths::shipped().backend_changes(changed);
     if backend_changes.is_empty() {
@@ -115,28 +84,16 @@ pub fn select_runner<'a>(changed: impl IntoIterator<Item = &'a str>) -> RunnerCh
     }
 }
 
-/// The key of the shared main binary built at `commit`: a digest over the
-/// object id of every backend-owned path at that commit (`absent` for a path
-/// the commit lacks). Two commits with the same backend trees share a key, and
-/// so share one build.
 pub fn backend_tree_key(store: &ObjectStore, commit: &str) -> Result<String, String> {
     tree_key_over(BackendOwnedPaths::shipped().roots(), store, commit)
 }
 
-/// The paths a preview's screenshots depict: the frontend Vite serves.
 pub use crate::config::project_settings::PREVIEW_UI_TREE as UI_TREE;
 
-/// The UI-tree hash of `commit`: [`tree_key_over`] the [`UI_TREE`]. A preview's
-/// screenshots are taken once per hash, and the hash a capture was taken at
-/// says whether it shows the head's UI, so a commit that changes only the
-/// backend neither retakes them nor makes them stale.
 pub fn ui_tree_hash(store: &ObjectStore, commit: &str) -> Result<String, String> {
     tree_key_over(UI_TREE.iter().copied(), store, commit)
 }
 
-/// A digest over the object id of each of `roots` at `commit`, `absent` for a
-/// path the commit lacks. Equal for two commits exactly when every root's tree
-/// (or file) is identical in both.
 pub fn tree_key_over<'a>(
     roots: impl IntoIterator<Item = &'a str>,
     store: &ObjectStore,
@@ -157,8 +114,6 @@ pub fn tree_key_over<'a>(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Whether `commit`'s tree has an entry at `path`: a fact about the commit,
-/// whatever any checkout of it holds.
 pub fn commit_has_path(store: &ObjectStore, commit: &str, path: &str) -> Result<bool, String> {
     let limits = ObjectReadLimits::default();
     let root = store
@@ -167,8 +122,6 @@ pub fn commit_has_path(store: &ObjectStore, commit: &str, path: &str) -> Result<
     Ok(path_object_id(store, &root, path, &limits)?.is_some())
 }
 
-/// The object id at `path` beneath `root`, or `None` when the tree has no such
-/// entry.
 fn path_object_id(
     store: &ObjectStore,
     root: &str,
@@ -224,8 +177,6 @@ mod tests {
         }
     }
 
-    /// cairn-core's build script compiles the frontend's action manifest into
-    /// the runner, so a branch that edits it is not UI-only.
     #[test]
     fn the_frontend_action_manifest_is_backend_owned() {
         assert_eq!(
@@ -249,13 +200,6 @@ mod tests {
         assert!(!paths.owns("packages/sdk-extras/x.ts"));
     }
 
-    /// Every file outside `src-tauri/` that production Rust embeds must be on
-    /// the list, or a branch editing it would be previewed on main's binary,
-    /// which carries main's copy. Includes inside `#[cfg(test)]` items, test
-    /// files and examples never reach the runner and are skipped. Build-script
-    /// reads are checked by name below, since a build script's reads are code.
-    ///
-    /// A source scan (`scripts/lib/source-scans.ts`): it reads every crate.
     #[test]
     fn every_file_rust_embeds_from_outside_src_tauri_is_backend_owned() {
         let src_tauri = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -367,8 +311,6 @@ mod tests {
         found
     }
 
-    /// The lines of `text` inside a `#[cfg(test)]` item: the attribute, any
-    /// attributes after it, and the item up to its closing delimiter.
     fn test_only_lines(text: &str) -> std::collections::HashSet<usize> {
         let lines: Vec<&str> = text.lines().collect();
         let mut test = std::collections::HashSet::new();

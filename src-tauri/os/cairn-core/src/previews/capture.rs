@@ -1,17 +1,3 @@
-//! Route screenshots of a ready preview (`docs/previews.md`, "Screenshots").
-//!
-//! When a preview reaches `ready` at a head whose UI-tree hash
-//! ([`select::ui_tree_hash`]) its branch has not been captured at, each named
-//! route is loaded in a hidden inline webview of its own, given time to
-//! settle, snapshotted with the host-native capture, and stored as an image of
-//! the preview's issue. A pass is all or nothing: one that breaks records
-//! nothing, so the next `ready` retries, and one whose preview moved to
-//! another head while it ran is discarded for the same reason. The images
-//! never leave Cairn.
-//!
-//! `preview_captures` says which UI-tree hash and commit each image was taken
-//! at, so the PR card can tell screenshots of the head's UI from older ones.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
@@ -29,29 +15,20 @@ use cairn_core_base::attachments::{store_attachment_bytes, AttachmentProvenance,
 use cairn_core_base::browsers::{self, BrowserCommand, BrowserCommandTx, RenderPrimingGuard};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// One route's screenshot, as the PR card reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteCapture {
     pub route_path: String,
     pub route_label: String,
-    /// `cairn://p/P/<issue>/images/N`, or the project's when the preview has
-    /// no issue.
     pub image_uri: String,
     pub ui_tree_hash: String,
     pub commit_id: Option<String>,
     pub captured_at: u64,
 }
 
-/// Whether a ready preview at `current` UI-tree hash needs capturing given the
-/// hash last captured for its branch and its routes ([`last_captured_hash`]).
 pub fn needs_capture(last_captured: Option<&str>, current: &str) -> bool {
     last_captured != Some(current)
 }
-
-// ---------------------------------------------------------------------------
-// The record.
-// ---------------------------------------------------------------------------
 
 fn read_capture(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<RouteCapture> {
     Ok(RouteCapture {
@@ -64,8 +41,6 @@ fn read_capture(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResul
     })
 }
 
-/// The captures of the most recently captured UI-tree hash for this branch,
-/// one per route, in route order.
 pub async fn list_captures(
     db: &LocalDb,
     project_id: &str,
@@ -93,9 +68,6 @@ pub async fn list_captures(
     .map_err(|error| format!("read preview captures of {branch}: {error}"))
 }
 
-/// The UI-tree hash `routes` were last all captured at on this branch: `None`
-/// when nothing was captured, or when the last pass misses one of the routes
-/// (a route added since is not captured yet).
 pub async fn last_captured_hash(
     db: &LocalDb,
     project_id: &str,
@@ -117,7 +89,6 @@ pub async fn last_captured_hash(
     Ok(covered.then(|| first.ui_tree_hash.clone()))
 }
 
-/// A whole pass over a branch's routes, recorded at once.
 #[derive(Debug, Clone)]
 pub struct CapturePass {
     pub project_id: String,
@@ -125,12 +96,10 @@ pub struct CapturePass {
     pub issue_id: Option<String>,
     pub commit_id: Option<String>,
     pub ui_tree_hash: String,
-    /// Each route, in order, with its stored image.
     pub images: Vec<(Route, String)>,
     pub captured_at: u64,
 }
 
-/// Record a pass, replacing the branch's earlier ones in the same write.
 pub async fn record_pass(db: &LocalDb, pass: &CapturePass) -> Result<(), String> {
     let pass = pass.clone();
     let run_id = uuid::Uuid::now_v7().to_string();
@@ -172,20 +141,11 @@ pub async fn record_pass(db: &LocalDb, pass: &CapturePass) -> Result<(), String>
     .map_err(|error| format!("record preview captures of {}: {error}", pass.branch))
 }
 
-// ---------------------------------------------------------------------------
-// The capture pass.
-// ---------------------------------------------------------------------------
-
-/// How long each step of one route's capture may take.
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureBudgets {
-    /// The host's ack that the hidden webview exists.
     pub open_ack: Duration,
-    /// The page's load, through Vite's first compile of the route.
     pub load: Duration,
-    /// After the load, for the single-page app to fetch and render.
     pub settle: Duration,
-    /// The host's snapshot.
     pub capture: Duration,
 }
 
@@ -198,29 +158,20 @@ impl CaptureBudgets {
     };
 }
 
-/// What a ready hook's capture did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureOutcome {
-    /// The routes are already captured at this UI-tree hash.
-    Skipped { ui_tree_hash: String },
-    /// Every route was captured and recorded.
+    Skipped {
+        ui_tree_hash: String,
+    },
     Captured {
         ui_tree_hash: String,
         images: Vec<String>,
     },
-    /// The preview is no longer ready at the head the pass started from; the
-    /// next ready captures instead. Nothing was recorded.
     Superseded,
-    /// The trusted harness failed. No capture pass was recorded; a
-    /// `cairn_unavailable` event records the outage.
     Failed(String),
-    /// Branch content failed to load or respond: the branch's failure, never
-    /// recorded as Cairn being unavailable.
     BranchFailed(String),
 }
 
-/// One capture at a time per branch, so two ready hooks in quick succession
-/// never both find the hash uncaptured and take it twice.
 static BRANCH_LOCKS: LazyLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
@@ -233,9 +184,6 @@ fn branch_lock(project_id: &str, branch: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// The ready hook: capture the preview's routes in the background, so
-/// readiness never waits on a screenshot, and say in its log tail what
-/// happened. A failure is Cairn's own and never fails or stops the preview.
 pub(crate) fn spawn_capture(orch: &Orchestrator, preview_id: &str) {
     if is_preview_runner() {
         return;
@@ -283,8 +231,6 @@ fn short(hash: &str) -> &str {
     &hash[..hash.len().min(12)]
 }
 
-/// Capture the preview's routes unless they are already captured at its
-/// head's UI-tree hash.
 pub(crate) async fn capture_if_needed(
     orch: &Orchestrator,
     preview_id: &str,
@@ -297,7 +243,6 @@ pub(crate) async fn capture_if_needed(
         Err(error) => return CaptureOutcome::Failed(error),
     };
     if record.routes.is_empty() {
-        // Naming routes is the branch's obligation, not a harness outage.
         return CaptureOutcome::Superseded;
     }
     let lock = branch_lock(&record.project_id, &record.branch);
@@ -385,8 +330,6 @@ async fn capture_record(
         }
     }
 
-    // The head may have moved while the routes loaded: what was captured is
-    // then not provably the hash's, and that head's own ready captures it.
     match store::load_by_id(db, preview_id).await {
         Ok(Some(now)) if now.state == "ready" && now.commit_id.as_deref() == Some(&commit) => {}
         _ => return CaptureOutcome::Superseded,
@@ -434,7 +377,6 @@ async fn capture_record(
     }
 }
 
-/// Closes a capture's webview on every exit path.
 struct CloseOnDrop {
     tx: BrowserCommandTx,
     id: String,
@@ -455,8 +397,6 @@ enum RouteFailure {
     Branch(String),
 }
 
-/// Load `url` in a fresh hidden webview, wait for it to load and settle, and
-/// return its PNG. The webview is closed whatever happens.
 async fn capture_route(
     orch: &Orchestrator,
     tx: &BrowserCommandTx,
@@ -470,7 +410,7 @@ async fn capture_route(
         id: id.clone(),
         label: label.clone(),
     };
-    // Subscribed before the open, so a fast load cannot race the wait.
+    // WHY: Subscribe before opening so an immediate load cannot be missed.
     let mut nav = orch.browser_nav_events.subscribe();
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut replies = orch.browser_bridge_responses.subscribe();
@@ -497,8 +437,7 @@ async fn capture_route(
     .await
     .map_err(|_| RouteFailure::Harness("the host did not acknowledge the webview".into()))?;
     ack?;
-    // A hidden webview's timers and frames are throttled; holding it realized
-    // off-screen lets the app render before the snapshot.
+    // WHY: Hidden webviews throttle timers and frames; realizing this one off-screen lets it render.
     let _priming = RenderPrimingGuard::begin(tx, &id);
     if browsers::await_browser_nav(&mut nav, &id, budgets.load, true)
         .await
@@ -510,8 +449,6 @@ async fn capture_route(
         )));
     }
     tokio::time::sleep(budgets.settle).await;
-    // Once branch content runs it can stall the renderer and snapshot. A
-    // timeout or an untyped snapshot error is not proof of a host outage.
     let data = browsers::capture_browser_png(
         orch.browser_command_tx.as_ref(),
         &orch.browser_bridge_responses,
@@ -527,7 +464,6 @@ async fn capture_route(
         })
 }
 
-/// A route's address on the preview's origin.
 fn route_url(origin: &str, path: &str) -> String {
     let origin = origin.trim_end_matches('/');
     if path.starts_with('/') {

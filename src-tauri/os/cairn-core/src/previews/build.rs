@@ -1,33 +1,3 @@
-//! Preview runner builds on disk: where a runner's Cargo target lives, how a
-//! branch's target is seeded from main's, the build lock that keeps a target
-//! from being cloned or evicted mid-build, and the count cap that bounds them.
-//!
-//! This module owns layout and housekeeping only. The preview lifecycle
-//! service submits `cargo build -p cairn-orch` through cairn-exec and calls in
-//! here around it: it holds the target's [`TargetLock`] for the build,
-//! [`touch_target`]s it on each build or use, and runs [`evict_targets`] after.
-//!
-//! Layout, beneath the `previews_root` the caller passes (`<build root>/previews`
-//! on the executor's build volume, never the home volume):
-//!
-//! ```text
-//! targets/main-<backend key>/      the shared main runner's target
-//! targets/branch-<slug>/           a backend-changing branch's own target
-//! <target>/debug/cairn-orch        the built runner
-//! <target>/.preview-build.lock     held while a build, clone or eviction uses it
-//! ```
-//!
-//! A branch target starts as a copy-on-write clone of main's warm target, so a
-//! branch's first build is incremental rather than the 17 to 20 minute cold
-//! build (`docs/measurements/preview-timings-2026-12.md`, S4). A clone of a
-//! target Cargo is writing is not a point-in-time snapshot: it can capture a
-//! truncated artifact whose fingerprint was already flushed (CAIRN-2622,
-//! `docs/dev-instances.md`). Seeding therefore holds main's build lock for the
-//! length of the clone and refuses while a build holds it.
-//!
-//! Entries in `targets/` whose names start with `.` are this module's
-//! transients (clone staging, lock staging, `.evicting-*`), never targets.
-
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs;
@@ -40,20 +10,14 @@ use cairn_common::process_identity::{process_is_alive, process_presence, process
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Branch targets kept beyond those in use; older unused ones are evicted.
 pub const BRANCH_TARGET_CAP: usize = 3;
-/// The build lock's file name, inside the target it guards.
 pub const BUILD_LOCK: &str = ".preview-build.lock";
 
 const TARGETS: &str = "targets";
 const MAIN_PREFIX: &str = "main-";
 const BRANCH_PREFIX: &str = "branch-";
 const EVICTING_PREFIX: &str = ".evicting-";
-/// Longest branch slug kept verbatim; longer ones are cut and suffixed with a
-/// digest of the whole branch name, so they stay distinct.
 const SLUG_MAX: usize = 80;
-/// Entries a size walk visits per target before it stops and reports a lower
-/// bound. A warm `cairn-orch` debug target holds well under this.
 const REPORT_ENTRY_BOUND: u64 = 2_000_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -79,13 +43,10 @@ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> TargetError
     move |source| TargetError::Io { context, source }
 }
 
-/// The directory holding every preview target.
 pub fn targets_dir(previews_root: &Path) -> PathBuf {
     previews_root.join(TARGETS)
 }
 
-/// The shared main runner's target for `backend_key`
-/// ([`super::select::backend_tree_key`], a lowercase hex digest).
 pub fn main_target(previews_root: &Path, backend_key: &str) -> Result<PathBuf, TargetError> {
     let valid = !backend_key.is_empty()
         && backend_key.len() <= 128
@@ -98,17 +59,10 @@ pub fn main_target(previews_root: &Path, backend_key: &str) -> Result<PathBuf, T
     Ok(targets_dir(previews_root).join(format!("{MAIN_PREFIX}{backend_key}")))
 }
 
-/// The target of the runner built from `branch`.
 pub fn branch_target(previews_root: &Path, branch: &str) -> PathBuf {
     targets_dir(previews_root).join(format!("{BRANCH_PREFIX}{}", branch_slug(branch)))
 }
 
-/// A branch's target name: the dev-instance key for the branch
-/// ([`cairn_common::paths::dev_instance_slug`]), cut to [`SLUG_MAX`] with a
-/// digest suffix when longer, and a digest alone when the name has no
-/// alphanumerics. Two branches that differ only in punctuation share a slug;
-/// a shared target costs only rebuilds, since Cargo fingerprints by content,
-/// and the build lock keeps two builds out of it at once.
 pub fn branch_slug(branch: &str) -> String {
     match cairn_common::paths::dev_instance_slug(branch) {
         Some(slug) if slug.len() <= SLUG_MAX => slug,
@@ -123,21 +77,17 @@ pub fn branch_slug(branch: &str) -> String {
     }
 }
 
-/// The runner `cargo build -p cairn-orch` leaves in `target`.
 pub fn runner_binary(target: &Path) -> PathBuf {
     target
         .join("debug")
         .join(format!("cairn-orch{}", std::env::consts::EXE_SUFFIX))
 }
 
-/// Who holds a target's build lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LockHolder {
     pub pid: u32,
-    /// The holder's kernel start time, so a reused pid is not mistaken for it.
     pub start_token: Option<String>,
-    /// Tells this acquisition apart from another by the same process.
     nonce: String,
 }
 
@@ -159,8 +109,6 @@ impl LockHolder {
     }
 }
 
-/// A held build lock. Dropping it releases the lock, unless the lock file has
-/// since moved (an evicted target) or been replaced.
 #[derive(Debug)]
 #[must_use = "the lock is released when this is dropped"]
 pub struct TargetLock {
@@ -180,8 +128,6 @@ impl Drop for TargetLock {
     }
 }
 
-/// The lock file's holder, or `None` when there is no lock file. A lock file
-/// this module did not write reads as a holder that is gone.
 fn read_holder(path: &Path) -> Option<LockHolder> {
     let bytes = fs::read(path).ok()?;
     Some(
@@ -193,13 +139,8 @@ fn read_holder(path: &Path) -> Option<LockHolder> {
     )
 }
 
-/// Take `target`'s build lock: held by whoever builds in, clones or evicts the
-/// target. Fails with [`TargetError::Locked`] while a live process holds it; a
-/// lock left by a process that has exited is reclaimed.
-///
-/// The lock file is written in full beside the targets and hard-linked into
-/// place, which fails if one exists, so a reader never sees a partial lock.
-/// Reclaiming a stale lock assumes one orchestrator manages a build root.
+// WHY: Publish a complete lock by hard link so readers never see a partial holder.
+// Stale-lock reclamation assumes one orchestrator owns the build root.
 pub fn acquire_build_lock(target: &Path) -> Result<TargetLock, TargetError> {
     if !target.is_dir() {
         return Err(TargetError::Missing(target.to_path_buf()));
@@ -247,20 +188,16 @@ pub fn acquire_build_lock(target: &Path) -> Result<TargetLock, TargetError> {
     )))
 }
 
-/// The live holder of `target`'s build lock, if any.
 pub fn lock_holder(target: &Path) -> Option<LockHolder> {
     read_holder(&target.join(BUILD_LOCK)).filter(LockHolder::is_alive)
 }
 
-/// Mark `target` used now. Recency for eviction is the target directory's
-/// modification time, which taking or releasing its build lock also moves.
 pub fn touch_target(target: &Path) -> Result<(), TargetError> {
     fs::File::open(target)
         .and_then(|dir| dir.set_modified(SystemTime::now()))
         .map_err(io_error(format!("touch {}", target.display())))
 }
 
-/// What [`seed_branch_target`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "kind",
@@ -268,24 +205,12 @@ pub fn touch_target(target: &Path) -> Result<(), TargetError> {
     rename_all_fields = "camelCase"
 )]
 pub enum SeedOutcome {
-    /// The branch target already existed and was left alone.
     Existing,
-    /// The branch target is a clone of main's, so its first build is warm.
     Cloned { elapsed_ms: u64 },
-    /// The branch target was created empty, so its first build is cold.
     Cold { reason: String },
 }
 
-/// Create `branch_target` as a copy-on-write clone of `main_target` when it
-/// does not exist yet.
-///
-/// The clone is staged beside the target and renamed into place
-/// ([`cow::clone_tree`]), so a failed clone leaves nothing. Main's build lock is
-/// held across it and the clone refused with [`TargetError::Locked`] while a
-/// build holds it. Where main has no target yet, or the volume cannot clone
-/// (decided by probing, not by platform), the branch target is created empty
-/// and the outcome says why: there is no byte-copy fallback, since copying
-/// gigabytes would cost about what the cold build does.
+// WHY: A clone of a target Cargo is writing can pair a truncated artifact with a finished fingerprint.
 pub fn seed_branch_target(
     main_target: &Path,
     branch_target: &Path,
@@ -341,7 +266,6 @@ fn seed_with(
     }
 }
 
-/// Which runner a target builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TargetKind {
@@ -393,25 +317,13 @@ fn list_targets(previews_root: &Path) -> Result<Vec<Listed>, TargetError> {
     Ok(listed)
 }
 
-/// What [`evict_targets`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Eviction {
-    /// Target names removed.
     pub evicted: Vec<String>,
-    /// Target names that were due for eviction but whose build lock was held.
     pub skipped_held: Vec<String>,
 }
 
-/// Bound the targets: keep the newest main target, evicting older ones, and
-/// evict the least recently used branch targets until at most
-/// [`BRANCH_TARGET_CAP`] remain. A branch in `live_branches` (by
-/// [`branch_slug`]) and any target whose build lock is held are never evicted,
-/// so more than the cap remain when more than that are in use.
-///
-/// An evicted target is locked, renamed to a `.evicting-*` sibling, and only
-/// then deleted, so a build never races a recursive delete. Leftovers from an
-/// interrupted pass are removed first.
 pub fn evict_targets(
     previews_root: &Path,
     live_branches: &HashSet<String>,
@@ -466,7 +378,6 @@ fn evict_one(dir: &Path, target: &Listed, eviction: &mut Eviction) -> Result<boo
     ));
     fs::rename(&target.path, &doomed)
         .map_err(io_error(format!("set aside {}", target.path.display())))?;
-    // The lock file moved with the directory; dropping the guard finds nothing.
     drop(lock);
     if let Err(error) = fs::remove_dir_all(&doomed) {
         tracing::warn!(
@@ -491,35 +402,24 @@ fn sweep_evicting(dir: &Path) {
     }
 }
 
-/// One target's footprint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetUsage {
     pub name: String,
     pub kind: TargetKind,
-    /// Logical bytes of the files beneath the target. A branch target cloned
-    /// from main's shares its blocks until the branch's builds rewrite them,
-    /// so this overstates what the target occupies on disk until it diverges.
     pub bytes: u64,
-    /// False when the walk stopped at its entry bound, making `bytes` a lower
-    /// bound.
     pub bytes_complete: bool,
     pub last_used_unix_ms: u64,
 }
 
-/// Every preview target's size and recency, and the build volume's free space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetReport {
-    /// Most recently used first.
     pub targets: Vec<TargetUsage>,
     pub free_bytes_on_volume: u64,
-    /// The sum of the targets' logical bytes; see [`TargetUsage::bytes`].
     pub total_bytes: u64,
 }
 
-/// Report the targets beneath `previews_root`. Blocking: it walks every target
-/// and reads the volume, so call it off an async runtime's workers.
 pub fn report_targets(previews_root: &Path) -> Result<TargetReport, TargetError> {
     report_with_bound(previews_root, REPORT_ENTRY_BOUND)
 }
@@ -550,9 +450,6 @@ fn report_with_bound(previews_root: &Path, bound: u64) -> Result<TargetReport, T
     })
 }
 
-/// The logical size of the files beneath `root`, not following symlinks, and
-/// whether the walk finished within `bound` entries. Entries that vanish
-/// mid-walk (a build running) are skipped.
 fn logical_bytes(root: &Path, bound: u64) -> (u64, bool) {
     let mut bytes = 0u64;
     let mut visited = 0u64;
@@ -664,7 +561,6 @@ mod tests {
         lock.release();
         assert!(!target.join(BUILD_LOCK).exists());
 
-        // This pid under a start token it never had: a holder that has exited.
         let dead = LockHolder {
             pid: std::process::id(),
             start_token: Some("not-this-process".into()),
@@ -769,7 +665,6 @@ mod tests {
         }
         fs::create_dir_all(dir.join(".evicting-branch-old-1/debug")).unwrap();
 
-        // Locks first: taking one writes into the target and moves its mtime.
         let held_branch = acquire_build_lock(&branch_target(root, "a")).unwrap();
         let held_main = acquire_build_lock(&main_target(root, "cccc").unwrap()).unwrap();
         for (age, name) in branches.iter().enumerate() {
@@ -793,8 +688,6 @@ mod tests {
             vec!["branch-a", "branch-b", "branch-e", "main-bbbb", "main-cccc"]
         );
         drop((held_branch, held_main));
-        // Releasing a lock counts as use; age main-cccc again so it is the
-        // older main once nothing holds it.
         stamp(&main_target(root, "cccc").unwrap(), 10);
 
         let again = evict_targets(root, &HashSet::new()).unwrap();

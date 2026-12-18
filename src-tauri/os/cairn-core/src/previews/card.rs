@@ -1,9 +1,3 @@
-//! The PR card's view of its branch's preview, and opening the preview from
-//! there. The card is the operator's surface (docs/previews.md, "The human
-//! surface"): a status, a Preview button, the named routes and their
-//! screenshots. Everything here is evidence for the reviewer; none of it
-//! bears on whether the pull request can merge.
-
 use std::time::Duration;
 
 use serde::Serialize;
@@ -13,30 +7,20 @@ use super::lifecycle::{self, EnsureRequest, PreviewSource, PreviewView};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
-/// How long opening from the card waits for `ready` or `failed`: the
-/// resource's default ensure wait. A branch that builds its own runner can
-/// outlast it and answers `building`; the card keeps polling.
 const OPEN_WAIT: Duration = Duration::from_secs(300);
 
-/// Who opens a preview from the card. The card is the operator's alone.
 const CARD_ACTOR: &str = "operator";
 
-/// What the PR card shows for its branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewCard {
     pub branch: String,
-    /// The issue the pull request belongs to, for the banner's `#N`.
     pub issue_number: Option<i64>,
-    /// Whether the branch changes what a preview shows.
     pub relevant: bool,
-    /// The branch's preview, live or as it last stood.
     pub preview: Option<PreviewView>,
-    /// The routes captured at the most recently captured UI tree.
     pub captures: Vec<RouteCapture>,
 }
 
-/// The branch a pull request's owning job previews.
 struct Subject {
     project_id: String,
     branch: String,
@@ -70,14 +54,12 @@ async fn subject(orch: &Orchestrator, job_id: &str) -> Result<Subject, String> {
     })
 }
 
-/// The card for the pull request `job_id` owns.
 pub async fn card(orch: &Orchestrator, job_id: &str) -> Result<PreviewCard, String> {
     let subject = subject(orch, job_id).await?;
     let relevant = match super::relevance::for_branch(orch, &subject.project_id, &subject.branch)
         .await
     {
         Ok(relevant) => relevant,
-        // Unknown is shown as relevant: the Preview button stays offered.
         Err(error) => {
             tracing::warn!(%error, branch = %subject.branch, "could not read what the branch changed");
             true
@@ -101,9 +83,6 @@ pub async fn card(orch: &Orchestrator, job_id: &str) -> Result<PreviewCard, Stri
     })
 }
 
-/// Ensure the branch's preview is running, starting it again when it stopped
-/// or failed, and record `opened` from `pr_card` once it is ready. The caller
-/// opens the pane on the returned URL.
 pub async fn open_from_card(orch: &Orchestrator, job_id: &str) -> Result<PreviewView, String> {
     let subject = subject(orch, job_id).await?;
     let view = lifecycle::ensure(

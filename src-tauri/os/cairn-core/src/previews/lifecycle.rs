@@ -1,20 +1,3 @@
-//! Main's preview service: starts, follows and stops branch previews
-//! (`docs/previews.md`).
-//!
-//! A preview is one residency on the colocated executor, held under
-//! [`ResidencyHolder::BranchPreview`], whose cell is the branch's checkout at
-//! its head. Vite runs there as the resident `vite`; a branch that changes the
-//! backend also runs its own `cairn-orch --preview` there as `runner`. UI-only
-//! branches share one runner built from main, held in a residency of its own
-//! per project. Every runner runs over its own copy-on-write clone of the
-//! newest sanitized seed, in a home under `<build root>/previews` with a fresh
-//! `mcp_auth_secret` and nothing else of the operator's.
-//!
-//! The durable record is [`super::store`]; what lives only in this process is
-//! the handles a live preview needs to be stopped (its fence, ports, home and
-//! log tail). A runner that restarts therefore stops every preview its
-//! predecessor left ([`sweep_startup`]) rather than adopting them.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
@@ -45,14 +28,9 @@ use super::store::{self, EventKind, PreviewEvent, PreviewRecord};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
-/// UI-only previews held at once: bound by memory, one Vite on the full
-/// checkout being a 2.1 GB footprint.
 pub const UI_ONLY_CAP: usize = 4;
-/// Previews with their own runner held at once.
 pub const RUST_TOUCHING_CAP: usize = 3;
-/// How long a preview nobody reads, writes or opens stays up.
 pub const IDLE_AFTER: Duration = Duration::from_secs(30 * 60);
-/// How often the idle sweep looks.
 pub const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 const VITE_KEY: &str = "vite";
@@ -60,11 +38,9 @@ const RUNNER_KEY: &str = "runner";
 const RENEW_INTERVAL: Duration = Duration::from_secs(10);
 const LEASE_TIMEOUT_MS: u64 = 30_000;
 const RECLAIM_GRACE_MS: u64 = 10_000;
-/// One Vite on the full checkout, measured.
 const VITE_MEMORY_BYTES: u64 = 2_100 * 1024 * 1024;
 const RUNNER_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 const CHECKOUT_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Ports previews serve on, chosen within by a digest of the `preview:` key.
 const PORT_RANGE: std::ops::Range<u16> = 47_100..47_400;
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -72,10 +48,8 @@ const BUILD_TIMEOUT_MS: u64 = 90 * 60 * 1000;
 const PLACEMENT_WAIT_MS: u64 = 15 * 60 * 1000;
 const INSTALL_TIMEOUT_MS: u64 = 20 * 60 * 1000;
 const LOG_TAIL: usize = 200;
-/// What makes a seed, named where a preview has none.
 const SEED_COMMAND: &str = "bun scripts/db-census-window.ts --kind preview-seed --source ~/.cairn --log <runner log> --report <report.json> --clone-helper <db-census-clone> -- <main's cairn-orch> preview-seed --source {clone} --out <build root>/previews/seeds/<stamp>";
 
-/// Who asked for a preview, as `preview_events.source` spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PreviewSource {
@@ -94,22 +68,17 @@ impl PreviewSource {
     }
 }
 
-/// Start a branch's preview, or join the one already running.
 #[derive(Debug, Clone)]
 pub struct EnsureRequest {
     pub project_id: String,
     pub branch: String,
     pub issue_id: Option<String>,
-    /// The node whose resource asked; `cairn:~/preview` resolves through it.
     pub job_id: Option<String>,
-    /// Empty keeps the routes the preview already has.
     pub routes: Vec<Route>,
     pub source: PreviewSource,
     pub actor: Option<String>,
 }
 
-/// How long the parts of a start took. The build width is the job count
-/// admission granted the build, quoted with its time.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewTimings {
@@ -120,7 +89,6 @@ pub struct PreviewTimings {
     pub runner_ready_ms: Option<u64>,
 }
 
-/// A preview as its resource shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewView {
@@ -128,25 +96,20 @@ pub struct PreviewView {
     pub project_id: String,
     pub branch: String,
     pub issue_id: Option<String>,
-    /// `building`, `starting`, `ready`, `failed` or `stopped`.
     pub state: String,
-    /// `branch` or `cairn` when launch failed, or `cairn` for a capture outage.
     pub failure_attribution: Option<String>,
     pub failure: Option<PreviewFailure>,
-    /// `shared` or `branch`.
     pub runner_kind: String,
     pub runner_commit: Option<String>,
     pub commit_id: Option<String>,
     pub url: Option<String>,
     pub routes: Vec<Route>,
     pub seed_built_at: Option<u64>,
-    /// The installed runner's seed refresh, when this runner owes the seed.
     pub seed_refresh: Option<super::refresh::SeedRefreshStatus>,
     pub started_at: u64,
     pub ready_at: Option<u64>,
     pub stopped_at: Option<u64>,
     pub stop_reason: Option<String>,
-    /// When an untouched live preview is stopped; `None` once it has stopped.
     pub idle_deadline_unix_ms: Option<u64>,
     pub timings: PreviewTimings,
     pub log_tail: Vec<String>,
@@ -167,7 +130,6 @@ pub struct FailureSection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PreviewError {
-    /// Previews cannot run here, or the request is not one this service takes.
     #[error("{0}")]
     Refused(String),
     #[error("this project has no preview of {branch}")]
@@ -176,7 +138,6 @@ pub enum PreviewError {
     Store(String),
 }
 
-/// Who a failure belongs to: the branch's own code, or Cairn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attribution {
     Branch,
@@ -244,7 +205,6 @@ fn branch_failure(message: impl Into<String>) -> Failure {
     Failure::new(Attribution::Branch, message)
 }
 
-/// Which runner a preview talks to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunnerKind {
     Shared,
@@ -275,31 +235,19 @@ impl RunnerKind {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pure rules: origins, caps, idleness, ports, placement roots, seeds.
-// ---------------------------------------------------------------------------
-
-/// A live preview's Vite origin, as the allowlists are computed from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveOrigin {
     pub kind: RunnerKind,
     pub origin: String,
 }
 
-/// Whose Origin allowlist is being computed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AllowlistFor {
-    /// The operator's own runner. Previews never touch its allowlist.
     Live,
-    /// The runner shared by UI-only previews.
     Shared,
-    /// A branch's own runner, serving the preview with this origin.
     Branch { origin: String },
 }
 
-/// The browser origins a runner admits. The shared runner admits exactly the
-/// live UI-only Vite origins; a branch runner admits its own Vite only; the
-/// live runner is given none of them.
 pub fn allowlist(target: &AllowlistFor, live: &[LiveOrigin]) -> BTreeSet<String> {
     match target {
         AllowlistFor::Live => BTreeSet::new(),
@@ -312,7 +260,6 @@ pub fn allowlist(target: &AllowlistFor, live: &[LiveOrigin]) -> BTreeSet<String>
     }
 }
 
-/// A live preview as the caps see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapCandidate {
     pub id: String,
@@ -327,8 +274,6 @@ pub fn cap_for(kind: RunnerKind) -> usize {
     }
 }
 
-/// The preview to stop so one more of `kind` fits: the least recently touched
-/// of that kind, when that kind is at its cap. `None` when it fits already.
 pub fn eviction_victim(live: &[CapCandidate], kind: RunnerKind) -> Option<String> {
     let same: Vec<&CapCandidate> = live.iter().filter(|preview| preview.kind == kind).collect();
     if same.len() < cap_for(kind) {
@@ -343,7 +288,6 @@ pub fn eviction_victim(live: &[CapCandidate], kind: RunnerKind) -> Option<String
         .map(|preview| preview.id.clone())
 }
 
-/// When a preview last touched at `touched_at` stops for idleness.
 pub fn idle_deadline(touched_at: u64) -> u64 {
     touched_at.saturating_add(IDLE_AFTER.as_millis() as u64)
 }
@@ -352,9 +296,6 @@ pub fn is_idle(touched_at: u64, now: u64) -> bool {
     now >= idle_deadline(touched_at)
 }
 
-/// A free port for `key` (a `preview:` key): the range is entered at a digest
-/// of the key, so a preview tends to get the same port each start, and walked
-/// past ports another preview holds or something answers on.
 pub fn allocate_port(key: &str, taken: &HashSet<u16>, in_use: impl Fn(u16) -> bool) -> Option<u16> {
     let span = PORT_RANGE.end - PORT_RANGE.start;
     let digest = Sha256::digest(key.as_bytes());
@@ -364,16 +305,11 @@ pub fn allocate_port(key: &str, taken: &HashSet<u16>, in_use: impl Fn(u16) -> bo
         .find(|port| !taken.contains(port) && !in_use(*port))
 }
 
-/// Whether something accepts a connection on loopback `port`.
 fn port_answers(port: u16) -> bool {
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
 }
 
-/// Where previews live: `<build root>/previews` on the colocated executor's
-/// declared build root. Refused when no root is declared, when the root is
-/// the Cairn home (the executor's default), or when it lies in the operator's
-/// home: a preview's bytes never land on the home volume.
 pub fn previews_root_for(
     build_root: Option<&Path>,
     cairn_home: &Path,
@@ -399,8 +335,6 @@ pub fn previews_root_for(
     Ok(root.join("previews"))
 }
 
-/// The newest finished seed under `<previews root>/seeds`: a directory with
-/// both its manifest and its database.
 pub fn newest_seed(previews_root: &Path) -> Option<(PathBuf, SeedManifest)> {
     std::fs::read_dir(previews_root.join("seeds"))
         .ok()?
@@ -416,10 +350,6 @@ fn skipped_dir(name: &str) -> bool {
     name == "node_modules" || name == "target" || name.starts_with('.')
 }
 
-/// A checkout's dependency manifests: every `package.json` and `bun.lock`
-/// outside `node_modules`, by path relative to `root`. A nested `bun.lock`
-/// belongs to a separate install a lifecycle script may run (`cd api && bun
-/// install`), so it is staged and cached like the root's.
 pub fn dependency_manifests(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut found = BTreeMap::new();
     let mut pending = vec![(root.to_path_buf(), 0usize)];
@@ -446,8 +376,6 @@ pub fn dependency_manifests(root: &Path) -> BTreeMap<String, Vec<u8>> {
     found
 }
 
-/// The `node_modules` directories of a checkout's packages (the root's and
-/// each workspace's), relative to `root`.
 fn node_modules_dirs(root: &Path) -> Vec<PathBuf> {
     dependency_manifests(root)
         .keys()
@@ -462,10 +390,6 @@ fn node_modules_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The networked cache fill: a scripts-off `bun install` in every staged
-/// directory holding a `bun.lock`, so an install a lifecycle script starts
-/// against a nested lockfile finds its tarballs in the cache too when the
-/// confined step runs it without network.
 fn dependency_cache_script(staged: &Path, manifests: &BTreeMap<String, Vec<u8>>) -> String {
     manifests
         .keys()
@@ -507,14 +431,9 @@ fn shared_holder_id(project_id: &str) -> String {
     format!("shared-{project_id}")
 }
 
-// ---------------------------------------------------------------------------
-// The service's in-process state.
-// ---------------------------------------------------------------------------
-
 type LogTail = Arc<StdMutex<VecDeque<String>>>;
 type Exits = Arc<StdMutex<Vec<(String, Option<i32>)>>>;
 
-/// What a live preview needs to be followed and stopped.
 struct LivePreview {
     id: String,
     project_id: String,
@@ -526,9 +445,7 @@ struct LivePreview {
     vite_port: Option<u16>,
     runner_port: Option<u16>,
     origin: Option<String>,
-    /// A branch runner's home, deleted with the preview.
     runner_home: Option<PathBuf>,
-    /// Vite's spec, to restart it over a new head.
     vite_spec: Option<ResidentProcessSpec>,
     timings: PreviewTimings,
     log: LogTail,
@@ -548,7 +465,6 @@ impl LivePreview {
     }
 }
 
-/// The runner built from main, shared by a project's UI-only previews.
 struct SharedRunner {
     fence: ResidencyFence,
     port: u16,
@@ -566,12 +482,9 @@ struct SharedRunner {
 
 #[derive(Default)]
 struct Service {
-    /// Live previews by id. Held only for short, non-blocking updates.
     live: Mutex<HashMap<String, LivePreview>>,
-    /// Shared runners by project. Held across a shared runner's start, so its
-    /// origin set changes one at a time.
+    // WHY: Hold this across process replacement to serialize shared-runner restarts.
     shared: Mutex<HashMap<String, SharedRunner>>,
-    /// One preview build at a time.
     build: Mutex<()>,
 }
 
@@ -585,14 +498,12 @@ fn push_log(log: &LogTail, line: impl Into<String>) {
     }
 }
 
-/// Add a line to a live preview's log tail; nothing when it is not live.
 pub(super) async fn log_line(id: &str, line: String) {
     if let Some(live) = SERVICE.live.lock().await.get(id) {
         push_log(&live.log, line);
     }
 }
 
-/// Follow one residency's process output into a log tail, and note exits.
 fn watch_processes(
     orch: &Orchestrator,
     fence: &ResidencyFence,
@@ -683,10 +594,6 @@ async fn taken_ports() -> HashSet<u16> {
     taken
 }
 
-// ---------------------------------------------------------------------------
-// Public API.
-// ---------------------------------------------------------------------------
-
 fn refuse_in_preview_runner() -> Result<(), PreviewError> {
     if is_preview_runner() {
         return Err(PreviewError::Refused(
@@ -706,9 +613,6 @@ fn named_routes(requested: &[Route], existing: Option<&PreviewRecord>) -> Vec<Ro
     }
 }
 
-/// Start the branch's preview, or join the one already running, and wait up
-/// to `wait` for it to be ready or failed. Idempotent: a second ensure of a
-/// live preview updates its routes and touches it.
 pub async fn ensure(
     orch: &Orchestrator,
     request: EnsureRequest,
@@ -838,7 +742,6 @@ pub async fn ensure(
         })
 }
 
-/// A branch's preview, live or as it last stood.
 pub async fn get(
     orch: &Orchestrator,
     project_id: &str,
@@ -853,7 +756,6 @@ pub async fn get(
     Ok(Some(view(orch, record).await))
 }
 
-/// A project's previews, most recently touched first.
 pub async fn list(orch: &Orchestrator, project_id: &str) -> Result<Vec<PreviewView>, PreviewError> {
     let records = store::list(&orch.db.local, project_id)
         .await
@@ -865,9 +767,6 @@ pub async fn list(orch: &Orchestrator, project_id: &str) -> Result<Vec<PreviewVi
     Ok(views)
 }
 
-/// Stop the branch's preview and start it again from its head, keeping its
-/// routes. Returns as soon as the new start is under way; an [`ensure`] joins
-/// it and waits.
 pub async fn restart(
     orch: &Orchestrator,
     project_id: &str,
@@ -904,9 +803,6 @@ pub async fn restart(
     .await
 }
 
-/// Stop the branch's preview: every process through the executor's TERM,
-/// wait, KILL, its residency released, its runner home deleted and its ports
-/// checked free. `None` when the branch never had one.
 pub async fn stop(
     orch: &Orchestrator,
     project_id: &str,
@@ -962,7 +858,6 @@ pub async fn stop(
     get(orch, project_id, branch).await
 }
 
-/// A read or open of the preview: it extends the idle deadline.
 pub async fn touch(
     orch: &Orchestrator,
     project_id: &str,
@@ -974,10 +869,6 @@ pub async fn touch(
         .map_err(PreviewError::Store)
 }
 
-/// Record that a ready preview was opened: the instrument's `opened` event,
-/// which devops reads by its `source`. Opening is use, so it also touches the
-/// preview. `false`, with nothing recorded, when the branch has no ready
-/// preview to open.
 pub async fn record_opened(
     orch: &Orchestrator,
     project_id: &str,
@@ -1078,8 +969,6 @@ async fn record_event(
     }
 }
 
-/// Rewrite a preview's row through `change`, when it is still the preview
-/// `id` names.
 async fn transition(
     orch: &Orchestrator,
     id: &str,
@@ -1093,12 +982,6 @@ async fn transition(
     Some(record)
 }
 
-// ---------------------------------------------------------------------------
-// Hooks.
-// ---------------------------------------------------------------------------
-
-/// Stop the previews of a resolving issue: those it started, and those of the
-/// branches it owns.
 pub(crate) async fn stop_issue_previews(
     orch: &Orchestrator,
     issue_id: &str,
@@ -1129,8 +1012,6 @@ pub(crate) async fn stop_issue_previews(
     }
 }
 
-/// A branch landed: its preview stops. Detached, so a landing never waits on
-/// a teardown.
 pub(crate) fn note_branch_merged(orch: &Orchestrator, project_id: &str, branch: &str) {
     if is_preview_runner() {
         return;
@@ -1143,8 +1024,6 @@ pub(crate) fn note_branch_merged(orch: &Orchestrator, project_id: &str, branch: 
     });
 }
 
-/// A branch's head moved: its live preview follows ([`follow_branch_head`]),
-/// detached so the commit that moved it never waits on Vite.
 pub(crate) fn note_branch_head(orch: &Orchestrator, project_id: &str, branch: &str, new_tip: &str) {
     if is_preview_runner() {
         return;
@@ -1160,10 +1039,6 @@ pub(crate) fn note_branch_head(orch: &Orchestrator, project_id: &str, branch: &s
     });
 }
 
-/// A branch's head moved: a live preview follows it. A UI-only preview's
-/// checkout is refreshed and its Vite restarted over the new commit; a
-/// preview whose runner choice changes, or that runs its own runner, starts
-/// again from the new head.
 async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str, new_tip: &str) {
     if is_preview_runner() {
         return;
@@ -1239,10 +1114,6 @@ async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str,
     }
 }
 
-/// The runner's startup sweep: no preview outlives the process that started
-/// it, so every row not stopped is marked stopped, every `BranchPreview`
-/// residency the executor still holds is released, and the homes, scratch and
-/// staged dependency directories under the previews root are deleted.
 pub async fn sweep_startup(orch: &Orchestrator) -> Result<usize, String> {
     if is_preview_runner() {
         return Ok(0);
@@ -1296,8 +1167,6 @@ pub async fn sweep_startup(orch: &Orchestrator) -> Result<usize, String> {
     }
 }
 
-/// Stop every live preview nobody has touched for [`IDLE_AFTER`]. Returns how
-/// many it stopped.
 pub async fn sweep_idle(orch: &Orchestrator) -> usize {
     if is_preview_runner() {
         return 0;
@@ -1319,7 +1188,6 @@ pub async fn sweep_idle(orch: &Orchestrator) -> usize {
     stopped
 }
 
-/// The idle sweep, every [`IDLE_SWEEP_INTERVAL`] for the life of the runner.
 pub fn spawn_idle_sweep(orch: Orchestrator) {
     if is_preview_runner() {
         return;
@@ -1336,14 +1204,6 @@ pub fn spawn_idle_sweep(orch: Orchestrator) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Launch.
-// ---------------------------------------------------------------------------
-
-/// The one placement gate for preview work: the colocated executor, and only
-/// when it speaks the protocol preview work needs, the newest of which is a
-/// preview process's own temp ([`PeerFeature::PreviewTemp`]). Returns its
-/// executor id.
 fn preview_peer(orch: &Orchestrator) -> Result<String, Failure> {
     match orch.fleet.colocated_executor_protocol() {
         None => Err(cairn_failure(
@@ -1368,12 +1228,10 @@ fn previews_root(orch: &Orchestrator) -> Result<PathBuf, Failure> {
     .map_err(cairn_failure)
 }
 
-/// The previews root, or why there is none.
 pub(crate) fn previews_root_of(orch: &Orchestrator) -> Result<PathBuf, String> {
     previews_root(orch).map_err(|failure| failure.summary)
 }
 
-/// What a launch with no seed says about where one will come from.
 fn no_seed_failure(orch: &Orchestrator, seeds: &Path) -> Failure {
     let source = match orch.seed_refresh.status() {
         Some(status) => {
@@ -1426,8 +1284,6 @@ async fn project_repo(orch: &Orchestrator, project_id: &str) -> Result<(PathBuf,
     ))
 }
 
-/// The paths `branch` changed since its merge-base with `main`, with the
-/// range they were read from.
 pub(crate) async fn branch_changes(
     orch: &Orchestrator,
     repo: &Path,
@@ -1467,7 +1323,7 @@ async fn run_launch(orch: &Orchestrator, id: &str) {
     let (failure, source, actor) = {
         let live = SERVICE.live.lock().await;
         let Some(preview) = live.get(id) else {
-            // Stopped while starting: the stop owns the teardown.
+            // WHY: Removing the live entry transfers teardown to stop.
             return;
         };
         (result.err(), preview.source, preview.actor.clone())
@@ -1669,7 +1525,6 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
     })
     .await;
 
-    // Every confined process of this preview uses it as `$TMPDIR`.
     let tmp = root.join("tmp").join(id);
     std::fs::create_dir_all(&tmp)
         .map_err(|error| cairn_failure(format!("creating {}: {error}", tmp.display())))?;
@@ -1793,8 +1648,6 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-/// The commit the executor reports the fenced residency's checkout at, from
-/// its own reply; `None` when the reply is another residency's cell.
 fn reported_checkout<'a>(cell: &'a PersistentCellState, fence: &ResidencyFence) -> Option<&'a str> {
     cell.residency
         .as_ref()
@@ -1804,13 +1657,6 @@ fn reported_checkout<'a>(cell: &'a PersistentCellState, fence: &ResidencyFence) 
         .map(|residency| residency.current_base_commit.as_str())
 }
 
-/// The preview's checkout directory, once it may be read. This process reads
-/// it from its own filesystem, so the cell must be held by the colocated
-/// executor, and it holds the branch's tree only once that executor has
-/// reported the checkout at `commit`. Short of either, reading it would judge
-/// the branch by a directory Cairn has not finished preparing, so the failure
-/// is Cairn's: nothing in a branch decides where its cell lands or when its
-/// checkout completes.
 fn checked_out_cell(
     path: &str,
     reported: Option<&str>,
@@ -1837,8 +1683,6 @@ fn checked_out_cell(
     }
 }
 
-/// Acquire a preview residency and move its checkout to `commit`, returning
-/// the cell as the executor reported it once the checkout was done.
 async fn acquire_residency(
     orch: &Orchestrator,
     holder: ResidencyHolder,
@@ -1940,8 +1784,6 @@ fn started_process_generation(result: ResidencyResult, key: &str) -> Result<u64,
     }
 }
 
-/// Vite is charged no concurrency (`charged_concurrency_units` honours a
-/// declared zero for no other working kind); its memory is.
 fn vite_reservation() -> ResourceReservation {
     ResourceReservation {
         stated: None,
@@ -1968,11 +1810,8 @@ fn runner_reservation() -> ResourceReservation {
     }
 }
 
-/// The Vite env var the in-preview banner reads its `#N · sha` from.
 const LABEL_ENV: &str = "VITE_CAIRN_PREVIEW_LABEL";
 
-/// What the in-preview banner names: `#N · sha`, or the branch in place of
-/// `#N` when the preview belongs to no issue.
 pub(crate) fn preview_label(issue_number: Option<i64>, branch: &str, head: &str) -> String {
     let sha: String = head.chars().take(7).collect();
     match issue_number {
@@ -1994,7 +1833,6 @@ async fn issue_number(orch: &Orchestrator, issue_id: Option<&str>) -> Option<i64
         .flatten()
 }
 
-/// Replace one env var of a stored spec, so a restarted Vite names its new head.
 fn set_env(spec: &mut ResidentProcessSpec, key: &str, value: String) {
     spec.env.retain(|(name, _)| name != key);
     spec.env.push((key.to_string(), value));
@@ -2025,8 +1863,6 @@ fn preview_spec(
     }
 }
 
-/// The branch's Vite in browser mode, pointed at its runner
-/// (`docs/dev-instances.md`, "Browser mode").
 fn vite_spec(
     vite_port: u16,
     runner_port: u16,
@@ -2066,7 +1902,6 @@ fn vite_spec(
     )
 }
 
-/// `cairn-orch --preview` over `home`, admitting exactly `origins`.
 fn runner_spec(
     binary: &Path,
     home: &Path,
@@ -2104,9 +1939,6 @@ fn runner_spec(
     )
 }
 
-/// A runner home: a copy-on-write clone of the seed (its database, without
-/// the manifest) with a freshly minted `mcp_auth_secret` and nothing else.
-/// Returns the home and the base64 token of its secret.
 fn prepare_home(root: &Path, name: &str, seed_dir: &Path) -> Result<(PathBuf, String), String> {
     let homes = root.join("homes");
     std::fs::create_dir_all(&homes)
@@ -2146,9 +1978,6 @@ struct SharedContext<'a> {
     seed_dir: &'a Path,
 }
 
-/// The project's shared runner, started, rebuilt or restarted as needed so it
-/// runs main's current binary over the newest seed and admits exactly the
-/// live UI-only origins plus `joining`. Returns its port, token and commit.
 async fn shared_runner(
     orch: &Orchestrator,
     context: &SharedContext<'_>,
@@ -2231,7 +2060,6 @@ async fn shared_runner(
     )
     .await?;
     let started = async {
-        // The runner answers on this machine's loopback, so its cell must be here.
         checked_out_cell(
             &checkout.path,
             reported_checkout(&checkout, &fence),
@@ -2296,7 +2124,6 @@ async fn shared_runner(
     }
 }
 
-/// The origins of live UI-only previews, leaving out `except`.
 async fn live_shared_origins(except: Option<&str>) -> BTreeSet<String> {
     let live: Vec<LiveOrigin> = SERVICE
         .live
@@ -2314,8 +2141,6 @@ async fn live_shared_origins(except: Option<&str>) -> BTreeSet<String> {
     allowlist(&AllowlistFor::Shared, &live)
 }
 
-/// `cairn-orch --preview` takes its origins only at start, so changing the
-/// shared runner's allowlist restarts it over the same home.
 async fn restart_shared_process(
     orch: &Orchestrator,
     runner: &mut SharedRunner,
@@ -2345,7 +2170,6 @@ async fn restart_shared_process(
     Ok(())
 }
 
-/// A home's scratch: `<root>/homes/<name>` keeps its temp at `<root>/tmp/<name>`.
 fn sibling_tmp(home: &Path) -> PathBuf {
     let name = home
         .file_name()
@@ -2373,8 +2197,6 @@ async fn stop_shared(orch: &Orchestrator, runner: SharedRunner) {
     let _ = std::fs::remove_dir_all(&runner.home);
 }
 
-/// After a UI-only preview leaves: the shared runner drops its origin, or
-/// stops with the last.
 async fn reconcile_shared(orch: &Orchestrator, project_id: &str) {
     let origins = live_shared_origins(None).await;
     let mut shared = SERVICE.shared.lock().await;
@@ -2471,13 +2293,9 @@ struct BuildContext<'a> {
     project_id: &'a str,
     repo: &'a Path,
     commit: &'a str,
-    /// The preview's own cell, for a branch's build: its code is the branch's,
-    /// so it builds where the branch is checked out, under preview confinement.
     bound: Option<&'a ResidencyFence>,
     target: &'a Path,
     root: &'a Path,
-    /// The confined build's `$TMPDIR`: the preview's own, or the shared
-    /// runner's.
     tmp: &'a Path,
     branch_build: bool,
 }
@@ -2487,7 +2305,6 @@ struct Built {
     width: Option<u32>,
 }
 
-/// One batch of the runner build, before it is bound to a commit and cell.
 struct BuildStep {
     header: &'static str,
     script: String,
@@ -2516,17 +2333,6 @@ impl BuildContext<'_> {
     }
 }
 
-/// The runner build's batches, in order (`docs/previews.md`, "Runner selection"):
-/// fill the machine's Cargo registry from the checkout's `Cargo.lock` under
-/// the ordinary batch policy, with network, then build confined with none.
-///
-/// The fetch runs no build script, and it runs from main's repository root
-/// (`repo`) against the checkout's manifest: Cargo and rustup read
-/// `.cargo/config.toml` and `rust-toolchain.toml` from the working directory,
-/// so main's pinned toolchain and config apply and the branch's, which could
-/// name a credential provider or a toolchain binary, are never read while the
-/// network is open. Both steps use the executor's own `CARGO_HOME`, so the
-/// registry the fetch fills is the one the confined build reads.
 fn runner_build_steps(repo: &Path, target: &Path, tmp: &Path) -> [BuildStep; 2] {
     [
         BuildStep {
@@ -2554,11 +2360,6 @@ fn runner_build_steps(repo: &Path, target: &Path, tmp: &Path) -> [BuildStep; 2] 
     ]
 }
 
-/// Whose fault a failed crate fetch is. The fetch runs no branch code, so its
-/// failure is Cairn's (the network, the registry, the machine's toolchain),
-/// except Cargo's own refusal to change a branch's `Cargo.lock` that disagrees
-/// with its manifests. That one reading of output can only move a failure
-/// onto the branch, never off it, and main's own lock is never the branch's.
 fn crate_fetch_result(outcome: BatchOutcome, branch_build: bool) -> Result<(), Failure> {
     let lock_refused = matches!(
         &outcome,
@@ -2574,8 +2375,6 @@ fn crate_fetch_result(outcome: BatchOutcome, branch_build: bool) -> Result<(), F
     process_result(outcome, attribution, Phase::CrateFetch).map(|_| ())
 }
 
-/// `cargo build -p cairn-orch` into `target`, one preview build at a time,
-/// holding the target's build lock throughout, then evicting old targets.
 async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<Built, Failure> {
     let _one_at_a_time = match SERVICE.build.try_lock() {
         Ok(build) => build,
@@ -2621,10 +2420,6 @@ async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<
     Ok(Built { ms, width })
 }
 
-/// What the runner build may touch: it writes its target and its own temp,
-/// where clang and xcrun make their temporary files, and serves nothing, so
-/// it names no port and reaches no socket. It reads its crates from the
-/// machine's Cargo registry, which the crate fetch before it has filled.
 fn runner_build_sandbox(target: &Path, tmp: &Path) -> PreviewSandbox {
     PreviewSandbox {
         writable: vec![target.to_string_lossy().into_owned()],
@@ -2634,10 +2429,6 @@ fn runner_build_sandbox(target: &Path, tmp: &Path) -> PreviewSandbox {
     }
 }
 
-/// What the confined dependency install may touch: bun's cache, which the
-/// unconfined fill already holds every tarball in, and its own temp, where a
-/// native lifecycle script compiles. It serves nothing, so it names no port
-/// and reaches no socket.
 fn dependency_install_sandbox(cache: &Path, tmp: &Path) -> PreviewSandbox {
     PreviewSandbox {
         writable: vec![cache.to_string_lossy().into_owned()],
@@ -2647,10 +2438,6 @@ fn dependency_install_sandbox(cache: &Path, tmp: &Path) -> PreviewSandbox {
     }
 }
 
-/// Dependencies for the preview's checkout, without its project setup
-/// (`docs/previews.md`, "Dependencies"): main's warm `node_modules` cloned
-/// when the branch's manifests equal main's, otherwise bun's cache filled
-/// from the lockfile alone and the tree installed confined, from empty.
 #[allow(clippy::too_many_arguments)]
 async fn install_dependencies(
     orch: &Orchestrator,
@@ -2678,8 +2465,6 @@ async fn install_dependencies(
     if inputs_are_mains && clone_main_node_modules(&resolved.repo, cell) {
         return Ok(());
     }
-    // Ordinary command failures belong to the manifest owner, even when the
-    // cache fill disables scripts. Executor failures override that default.
     let attribution = if inputs_are_mains {
         Attribution::Cairn
     } else {
@@ -2752,11 +2537,6 @@ fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, String
     select::commit_has_path(&store, commit, path)
 }
 
-/// Who owns a checkout with no readable `bun.lock`, decided from the commit
-/// (`in_commit`, read from its tree in the store) and never from the
-/// directory Cairn prepared: the branch only when its commit has none. A
-/// commit that has one, or whose tree could not be read, makes the absence
-/// Cairn's, since the checkout failed to show what the branch holds.
 fn missing_lockfile(in_commit: Result<bool, String>, cell: &Path, commit: &str) -> Failure {
     let lock = cell.join("bun.lock");
     let read = std::fs::read(&lock).err().map_or_else(
@@ -2781,9 +2561,6 @@ fn missing_lockfile(in_commit: Result<bool, String>, cell: &Path, commit: &str) 
     }
 }
 
-/// Clone each of main's `node_modules` trees into the cell. False, with
-/// nothing left behind, when any cannot be cloned (a different volume, a
-/// missing tree), so the caller installs instead.
 fn clone_main_node_modules(repo: &Path, cell: &Path) -> bool {
     let trees = node_modules_dirs(repo);
     if trees.is_empty() {
@@ -2891,7 +2668,6 @@ impl Phase {
     }
 }
 
-/// Use phase ownership only when the command itself delivered a verdict.
 fn process_result(
     outcome: BatchOutcome,
     attribution: Attribution,
@@ -2986,9 +2762,6 @@ fn output_tail(output: &str) -> String {
     lines.join("\n")
 }
 
-/// One bash item on the colocated executor, through `local`'s ordinary
-/// admission. No `-j` is passed: cairn-exec sets `CARGO_BUILD_JOBS` to the
-/// width it grants.
 fn batch_request(spec: &BatchSpec<'_>, now: u64, request_id: &str) -> CellRequest {
     CellRequest {
         request_id: request_id.to_owned(),
@@ -3156,7 +2929,6 @@ fn placement_outcome(
     }
 }
 
-// Classify the executor's typed envelope, never text emitted by a process.
 fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
     match outcome {
         CellOutcome::Completed {
@@ -3177,9 +2949,6 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
             timed_out,
             ..
         } => {
-            // Only kernel evidence supplies an operation; branch text cannot override phase ownership.
-            // Path evidence is a denial the preview policy did not expect: the probes toolchains
-            // tolerate are refused without a tagged violation (`cairn_sandbox::preview_quiet_probes`).
             let denial = sandbox_denials.iter().find_map(|evidence| {
                 match (&evidence.denial, evidence.operation.as_deref()) {
                     (SandboxDenial::Path(path), Some(operation)) if !operation.is_empty() => {
@@ -3206,7 +2975,6 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
             };
             if let Some((path, operation)) = denial {
                 let note = cairn_sandbox::sandbox_denial_note(Path::new(&path), Some(&operation));
-                // The executor can also append the same note to the item body.
                 let output = item.body.replace(&format!("\n\n{note}"), "");
                 BatchOutcome::SandboxDenied {
                     header: item.header,
@@ -3234,7 +3002,6 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
     }
 }
 
-/// Poll a local preview process until it answers, failing early if it exits.
 async fn wait_for(
     port: u16,
     exits: &Exits,
@@ -3286,8 +3053,6 @@ async fn wait_for(
     }
 }
 
-/// Request the app's entry once, so Vite discovers and optimizes its
-/// dependencies before the first page load rather than reloading it.
 async fn warm_dependency_optimizer(vite_port: u16) {
     let Ok(client) = cairn_tls::client_builder()
         .timeout(Duration::from_secs(120))
@@ -3304,7 +3069,6 @@ async fn warm_dependency_optimizer(vite_port: u16) {
     }
 }
 
-/// Whether `port` stops answering within [`PORT_RELEASE_TIMEOUT`].
 async fn wait_port_free(port: u16) -> bool {
     let deadline = Instant::now() + PORT_RELEASE_TIMEOUT;
     loop {
@@ -3318,8 +3082,6 @@ async fn wait_port_free(port: u16) -> bool {
     }
 }
 
-/// Leave nothing of a preview on the host. Returns what could not be
-/// verified.
 async fn teardown(orch: &Orchestrator, mut live: LivePreview) -> Vec<String> {
     let mut problems = Vec::new();
     if let Some(keepalive) = live.keepalive.take() {

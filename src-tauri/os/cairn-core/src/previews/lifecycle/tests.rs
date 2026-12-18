@@ -12,9 +12,6 @@ fn origin(kind: RunnerKind, port: u16) -> LiveOrigin {
     }
 }
 
-/// The shared runner admits exactly the live UI-only Vite origins; an origin
-/// leaves with its preview; a branch runner admits only its own Vite; and the
-/// operator's live runner is never given a preview's origin.
 #[test]
 fn each_runner_admits_only_the_origins_it_serves() {
     let mut live = vec![
@@ -199,9 +196,6 @@ fn dependency_manifests_are_the_package_files_and_every_lock() {
     assert_eq!(node_modules_dirs(root), vec![PathBuf::from("node_modules")]);
 }
 
-/// A root postinstall that runs `cd api && bun install --frozen-lockfile`
-/// reaches `api/bun.lock` in the confined, offline install, so the networked
-/// fill installs at every lockfile, not only the root's.
 #[test]
 fn the_cache_fill_installs_at_every_lockfile() {
     let manifests: BTreeMap<String, Vec<u8>> = [
@@ -279,9 +273,6 @@ fn record(id: &str, branch: &str, state: &str) -> PreviewRecord {
     }
 }
 
-/// One row per project and branch, rewritten by every transition, with an
-/// instrument event for each; a stop through the service leaves the row
-/// stopped with its reason, and the view reads back what was written.
 #[tokio::test]
 async fn every_transition_rewrites_the_row_and_records_its_event() {
     let db = cairn_core_base::storage::migrated_test_db("preview-transitions.db").await;
@@ -328,7 +319,6 @@ async fn every_transition_rewrites_the_row_and_records_its_event() {
     assert_eq!(view.idle_deadline_unix_ms, Some(idle_deadline(1_000)));
     assert_eq!(view.timings, timings, "timings survive in the ready event");
 
-    // A second save for the same branch replaces the row rather than adding one.
     store::save(&orch.db.local, &ready).await.unwrap();
     assert_eq!(list(&orch, "proj-1").await.unwrap().len(), 1);
 
@@ -345,7 +335,6 @@ async fn every_transition_rewrites_the_row_and_records_its_event() {
             .unwrap(),
         vec!["started", "ready", "stopped"]
     );
-    // Stopping a stopped preview records nothing more.
     stop(&orch, "proj-1", "agent/ui", "again").await.unwrap();
     assert_eq!(
         store::event_kinds(&orch.db.local, "proj-1", "agent/ui")
@@ -359,7 +348,6 @@ async fn every_transition_rewrites_the_row_and_records_its_event() {
         .unwrap()
         .is_none());
 
-    // A touch moves the idle clock forward and never back.
     store::save(&orch.db.local, &record("preview-2", "agent/two", "ready"))
         .await
         .unwrap();
@@ -382,9 +370,6 @@ async fn every_transition_rewrites_the_row_and_records_its_event() {
     );
 }
 
-/// Opening a ready preview from the PR card records `opened` with source
-/// `pr_card`, the row devops reads for adoption; a preview that is not ready
-/// records nothing, since nothing was opened.
 #[tokio::test]
 async fn opening_a_ready_preview_from_the_card_records_opened_from_pr_card() {
     let db = cairn_core_base::storage::migrated_test_db("preview-opened.db").await;
@@ -460,8 +445,6 @@ async fn opening_a_ready_preview_from_the_card_records_opened_from_pr_card() {
     assert!(touched.touched_at > 1_000, "opening is use");
 }
 
-/// The runner's startup sweep: no preview outlives the process that started
-/// it, so every row not yet stopped is marked stopped with a stop event.
 #[tokio::test]
 async fn the_startup_sweep_stops_every_preview_a_previous_runner_left() {
     let db = cairn_core_base::storage::migrated_test_db("preview-startup-sweep.db").await;
@@ -497,8 +480,6 @@ async fn the_startup_sweep_stops_every_preview_a_previous_runner_left() {
     assert_eq!(sweep_startup(&orch).await.unwrap(), 0);
 }
 
-/// An issue's previews stop when it resolves: the ones its own nodes started
-/// and the ones on the branches it owns, and nobody else's.
 #[tokio::test]
 async fn resolving_an_issue_stops_its_previews_only() {
     let db = cairn_core_base::storage::migrated_test_db("preview-issue-stop.db").await;
@@ -536,9 +517,6 @@ async fn resolving_an_issue_stops_its_previews_only() {
     assert_eq!(state("agent/other").await.state, "ready");
 }
 
-/// Selection reads the branch's own diff against its merge-base with main:
-/// a frontend-only branch shares main's runner, and one that edits the
-/// frontend action manifest cairn-core's build script compiles gets its own.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_branch_is_selected_by_what_it_changed_since_main() {
@@ -568,7 +546,6 @@ async fn a_branch_is_selected_by_what_it_changed_since_main() {
         "export const a = 2;\n",
     );
     git(repo.path(), &["checkout", "-q", "main"]);
-    // Main moves on after both were cut; that is not the branches' change.
     commit("src-tauri/Cargo.toml", "[workspace]\n");
 
     let db = cairn_core_base::storage::migrated_test_db("preview-selection.db").await;
@@ -600,10 +577,6 @@ async fn a_branch_is_selected_by_what_it_changed_since_main() {
     assert_ne!(resolved.head, resolved.main_head);
 }
 
-/// Every process the preview service spawns gets a policy from the function
-/// the executor applies at spawn, names its own temp, which that policy
-/// writes, and carries no `TMPDIR` of its own; the two that serve nothing
-/// (the runner build and the dependency install) reach no loopback port.
 #[cfg(unix)]
 #[test]
 fn every_preview_step_is_confinable_and_the_portless_ones_reach_no_port() {
@@ -670,8 +643,6 @@ fn every_preview_step_is_confinable_and_the_portless_ones_reach_no_port() {
     }
 }
 
-/// The runner build's crates come from a networked fetch that runs no branch
-/// code, never from the confined build, which keeps no port and no network.
 #[test]
 fn the_runner_build_fetches_crates_with_network_then_builds_with_none() {
     use cairn_exec::preview::{preview_confinement, PREVIEWS_DIR};
@@ -719,8 +690,6 @@ fn the_runner_build_fetches_crates_with_network_then_builds_with_none() {
     );
 }
 
-/// A fetch runs no branch code: only Cargo's refusal to change a branch's
-/// lock is the branch's, and main's lock and every other failure are Cairn's.
 #[test]
 fn only_a_locked_refusal_makes_a_crate_fetch_failure_the_branch_s() {
     let failed = |output: &str| completed_batch(1, output, None);
@@ -930,9 +899,6 @@ fn executor_failures_do_not_inherit_branch_ownership() {
 
 #[test]
 fn branch_output_and_text_derived_paths_do_not_override_phase_ownership() {
-    // A failed runner build as it arrives once the toolchain probes are quiet:
-    // the compiler's error beside xcodebuild's tolerated Toolchains refusal,
-    // which leaves only a text-derived path with no kernel operation.
     let toolchains = "/Users/op/Library/Developer/Toolchains";
     let noisy_compile_error = format!(
         "error[E0308]: mismatched types\n  cargo:warning=xcodebuild: Error Domain=NSCocoaErrorDomain Code=257 NSFilePath={toolchains}, NSUnderlyingError={{Error Domain=NSPOSIXErrorDomain Code=1 \"Operation not permitted\"}}"
@@ -1029,11 +995,6 @@ fn multiline_diagnostic_splits_summary_and_details() {
     );
 }
 
-/// The preview's tree is read only from a cell the colocated executor has
-/// reported at the branch head. A cell short of the head, another residency's
-/// cell, or one held on another machine is Cairn's failure, never the branch's:
-/// a preview placed on a remote executor once had its `bun.lock` looked up at a
-/// path that did not exist on this machine, and was blamed on the branch.
 #[test]
 fn a_cell_is_read_only_once_the_colocated_executor_reports_it_at_the_head() {
     let head = "1be995c4da70f00d";
@@ -1052,8 +1013,6 @@ fn a_cell_is_read_only_once_the_colocated_executor_reports_it_at_the_head() {
     }
 }
 
-/// Whether a branch has a `bun.lock` is read from its commit, not from the
-/// checkout Cairn prepared for it.
 #[test]
 fn a_missing_bun_lock_is_the_branch_s_only_when_its_commit_has_none() {
     let repo = tempfile::tempdir().unwrap();

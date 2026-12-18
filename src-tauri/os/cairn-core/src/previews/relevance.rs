@@ -1,7 +1,3 @@
-//! Whether a diff changes what a branch preview shows: the one impact predicate
-//! behind the PR card's Preview section and the adoption metric landing
-//! journals. Relevance is evidence about a diff, never a condition on merging
-//! it: no answer here, including an error, holds a landing.
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -66,8 +62,6 @@ impl PreviewRelevance {
     }
 }
 
-/// Read the committed policy at a caller-pinned trusted default-branch revision.
-/// Never pass a candidate branch revision. Absence opts out; read/parse errors do not.
 pub fn settings_at(
     source: &ProjectConfigSource<'_>,
     repo: &Path,
@@ -93,7 +87,6 @@ pub fn settings_at(
     PreviewRelevance::from_settings(&settings)
 }
 
-/// Resolve the branch's diff and target policy from the same live range.
 pub async fn for_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -124,11 +117,6 @@ pub async fn for_branch(
         .matches(changed.iter().map(String::as_str)))
 }
 
-/// Whether the trusted default branch's preview policy matches the diff
-/// `base..candidate` a landing publishes, for the adoption metric's
-/// denominator. Configuration comes from the trusted default branch, never
-/// the candidate's. `None` when it cannot be judged: the landing records the
-/// fact as unknown and lands regardless.
 pub async fn for_landing(
     orch: &Orchestrator,
     project: &str,
@@ -238,8 +226,6 @@ mod tests {
         }
     }
 
-    /// No configuration key can turn relevance back into a merge condition:
-    /// the section admits only its impact globs.
     #[test]
     fn the_previews_section_has_no_hold_switch() {
         for yaml in [
@@ -251,10 +237,6 @@ mod tests {
         }
     }
 
-    /// Over a real non-colocated store: the trusted default-branch policy
-    /// judges the landed diff, a target with no `previews` section or no
-    /// config judges nothing relevant, a backend-only diff is not relevant, and
-    /// a workspace-config project reads its own store rather than the tree.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn landing_relevance_reads_the_trusted_policy_over_the_real_store() {

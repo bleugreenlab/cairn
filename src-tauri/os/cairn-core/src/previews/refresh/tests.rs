@@ -11,7 +11,6 @@ const LOW: f64 = 0.25;
 const MINUTE: u64 = 60 * 1000;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Noon UTC, clear of the log rotation margin.
 fn noon() -> u64 {
     chrono::DateTime::parse_from_rfc3339("2026-12-11T12:00:00Z")
         .unwrap()
@@ -49,15 +48,11 @@ fn limits() -> serde_json::Value {
     json!({ "windowMs": 900_000, "reserveMs": 60_000, "freeBytes": 60.0 * GIB, "writeHeadroomBytes": GIB })
 }
 
-/// What the fixture window does when asked to run.
 #[derive(Clone)]
 enum Window {
     Completes,
     Report(serde_json::Value),
-    /// A deadline abort, after writing this much copy progress.
     DeadlineAfter(SeedProgress),
-    /// The copier finishes a whole seed, then the window aborts on a later
-    /// check.
     OutputThenAbort,
 }
 
@@ -305,7 +300,6 @@ async fn a_free_space_refusal_is_a_postponement_naming_the_floor() {
         status.last_attempt.map(|attempt| attempt.outcome),
         Some(AttemptOutcome::Postponed)
     );
-    // Retried at the next check, with no backoff.
     h.advance(5 * MINUTE);
     h.check().await;
     assert_eq!(h.spawns.load(Ordering::SeqCst), 2);
@@ -365,8 +359,6 @@ async fn a_deadline_abort_reports_how_much_was_copied() {
     );
 }
 
-/// The copier publishes before the window's last checks; a window that then
-/// aborts must not leave a seed anything selects, before or after a restart.
 #[tokio::test]
 async fn a_complete_output_from_an_aborted_window_is_never_a_seed() {
     let mut h = Harness::new(SEED_CPU_CHECK);
@@ -383,7 +375,6 @@ async fn a_complete_output_from_an_aborted_window_is_never_a_seed() {
         h.state.status().unwrap().owed_because,
         Some(OwedBecause::OtherBuild)
     );
-    // A restarted runner derives the debt from disk alone.
     h.memory = RefreshMemory::default();
     *h.window.lock().unwrap() = Window::Completes;
     assert_eq!(h.check().await, CheckOutcome::Refreshed);
@@ -418,9 +409,6 @@ fn only_structured_cpu_aborts_before_clone_creation_postpone() {
     );
 }
 
-/// The arming sample adds the write headroom before any clone exists: a
-/// refusal there is a postponement at the 61 GiB floor, while the same
-/// refusal once the clone exists is a failure.
 #[tokio::test]
 async fn an_arming_free_space_refusal_postpones_and_a_mid_copy_one_fails() {
     let refusal = |created: bool| {
@@ -487,7 +475,6 @@ async fn shutdown_ends_a_postponement_promptly() {
 fn pruning_keeps_the_newest_two_and_only_dead_staging() {
     let dir = tempfile::tempdir().unwrap();
     let seeds = dir.path();
-    // Directory names sort opposite to build time: the manifest decides.
     for (name, at) in [("c", 1), ("b", 2), ("a", 3)] {
         write_seed(&seeds.join(name), &manifest(Some(BUILD), at, 1));
     }

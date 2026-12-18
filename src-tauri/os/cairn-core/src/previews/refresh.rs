@@ -1,25 +1,3 @@
-//! The preview seed refresh: the installed runner owes the sanitized seed
-//! (`docs/previews.md`, "The seed").
-//!
-//! A runner owes a refresh when no seed exists, when the newest was made by
-//! another build ([`SeedManifest::build_id`]), or when the newest is a day
-//! old ([`seed_refresh_owed`]). It looks every [`SEED_CPU_CHECK`] and starts
-//! the census window only when the host has CPU headroom, by the rule the
-//! integrity sweep uses ([`crate::pressure::load_admission`]). The window
-//! keeps every rule of its own (free space and write headroom throughout,
-//! one lease, deletion by its deadline), and a refusal from it is a
-//! postponement shown on the preview resource, never a silent skip.
-//!
-//! Only the installed production runner refreshes: it is always a build of
-//! main, and the window script and clone helper are embedded in that same
-//! binary ([`WINDOW_SCRIPT`], [`CLONE_HELPER_SOURCE`]) and written to a seed
-//! kit under the previews root, so script, helper and copier
-//! (`cairn-orch preview-seed`, this executable) all come from one commit and
-//! nothing reads a checkout a rebuild could be rewriting.
-//!
-//! What lives here is in memory ([`SeedRefreshState`]): a restart derives
-//! "owed" again from the seeds on disk.
-
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -38,63 +16,38 @@ use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
 use crate::orchestrator::Orchestrator;
 use crate::pressure::load_admission::{host_cpu_admission, AdmissionFuture, PostponedLine};
 
-/// How often an owed refresh looks at the host again.
 pub const SEED_CPU_CHECK: Duration = Duration::from_secs(5 * 60);
 
-/// A seed this old is owed a refresh even when this build made it.
 pub const SEED_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// After a window that failed for a reason other than a gate, the wait before
-/// the next attempt, so a systematic failure does not open a window every
-/// check.
 const FAILED_BACKOFF: Duration = Duration::from_secs(60 * 60);
 
-/// The longest one window may run. The window deletes its clone by 900 s;
-/// past this it is stopped and the attempt counts as failed.
 const WINDOW_BOUND: Duration = Duration::from_secs(20 * 60);
 
-/// The window aborts when the runner's log rotates under it, which happens at
-/// UTC midnight. No window starts this close to that boundary on either side,
-/// a margin that covers the window's own 15 minutes.
 const ROTATION_MARGIN_MS: u64 = 20 * 60 * 1000;
 
-/// Past this age of the newest seed, a postponement line is a WARN.
 const OVERDUE_AFTER_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
-/// A copy that used this much of its budget is logged as a WARN: the next
-/// growth of the database may push it past the window's deadline.
 const COPY_WARN_FRACTION: f64 = 0.8;
 
-/// Finished seeds kept; preview homes clone a seed, so removing an older one
-/// never removes a running preview's database.
 const KEEP_SEEDS: usize = 2;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The seed kit's directory under the previews root, one per build.
 pub const KIT_DIR: &str = "seed-kit";
-/// Where a window's copier writes, under the previews root and outside
-/// `seeds/`: nothing reads a seed there, and only a completed window's
-/// output is promoted into `seeds/`.
 pub const PENDING_DIR: &str = "seed-pending";
 const WINDOW_SCRIPT_NAME: &str = "db-census-window.ts";
 const HELPER_SOURCE_NAME: &str = "db-census-clone.c";
 const HELPER_NAME: &str = "db-census-clone";
 
-/// The census window, run from the seed kit with no repository beside it;
-/// `scripts/db-census-window.test.ts` holds it to node builtins only.
 pub const WINDOW_SCRIPT: &str = include_str!("../../../../../scripts/db-census-window.ts");
-/// The strict APFS clone helper the window uses, compiled once per kit.
 pub const CLONE_HELPER_SOURCE: &str = include_str!("../../../../../scripts/db-census-clone.c");
 
-/// Why a refresh is owed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwedBecause {
     NoSeed,
-    /// The newest seed names another build, or none.
     OtherBuild,
-    /// The newest seed is [`SEED_STALE_AFTER`] old.
     Stale,
 }
 
@@ -108,8 +61,6 @@ impl OwedBecause {
     }
 }
 
-/// Whether a runner of build `build_id` owes a refresh at `now_ms`, given the
-/// newest finished seed.
 pub fn seed_refresh_owed(
     newest: Option<&SeedManifest>,
     build_id: &str,
@@ -125,23 +76,15 @@ pub fn seed_refresh_owed(
         .then_some(OwedBecause::Stale)
 }
 
-/// What the installed runner needs to refresh the seed. Present only on the
-/// installed production runner, never on a dev instance or a preview.
 #[derive(Debug, Clone)]
 pub struct RefreshHost {
-    /// The runner's bundled bun, which runs the window.
     pub bun: PathBuf,
-    /// This executable: the window's copier, `<copier> preview-seed`.
     pub copier: PathBuf,
-    /// This executable's content identity, as `/api/health` reports it.
     pub build_id: String,
-    /// The Cairn home: the live database's directory, the window's source.
     pub cairn_home: PathBuf,
-    /// Where the runner writes its daily `cairn-orch.<date>.jsonl`.
     pub log_dir: PathBuf,
 }
 
-/// How the last attempt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptOutcome {
@@ -158,22 +101,17 @@ pub struct RefreshAttempt {
     pub detail: String,
 }
 
-/// The refresh as the preview resource shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeedRefreshStatus {
     pub owed_because: Option<OwedBecause>,
-    /// When this process first found the refresh owed.
     pub owed_since_unix_ms: Option<u64>,
     pub last_check_unix_ms: Option<u64>,
-    /// Why the owed refresh is not running, while it is not.
     pub postponed: Option<String>,
     pub last_attempt: Option<RefreshAttempt>,
     pub check_every_secs: u64,
 }
 
-/// The orchestrator's handle on the refresh: whether this runner refreshes at
-/// all, and what it last found.
 #[derive(Debug, Default)]
 pub struct SeedRefreshState {
     host: OnceLock<RefreshHost>,
@@ -181,8 +119,6 @@ pub struct SeedRefreshState {
 }
 
 impl SeedRefreshState {
-    /// Make this runner the one that owes the seed. The host calls this only
-    /// when it is the installed production service.
     pub fn enable(&self, host: RefreshHost) {
         if self.host.set(host).is_err() {
             log::warn!("preview seed refresh enabled twice; keeping the first host");
@@ -193,7 +129,6 @@ impl SeedRefreshState {
         self.host.get()
     }
 
-    /// The refresh's state, or `None` on a runner that does not refresh.
     pub fn status(&self) -> Option<SeedRefreshStatus> {
         self.host.get()?;
         Some(
@@ -209,7 +144,6 @@ impl SeedRefreshState {
     }
 }
 
-/// One window the loop asks for: the seed directory it should create.
 #[derive(Debug, Clone)]
 pub(crate) struct WindowPlan {
     pub root: PathBuf,
@@ -217,21 +151,15 @@ pub(crate) struct WindowPlan {
     pub stamp: String,
 }
 
-/// What running one window produced.
 #[derive(Debug)]
 pub(crate) enum WindowRun {
-    /// The window ran and wrote its report here.
     Report(PathBuf),
-    /// The window never started, for a reason that clears on its own or by
-    /// the operator's hand (no C compiler for the helper).
     NotStarted(String),
-    /// The window could not run, or left no report.
     Failed(String),
 }
 
 pub(crate) type WindowFuture = Pin<Box<dyn Future<Output = WindowRun> + Send>>;
 
-/// Everything the loop reads or does outside itself, so a test can drive it.
 pub(crate) struct RefreshDeps {
     pub build_id: String,
     pub check_every: Duration,
@@ -242,18 +170,15 @@ pub(crate) struct RefreshDeps {
     pub record: Box<dyn Fn(RunnerEvent) + Send + Sync>,
 }
 
-/// What one check did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CheckOutcome {
     NotOwed,
-    /// A failed attempt's backoff has not run out.
     BackingOff,
     Postponed(String),
     Refreshed,
     Failed(String),
 }
 
-/// What a check carries to the next.
 #[derive(Debug, Default)]
 pub(crate) struct RefreshMemory {
     line: PostponedLine,
@@ -262,9 +187,6 @@ pub(crate) struct RefreshMemory {
     no_root_logged: bool,
 }
 
-/// The production entry point: refresh for the life of the process, on a
-/// runner that owes the seed. Staleness arrives with time, so the loop never
-/// ends on its own.
 pub(crate) async fn run(orch: Orchestrator, mut shutdown: watch::Receiver<bool>) {
     let Some(host) = orch.seed_refresh.host().cloned() else {
         return;
@@ -293,7 +215,6 @@ pub(crate) async fn run(orch: Orchestrator, mut shutdown: watch::Receiver<bool>)
     refresh_when_host_allows(deps, &orch.seed_refresh, &mut shutdown).await;
 }
 
-/// Check every `deps.check_every` until shutdown.
 pub(crate) async fn refresh_when_host_allows(
     mut deps: RefreshDeps,
     state: &SeedRefreshState,
@@ -304,8 +225,7 @@ pub(crate) async fn refresh_when_host_allows(
         if *shutdown.borrow() {
             return;
         }
-        // A window in flight is left to its own watchdog: dropping this
-        // future does not kill it.
+        // WHY: Dropping the window future leaves the child to its own watchdog.
         tokio::select! {
             biased;
             _ = shutdown.changed() => return,
@@ -318,7 +238,6 @@ pub(crate) async fn refresh_when_host_allows(
     }
 }
 
-/// One check: is a refresh owed, and does the host let it run now?
 pub(crate) async fn check_once(
     deps: &mut RefreshDeps,
     state: &SeedRefreshState,
@@ -395,8 +314,7 @@ pub(crate) async fn check_once(
         stamp,
     })
     .await;
-    // The copier publishes its output before the window's last checks, so an
-    // output becomes a seed only once the window's report says it completed.
+    // WHY: The copier can finish before the census window's final checks pass.
     let classified = match classify(run, &pending) {
         Classified::Refreshed {
             manifest,
@@ -416,7 +334,6 @@ pub(crate) async fn check_once(
         },
         other => other,
     };
-    // Progress is read only for a failed copy, and never outlives the attempt.
     let progress = std::fs::read(progress_path(&pending))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<SeedProgress>(&bytes).ok());
@@ -570,9 +487,7 @@ fn postpone(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailCause {
-    /// The copy ran into the window's deadline.
     Budget,
-    /// Anything else: a checkpoint budget, the consumer's exit, cleanup.
     Window,
 }
 
@@ -600,7 +515,6 @@ enum Classified {
     },
 }
 
-/// The fields of the window's report JSON the refresh reads.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WindowReport {
@@ -608,8 +522,6 @@ struct WindowReport {
     status: String,
     abort_reason: Option<String>,
     abort_code: Option<String>,
-    /// When the clone directory was made; absent while the window was still
-    /// being admitted, including its arming sample.
     clone_created_utc: Option<String>,
     #[serde(default)]
     samples: Vec<WindowSample>,
@@ -620,12 +532,10 @@ struct WindowReport {
 #[serde(rename_all = "camelCase")]
 struct WindowSample {
     free_bytes: Option<f64>,
-    /// Whether the sample applied the write-headroom floor.
     #[serde(default)]
     writing: bool,
 }
 
-/// JavaScript numbers: read as floats, whatever their written form.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WindowLimits {
@@ -636,8 +546,6 @@ struct WindowLimits {
     write_headroom_bytes: f64,
 }
 
-/// What the window's report says happened. Classified from the report's
-/// fields, never from its stderr.
 fn classify(run: WindowRun, out: &Path) -> Classified {
     let report_path = match run {
         WindowRun::Report(path) => path,
@@ -698,8 +606,6 @@ fn classify(run: WindowRun, out: &Path) -> Classified {
         "aborted"
             if reason.contains("free-space gate refused") && report.clone_created_utc.is_none() =>
         {
-            // Refused before any clone existed: at preflight (60 GiB) or at
-            // the arming sample, which adds the write headroom (61 GiB).
             let last = report.samples.last();
             let free = last.and_then(|sample| sample.free_bytes);
             let writing = last.is_some_and(|sample| sample.writing);
@@ -752,19 +658,15 @@ fn utc(ms: u64) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp_millis(ms as i64).unwrap_or_default()
 }
 
-/// A new seed's directory name: its UTC start, to the second.
 fn seed_stamp(now_ms: u64) -> String {
     utc(now_ms).format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// Whether `now_ms` is within [`ROTATION_MARGIN_MS`] of a UTC midnight, when
-/// the runner's daily log rolls over.
 fn near_log_rotation(now_ms: u64) -> bool {
     let into_day = now_ms % DAY_MS;
     into_day < ROTATION_MARGIN_MS || DAY_MS - into_day <= ROTATION_MARGIN_MS
 }
 
-/// Move a completed window's output into `seeds/`.
 fn promote(pending: &Path, out: &Path) -> Result<(), String> {
     if let Some(seeds) = out.parent() {
         std::fs::create_dir_all(seeds)
@@ -779,9 +681,6 @@ fn promote(pending: &Path, out: &Path) -> Result<(), String> {
     })
 }
 
-/// After an attempt, remove what the window left under [`PENDING_DIR`]: an
-/// output that was never promoted, its progress file, and staging whose
-/// copier has exited. A live copier's staging stays.
 pub(crate) fn clear_pending(pending: &Path) {
     let Ok(entries) = std::fs::read_dir(pending) else {
         return;
@@ -809,8 +708,6 @@ pub(crate) fn clear_pending(pending: &Path) {
     }
 }
 
-/// Keep the newest [`KEEP_SEEDS`] finished seeds by their manifests, and
-/// remove staging directories whose copier is gone. Returns what it removed.
 pub(crate) fn prune_seeds(seeds: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(seeds) else {
         return Vec::new();
@@ -827,7 +724,6 @@ pub(crate) fn prune_seeds(seeds: &Path) -> Vec<PathBuf> {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(rest) = name.strip_prefix(".staging-") {
-            // `.staging-<seed>-<pid>` (seed::build_seed).
             let pid = rest
                 .rsplit('-')
                 .next()
@@ -855,7 +751,6 @@ pub(crate) fn prune_seeds(seeds: &Path) -> Vec<PathBuf> {
     removed
 }
 
-/// Why a seed kit could not be made ready.
 enum KitError {
     Postpone(String),
     Fail(String),
@@ -880,8 +775,6 @@ fn kit_name(build_id: &str) -> String {
     }
 }
 
-/// `<root>/seed-kit/<build>/`: the embedded window and helper source, and the
-/// helper compiled once with `cc`. Kits of other builds are removed.
 fn prepare_kit(root: &Path, build_id: &str) -> Result<PathBuf, KitError> {
     let kits = root.join(KIT_DIR);
     let name = kit_name(build_id);
@@ -953,7 +846,6 @@ fn tail(bytes: &[u8]) -> String {
     text[start..].to_string()
 }
 
-/// Run the census window for one seed, from the kit, under [`WINDOW_BOUND`].
 async fn run_census_window(host: RefreshHost, plan: WindowPlan) -> WindowRun {
     let kit = {
         let (root, build_id) = (plan.root.clone(), host.build_id.clone());
@@ -1021,7 +913,6 @@ async fn run_census_window(host: RefreshHost, plan: WindowPlan) -> WindowRun {
         )),
         Ok(Err(error)) => WindowRun::Failed(format!("waiting for the census window: {error}")),
         Err(_) => {
-            // The window cleans up on TERM; its watchdog covers the rest.
             #[cfg(unix)]
             if let Some(pid) = pid {
                 // SAFETY: signalling a pid this process spawned; no memory is touched.
