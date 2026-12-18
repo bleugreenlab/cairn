@@ -1,5 +1,4 @@
-//! Private, per-install rebuild history. Filesystem trust and strict JournalEvent
-//! validation belong to the runner; this module consumes only validated events.
+// WHY: Filesystem trust and strict event validation belong to the runner, before events reach this ledger.
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 use cairn_common::requests::RequestAttemptOutcome;
@@ -57,106 +56,68 @@ pub struct RebuildRecord {
     pub facts: Value,
     pub events: Vec<Value>,
     pub faults: Vec<IngestionFault>,
-    /// The request consumer's launch record; absent for a rebuild no request launched.
     #[serde(default)]
     pub launch: Option<LaunchIntent>,
-    /// The report the consumer froze before handing it to the request primitive.
     #[serde(default)]
     pub consumer_report: Option<FrozenReport>,
-    /// Exited definitions of the actor label the runner booted out under this row.
     #[serde(default)]
     pub actor_unloads: Vec<ActorUnload>,
-    /// Set while the runner sees the live actor stuck in a phase that normally
-    /// takes seconds; cleared once the journal moves or the actor is gone.
     #[serde(default)]
     pub stall: Option<RebuildStall>,
-    /// The desktop updater install this row carries out; absent for a rebuild.
     #[serde(default)]
     pub update: Option<UpdateLaunch>,
-    /// Migrations the act applied that the operator was not shown before it:
-    /// for an update, those missing from the prompt's list; for a rebuild,
-    /// every one, since a rebuild names none. Written once, when the act
-    /// settles.
     #[serde(default)]
     pub unshown_migrations: Option<Vec<MigrationRef>>,
 }
 
-/// One database migration, as `cairn_schema_migrations` records it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MigrationRef {
     pub version: String,
     pub name: String,
 }
 
-/// What the runner commits to before it stages an updater install: the
-/// operator's consent through the desktop, carrying the update the prompt
-/// showed. No request stands behind it; the desktop operator credential on the
-/// call that started it is the authority.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateLaunch {
     pub version: String,
     pub channel: String,
-    /// The version the runner ran when the install began.
     pub from_version: String,
-    /// The migrations the update's manifest listed, which the actor requires
-    /// the unpacked build to carry exactly; `None` when it listed none.
     pub expected_migrations: Option<Vec<MigrationRef>>,
-    /// The pending migrations the prompt named before the operator consented.
     pub shown_pending: Vec<MigrationRef>,
     pub recorded_at: i64,
-    /// Recorded immediately before `launchctl bootstrap`, as for a request
-    /// launch.
     pub bootstrap_requested_at: Option<i64>,
-    /// Frozen once the actor is gone and its journal read.
     pub settled: Option<UpdateSettlement>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSettlement {
-    /// The journal's outcome, or `failed` when the actor left none.
     pub outcome: String,
     pub summary: Option<String>,
     pub last_phase: Option<String>,
     pub at: i64,
 }
 
-/// The runner's observation that a live actor has made no journal progress in
-/// a phase that normally takes seconds. Written by the runner's ingestion pass,
-/// never by the actor: an actor blocked in a synchronous call cannot report
-/// itself. It names a likely cause and never stops the actor.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RebuildStall {
     pub phase: String,
-    /// The `at` of the journal's last event: the actor's last sign of progress.
     pub since: String,
     pub reason: String,
 }
 
-/// The runner's `launchctl bootout` of an exited actor label: what launchd
-/// printed for the definition, and whether the domain then showed it gone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ActorUnload {
     pub label: String,
-    /// `settled`: this row's own actor, after its report froze. `fence`: a
-    /// definition still holding the label when this row's actor was to launch.
     pub reason: String,
     pub program: Option<String>,
-    /// launchd's last-exit lines for the definition, verbatim.
     pub last_exit: Option<String>,
-    /// The rebuild whose staged actor script the definition ran, when it names
-    /// one Cairn launched; `None` for a definition no request launched.
     pub owner: Option<String>,
     pub removed: bool,
-    /// launchctl's answer when the bootout failed or left the label loaded.
     pub detail: Option<String>,
     pub at: i64,
 }
 
-/// What the runner commits to before it stages an actor: the checked attempt it
-/// launches under. It is the consumer's record of its own act, never authority;
-/// authority stays in the request acceptance journal it names.
+// WHY: The attempt is a record of the consumer's act, not authorization; authority stays in the acceptance journal.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LaunchIntent {
     pub request_ids: Vec<String>,
@@ -167,13 +128,9 @@ pub struct LaunchIntent {
     pub commit: String,
     pub facts_version: i64,
     pub recorded_at: i64,
-    /// Recorded durably immediately before `launchctl bootstrap`. Absent means
-    /// no actor was ever launched under this attempt, whatever launchd shows.
     pub bootstrap_requested_at: Option<i64>,
 }
 
-/// A consumer report frozen before it is sent, so a crash between the request
-/// primitive's commit and this ledger's acknowledgement replays the same bytes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FrozenReport {
     pub receipt_id: String,
@@ -231,8 +188,6 @@ impl RebuildRecord {
         }
     }
 
-    /// Whether the runner asked launchd to start this row's actor, under a
-    /// request launch or an updater install.
     pub fn bootstrap_requested(&self) -> bool {
         self.launch
             .as_ref()
@@ -243,8 +198,6 @@ impl RebuildRecord {
                 .is_some_and(|update| update.bootstrap_requested_at.is_some())
     }
 
-    /// A row the runner recorded but never bootstrapped: its outcome is the
-    /// runner's refusal, never an actor's death.
     pub fn unlaunched(&self) -> bool {
         let recorded = self.launch.is_some() || self.update.is_some();
         recorded && !self.bootstrap_requested()
@@ -300,7 +253,6 @@ impl RebuildRecord {
                     .as_object_mut()
                     .expect("facts object")
                     .extend(facts.clone());
-                // These are descriptive actor reports, never authority or boot evidence.
                 for (key, field) in [
                     ("commit", &mut self.commit_built),
                     ("version", &mut self.version),
@@ -381,10 +333,7 @@ fn decode(row: &crate::turso::Row) -> DbResult<Ledger> {
 
 const COLUMNS: &str = "record_json,request_id,attempt_id,authorization_event_id,old_boot_id,new_boot_id,old_commit,new_commit";
 
-/// Atomically append validated journal events and named faults. Raw lines exclude
-/// their newline, but retain every other byte, including JSON whitespace.
-/// A receipt and its projection commit together, so boot replay cannot reorder
-/// or reapply a prior event. Updating the same ledger row serializes ingestion.
+// WHY: Commit each receipt with its projection so replay cannot reorder or reapply an event. The ledger row write serializes ingestion.
 pub async fn ingest(
     db: &LocalDb,
     id: &str,
@@ -439,8 +388,6 @@ pub async fn ingest(
                 report.applied += 1;
             }
             let terminal = ledger.row.events.iter().any(|e| e["type"] == "outcome");
-            // An attempt never bootstrapped had no actor to die; its outcome is
-            // the runner's refusal or the consumer's "stopped before launching".
             let unlaunched = ledger.row.unlaunched();
             if !terminal && actor_absent && !unlaunched {
                 let phase = ledger.row.phases.last().map(|p| p.name.as_str()).unwrap_or("unknown phase");
@@ -448,8 +395,6 @@ pub async fn ingest(
                 ledger.row.outcome = Some("failed".into());
                 ledger.row.summary = Some(format!("actor died during {phase}"));
             } else if !terminal && !actor_absent && report.applied > 0 {
-                // Fresh activity contradicts the previous absence observation.
-                // A replay or unreadable liveness poll alone proves nothing.
                 ledger.row.status = "acting".into();
                 ledger.row.outcome = None;
                 ledger.row.summary = None;
@@ -476,7 +421,6 @@ pub async fn get(db: &LocalDb, id: &str) -> DbResult<Option<RebuildRecord>> {
     .await
 }
 
-/// The ledger newest first; `limit: None` lists every row past `offset`.
 pub async fn list(
     db: &LocalDb,
     limit: Option<usize>,
@@ -518,8 +462,6 @@ async fn save(conn: &TrackedConnection, id: &str, ledger: &Ledger) -> DbResult<(
     Ok(())
 }
 
-/// Create the ledger row a request launch acts under. One attempt has one row:
-/// an existing row is refused, never adopted, so no second launch can share it.
 pub async fn record_launch_intent(
     db: &LocalDb,
     id: &str,
@@ -560,8 +502,6 @@ pub async fn record_launch_intent(
     .await
 }
 
-/// Create the ledger row an updater install acts under. Like a request launch,
-/// an existing row is refused, so no second install can share it.
 pub async fn record_update_launch(
     db: &LocalDb,
     id: &str,
@@ -598,7 +538,6 @@ pub async fn record_update_launch(
     .await
 }
 
-/// [`mark_bootstrap_requested`] for an updater install.
 pub async fn mark_update_bootstrap_requested(db: &LocalDb, id: &str, at: i64) -> DbResult<()> {
     let id = id.to_string();
     db.write(move |conn| {
@@ -623,7 +562,6 @@ pub async fn mark_update_bootstrap_requested(db: &LocalDb, id: &str, at: i64) ->
     .await
 }
 
-/// Freeze an updater install's settlement once; a second call returns the first.
 pub async fn settle_update(
     db: &LocalDb,
     id: &str,
@@ -652,8 +590,6 @@ pub async fn settle_update(
     .await
 }
 
-/// Record the migrations an act applied unshown, once. Returns whether this
-/// call wrote them, so the act's version-change fact is emitted exactly once.
 pub async fn record_unshown_migrations(
     db: &LocalDb,
     id: &str,
@@ -678,8 +614,6 @@ pub async fn record_unshown_migrations(
     .await
 }
 
-/// The migrations this database recorded applying at or after `since` (unix
-/// seconds), in the order it applied them.
 pub async fn migrations_applied_since(db: &LocalDb, since: i64) -> DbResult<Vec<MigrationRef>> {
     db.query_all(
         "SELECT version, name FROM cairn_schema_migrations WHERE applied_at >= ?1 ORDER BY applied_at, version",
@@ -694,7 +628,6 @@ pub async fn migrations_applied_since(db: &LocalDb, since: i64) -> DbResult<Vec<
     .await
 }
 
-/// Every migration this database recorded applying.
 pub async fn applied_migrations(db: &LocalDb) -> DbResult<Vec<MigrationRef>> {
     db.query_all(
         "SELECT version, name FROM cairn_schema_migrations ORDER BY version",
@@ -709,8 +642,6 @@ pub async fn applied_migrations(db: &LocalDb) -> DbResult<Vec<MigrationRef>> {
     .await
 }
 
-/// Updater installs the runner bootstrapped or refused whose settlement is not
-/// frozen yet. Request launches carry an attempt; installs carry none.
 pub async fn unsettled_updates(db: &LocalDb) -> DbResult<Vec<RebuildRecord>> {
     let rows = db
         .query_all(
@@ -729,7 +660,6 @@ pub async fn unsettled_updates(db: &LocalDb) -> DbResult<Vec<RebuildRecord>> {
         .collect())
 }
 
-/// The newest updater install, settled or not.
 pub async fn latest_update(db: &LocalDb) -> DbResult<Option<RebuildRecord>> {
     let rows = db
         .query_all(
@@ -741,8 +671,7 @@ pub async fn latest_update(db: &LocalDb) -> DbResult<Option<RebuildRecord>> {
     Ok(rows.into_iter().find(|row| row.update.is_some()))
 }
 
-/// Record that bootstrap is about to be requested. Written before the call, so
-/// a crash mid-call leaves liveness to launchd rather than to an assumption.
+// WHY: Record intent before launchctl bootstrap so a crash during the call leaves liveness to launchd.
 pub async fn mark_bootstrap_requested(db: &LocalDb, id: &str, at: i64) -> DbResult<()> {
     let id = id.to_string();
     db.write(move |conn| {
@@ -768,8 +697,7 @@ pub async fn mark_bootstrap_requested(db: &LocalDb, id: &str, at: i64) -> DbResu
     .await
 }
 
-/// Freeze the consumer's report once. A second freeze returns the first one
-/// unchanged, so replay after a crash always sends identical bytes.
+// WHY: Replay after a crash must submit the same report bytes, even if the request commit already happened.
 pub async fn freeze_report(db: &LocalDb, id: &str, report: FrozenReport) -> DbResult<FrozenReport> {
     let id = id.to_string();
     db.write(move |conn| {
@@ -806,8 +734,6 @@ pub async fn record_actor_unload(db: &LocalDb, id: &str, unload: ActorUnload) ->
     .await
 }
 
-/// Record what the runner now observes about a stall. Writes only a change, so
-/// a steady poll leaves the row untouched; returns whether it wrote.
 pub async fn record_stall(db: &LocalDb, id: &str, stall: Option<RebuildStall>) -> DbResult<bool> {
     let id = id.to_string();
     db.write(move |conn| {
@@ -828,8 +754,6 @@ pub async fn record_stall(db: &LocalDb, id: &str, stall: Option<RebuildStall>) -
     .await
 }
 
-/// The stall the runner observes on the rebuild a request attempt launched,
-/// while that rebuild is still acting.
 pub async fn stall_for_attempt(db: &LocalDb, attempt_id: &str) -> DbResult<Option<RebuildStall>> {
     let rows = db
         .query_all(
@@ -844,7 +768,6 @@ pub async fn stall_for_attempt(db: &LocalDb, attempt_id: &str) -> DbResult<Optio
         .find_map(|row| row.stall))
 }
 
-/// The request primitive holds this exact receipt; the consumer is finished.
 pub async fn acknowledge_report(db: &LocalDb, id: &str, receipt: &str, at: i64) -> DbResult<()> {
     let id = id.to_string();
     let receipt = receipt.to_string();
@@ -871,7 +794,6 @@ pub async fn acknowledge_report(db: &LocalDb, id: &str, receipt: &str, at: i64) 
     .await
 }
 
-/// Rows a request launched whose report the primitive has not acknowledged.
 pub async fn unacknowledged_launches(db: &LocalDb) -> DbResult<Vec<RebuildRecord>> {
     let rows = db
         .query_all(
@@ -892,15 +814,8 @@ pub async fn unacknowledged_launches(db: &LocalDb) -> DbResult<Vec<RebuildRecord
         .collect())
 }
 
-/// The release-tree design a rebuild's build phase measures, as the actor
-/// reports it in its `releaseTreeGeneration` fact (`RELEASE_TREE_GENERATION` in
-/// `scripts/rebuild-lib.ts`). Builds before generation 2 compiled in a tree of
-/// their own, apart from the hand build's, so they describe a cost a rebuild no
-/// longer pays.
 pub const RELEASE_TREE_GENERATION: i64 = 2;
 
-/// Completed `build` phase durations of rebuilds at the current release-tree
-/// generation, newest rebuilds first, in seconds.
 pub async fn build_durations(db: &LocalDb, limit: usize) -> DbResult<Vec<i64>> {
     let rows = list(db, Some(limit.min(500)), 0).await?;
     Ok(rows
@@ -980,7 +895,6 @@ mod tests {
         assert_eq!(replay.applied, 0);
         assert_eq!(replay.row, first.row);
         let mut conflict = start.clone();
-        // Even semantically identical JSON with changed whitespace conflicts.
         conflict.1 = format!(" {}", conflict.1);
         let rejected = ingest(&db, "r", vec![conflict.clone()], vec![], false)
             .await
@@ -1236,7 +1150,6 @@ mod tests {
         assert!(unacknowledged_launches(&db).await.unwrap().is_empty());
         assert_eq!(unsettled_updates(&db).await.unwrap().len(), 1);
 
-        // Recorded but not bootstrapped: an absent actor is not its death.
         let report = ingest(&db, "update-1", vec![], vec![], true).await.unwrap();
         assert_eq!(report.row.status, "acting");
         mark_update_bootstrap_requested(&db, "update-1", 2)
@@ -1289,7 +1202,6 @@ mod tests {
         assert!(mark_bootstrap_requested(&db, "r", 6).await.is_err());
         let row = get(&db, "r").await.unwrap().unwrap();
         assert_eq!(row.launch.unwrap().bootstrap_requested_at, Some(5));
-        // A journal-only row (an operator-era rebuild) cannot be bootstrapped.
         ingest(
             &db,
             "plain",
@@ -1300,7 +1212,6 @@ mod tests {
         .await
         .unwrap();
         assert!(mark_bootstrap_requested(&db, "plain", 1).await.is_err());
-        // Ingestion keeps the consumer's launch record.
         ingest(
             &db,
             "r",
@@ -1336,7 +1247,6 @@ mod tests {
         let first = freeze_report(&db, "r", frozen("receipt", RequestAttemptOutcome::Failed))
             .await
             .unwrap();
-        // A second decision never replaces the first.
         let again = freeze_report(&db, "r", frozen("other", RequestAttemptOutcome::Done))
             .await
             .unwrap();
@@ -1377,7 +1287,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // A build from before the shared release tree: its own colder tree.
         ingest(
             &db,
             "separate-tree",

@@ -19,11 +19,6 @@ pub struct RuntimeResourceClaim {
     pub logical_stream_units: u32,
     #[serde(alias = "estimated_memory_bytes")]
     pub estimated_memory_bytes: Option<u64>,
-    /// Whether the launch reaches its model over this machine's network: a
-    /// hosted provider, or a configured endpoint that is not on this machine.
-    /// While the host has no usable route ([`HostOfflineHold`]) such a request
-    /// waits in `queued` and the lease passes over it. Absent in rows written
-    /// before the field existed, which therefore lease as they always did.
     #[serde(
         default,
         alias = "requires_network",
@@ -33,31 +28,20 @@ pub struct RuntimeResourceClaim {
 }
 
 impl RuntimeResourceClaim {
-    /// Whether leasing this claim spawns a process of its own, which is what
-    /// the boot ramp's warm-up window bounds and counts. A stream on a
-    /// multiplexed server rides that server's process instead, so the ramp
-    /// neither holds nor counts it.
     pub fn spawns_dedicated_process(&self) -> bool {
         self.resident_process_units > 0 && self.server_instance_key.is_none()
     }
 }
 
-// A prepared launch can outlive the queue seat that allowed its preparation.
 const RUN_QUEUE_ALLOWS_ADMISSION_SQL: &str = "NOT EXISTS (
     SELECT 1 FROM prepared_ordinary_launches p JOIN run_queue q ON q.execution_id=p.execution_id
      WHERE p.request_id=runtime_admission_requests.request_id AND p.origin='background'
        AND (q.seat_place=0 OR q.parked_at IS NOT NULL)
 )";
 
-/// Idempotently records an ordinary admission request and its immutable launch
-/// identity in one transaction. A queued ordinary request is authoritative only
-/// when its prepared launch can be reconstructed after a crash.
-///
-/// `network_wait` is the outage the caller found holding this launch, if any:
-/// the row is queued already carrying that wait, so it is never observable as
-/// held for the network with no wait recorded. The wait is written only while
-/// its episode is still open, since closing an episode clears every wait it
-/// carried and a later write would outlive it.
+// WHY: The admission row and prepared launch commit together so recovery can
+// reconstruct the launch after a crash. Closing an episode clears its waits in
+// the same write, so attaching a wait after closure would leave it stranded.
 pub async fn enqueue_prepared_ordinary_launch(
     db: &LocalDb,
     new: NewAdmissionRequest,
@@ -155,7 +139,6 @@ pub async fn enqueue_prepared_ordinary_launch(
         .ok_or_else(|| DbError::internal("atomically enqueued admission request disappeared"))
 }
 
-/// Provider conversation reference needed to reconstruct an ordinary backend start.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PreparedSessionStart {
@@ -194,7 +177,6 @@ pub enum PreparedRuntimeHostRequirement {
     ResidentOn(PreparedRuntimeHostKind),
 }
 
-/// Complete non-secret admission metadata published by the selected backend.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreparedRuntimeCapability {
     pub class: PreparedRuntimeClass,
@@ -202,17 +184,10 @@ pub struct PreparedRuntimeCapability {
     pub host_requirement: PreparedRuntimeHostRequirement,
     pub claim: RuntimeResourceClaim,
     pub supports_warm_reuse: bool,
-    /// The provider backend key (`claude`, `codex`, `custom:<id>`, …) the
-    /// launch resolved to. Lanes do not map one-to-one to providers, so the
-    /// lane alone cannot say whose accounts and usage a session draws on.
-    /// Absent on rows prepared before the key was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
 }
 
-/// Who asked for an ordinary launch. An operator launch serves content an
-/// operator authored (or an operator's own start) and is admitted as urgent,
-/// ahead of background work: resumes, wakes, recoveries, delegated children.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchOrigin {
@@ -238,15 +213,11 @@ impl LaunchOrigin {
         }
     }
 
-    /// Whether admission leases this launch ahead of ordinary work.
     pub fn is_urgent(self) -> bool {
         self == Self::Operator
     }
 }
 
-/// Immutable inputs required to reconstruct an ordinary session launch after restart.
-/// Provider credentials are resolved from `provider_account_id` only when the
-/// request is promoted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PreparedOrdinaryLaunch {
     #[serde(default)]
@@ -258,10 +229,6 @@ pub struct PreparedOrdinaryLaunch {
     pub session_id: String,
     pub turn_id: String,
     pub execution_id: String,
-    /// Exact backend prompt, and the only copy of it: whichever process takes
-    /// the launch is sent this. Continuations assemble it from several durable
-    /// transcript events plus text no event stores (the resume stamp and
-    /// notes), so no event can stand in for it.
     pub prompt: String,
     pub reason: crate::models::TurnStartReason,
     pub session_start: PreparedSessionStart,
@@ -270,14 +237,11 @@ pub struct PreparedOrdinaryLaunch {
     pub output_schema: Option<Value>,
     pub runtime_capability: PreparedRuntimeCapability,
     pub provider_account_id: Option<String>,
-    /// Request-scoped human identity metadata. Authentication material is never
-    /// represented by this type and is resolved again by the launch host.
     pub identity_override: Option<PreparedUserIdentity>,
     pub origin: LaunchOrigin,
     pub created_at: i64,
 }
 
-/// A managed job's immutable preparation-time head and its proven integration base.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreparedLaunchBranch {
     pub branch: String,
@@ -363,8 +327,6 @@ pub async fn get_prepared_ordinary_launch(
     ).await
 }
 
-/// What admission reserved for the newest prepared launch of `run_id`, or
-/// `None` when the run was never admitted as an ordinary launch.
 pub async fn prepared_launch_capability_for_run(
     db: &LocalDb,
     run_id: &str,
@@ -377,10 +339,8 @@ pub async fn prepared_launch_capability_for_run(
     .await
 }
 
-/// The lane every shared Codex app-server is charged to while it runs.
 pub const CODEX_POOL_SERVER_LANE: &str = "codex-session-process";
 
-/// One shared Codex app-server as its durable row records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolServerRecord {
     pub server_id: String,
@@ -392,8 +352,6 @@ pub struct PoolServerRecord {
     pub exited_at: Option<i64>,
 }
 
-/// Record a shared server as started: charged to [`CODEX_POOL_SERVER_LANE`]
-/// from now until [`close_pool_server`].
 pub async fn record_pool_server(db: &LocalDb, record: &PoolServerRecord) -> DbResult<()> {
     db.execute(
         "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,pid,start_token,boot_id,started_at)
@@ -414,7 +372,6 @@ pub async fn record_pool_server(db: &LocalDb, record: &PoolServerRecord) -> DbRe
     Ok(())
 }
 
-/// Record a shared server's exit as confirmed: it is charged no more.
 pub async fn close_pool_server(db: &LocalDb, server_id: &str, now: i64) -> DbResult<()> {
     db.execute(
         "UPDATE codex_pool_servers SET exited_at=?2 WHERE server_id=?1 AND exited_at IS NULL",
@@ -439,7 +396,6 @@ fn pool_server_from_row(row: &crate::turso::Row) -> DbResult<PoolServerRecord> {
 
 const POOL_SERVER_COLUMNS: &str = "server_id,pool_key,pid,start_token,boot_id,started_at,exited_at";
 
-/// One shared server's row.
 pub async fn pool_server(db: &LocalDb, server_id: &str) -> DbResult<Option<PoolServerRecord>> {
     db.query_opt(
         format!("SELECT {POOL_SERVER_COLUMNS} FROM codex_pool_servers WHERE server_id=?1"),
@@ -449,7 +405,6 @@ pub async fn pool_server(db: &LocalDb, server_id: &str) -> DbResult<Option<PoolS
     .await
 }
 
-/// Every shared server's row, open or closed.
 pub async fn pool_servers(db: &LocalDb) -> DbResult<Vec<PoolServerRecord>> {
     db.query_all(
         format!("SELECT {POOL_SERVER_COLUMNS} FROM codex_pool_servers ORDER BY started_at"),
@@ -459,7 +414,6 @@ pub async fn pool_servers(db: &LocalDb) -> DbResult<Vec<PoolServerRecord>> {
     .await
 }
 
-/// Forget the rows of servers reconciliation has settled.
 pub async fn delete_pool_servers(db: &LocalDb, server_ids: &[String]) -> DbResult<()> {
     for server_id in server_ids {
         db.execute(
@@ -474,9 +428,6 @@ pub async fn delete_pool_servers(db: &LocalDb, server_ids: &[String]) -> DbResul
     Ok(())
 }
 
-/// Point `request_id`'s claim, on its admission row and its prepared launch
-/// alike, at the shared server `server_instance_key`. Inside the caller's
-/// transaction.
 async fn write_claim_server(
     conn: &crate::storage::TrackedConnection,
     request_id: &str,
@@ -518,12 +469,6 @@ async fn write_claim_server(
     Ok(())
 }
 
-/// Pin a leased launch's claim to the one shared server it was given a slot
-/// on: `concrete_key` is `pool_key#server_id`. Written by the lease's pass
-/// before its start runs, so the next lease decides against that server: a
-/// launch joining a running one adds no process, and one that starts a new
-/// shard is charged one. Fenced on the lease generation; answers whether it
-/// held.
 pub async fn pin_leased_claim(
     db: &LocalDb,
     request_id: &str,
@@ -592,9 +537,6 @@ pub async fn repin_prepared_launch_account(
     Ok(repinned)
 }
 
-/// Repoint a running pooled session's claim at the server its thread now
-/// lives on, after its own was lost and the thread was resumed on another.
-/// Only a live (`starting` or `active`) claim on a shared server moves.
 pub async fn repoint_pooled_claim(
     db: &LocalDb,
     run_id: &str,
@@ -634,11 +576,6 @@ pub async fn repoint_pooled_claim(
     Ok(moved)
 }
 
-/// Return a leased launch to the queue, keeping its place (`enqueue_seq`),
-/// because where it would start changed while it waited: its claim and
-/// prepared capability become `capability`'s, and its recorded route
-/// becomes `route` and `pool_ineligible_reason`. Nothing has started. Fenced
-/// on the lease generation; answers whether it held.
 #[allow(clippy::too_many_arguments)]
 pub async fn readmit_ordinary_launch(
     db: &LocalDb,
@@ -698,15 +635,7 @@ pub async fn readmit_ordinary_launch(
     Ok(readmitted)
 }
 
-/// Requeue leases owned by a runner process which is being reconstructed after
-/// restart. The old process and heartbeat tasks are gone, so retaining an
-/// apparently unexpired generation would make recovery timing-dependent.
-///
-/// `current_owner` names the leases this boot has already taken: startup work
-/// that runs before recovery (watchdog successors, launches raced in by early
-/// transport readiness) leases under it, and its processes and heartbeats are
-/// alive. Those rows are left alone. A NULL owner, or any other owner, belongs
-/// to an earlier boot and is requeued. `None` requeues every live lease.
+// WHY: A boot can already own leases when recovery runs. Requeue only generations whose process and heartbeat disappeared.
 pub async fn requeue_orphaned_admissions(
     db: &LocalDb,
     workspace: &str,
@@ -744,11 +673,6 @@ pub struct PreparedRuntimeCall {
     pub prepared_json: String,
 }
 
-/// Idempotently records a call's admission request and its prepared payload in
-/// one transaction. A queued call row is leasable the moment it commits, and a
-/// lease that finds no payload closes the row, so the payload must already be
-/// there. A payload that conflicts with the one already recorded for the same
-/// request rolls the whole write back.
 pub async fn enqueue_call_admission(
     db: &LocalDb,
     new: NewAdmissionRequest,
@@ -876,8 +800,6 @@ pub struct AdmissionStatus {
 pub enum RuntimeAdmissionReason {
     WaitingForRuntimeCapacity,
     WaitingForStartupRecovery,
-    /// The launch needs the network and this machine has had no usable route
-    /// since [`ProviderAdmissionRecord::network_wait_since_unix_ms`].
     WaitingForHostNetwork,
     AdmissionAuthorityUnavailable,
 }
@@ -920,8 +842,6 @@ pub struct RuntimeHostIdentity {
     pub id: String,
 }
 
-/// Immutable owner coordinates. Missing replica data remains unknown rather than
-/// being inferred from a provider, executor, or a timestamp.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAdmissionOwner {
@@ -934,13 +854,9 @@ pub struct ProviderAdmissionOwner {
     pub job_id: Option<String>,
     pub run_id: Option<String>,
     pub issue_number: Option<i32>,
-    /// The owning node's kind (`builder`, `planner`, …), from `jobs.node_name`.
     pub node_kind: Option<String>,
 }
 
-/// One durable provider claim. Position is the current scheduler candidate order
-/// within its authority/lane, not a promise of FIFO admission: resource fit and
-/// the urgent burst cursor can change which candidate is leased next.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAdmissionRecord {
@@ -961,25 +877,15 @@ pub struct ProviderAdmissionRecord {
     pub effective_capacity: Option<RuntimeResourceCapacity>,
     pub runtime_host: Option<RuntimeHostIdentity>,
     pub host_constraint: Option<PreparedRuntimeHostRequirement>,
-    /// Launch coordinates fixed when the request was prepared. A failover
-    /// re-pin creates a new run and so a new request; none of these change
-    /// under a live request, so they never cause a republish on their own.
     pub session_id: Option<String>,
     pub model: Option<String>,
-    /// The provider account the session pinned at preparation
-    /// (`prepared_ordinary_launches.provider_account_id`). Never a credential.
     pub account_id: Option<String>,
-    /// The provider backend key whose accounts and usage pool this session
-    /// draws on; see [`PreparedRuntimeCapability::provider`].
     pub provider: Option<String>,
-    /// When the outage this queued launch waits on began, while it is still
-    /// open; `None` for a launch not waiting on this machine's network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_wait_since_unix_ms: Option<i64>,
 }
 
-/// Read only the public admission facts from reconstruction records. In
-/// particular, prepared call JSON is never copied into the projection.
+// WHY: Prepared call JSON belongs to reconstruction, not the public projection.
 pub async fn provider_admission_records(
     db: &LocalDb,
     private_budgets: &[LaneBudget],
@@ -1042,8 +948,6 @@ pub async fn provider_admission_records(
                 .flatten();
             let queued = state == RuntimeAdmissionState::Queued;
             let sequence = row.i64(9)?;
-            // A wait whose episode has closed reads as no wait: recovery
-            // promotes the row, and nothing has to clear the column first.
             let network_wait_since = row.opt_i64(21)?.filter(|_| queued);
             Ok(ProviderAdmissionRecord {
                 request_id: row.text(0)?,
@@ -1076,7 +980,6 @@ pub async fn provider_admission_records(
                 runtime_class: class,
                 effective_claim: Some(claim),
                 effective_capacity: budget.as_ref().map(LaneBudget::capacity),
-                // Lease owner is a boot-scoped promoter, not a machine identity.
                 runtime_host: None,
                 host_constraint: constraint,
                 session_id: row.opt_text(16)?.filter(|id| !id.is_empty()),
@@ -1122,7 +1025,6 @@ pub async fn get_admission_request(
     .await
 }
 
-/// Idempotently enqueue by workspace and launch identity.
 pub async fn enqueue_admission_request(
     db: &LocalDb,
     new: NewAdmissionRequest,
@@ -1152,10 +1054,6 @@ pub async fn enqueue_admission_request(
         .ok_or_else(|| DbError::internal("enqueued admission request disappeared"))
 }
 
-/// Insert `new` at the tail of its lane unless its workspace already holds a
-/// request for the same launch key. Returns the request id that stands for the
-/// launch, existing or new. Every enqueue goes through here, inside its own
-/// write transaction, so the sequence read and the insert are one step.
 async fn insert_admission_request(
     conn: &crate::storage::TrackedConnection,
     new: &NewAdmissionRequest,
@@ -1194,7 +1092,6 @@ async fn insert_admission_request(
     Ok(new.request_id.clone())
 }
 
-/// Lease one request with restart-persistent bounded priority fairness.
 pub async fn lease_next_admission(
     db: &LocalDb,
     workspace: &str,
@@ -1218,8 +1115,6 @@ pub async fn lease_next_admission(
     .await
 }
 
-/// Lease one request only when the lane has room. Capacity inspection and the
-/// queued-to-leased transition share the repository write transaction.
 pub async fn lease_next_admission_with_capacity(
     db: &LocalDb,
     workspace: &str,
@@ -1253,16 +1148,11 @@ pub async fn lease_next_admission_with_capacity(
     )
 }
 
-/// Host memory a lane admits against. Measured by the caller immediately before
-/// the lease, with the same probe and the same reserve the warm GC keeps, so
-/// "memory this host keeps free" has one number.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostMemoryEnvelope {
     pub available_bytes: u64,
     pub reserve_bytes: u64,
-    /// What a claim that declares no `estimated_memory_bytes` is charged. An
-    /// unknown cost is not a zero cost.
     pub unmeasured_claim_bytes: u64,
 }
 
@@ -1273,7 +1163,6 @@ impl HostMemoryEnvelope {
             .unwrap_or(self.unmeasured_claim_bytes)
     }
 
-    /// Bytes above the reserve that spawns already in flight have not claimed.
     pub fn headroom(&self, in_flight_bytes: u64) -> u64 {
         self.available_bytes
             .saturating_sub(self.reserve_bytes)
@@ -1281,57 +1170,42 @@ impl HostMemoryEnvelope {
     }
 }
 
-/// Why a lane with queued work admitted none of it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LaneShortfall {
-    /// Admitting the head would eat into the memory reserve, or, for a batch
-    /// lane, into the room it leaves for interactive launches.
     #[serde(rename_all = "camelCase")]
     Memory {
         available_bytes: u64,
         reserve_bytes: u64,
         in_flight_bytes: u64,
         head_estimate_bytes: u64,
-        /// Room above the reserve a batch lane leaves for interactive
-        /// launches ([`MemoryPriority::YieldsTo`]); zero for an interactive lane.
         #[serde(default)]
         interactive_room_bytes: u64,
     },
-    /// An explicit resident-process ceiling is full.
     #[serde(rename_all = "camelCase")]
-    Units { active: u64, ceiling: u32 },
-    /// The lane's logical stream ceiling is full.
+    Units {
+        active: u64,
+        ceiling: u32,
+    },
     #[serde(rename_all = "camelCase")]
-    Streams { active: u64, ceiling: u32 },
-    /// The boot ramp's warm-up window is full: `warming` spawns are between
-    /// lease and first output, and background work waits for one to finish.
+    Streams {
+        active: u64,
+        ceiling: u32,
+    },
     #[serde(rename_all = "camelCase")]
-    Ramp { warming: u64, window: u32 },
-    /// The host's startup recovery has not finished, so the agent callback
-    /// gateway would refuse every call the launch makes. Every queued launch
-    /// waits, not only the head.
+    Ramp {
+        warming: u64,
+        window: u32,
+    },
     StartupRecovery,
-    /// The host's fresh-pipe floor refuses new processes
-    /// ([`cairn_common::pipe_health`]): a new pipe there holds too little for a
-    /// process to start reliably, however much memory is free. Only a launch
-    /// that would add a process waits; one that reuses a resident server
-    /// leases as usual. Kept apart from memory and unit ceilings, which it
-    /// shares nothing with.
     #[serde(rename_all = "camelCase")]
     PipeHealth {
         assessment: cairn_common::pipe_health::PipeHealthAssessment,
     },
-    /// The host's memory cannot be measured and a start is already in flight
-    /// on the lane. With no measurement to charge it against, the lane starts
-    /// one launch at a time.
     #[serde(rename_all = "camelCase")]
-    MemoryUnmeasured { in_flight_requests: u64 },
-    /// Every queued request in the lane needs the network, and this machine
-    /// has had no usable route since `since` (unix seconds). Reported only
-    /// when no eligible request is queued behind them: a lane that also holds
-    /// local work reports that work's shortfall instead, so warm eviction
-    /// still serves it. Nothing is evicted for a held launch.
+    MemoryUnmeasured {
+        in_flight_requests: u64,
+    },
     #[serde(rename_all = "camelCase")]
     HostOffline {
         episode_id: String,
@@ -1340,24 +1214,16 @@ pub enum LaneShortfall {
     },
 }
 
-/// A confirmed outage of this machine's network route, which a lease applies
-/// to every queued request whose claim [`RuntimeResourceClaim::requires_network`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostOfflineHold {
     pub episode_id: String,
-    /// Unix seconds of the observation that confirmed the outage.
     pub since: i64,
 }
 
-/// The boot ramp's warm-up window, passed by a promoter that bounds how many
-/// spawns may be between lease and first output at once. Only a background
-/// (non-urgent) request that spawns a dedicated process
-/// ([`RuntimeResourceClaim::spawns_dedicated_process`]) waits on a full window.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SpawnWindow {
-    /// Spawns warming now, urgent ones included.
     pub warming: u64,
     pub window: u32,
 }
@@ -1371,10 +1237,7 @@ impl SpawnWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaseDecision {
     Leased(AdmissionRequest),
-    /// Nothing is queued in the lane.
     Empty,
-    /// Work is queued and none of it fits. `in_flight_requests` counts the
-    /// lane's `leased`/`starting` rows: spawns the host probe cannot see yet.
     Blocked {
         head_request_id: String,
         shortfall: LaneShortfall,
@@ -1382,36 +1245,16 @@ pub enum LeaseDecision {
     },
 }
 
-/// How a lane shares the host memory above the reserve with the host's other
-/// lanes. Memory is one host, so the lanes that spawn processes on it are
-/// ranked rather than given separate budgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPriority<'a> {
-    /// Interactive work: admits down to the reserve, and a lane holding nothing
-    /// always admits one, so a host below its reserve still makes progress.
     Interactive,
-    /// Batch work that yields to the interactive lanes of the named workspace.
-    /// It admits only while it leaves room above the reserve for every
-    /// process-spawning launch queued there, and never less than one
-    /// unmeasured claim, so the next interactive launch finds room without
-    /// waiting on a batch process. It has no empty-lane exemption: on a host
-    /// that interactive work has filled, batch work waiting is the intended
-    /// outcome.
     YieldsTo {
         workspace: &'a str,
         room: &'a SharedServerRoom,
     },
 }
 
-/// Writes the host's spawn guard row inside the caller's transaction.
-///
-/// Every write that puts a new process in flight on this host calls it. A
-/// lease's memory check reads every lane's in-flight rows but writes only its
-/// own lane's, so two lanes leasing at once would each pass on the same
-/// headroom and both commit (docs/database.md, "Write skew"). Writing one
-/// shared row makes them conflict under `BEGIN CONCURRENT`, and the retried
-/// lease counts the winner's spawn. Leases that add no process do not write
-/// it, so the row is touched once per process start.
+// WHY: Lanes write disjoint rows under BEGIN CONCURRENT. A shared write makes concurrent spawns conflict so a retry charges the winner's memory.
 async fn guard_host_spawn(conn: &crate::storage::TrackedConnection) -> DbResult<()> {
     conn.execute(
         "INSERT INTO runtime_admission_host_guard(host,process_leases) VALUES('local',1) ON CONFLICT(host) DO UPDATE SET process_leases=process_leases+1",
@@ -1606,37 +1449,6 @@ impl ChargeLedger {
     }
 }
 
-/// Lease the next queued request that fits both the unit ceilings in `capacity`
-/// and, when `memory` is measured, the host memory envelope.
-///
-/// An interactive lane holding nothing at all always admits one request, so a host below its
-/// reserve still makes progress (the executor substrate follows the same
-/// liveness rule); a batch lane also keeps room for interactive launches (see
-/// [`MemoryPriority`]). An unmeasured host admits on memory: the unit ceilings
-/// and the warm GC's own fallback still apply. Memory admission is FIFO: once
-/// the head is blocked on memory, no later process-claiming request may pass
-/// it, so a large head cannot be starved.
-///
-/// A full `spawn_window` passes over background requests that would spawn a
-/// dedicated process; urgent ones and streams on a multiplexed server still
-/// lease.
-/// `None` applies no window.
-///
-/// `host_offline` is checked before anything else: a request that needs the
-/// network is passed over, left `queued` with the outage recorded on it, and
-/// counts toward no memory hold, head or interactive room, so eligible local
-/// work behind it leases (or reports its own shortfall) as if it were absent.
-///
-/// Callers run one pass per lane at a time (the orchestrator's per-lane
-/// single-flight, `LaneSingleFlight`). The write to the lane's
-/// `runtime_admission_cursors` row is the backstop that serialises any that
-/// are not: it is what makes two claimers of one lane conflict under
-/// `BEGIN CONCURRENT`, so one retries and counts the other's lease instead of
-/// both admitting past the unit ceiling. It stays inside this transaction for
-/// that reason, and so the urgent streak advances atomically with the lease.
-/// Memory spans lanes, which the single-flight does not serialise, so a lease
-/// that adds a process also writes the host-wide guard row
-/// ([`guard_host_spawn`]) for the same reason across lanes.
 #[allow(clippy::too_many_arguments)]
 pub async fn lease_next_admission_within(
     db: &LocalDb,
@@ -1682,14 +1494,8 @@ pub async fn lease_next_admission_within(
             unit_keys,
             ..
         } = ledger.lane(&workspace, &lane);
-        // Units are a lane's own, but memory is one host: a spawn in flight on
-        // any other lane (another private lane, an ephemeral call, a team
-        // launch) spends the same headroom the probe has not seen yet.
         let in_flight_bytes = memory.map_or(0, |memory| ledger.in_flight_bytes(memory.unmeasured_claim_bytes));
 
-        // A batch lane leaves room for the interactive launches waiting on this
-        // host: each queued launch that would add a process, and at least one
-        // unmeasured claim for the next one to arrive.
         let interactive_room = match (memory, &yields_to) {
             (Some(memory), Some(interactive)) => {
                 let interactive_sql = format!(
@@ -1737,9 +1543,6 @@ pub async fn lease_next_admission_within(
             let id = row.text(0)?;
             let candidate: RuntimeResourceClaim = serde_json::from_str(&row.text(2)?)
                 .map_err(|error| DbError::internal(format!("invalid queued runtime resource claim: {error}")))?;
-            // First, ahead of every capacity check: a launch that cannot reach
-            // its model is not a candidate at all, so it neither heads the lane
-            // nor marks it memory-blocked for the local work behind it.
             if held_offline(&candidate) {
                 network_held.push(id);
                 continue;
@@ -1765,8 +1568,6 @@ pub async fn lease_next_admission_within(
             } else if active_stream_units + u64::from(candidate.logical_stream_units) > u64::from(capacity.logical_stream_units) {
                 Some(LaneShortfall::Streams { active: active_stream_units, ceiling: capacity.logical_stream_units })
             } else if let Some(assessment) = process_floor.as_ref().filter(|_| candidate_process_units > 0) {
-                // Ahead of the empty-lane admission below: the floor binds the
-                // first launch as surely as the tenth.
                 Some(LaneShortfall::PipeHealth { assessment: assessment.clone() })
             } else if candidate_process_units == 0 || (occupied == 0 && yields_to.is_none()) {
                 None
@@ -1798,9 +1599,6 @@ pub async fn lease_next_admission_within(
             }
         }
         if let Some(hold) = host_offline.as_ref() {
-            // The wait is recorded before anything leases, keyed by episode, so
-            // a launch held through one outage keeps the start of its wait and
-            // a later outage restarts it.
             for id in &network_held {
                 conn.execute("UPDATE runtime_admission_requests SET network_wait_episode_id=?2,network_wait_since=?3 WHERE request_id=?1 AND state='queued' AND network_wait_episode_id IS NOT ?2", params![id.clone(),hold.episode_id.clone(),now]).await?;
             }
@@ -1850,12 +1648,10 @@ pub async fn lease_next_admission_within(
 pub struct LaneOccupancy {
     pub lane: String,
     pub active_units: u64,
-    /// `leased`/`starting` rows: spawns the host probe cannot see yet.
     pub in_flight_requests: u64,
     pub in_flight_estimated_bytes: u64,
     pub in_flight_unestimated: u64,
     pub queued: u64,
-    /// The largest per-process estimate any non-terminal claim declared.
     pub typical_claim_bytes: Option<u64>,
 }
 
@@ -1917,9 +1713,6 @@ pub async fn host_in_flight_bytes(db: &LocalDb, unmeasured_claim_bytes: u64) -> 
     Ok(ledger.in_flight_bytes(unmeasured_claim_bytes))
 }
 
-/// What a private lane admits against and where it stands, as one projection:
-/// the units it holds, the optional operator ceiling, the measured memory
-/// envelope with its provenance, and why the head is waiting when it is.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneBudget {
@@ -1927,18 +1720,11 @@ pub struct LaneBudget {
     pub active_units: u64,
     pub queued: u64,
     pub in_flight_bytes: u64,
-    /// Explicit operator ceiling; absent means memory alone bounds the lane.
     pub ceiling: Option<u32>,
-    /// The envelope the last promotion pass decided against; absent when the
-    /// host could not be measured (or no pass has run yet).
     pub memory: Option<HostMemoryEnvelope>,
-    /// Unix seconds of that measurement.
     pub measured_at: Option<i64>,
-    /// Per-process estimate used to express headroom as units.
     pub per_process_bytes: u64,
-    /// Why the queue head is waiting, as of the last promotion pass.
     pub shortfall: Option<LaneShortfall>,
-    /// The boot ramp's warm-up window while the ramp is on.
     pub boot_ramp: Option<SpawnWindow>,
 }
 
@@ -1948,9 +1734,6 @@ impl LaneBudget {
             .map(|memory| memory.headroom(self.in_flight_bytes))
     }
 
-    /// Resident units the lane could hold right now: those it holds plus the
-    /// measured headroom expressed in per-process estimates, never above the
-    /// operator ceiling. Unbounded only when nothing bounds it.
     pub fn resident_process_units(&self) -> u32 {
         let measured = self.headroom_bytes().map(|headroom| {
             self.active_units
@@ -1975,59 +1758,30 @@ impl LaneBudget {
 
 const AWAITING_LAUNCH: &str = "r.state IN ('queued','leased','starting')";
 
-/// The workspace key of the ephemeral-call admission ledger. Call rows are
-/// runner-local and carry their launch identity as `call:{run_id}`.
 pub const CALL_ADMISSION_WORKSPACE: &str = "local-runtime";
 
 const ORDINARY_LAUNCH_PREFIX: &str = "ordinary:";
 const CALL_LAUNCH_PREFIX: &str = "call:";
 
-/// The admission `launch_key` of an ordinary launch of `run_id`, private or
-/// team. The stale-run reaper reads the run back out of the key
-/// ([`pending_launch_run_ids`]), so every writer builds it here.
 pub fn ordinary_launch_key(run_id: &str) -> String {
     format!("{ORDINARY_LAUNCH_PREFIX}{run_id}")
 }
 
-/// The admission `launch_key` of an ephemeral call of `run_id`.
 pub fn call_launch_key(run_id: &str) -> String {
     format!("{CALL_LAUNCH_PREFIX}{run_id}")
 }
 
-/// The run a `launch_key` launches, for a key built by [`ordinary_launch_key`]
-/// or [`call_launch_key`]; `None` for any other key.
 pub fn launch_run_id(launch_key: &str) -> Option<&str> {
     launch_key
         .strip_prefix(ORDINARY_LAUNCH_PREFIX)
         .or_else(|| launch_key.strip_prefix(CALL_LAUNCH_PREFIX))
 }
 
-/// Run ids whose launch is durably between enqueue and process registration:
-/// an ordinary launch `queued`, `leased` or `starting` (private or team), or an
-/// ephemeral call in the same three states. These are launch claims as surely
-/// as the in-memory one is, and they hold through the handoff to the promoter,
-/// which may take minutes to reach process registration. An `active` row is
-/// deliberately excluded: it means a process registered, so a run holding one
-/// with no process handle really is stale.
-///
-/// A pending row with no prepared record is no claim: nothing can ever launch
-/// it, so covering its run would leave that run reading mid-turn for as long
-/// as the row waits in its lane.
-///
-/// The run is read from the row's own `launch_key`, and the prepared record is
-/// only probed for existence by primary key, so the statement is a seek of
-/// `idx_runtime_admission_state` per listed state that never opens a ledger
-/// row or a prepared record; its cost is the pending set rather than the
-/// ledger's history. The team-mirror exception in [`AWAITING_LAUNCH`] cannot
-/// match a call row, because team authority rows exist only for ordinary
-/// launches.
 pub async fn pending_launch_run_ids(db: &LocalDb) -> DbResult<HashSet<String>> {
     db.read(|conn| Box::pin(async move { pending_launch_run_ids_conn(conn).await }))
         .await
 }
 
-/// [`pending_launch_run_ids`] on a connection the caller already holds, so a
-/// reader taking several facts at once checks out one connection for all.
 pub async fn pending_launch_run_ids_conn(
     conn: &crate::storage::TrackedConnection,
 ) -> DbResult<HashSet<String>> {
@@ -2044,15 +1798,10 @@ pub async fn pending_launch_run_ids_conn(
         }
     }
     drop(rows);
-    // An installed message replacement's pre-allocated run awaits its launch
-    // the same way a queued admission row does.
     runs.extend(crate::storage::message_replacements::installed_launch_run_ids_conn(conn).await?);
     Ok(runs)
 }
 
-/// A launch waiting on this session prevents rotation even after its in-memory
-/// preparation claim has been handed off to admission. Replicas have no local
-/// admission ledger; their callers also check the runner-local ledger.
 pub async fn awaiting_launch_run_for_session(
     db: &LocalDb,
     session_id: &str,
@@ -2076,8 +1825,6 @@ pub async fn awaiting_launch_run_for_session(
     }).await
 }
 
-/// A team replica carries no admission table (the rows are runner-local), so a
-/// settle write against one has nothing to withdraw.
 async fn has_admission_table(conn: &crate::storage::TrackedConnection) -> DbResult<bool> {
     let mut table = conn
         .query(
@@ -2088,15 +1835,7 @@ async fn has_admission_table(conn: &crate::storage::TrackedConnection) -> DbResu
     Ok(table.next().await?.is_some())
 }
 
-/// Cancel the still-`queued` call request of `run_id` inside the caller's
-/// write, the call-ledger sibling of [`withdraw_queued_ordinary_admission`].
-/// Returns whether a row was cancelled.
-///
-/// Only `queued` rows are touched: a queued row has no owner and no process.
-/// A `leased`, `starting` or `active` row may have a process behind it, and
-/// leaves those states only through the path that also stops that process
-/// (`on_call_run_finalized` in cairn-core), which the caller runs after its
-/// write commits.
+// WHY: Owned rows may still have a process; only the finalizer that also stops the process can release them.
 pub async fn withdraw_queued_call_admission(
     conn: &crate::storage::TrackedConnection,
     run_id: &str,
@@ -2120,25 +1859,16 @@ pub async fn withdraw_queued_call_admission(
     Ok(changed == 1)
 }
 
-/// A call admission row that still occupies or awaits a slot, with the run it
-/// would launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsettledCallAdmission {
     pub request_id: String,
-    /// `queued`, `leased`, `starting` or `active`.
     pub state: String,
     pub resource_lane: String,
     pub run_id: String,
     pub prepared_json: String,
-    /// The run's status when its row lives in this database. `None` when the
-    /// run lives elsewhere (a team replica) or no longer exists; the caller
-    /// resolves those against the run's owning database.
     pub local_run_status: Option<String>,
 }
 
-/// Every call admission row still `queued`, `leased`, `starting` or `active`,
-/// in queue order, joined with its run's local status so a sweep can find the
-/// rows whose run is already over without a lookup per row.
 pub async fn list_unsettled_call_admissions(db: &LocalDb) -> DbResult<Vec<UnsettledCallAdmission>> {
     db.query_all(
         "SELECT r.request_id,r.state,r.resource_lane,c.run_id,c.prepared_json,ru.status FROM runtime_admission_requests r JOIN prepared_runtime_calls c ON c.request_id=r.request_id LEFT JOIN runs ru ON ru.id=c.run_id WHERE r.workspace_key=?1 AND r.state IN ('queued','leased','starting','active') ORDER BY r.enqueue_seq",
@@ -2157,28 +1887,14 @@ pub async fn list_unsettled_call_admissions(db: &LocalDb) -> DbResult<Vec<Unsett
     .await
 }
 
-/// A queued request withdrawn because its run settled first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WithdrawnAdmission {
     pub request_id: String,
     pub workspace_key: String,
     pub resource_lane: String,
-    /// The turn the withdrawn launch would have served. Its attention delivery
-    /// was stamped when the launch queued and is now owed back to the pending
-    /// queue (`cairn_attention::push::return_withdrawn_delivery_conn`).
     pub turn_id: Option<String>,
 }
 
-/// Cancel the still-`queued` ordinary request of `run_id` inside the caller's
-/// write, so settling a run and withdrawing its queue entry are one fact.
-/// Callers return the withdrawn turn's attention delivery in the same write:
-/// a launch withdrawn before admission never reached a process.
-///
-/// Only `queued` rows are touched and no lease fence applies, because a queued
-/// row has no owner. A `leased`/`starting` row belongs to its promoter, which
-/// cancels it on its own launchability check; an `active` row belongs to the
-/// process claim. A team replica carries no admission table (the rows are
-/// runner-local), so there this is a no-op.
 pub async fn withdraw_queued_ordinary_admission(
     conn: &crate::storage::TrackedConnection,
     run_id: &str,
@@ -2214,7 +1930,6 @@ pub async fn withdraw_queued_ordinary_admission(
     Ok((changed == 1).then_some(withdrawn))
 }
 
-/// A queued ordinary request and the run it would launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedOrdinaryLaunch {
     pub request_id: String,
@@ -2223,7 +1938,6 @@ pub struct QueuedOrdinaryLaunch {
     pub turn_id: String,
 }
 
-/// Queued launches not yet leased.
 pub async fn list_queued_ordinary_launches(db: &LocalDb) -> DbResult<Vec<QueuedOrdinaryLaunch>> {
     db.query_all(
         "SELECT r.request_id,r.workspace_key,p.run_id,p.turn_id FROM runtime_admission_requests r JOIN prepared_ordinary_launches p ON p.request_id=r.request_id WHERE r.state='queued' ORDER BY r.enqueue_seq",
@@ -2330,8 +2044,6 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
         Some(launch.clone())
     );
 
-    // A duplicate wake may invent a new request id, but the launch fact is
-    // idempotent by workspace + launch key and retains one reconstructable row.
     let mut duplicate_request = ordinary_request;
     duplicate_request.request_id = "duplicate-wake".into();
     duplicate_request.now = 3;
@@ -2348,8 +2060,6 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
         .unwrap()
         .is_none());
 
-    // Cancellation acts on the same atomically persisted identity and keeps it
-    // out of promotion even after duplicate wake delivery.
     assert!(cancel_queued_admission(
         &db,
         &admission.request_id,
@@ -2385,7 +2095,6 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
         shortfall: None,
         boot_ramp: None,
     }];
-    // Terminal requests are history, not queue activity.
     assert!(provider_admission_records(&db, &capacity)
         .await
         .unwrap()
@@ -2417,7 +2126,6 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
     let projected = &projected[0];
     assert_eq!(projected.owner.job_id.as_deref(), Some("j"));
     assert_eq!(projected.owner.project_id.as_deref(), Some("p"));
-    // Immutable launch coordinates come from the prepared launch itself.
     assert_eq!(
         (
             projected.session_id.as_deref(),
@@ -2493,7 +2201,6 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
     );
 }
 
-/// Fenced lifecycle mutation: stale owners or generations cannot change a replacement lease.
 pub async fn transition_admission(
     db: &LocalDb,
     request_id: &str,
@@ -2520,7 +2227,6 @@ pub async fn transition_admission(
     Ok(changed == 1)
 }
 
-/// One lease to extend: the fence it was granted under and its new expiry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseRenewal {
     pub request_id: String,
@@ -2529,14 +2235,7 @@ pub struct LeaseRenewal {
     pub expires_at: i64,
 }
 
-/// Extend every lease in `leases` in one write transaction, returning, in
-/// order, whether each was still held under its owner and generation.
-///
-/// One transaction for any number of leases is the point: a host renewing a
-/// lease per live session one write at a time keeps one pooled write per
-/// session parked whenever the engine parks statements. Each row keeps its
-/// own fence, so a lease released or replaced since it was granted answers
-/// `false` and is left untouched, exactly as a single renewal would.
+// WHY: Batch renewals keep a parked write from occupying one pool connection per live session.
 pub async fn renew_admission_leases(
     db: &LocalDb,
     leases: &[LeaseRenewal],
@@ -2560,7 +2259,6 @@ pub async fn renew_admission_leases(
     .await
 }
 
-/// [`renew_admission_leases`] for one lease.
 pub async fn heartbeat_admission(
     db: &LocalDb,
     request_id: &str,
@@ -2817,9 +2515,6 @@ mod tests {
         );
     }
 
-    /// A queued call row is leasable the moment it commits, so it never
-    /// commits without its payload: a payload the database refuses leaves no
-    /// row behind for a pass to lease and close as unreadable.
     #[tokio::test]
     async fn a_call_whose_payload_is_refused_leaves_no_admission_row() {
         let db = crate::storage::migrated_test_db("call-enqueue-atomic.db").await;
@@ -2868,7 +2563,6 @@ mod tests {
                 expires_at: 400,
             });
         }
-        // A stale generation and a foreign owner are both fenced out.
         leases[1].generation += 1;
         leases[2].owner = "someone-else".into();
         let writes = db.write_transaction_count();
@@ -3140,8 +2834,6 @@ mod tests {
         .await
         .unwrap());
 
-        // The older dedicated request cannot consume a second process slot, but
-        // that must not head-of-line block an explicitly zero-process HTTP launch.
         let bypass =
             lease_next_admission_with_capacity(&db, "w", "process", "runner", 6, 30, capacity)
                 .await
@@ -3263,7 +2955,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The interactive workspace the batch lane in these tests yields to.
     const INTERACTIVE: &str = "w";
     const BATCH: &str = "calls";
 
@@ -3327,8 +3018,6 @@ mod tests {
         }
     }
 
-    /// A full window passes over background spawns, reports the hold as the
-    /// ramp's, and still leases urgent work.
     #[tokio::test]
     async fn a_full_spawn_window_holds_background_spawns_and_leases_urgent_ones() {
         let db = crate::storage::migrated_test_db("admission-ramp-full.db").await;
@@ -3367,8 +3056,6 @@ mod tests {
         assert_eq!(leased_id(lease_ramped(&db, 3).await), "second");
     }
 
-    /// A stream on a server already resident adds no process, so it has nothing
-    /// to warm up and the window does not hold it.
     #[tokio::test]
     async fn a_full_spawn_window_does_not_hold_a_request_that_adds_no_process() {
         let db = crate::storage::migrated_test_db("admission-ramp-no-process.db").await;
@@ -3391,9 +3078,6 @@ mod tests {
         get_admission_request(db, id).await.unwrap().unwrap().state
     }
 
-    /// The review's mixed-backend burst: both lanes are occupied, and a 1 GiB
-    /// Codex spawn is in flight with 1.2 GiB above the reserve. A 450 MiB Claude
-    /// spawn must see the Codex reservation, or the two together overrun it.
     #[tokio::test]
     async fn in_flight_memory_is_charged_across_lanes_while_units_stay_lane_local() {
         let db = crate::storage::migrated_test_db("admission-cross-lane-memory.db").await;
@@ -3427,7 +3111,6 @@ mod tests {
         );
         assert_eq!(state_of(&db, "claude-next").await, "queued");
 
-        // Units are not shared: a ceiling of 1 per lane still sees one claude unit.
         let decision = lease_within(
             &db,
             RuntimeResourceCapacity {
@@ -3452,12 +3135,6 @@ mod tests {
         );
     }
 
-    /// Two lanes each hold a resident process, so neither has the empty-lane
-    /// exemption, and each has a 600 MiB spawn queued with 1000 MiB above the
-    /// reserve: one fits, two do not. Their leases write disjoint lane rows,
-    /// so only the host guard row makes them conflict; without it both pass
-    /// the memory check on the same snapshot and both lease. Looped, from OS
-    /// threads.
     #[test]
     fn concurrent_leases_on_two_lanes_never_spend_the_same_headroom() {
         const LANES: [&str; 2] = ["codex", "process"];
@@ -3516,8 +3193,6 @@ mod tests {
                 "round {round}: two lanes leased against the same host headroom"
             );
 
-            // Settle the round: the spawn finishes and the loser is withdrawn,
-            // so the next round starts from the same headroom.
             runtime
                 .block_on(db.execute_script(
                     "UPDATE runtime_admission_requests SET state='released' WHERE state='leased';
@@ -3539,7 +3214,6 @@ mod tests {
         );
     }
 
-    /// A team mirror stays `queued` locally after this runner leases and
     #[tokio::test]
     async fn memory_envelope_admits_while_headroom_holds_and_blocks_past_it() {
         let db = crate::storage::migrated_test_db("admission-memory-envelope.db").await;
@@ -3558,8 +3232,6 @@ mod tests {
             assert_eq!(request.request_id, id);
             leased.push(request);
         }
-        // Two 400 MiB spawns are in flight, invisible to the probe: 200 MiB of
-        // headroom is left, so the third must wait rather than eat the reserve.
         match lease_within(&db, unbounded(), envelope(2_000, 1_000)).await {
             LeaseDecision::Blocked {
                 head_request_id,
@@ -3582,8 +3254,6 @@ mod tests {
             other => panic!("expected a memory shortfall, got {other:?}"),
         }
 
-        // Once both are resident the probe sees them, so only the measured
-        // available memory is charged and the third fits again.
         for request in &leased {
             assert!(transition_admission(
                 &db,
@@ -3620,7 +3290,6 @@ mod tests {
             lease_within(&db, unbounded(), envelope(2_000, 1_000)).await,
             LeaseDecision::Leased(_)
         ));
-        // 990 MiB of headroom is left; an unknown cost is charged 1 GiB.
         assert!(matches!(
             lease_within(&db, unbounded(), envelope(2_000, 1_000)).await,
             LeaseDecision::Blocked {
@@ -3649,17 +3318,12 @@ mod tests {
         ));
     }
 
-    /// A batch lane gets no empty-lane exemption: with nothing of its own in
-    /// flight it still waits when admitting would leave less than one
-    /// interactive session's room above the reserve.
     #[tokio::test]
     async fn a_batch_call_waits_at_the_reserve_with_nothing_of_its_own_in_flight() {
         let db = crate::storage::migrated_test_db("admission-batch-at-reserve.db").await;
         enqueue_admission_request(&db, batch_request("call", 1))
             .await
             .unwrap();
-        // 1200 MiB above the reserve: the call's 450 fits, but not with the
-        // 1024 MiB a batch lane keeps free for the next interactive launch.
         assert_eq!(
             lease_batch(&db, unbounded(), envelope(2_200, 1_000)).await,
             LeaseDecision::Blocked {
@@ -3680,8 +3344,6 @@ mod tests {
         ));
     }
 
-    /// One process fits above the reserve, and both an interactive session and
-    /// a batch call want it. Whichever promoter runs first, the session gets it.
     #[tokio::test]
     async fn an_interactive_session_wins_the_last_unit_over_a_batch_call() {
         let db = crate::storage::migrated_test_db("admission-batch-yields.db").await;
@@ -3700,10 +3362,8 @@ mod tests {
         enqueue_admission_request(&db, batch_request("call", 3))
             .await
             .unwrap();
-        // 600 MiB above the reserve: room for exactly one 450 MiB process.
         let host = || envelope(1_600, 1_000);
 
-        // The call's promoter runs first and yields.
         assert!(
             matches!(
                 lease_batch(&db, unbounded(), host()).await,
@@ -3713,12 +3373,10 @@ mod tests {
             "a batch call never takes the room a queued session needs"
         );
         assert_eq!(state_of(&db, "call").await, "queued");
-        // The session's promoter then takes the unit.
         assert!(matches!(
             lease_within(&db, unbounded(), host()).await,
             LeaseDecision::Leased(request) if request.request_id == "session"
         ));
-        // The session's spawn in flight is charged against the call too.
         assert!(matches!(
             lease_batch(&db, unbounded(), host()).await,
             LeaseDecision::Blocked { shortfall: LaneShortfall::Memory { in_flight_bytes, .. }, .. }
@@ -3726,8 +3384,6 @@ mod tests {
         ));
     }
 
-    /// The room a batch lane leaves is every queued interactive launch, not
-    /// just one, and a stream on a resident server costs none of it.
     #[tokio::test]
     async fn a_batch_lane_leaves_room_for_every_queued_interactive_launch() {
         let db = crate::storage::migrated_test_db("admission-batch-room-sum.db").await;
@@ -3751,9 +3407,6 @@ mod tests {
         enqueue_admission_request(&db, batch_request("call", 6))
             .await
             .unwrap();
-        // Three queued 450 MiB sessions need 1350 MiB, more than the 1024 MiB
-        // floor; the stream rides the resident server. A 1000 MiB reserve with
-        // 1799 MiB of headroom is 1 MiB short of 1350 + the call's 450.
         assert_eq!(
             lease_batch(&db, unbounded(), envelope(1_000 + 1_350 + 449, 1_000)).await,
             LeaseDecision::Blocked {
@@ -3768,7 +3421,6 @@ mod tests {
                 in_flight_requests: 0,
             }
         );
-        // 1800 MiB of headroom holds both exactly.
         assert!(matches!(
             lease_batch(&db, unbounded(), envelope(1_000 + 1_350 + 450, 1_000)).await,
             LeaseDecision::Leased(request) if request.request_id == "call"
@@ -3822,10 +3474,6 @@ mod tests {
         .unwrap()
     }
 
-    /// cairn/8685: a held hosted launch is not a candidate. Local work behind
-    /// it leases, or reports its own shortfall as the head so warm eviction
-    /// still serves it; only a lane of nothing but held launches reports the
-    /// outage, and the wait is recorded on each held row before any lease.
     #[tokio::test]
     async fn an_offline_host_passes_over_hosted_launches_to_the_local_work_behind_them() {
         let db = crate::storage::migrated_test_db("admission-host-offline.db").await;
@@ -3874,15 +3522,12 @@ mod tests {
             }
         );
         assert_eq!(state_of(&db, "hosted").await, "queued");
-        // Without an outage the same row leases as it always did.
         assert_eq!(
             leased_id(lease_offline(&db, unbounded(), None).await),
             "hosted"
         );
     }
 
-    /// cairn/8685: held interactive sessions reserve no room, so a batch lane
-    /// is not starved of memory by launches that cannot start.
     #[tokio::test]
     async fn held_interactive_launches_leave_no_room_reserved_for_them() {
         let db = crate::storage::migrated_test_db("admission-host-offline-room.db").await;
@@ -3927,10 +3572,6 @@ mod tests {
         );
     }
 
-    /// cairn/6023: the fresh-pipe floor holds a launch that would add a
-    /// process, even into an empty lane on a host with a terabyte free, while
-    /// work that adds none still leases. An admitting assessment (a named gap)
-    /// holds nothing.
     #[tokio::test]
     async fn the_pipe_floor_holds_process_launches_and_passes_the_rest() {
         use cairn_common::pipe_health::{PipeCapacity, PipeHealth, PipeHealthAssessment};
@@ -3992,8 +3633,6 @@ mod tests {
         ));
     }
 
-    /// Memory alone would admit far more than the fan-out cap on a huge host;
-    /// the cap still bounds how many calls run at once.
     #[tokio::test]
     async fn the_fan_out_cap_bounds_a_batch_lane_on_a_huge_host() {
         let db = crate::storage::migrated_test_db("admission-batch-cap.db").await;
@@ -4006,8 +3645,6 @@ mod tests {
             resident_process_units: 3,
             logical_stream_units: u32::MAX,
         };
-        // 1 TiB available above a 100 GiB reserve: 924 GiB of headroom, room
-        // for some two thousand calls, so only the cap of 3 can refuse one.
         let huge = || envelope(1024 * 1024, 100 * 1024);
         for n in 0..3 {
             assert!(matches!(
@@ -4027,8 +3664,6 @@ mod tests {
         ));
     }
 
-    /// The host-wide in-flight sum a surface reports is the one the lease
-    /// charges: every workspace's spawns, one charge per new server.
     #[tokio::test]
     async fn host_in_flight_bytes_spans_every_workspace() {
         let db = crate::storage::migrated_test_db("admission-host-in-flight.db").await;
@@ -4075,8 +3710,6 @@ mod tests {
             lease_within(&db, unbounded(), envelope(1_500, 1_000)).await,
             LeaseDecision::Leased(request) if request.request_id == "running"
         ));
-        // The large head does not fit; the small claim must not jump it, but a
-        // zero-process request costs no memory and still proceeds.
         assert!(matches!(
             lease_within(&db, unbounded(), envelope(1_500, 1_000)).await,
             LeaseDecision::Leased(request) if request.request_id == "http"
@@ -4166,10 +3799,6 @@ mod tests {
         assert_eq!(occupancy[0].queued, 0);
     }
 
-    /// The call ledger answers the same three questions as the ordinary one: a
-    /// row awaiting launch is a claim, only a queued row is withdrawn in-write,
-    /// and every row still holding or awaiting a slot is listed with its run's
-    /// status so a sweep can find the ones whose run is already over.
     #[tokio::test]
     async fn call_rows_are_launch_claims_until_active_and_only_queued_ones_withdraw() {
         let db = crate::storage::migrated_test_db("admission-call-claims.db").await;
@@ -4256,9 +3885,6 @@ mod tests {
             .contains("call-queued"));
     }
 
-    /// The run comes from the row's `launch_key`, but only a row something can
-    /// launch is a claim: a pending row with no prepared record is not, and a
-    /// key that names no run is skipped even with a prepared record.
     #[tokio::test]
     async fn a_claim_needs_a_prepared_record_and_a_key_that_names_its_run() {
         let db = crate::storage::migrated_test_db("admission-claim-shapes.db").await;
@@ -4437,7 +4063,6 @@ mod tests {
         .is_none());
     }
 
-    /// A shared server's row on the `process` lane of workspace `w`, open.
     async fn open_server(db: &LocalDb, server_id: &str, pool_key: &str) {
         db.execute(
             "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,started_at) VALUES(?1,?2,'process',1)",
@@ -4464,9 +4089,6 @@ mod tests {
         )
     }
 
-    /// An open shared server is one process unit on its lane however many
-    /// claims name it, on that lane or another, and its spawn is not charged
-    /// to host memory again by a claim in flight on either lane.
     #[tokio::test]
     async fn an_open_shared_server_is_charged_once_across_lanes() {
         let db = crate::storage::migrated_test_db("admission-open-server.db").await;
@@ -4496,7 +4118,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Room for exactly one unmeasured claim above the reserve.
         enqueue_admission_request(&db, claimed_request("dedicated", false, 3, 1, None, 1))
             .await
             .unwrap();
@@ -4508,7 +4129,6 @@ mod tests {
         );
     }
 
-    /// A server's unit is freed once its exit is confirmed.
     #[tokio::test]
     async fn a_closed_shared_server_frees_its_unit() {
         let db = crate::storage::migrated_test_db("admission-closed-server.db").await;
@@ -4874,8 +4494,6 @@ async fn provider_records_include_prepared_calls_and_follow_lane_cursor() {
     assert_eq!(rows[0].owner.job_id.as_deref(), Some("job"));
     assert_eq!(rows[0].owner.execution_id.as_deref(), Some("execution"));
     assert_eq!(rows[0].host_constraint, None);
-    // A call's session and model come from its prepared packet; a call pins
-    // no account, and its provider is resolved from the packet above this layer.
     assert_eq!(rows[0].session_id.as_deref(), Some("session:urgent"));
     assert_eq!(rows[0].model.as_deref(), Some("haiku"));
     assert_eq!(

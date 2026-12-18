@@ -1,11 +1,4 @@
-//! Confirmed outages of this machine's network route (cairn/8685), and the
-//! announcements the desktop owes for each.
-//!
-//! The authority that decides when an outage starts and ends is
-//! `cairn-core`'s `services::host_network`; this module only stores what it
-//! decided. One row is one episode: opened at the first observation that
-//! confirmed no usable route, closed at the first observation of one. At most
-//! one episode per host is open (`idx_host_network_episodes_open`).
+// WHY: The route tracker decides transitions; the store persists its timestamps without inferring connectivity from a restart gap.
 
 use super::{DbError, DbResult, LocalDb, RowExt};
 use crate::turso::params;
@@ -18,21 +11,16 @@ const COLUMNS: &str = "id,host_id,started_at,ended_at,start_evidence,end_evidenc
 pub struct HostNetworkEpisode {
     pub id: String,
     pub host_id: String,
-    /// Unix seconds.
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub start_evidence: String,
     pub end_evidence: Option<String>,
-    /// A stretch, in unix seconds, in which no process of this runner was
-    /// observing: a restart that found the episode still open. The episode is
-    /// kept whole across it, but the stretch is not proven offline.
     pub unobserved_gap_from: Option<i64>,
     pub unobserved_gap_to: Option<i64>,
     pub offline_notice_acked_at: Option<i64>,
     pub recovery_notice_acked_at: Option<i64>,
 }
 
-/// Which of an episode's two announcements a desktop showed.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum HostNetworkNotice {
@@ -55,7 +43,6 @@ fn from_row(row: &crate::turso::Row) -> DbResult<HostNetworkEpisode> {
     })
 }
 
-/// The host's open episode, if it has one.
 pub async fn open_host_network_episode(
     db: &LocalDb,
     host_id: &str,
@@ -70,7 +57,6 @@ pub async fn open_host_network_episode(
     .await
 }
 
-/// The host's most recent episode, open or closed.
 pub async fn latest_host_network_episode(
     db: &LocalDb,
     host_id: &str,
@@ -95,8 +81,6 @@ pub async fn get_host_network_episode(
     .await
 }
 
-/// The latest episode of `host_id` that overlaps `from..=to` (unix seconds):
-/// begun by `to`, and open or ended no earlier than `from`.
 pub async fn host_network_episode_overlapping(
     db: &LocalDb,
     host_id: &str,
@@ -113,8 +97,6 @@ pub async fn host_network_episode_overlapping(
     .await
 }
 
-/// Open an episode for `host_id`, or return the one already open: the unique
-/// open-episode index makes a second open a conflict, never a second row.
 pub async fn begin_host_network_episode(
     db: &LocalDb,
     id: &str,
@@ -140,10 +122,6 @@ pub async fn begin_host_network_episode(
         .ok_or_else(|| DbError::internal("opened host network episode disappeared"))
 }
 
-/// Close the open episode `id` at `ended_at`. Queued launches that waited on
-/// it stop carrying its wait in the same write, so a reader never sees a wait
-/// on a closed episode once recovery has promoted them. Returns whether this
-/// call closed it.
 pub async fn end_host_network_episode(
     db: &LocalDb,
     id: &str,
@@ -176,7 +154,6 @@ pub async fn end_host_network_episode(
     Ok(closed)
 }
 
-/// Record that no process observed the host between `from` and `to`.
 pub async fn record_host_network_gap(db: &LocalDb, id: &str, from: i64, to: i64) -> DbResult<()> {
     db.execute(
         "UPDATE host_network_episodes SET unobserved_gap_from=COALESCE(unobserved_gap_from,?2),unobserved_gap_to=?3 WHERE id=?1",
@@ -186,8 +163,6 @@ pub async fn record_host_network_gap(db: &LocalDb, id: &str, from: i64, to: i64)
     .map(|_| ())
 }
 
-/// Record that a desktop showed `notice` for episode `id`. Idempotent: the
-/// first acknowledgement's time stands. Returns whether this call recorded it.
 pub async fn acknowledge_host_network_notice(
     db: &LocalDb,
     id: &str,
@@ -201,14 +176,8 @@ pub async fn acknowledge_host_network_notice(
     Ok(db.execute(sql, params![id.to_string(), now]).await? == 1)
 }
 
-/// How long a window's claim on an announcement stands without its
-/// acknowledgement before another window may deliver it instead.
 pub const NOTICE_DELIVERY_LEASE_S: i64 = 30;
 
-/// Claim the delivery of `notice` for episode `id` on behalf of `client`.
-/// Returns whether `client` holds it: the first claimer does, the same client
-/// again does, and another client does only after the holder's lease lapsed
-/// unacknowledged. An acknowledged announcement is never claimed again.
 pub async fn claim_host_network_notice(
     db: &LocalDb,
     id: &str,
@@ -234,7 +203,6 @@ pub async fn claim_host_network_notice(
         == 1)
 }
 
-/// Queued admission requests waiting on episode `id`.
 pub async fn host_network_waiting_count(db: &LocalDb, id: &str) -> DbResult<u64> {
     db.query_one(
         "SELECT COUNT(*) FROM runtime_admission_requests WHERE network_wait_episode_id=?1 AND network_wait_episode_id IS NOT NULL AND state='queued'",
@@ -245,9 +213,6 @@ pub async fn host_network_waiting_count(db: &LocalDb, id: &str) -> DbResult<u64>
     .map(|count| u64::try_from(count).unwrap_or(0))
 }
 
-/// Return a leased request to the queue because the host lost its route
-/// between the lease and the spawn, recording the wait in the same fenced
-/// write. Only the lease's own owner and generation can return it.
 #[allow(clippy::too_many_arguments)]
 pub async fn return_lease_for_host_network(
     db: &LocalDb,
@@ -281,17 +246,7 @@ pub async fn return_lease_for_host_network(
     Ok(changed == 1)
 }
 
-/// The tenet 1484 reading for cairn/8685, one row per day: runs that ended
-/// attributed to this machine's outage, against session starts that failed
-/// with a timeout or connect error, the shape an unattributed outage leaves.
-/// Days are bucketed by `exited_at` from `?1`, the first day's local midnight
-/// as a unix instant, for `?2` days; `?3` is the declared zone's UTC offset in
-/// seconds, used only to label each day (a fixed offset: a reading that spans
-/// a daylight-saving change labels by the offset it declared). Every day is a
-/// row, a quiet one with zeros. The incident's baseline is eleven
-/// `session_start_failed` timeouts on 2026-12-08 PST. A start that timed out
-/// in its handshake during a confirmed outage ends `host_offline` (cairn/8733)
-/// and is replayed, so the second column is what an outage still costs.
+// WHY: The fixed UTC offset labels the 24-hour buckets; it does not adjust boundaries for daylight-saving changes.
 pub const HOST_OFFLINE_DAILY_SQL: &str = "WITH RECURSIVE days(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM days WHERE n + 1 < ?2) \
  SELECT date(?1 + days.n * 86400 + ?3, 'unixepoch'), \
  (SELECT COUNT(*) FROM runs r WHERE r.exited_at >= ?1 + days.n * 86400 AND r.exited_at < ?1 + (days.n + 1) * 86400 \
@@ -302,7 +257,6 @@ pub const HOST_OFFLINE_DAILY_SQL: &str = "WITH RECURSIVE days(n) AS (SELECT 0 UN
      OR lower(r.error_message) LIKE '%connect%')) \
  FROM days ORDER BY days.n";
 
-/// One day of [`HOST_OFFLINE_DAILY_SQL`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostOfflineDay {
     pub day: String,
@@ -334,12 +288,9 @@ pub async fn host_offline_daily(
 mod tests {
     use super::*;
 
-    /// The reading counts what it says against the error shapes the incident
-    /// left, keeps quiet days, and ignores failures that are not network-like.
     #[tokio::test]
     async fn the_daily_reading_counts_attributed_and_unattributed_start_failures() {
         let db = crate::storage::migrated_test_db("host-offline-daily.db").await;
-        // 2026-12-08 00:00 PST.
         let midnight = 1_796_716_800;
         let pst = -8 * 3_600;
         let mut script = String::new();
@@ -454,8 +405,6 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Delivery of the recovery: one window at a time, another only after
-        // the holder's lease lapsed unacknowledged, none once acknowledged.
         let claim = |client: &'static str, at: i64| {
             claim_host_network_notice(&db, "a", HostNetworkNotice::Recovered, client, at)
         };

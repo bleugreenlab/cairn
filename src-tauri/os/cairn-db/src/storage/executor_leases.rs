@@ -1,21 +1,9 @@
-//! Whole-machine executor leases (docs/executor.md, "Machine leases").
-//!
-//! A lease holds one executor for one holder job. This module is the only
-//! writer of `executor_leases`; the runner's in-memory lease projection is
-//! written after each of these writes succeeds, never before. At most one
-//! unreleased lease stands per executor, enforced by a partial unique index, so
-//! two acquires racing on one machine cannot both commit.
-
 use super::{DbError, DbResult, LocalDb, RowExt};
 use crate::turso::params;
 
-/// Where a lease stands. `Quiescing` and `Active` are unreleased.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LeaseState {
-    /// The placement hold stands; non-holder work or inference teardown is
-    /// still finishing on the machine.
     Quiescing,
-    /// Nothing but the holder's work runs on the machine.
     Active,
     Released,
 }
@@ -39,7 +27,6 @@ impl LeaseState {
     }
 }
 
-/// Why a lease ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReleaseCause {
     HolderRelease,
@@ -135,17 +122,12 @@ fn lease(row: &turso::Row) -> DbResult<ExecutorLease> {
     })
 }
 
-/// What an acquire found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inserted {
     Inserted,
-    /// Another unreleased lease already holds the machine; nothing was written.
     Held(Box<ExecutorLease>),
 }
 
-/// Write a new lease in its `quiescing` state. A machine another lease already
-/// holds is answered with that lease; a racing insert loses on the unique
-/// index and surfaces as an error.
 pub async fn insert_quiescing(db: &LocalDb, new: &ExecutorLease) -> DbResult<Inserted> {
     if let Some(held) = active_for_executor(db, &new.executor_id).await? {
         return Ok(Inserted::Held(Box::new(held)));
@@ -177,8 +159,6 @@ pub async fn insert_quiescing(db: &LocalDb, new: &ExecutorLease) -> DbResult<Ins
     Ok(Inserted::Inserted)
 }
 
-/// Move an unreleased quiescing lease to `active`. False when it was already
-/// active or has been released.
 pub async fn mark_active(db: &LocalDb, id: &str, at_ms: i64) -> DbResult<bool> {
     let changed = db
         .execute(
@@ -190,8 +170,6 @@ pub async fn mark_active(db: &LocalDb, id: &str, at_ms: i64) -> DbResult<bool> {
     Ok(changed > 0)
 }
 
-/// Move an unreleased active lease back to `quiescing`, as its machine no
-/// longer shows it is quiet. False when it was not active.
 pub async fn mark_quiescing(db: &LocalDb, id: &str) -> DbResult<bool> {
     let changed = db
         .execute(
@@ -203,9 +181,6 @@ pub async fn mark_quiescing(db: &LocalDb, id: &str) -> DbResult<bool> {
     Ok(changed > 0)
 }
 
-/// Release an unreleased lease as expired, only while its expiry has passed
-/// at `now_ms`: a renewal that committed first keeps it. `None` when it was
-/// renewed or already released.
 pub async fn expire(db: &LocalDb, id: &str, now_ms: i64) -> DbResult<Option<ExecutorLease>> {
     let changed = db
         .execute(
@@ -221,7 +196,6 @@ pub async fn expire(db: &LocalDb, id: &str, now_ms: i64) -> DbResult<Option<Exec
     by_id(db, id).await
 }
 
-/// Extend an unreleased lease. False when it has been released.
 pub async fn renew(
     db: &LocalDb,
     id: &str,
@@ -238,8 +212,6 @@ pub async fn renew(
     Ok(changed > 0)
 }
 
-/// End an unreleased lease, returning it as released. `None` when another
-/// writer already released it: exactly one release wins.
 pub async fn release(
     db: &LocalDb,
     id: &str,
@@ -275,7 +247,6 @@ pub async fn by_id(db: &LocalDb, id: &str) -> DbResult<Option<ExecutorLease>> {
     .await
 }
 
-/// Every unreleased lease.
 pub async fn active_all(db: &LocalDb) -> DbResult<Vec<ExecutorLease>> {
     db.query_all(
         format!(
@@ -288,7 +259,6 @@ pub async fn active_all(db: &LocalDb) -> DbResult<Vec<ExecutorLease>> {
     .await
 }
 
-/// The machine's unreleased lease, if one stands.
 pub async fn active_for_executor(
     db: &LocalDb,
     executor_id: &str,
@@ -343,7 +313,6 @@ mod tests {
             Inserted::Inserted
         );
 
-        // A second acquire on the same machine is answered with the holder.
         let Inserted::Held(held) = insert_quiescing(&db, &new_lease("l2", "exec-a"))
             .await
             .unwrap()
@@ -351,7 +320,6 @@ mod tests {
             panic!("a held machine refuses a second lease");
         };
         assert_eq!(held.id, "l1");
-        // The partial unique index stops a racing insert that skipped the read.
         let raced = db
             .execute(
                 format!(
@@ -410,7 +378,6 @@ mod tests {
         assert!(!renew(&db, "l1", 50, 3_000).await.unwrap());
         assert!(active_all(&db).await.unwrap().is_empty());
 
-        // Expiry loses to a renewal that committed first.
         insert_quiescing(&db, &new_lease("l5", "exec-b"))
             .await
             .unwrap();
@@ -419,7 +386,6 @@ mod tests {
         let expired = expire(&db, "l5", 5_000).await.unwrap().unwrap();
         assert_eq!(expired.release_cause, Some(ReleaseCause::Expired));
 
-        // The machine is free again.
         assert_eq!(
             insert_quiescing(&db, &new_lease("l4", "exec-a"))
                 .await

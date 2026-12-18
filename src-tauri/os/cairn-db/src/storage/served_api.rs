@@ -1,10 +1,6 @@
-//! The served API's client records and its per-request usage journal
-//! (`served_api_clients`, `model_requests`).
-
 use super::{DbResult, LocalDb, RowExt};
 use crate::turso::params;
 
-/// How long a usage row is kept.
 pub const MODEL_REQUEST_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +33,6 @@ fn client_from_row(row: &crate::turso::Row) -> DbResult<ServedApiClient> {
     })
 }
 
-/// Insert client records in one transaction: all of them or none.
 pub async fn insert_served_api_clients(
     db: &LocalDb,
     clients: Vec<ServedApiClient>,
@@ -70,7 +65,6 @@ pub async fn insert_served_api_clients(
     .await
 }
 
-/// Every client of `workspace_id`, revoked ones included, by name then age.
 pub async fn list_served_api_clients(
     db: &LocalDb,
     workspace_id: &str,
@@ -85,8 +79,6 @@ pub async fn list_served_api_clients(
     .await
 }
 
-/// The client of `workspace_id` whose key hashes to `key_hash`, revoked or
-/// not, by the column's UNIQUE index.
 pub async fn find_served_api_client_by_hash(
     db: &LocalDb,
     workspace_id: &str,
@@ -105,7 +97,6 @@ pub async fn find_served_api_client_by_hash(
         .next())
 }
 
-/// Stamp `id` revoked. False when it was not live.
 pub async fn revoke_served_api_client(
     db: &LocalDb,
     id: &str,
@@ -121,7 +112,6 @@ pub async fn revoke_served_api_client(
     Ok(changed > 0)
 }
 
-/// One served-API request, as journaled.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelRequestRow {
     pub id: String,
@@ -179,7 +169,6 @@ fn request_from_row(row: &crate::turso::Row) -> DbResult<ModelRequestRow> {
     })
 }
 
-/// Journal one request, and drop rows past [`MODEL_REQUEST_RETENTION_MS`].
 pub async fn insert_model_request(db: &LocalDb, row: ModelRequestRow) -> DbResult<()> {
     db.write(move |conn| {
         let row = row.clone();
@@ -226,7 +215,6 @@ pub async fn insert_model_request(db: &LocalDb, row: ModelRequestRow) -> DbResul
     .await
 }
 
-/// The newest rows since `since_ms`, of one client when `client_id` is set.
 pub async fn list_model_requests(
     db: &LocalDb,
     since_ms: i64,
@@ -258,7 +246,6 @@ pub async fn list_model_requests(
     }
 }
 
-/// When each client last made a request.
 pub async fn last_model_request_by_client(db: &LocalDb) -> DbResult<Vec<(String, i64)>> {
     db.query_all(
         "SELECT client_id, MAX(ts) FROM model_requests WHERE client_id IS NOT NULL GROUP BY client_id",
@@ -295,14 +282,12 @@ mod tests {
         )
         .await
         .unwrap();
-        // A duplicate hash refuses the whole batch.
         assert!(insert_served_api_clients(
             &db,
             vec![client("cli_c", "tm-llm", 'c'), client("cli_d", "ha", 'a')]
         )
         .await
         .is_err());
-        // A second live key under one name is refused.
         assert!(
             insert_served_api_clients(&db, vec![client("cli_e", "dig", 'e')])
                 .await
@@ -319,7 +304,6 @@ mod tests {
         assert!(!revoke_served_api_client(&db, "cli_a", 6, "operator")
             .await
             .unwrap());
-        // A revoked name may be issued again.
         insert_served_api_clients(&db, vec![client("cli_f", "dig", 'f')])
             .await
             .unwrap();
