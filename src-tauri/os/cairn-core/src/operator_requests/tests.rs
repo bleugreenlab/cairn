@@ -8028,7 +8028,8 @@ mod secret_slot_supply {
         let actor = crate::buckets::BucketActor::from_request(&orch, &callback("thread-run"))
             .await
             .unwrap();
-        let grant = crate::buckets::BucketService::new(&orch, store)
+        let service = crate::buckets::BucketService::new(&orch, store);
+        let grant = service
             .begin_upload(
                 &actor,
                 "bucket",
@@ -8073,6 +8074,42 @@ mod secret_slot_supply {
         let scope: serde_json::Value = serde_json::from_str(&issued).unwrap();
         assert_eq!(scope["method"], "PUT");
         assert_eq!(scope["path"], "a.bin");
+
+        let minted = service
+            .transfer_ticket(
+                &actor,
+                &grant.upload_id,
+                crate::buckets::TicketTarget::Upload {
+                    upload_id: grant.upload_id.clone(),
+                },
+                grant.transfer,
+                "cairn://p/project/devops/buckets/data/a.bin",
+            )
+            .await
+            .unwrap();
+        assert!(minted.url.is_none());
+        let redeemed = service
+            .redeem_presigned_ticket(&minted.token, &grant.upload_id, "PUT", &actor)
+            .unwrap();
+        assert_eq!(
+            redeemed.path(),
+            format!("/cairn/tenant/buckets/staging/{}", grant.upload_id)
+        );
+        let mut scrubbed = redeemed.as_str().to_string();
+        crate::security::Sanitizer::exact().text_in_place(&mut scrubbed);
+        assert_ne!(
+            scrubbed,
+            redeemed.as_str(),
+            "the registry holds the signature"
+        );
+        let delivered = crate::security::ObservedSafe::observe_delivering(
+            json!({"method": "PUT", "url": crate::security::GRANT_DELIVERY_SLOT}).to_string(),
+            crate::security::DeliveredGrant::new(redeemed.clone()),
+        )
+        .unwrap()
+        .into_inner();
+        let delivered: serde_json::Value = serde_json::from_str(&delivered).unwrap();
+        assert_eq!(delivered["url"], redeemed.as_str());
     }
 
     /// A slot never supplied, and one granted to an MCP server at this very

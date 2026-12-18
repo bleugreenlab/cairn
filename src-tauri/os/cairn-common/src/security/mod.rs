@@ -40,5 +40,8 @@ pub const REDACTION_MARKER_BYTES: &[u8] = REDACTED.as_bytes();
 
 pub mod crossing;
 pub mod sanitize;
-pub use crossing::{Crossing, ObservedSafe, Sanitize};
+pub use crossing::{
+    Crossing, DeliveredGrant, DeliverySlot, ObservedSafe, Sanitize, UndeliverableGrant,
+    GRANT_DELIVERY_SLOT,
+};
 pub use sanitize::Sanitizer;

@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use cairn_common::protocol::CallbackRequest;
+use cairn_common::protocol::{CallbackRequest, REDEEM_TRANSFER_TICKET_TOOL};
 use cairn_mcp_server::CairnMcpServer;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -43,7 +43,7 @@ pub(crate) enum BucketCommand {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Descriptor {
     pub id: String,
     pub path: String,
@@ -52,6 +52,16 @@ pub(crate) struct Descriptor {
     pub kind: String,
     pub url: Option<String>,
     pub headers: Vec<(String, String)>,
+    pub ticket: Option<String>,
+}
+
+impl std::fmt::Debug for Descriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Descriptor")
+            .field("kind", &self.kind)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) fn parse_descriptor(text: &str) -> Result<Descriptor, String> {
@@ -96,6 +106,10 @@ fn descriptor_from(value: &Value) -> Option<Descriptor> {
                     .collect()
             })
             .unwrap_or_default(),
+        ticket: transfer
+            .get("ticket")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -203,12 +217,82 @@ fn request(
     Ok(request)
 }
 
+fn transport_error(error: reqwest::Error) -> String {
+    error.without_url().to_string()
+}
+
+struct Body(reqwest::blocking::Response);
+
+impl Read for Body {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer).map_err(|error| {
+            let kind = error.kind();
+            match error
+                .into_inner()
+                .map(|inner| inner.downcast::<reqwest::Error>())
+            {
+                Some(Ok(error)) => std::io::Error::new(kind, transport_error(*error)),
+                _ => std::io::Error::from(kind),
+            }
+        })
+    }
+}
+
+fn s3_code(body: &str) -> Option<&str> {
+    let (_, rest) = body.split_once("<Code>")?;
+    let (code, _) = rest.split_once("</Code>")?;
+    (!code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(code)
+}
+
+// WHY: an S3 error body can carry the request's AWSAccessKeyId and
+// StringToSign, so a presigned transfer's refusal keeps only the status and the
+// error code; a local transfer's body is the orchestrator's own text.
+fn refusal(verb: &str, descriptor: &Descriptor, response: reqwest::blocking::Response) -> String {
+    let status = response.status();
+    let body = response.text().unwrap_or_default();
+    if descriptor.kind == "local" {
+        return format!("the {verb} was refused ({status}): {}", body.trim());
+    }
+    match s3_code(&body) {
+        Some(code) => format!("the {verb} was refused ({status}, {code})"),
+        None => format!("the {verb} was refused ({status})"),
+    }
+}
+
+async fn redeem(
+    client: &CairnMcpServer,
+    descriptor: &mut Descriptor,
+    method: &str,
+) -> Result<(), String> {
+    if descriptor.kind != "presigned" {
+        return Ok(());
+    }
+    let ticket = descriptor
+        .ticket
+        .clone()
+        .ok_or("the presigned descriptor carries no transfer ticket")?;
+    let answer = callback(
+        client,
+        REDEEM_TRANSFER_TICKET_TOOL,
+        json!({"ticket": ticket, "grantId": descriptor.id, "method": method}),
+    )
+    .await
+    .map_err(|refusal| format!("the transfer ticket was refused: {refusal}"))?;
+    let url = serde_json::from_str::<Value>(&answer)
+        .ok()
+        .and_then(|value| value.get("url")?.as_str().map(str::to_string))
+        .ok_or("the transfer ticket was redeemed for no URL")?;
+    descriptor.url = Some(url);
+    Ok(())
+}
+
 async fn callback(
     client: &CairnMcpServer,
     tool: &str,
     mut payload: Value,
 ) -> Result<String, String> {
-    if tool == "write" {
+    if tool == "write" || tool == REDEEM_TRANSFER_TICKET_TOOL {
         cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
     }
     let outcome = client
@@ -275,7 +359,7 @@ fn with_query(uri: &str, query: &str) -> String {
 }
 
 async fn get(client: &CairnMcpServer, uri: &str, dest: PathBuf) -> Result<String, String> {
-    let descriptor = parse_descriptor(&read(client, &with_query(uri, "transfer=get")).await?)?;
+    let mut descriptor = parse_descriptor(&read(client, &with_query(uri, "transfer=get")).await?)?;
     if already_there(&dest, &descriptor) {
         return Ok(format!(
             "{} unchanged: it already holds {} ({} bytes)",
@@ -290,19 +374,15 @@ async fn get(client: &CairnMcpServer, uri: &str, dest: PathBuf) -> Result<String
         descriptor.size,
         descriptor.sha256
     );
+    redeem(client, &mut descriptor, "GET").await?;
     tokio::task::spawn_blocking(move || {
         let response = request(reqwest::Method::GET, &descriptor)?
             .send()
-            .map_err(|error| format!("the download could not start: {error}"))?;
+            .map_err(|error| format!("the download could not start: {}", transport_error(error)))?;
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().unwrap_or_default();
-            return Err(format!(
-                "the download was refused ({status}): {}",
-                text.trim()
-            ));
+            return Err(refusal("download", &descriptor, response));
         }
-        materialize(&descriptor, &dest, response)
+        materialize(&descriptor, &dest, Body(response))
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -330,9 +410,14 @@ async fn put(
     }
     let mode = if overwrite { "replace" } else { "create" };
     let leased = write(client, uri, mode, json!({"upload": upload})).await?;
-    let descriptor = descriptor_from(&leased)
-        .ok_or_else(|| format!("the lease answered no descriptor: {leased}"))?;
+    let mut descriptor = descriptor_from(&leased).ok_or_else(|| {
+        format!(
+            "the lease answered no descriptor (upload {})",
+            leased["uploadId"].as_str().unwrap_or("-")
+        )
+    })?;
     if descriptor.kind != "already_present" {
+        redeem(client, &mut descriptor, "PUT").await?;
         let sent = descriptor.clone();
         tokio::task::spawn_blocking(move || {
             let file = File::open(&src)
@@ -341,15 +426,11 @@ async fn put(
                 .header("content-length", sent.size)
                 .body(reqwest::blocking::Body::sized(file, sent.size))
                 .send()
-                .map_err(|error| format!("the upload broke off: {error}"))?;
+                .map_err(|error| format!("the upload broke off: {}", transport_error(error)))?;
             if response.status().is_success() {
                 Ok(())
             } else {
-                let status = response.status();
-                Err(format!(
-                    "the upload was refused ({status}): {}",
-                    response.text().unwrap_or_default().trim()
-                ))
+                Err(refusal("upload", &sent, response))
             }
         })
         .await
@@ -417,6 +498,7 @@ mod tests {
             kind: "local".into(),
             url: Some("http://127.0.0.1:1/api/buckets/transfers/d-1".into()),
             headers: vec![("authorization".into(), "Bearer t".into())],
+            ticket: None,
         }
     }
 
@@ -461,6 +543,225 @@ mod tests {
         }
         assert!(materialize(&descriptor(good), &other, Broken).is_err());
         assert_eq!(entries(dir.path()), ["out.bin"]);
+    }
+
+    const SIGNATURE: &str = "9d2c4e6f8a0b1c3d5e7f9a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d";
+    const ACCESS_KEY: &str = "AKIDCLITRANSFERTEST";
+
+    struct Scripted {
+        answer: Box<dyn Fn(&CallbackRequest) -> String + Send + Sync>,
+        seen: std::sync::Mutex<Vec<CallbackRequest>>,
+    }
+
+    impl cairn_mcp_server::CallbackSink for Scripted {
+        fn call<'a>(
+            &'a self,
+            request: &'a CallbackRequest,
+        ) -> cairn_mcp_server::BoxFuture<'a, cairn_mcp_server::CallbackOutcome> {
+            self.seen.lock().unwrap().push(request.clone());
+            let result = (self.answer)(request);
+            Box::pin(async move {
+                cairn_mcp_server::CallbackOutcome {
+                    result,
+                    transport_ok: true,
+                    ..Default::default()
+                }
+            })
+        }
+
+        fn describe(&self) -> &str {
+            "scripted"
+        }
+    }
+
+    fn presigned_url(port: u16) -> String {
+        format!(
+            "http://127.0.0.1:{port}/cairn/staging/u-1?X-Amz-Credential={ACCESS_KEY}%2F20261217%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature={SIGNATURE}"
+        )
+    }
+
+    fn client(port: u16, bytes: &'static [u8]) -> (CairnMcpServer, std::sync::Arc<Scripted>) {
+        let sha = format!("{:x}", Sha256::digest(bytes));
+        let size = bytes.len();
+        let sink = std::sync::Arc::new(Scripted {
+            answer: Box::new(move |request| match request.tool.as_str() {
+                "read_batch" => json!({
+                    "downloadId": "d-1", "path": "a.bin", "sha256": sha, "size": size,
+                    "transfer": {"kind": "presigned", "method": "GET", "ticket": "ticket-get"}
+                })
+                .to_string(),
+                "write" if request.payload.to_string().contains("\"commit\"") => {
+                    json!({"applied": [{"data": {"size": size, "sha256": sha}}]}).to_string()
+                }
+                "write" => json!({"applied": [{"data": {
+                    "uploadId": "u-1", "path": "a.bin", "sha256": sha, "size": size,
+                    "transfer": {"kind": "presigned", "method": "PUT", "ticket": "ticket-put"}
+                }}]})
+                .to_string(),
+                _ => json!({"method": request.payload["method"], "url": presigned_url(port)})
+                    .to_string(),
+            }),
+            seen: Default::default(),
+        });
+        let server = CairnMcpServer::new(
+            sink.clone(),
+            cairn_mcp_server::Caller::Fixed {
+                run_id: Some("run-1".into()),
+                cwd: String::new(),
+            },
+        );
+        (server, sink)
+    }
+
+    fn stub(
+        status: &'static str,
+        body: Vec<u8>,
+    ) -> (u16, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut uploaded = vec![0; length];
+                reader.read_exact(&mut uploaded).unwrap();
+                let _ = sent.send((line.trim().to_string(), uploaded));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (port, received)
+    }
+
+    fn redemptions(sink: &Scripted) -> Vec<Value> {
+        sink.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.tool == REDEEM_TRANSFER_TICKET_TOOL)
+            .map(|request| request.payload.clone())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_presigned_transfer_redeems_its_ticket_then_moves_the_bytes() {
+        let bytes: &'static [u8] = b"presigned bytes";
+        let (port, requests) = stub("200 OK", bytes.to_vec());
+        let (server, sink) = client(port, bytes);
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        std::fs::write(&src, bytes).unwrap();
+
+        put(&server, src, "cairn://p/p/t/buckets/b/a.bin", false, None)
+            .await
+            .unwrap();
+        let (line, uploaded) = requests.recv().unwrap();
+        assert!(line.starts_with("PUT /cairn/staging/u-1?"), "{line}");
+        assert_eq!(uploaded, bytes);
+
+        let dest = dir.path().join("dest.bin");
+        get(&server, "cairn://p/p/t/buckets/b/a.bin", dest.clone())
+            .await
+            .unwrap();
+        assert!(requests.recv().unwrap().0.starts_with("GET "));
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+
+        let redeemed = redemptions(&sink);
+        assert_eq!(redeemed.len(), 2);
+        for (payload, (ticket, grant, method)) in redeemed
+            .iter()
+            .zip([("ticket-put", "u-1", "PUT"), ("ticket-get", "d-1", "GET")])
+        {
+            assert_eq!(payload["ticket"], ticket);
+            assert_eq!(payload["grantId"], grant);
+            assert_eq!(payload["method"], method);
+            assert_eq!(payload[cairn_common::protocol::CALLBACK_ORIGIN_KEY], "cli");
+        }
+
+        get(&server, "cairn://p/p/t/buckets/b/a.bin", dest)
+            .await
+            .unwrap();
+        assert_eq!(
+            redemptions(&sink).len(),
+            2,
+            "a present file spends no ticket"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_presigned_transfer_names_neither_its_url_nor_its_credentials() {
+        let s3_error = format!(
+            "<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>{ACCESS_KEY}</AWSAccessKeyId>\
+             <StringToSign>AWS4-HMAC-SHA256\n20261217T220000Z</StringToSign>\
+             <SignatureProvided>{SIGNATURE}</SignatureProvided></Error>"
+        );
+        let (forbidden, _requests) = stub("403 Forbidden", s3_error.into_bytes());
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        std::fs::write(&src, b"bytes").unwrap();
+        for port in [forbidden, closed] {
+            let (server, _sink) = client(port, b"bytes");
+            let errors = [
+                put(
+                    &server,
+                    src.clone(),
+                    "cairn://p/p/t/buckets/b/a.bin",
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err(),
+                get(
+                    &server,
+                    "cairn://p/p/t/buckets/b/a.bin",
+                    dir.path().join("out"),
+                )
+                .await
+                .unwrap_err(),
+            ];
+            for error in errors {
+                for leak in [SIGNATURE, ACCESS_KEY, "StringToSign", "X-Amz", "127.0.0.1"] {
+                    assert!(!error.contains(leak), "{leak} in {error}");
+                }
+                if port == forbidden {
+                    assert!(error.contains("403"), "{error}");
+                    assert!(error.contains("SignatureDoesNotMatch"), "{error}");
+                }
+            }
+        }
+
+        let mut shown = descriptor(b"x");
+        shown.url = Some(presigned_url(1));
+        let printed = format!("{shown:?}");
+        for leak in [SIGNATURE, "Bearer", "http"] {
+            assert!(!printed.contains(leak), "{printed}");
+        }
     }
 
     #[test]

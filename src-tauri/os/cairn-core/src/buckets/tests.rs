@@ -1487,15 +1487,13 @@ async fn a_local_ticket_moves_bytes_once_for_its_own_grant_and_method() {
     };
 
     let minted = service
-        .local_transfer_ticket(&owner, &grant.upload_id, upload(), address)
+        .transfer_ticket(&owner, &grant.upload_id, upload(), Transfer::Local, address)
         .await
         .unwrap();
+    let url = minted.url.as_deref().unwrap_or_default();
     assert!(
-        minted
-            .url
-            .ends_with(&format!("/api/buckets/transfers/{}", grant.upload_id)),
-        "{}",
-        minted.url
+        url.ends_with(&format!("/api/buckets/transfers/{}", grant.upload_id)),
+        "{url}"
     );
     assert!(service
         .redeem_ticket(&minted.token, &grant.upload_id, "GET")
@@ -1507,7 +1505,7 @@ async fn a_local_ticket_moves_bytes_once_for_its_own_grant_and_method() {
         "a token shown with the wrong method is spent"
     );
     let minted = service
-        .local_transfer_ticket(&owner, &grant.upload_id, upload(), address)
+        .transfer_ticket(&owner, &grant.upload_id, upload(), Transfer::Local, address)
         .await
         .unwrap();
     assert!(service
@@ -1521,7 +1519,7 @@ async fn a_local_ticket_moves_bytes_once_for_its_own_grant_and_method() {
     );
 
     let minted = service
-        .local_transfer_ticket(&owner, &grant.upload_id, upload(), address)
+        .transfer_ticket(&owner, &grant.upload_id, upload(), Transfer::Local, address)
         .await
         .unwrap();
     let ticket = service
@@ -1548,13 +1546,14 @@ async fn a_local_ticket_moves_bytes_once_for_its_own_grant_and_method() {
         .await
         .unwrap();
     let minted = service
-        .local_transfer_ticket(
+        .transfer_ticket(
             &owner,
             &download.download_id,
             TicketTarget::Download {
                 bucket_id: "b1".into(),
                 path: p("t.bin"),
             },
+            Transfer::Local,
             address,
         )
         .await
@@ -1574,4 +1573,142 @@ async fn a_local_ticket_moves_bytes_once_for_its_own_grant_and_method() {
         bytes.extend_from_slice(&chunk.unwrap());
     }
     assert_eq!(bytes, b"ticket");
+}
+
+async fn presigned_ticket(service: &BucketService<'_>, minter: &BucketActor) -> MintedTicket {
+    service
+        .transfer_ticket(
+            minter,
+            "u-1",
+            TicketTarget::Upload {
+                upload_id: "u-1".into(),
+            },
+            testing::presigned("PUT", "staging/u-1"),
+            "cairn://p/project/devops/buckets/data/t.bin",
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_presigned_ticket_redeems_once_for_its_own_run_grant_and_method() {
+    let (orch, _) = fixture().await;
+    let service = orch.buckets().unwrap();
+    let owner = actor(&orch, "thread-run").await;
+    let sibling = actor(&orch, "thread-run-2").await;
+    let operator = BucketActor::from_request(&orch, &desktop()).await.unwrap();
+
+    let minted = presigned_ticket(&service, &owner).await;
+    assert!(minted.url.is_none(), "a presigned ticket names no URL");
+    let url = service
+        .redeem_presigned_ticket(&minted.token, "u-1", "PUT", &owner)
+        .unwrap();
+    assert!(url.query_pairs().any(|(key, _)| key == "X-Amz-Signature"));
+    let replay = service
+        .redeem_presigned_ticket(&minted.token, "u-1", "PUT", &owner)
+        .expect_err("a replay is refused");
+    assert!(matches!(replay, BucketError::Refused(_)));
+
+    for (grant, method, caller, case) in [
+        ("other", "PUT", &owner, "another grant"),
+        ("u-1", "GET", &owner, "another method"),
+        ("u-1", "PUT", &sibling, "another run of the same thread"),
+        ("u-1", "PUT", &operator, "the operator"),
+    ] {
+        let minted = presigned_ticket(&service, &owner).await;
+        let refused = service
+            .redeem_presigned_ticket(&minted.token, grant, method, caller)
+            .expect_err(case);
+        assert_eq!(refused, replay, "{case}: one generic refusal");
+        assert!(
+            service
+                .redeem_presigned_ticket(&minted.token, "u-1", "PUT", &owner)
+                .is_err(),
+            "{case}: the token is spent"
+        );
+    }
+
+    let minted = presigned_ticket(&service, &operator).await;
+    assert!(service
+        .redeem_presigned_ticket(&minted.token, "u-1", "PUT", &owner)
+        .is_err());
+    let minted = presigned_ticket(&service, &operator).await;
+    assert!(service
+        .redeem_presigned_ticket(&minted.token, "u-1", "PUT", &operator)
+        .is_ok());
+    assert!(BucketActor::from_request(
+        &orch,
+        &CallbackRequest {
+            origin: Some(DispatchOrigin::UnverifiedLocal),
+            ..Default::default()
+        }
+    )
+    .await
+    .is_err());
+
+    assert!(events_for(&orch, "u-1")
+        .await
+        .contains(&("issued".to_string(), Some("presigned_ticket".to_string()))));
+}
+
+#[tokio::test]
+async fn a_ticket_presented_at_the_other_kinds_door_is_spent_and_refused() {
+    let (orch, _) = fixture().await;
+    let service = orch.buckets().unwrap();
+    let owner = actor(&orch, "thread-run").await;
+
+    let minted = presigned_ticket(&service, &owner).await;
+    assert!(service.redeem_ticket(&minted.token, "u-1", "PUT").is_none());
+    assert!(service
+        .redeem_presigned_ticket(&minted.token, "u-1", "PUT", &owner)
+        .is_err());
+
+    let local = service
+        .transfer_ticket(
+            &owner,
+            "u-1",
+            TicketTarget::Upload {
+                upload_id: "u-1".into(),
+            },
+            Transfer::Local,
+            "cairn://p/project/devops/buckets/data/t.bin",
+        )
+        .await
+        .unwrap();
+    assert!(service
+        .redeem_presigned_ticket(&local.token, "u-1", "PUT", &owner)
+        .is_err());
+    assert!(service.redeem_ticket(&local.token, "u-1", "PUT").is_none());
+
+    let mismatched = service
+        .transfer_ticket(
+            &owner,
+            "d-1",
+            TicketTarget::Download {
+                bucket_id: "b1".into(),
+                path: p("t.bin"),
+            },
+            testing::presigned("PUT", "staging/u-1"),
+            "cairn://p/project/devops/buckets/data/t.bin",
+        )
+        .await;
+    assert!(matches!(mismatched, Err(BucketError::Invalid(_))));
+}
+
+#[tokio::test]
+async fn a_caller_with_no_run_or_job_is_never_the_same_caller() {
+    let (orch, _) = fixture().await;
+    let owner = actor(&orch, "thread-run").await;
+    let operator = BucketActor::from_request(&orch, &desktop()).await.unwrap();
+    assert!(owner.is_same_caller(&owner));
+    assert!(operator.is_same_caller(&operator));
+    assert!(!owner.is_same_caller(&operator));
+    assert!(!operator.is_same_caller(&owner));
+    for (run, job) in [("", ""), ("", "thread-job"), ("thread-run", "")] {
+        let blank = owner.clone().with_run_ids(run, job);
+        assert!(
+            !blank.is_same_caller(&blank.clone()),
+            "run {run:?} job {job:?}"
+        );
+    }
 }

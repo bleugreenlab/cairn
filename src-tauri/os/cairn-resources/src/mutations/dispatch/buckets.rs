@@ -351,8 +351,9 @@ async fn write_path(
                     )
                     .await
                     .map_err(|error| fail(mutation_refusal(error, item.mode, project, home)))?;
+                let upload_id = grant.upload_id.clone();
                 let descriptor =
-                    upload_descriptor(&service, &actor, &grant, &object, &address, sha256, size)
+                    upload_descriptor(&service, &actor, grant, &object, &address, sha256, size)
                         .await
                         .map_err(fail)?;
                 let kind = descriptor["transfer"]["kind"]
@@ -362,7 +363,7 @@ async fn write_path(
                 *applied_data = Some(descriptor);
                 return Ok(format!(
                     "Leased {address} for upload {} ({kind}); send the bytes as the descriptor says, then patch {{commit:\"{}\"}}",
-                    grant.upload_id, grant.upload_id
+                    upload_id, upload_id
                 ));
             }
             let bytes = inline_bytes(&payload).map_err(fail)?.ok_or_else(|| {

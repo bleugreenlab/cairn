@@ -217,6 +217,8 @@ pub fn strip_client_injected_arguments(input: &mut serde_json::Value) {
 /// stamp every verb it dispatches.
 pub const MODEL_FACING_ORIGIN: &str = "model";
 
+pub const REDEEM_TRANSFER_TICKET_TOOL: &str = "redeem_transfer_ticket";
+
 /// Stamp `payload` with `origin` under [`CALLBACK_ORIGIN_KEY`]. A non-object
 /// payload has no key to carry it and is left unchanged.
 pub fn stamp_callback_origin(payload: &mut serde_json::Value, origin: &str) {

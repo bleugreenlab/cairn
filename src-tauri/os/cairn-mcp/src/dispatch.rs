@@ -286,6 +286,9 @@ async fn serve_tool(
         Ok(checked) => checked,
         Err(refusal) => return ObservedSafe::observe(refusal, Crossing::FinalResponse),
     };
+    if request.tool == cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL {
+        return crate::handlers::bucket_transfer::redeem(orch, request).await;
+    }
 
     let js_profile = match request.tool.as_str() {
         "read_batch" => Some(crate::js_cell::Profile::ReadOnly),

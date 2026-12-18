@@ -48,6 +48,7 @@ pub enum Crossing {
     /// A result, catalog, or error coming back from an external MCP server,
     /// before it reaches any Cairn code.
     ExternalTool,
+    GrantDelivery,
 }
 
 impl Crossing {
@@ -59,6 +60,7 @@ impl Crossing {
             Self::LiveEvent => "live-event",
             Self::ProcessOutput => "process-output",
             Self::ExternalTool => "external-tool",
+            Self::GrantDelivery => "grant-delivery",
         }
     }
 }
@@ -257,6 +259,102 @@ impl<T: Sanitize> ObservedSafe<T> {
     }
 }
 
+pub const GRANT_DELIVERY_SLOT: &str = "cairn-grant-delivery-slot";
+
+const DELIVERY_BLANKED_QUERY: [&str; 3] = [
+    "X-Amz-Signature",
+    "X-Amz-Credential",
+    "X-Amz-Security-Token",
+];
+
+pub struct DeliveredGrant(url::Url);
+
+impl DeliveredGrant {
+    pub fn new(url: url::Url) -> Self {
+        Self(url)
+    }
+
+    fn deliverable(&self) -> bool {
+        let url = &self.0;
+        let count = |name: &str| url.query_pairs().filter(|(key, _)| key == name).count();
+        if count("X-Amz-Signature") != 1
+            || count("X-Amz-Credential") != 1
+            || count("X-Amz-Security-Token") > 1
+            || url
+                .as_str()
+                .bytes()
+                .any(|byte| byte == b'"' || byte == b'\\' || byte.is_ascii_control())
+        {
+            return false;
+        }
+        let (head, query) = url.as_str().split_once('?').unwrap_or((url.as_str(), ""));
+        let mut blanked = format!("{head}?");
+        for (index, pair) in query.split('&').enumerate() {
+            if index > 0 {
+                blanked.push('&');
+            }
+            match pair.split_once('=') {
+                Some((key, _)) if DELIVERY_BLANKED_QUERY.contains(&key) => {
+                    blanked.push_str(key);
+                    blanked.push('=');
+                }
+                _ => blanked.push_str(pair),
+            }
+        }
+        let mut sanitizer = Sanitizer::exact();
+        let _ = sanitizer.text(&blanked);
+        for (key, value) in url.query_pairs() {
+            let _ = sanitizer.text(&key);
+            if !DELIVERY_BLANKED_QUERY.contains(&key.as_ref()) {
+                let _ = sanitizer.text(&value);
+            }
+        }
+        !sanitizer.into_detections().has_exact()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndeliverableGrant;
+
+impl std::fmt::Display for UndeliverableGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the transfer URL could not be delivered safely; nothing was sent")
+    }
+}
+
+pub trait DeliverySlot {
+    fn delivery_text(&mut self) -> &mut String;
+}
+
+impl DeliverySlot for String {
+    fn delivery_text(&mut self) -> &mut String {
+        self
+    }
+}
+
+impl<T: Sanitize + DeliverySlot> ObservedSafe<T> {
+    // WHY: a presigned URL's signature, its credential's access key id and any
+    // session token are registered secrets the scrub would redact, so no
+    // secret is exempted: the URL is absent while `value` is scrubbed and is
+    // spliced in afterwards, once nothing outside those three query values
+    // matches the registry.
+    pub fn observe_delivering(
+        value: T,
+        delivered: DeliveredGrant,
+    ) -> Result<Self, UndeliverableGrant> {
+        let mut observed = Self::observe(value, Crossing::GrantDelivery);
+        if !delivered.deliverable() {
+            return Err(UndeliverableGrant);
+        }
+        let text = observed.value.delivery_text();
+        if text.matches(GRANT_DELIVERY_SLOT).count() != 1 {
+            return Err(UndeliverableGrant);
+        }
+        *text = text.replacen(GRANT_DELIVERY_SLOT, delivered.0.as_str(), 1);
+        Ok(observed)
+    }
+}
+
 impl<T> ObservedSafe<T> {
     pub fn crossing(&self) -> Crossing {
         self.crossing
@@ -360,5 +458,122 @@ impl ModelInvocation for crate::protocol::CallbackRequest {
 
     fn run_identity(&self) -> Option<&str> {
         self.run_id.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use crate::security::registry::{registry, SecretGuard};
+    use crate::security::{SecretCategory, SecretMaterial, REDACTED};
+
+    const SIGNATURE: &str = "5f1c0a6e9b2d4c7a8e3f1b0d9c2a7e6f4b3d1c0e9a8f7b6c5d4e3f2a1b0c9d8e";
+    const ACCESS_KEY: &str = "AKIDGRANTDELIVERY01";
+    const SESSION_TOKEN: &str = "FwoGZXIvYXdzEGrantDeliverySessionToken";
+    const DECOY: &str = "decoy-grant-delivery-Qx81Lm";
+    const ENCODED_DECOY: &str = "pct-%41-grant-delivery-Lq7";
+
+    fn register(id: &str, value: &str) -> SecretGuard<'static> {
+        registry()
+            .register(
+                SecretId::new(id),
+                SecretCategory::ProviderToken,
+                "grant delivery test",
+                SecretMaterial::from_string(value.to_string()),
+            )
+            .unwrap()
+    }
+
+    fn guards() -> Vec<SecretGuard<'static>> {
+        vec![
+            register("grant-delivery-signature", SIGNATURE),
+            register("grant-delivery-access-key", ACCESS_KEY),
+            register("grant-delivery-session-token", SESSION_TOKEN),
+            register("grant-delivery-decoy", DECOY),
+            register("grant-delivery-encoded-decoy", ENCODED_DECOY),
+        ]
+    }
+
+    fn url(extra: &str) -> url::Url {
+        url::Url::parse(&format!(
+            "https://s3.test/cairn/staging/u-1?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+             &X-Amz-Credential={ACCESS_KEY}%2F20261217%2Fus-east-1%2Fs3%2Faws4_request\
+             &X-Amz-Date=20261217T220000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host\
+             &X-Amz-Signature={SIGNATURE}{extra}"
+        ))
+        .unwrap()
+    }
+
+    fn deliver(template: String, url: url::Url) -> Result<String, UndeliverableGrant> {
+        ObservedSafe::observe_delivering(template, DeliveredGrant::new(url)).map(|safe| {
+            assert_eq!(safe.crossing(), Crossing::GrantDelivery);
+            safe.into_inner()
+        })
+    }
+
+    #[test]
+    fn a_registered_signature_is_delivered_while_the_template_stays_scrubbed() {
+        let _guards = guards();
+        let delivered = deliver(
+            format!("{{\"url\":\"{GRANT_DELIVERY_SLOT}\",\"note\":\"{DECOY} {ACCESS_KEY}\"}}"),
+            url(""),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&delivered).unwrap();
+        assert_eq!(value["url"], url("").as_str());
+        assert_eq!(value["note"], format!("{REDACTED} {REDACTED}"));
+
+        let with_token = url(&format!("&X-Amz-Security-Token={SESSION_TOKEN}"));
+        let delivered = deliver(GRANT_DELIVERY_SLOT.to_string(), with_token.clone()).unwrap();
+        assert_eq!(delivered, with_token.as_str());
+    }
+
+    #[test]
+    fn a_url_carrying_a_secret_elsewhere_or_lacking_its_signature_is_not_delivered() {
+        let _guards = guards();
+        let slot = || GRANT_DELIVERY_SLOT.to_string();
+        for (case, refused) in [
+            ("a decoy in another value", url(&format!("&x-id={DECOY}"))),
+            (
+                "a percent-encoded literal as sent",
+                url(&format!("&x-id={ENCODED_DECOY}")),
+            ),
+            (
+                "the access key outside its credential",
+                url(&format!("&k={ACCESS_KEY}")),
+            ),
+            (
+                "a session token outside its own value",
+                url(&format!("&X-Amz-Security-Token=t&k={SESSION_TOKEN}")),
+            ),
+            (
+                "a secret in the path",
+                url::Url::parse(&url("").as_str().replace("/u-1?", &format!("/{DECOY}?"))).unwrap(),
+            ),
+            (
+                "a second signature",
+                url(&format!("&X-Amz-Signature={SIGNATURE}")),
+            ),
+            (
+                "no signature",
+                url::Url::parse(&url("").as_str().replace("X-Amz-Signature", "X-Amz-Other"))
+                    .unwrap(),
+            ),
+            (
+                "no credential",
+                url::Url::parse(&url("").as_str().replace("X-Amz-Credential", "X-Amz-Other"))
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(deliver(slot(), refused), Err(UndeliverableGrant), "{case}");
+        }
+        assert_eq!(deliver("{}".into(), url("")), Err(UndeliverableGrant));
+        assert_eq!(
+            deliver(
+                format!("{GRANT_DELIVERY_SLOT}{GRANT_DELIVERY_SLOT}"),
+                url("")
+            ),
+            Err(UndeliverableGrant)
+        );
     }
 }

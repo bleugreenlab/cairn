@@ -1,3 +1,4 @@
+pub(crate) mod bucket_transfer;
 pub mod comments_artifacts;
 pub mod fetch_web;
 pub mod issue_resources;

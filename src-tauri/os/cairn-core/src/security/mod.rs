@@ -126,8 +126,8 @@ pub use cairn_common::security::{registry, secret, stream};
 pub use broker::{BrokeredMcpConfig, CredentialSource, Declared};
 pub use cairn_common::security::{REDACTED, REDACTION_MARKER_BYTES};
 pub use crossing::{
-    CheckedInvocation, Crossing, DetectionReport, ModelInvocation, ObservedSafe,
-    RejectedInvocation, Sanitize,
+    CheckedInvocation, Crossing, DeliveredGrant, DeliverySlot, DetectionReport, ModelInvocation,
+    ObservedSafe, RejectedInvocation, Sanitize, UndeliverableGrant, GRANT_DELIVERY_SLOT,
 };
 // `registry` itself — both the module and the accessor function — already
 // arrives with the re-export above.

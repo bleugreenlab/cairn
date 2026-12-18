@@ -2,10 +2,14 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use cairn_common::buckets::BucketPath;
+use cairn_storage::signing::PresignedUrl;
 use sha2::{Digest, Sha256};
 
 use super::events::{self, EventKind, GrantEvent, GrantScope};
-use super::{now_ms, BucketActor, BucketError, BucketService, PRESIGN_TTL_SECS};
+use super::{
+    now_ms, BucketActor, BucketError, BucketService, Transfer, PRESIGNED_TICKET_TTL_MS,
+    PRESIGN_TTL_SECS,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TicketTarget {
@@ -22,17 +26,39 @@ impl TicketTarget {
     }
 }
 
-#[derive(Debug, Clone)]
+enum Redemption {
+    Local,
+    Presigned(PresignedUrl),
+}
+
+impl std::fmt::Debug for Redemption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Local => "local",
+            Self::Presigned(_) => "presigned",
+        })
+    }
+}
+
+#[derive(Debug)]
 pub struct Ticket {
     pub grant_id: String,
     pub actor: BucketActor,
     pub target: TicketTarget,
+    redemption: Redemption,
     expires_at: i64,
 }
 
 pub struct MintedTicket {
-    pub url: String,
+    pub url: Option<String>,
     pub token: String,
+}
+
+fn refused_ticket() -> BucketError {
+    BucketError::Refused(
+        "this transfer ticket is unknown, spent, expired, or not this caller's; read a new descriptor"
+            .into(),
+    )
 }
 
 #[derive(Default)]
@@ -55,9 +81,9 @@ impl Tickets {
         map.insert(hash(token), ticket);
     }
 
-    // WHY: the token is removed before its grant and method are checked: a bearer
+    // WHY: the token is removed before anything about it is checked: a bearer
     // token shown in the wrong place is not trusted again.
-    pub(crate) fn redeem(&self, token: &str, grant_id: &str, method: &str) -> Option<Ticket> {
+    fn take(&self, token: &str, grant_id: &str, method: &str) -> Option<Ticket> {
         let ticket = self
             .by_hash
             .lock()
@@ -68,23 +94,69 @@ impl Tickets {
             && ticket.expires_at > now_ms())
         .then_some(ticket)
     }
+
+    pub(crate) fn redeem(&self, token: &str, grant_id: &str, method: &str) -> Option<Ticket> {
+        self.take(token, grant_id, method)
+            .filter(|ticket| matches!(ticket.redemption, Redemption::Local))
+    }
+
+    pub(crate) fn redeem_presigned(
+        &self,
+        token: &str,
+        grant_id: &str,
+        method: &str,
+        caller: &BucketActor,
+    ) -> Result<url::Url, BucketError> {
+        match self.take(token, grant_id, method) {
+            Some(Ticket {
+                actor,
+                redemption: Redemption::Presigned(url),
+                ..
+            }) if actor.is_same_caller(caller) => {
+                url.expose().cloned().map_err(|_| refused_ticket())
+            }
+            _ => Err(refused_ticket()),
+        }
+    }
 }
 
 impl BucketService<'_> {
-    pub async fn local_transfer_ticket(
+    pub async fn transfer_ticket(
         &self,
         actor: &BucketActor,
         grant_id: &str,
         target: TicketTarget,
+        transfer: Transfer,
         scope_uri: &str,
     ) -> Result<MintedTicket, BucketError> {
+        let method = target.method();
+        let (redemption, expires_at, reason) = match transfer {
+            Transfer::Local => (
+                Redemption::Local,
+                now_ms() + (PRESIGN_TTL_SECS as i64) * 1000,
+                "local_ticket",
+            ),
+            Transfer::Presigned {
+                method: signed,
+                url,
+            } if signed == method => (
+                Redemption::Presigned(url),
+                now_ms() + PRESIGNED_TICKET_TTL_MS,
+                "presigned_ticket",
+            ),
+            other => {
+                return Err(BucketError::Invalid(format!(
+                    "a {} transfer has no {method} ticket",
+                    other.kind()
+                )))
+            }
+        };
+        let local = matches!(redemption, Redemption::Local);
         let token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let expires_at = now_ms() + (PRESIGN_TTL_SECS as i64) * 1000;
-        let method = target.method();
         let scope = GrantScope {
             bucket_id: match &target {
                 TicketTarget::Download { bucket_id, .. } => bucket_id.clone(),
@@ -105,6 +177,7 @@ impl BucketService<'_> {
                 grant_id: grant_id.to_string(),
                 actor: actor.clone(),
                 target,
+                redemption,
                 expires_at,
             },
         );
@@ -116,22 +189,36 @@ impl BucketService<'_> {
                 principal: actor.principal(),
                 scope: &scope,
                 expires_at: Some(expires_at / 1000),
-                reason: Some("local_ticket"),
+                reason: Some(reason),
                 bytes: None,
             },
         )
         .await;
         Ok(MintedTicket {
-            url: format!(
-                "http://127.0.0.1:{}/api/buckets/transfers/{grant_id}",
-                cairn_common::paths::runner_port()
-            ),
+            url: local.then(|| {
+                format!(
+                    "http://127.0.0.1:{}/api/buckets/transfers/{grant_id}",
+                    cairn_common::paths::runner_port()
+                )
+            }),
             token,
         })
     }
 
     pub fn redeem_ticket(&self, token: &str, grant_id: &str, method: &str) -> Option<Ticket> {
         self.store.tickets().redeem(token, grant_id, method)
+    }
+
+    pub fn redeem_presigned_ticket(
+        &self,
+        token: &str,
+        grant_id: &str,
+        method: &str,
+        caller: &BucketActor,
+    ) -> Result<url::Url, BucketError> {
+        self.store
+            .tickets()
+            .redeem_presigned(token, grant_id, method, caller)
     }
 
     pub async fn serve_ticket_get(

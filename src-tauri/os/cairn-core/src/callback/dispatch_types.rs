@@ -41,6 +41,12 @@ impl Sanitize for DispatchOutput {
     }
 }
 
+impl crate::security::DeliverySlot for DispatchOutput {
+    fn delivery_text(&mut self) -> &mut String {
+        &mut self.content
+    }
+}
+
 /// Sanitize a handler's `content` in place.
 ///
 /// A `read` or `run` result is an envelope whose images sit at byte offsets

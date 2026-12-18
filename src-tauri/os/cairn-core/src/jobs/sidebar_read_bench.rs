@@ -1,30 +1,3 @@
-//! What the four stored sidebar reads cost at production row counts, printed
-//! rather than asserted.
-//!
-//! cairn/7687 replaced the notification center, thread status, issue list and
-//! issue status projections with stored reads. This prices each through the
-//! entry point the frontend calls, against one fixture shaped like the live
-//! `cairn` project as sampled in 2026-11: 7,600 issues of which 40 are live,
-//! 20,700 jobs, about 196k turns, 7,700 merge requests, 47k artifacts, 28
-//! threads, and about 6,000 notification entries of which 77 are open and
-//! roughly 1,450 resolved inside the center's window. A second project holds
-//! the rest of the workspace, so every read has another project's rows to
-//! skip. No events are seeded: the unread count is a stored counter.
-//!
-//! Width is part of the shape. An execution's snapshot averages 177 KB and an
-//! artifact's data 41 KB, and the reads fetch columns stored after them, so the
-//! rows a read can reach (the newest issues', where the live issues and the
-//! notification window are) carry production widths. Older rows, which no read
-//! reaches, stay narrow to keep the seed small.
-//!
-//! Ignored by default: a wall-clock figure is a measurement, and as an
-//! assertion it would be a flake. Run it by name:
-//!
-//! ```text
-//! cargo test --manifest-path src-tauri/Cargo.toml -p cairn-core --features test-utils --lib \
-//!   sidebar_reads_at_production_row_counts -- --ignored --nocapture
-//! ```
-
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,11 +11,9 @@ use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex, TrackedConnection};
 
-/// Timed runs per read, after one untimed warm-up.
 const RUNS: usize = 40;
 const DAY: i64 = 86_400;
-/// The newest issues of a project: where its live issues and every entry in
-/// the notification window are, and so the only rows given production width.
+// WHY: Concentrate wide snapshots on the recent cohort to bound fixture size.
 const RECENT_ISSUES: usize = 600;
 const SNAPSHOT_BYTES: usize = 177_000;
 const ARTIFACT_BYTES: usize = 41_000;
@@ -54,22 +25,17 @@ const TENET_BYTES: usize = 520;
 const PR_DETAIL: &str = r#"{"output_name":"plan","title":"Ship it","merge_method":"squash"}"#;
 const FAILURE_DETAIL: &str = r#"{"ending":"failed"}"#;
 
-/// One project's row counts.
 struct Shape {
     id: &'static str,
     key: &'static str,
     issues: usize,
-    /// Active or waiting, the newest issues.
     live: usize,
-    /// Backlog, just below the live ones.
     backlog: usize,
     threads: usize,
     thread_tasks: usize,
     jobs: usize,
     merge_requests: usize,
-    /// Backlog issues whose execution waits on a gate.
     gated: usize,
-    /// Notification entries, as a percentage of the measured project's.
     notification_percent: usize,
 }
 
@@ -114,7 +80,6 @@ impl Shape {
         n > self.issues - self.live
     }
 
-    /// 0 for the newest live issue.
     fn live_index(&self, n: usize) -> usize {
         self.issues - n
     }
@@ -127,12 +92,10 @@ impl Shape {
         !self.is_live(n) && n > self.issues - self.live - self.gated
     }
 
-    /// A live issue whose canonical execution has an artifact awaiting review.
     fn is_awaiting(&self, n: usize) -> bool {
         self.is_live(n) && self.live_index(n) < 10
     }
 
-    /// One issue in thirteen was re-run, leaving a superseded execution.
     fn has_history(n: usize) -> bool {
         n.is_multiple_of(13)
     }
@@ -161,8 +124,6 @@ impl Shape {
         self.jobs - self.threads - self.thread_tasks
     }
 
-    /// Issue job `k`'s issue, dealt newest first, so every issue has a job and
-    /// the first job of issue `n` is `issues - n`.
     fn issue_of_job(&self, k: usize) -> usize {
         self.issues - k % self.issues
     }
@@ -171,26 +132,20 @@ impl Shape {
         format!("{}j{}", self.id, self.issues - n)
     }
 
-    /// The newest `merge_requests` issues have one each; `m` counts from the
-    /// newest.
     fn merge_request(&self, n: usize) -> Option<String> {
         let m = self.issues - n;
         (m < self.merge_requests).then(|| format!("{}m{m}", self.id))
     }
 }
 
-/// What a seeded job is doing, as its stored facts say.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Doing {
     Done,
-    /// A thread's session, idle between turns.
     Idle,
     Running,
-    /// Idle, its turn-end checks in flight.
     Checks,
 }
 
-/// A job a notification can be filed against.
 #[derive(Clone)]
 struct Host {
     job: String,
@@ -201,27 +156,20 @@ struct Host {
 
 #[derive(Default)]
 struct Hosts {
-    /// Live jobs: running issue jobs and every thread session.
     live: Vec<Host>,
-    /// Ended jobs on the newest issues.
     recent: Vec<Host>,
-    /// Ended jobs on older issues.
     old: Vec<Host>,
-    /// Live jobs with an unconfirmed artifact, and that artifact.
     awaiting: Vec<(Host, String)>,
 }
 
 #[derive(Clone, Copy)]
 enum Window {
     Open,
-    /// Resolved inside the center's seven days.
     Recent,
-    /// Resolved before them, and not yet evicted.
     Old,
 }
 
 impl Window {
-    /// The entry's time and its resolution.
     fn times(self, i: usize, now: i64) -> (i64, Option<i64>) {
         let i = i as i64;
         match self {
@@ -251,7 +199,6 @@ async fn exec(conn: &TrackedConnection, sql: impl AsRef<str>) -> Result<(), DbEr
     Ok(())
 }
 
-/// `head` (an `INSERT INTO t (cols)`) once per 500 literal value tuples.
 async fn bulk(
     conn: &TrackedConnection,
     head: &str,
@@ -264,8 +211,6 @@ async fn bulk(
     Ok(())
 }
 
-/// The workspace's labels and its operator requests, three of them open and
-/// contributed by the measured project's threads.
 async fn seed_workspace(conn: &TrackedConnection, now: i64) -> Result<(), DbError> {
     bulk(
         conn,
@@ -312,9 +257,6 @@ async fn seed_workspace(conn: &TrackedConnection, now: i64) -> Result<(), DbErro
     Ok(())
 }
 
-/// One project: its threads, issues, executions, jobs with their sessions,
-/// runs, turns and artifacts, and merge requests. Returns the jobs a
-/// notification can be filed against.
 async fn seed_project(conn: &TrackedConnection, s: &Shape, now: i64) -> Result<Hosts, DbError> {
     let p = s.id;
     exec(
@@ -458,9 +400,8 @@ async fn seed_project(conn: &TrackedConnection, s: &Shape, now: i64) -> Result<H
             let issue_id = issue.map(|n| s.issue(n));
             let thread_id = thread.map(|t| format!("{p}th{t}"));
             let last = turn_count - 1;
-            // The current turn is named apart so one statement can point every
-            // job at it once its turns exist (a job's turn, run and job rows
-            // reference each other).
+            // WHY: Jobs and turns cross-reference each other, so the fixture
+            // assigns current-turn pointers in bulk after inserting the turns.
             let current_turn = format!("{id}tc");
             let status = match doing {
                 Doing::Done => "complete",
@@ -674,9 +615,6 @@ async fn seed_project(conn: &TrackedConnection, s: &Shape, now: i64) -> Result<H
     Ok(hosts)
 }
 
-/// The project's notification entries, each over a real cause row, then the
-/// job counters the open questions and permissions imply, production width
-/// for the artifacts under review, and a few dismissals.
 async fn seed_notifications(
     conn: &TrackedConnection,
     s: &Shape,
@@ -834,8 +772,6 @@ async fn seed_notifications(
     )
     .await?;
 
-    // Pull requests by `m`, newest issue first: the open ones are on live and
-    // backlog issues, the window's on recent merged ones, the rest older.
     let unresolved = s.live + s.backlog;
     let pr = |m: usize| {
         let n = s.issues - m;
@@ -868,8 +804,6 @@ async fn seed_notifications(
             i += 1;
         }
     }
-    // Pull requests left open on an issue that resolved: shown resolved at
-    // the issue's time, two thirds of them inside the window.
     let left_open = RECENT_ISSUES + scaled(750);
     for (j, m) in (left_open..left_open + scaled(150)).enumerate() {
         let (id, host) = pr(m);
@@ -892,7 +826,6 @@ async fn seed_notifications(
         i += 1;
     }
 
-    // Failed turns and artifacts awaiting review, each over its own job.
     let failed_open = scaled(150) + scaled(100);
     for (window, hosts) in [
         (
@@ -1000,7 +933,6 @@ struct Timing {
     max: Duration,
 }
 
-/// One untimed warm-up read, whose result is returned, then [`RUNS`] timed.
 async fn measure<T, F, Fut>(mut read: F) -> (Timing, T)
 where
     F: FnMut() -> Fut,
@@ -1215,22 +1147,8 @@ async fn sidebar_reads_at_production_row_counts() {
     }
 }
 
-/// Before/after issue wire encoding and SQL plans against an admitted clone.
-///
-/// Never point `CAIRN_MEASURE_DB` at a live file or an unmonitored clone.
-/// Production clones require the reviewed issue-projection route of
-/// scripts/db-census-window.ts, documented in docs/database.md. Prebuild the
-/// exact test binary before capture; the wrapper supplies CAIRN_MEASURE_DB.
-/// A direct invocation is only for synthetic data or an explicitly approved
-/// operator-run app-quit copy:
-///
-/// ```text
-/// CAIRN_MEASURE_DB=$TMPDIR/clone/cairn.db \
-///   cargo test -p cairn-core --features test-utils --lib projection_cost_on_a_database_clone -- --ignored --nocapture
-/// ```
-///
-/// Prices the previous full-list wire shape and the head, older-200 and
-/// ids-100 pages with resolved authors, plus SQL timings and query plans.
+// WHY: Production clone reads require the monitored issue-projection route in
+// docs/database.md; never point this probe at a live database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "measurement against an external database; set CAIRN_MEASURE_DB"]
 async fn projection_cost_on_a_database_clone() {

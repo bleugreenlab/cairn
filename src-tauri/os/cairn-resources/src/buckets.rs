@@ -126,7 +126,7 @@ pub(crate) async fn read_thread_bucket(
             .await
             .map_err(refuse)?;
         let descriptor =
-            download_descriptor(&service, &actor, &bucket_id, &object, &address, &grant).await?;
+            download_descriptor(&service, &actor, &bucket_id, &object, &address, grant).await?;
         return serde_json::to_string_pretty(&descriptor).map_err(|error| error.to_string());
     }
     if params.iter().any(|param| param.key == "history") {
@@ -294,33 +294,32 @@ fn render_history(address: &str, rows: &[cairn_core::buckets::HistoryEntry]) -> 
 async fn transfer_json(
     service: &BucketService<'_>,
     actor: &BucketActor,
-    transfer: &Transfer,
+    transfer: Transfer,
     grant_id: &str,
     target: TicketTarget,
     address: &str,
 ) -> Result<serde_json::Value, String> {
-    Ok(match transfer {
-        Transfer::AlreadyPresent => serde_json::json!({"kind": "already_present"}),
-        Transfer::Presigned { method, .. } => serde_json::json!({
-            "kind": "presigned",
+    if matches!(transfer, Transfer::AlreadyPresent) {
+        return Ok(serde_json::json!({"kind": "already_present"}));
+    }
+    let kind = transfer.kind();
+    let method = target.method();
+    let ticket = service
+        .transfer_ticket(actor, grant_id, target, transfer, address)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match ticket.url {
+        Some(url) => serde_json::json!({
+            "kind": kind,
             "method": method,
-            "url": transfer
-                .presigned_url_for_recipient()
-                .map_err(|error| error.to_string())?,
+            "url": url,
+            "headers": {"authorization": format!("Bearer {}", ticket.token)},
         }),
-        Transfer::Local => {
-            let method = target.method();
-            let ticket = service
-                .local_transfer_ticket(actor, grant_id, target, address)
-                .await
-                .map_err(|error| error.to_string())?;
-            serde_json::json!({
-                "kind": "local",
-                "method": method,
-                "url": ticket.url,
-                "headers": {"authorization": format!("Bearer {}", ticket.token)},
-            })
-        }
+        None => serde_json::json!({
+            "kind": kind,
+            "method": method,
+            "ticket": ticket.token,
+        }),
     })
 }
 
@@ -330,40 +329,50 @@ async fn download_descriptor(
     bucket_id: &str,
     path: &BucketPath,
     address: &str,
-    grant: &DownloadGrant,
+    grant: DownloadGrant,
 ) -> Result<serde_json::Value, String> {
     let target = TicketTarget::Download {
         bucket_id: bucket_id.to_string(),
         path: path.clone(),
     };
+    let DownloadGrant {
+        download_id,
+        entry,
+        transfer,
+    } = grant;
     Ok(serde_json::json!({
-        "downloadId": grant.download_id,
-        "path": grant.entry.path,
-        "sha256": grant.entry.sha256,
-        "size": grant.entry.size_bytes,
+        "downloadId": download_id,
+        "path": entry.path,
+        "sha256": entry.sha256,
+        "size": entry.size_bytes,
         "expiresAt": chrono::Utc::now().timestamp() + cairn_core::buckets::PRESIGN_TTL_SECS as i64,
-        "transfer": transfer_json(service, actor, &grant.transfer, &grant.download_id, target, address).await?,
+        "transfer": transfer_json(service, actor, transfer, &download_id, target, address).await?,
     }))
 }
 
 pub(crate) async fn upload_descriptor(
     service: &BucketService<'_>,
     actor: &BucketActor,
-    grant: &UploadGrant,
+    grant: UploadGrant,
     path: &BucketPath,
     address: &str,
     sha256: &str,
     size: u64,
 ) -> Result<serde_json::Value, String> {
+    let UploadGrant {
+        upload_id,
+        expires_at,
+        transfer,
+    } = grant;
     let target = TicketTarget::Upload {
-        upload_id: grant.upload_id.clone(),
+        upload_id: upload_id.clone(),
     };
     Ok(serde_json::json!({
-        "uploadId": grant.upload_id,
+        "uploadId": upload_id,
         "path": path.as_str(),
         "sha256": sha256,
         "size": size,
-        "expiresAt": grant.expires_at / 1000,
-        "transfer": transfer_json(service, actor, &grant.transfer, &grant.upload_id, target, address).await?,
+        "expiresAt": expires_at / 1000,
+        "transfer": transfer_json(service, actor, transfer, &upload_id, target, address).await?,
     }))
 }

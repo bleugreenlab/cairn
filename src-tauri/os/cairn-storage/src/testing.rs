@@ -521,7 +521,11 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
         "" => SECRET_KEY.to_string(),
         key => key.to_string(),
     };
-    verify_signature(&parts.method, &target, &parts.headers, &body, &secret);
+    if parts.headers.contains_key("authorization") {
+        verify_signature(&parts.method, &target, &parts.headers, &body, &secret);
+    } else {
+        verify_presigned(&parts.method, &target, &parts.headers, &secret);
+    }
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let query: BTreeMap<String, String> = query
         .split('&')
@@ -792,6 +796,46 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
             respond(StatusCode::OK, &[], xml)
         }
     }
+}
+
+fn verify_presigned(method: &Method, target: &str, headers: &HeaderMap, secret_key: &str) {
+    use crate::signing::{presign_url_with, PresignS3Request, SigningCredentials};
+    let host = headers["host"].to_str().unwrap();
+    let sent = url::Url::parse(&format!("http://{host}{target}")).unwrap();
+    let query = |name: &str| {
+        sent.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_else(|| panic!("a presigned request carries {name}"))
+    };
+    let credential = query("X-Amz-Credential");
+    let access_key = credential.split('/').next().unwrap();
+    let signed_at =
+        chrono::NaiveDateTime::parse_from_str(&query("X-Amz-Date"), "%Y%m%dT%H%M%SZ").unwrap();
+    let mut unsigned = sent.clone();
+    unsigned.set_query(None);
+    let expected = presign_url_with(
+        &SigningCredentials::new(access_key, secret_key, None).unwrap(),
+        &PresignS3Request {
+            method: method.clone(),
+            url: unsigned,
+            region: REGION.into(),
+            signing_time: SystemTime::from(signed_at.and_utc()),
+            ttl: Duration::from_secs(query("X-Amz-Expires").parse().unwrap()),
+        },
+    )
+    .expect("the presigned request is still alive");
+    let expected = expected
+        .expose()
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "X-Amz-Signature")
+        .map(|(_, value)| value.into_owned());
+    assert_eq!(
+        expected.as_deref(),
+        Some(query("X-Amz-Signature").as_str()),
+        "presigned signature"
+    );
 }
 
 fn verify_signature(

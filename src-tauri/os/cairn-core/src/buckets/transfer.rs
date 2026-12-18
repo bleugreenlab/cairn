@@ -28,16 +28,6 @@ pub enum Transfer {
 }
 
 impl Transfer {
-    pub fn presigned_url_for_recipient(&self) -> Result<Option<String>, BucketError> {
-        match self {
-            Self::Presigned { url, .. } => url
-                .expose()
-                .map(|url| Some(url.as_str().to_string()))
-                .map_err(|error| BucketError::Unavailable(error.to_string())),
-            _ => Ok(None),
-        }
-    }
-
     pub fn kind(&self) -> &'static str {
         match self {
             Self::AlreadyPresent => "already_present",

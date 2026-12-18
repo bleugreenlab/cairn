@@ -6,6 +6,8 @@ mod events;
 pub mod gc;
 mod list;
 mod store;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing;
 mod tickets;
 mod transfer;
 
@@ -32,6 +34,7 @@ pub use transfer::{DownloadGrant, Transfer, UploadGrant};
 pub(crate) use store::install as install_store;
 
 pub const PRESIGN_TTL_SECS: u64 = 900;
+pub const PRESIGNED_TICKET_TTL_MS: i64 = 120_000;
 pub const COMMIT_GRACE_MS: i64 = 5 * 60_000;
 pub const LEASE_GRACE_MS: i64 = 60 * 60_000;
 

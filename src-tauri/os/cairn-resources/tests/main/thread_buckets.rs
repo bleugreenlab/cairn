@@ -101,6 +101,10 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_over(None).await
+}
+
+async fn fixture_over(s3: Option<&url::Url>) -> Fixture {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let repo = temp.path().join("repo");
@@ -116,7 +120,10 @@ async fn fixture() -> Fixture {
     .await
     .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
-    let store = BucketBlobStore::local(&temp.path().join("home"));
+    let store = match s3 {
+        Some(endpoint) => cairn_core::buckets::testing::s3_store(&db, endpoint).await,
+        None => BucketBlobStore::local(&temp.path().join("home")),
+    };
     let orch = Orchestrator::builder(
         Arc::new(DbState::new(db.clone(), search)),
         Arc::new(TestServicesBuilder::new().build()),
@@ -308,4 +315,272 @@ async fn a_thread_hands_its_child_issue_exactly_what_it_attached() {
         .unwrap_or_else(|error| panic!("{error:?}"));
     let after = read_resource_as_run(&fixture.orch, &train, Some(CHILD)).await;
     assert!(!after.contains("row-1"), "{after}");
+}
+
+fn redemption(
+    run: Option<&str>,
+    origin: Option<cairn_common::protocol::DispatchOrigin>,
+    stamp: Option<&str>,
+    ticket: &str,
+) -> cairn_core::internal::callback::types::McpCallbackRequest {
+    let mut payload = json!({"ticket": ticket, "grantId": "u-1", "method": "PUT"});
+    if let Some(stamp) = stamp {
+        cairn_common::protocol::stamp_callback_origin(&mut payload, stamp);
+    }
+    cairn_core::internal::callback::types::McpCallbackRequest {
+        run_id: run.map(str::to_string),
+        tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.to_string(),
+        payload,
+        origin,
+        ..Default::default()
+    }
+}
+
+async fn minted(orch: &Orchestrator, run: &str) -> String {
+    let actor = cairn_core::buckets::BucketActor::from_request(
+        orch,
+        &cairn_core::internal::callback::types::McpCallbackRequest {
+            run_id: Some(run.to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    orch.buckets()
+        .unwrap()
+        .transfer_ticket(
+            &actor,
+            "u-1",
+            cairn_core::buckets::TicketTarget::Upload {
+                upload_id: "u-1".into(),
+            },
+            cairn_core::buckets::testing::presigned("PUT", "staging/u-1"),
+            &bucket("data/a.bin"),
+        )
+        .await
+        .unwrap()
+        .token
+}
+
+async fn redeemed(
+    orch: &Orchestrator,
+    request: cairn_core::internal::callback::types::McpCallbackRequest,
+) -> cairn_core::internal::callback::dispatch_types::DispatchOutput {
+    cairn_mcp::dispatch::dispatch_tool(orch, &request)
+        .await
+        .into_inner()
+}
+
+#[tokio::test]
+async fn a_presigned_ticket_is_redeemed_only_by_the_cli_of_the_run_that_minted_it() {
+    use cairn_common::protocol::DispatchOrigin;
+    let fixture = fixture().await;
+    let orch = &fixture.orch;
+    let _access_key = cairn_common::security::registry()
+        .register(
+            cairn_common::security::SecretId::new("bucket-ticket-dispatch-access-key"),
+            cairn_common::security::SecretCategory::ProviderToken,
+            "bucket ticket dispatch test",
+            cairn_common::security::SecretMaterial::from_string(
+                cairn_core::buckets::testing::ACCESS_KEY_ID.to_string(),
+            ),
+        )
+        .unwrap();
+
+    let ticket = minted(orch, OWNER).await;
+    for (case, request) in [
+        (
+            "model-facing",
+            redemption(Some(OWNER), None, Some("model"), &ticket),
+        ),
+        ("unstamped", redemption(Some(OWNER), None, None, &ticket)),
+        (
+            "a page",
+            redemption(Some(OWNER), None, Some("page"), &ticket),
+        ),
+    ] {
+        let output = redeemed(orch, request).await;
+        assert!(output.refusal.is_some(), "{case}: {}", output.content);
+        assert!(
+            output.content.contains("no tool call redeems one"),
+            "{case}: {}",
+            output.content
+        );
+    }
+
+    let output = redeemed(orch, redemption(Some(OWNER), None, Some("cli"), &ticket)).await;
+    assert!(output.refusal.is_none(), "{}", output.content);
+    let answer: Value = serde_json::from_str(&output.content).unwrap();
+    assert_eq!(answer["method"], "PUT");
+    let url = answer["url"].as_str().unwrap();
+    assert!(url.contains("X-Amz-Signature="), "{url}");
+    assert!(
+        url.contains(cairn_core::buckets::testing::ACCESS_KEY_ID),
+        "{url}"
+    );
+    assert!(url.contains("/cairn/staging/u-1?"), "{url}");
+
+    let replay = redeemed(orch, redemption(Some(OWNER), None, Some("cli"), &ticket)).await;
+    assert!(replay.refusal.is_some());
+    assert!(
+        replay.content.contains("not this caller's"),
+        "{}",
+        replay.content
+    );
+
+    let ticket = minted(orch, OWNER).await;
+    let stranger = redeemed(orch, redemption(Some(STRANGER), None, Some("cli"), &ticket)).await;
+    assert!(stranger.refusal.is_some());
+    assert_eq!(stranger.content, replay.content);
+    let spent = redeemed(orch, redemption(Some(OWNER), None, Some("cli"), &ticket)).await;
+    assert_eq!(spent.content, replay.content, "spent by the stranger");
+
+    let ticket = minted(orch, OWNER).await;
+    let runless = redeemed(
+        orch,
+        redemption(
+            None,
+            Some(DispatchOrigin::UnverifiedLocal),
+            Some("cli"),
+            &ticket,
+        ),
+    )
+    .await;
+    assert!(runless.refusal.is_some(), "{}", runless.content);
+    assert!(!runless.content.contains("X-Amz"), "{}", runless.content);
+}
+
+async fn delivered_url(orch: &Orchestrator, ticket: &str, grant: &str, method: &str) -> String {
+    let mut payload = json!({"ticket": ticket, "grantId": grant, "method": method});
+    cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+    let output = redeemed(
+        orch,
+        cairn_core::internal::callback::types::McpCallbackRequest {
+            run_id: Some(OWNER.to_string()),
+            tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.to_string(),
+            payload,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(output.refusal.is_none(), "{}", output.content);
+    let answer: Value = serde_json::from_str(&output.content).unwrap();
+    assert_eq!(answer["method"], method);
+    answer["url"].as_str().unwrap().to_string()
+}
+
+async fn http(method: &str, url: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = url::Url::parse(url).unwrap();
+    let host = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
+    let mut stream = tokio::net::TcpStream::connect(&host).await.unwrap();
+    let target = &url[url::Position::BeforePath..];
+    stream
+        .write_all(
+            format!(
+                "{method} {target} HTTP/1.1\r\nhost: {host}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
+    let head = String::from_utf8_lossy(&response[..split]).to_string();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, response[split + 4..].to_vec())
+}
+
+fn first_json(text: &str) -> Value {
+    let start = text.find('{').unwrap_or_else(|| panic!("no JSON: {text}"));
+    serde_json::Deserializer::from_str(&text[start..])
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_presigned_upload_and_download_reach_s3_only_through_a_redeemed_ticket() {
+    use cairn_core::buckets::testing::{supply_s3_slot, MockS3};
+    const ACCESS: &str = "AKIDBUCKETMOCKS3TEST";
+    const SECRET: &str = "bucket-mock-s3-secret-Zr41Wq";
+    let s3 = MockS3::start_with_secret(SECRET).await;
+    let fixture = fixture_over(Some(s3.endpoint())).await;
+    let orch = &fixture.orch;
+    supply_s3_slot(
+        orch,
+        &cairn_core::internal::callback::types::McpCallbackRequest {
+            run_id: Some(OWNER.to_string()),
+            ..Default::default()
+        },
+        s3.endpoint(),
+        ACCESS,
+        SECRET,
+    )
+    .await;
+
+    let bytes = b"bytes through a presigned PUT";
+    let target = bucket("data/presigned.bin");
+    let lease = write(
+        &fixture,
+        OWNER,
+        &target,
+        "create",
+        json!({ "upload": {
+            "sha256": format!("{:x}", sha2::Sha256::digest(bytes)),
+            "size": bytes.len(),
+        } }),
+    )
+    .await;
+    let raw = lease.to_string();
+    for leak in ["X-Amz-", ACCESS, "http://"] {
+        assert!(!raw.contains(leak), "{leak} in {raw}");
+    }
+    let descriptor = &applied(&lease)["data"];
+    assert_eq!(descriptor["transfer"]["kind"], "presigned", "{lease}");
+    assert!(descriptor["transfer"].get("url").is_none(), "{lease}");
+    let upload_id = descriptor["uploadId"].as_str().unwrap().to_string();
+    let ticket = descriptor["transfer"]["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let url = delivered_url(orch, &ticket, &upload_id, "PUT").await;
+    assert!(url.contains(ACCESS), "the delivered URL is whole: {url}");
+    let (status, _) = http("PUT", &url, bytes).await;
+    assert_eq!(status, 200);
+    applied(
+        &write(
+            &fixture,
+            OWNER,
+            &target,
+            "patch",
+            json!({ "commit": upload_id }),
+        )
+        .await,
+    );
+
+    let read = read_resource_as_run(orch, format!("{target}?transfer=get"), Some(OWNER)).await;
+    for leak in ["X-Amz-", ACCESS, "http://"] {
+        assert!(!read.contains(leak), "{leak} in {read}");
+    }
+    let descriptor = first_json(&read);
+    assert_eq!(descriptor["transfer"]["kind"], "presigned", "{read}");
+    let url = delivered_url(
+        orch,
+        descriptor["transfer"]["ticket"].as_str().unwrap(),
+        descriptor["downloadId"].as_str().unwrap(),
+        "GET",
+    )
+    .await;
+    let (status, body) = http("GET", &url, &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, bytes);
 }

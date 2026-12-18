@@ -140,6 +140,31 @@ impl BucketActor {
         self.operator
     }
 
+    pub(crate) fn is_same_caller(&self, other: &Self) -> bool {
+        match (&self.run, &other.run) {
+            (Some(mine), Some(theirs)) => {
+                !mine.run_id.is_empty()
+                    && !mine.job_id.is_empty()
+                    && mine.run_id == theirs.run_id
+                    && mine.job_id == theirs.job_id
+                    && self.principal == other.principal
+                    && !self.operator
+                    && !other.operator
+            }
+            (None, None) => self.operator && other.operator,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_run_ids(mut self, run_id: &str, job_id: &str) -> Self {
+        if let Some(run) = self.run.as_mut() {
+            run.run_id = run_id.to_string();
+            run.job_id = job_id.to_string();
+        }
+        self
+    }
+
     pub(crate) fn principal_json(&self) -> String {
         serde_json::to_string(&self.principal).unwrap_or_default()
     }
