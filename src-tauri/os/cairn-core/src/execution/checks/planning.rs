@@ -116,20 +116,12 @@ pub(super) fn slot_check_env(mut env: Vec<(String, String)>) -> Vec<(String, Str
     env
 }
 
-/// The immutable code and configuration one planned run is bound to.
-/// A fold may advance the evaluated code, but retains the governing revision.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CheckRunCommit<'a> {
-    /// The immutable commit whose content the checks evaluate.
     pub(crate) evaluated: &'a str,
-    /// The immutable selected configuration that declared these checks.
     pub(crate) governing_revision: &'a ConfigRevision,
 }
 
-/// Test-only shorthand for a run with no commit coordinate of its own: the tree
-/// identity stands in for both the evaluated and the defining commit. Production
-/// callers name a real commit, because that is what makes a recorded verdict
-/// attributable to a definition.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_planned_checks<F, Fut, N, E>(
@@ -265,14 +257,6 @@ where
     .await
 }
 
-/// Why the verdict a manual run is about to report does not answer the
-/// placement the run demanded, if it does not.
-///
-/// Reuse and coalescing each honour the demand on their own, so this should
-/// stay empty. It is checked on the reply anyway because the caller reads a
-/// `fresh` verdict as one produced where it asked, and an answer from anywhere
-/// else must never read that way. A verdict whose platform or machine is
-/// unknown is not flagged: there is nothing to compare.
 pub(super) fn unmet_placement(
     placement: &crate::execution::check_placement::EffectiveCheckPlacement,
     executor: Option<&CheckMachine>,
@@ -336,11 +320,6 @@ pub(super) fn merge_batch_executor(
         merge_scalar(&mut merged.name, &selector.name, "name")?;
         merge_scalar(&mut merged.os, &selector.os, "os")?;
         merged.requires_macos_nested_sandbox_write |= selector.requires_macos_nested_sandbox_write;
-        // Containment merges strictly: a batch is placed by one decision, so it
-        // must satisfy the union of what its members require. Two members
-        // naming different process classes cannot both be honoured by one
-        // placement, because the no-composition rule means neither seam's
-        // evidence speaks for the other. That is a refusal, not a choice.
         if let Some(incoming) = &selector.containment {
             match &mut merged.containment {
                 None => merged.containment = Some(incoming.clone()),
@@ -362,9 +341,6 @@ pub(super) fn merge_batch_executor(
         toolchains.extend(selector.required_toolchains.iter().cloned());
     }
     merged.required_toolchains = toolchains.into_iter().collect();
-    // Two checks in one batch can each be satisfiable while their union is not:
-    // a named machine and a bare platform are different questions, and running
-    // the batch under either alone would place a check somewhere it declined.
     if merged.name.is_some() && merged.os.is_some() {
         return Err(
             "checks batched together declare conflicting executor selectors: one names a machine and another names a platform"
@@ -375,19 +351,6 @@ pub(super) fn merge_batch_executor(
     Ok((!merged.is_empty()).then_some(merged))
 }
 
-/// The platforms whose answer counts for EVERY check in one batch.
-///
-/// A batch is placed by a single decision, so the platforms it may be placed on
-/// are the ones every member counts — an intersection, never a union. A member
-/// that counts any platform constrains nothing and drops out of the fold.
-///
-/// An empty intersection is a conflict rather than a result, because empty is
-/// already the vocabulary for "any platform counts": returning it would silently
-/// invert two checks that agree on nothing into a batch that will run anywhere.
-/// The pure-verdict path never reaches that, having already split the wave by
-/// placement; the write cadence cannot split (its checks share one working tree,
-/// in order), so there the conflict is real and is reported as the configuration
-/// error it is.
 pub(super) fn merge_batch_verdict_platforms(
     items: &[PlannedCheckBatchItem],
 ) -> Result<Vec<String>, String> {
@@ -421,10 +384,6 @@ pub(crate) struct JobVerdictResult {
     pub(crate) timed_out: bool,
 }
 
-/// Run one command against a job's current runner-owned branch coordinate in a
-/// disposable pure-verdict cell. This is the canonical non-agent command path
-/// for workflow checkpoints: it may lease execution capacity but cannot publish
-/// a delta or become a ref authority.
 pub(crate) async fn execute_job_verdict(
     orch: &Orchestrator,
     job_id: &str,
@@ -500,9 +459,6 @@ pub(crate) async fn execute_job_verdict(
         .ok_or_else(|| "checkpoint executor returned no result".to_string())?
         .map_err(|error| match error {
             CheckExecutionFailure::Process(error) => error,
-            // The checkpoint's caller is a workflow surface, not an operator
-            // console: it gets the composed half, and the substrate detail is
-            // correlated here by job id and checkpoint name.
             CheckExecutionFailure::Substrate(failure) => {
                 log::warn!(
                     "checkpoint check infrastructure failure: {}",
@@ -514,11 +470,6 @@ pub(crate) async fn execute_job_verdict(
                 );
                 failure.agent_message()
             }
-            // The checkpoint's triple has spent its bounded retries on
-            // infrastructure failures, so Cairn declined to run it. Say that,
-            // rather than reporting a verdict the command never produced. The
-            // refusal carries the rows it was taken on, so this names the real
-            // diagnostic instead of pointing at an operator-only log.
             CheckExecutionFailure::Suppressed(suppressed) => suppressed_check_message(&suppressed),
             CheckExecutionFailure::NotPlaceable(reason)
             | CheckExecutionFailure::UnknownExecutorName(reason)
@@ -537,8 +488,6 @@ pub(crate) async fn execute_job_verdict(
     })
 }
 
-/// Where a job's checkpoint runs: its project, and the code coordinate its
-/// branch resolved to.
 pub(crate) struct JobVerdictTarget {
     pub(crate) project_id: String,
     pub(crate) project_key: String,
@@ -547,10 +496,6 @@ pub(crate) struct JobVerdictTarget {
     pub(crate) coordinate: String,
 }
 
-/// The request a workflow checkpoint submits. A Workspace project's
-/// checkpoint carries the store snapshot sealed here, so the cell's
-/// preparation and the runner declarations its command reads come from one
-/// snapshot and never from the checkout's `.cairn/config.yaml`.
 pub(crate) async fn job_verdict_request(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -590,10 +535,7 @@ pub(crate) async fn job_verdict_request(
             node_kind: Some(name.to_string()),
         },
         priority: CellPriority::ReviewCheck,
-        // No PATH: a check resolves its tools against the PATH the executor
-        // composed on the machine that runs it, the same as every other
-        // check batch. Stating this host's PATH here would name directories
-        // that exist on the runner and nowhere else.
+        // WHY: Do not forward the coordinator's PATH; tools resolve on the selected executor.
         env: Vec::new(),
         item: PlannedCheckBatchItem {
             sealed_workspace_check,
@@ -609,18 +551,10 @@ pub(crate) async fn job_verdict_request(
             stream_id: format!("checkpoint:{job_id}"),
             env: Vec::new(),
             verdict_environment_names: Vec::new(),
-            // Workflow checkpoints are check verdicts, so elapsed time has
-            // no termination authority here either.
             timeout_ms: 0,
             executor: None,
-            // A checkpoint is an undeclared command whose exit status gates a
-            // workflow, which is a verdict by every meaning that matters. It
-            // gets the same default as an undeclared project check: the
-            // platform the runner is on.
             verdict_platforms: vec![crate::execution::check_identity::gating_platform().to_string()],
             resource_class: CheckResourceClass::Shared,
-            // A checkpoint names no machine, so there is no placement
-            // question to derive a fleet counter from.
             infra_scopes: InfraScopes::head_only(job_id, &coordinate),
             avoid_executor_ids: Vec::new(),
         },
@@ -632,24 +566,18 @@ pub(crate) async fn job_verdict_request(
     })
 }
 
-/// The placement question one check asks, which is also what decides the fleet
-/// counter it is bounded by.
 pub(crate) struct CheckPlacementQuestion {
     pub selector: Option<ExecutorSelector>,
     pub verdict_platforms: Vec<String>,
-    /// Whether the check's command compiles Rust, which placement holds to the
-    /// machine's build-prerequisite verdict whatever the selector names.
     pub compiles_rust: bool,
 }
 
 impl CheckPlacementQuestion {
-    /// Whether `command` is Rust work as placement classifies the request.
     pub(crate) fn command_compiles_rust(command: &str) -> bool {
         cairn_common::executor_protocol::CellCommandClass::classify(command).compiles_rust()
     }
 }
 
-/// The head and the repository a wave of checks runs against.
 pub(crate) struct InfraScopeInputs<'a> {
     pub project_id: &'a str,
     pub job_id: &'a str,
@@ -657,23 +585,9 @@ pub(crate) struct InfraScopeInputs<'a> {
     pub repository: &'a str,
     pub mutation_policy: MutationPolicy,
     pub workspace_policy: Option<&'a crate::config::project_settings::ExecutionProjectPolicy>,
-    /// The class the wave's checks are placed as, which a machine's role
-    /// accepts or refuses like any other eligibility fact.
     pub work_class: crate::fleet::PlacementWorkClass,
 }
 
-/// The suppression scope set for each planned check in a wave.
-///
-/// ONE producer, on purpose. The value has to be identical in two places that
-/// sit in different call stacks — the reservation that refuses an item before
-/// submission, and the row a returning failure writes — and resolving it
-/// separately on each side is how the two would drift into charging different
-/// counters for the same attempt. Callers resolve it once and hand the same
-/// array to both.
-///
-/// `orch` is `None` wherever the caller genuinely cannot see the fleet, which
-/// yields head-only scopes: the narrow, always-correct answer rather than a
-/// guess at a capability set.
 pub(crate) async fn plan_infra_scopes(
     orch: Option<&Orchestrator>,
     inputs: InfraScopeInputs<'_>,
@@ -698,16 +612,12 @@ pub(crate) async fn plan_infra_scopes(
             })
             .collect();
     };
-    // Read once for the whole wave: an operator's repair declaration is a fact
-    // about a machine, not about a check.
     let repair_epochs = crate::fleet::repair::repair_epochs(&orch.db.local).await;
     let repository = RepositoryLocator::ColocatedPath {
         project_id: inputs.project_id.to_string(),
         repository_id: inputs.project_id.to_string(),
         absolute_path: inputs.repository.to_string(),
     };
-    // The same requirements preparation stamps on the request, so the machines
-    // these scopes count are the machines the lane can actually be placed on.
     let project_requirements = if let Some(policy) = inputs.workspace_policy {
         orch.fleet.project_requirements_with_policy(
             inputs.project_id,
@@ -735,9 +645,6 @@ pub(crate) async fn plan_infra_scopes(
                 pinned_executor_id: None,
                 mobility,
                 verdict_platforms: &placement.verdict_platforms,
-                // What the fleet CAN do, never what suppression has steered
-                // away from: feeding an avoid set back in would make both
-                // identities move with the counters they are meant to bound.
                 avoided_executor_ids: &[],
                 project_requirements: &project_requirements,
                 work_class: inputs.work_class,
@@ -786,9 +693,6 @@ pub(crate) async fn plan_infra_scopes(
         .collect()
 }
 
-/// What the machines a review lane could be placed on are running now: the
-/// fact a lane refused for capacity waits on. Asked of the same placement
-/// scope a review wave's lanes are placed under.
 pub(crate) fn review_placement_occupancy(
     orch: &Orchestrator,
     project_id: &str,
@@ -834,28 +738,12 @@ pub(crate) fn review_placement_occupancy(
     })
 }
 
-/// Head-only scopes for every plan in a wave.
-///
-/// The honest resolution wherever the caller cannot see the selectors its checks
-/// were placed by — a checkpoint, a colocated shell run — because a fleet
-/// counter computed from the wrong placement question would bound the wrong set
-/// of machines.
 pub(crate) fn head_infra_scopes(count: usize, job_id: &str, commit_sha: &str) -> Vec<InfraScopes> {
     (0..count)
         .map(|_| InfraScopes::head_only(job_id, commit_sha))
         .collect()
 }
 
-/// Reserve one bounded retry for every item about to be launched, dropping the
-/// items whose budget is spent.
-///
-/// This belongs at SUBMISSION because submission is what launches the command.
-/// Both cadences build a batch, hand it to a build cell, and only afterwards
-/// settle the results through the engine — so a decision taken later can discard
-/// a result but cannot prevent the work: the cell has already run, the admission
-/// is already spent, and the triple has already cost another execution. Every
-/// path to a build cell passes through here, which is what makes the bound hold
-/// no matter which cadence arrives first.
 pub(crate) fn reserve_batch_items(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -881,23 +769,13 @@ pub(crate) fn reserve_batch_items(
                     Err(CheckExecutionFailure::Suppressed(suppressed)),
                 );
             }
-            // Cleared, but not necessarily everywhere. A machine whose own
-            // budget for this check is spent is steered away from rather than
-            // refused: somewhere else may still be healthy, and a verdict from a
-            // healthy machine beats a diagnostic from a broken one.
             Ok(CheckExecutionClaim::Clear {
                 avoid,
                 avoid_platforms,
             }) => {
-                // Added to what the caller already ruled out, never in place
-                // of it: a caller's avoidance is a placement requirement.
                 item.avoid_executor_ids.extend(avoid);
                 item.avoid_executor_ids.sort();
                 item.avoid_executor_ids.dedup();
-                // A platform whose own stall budget is spent at this head is
-                // dropped from what this request counts. The claim refuses the
-                // item outright when every platform is spent, so what is left
-                // is never empty, which would read as "any platform".
                 if !avoid_platforms.is_empty() {
                     item.verdict_platforms.retain(|platform| {
                         !avoid_platforms
@@ -907,23 +785,12 @@ pub(crate) fn reserve_batch_items(
                 }
                 admitted.push(item);
             }
-            // Fail open. A reservation that could not be read must not become one
-            // more way for a check to go unmeasured: the bound exists to end a
-            // loop, not to start a different outage.
             Err(_) => admitted.push(item),
         }
     }
     (admitted, refused)
 }
 
-/// Remove every item no machine the fleet knows of could ever take, returning
-/// each one's refusal by index.
-///
-/// Runs ahead of [`reserve_batch_items`] on purpose: nothing will be attempted,
-/// so no retry may be reserved and no counter may move, and offering the item to
-/// placement would only buy a refusal that is already known. The question is
-/// re-asked on every submission, so the first one after a satisfying machine
-/// attaches (or enrolls) runs the lane.
 pub(crate) fn refuse_unplaceable_items(
     fleet: &crate::fleet::Fleet,
     items: &mut Vec<PlannedCheckBatchItem>,
@@ -947,16 +814,6 @@ pub(crate) fn refuse_unplaceable_items(
     refused
 }
 
-/// Remove every cell item while the project's canonical execution policy does
-/// not load, returning each one's refusal by index.
-///
-/// Preparation reads the selected project's policy before it places anything,
-/// and refuses every request in the project while it fails. Asked
-/// here first, the refusal is known for what it is, a file this build cannot
-/// read rather than a machine, so it is recorded as its own outcome and moves
-/// no infrastructure streak. Like [`refuse_unplaceable_items`] it is re-asked
-/// on every submission, so the first one after the file loads runs the lanes.
-/// Runner-answered lanes are not passed in: they read no setup policy.
 pub(super) async fn refuse_items_under_unreadable_config(
     orch: &Orchestrator,
     project_id: &str,
@@ -979,8 +836,6 @@ pub(super) async fn refuse_items_under_unreadable_config(
             project_id,
         )
         .await?;
-        // A Workspace item executes the preparation sealed with it. One that
-        // arrives without it was never sealed and may not borrow today's HEAD.
         if context.workspace.is_some() {
             return Err(
                 "a Workspace check reached execution without its sealed configuration".to_string(),
@@ -1005,8 +860,6 @@ pub(super) async fn refuse_items_under_unreadable_config(
         .collect()
 }
 
-/// Pause before re-presenting a request whose selected executor disappeared or
-/// otherwise returned a capacity-shaped outcome instead of keeping its queue entry.
 pub(super) const CAPACITY_RETRY_BACKOFF_MS: u64 = 2_000;
 
 pub(super) struct CheckPatience {
@@ -1018,9 +871,7 @@ pub(super) struct CheckPatience {
 #[derive(Clone)]
 pub(super) struct GroupWait {
     pub(super) description: String,
-    /// The relief this wait quoted, when the machines it waits on forecast one.
     pub(super) relief_ms: Option<u64>,
-    /// What holds the machines has no measured duration, or has outlived it.
     pub(super) unforecastable: bool,
 }
 
@@ -1049,8 +900,6 @@ impl CheckPatience {
             repository_id: batch.project_id.clone(),
             absolute_path: batch.repository.clone(),
         };
-        // Scoped by the avoid set as well as the selector: a group must never be
-        // told it is waiting on machines that could not take it anyway.
         let sealed = batch
             .items
             .first()
@@ -1084,7 +933,6 @@ impl CheckPatience {
             avoided_executor_ids,
             project_requirements: &project_requirements,
             work_class: self.work_class,
-            // The class the batch's request is placed with.
             compiles_rust:
                 crate::execution::wire::batch_command_class(&batch.items).compiles_rust(),
             pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
@@ -1100,9 +948,6 @@ impl GroupWait {
     pub(super) fn from_occupancy(occupancy: crate::fleet::occupancy::MachineOccupancy) -> Self {
         match occupancy {
             crate::fleet::occupancy::MachineOccupancy::Predicted(forecast) => {
-                // Every occupant of the machine, not the ones blocking this
-                // request: a count of blockers would claim a queue position
-                // the occupancy read does not know.
                 let others = match forecast.occupant_count.saturating_sub(1) {
                     0 => String::new(),
                     1 => ", with 1 other cell running there".to_string(),
@@ -1132,10 +977,6 @@ impl GroupWait {
     }
 }
 
-/// Ask the fleet for one suite's verdict. The request is placed and priced by
-/// itself; a caller wanting several suites submits several requests. A
-/// verdict is reproducible from the commit alone, so whatever the command
-/// writes to the tree is discarded and reported, never returned.
 pub(crate) async fn submit_planned_check(
     orch: &Orchestrator,
     request: PlannedCheckRequest,
@@ -1143,8 +984,6 @@ pub(crate) async fn submit_planned_check(
     submit_admitted_check_batch(orch, request.into_batch(MutationPolicy::PureVerdict)).await
 }
 
-/// Last review-only gate before the request reaches fleet reservation. A
-/// confirmed omission never registers a consumer or asks the lane breaker.
 pub(crate) async fn submit_turn_end_check_with_compile_gate(
     orch: &Orchestrator,
     request: PlannedCheckRequest,
@@ -1193,10 +1032,6 @@ pub(crate) async fn submit_turn_end_check_with_compile_gate(
     Ok(None)
 }
 
-/// Run one declared fixer suite (`fixes: true`) in a cell whose changes come
-/// back with its result, for the caller to fold into the branch. Like a
-/// verdict it carries exactly one suite: fixers that must see each other's
-/// output are chained as separate requests, never shared in one cell.
 pub(crate) async fn submit_planned_fix(
     orch: &Orchestrator,
     request: PlannedCheckRequest,
@@ -1204,9 +1039,6 @@ pub(crate) async fn submit_planned_fix(
     submit_admitted_check_batch(orch, request.into_batch(MutationPolicy::AllowDelta)).await
 }
 
-/// Run base-advance regeneration's lease: its commands in order in one cell,
-/// whose combined changes come back with the results. The only submission
-/// that carries more than one command; a check suite is never a lease.
 pub(crate) async fn submit_regeneration_lease(
     orch: &Orchestrator,
     lease: PlannedCheckBatchRequest,
@@ -1229,8 +1061,6 @@ pub(super) async fn submit_admitted_check_batch(
         .on_group_complete
         .take()
         .map(complete_each_member_once);
-    // `tree: impact` lanes the runner can answer never meet the fleet, so the
-    // fleet's placeability says nothing about them; only cell lanes are asked.
     let (runner_items, mut cell_items): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.items)
         .into_iter()
         .partition(|item| runner_globs(item).is_some());
@@ -1242,9 +1072,6 @@ pub(super) async fn submit_admitted_check_batch(
         reserve_batch_items(orch.db.local.clone(), &batch.project_id, cell_items);
     refused.extend(unreadable);
     refused.extend(unplaceable);
-    // Runner lanes leave the batch after the reservation (so their suppression
-    // budgets are the cell path's own) and run beside the cell lanes rather
-    // than ahead of them, so a slice never delays a cell in the same batch.
     let (sliced, celled): (Vec<_>, Vec<_>) = admitted
         .into_iter()
         .partition(|item| runner_globs(item).is_some());
@@ -1272,8 +1099,6 @@ pub(super) async fn submit_admitted_check_batch(
         }
         results
     };
-    // Nothing survived the reservation for a cell: request no cell, so a fully
-    // suppressed (or fully runner-answered) suite costs no build-slot admission.
     if batch.items.is_empty() {
         refused.extend(slice_run.await);
         return Ok(PlannedCheckBatchOutcome {
@@ -1284,10 +1109,6 @@ pub(super) async fn submit_admitted_check_batch(
         });
     }
     let cell_run = async {
-        // The reservation above is claimed ONCE and the retries below sit inside
-        // it, so an immediate retry cannot spend the persisted per-check
-        // infrastructure-failure budget. That budget remains the outer circuit
-        // breaker across cadences; this loop is the inner one within a single ask.
         let patience = CheckPatience::declare(&batch);
         let names = batch
             .items
@@ -1316,18 +1137,6 @@ pub(super) async fn submit_admitted_check_batch(
     Ok(outcome)
 }
 
-/// Fold what the batch waited on into the capacity refusals it is about to
-/// return.
-///
-/// A verdictless red row that says only "there was no room" leaves its reader
-/// with no next step, and the reader who most needs one is an operator watching
-/// their own fleet refuse their own work. Naming the occupant is not substrate
-/// detail: an agent cannot act on a cell id or a queue position, but "queued
-/// behind CAIRN-3414's rust-tests" is a fact about the world that explains the
-/// row and predicts its own recovery.
-///
-/// Only capacity-shaped failures are touched. Every other shape describes
-/// something that was never about waiting.
 pub(super) fn attribute_capacity_wait(outcome: &mut PlannedCheckBatchOutcome, wait: &GroupWait) {
     for result in outcome.results.values_mut() {
         if let Err(CheckExecutionFailure::Substrate(failure)) = result {
@@ -1338,12 +1147,6 @@ pub(super) fn attribute_capacity_wait(outcome: &mut PlannedCheckBatchOutcome, wa
     }
 }
 
-/// The distinct waits a batch's capacity refusals were attributed to, for one
-/// operator log line.
-///
-/// Read back off the refusals rather than recomputed, so the log and the rows
-/// cannot disagree, and distinct because a batch split across selectors was
-/// genuinely queued behind different work in each group.
 pub(super) fn describe_capacity_waits(outcome: &PlannedCheckBatchOutcome) -> String {
     let mut waits: Vec<&str> = outcome
         .results
@@ -1360,26 +1163,10 @@ pub(super) fn describe_capacity_waits(outcome: &PlannedCheckBatchOutcome) -> Str
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CapacityRetry {
-    /// Present the same request again after this pause.
     Again { backoff: std::time::Duration },
-    /// Let the outcome stand as the batch's answer.
     Surface,
 }
 
-/// Whether to present this batch again, from the outcome it just got.
-///
-/// Two conditions, both required. The bound must not be spent — the retries are
-/// an inner circuit breaker within one ask, and the persisted per-check
-/// infrastructure-failure bound remains the outer one across cadences. And the
-/// refusal must be WHOLLY transient: a batch may split across machines, so a
-/// partial outcome means some of it already ran, and re-presenting the whole
-/// request would spend the machine twice for an answer it already has. A
-/// structural refusal (no matching machine, a toolchain fault, a draining host),
-/// a cancellation, a storage failure, and anything that happened after the
-/// command ran are all re-presented unchanged, so none of them retry. A terminal
-/// placement refusal also surfaces, even if its cause is transient: placement
-/// has already exhausted that wait. The next commit or changed placement fact
-/// may re-arm the lane, but this ask must not restart the expired wait.
 pub(super) fn capacity_retry_decision(outcome: &PlannedCheckBatchOutcome) -> CapacityRetry {
     let wholly_capacity =
         !outcome.results.is_empty() && outcome.results.values().all(awaits_capacity_retry);
@@ -1392,10 +1179,6 @@ pub(super) fn capacity_retry_decision(outcome: &PlannedCheckBatchOutcome) -> Cap
     }
 }
 
-/// Whether one member's result is a transient refusal that a batch made only of
-/// such refusals presents again ([`capacity_retry_decision`]). A member whose
-/// result is not can never be re-presented, so it may be recorded the moment
-/// it lands.
 pub(super) fn awaits_capacity_retry(
     result: &Result<CheckExecResult, CheckExecutionFailure>,
 ) -> bool {
@@ -1411,21 +1194,6 @@ pub(super) fn awaits_capacity_retry(
     )
 }
 
-/// `complete`, answering each member once: a member handed over as it
-/// finished is left out when its group completes. Every path that hands a
-/// result to a batch's completion shares the one wrapper the batch carries, so
-/// a group's final call records only what its members' early ones did not.
-///
-/// A member counts as answered only once its recording has returned without
-/// reporting it unrecorded, so a member whose early write failed is recorded
-/// by the next call that carries it: the group's final call at the latest.
-/// Calls run one at a time, so a group's final call waits for an early
-/// recording still in flight instead of racing it into a second row.
-///
-/// The recording, and the claim that follows it, run in a task of their own
-/// that holds the lock until the claim is made, so dropping a call changes
-/// nothing: its recording finishes, claims only what it persisted, and only
-/// then lets the next call look. A recording that panics claims nothing.
 pub(crate) fn complete_each_member_once(complete: CheckGroupCompletion) -> CheckGroupCompletion {
     let answered = Arc::new(tokio::sync::Mutex::new(
         std::collections::HashSet::<usize>::new(),
@@ -1464,9 +1232,6 @@ pub(super) async fn submit_reserved_check_batch(
     batch: PlannedCheckBatchRequest,
     patience: &CheckPatience,
 ) -> Result<PresentedBatch, String> {
-    // The selector is whatever the items agree on. A conflict is a
-    // configuration error the submission below reports; there is no forecast to
-    // scope by a selector that cannot exist, so it reads as unconstrained here.
     let (forecast_selector, forecast_verdict_platforms) =
         merge_batch_selector(&batch.items).unwrap_or_default();
     let forecast_avoid = merge_batch_avoid(&batch.items).unwrap_or_default();
@@ -1489,14 +1254,6 @@ pub(super) async fn submit_reserved_check_batch(
     Ok(PresentedBatch { outcome })
 }
 
-/// A batch's executor selector and the platforms it may be placed on, merged
-/// over its items.
-///
-/// A requirement that means something on one platform only is dropped when
-/// the batch cannot land there: `requiresMacosNestedSandboxWrite` constrains
-/// macOS machines alone, so a batch that only Linux can run carries no such
-/// requirement, and placement does not wait on a capability report that
-/// cannot matter.
 pub(super) fn merge_batch_selector(
     items: &[PlannedCheckBatchItem],
 ) -> Result<(Option<ExecutorSelector>, Vec<String>), String> {
@@ -1516,19 +1273,6 @@ pub(super) fn merge_batch_selector(
     Ok((executor, verdict_platforms))
 }
 
-/// The one set of machines a batch may not be placed on.
-///
-/// A batch travels as one cell, so the whole of it goes to one machine. Where
-/// its items agree, this is a read. Where they disagree — one check suppressed
-/// on A, another on B — there is no single placement that satisfies both. A
-/// verdict request carries one suite and so can never disagree with itself;
-/// a disagreement belongs to a lease, which CANNOT split because its items
-/// must share one cell's changes.
-///
-/// For those, the honest statement is that no single machine can answer right
-/// now. It is charged to the head domain by its `Dispatch` shape, which is
-/// correct: this is a coalescing conflict, not a fleet capability gap, and it
-/// clears the moment either environment is repaired.
 pub(super) fn merge_batch_avoid(items: &[PlannedCheckBatchItem]) -> Result<Vec<String>, String> {
     let mut eligible: Vec<String> = Vec::new();
     for item in items {
@@ -1538,8 +1282,6 @@ pub(super) fn merge_batch_avoid(items: &[PlannedCheckBatchItem]) -> Result<Vec<S
             }
         }
     }
-    // No item is bounded by any machine's environment, so there is nothing to
-    // steer around and the grouping is exactly what it was before avoidance.
     if eligible.is_empty() {
         return Ok(Vec::new());
     }
@@ -1571,12 +1313,8 @@ pub(super) fn merge_batch_avoid(items: &[PlannedCheckBatchItem]) -> Result<Vec<S
     Ok(avoid)
 }
 
-/// Why a planned batch has no wire to submit.
 pub(super) enum BatchWireRefusal {
-    /// Its items' configuration conflicts: the caller's mistake.
     Configuration(String),
-    /// No single machine is clear for every item: a live condition of the
-    /// fleet ([`merge_batch_avoid`]).
     NoSingleMachine(String),
 }
 
@@ -1588,10 +1326,6 @@ impl std::fmt::Display for BatchWireRefusal {
     }
 }
 
-/// The wire `batch` is submitted as: one cell request under its items'
-/// merged selector, verdict platforms and avoided machines, carrying their
-/// one sealed configuration, and the items it runs. Every planned submission
-/// is built here, and merge-queue readiness prices the same wire.
 pub(super) fn planned_batch_wire(
     batch: &PlannedCheckBatchRequest,
     request_id: String,
@@ -1638,16 +1372,11 @@ pub(super) async fn submit_single_planned_check_batch(
     wait: &GroupWait,
     patience: &CheckPatience,
 ) -> Result<PlannedCheckBatchOutcome, String> {
-    // Configuration conflicts are deterministic caller errors and must surface
-    // before any transient infrastructure preflight can obscure them.
     let request_id = uuid::Uuid::new_v4().to_string();
     let wire =
         match planned_batch_wire(&batch, request_id.clone(), uuid::Uuid::new_v4().to_string()) {
             Ok(wire) => wire,
             Err(BatchWireRefusal::Configuration(error)) => return Err(error),
-            // A live condition of the fleet, not a caller mistake, so it is
-            // reported as a substrate refusal per item. Nothing is dispatched
-            // either way.
             Err(BatchWireRefusal::NoSingleMachine(conflict)) => {
                 return Ok(PlannedCheckBatchOutcome::failed(
                     batch.items.iter().map(|item| item.index).collect(),
@@ -1681,7 +1410,6 @@ pub(super) async fn submit_single_planned_check_batch(
             ))
         }
     };
-    // What the parked forecast is re-read against while the batch waits.
     let wait_scope = (
         wire.request.executor.clone(),
         wire.request.verdict_platforms.clone(),
@@ -1689,9 +1417,6 @@ pub(super) async fn submit_single_planned_check_batch(
     );
     let indexed: Vec<_> = batch.items.iter().map(|item| item.index).collect();
     let mut request = wire.request;
-    // All groups, including capacity retries, share the wave's waiting origin.
-    // Check requests retain the wire's durable parked horizon; elapsed time has
-    // no authority to turn an unanswered check into a verdict.
     request.waiting_since_unix_ms = patience.waiting_since_unix_ms;
     let items = wire.items;
     let consumer = batch.producer.consumer.as_str();
@@ -1781,20 +1506,13 @@ pub(super) async fn submit_single_planned_check_batch(
             ..batch.clone()
         };
         let board = batch.status_board.clone();
-        // Built off-frame: the fleet's submission future is the bulk of every
-        // check-request future above it, and held inline it is paid for again
-        // in each of their poll frames (see `cairn_platform::stack`).
+        // WHY: Heap-allocate the fleet submission future so its size does not compound in callers' poll frames.
         let submission = off_frame(|| {
             orch.fleet.submit_pure_verdict_check(
                 orch,
                 request.clone(),
                 item,
                 batch.run_context,
-                // Only a board whose verdicts the engine owns takes the
-                // executor's per-item reports; any other pure-verdict board
-                // would read an exit code as a verdict. An observed board
-                // takes them too: its caller reads output, never a verdict,
-                // from it.
                 batch
                     .status_board
                     .clone()
@@ -1825,13 +1543,6 @@ pub(super) async fn submit_single_planned_check_batch(
         }
     } else {
         let processes = items.into_iter().map(|item| item.process).collect();
-        // The queued row says what it is queued BEHIND. "Waiting for build
-        // slot" told an operator watching their own fleet only that Cairn was
-        // waiting on Cairn, which is the one thing they could already see.
-        // A write-check batch is one queue entry under its own identity, never
-        // coalesced, so where it stands is read by that identity; the claim
-        // and every decline then reach the board, and through it the
-        // committing call's inline wait.
         let identity = (request.request_id.clone(), request.attempt_id.clone());
         let wait_batch = PlannedCheckBatchRequest {
             items: Vec::new(),
@@ -1839,7 +1550,7 @@ pub(super) async fn submit_single_planned_check_batch(
             ..batch.clone()
         };
         let board = batch.status_board.clone();
-        // Off-frame for the same reason as the pure-verdict submission above.
+        // WHY: Heap-allocate this submission future for the same poll-frame constraint as pure verdicts.
         let submission = off_frame(|| {
             orch.fleet.submit_write_check_batch(
                 orch,
@@ -1900,8 +1611,6 @@ pub(super) async fn submit_single_planned_check_batch(
             store_dir: Some(batch.store_dir),
         });
     };
-    // Measured and answered before the sealed ref is released, so a lane's
-    // outcome is reported at its own time.
     let left_running = orch
         .fleet
         .check_left_running(&(request.request_id.clone(), request.attempt_id.clone()))
@@ -1945,8 +1654,6 @@ pub(super) async fn submit_single_planned_check_batch(
     })
 }
 
-/// A recorded observation whose request handle could not take it stays
-/// recorded, unattached. Say so once, naming both.
 fn warn_unattached(observation_id: &str, attachment: &crate::execution::cache::HandleAttachment) {
     if let crate::execution::cache::HandleAttachment::Unavailable { handle, reason } = attachment {
         log::warn!(
@@ -1999,29 +1706,16 @@ pub(super) async fn settle_unrecordable_delivery(
     }
 }
 
-/// Why a branch's tip moved, as far as a review wave running on it is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchAdvance {
-    /// A commit sealed onto the branch: the change the branch claims is a
-    /// different change now.
     Commit,
-    /// Merge catch-up without a resolution preserves the authored change by construction.
     MergePreserved,
-    /// Evidence from comparing the branch's own patch before and after replay.
     BaseReplay {
         comparison: crate::orchestrator::base_advance::ReplayComparison,
     },
 }
 
 impl BranchAdvance {
-    /// Whether a wave verifying the pre-advance tip is no longer worth finishing.
-    ///
-    /// A replay that kept the patch leaves the branch claiming the same change,
-    /// so the wave's verdict is still the verdict about that change; the new
-    /// base's own reds belong to the base. Withdrawing it would buy nothing, and
-    /// when merges land faster than a long lane runs it guarantees the branch
-    /// never records a verdict at all (cairn/4210: four waves withdrawn in
-    /// fifteen minutes, zero rows).
     pub(crate) fn supersedes_review(&self) -> bool {
         matches!(
             self,
@@ -2043,25 +1737,6 @@ impl BranchAdvance {
     }
 }
 
-/// Cancel any in-flight `when:review` check suite for `job_id` when its branch
-/// advances in a way that changes its patch: a commit sealing mid-turn, or a
-/// base replay that altered the change. A replay that kept the patch keeps the
-/// wave; it finishes and records against the head it ran on, and the `/checks`
-/// projection names that head and its base for the lanes it answers.
-///
-/// For a commit, the branch just advanced, so that suite — launched at the
-/// previous turn-end against the now-superseded tree — is validating a tree
-/// nobody will look at again, while its bounded concurrent full Rust compiles
-/// (each in its own COW clone) saturate CPU and I/O. That starves this commit's
-/// own `when:write` checks (which fire right after the seal via
-/// [`run_write_checks_after_seal`]) and the agent's next manual `bun run
-/// test:rust`. Cancelling frees those resources for the checks that validate the
-/// NEW code; the review cadence relaunches a fresh suite for the advanced tree
-/// at the next turn-end via the normal `spawn_turn_end_checks` path.
-///
-/// Uses the same cancellation token as explicit cancellation, while recording
-/// evidence on every sharing wave's own attempt, including waves still planning.
-/// A captured token binds cancellation to that wave rather than its successor.
 pub async fn cancel_stale_review_on_branch_advance(
     orch: &Orchestrator,
     job_id: &str,
@@ -2070,11 +1745,6 @@ pub async fn cancel_stale_review_on_branch_advance(
     cancel_stale_review_on_branch_advance_except(orch, job_id, advance, None).await;
 }
 
-/// [`cancel_stale_review_on_branch_advance`], sparing the wave of `except`: a
-/// review wave whose own capture prepared the branch. That wave has not planned
-/// anything yet and judges the head the advance produced, so withdrawing it
-/// would only cancel the review the advance was performed for. Every other wave
-/// sharing the branch still follows the rule.
 pub(crate) async fn cancel_stale_review_on_branch_advance_except(
     orch: &Orchestrator,
     job_id: &str,
@@ -2088,8 +1758,7 @@ pub(crate) async fn cancel_stale_review_on_branch_advance_except(
             vec![job_id.to_string()]
         }
     };
-    // Signal every captured wave before the first diagnostic write can wait.
-    // A wave released during that wait must already know it owes a successor.
+    // WHY: Signal all captured waves before awaiting a write; a wave released during the write already owes a successor.
     let waves: Vec<_> = jobs
         .into_iter()
         .filter_map(|stale| {
@@ -2136,25 +1805,6 @@ pub(crate) async fn cancel_stale_review_on_branch_advance_except(
     }
 }
 
-/// Every job whose in-flight review suite a commit on `job_id`'s branch
-/// invalidates: `job_id` itself, plus any other job sharing that branch.
-///
-/// Suites are registered per job, but a wave's inputs are a BRANCH's sealed
-/// tree. A sub-agent or task commits into the branch under its own job id, so
-/// keying the cancellation to the committing job alone left the node's suite
-/// running against a tree that no longer existed — the wave still burned a full
-/// exclusive lane, and its verdicts were discarded on arrival because they were
-/// keyed to the superseded tree. Jobs that share a branch share a tree, so a
-/// commit supersedes all of their waves at once.
-///
-/// Scoped to the owner's project, because a branch name identifies a tree only
-/// within one repository. Names like `main` recur across projects, and generated
-/// names are only unique per project, so matching on the name alone would let a
-/// commit in one project cancel live review suites in an unrelated one whose
-/// tree it never touched.
-///
-/// Always yields `job_id`, so a job with no recorded branch (or an unreadable
-/// row) still cancels its own suite exactly as before.
 pub(crate) async fn jobs_sharing_branch(db: &LocalDb, job_id: &str) -> Vec<String> {
     let owner = job_id.to_string();
     let siblings = db
@@ -2185,56 +1835,6 @@ pub(crate) async fn jobs_sharing_branch(db: &LocalDb, job_id: &str) -> Vec<Strin
     jobs
 }
 
-/// Execute the planned checks against the sealed tree, consulting the cache
-/// first. Each plan is paired with its per-check input hash (the cache key);
-/// `tree_hash` is the evaluated tree, recorded on every fresh observation and on
-/// the commit alias a reuse hit writes. Generic
-/// over the spawn closure so the cache hit/miss behavior is unit-testable without
-/// spawning a real process. Returns one [`CheckOutcome`] per check in plan order.
-///
-/// ## Ordering and isolation
-///
-/// Two phases. Phase 1 resolves cache HITS sequentially (a cheap re-stamp +
-/// transition; a hit runs nothing). Phase 2 executes the MISSES, whose ordering
-/// depends on `mode`:
-///
-/// - `Isolated`: each miss runs against its OWN copy-on-write clone of the sealed
-///   worktree (resolved by the caller's `execute` closure). The futures are polled
-///   concurrently, but every process spawn first crosses the runner-wide fair
-///   admission controller. A formatter's writes land in its
-///   private clone and are copied back only after every check finishes, so no check
-///   ever observes another's half-written tree — every check validates exactly the
-///   sealed tree.
-/// - `Shared`: the fallback when a cheap clone is unavailable. All misses share
-///   the one sealed checkout, so they MUST run SEQUENTIALLY, in plan order — a
-///   mutating check's edits have to settle before the next check observes the
-///   worktree, or a read-only check (e.g. `migrations` reading a Rust file) could
-///   see a formatter's partial write.
-///
-/// One `run_miss` future serves both paths so the fallback is not a code fork.
-/// Outcomes are reassembled into plan order regardless of completion order, so a
-/// concurrent miss finishing first never reorders the summary. The
-/// snapshot/`transition` machinery is a `std::sync::Mutex` with no guard held
-/// across an await, and the per-check output streams are namespaced
-/// `{toolUseId}:check-{index}`, so concurrent transitions and streams are safe.
-///
-/// ## Live status snapshots
-///
-/// `notify` receives a FULL checklist snapshot on every state transition (never a
-/// delta), so a frontend consumer stays stateless — the latest snapshot wins. The
-/// planned set (all `pending`) is emitted immediately; each entry then moves to
-/// `running` when its command starts and to `passed`/`failed` (annotated exactly
-/// as the final summary via [`summary_annotation`]) when it finishes. A cache hit
-/// jumps straight from `pending` to its final state with no `running` phase.
-///
-/// A miss parses the runner's output into structured per-test results
-/// ([`parse_check_output`]) and persists them in the cache row's
-/// `target_results_json`; a hit rehydrates that column. Parsing is pure
-/// enrichment — `passed` / `exit_code` stay exit-code-driven either way, so a
-/// parser miss can never turn a failing exit into a pass.
-// Each parameter is a distinct scalar/closure the runner genuinely needs (cache
-// identity, plan set, spawn closure, live-status notifier); grouping them into a
-// struct would only add indirection here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_planned_checks_with_board<F, Fut, N, E>(
     db: Arc<LocalDb>,
@@ -2261,7 +1861,6 @@ where
     E: Into<CheckExecutionFailure>,
     N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
 {
-    // Keep the generic lane engine out of each cadence and request poll frame.
     cairn_platform::stack::off_frame_typed(|| {
         run_planned_checks_selected(
             db,
@@ -2288,8 +1887,6 @@ where
     .await
 }
 
-/// The canonical engine, optionally restricted to original plan indices whose
-/// authoritative placement results have arrived. Unselected members are untouched.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_planned_checks_selected<F, Fut, N, E>(
     db: Arc<LocalDb>,
@@ -2357,20 +1954,10 @@ where
             "tree hash must match its sealed witness"
         );
     }
-    // Checklist snapshot, seeded all-`pending` from the plan list. Each check
-    // transitions ITS OWN entry and re-emits the whole snapshot, so the live line
-    // is self-healing (latest snapshot wins). A std Mutex keeps the transition
-    // helper a plain `Fn`; it is only ever locked to mutate + clone and released
-    // before the (synchronous) emit, so no guard is held across an await.
     let board = status_board
         .unwrap_or_else(|| CheckStatusBoard::new(plans, Arc::new(move |checks, _| notify(checks))));
     board.emit_initial();
 
-    // Phase 1: resolve cache HITS sequentially, and collect the MISS indices to
-    // execute. Reuse is admitted by the project's declared platform trust set,
-    // so it is valid before executor placement and a hit places nothing.
-    // `outcomes` is index-addressed so misses can complete out of order
-    // (concurrent `Isolated` mode) and still reassemble into plan order.
     let mut outcomes: Vec<Option<CheckOutcome>> = (0..plans.len()).map(|_| None).collect();
     let mut misses: Vec<usize> = Vec::new();
     let confirmed_holds = if producer.consumer == CheckConsumer::TurnEnd {
@@ -2399,12 +1986,7 @@ where
             misses.push(index);
             continue;
         }
-        // Cache hit ⇒ reuse the stored verdict and rehydrate the structured
-        // detail; run nothing. The lookup is keyed by the per-check INPUT hash, so
-        // a commit that changed none of this check's impact-matched files hits
-        // even though the whole-tree hash moved.
         let schema_version = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
-        // Legacy, incomplete, unstable, or environment-mismatched evidence is diagnostic only.
         let Some(reused) = reusable_verdict_for_plan(
             db.clone(),
             project_id,
@@ -2425,7 +2007,6 @@ where
             ran_at: entry.ran_at,
             environment_fingerprint: source_environment_fingerprint.clone(),
             executor_id: entry.executor_id.clone(),
-            // Only a reusable observation is ever admitted as a hit.
             reusable: true,
         };
         let cached_recorded = record_cached_check_observation(
@@ -2434,10 +2015,6 @@ where
                 manual_handle: producer.request_id.clone(),
                 project_id: project_id.to_string(),
                 commit_sha: commit.evaluated.to_string(),
-                // The reused verdict came from another commit's observation, but
-                // THIS alias is a statement about the commit being evaluated: it
-                // is that commit's definition the reuse was admitted under. The
-                // source observation keeps its own defining commit.
                 governing_revision: commit.governing_revision.clone(),
                 tree_hash: tree_hash.to_string(),
                 check_name: plan.name.clone(),
@@ -2472,7 +2049,6 @@ where
                 .emitter
                 .emit("substrate-health-change", serde_json::json!({}));
         }
-        // Rehydrate the structured per-test detail persisted at run time.
         let parsed = entry
             .target_results_json
             .as_deref()
@@ -2496,7 +2072,6 @@ where
             recorded: Some(recorded),
             not_recorded: None,
         };
-        // A cache hit jumps straight from pending to its final state.
         board.transition_cached(
             index,
             if outcome.passed { "passed" } else { "failed" },
@@ -2505,28 +2080,14 @@ where
         outcomes[index] = Some(outcome);
     }
 
-    // One miss: transition running → run (streaming) → record → transition final,
-    // yielding `(index, outcome)` so the caller can reassemble into plan order.
-    // Borrows shared state by reference so the returned future is not tied to a
-    // moved closure capture (mirrors how `orch`/`run_context` flow through
-    // `execute`), letting concurrent mode hold many of these futures at once.
     let run_miss = |index: usize| {
         let db = &db;
         let execute = &execute;
         let board = &board;
         async move {
             let (plan, input_hash) = &plans[index];
-            // Every suppression counter this miss is live against — the same
-            // set its submission was reserved under. One value feeds the row a
-            // failure writes, the escalation it may claim, and the scopes a
-            // verdict clears, so those three can never name different scopes.
             let infra_scopes = &infra_scopes[index];
-            // Admission happens once, in the executor's priority-aware queue, and
-            // this submission declares what it will fan out to so that queue can
-            // account for it. There is deliberately no second gate here: a
-            // runner-local permit taken BEFORE entering the executor's queue is
-            // what let a review request hold host capacity while a later
-            // write-cadence request waited behind it (CAIRN-3108).
+            // WHY: A local permit before executor admission would let a review hold capacity ahead of a later write check.
             let mut uncached_retry = false;
             let mut pending_publication = None;
             loop {
@@ -2538,18 +2099,11 @@ where
                     plan.command.clone()
                 };
                 let started = Instant::now();
-                // Submission carries a durable snapshot and its own deep poll chain.
+                // WHY: Keep the deep submission future off the caller's poll frame.
                 let exec_outcome = Box::pin(execute(index, command, stream_id))
                     .await
                     .map_err(Into::<CheckExecutionFailure>::into);
 
-                // A refused reservation is not an execution. Submission declined to
-                // launch this command because a repair domain's retry budget is spent,
-                // so there is no output to parse, no verdict to classify, and nothing
-                // to store — doing any of those would invent a result for a command
-                // that never ran. The refusal already carries the rows the decision was
-                // taken on, so the suppression renders from those rather than from a
-                // second lookup that has to invent an outcome when it misses.
                 let exec_outcome = match exec_outcome {
                     Err(CheckExecutionFailure::Suppressed(suppressed)) => {
                         let outcome = record_suppressed_check(
@@ -2563,15 +2117,11 @@ where
                         board.transition(index, "failed", summary_annotation(&outcome));
                         return (index, outcome);
                     }
-                    // Never offered to placement: the same absence of a run, with
-                    // the fleet's own words for why.
                     Err(CheckExecutionFailure::NotPlaceable(reason)) => {
                         let outcome = record_unplaceable_check(
                             db, project_id, commit, tree_hash, job_id, &plan.name, input_hash,
                             &reason,
                         );
-                        // Terminal, but no verdict: the live board must not draw
-                        // it as a red.
                         board.transition(index, "unverified", summary_annotation(&outcome));
                         return (index, outcome);
                     }
@@ -2590,8 +2140,6 @@ where
                         board.transition(index, "unverified", summary_annotation(&outcome));
                         return (index, outcome);
                     }
-                    // Never offered to placement either: the project's config
-                    // does not load in this build.
                     Err(CheckExecutionFailure::ConfigUnreadable(refusal)) => {
                         let outcome = record_unreadable_config_check(
                             db, project_id, commit, tree_hash, job_id, &plan.name, input_hash,
@@ -2600,8 +2148,6 @@ where
                         board.transition(index, "unverified", summary_annotation(&outcome));
                         return (index, outcome);
                     }
-                    // Cairn ended the check itself. Nothing was evaluated, and
-                    // nothing failed, so nothing is recorded or counted.
                     Err(CheckExecutionFailure::LeftRunning(attempt)) => {
                         let outcome = record_left_running_check(&plan.name, attempt);
                         board.transition(index, "unverified", Some(outcome.output_tail.clone()));
@@ -2647,12 +2193,6 @@ where
                     Err(CheckExecutionFailure::Process(err)) => {
                         (None, err, false, true, None, None, None, None)
                     }
-                    // The two halves part here: the agent-facing message becomes
-                    // the check's output, while the composed failure travels
-                    // beside it — its diagnostic to the operator log record
-                    // below, its applicability to the advisory gate.
-                    // A stopped command still ran somewhere, so its provenance
-                    // survives: it picks the platform the stall is charged to.
                     Err(CheckExecutionFailure::Substrate(failure)) => {
                         let provenance = failure.provenance().cloned();
                         (
@@ -2681,8 +2221,6 @@ where
                     .unwrap_or_else(|| started.elapsed().as_millis() as i64);
                 let passed = exit_code == Some(0);
 
-                // Parse before classifying: positive assertion failures outrank any
-                // incidental infrastructure warning in the combined output.
                 let parsed = parse_check_output(&plan.command, &output);
                 let mut classification = if let Some(substrate) = substrate_failure.as_ref() {
                     Some(FailureClassification {
@@ -2750,17 +2288,7 @@ where
                         }
                     }
                 }
-                // Which counter an infrastructure failure here is charged to,
-                // and which row it writes. Classified from the failure itself
-                // rather than from the stored kind, which cannot tell a
-                // structural fleet gap from a cell race.
-                //
-                // The environment scopes were resolved when this wave was
-                // submitted. If the machine that produced this result has
-                // reattached since, it has been re-measured, and charging the
-                // identity we snapshotted would bound a machine state that no
-                // longer exists. Naming no executor narrows the failure to the
-                // head domain, which is the honest answer.
+                // WHY: An executor that reattached has a new measured identity; never charge the earlier environment.
                 let environment_still_current = provenance.as_ref().is_some_and(|meta| {
                     diagnostic_orch.is_none_or(|orch| {
                         orch.fleet
@@ -2783,9 +2311,6 @@ where
                 );
                 let target_results_json =
                     parsed.as_ref().and_then(|p| serde_json::to_string(p).ok());
-                // A substrate failure's `output` is already the message composed for
-                // the agent; framing authored text as "evidence" beneath a reason
-                // header would only wrap it in a second voice.
                 let mut output_tail = if substrate_failure.is_some() {
                     tail(&output, OUTPUT_TAIL_CHARS)
                 } else {
@@ -2858,9 +2383,6 @@ where
                 let delivered_by_request = publication
                     .as_ref()
                     .is_some_and(|publication| publication.is_delivered_by_durable_request());
-                // A corruption result is provisional. The publisher retains the
-                // original execution's guard across the one uncached retry, keeping
-                // every coalesced sibling blocked until the retry is recorded.
                 let (publication_role, publication_id) =
                     if let Some((guard, id)) = pending_publication.take() {
                         (Some(crate::fleet::PublicationRole::Publisher(guard)), id)
@@ -2958,18 +2480,11 @@ where
                     continue;
                 }
 
-                // Either a sibling already recorded this verdict and named the row it
-                // wrote, or this evaluation records it and names that row for every
-                // sibling. Both arms end holding the same answer to "what is this
-                // verdict's durable identity", which is what the caller reports.
                 let (recorded, published_here, mut not_recorded) = match publication_role {
                     Some(crate::fleet::PublicationRole::Published(recorded)) => {
                         (recorded, false, None)
                     }
                     role => {
-                        // A failure with no executor provenance may still have
-                        // had a machine: the one that claimed it. Its rows name
-                        // that machine, so a lost link is attributable.
                         let observed_on = ObservedOn::resolve(
                             provenance.as_ref(),
                             substrate_failure
@@ -3064,17 +2579,12 @@ where
                                         && recording.evaluated_commit == claim.commit_sha)
                                         .then_some(recording)
                                 });
-                            // The durable write finalizer supplies a proven final-wave coordinate
-                            // for its own row. Other subscribers still inherit the physical source.
                             let physical_plan = physical_plan.filter(|physical| {
                                 !(producer.consumer == CheckConsumer::Write
                                     && producer.request_id.is_some()
                                     && physical.producer.request_id == producer.request_id)
                             });
                             if let Some(physical) = physical_plan {
-                                // Coalesced subscribers may ask from different commits.
-                                // The immutable source describes the physical execution,
-                                // never whichever subscriber wins publication.
                                 observation.sealed_coordinate =
                                     crate::execution::cache::SealedCheckCoordinate::new(
                                         &physical.evaluated_commit,
@@ -3157,7 +2667,6 @@ where
                         };
                             let identity = crate::execution::cache::RecordedCheckObservation {
                                 id: observation.id.clone(),
-                                // Stamped by the insert; read back once it lands.
                                 number: 0,
                                 ran_at: observation.ran_at,
                                 environment_fingerprint: observation
@@ -3190,10 +2699,6 @@ where
                                 }
                                 Err(error) => Err(error),
                             };
-                            // Only a store that did not commit keeps the result
-                            // retained for the same write. A refusal is evidence:
-                            // the claim settles `lost` naming it, so its result
-                            // is released and every consumer sees no verdict.
                             match &attempt {
                                 Err(crate::execution::cache::ObservationWriteError::Transient(
                                     error,
@@ -3232,8 +2737,6 @@ where
                             Ok(identity) => {
                                 if let Some(orch) = diagnostic_orch {
                                     orch.invalidate_project_check_results(project_id);
-                                    // A queued request this verdict answers, or
-                                    // might, hears of it.
                                     super::requests::observation_recorded(
                                         orch,
                                         project_id,
@@ -3257,7 +2760,6 @@ where
                                 )
                             }
                         };
-                        // The legacy row is retained only for infrastructure retry/suppression diagnosis.
                         if failure_kind.is_some_and(CheckFailureKind::is_infrastructure) {
                             let _ = store_check_result(db.clone(), legacy_write);
                         }
@@ -3275,8 +2777,6 @@ where
                     });
                     loop {
                         let projected = async {
-                            // Cross-commit sharing creates an alias only when the
-                            // normal reuse contract admits this exact source.
                             if request_identity.is_some() && reusable_verdict_for_plan(
                                 db.clone(), project_id, commit.governing_revision, plan, input_hash, effective_env,
                             ).is_some_and(|reused| reused.source_observation_id == source.id) {
@@ -3349,12 +2849,6 @@ where
                             orch.fleet
                                 .record_check_claim_observation(request, &plan.name, &recorded.id)
                                 .await?;
-                            // Main cadence delivers only after reporting its lane.
-                            // Reloaded batches and durable write requests have
-                            // their own consumer delivery driver, including a
-                            // request's result that a write wave records again:
-                            // the wave owns no consumer of that lane, and a
-                            // delivery in its name is refused.
                             if !orch.fleet.is_check_adoption_reloaded(request)
                                 && producer.consumer != CheckConsumer::MainCadence
                                 && !(producer.consumer == CheckConsumer::Write
@@ -3404,9 +2898,6 @@ where
                         }
                     }
                 }
-                // A failure that shows the project needs a capability of its
-                // machines teaches placement to require it, so the lane re-arms
-                // somewhere that has it rather than back on this machine.
                 if let (true, Some(orch), Some(implied), Some(meta), Some(recorded)) = (
                     published_here,
                     diagnostic_orch,
@@ -3427,9 +2918,6 @@ where
                         .await;
                 }
 
-                // The bound may have just been reached by the store above. Claim the
-                // ONE escalation this triple is allowed and, if we won it, put the
-                // operator's half of the story where the rest of it already lives.
                 if published_here && failure_kind.is_some_and(CheckFailureKind::is_infrastructure) {
                     match claim_infra_escalation(
                         db.clone(),
@@ -3490,12 +2978,8 @@ where
         }
     };
 
-    // Phase 2: execute misses concurrently when the caller owns independent
-    // execution substrates, or sequentially when they share one mutable checkout.
     match mode {
         CheckExecMode::Isolated => {
-            // Poll every independently placed miss. Admission is owned either by the
-            // external substrate or by the shared host controller.
             let done: Vec<(usize, CheckOutcome)> =
                 futures_util::future::join_all(misses.iter().map(|&index| run_miss(index))).await;
             for (index, outcome) in done {
@@ -3518,11 +3002,6 @@ where
         .collect()
 }
 
-/// Whether a plan lacks a reusable verdict and therefore needs placement.
-///
-/// This is an advisory capacity filter. The execution engine repeats the same
-/// lookup while constructing outcomes, so a concurrent observation that lands
-/// after this read can still turn the candidate into a hit without executing.
 pub(super) fn effective_verdict_environment_hash(
     plan: &CheckPlan,
     effective_env: &[(String, String)],
@@ -3570,21 +3049,6 @@ pub(super) fn needs_execution(
     .is_none()
 }
 
-/// Turn a suppression's stored evidence into this evaluation's outcome, and
-/// re-stamp it onto the current tree so the tree-keyed `/checks` listing still
-/// shows the check instead of silently dropping it off the checklist.
-///
-/// The re-stamp is always written under the HEAD scope, whichever domain
-/// bounded the check. That is the presentation mechanism rather than the
-/// bounding one: each head gets its own row, at its own tree, holding its own
-/// counter at zero, so one head's diagnostic never renders as another head's
-/// result while a standing machine or fleet defect stays bounded underneath.
-///
-/// The re-stamp carries `cached: true`, which the cache layer reads as
-/// [`crate::execution::cache::InfraStreakOp::Hold`]: nothing executed, so no
-/// counter moves. The row's own `output_tail` is left as the faithful record of
-/// the last real infrastructure failure; the suppression is rendered FROM the
-/// counter by every surface, rather than overwritten into the evidence.
 pub(crate) fn record_suppressed_check(
     db: &Arc<LocalDb>,
     tree_hash: &str,
@@ -3618,8 +3082,6 @@ pub(crate) fn record_suppressed_check(
             executor_started_at_unix_ms: entry.executor_started_at_unix_ms,
             executor_finished_at_unix_ms: entry.executor_finished_at_unix_ms,
             toolchain_fingerprint: entry.toolchain_fingerprint.clone(),
-            // A re-stamp reports the row that already exists; the definition
-            // behind it is the one that failed, so it carries forward unchanged.
             defined_by_commit_sha: entry.defined_by_commit_sha.clone(),
             environment_fingerprint: infra_suppression_scope(job_id, commit_sha),
             verdict_platform: None,
@@ -3649,16 +3111,11 @@ pub(crate) fn record_suppressed_check(
         cached: false,
         duration_ms: 0,
         suppressed_after: Some(streak),
-        // Nothing ran, so there is no observation of this evaluation. The
-        // re-stamped legacy row is the last real failure's record, not this
-        // evaluation's verdict.
         recorded: None,
         not_recorded: None,
     }
 }
 
-/// Record a lane submission never offered to placement because no machine the
-/// fleet knows of could take it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_unplaceable_check(
     db: &Arc<LocalDb>,
@@ -3686,9 +3143,6 @@ pub(crate) fn record_unplaceable_check(
     )
 }
 
-/// Record a lane submission never offered to placement because the project's
-/// config does not load in this build. `refusal` is the project-wide refusal
-/// preparation would have given.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_unreadable_config_check(
     db: &Arc<LocalDb>,
@@ -3734,14 +3188,6 @@ fn configuration_error(reason: impl std::fmt::Display) -> String {
     format!("Configuration error: {reason}")
 }
 
-/// Record a lane submission that was never offered to placement, as a `kind`
-/// for which [`CheckFailureKind::attempted_nothing`] holds.
-///
-/// One row per head, written under the head scope so it renders on this commit
-/// alone and is replaced in place by every later wave on the same commit rather
-/// than accumulating. No observation is recorded, because nothing was evaluated,
-/// and no streak moves (see [`crate::execution::cache::CheckResultCacheWrite::infra_streak_op`]):
-/// the lane is not failing, it is waiting for its cause to clear.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_unattempted_check(
     db: &Arc<LocalDb>,
@@ -3812,14 +3258,6 @@ pub(super) fn record_unattempted_check(
     }
 }
 
-/// Account for a check Cairn cancelled before it produced a verdict.
-///
-/// Nothing is written. No observation, because nothing was evaluated; no cache
-/// row, because a cancellation says nothing about the tree or the machine, so it
-/// must not advance an infrastructure streak, claim an escalation, or replace
-/// the last real verdict on the board. Nothing here runs it again: a turn-end
-/// wave's lane runs at the next wave for its tree, and a requested check only
-/// when it is filed again.
 pub(super) fn record_cancelled_check(
     job_id: &str,
     check_name: &str,
@@ -3882,8 +3320,6 @@ pub(super) fn record_left_running_check(
     }
 }
 
-/// Whether this outcome holds no verdict at all — the check never ran, or Cairn
-/// ended it — so a summary must not mark it red.
 pub(super) fn holds_no_verdict(outcome: &CheckOutcome) -> bool {
     outcome.left_running.is_some()
         || outcome
@@ -3962,17 +3398,15 @@ pub enum ReviewTreeGateResult {
     Green,
     CheckFailed {
         name: String,
+        // WHY: Child landing reports a content failure here, but asks for a retry on infrastructure failure.
         detail: String,
     },
     InfrastructureFailure(String),
-    /// A gate could not run because its declared executor name is unknown.
     ConfigurationWarning {
         name: String,
+        // WHY: Child landing blocks on an unknown executor without treating it as a red verdict.
         warning: String,
     },
-    /// Cairn cancelled a gating check before it produced a verdict, naming
-    /// which check and why. Neither a red nor a substrate failure: the tree
-    /// was not judged, so the caller asks again rather than refusing it.
     Cancelled(String),
 }
 
@@ -4047,10 +3481,6 @@ pub async fn verify_review_tree(
     }
 }
 
-/// Run the combined-tree gate's checks (applicable `policy: gate` review
-/// checks on the runner's gating platform) against a prospective commit, keyed
-/// and sealed to that commit's whole tree. `Ok` with no outcomes means nothing
-/// applied; `Err` means planning failed before anything was submitted.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_prospective_tree_checks(
     orch: &Orchestrator,
@@ -4069,9 +3499,6 @@ pub(super) async fn run_prospective_tree_checks(
     if changed.is_empty() {
         return Ok(Vec::new());
     }
-    // The gate's definition comes from the PROSPECTIVE commit it is verifying,
-    // not from the project checkout: the combined tree is what merges, so the
-    // checks it must satisfy are the ones that tree declares.
     let sealed = match load_checks_contract_at_commit_detailed(
         &result_db,
         &orch.config_dir,
@@ -4107,11 +3534,7 @@ pub(super) async fn run_prospective_tree_checks(
             "a combined-tree gate must be defined by the tree it verifies"
         );
     }
-    // The gate evaluates the PROSPECTIVE tree, so its input closures are derived
-    // from that tree's manifests — the same entries it keys verdicts by.
     let gate_repository = PathBuf::from(repository);
-    // The prospective commit may be hidden (built and not installed); the pin
-    // indexes it anyway, and the caller's object lease keeps it readable.
     let gate_jj = immutable_read_jj(
         &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         &gate_repository,
@@ -4152,7 +3575,6 @@ pub(super) async fn run_prospective_tree_checks(
         commit_id,
         changed,
     );
-    // Read before keying: a base-subtracting lane's key names the set it ships.
     let base_findings = if plans
         .iter()
         .any(|plan| crate::execution::lint_baseline::subtracts_base_findings(&plan.name))
@@ -4246,8 +3668,7 @@ pub(super) async fn run_prospective_tree_checks(
     } else {
         None
     };
-    // Carry attribution and comparison content in the request itself. Coordinator-local
-    // temporary paths are unreadable when this pure-verdict check spills to a remote cell.
+    // WHY: Coordinator-local comparison paths cannot be read by a remote cell.
     let mut env = check_transport_env(attributed_changed, base_content);
     env.extend(
         base_findings
@@ -4292,17 +3713,10 @@ pub(super) async fn run_prospective_tree_checks(
                 .unwrap_or_default()
         })
         .collect();
-    // Checks park until admission. Capacity is a delay, including when worktree
-    // population legitimately pins a pure verdict to the colocated executor;
-    // requester liveness and cancellation remain the bounds.
     let project = project_id.to_string();
     let repository = repository.to_string();
     let commit = commit_id.to_string();
     let job = requesting_job_id.to_string();
-    // Resolved once, here, and handed to both the submission that reserves each
-    // item and the runner that stores what comes back. These are the checks that
-    // can name a machine the fleet may not have, so the fleet counter is the one
-    // that keeps `executor-windows-check` from re-arming on every commit.
     let infra_scopes = plan_infra_scopes(
         Some(orch),
         InfraScopeInputs {
@@ -4440,8 +3854,6 @@ pub(super) async fn run_prospective_tree_checks(
 }
 
 pub(super) fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTreeGateResult {
-    // A cancelled lane says nothing about the tree, so it must neither pass the
-    // gate nor hide a real red behind it: it answers only when nothing else did.
     let mut cancelled = None;
     for outcome in outcomes {
         if outcome.passed {
@@ -4484,8 +3896,6 @@ pub(super) fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTree
 }
 
 impl CheckContractSnapshot {
-    /// Whether the plan is the check's whole suite rather than a change's
-    /// related selection.
     #[cfg(test)]
     pub(crate) fn whole_suite_for_test(&self) -> bool {
         self.related.is_none()
@@ -4501,9 +3911,6 @@ impl CheckContractSnapshot {
         self.placement.clone()
     }
 
-    /// The verdict environment this lane's plan reuses a verdict under, and
-    /// the platforms it trusts a verdict from: what another run must have been
-    /// recorded under to stand as this lane's verdict.
     pub(crate) fn reuse_seal(&self) -> (String, Vec<String>) {
         (
             effective_verdict_environment_hash(&self.plan, &[]),
@@ -4511,7 +3918,6 @@ impl CheckContractSnapshot {
         )
     }
 
-    /// Deliberately unavailable capacity is not a failed main detector.
     pub(crate) fn cadence_deferred(&self, fleet: &crate::fleet::Fleet) -> bool {
         fleet.check_candidates_intentionally_held(
             self.placement.selector.as_ref(),

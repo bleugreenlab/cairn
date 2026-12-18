@@ -1,24 +1,10 @@
 use super::*;
 
-/// What the runner's stop had to do with how a lane ended: the one rule every
-/// reader of a stop-cut lane applies (a turn-end wave naming its cancelled
-/// lanes, a check request deciding whether it is settled or re-driven at the
-/// next boot). The main cadence states the same rule over its own verdicts in
-/// `checks_main::cancelled_by_restart`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum StopEnding {
-    /// The lane judged the tree, was answered from the record, or ended on a
-    /// cause of its own.
     #[default]
     NotTheStop,
-    /// The fleet cancelled the lane because this runner began shutting down.
     CancelledByStop,
-    /// The lane ended with no verdict and no recorded observation, in a shape
-    /// the stop also produces on the way out (a persistence task the shutdown
-    /// aborted, a result lost with its link). It is the stop's casualty when
-    /// it ended while the runner was stopping. A lane never offered to
-    /// placement, or held by the base-compile breaker, waits on its own cause
-    /// and is never this.
     UnjudgedIfStopping,
 }
 
@@ -46,12 +32,6 @@ impl StopEnding {
         }
     }
 
-    /// The part of the rule a lane's raw result already settles, before
-    /// anything is recorded from it: the fleet's cancellation for the stop.
-    /// Every other ending is the recorder's to judge, since whether it leaves
-    /// a row (a substrate failure records an infrastructure observation, which
-    /// is the tree's answer even during the stop) is only known once it has
-    /// recorded. Read [`Self::of`] on the recorded outcome for the rest.
     pub(crate) fn of_result<T>(result: &Result<T, CheckExecutionFailure>) -> Self {
         match result {
             Err(CheckExecutionFailure::Cancelled(crate::fleet::CancelCause::RunnerStopping)) => {
@@ -61,7 +41,6 @@ impl StopEnding {
         }
     }
 
-    /// Whether the stop ended the lane, given whether this runner is stopping.
     pub(crate) fn ended_by_stop(self, runner_stopping: bool) -> bool {
         match self {
             Self::NotTheStop => false,
@@ -72,8 +51,6 @@ impl StopEnding {
 }
 
 pub(super) fn substrate_failure_kind(failure: &SubstrateFailure) -> CheckFailureKind {
-    // A preempted check is re-armed like one that found no room: the machine
-    // was taken for a model, which says nothing against the infrastructure.
     if matches!(
         failure.shape(),
         SubstrateFailureShape::Capacity | SubstrateFailureShape::CommandPreempted
@@ -84,88 +61,25 @@ pub(super) fn substrate_failure_kind(failure: &SubstrateFailure) -> CheckFailure
     }
 }
 
-/// What Cairn's own machinery failed to do, in the only terms an agent can act
-/// on. Every arm answers one question — why is there no verdict? — without
-/// naming a slot, a cell, a scratch path, or an executor outcome variant. Those
-/// coordinates are real and they matter, but they address a substrate the agent
-/// has no standing inside: the operator log is where they belong.
-/// The no-start conditions an agent can meet, kept apart because they call for
-/// different responses. "It did not start" is not one condition: a machine that
-/// is momentarily full will take the same check in a minute, a fleet with no
-/// machine for its toolchain never will, and work whose own environment was torn
-/// down is not a fault at all. Collapsing them into one lead sentence forced
-/// every reader to the operator log to learn which had happened (CAIRN-3345).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Copy)]
 pub(crate) enum SubstrateFailureShape {
-    /// Cairn never got the check started, for a reason that is Cairn's own.
     Dispatch,
-    /// Execution capacity never became available before the deadline. The one
-    /// condition time alone relieves, and so the only one worth retrying.
     Capacity,
-    /// Contact with the machine that claimed the check was lost. Only said
-    /// when a machine claimed it: before a claim there was no contact to lose.
     MachineUnreachable,
-    /// The fleet had no reachable machine to hand the check to. What an
-    /// executor-unavailable refusal means before any machine claimed the work.
     NoReachableMachine,
-    /// The machine is being taken out of service and accepts no new work.
     Draining,
-    /// Nothing in the fleet matches what this check requires.
     NoMachine,
-    /// A working environment for the check could not be prepared.
     Preparation,
-    /// The working environment the check was given could not be made fit for
-    /// it, and was taken out of service for that. Distinct from `Preparation`
-    /// because the next attempt gets a different environment rather than the
-    /// same broken one.
     EnvironmentRetired,
-    /// The command ran, but Cairn could not obtain or record its result.
     Result,
-    /// The check was handed to a machine that then stopped accounting for it,
-    /// so whether any of it ran is not known. Distinct from `Result` and
-    /// `Dispatch` because neither "it ran" nor "it never started" can be
-    /// backed: the runner sees the machine's account only between polls.
     OutcomeUnknown,
-    /// Cairn's own storage for the check failed.
     Storage,
-    /// Cairn's runner lost track of the check's result between the execution
-    /// and the requester. Never a machine or a link: every path that ends a
-    /// wait is meant to answer it, so reaching this is a bug in Cairn.
     RunnerFault,
-    /// The check ran, then its process tree stopped making progress — no
-    /// output and no meaningful CPU for the cadence's silence bound — and its
-    /// executor stopped it. Distinct from `Result` because the outcome is
-    /// known (Cairn ended the command), and from a red because nothing about
-    /// the tree was decided: a wedged test says where to look, not whether
-    /// the change is good.
     CommandStalled,
-    /// The check was running on a machine an inference deployment is loading
-    /// onto, its measured memory was in the deployment's way once the drain's
-    /// bound passed, and Cairn stopped it to make room. A named non-verdict
-    /// beside `CommandStalled`: nothing about the tree was decided, and the
-    /// check is restartable, so it is presented again at once and placement
-    /// keeps it off the machine the deployment holds.
     CommandPreempted,
-    /// The kernel's out-of-memory killer killed part of the check's process
-    /// tree while it ran. Whatever exit the command chose afterwards is the
-    /// consequence of that, so this is the machine's capacity rather than a
-    /// verdict on the code (cairn/5135).
     CommandOomKilled,
-    /// The machine keeps its cells on a volume that is not mounted, so it took
-    /// no work that needs one. Like a drain, a fact about the fleet's shape
-    /// right now and not about this head or this machine's health.
     BuildVolumeAbsent,
-    /// The volume holding the check's cell went away while the check ran.
-    /// Whatever the command reported was read from a tree that vanished, so
-    /// it is not a verdict; the machine is the one to avoid until the volume
-    /// is back.
     BuildVolumeLost,
-    /// Placement found machines that match the check but could not read their
-    /// current load: a reading it decides on was stale or missing, so it
-    /// refused them. Kept apart from `NoMachine` because the two call for
-    /// opposite responses: a fleet with nothing that matches stays that way
-    /// until the fleet changes, while a blind machine is usually back within
-    /// minutes on its own.
     MeasurementBlind,
 }
 
@@ -219,13 +133,7 @@ impl SubstrateFailureShape {
         }
     }
 
-    /// The token this shape is stored under on a failing observation
-    /// (`check_result_observations.substrate_shape`), so a reader of the record
-    /// learns what the runner concluded without reading its prose.
-    ///
-    /// Spelled out per variant rather than derived from the variant's name: rows
-    /// already on disk keep their meaning through a rename, and a new shape
-    /// cannot compile until it is given a token here and in [`Self::from_stored`].
+    // WHY: Stored shape tokens survive Rust variant renames.
     pub(crate) fn stored(self) -> &'static str {
         match self {
             Self::Dispatch => "dispatch",
@@ -249,8 +157,6 @@ impl SubstrateFailureShape {
         }
     }
 
-    /// The shape a stored token names; `None` for a token this build does not
-    /// know, which only a newer build could have written.
     pub(crate) fn from_stored(token: &str) -> Option<Self> {
         Some(match token {
             "dispatch" => Self::Dispatch,
@@ -275,16 +181,6 @@ impl SubstrateFailureShape {
         })
     }
 
-    /// Whether presenting this work again could plausibly change the answer.
-    ///
-    /// Two conditions qualify, and both because something outside the check
-    /// changes between attempts. Capacity is relieved by time passing. A retired
-    /// environment is relieved by the retirement itself: the environment that
-    /// could not take the check is gone, so the next attempt is handed a
-    /// different one. A structural refusal (no matching machine, a toolchain
-    /// fault, a draining host), a cancellation, and anything that happened after
-    /// the command ran are all re-presented unchanged, so retrying them would
-    /// only spend the machine twice for the same answer.
     #[cfg(test)]
     pub(super) fn is_transient(self) -> bool {
         matches!(
@@ -294,23 +190,11 @@ impl SubstrateFailureShape {
     }
 }
 
-/// Fit `diagnostic` into `budget` chars while keeping both ends that carry
-/// meaning: the leading text that says which failure this is, and the final
-/// lines that say how it ended, with the gap between them named.
-///
-/// Never silent and never head-only. A reader who cannot see the end of a
-/// process log cannot tell a killed process from a clean transport exit, which
-/// is exactly the inversion a head-only bound produced twice against the same
-/// class of executor loss.
 pub(super) fn bounded_diagnostic(diagnostic: &str, budget: usize) -> String {
     let total = diagnostic.chars().count();
     if total <= budget {
         return diagnostic.to_string();
     }
-    // The marker states how much it dropped, so its own length depends on the
-    // split it belongs to. Reserving against the whole diagnostic bounds it
-    // from above — the omitted count can only be smaller than the total — so
-    // the composition below can never exceed the budget.
     let reserved = omission_marker(total).chars().count();
     let spendable = budget.saturating_sub(reserved);
     if spendable == 0 {
@@ -322,21 +206,10 @@ pub(super) fn bounded_diagnostic(diagnostic: &str, budget: usize) -> String {
     format!("{head}{}{end}", omission_marker(omitted))
 }
 
-/// The break a reader must not mistake for the whole log.
 pub(super) fn omission_marker(omitted: usize) -> String {
     format!("\n… {omitted} characters omitted …\n")
 }
 
-/// What a budget too small to state its own omission count still owes a reader:
-/// the mark that says this text is not whole, and whatever end fits behind it.
-///
-/// Never the bare tail. A fragment with nothing to mark it reads as a complete
-/// short diagnostic, which is the exact misreading the whole bound exists to
-/// prevent — at budget 1 a silent tail is one character indistinguishable from a
-/// one-character failure. No production caller has a budget this small, so this
-/// is written to keep the helper's promise true rather than true-where-called;
-/// a bound that is honest only at the sizes it currently sees is a bound that
-/// breaks the first time it is reused.
 pub(super) fn elided_to_the_bone(diagnostic: &str, budget: usize) -> String {
     if budget == 0 {
         return String::new();
@@ -344,10 +217,6 @@ pub(super) fn elided_to_the_bone(diagnostic: &str, budget: usize) -> String {
     format!("…{}", tail(diagnostic, budget - 1))
 }
 
-/// `text` cut to `budget` chars, marked whenever anything was dropped.
-///
-/// An attribution names the work that held the machine, so its beginning is the
-/// part that identifies it and the mark says the name is abbreviated.
 pub(super) fn bounded_attribution(text: &str, budget: usize) -> String {
     if text.chars().count() <= budget {
         return text.to_string();
@@ -356,17 +225,11 @@ pub(super) fn bounded_attribution(text: &str, budget: usize) -> String {
     format!("{kept}…")
 }
 
-/// The leading `budget` chars of `text`, cut back to a line boundary when that
-/// still spends most of the budget, so the head reads as whole lines rather
-/// than a severed one.
 pub(super) fn head_lines(text: &str, budget: usize) -> String {
     let head: String = text.chars().take(budget).collect();
     let Some(cut) = head.rfind('\n') else {
         return head;
     };
-    // Measured in characters, like every other quantity in this bound: a byte
-    // ratio would trim at a different point than the documented one as soon as
-    // the text is multibyte.
     let kept = head[..cut].chars().count();
     if kept * 2 >= head.chars().count() {
         head[..cut].to_string()
@@ -375,10 +238,6 @@ pub(super) fn head_lines(text: &str, budget: usize) -> String {
     }
 }
 
-/// The final `budget` chars of `text`, advanced past a severed opening line
-/// when that costs little, so the tail reads as whole lines. A last line longer
-/// than the budget keeps its severed form: cutting to the next boundary there
-/// would throw the decisive line away entirely.
 pub(super) fn tail_lines(text: &str, budget: usize) -> String {
     let end = tail(text, budget);
     let Some(cut) = end.find('\n') else {
@@ -393,12 +252,9 @@ pub(super) fn tail_lines(text: &str, budget: usize) -> String {
     }
 }
 
-/// What an executor's refusal to start a cell says about the check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NoStart {
-    /// A substrate condition, in the shape an agent is told.
     Substrate(SubstrateFailureShape),
-    /// Cairn itself ended the check, so nothing failed.
     Cancelled(crate::fleet::CancelCause),
 }
 
@@ -409,15 +265,6 @@ impl NoStart {
     }
 }
 
-/// The condition class behind an executor's refusal to start a cell.
-///
-/// Exhaustive over [`CellUnavailableReason`] on purpose: a new reason cannot be
-/// added upstream without landing here, which is what keeps a novel refusal from
-/// silently arriving at an agent as the generic "could not start this check".
-/// The sibling classifier in [`crate::fleet::placement`] answers a different
-/// question about the same input — whether the fleet should keep waiting — and
-/// the two are deliberately separate: what the fleet does next and what the
-/// agent is told are not the same decision.
 pub(super) fn no_start(reason: &cairn_common::executor_protocol::CellUnavailableReason) -> NoStart {
     use cairn_common::executor_protocol::{AdmissionRejectionReason, CellUnavailableReason};
     use NoStart::Substrate;
@@ -431,8 +278,6 @@ pub(super) fn no_start(reason: &cairn_common::executor_protocol::CellUnavailable
             AdmissionRejectionReason::QueueFull => Shape::Capacity,
             AdmissionRejectionReason::Draining => Shape::Draining,
             AdmissionRejectionReason::StorageCleanupFailed => Shape::Storage,
-            // A reservation larger than the machine's whole budget is not a
-            // wait: no amount of idling makes the host bigger.
             AdmissionRejectionReason::RequestTooLarge => Shape::NoMachine,
         }),
         CellUnavailableReason::ExecutorUnavailable => Substrate(Shape::MachineUnreachable),
@@ -446,77 +291,37 @@ pub(super) fn no_start(reason: &cairn_common::executor_protocol::CellUnavailable
                 Substrate(Shape::NoMachine)
             }
         }
-        // The pinned machine can never hold the work's measured memory: the
-        // pin, not the fleet, is what left no machine to run it on.
         CellUnavailableReason::HomeCannotPlace { .. } => Substrate(Shape::NoMachine),
-        // The runner withdrew the work because the runner itself was stopping.
-        // That is Cairn ending the check, not a machine lost or missing, and
-        // not a substrate failure either: charged to the substrate, a runner
-        // restart advanced every lane's infrastructure streak.
         CellUnavailableReason::RunnerStopping { .. } => {
             NoStart::Cancelled(crate::fleet::CancelCause::RunnerStopping)
         }
-        // What the machine said last cannot settle whether the check ran: the
-        // runner reads its account between polls, an item can start and end
-        // between two reads, and a completion record covers refusals too.
         CellUnavailableReason::ClaimedAttemptSilent { .. } => Substrate(Shape::OutcomeUnknown),
         CellUnavailableReason::Provisioning
         | CellUnavailableReason::Checkout
         | CellUnavailableReason::Preparation
         | CellUnavailableReason::HeldScratchInput { .. }
         | CellUnavailableReason::PreparationCommandNotFound { .. } => Substrate(Shape::Preparation),
-        // Nothing ran, and the environment the work was fenced to is gone:
-        // the same account as a slot retired before the work started.
         CellUnavailableReason::SlotUnhealthy | CellUnavailableReason::ResidencySuperseded => {
             Substrate(Shape::EnvironmentRetired)
         }
         CellUnavailableReason::BuildVolumeAbsent { .. } => Substrate(Shape::BuildVolumeAbsent),
         CellUnavailableReason::BuildVolumeLost { .. } => Substrate(Shape::BuildVolumeLost),
-        // The environment was ready and the command still could not be launched,
-        // which is Cairn's own machinery failing rather than the machine's state.
         CellUnavailableReason::Spawn
         | CellUnavailableReason::RunnerContext
         | CellUnavailableReason::ObjectInfrastructure(_) => Substrate(Shape::Dispatch),
     }
 }
 
-/// Which repair domain an infrastructure failure belongs to.
-///
-/// Decided here, at the source, rather than read back off the stored
-/// `failure_kind`: [`substrate_failure_kind`] collapses eleven substrate shapes
-/// into `Infrastructure`, and the distinction this needs is exactly the one it
-/// throws away.
-///
-/// Exhaustive over [`SubstrateFailureShape`] with no wildcard, the same
-/// discipline [`no_start_shape`] keeps for the same reason: a novel shape must
-/// be classified here rather than inheriting whichever answer happens to be
-/// nearest.
 pub(super) fn infra_repair_domain(
     substrate: Option<SubstrateFailureShape>,
     kind: Option<CheckFailureKind>,
 ) -> InfraRepairDomain {
     if let Some(shape) = substrate {
         return match shape {
-            // Structural placement gaps stay fleet-scoped: a commit cannot
-            // repair them. Capability changes and an eligible machine's
-            // declared repair move this scope.
-            // An unmounted build volume is the same kind of fact: the machine
-            // is fine and the head is fine, and the fleet's shape is what
-            // changes when the volume returns.
             SubstrateFailureShape::NoMachine
             | SubstrateFailureShape::Draining
             | SubstrateFailureShape::BuildVolumeAbsent => InfraRepairDomain::Fleet,
-            // Fleet too, but under an identity that names the blind machines
-            // (`Fleet::capability_identity`), so the counter it is charged to
-            // exists only while they stay blind and their recovery is the
-            // fleet change that lifts it. Retained for historical stored rows;
-            // new typed telemetry refusals are Capacity in the Head domain.
             SubstrateFailureShape::MeasurementBlind => InfraRepairDomain::Fleet,
-            // Cell races, lost links, capacity, storage, cancellation:
-            // conditions local to one attempt at one head, which must stay
-            // narrow and remain retryable elsewhere. `Preparation` stays here
-            // deliberately — a checkout that could not be prepared is frequently
-            // about THIS commit.
             SubstrateFailureShape::Dispatch
             | SubstrateFailureShape::Capacity
             | SubstrateFailureShape::MachineUnreachable
@@ -527,37 +332,18 @@ pub(super) fn infra_repair_domain(
             | SubstrateFailureShape::OutcomeUnknown
             | SubstrateFailureShape::Storage
             | SubstrateFailureShape::RunnerFault => InfraRepairDomain::Head,
-            // A machine taken for an inference load: nothing about the suite,
-            // the head or the machine's health, and the very next placement
-            // goes elsewhere. Narrow, like capacity.
             SubstrateFailureShape::CommandPreempted => InfraRepairDomain::Head,
-            // A stalled command is the suite's own: some test or step in it
-            // waited on something that never came. That is a defect in the
-            // command at this head, owned by whoever owns the suite, and no
-            // machine repair or fleet change touches it.
             SubstrateFailureShape::CommandStalled => InfraRepairDomain::HeadOnPlatform,
-            // The machine's capacity: a bigger or less loaded machine runs the
-            // same commit. Reaching the bound avoids this machine rather than
-            // refusing the check, and no commit is blamed.
             SubstrateFailureShape::CommandOomKilled => InfraRepairDomain::Environment,
-            // The machine lost the ground under the work: avoid it, keyed to
-            // its environment, and blame no commit.
             SubstrateFailureShape::BuildVolumeLost => InfraRepairDomain::Environment,
         };
     }
-    // No substrate failure means the command RAN and its own output named the
-    // cause. An evidence-matched host defect — sccache corruption, a missing
-    // toolchain, missing build outputs — is a fact about the machine that
-    // produced it, and no commit repairs it.
     if kind == Some(CheckFailureKind::Infrastructure) {
         return InfraRepairDomain::Environment;
     }
     InfraRepairDomain::Head
 }
 
-/// Whether a placement refusal can change without changing this check or the
-/// fleet's structural capabilities. Read the immutable refusal, never a later
-/// telemetry sample: a recovered machine cannot rewrite why an attempt died.
 pub(super) fn transient_placement_refusal(
     reason: &cairn_common::executor_protocol::PlacementRejectionReason,
 ) -> bool {
@@ -620,20 +406,6 @@ pub(super) fn transient_placement_refusal(
     }
 }
 
-/// What an elapsed acquisition deadline actually says happened.
-///
-/// A deadline is not a condition of its own: it is the moment a wait ended, and
-/// what the wait was ON is in the executor's evidence. `CapacityBusy` behind a
-/// queue is a machine doing its job; `ConnectedStalled`, a draining host, a disk
-/// below its floor, or no evidence at all are machines that were never going to
-/// get to this request. Telling an agent "could not obtain capacity" for the
-/// second group — and, worse, asking twice more before saying it — is the
-/// condition-class collapse this whole mapping exists to remove.
-///
-/// The wait/refuse split itself is NOT re-decided here: it is
-/// [`crate::fleet::placement`]'s, read through the same two predicates that
-/// module uses, so retry eligibility here and the fleet's own waiting decision
-/// cannot drift apart. This function only names which condition a refusal was.
 pub(super) fn deadline_shape(
     host_pressure: Option<&cairn_common::executor_protocol::HostPressureEvidence>,
     substrate: Option<&cairn_common::executor_protocol::ExecutorSubstrateEvidence>,
@@ -645,13 +417,10 @@ pub(super) fn deadline_shape(
     if working || relieving {
         return SubstrateFailureShape::Capacity;
     }
-    // The executor's own statement about itself outranks inferred pressure.
     if let Some(evidence) = substrate {
         return stalled_substrate_shape(evidence.state);
     }
     match host_pressure {
-        // Disk below its floor is the one hold nothing running will relieve: the
-        // bytes come back from an operator, not from the queue draining.
         Some(evidence)
             if evidence
                 .conditions
@@ -660,34 +429,19 @@ pub(super) fn deadline_shape(
         {
             SubstrateFailureShape::Storage
         }
-        // Silence. The machine said nothing about why the wait ended, which is
-        // the same reading placement takes: one that stopped answering.
         _ => SubstrateFailureShape::MachineUnreachable,
     }
 }
 
-/// The condition a substrate state describes when it is not one the fleet waits
-/// on. Exhaustive so a new executor state must be decided here rather than
-/// inheriting whichever answer happens to be nearest.
 pub(super) fn stalled_substrate_shape(
     state: cairn_common::executor_protocol::ExecutorSubstrateState,
 ) -> SubstrateFailureShape {
     use cairn_common::executor_protocol::ExecutorSubstrateState as State;
     match state {
-        // Refusing new work on purpose, usually on its way out.
         State::Draining => SubstrateFailureShape::Draining,
-        // Connected and no longer reporting: the machine stopped answering.
         State::ConnectedStalled => SubstrateFailureShape::MachineUnreachable,
-        // The machine answered explicitly; Cairn cannot start work until its
-        // incompatible local executor has been replaced.
         State::PermanentRefusal => SubstrateFailureShape::Dispatch,
-        // Another live process holds the local executor's generation, so this
-        // runner has no local machine until it exits. A lane retried later can
-        // land once it has.
         State::GenerationHeld => SubstrateFailureShape::MachineUnreachable,
-        // Running work already admitted, and every state the fleet counts as the
-        // machine working. Those were answered as capacity above; naming them
-        // keeps this match total.
         State::ExecutionRunning
         | State::SupervisorSpawning
         | State::SupervisorRespawning
@@ -701,84 +455,23 @@ pub(super) fn stalled_substrate_shape(
     }
 }
 
-/// The closing half of every agent-facing infrastructure message: what the
-/// failure means for the agent's own work. "Runs again" is a fact rather than a
-/// hope: an infrastructure verdict is never reusable from the result cache, so
-/// the next cadence re-executes the
-/// check (see [`crate::execution::cache::get_check_result`]).
 pub(super) const SUBSTRATE_FAILURE_CONSEQUENCE: &str = "This is a failure inside Cairn, not a result about your change: no verdict was recorded, and the check runs again the next time checks run.";
 
-/// The bound on the whole composed agent message, diagnostic and all.
-///
-/// The bound belongs to the composed message rather than to the diagnostic
-/// inside it. Bounding only the diagnostic leaves the total free to drift with
-/// whichever lead a shape happens to carry and with attribution text of no
-/// fixed length, so "the diagnostic is bounded" and "the record is bounded"
-/// quietly stop being the same claim: the ten leads differ by tens of
-/// characters, and an attributed capacity refusal has no structural limit at
-/// all. Deriving the diagnostic's share from what the prefix actually costs is
-/// what makes one bound hold for every shape.
-///
-/// The size is the one the stored records were already observed to hold, kept
-/// so this becomes a guarantee of the length the surfaces have lived with
-/// rather than a change to it.
 pub(super) const SUBSTRATE_AGENT_MESSAGE_CHARS: usize = 1_445;
 
-/// How much of an overflowing inline diagnostic is spent identifying it.
-///
-/// A diagnostic long enough to overflow always has a captured process log
-/// embedded in it, and the log's two ends answer different questions: the head
-/// says which failure this is, the end says how the process actually died.
-/// Spending the whole budget on the head twice turned a SIGKILLed remote
-/// process into an inexplicable clean carrier exit — the machine-parseable
-/// `CAIRN_REMOTE_PROCESS_EXIT=9` and the memory-pressure lines were present in
-/// the captured log and cut out of the record a reader acts on. So
-/// identification gets a small fixed share and the remainder goes to the end.
 pub(super) const INLINE_DIAGNOSTIC_HEAD_CHARS: usize = 240;
 
-/// How much of the message a capacity attribution may spend.
-///
-/// The attribution explains the row; the diagnostic is the evidence for it.
-/// Cairn composes the attribution from its own placement records, so it is a
-/// short phrase in practice — but nothing structurally bounds it, and a prefix
-/// free to grow without limit would squeeze the evidence out of the message
-/// whose purpose is to carry it. Bounding the attribution is what keeps a floor
-/// under the diagnostic.
 pub(super) const CAPACITY_ATTRIBUTION_CHARS: usize = 120;
 
-/// A check-infrastructure failure, composed into its two audiences at the seam
-/// where an executor outcome becomes a check verdict.
-///
-/// The agent-facing half is authored here, at the source, rather than scrubbed
-/// downstream: [`Self::agent_message`] is plain language an agent can act on.
-/// [`Self::diagnostic`] keeps the complete substrate detail for the operator log.
-/// The agent message carries a bounded copy too: a failure row must name its
-/// failing step without requiring a second log surface.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubstrateFailure {
     pub(super) shape: SubstrateFailureShape,
-    /// Placement has already exhausted its wait and answered the request.
-    /// Retryable on a new placement fact, not by restarting the same wait.
     pub(super) placement_refused: bool,
     pub(super) diagnostic: String,
     pub(super) build_service_implicated: bool,
-    /// What the batch was waiting ON, when Cairn's own placement records say.
-    /// Agent-facing on purpose: unlike a cell id or a queue position, the
-    /// identity of the work holding the machine is a fact about the world that
-    /// explains the row and predicts its recovery.
     pub(super) waited_on: Option<String>,
-    /// How long the request this failure answers was outstanding, when the
-    /// submission measured it. A batched check is handed its outcome only after
-    /// the whole batch settles, so the check's own timer reads zero however long
-    /// it actually waited or ran; this is the time it really spent.
     pub(super) elapsed_ms: Option<i64>,
-    /// The machine that had claimed the check when it failed, when one had.
     pub(super) placement: Option<Box<crate::fleet::CellPlacement>>,
-    /// The executor's account of the command this failure ended, when one ran:
-    /// a command the executor stopped still ran somewhere, on some platform.
-    /// Which platform decides which stall counter it is charged to, and the
-    /// machine is what a result names. Boxed: every check result carries this
-    /// failure type, and the metadata is larger than all its other fields.
     pub(super) provenance: Option<Box<cairn_common::executor_protocol::CellExecutionMeta>>,
 }
 
@@ -796,7 +489,6 @@ impl SubstrateFailure {
         }
     }
 
-    /// Record the machine that had claimed the check.
     pub(crate) fn on_machine(mut self, placement: crate::fleet::CellPlacement) -> Self {
         self.placement = Some(Box::new(placement));
         self
@@ -806,8 +498,6 @@ impl SubstrateFailure {
         self.placement.as_deref()
     }
 
-    /// The sentence that opens the agent's message: the shape's own, naming
-    /// the machine when the failure is a lost link to one.
     pub(super) fn lead(&self) -> std::borrow::Cow<'static, str> {
         match (&self.placement, self.shape) {
             (Some(placement), SubstrateFailureShape::MachineUnreachable) => format!(
@@ -819,7 +509,6 @@ impl SubstrateFailure {
         }
     }
 
-    /// Attach the executor's account of the command this failure ended.
     pub(crate) fn ran_as(
         mut self,
         provenance: cairn_common::executor_protocol::CellExecutionMeta,
@@ -832,7 +521,6 @@ impl SubstrateFailure {
         self.provenance.as_deref()
     }
 
-    /// Record how long the request behind this failure was outstanding.
     pub(crate) fn lasted(&mut self, elapsed: std::time::Duration) {
         self.elapsed_ms = Some(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX));
     }
@@ -841,7 +529,6 @@ impl SubstrateFailure {
         self.elapsed_ms
     }
 
-    /// Record what this failure spent its patience waiting on.
     pub(crate) fn name_the_wait(&mut self, waited_on: &str) {
         self.waited_on = Some(waited_on.to_string());
     }
@@ -850,10 +537,6 @@ impl SubstrateFailure {
         self.waited_on.as_deref()
     }
 
-    /// Mark this failure as one the shared build-cache service caused, so its
-    /// verdict may carry the service's advisory. Applicability is a property of
-    /// the failure, established where the failure is composed — never inferred
-    /// downstream from whether the daemon happens to be sick at the time.
     pub(crate) fn implicating_build_service(mut self) -> Self {
         self.build_service_implicated = true;
         self
@@ -863,7 +546,6 @@ impl SubstrateFailure {
         self.build_service_implicated
     }
 
-    /// The authored text an agent reads in place of the substrate diagnostic.
     pub(crate) fn agent_message(&self) -> String {
         let explanation = match &self.waited_on {
             Some(waited_on) => format!(
@@ -878,12 +560,10 @@ impl SubstrateFailure {
         format!("{prefix}{}", bounded_diagnostic(&self.diagnostic, budget))
     }
 
-    /// The unabridged substrate diagnostic retained for the operator log.
     pub(crate) fn diagnostic(&self) -> &str {
         &self.diagnostic
     }
 
-    /// The condition class this failure preserves.
     pub(crate) fn shape(&self) -> SubstrateFailureShape {
         self.shape
     }
@@ -891,35 +571,13 @@ impl SubstrateFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CheckExecutionFailure {
-    /// The runner stopped waiting, but the remote lane remains owned.
     LeftRunning(crate::fleet::LeftRunningAttempt),
-    /// The check's own process failed — output the agent owns and can act on.
     Process(String),
-    /// Cairn's machinery failed before, around, or after the check.
     Substrate(SubstrateFailure),
-    /// Submission declined to launch this command at all: the bounded retries of
-    /// some repair domain are spent. This is not a failure of anything — nothing
-    /// ran — and it must never be classified, stored, or counted as one. The
-    /// evidence the refusal was taken on travels with it, so every surface that
-    /// renders the refusal names the real diagnostic.
     Suppressed(Box<SuppressedCheck>),
-    /// Submission declined to offer this command to placement at all: no machine
-    /// the fleet knows of, attached or enrolled, could ever take it. Like a
-    /// suppression, nothing ran and no retry budget was spent; unlike one, no
-    /// failure preceded it. The sentence names what was asked for and what the
-    /// fleet has instead.
     NotPlaceable(String),
-    /// The requested executor name does not exist in this runner's fleet.
     UnknownExecutorName(String),
-    /// Submission declined to offer this command to placement because the
-    /// project's canonical execution policy does not load in this build, which
-    /// refuses every execution in the project. Nothing ran; the sentence names
-    /// the file and the parser's reason.
     ConfigUnreadable(String),
-    /// Cairn cancelled the check before it produced a verdict, for a stated
-    /// cause. Not an execution result: nothing about the tree, the machine, or
-    /// the substrate was learned, so like a suppression it is never stored or
-    /// counted, and it moves no infrastructure streak.
     Cancelled(crate::fleet::CancelCause),
 }
 
@@ -935,64 +593,26 @@ impl From<String> for CheckExecutionFailure {
     }
 }
 
-/// Terminal classification refining a failing check's binary `passed = false`
-/// verdict. Persisted timeout rows and mixed-version executor results remain
-/// readable even though current check batches cannot create duration timeouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckFailureKind {
-    /// Historical or mixed-version result killed at a timeout budget.
     TimedOut,
-    /// The process could not be spawned (e.g. its cwd vanished mid-run).
     SpawnError,
-    /// Died by signal mid-run without hitting the budget (crash / OOM kill).
     Killed,
-    /// Positive evidence identifies a host, toolchain, or shared-service failure.
     Infrastructure,
-    /// Positive evidence identifies a system dependency absent from the executor.
     Environment,
-    /// The producer failed without enough evidence to assign urgency or ownership.
     Unclassified,
-    /// A recognized test runner reports that the requested selection matched nothing.
     Selection,
-    /// A prerequisite step failed before the suite ran: `ensure-sidecar`, whose
-    /// sidecar build compiles crates the suite never compiles, and only on a
-    /// cell that lacks them. Still a red about the tree, but never the suite's
-    /// reusable verdict, since its key need not cover what the step compiled.
     Prerequisite,
-    /// Fleet admission could not obtain capacity before its knowledge-bounded wait expired.
     Capacity,
-    /// A recognized test runner exited abnormally without assertion failures.
     RunnerError,
-    /// No machine the fleet knows of, attached or enrolled, satisfies the
-    /// check's platform or toolchains, so it was never offered to placement.
-    /// Nothing ran: this is the absence of a verdict until such a machine
-    /// attaches, not a failure of anything.
     NotPlaceable,
-    /// The check pins a name this runner has not enrolled; nothing ran.
     UnknownExecutorName,
-    /// The project's `.cairn/config.yaml` does not load in this build, so
-    /// placement refuses every execution in the project and the check was
-    /// never offered to it. Like [`Self::NotPlaceable`], the absence of a
-    /// verdict until the file loads (fixed, or read by a newer build), not a
-    /// failure of the code or of any machine.
     ConfigUnreadable,
-    /// Cairn cancelled the check before it produced a verdict: its job was
-    /// stopped, a newer request replaced it, the runner was stopping. Neither
-    /// a verdict about the code nor a fact about the substrate, so it is never
-    /// stored and renders as unverified.
     Cancelled,
-    /// The review lane has no verdict because a recorded main compiler break applies.
     BaseCompileHeld,
 }
 
 impl CheckFailureKind {
-    /// Whether the failure says Cairn could not obtain a verdict, rather than
-    /// saying the evaluated change failed. `TimedOut` is intentionally included:
-    /// current batches do not impose command-duration timeouts, so persisted
-    /// timeout results come from historical or mixed-version fleet budget kills.
-    /// A change-owned hang reaches today's build-slot deadline as a substrate
-    /// failure instead. Keeping that ownership here makes suppression, merge
-    /// gating, publication, and turn-end signaling share one policy.
     pub(crate) fn is_infrastructure(self) -> bool {
         matches!(
             self,
@@ -1007,9 +627,6 @@ impl CheckFailureKind {
         )
     }
 
-    /// Whether the check was never offered to placement: it holds no verdict,
-    /// opens no infrastructure streak, has no run to time, and runs on the
-    /// first wave after its cause clears.
     pub(crate) fn attempted_nothing(self) -> bool {
         matches!(
             self,
@@ -1019,10 +636,6 @@ impl CheckFailureKind {
         )
     }
 
-    /// Whether a failure of this kind says something about the evaluated
-    /// change — whether it is a red. Distinct from [`Self::is_infrastructure`],
-    /// which asks whether the substrate is failing: a cancellation is neither,
-    /// so it must stay out of both the streak and the red.
     pub(crate) fn is_verdict_about_the_code(self) -> bool {
         !self.is_infrastructure()
             && !matches!(
@@ -1051,9 +664,6 @@ impl CheckFailureKind {
         }
     }
 
-    /// Parse a persisted `failure_kind` string back into the enum; `None` for a
-    /// pass, an ordinary failure, or a legacy `NULL`. (Not `FromStr`: the
-    /// absent/unknown case is an ordinary `None`, not a parse error.)
     pub(crate) fn from_stored(s: &str) -> Option<Self> {
         match s {
             "timed_out" => Some(CheckFailureKind::TimedOut),
@@ -1074,8 +684,6 @@ impl CheckFailureKind {
         }
     }
 
-    /// The human verdict fragment. Duration is used only when rendering a
-    /// historical or mixed-version timeout row.
     pub(crate) fn describe(self, duration_ms: i64) -> String {
         match self {
             CheckFailureKind::TimedOut => {
@@ -1112,8 +720,6 @@ impl CheckFailureKind {
     }
 }
 
-/// Format a timeout budget compactly: whole minutes at or above a minute, else
-/// seconds. `600_000` → `10m`, `1_800_000` → `30m`, `45_000` → `45s`.
 pub(super) fn format_timeout_budget(duration_ms: i64) -> String {
     if duration_ms >= 60_000 {
         format!("{}m", (duration_ms as f64 / 60_000.0).round() as i64)
@@ -1122,7 +728,6 @@ pub(super) fn format_timeout_budget(duration_ms: i64) -> String {
     }
 }
 
-/// Chars of combined check output retained in the cache row's `output_tail`.
 pub(crate) const OUTPUT_TAIL_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1130,30 +735,16 @@ pub(super) struct FailureClassification {
     pub(super) kind: CheckFailureKind,
     pub(super) reason: String,
     pub(super) evidence_line: Option<usize>,
-    /// Positive evidence that sccache failed while reading a cached compiler
-    /// artifact. This is deliberately separate from the broad infrastructure
-    /// bucket so only this reviewed failure shape can trigger an uncached rerun.
     pub(super) cache_corruption: bool,
-    /// A capability the failure shows the project's work needs of a machine,
-    /// which the runner records so placement requires it from now on.
     pub(super) implied_requirement: Option<ImpliedRequirement>,
 }
 
-/// What a classified failure says the project needs of the machines it runs
-/// on, beyond what it declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ImpliedRequirement {
     pub(super) capability: ProjectCapability,
-    /// The repository the failing fetch named, when it named one.
     pub(super) repository: Option<String>,
 }
 
-/// What a failure signature is computed over besides the kind and exit code:
-/// the cause (the substrate shape, or the classifier's reason) and the line the
-/// classification rests on (a substrate failure's first diagnostic line, which
-/// is its `Failing step`, or the classifier's evidence line). Report rows the
-/// classifier blanked are never the evidence line, so a test name cannot sign a
-/// failure.
 pub(super) fn failure_cause_and_evidence(
     substrate: Option<&SubstrateFailure>,
     classification: Option<&FailureClassification>,
@@ -1184,10 +775,6 @@ pub(super) fn failure_cause_and_evidence(
     )
 }
 
-/// Name the way a failing check DIED when the death is not an ordinary test
-/// failure, so a red verdict never sends an agent hunting for a test that never
-/// failed. `None` means "this is an ordinary failure": the parsed failures and
-/// the exit code already explain it.
 pub(super) fn classify_check_failure(
     command: &str,
     exit_code: Option<i32>,
@@ -1226,16 +813,7 @@ pub(super) fn classify_check_failure(
             implied_requirement: None,
         });
     }
-    // Named failure sites — failing assertions, or files that failed to collect
-    // — are an ordinary failure the detail path already renders.
-    //
-    // Not for rust-lint: its named sites can be compiler errors that sccache
-    // corruption produced, and the scans below must still see that output so
-    // the uncached retry fires. A lint result only adds names to a red; it never
-    // decides how the red is classified.
-    //
-    // So is the plan audit's own red on a clean run: a named finding, not a
-    // runner that failed outside any test.
+    // WHY: Rust lint counts compiler errors as named failures; cache corruption still needs the evidence scan.
     if parsed.is_some_and(|result| {
         result.parser != RUST_LINT_PARSER
             && (result.failed > 0
@@ -1245,17 +823,6 @@ pub(super) fn classify_check_failure(
         return None;
     }
 
-    // A runner's report rows name tests, and a test's name is free text: the
-    // suite that pins these very signatures names its cases after them, so a
-    // passing row of it would read as an sccache transport failure. Rows are
-    // blanked rather than dropped so evidence indices still address `output`.
-    // A row naming a FAILING test is the same positive evidence a parsed
-    // failure is, for a run whose structured result never reached Cairn.
-    //
-    // A structured-result line is data for the same reason, read or not: its
-    // test identities are free text, and its real outcomes reach this
-    // function through `parsed`, never through a phrase scan. One the parser
-    // refused (truncated, an unknown schema) is still the envelope.
     let mut names_a_failing_test = false;
     let lines: Vec<&str> = output
         .lines()
@@ -1276,15 +843,7 @@ pub(super) fn classify_check_failure(
     if names_a_failing_test && !parsed.is_some_and(|result| result.parser == RUST_LINT_PARSER) {
         return None;
     }
-    // The executor item body puts stderr after stdout under this header.
-    // Require an empty stdout and the entire stderr diagnostic: a quotation
-    // or workload that merely mentions the broker is not a launch refusal.
-    //
-    // Transitional. Since cairn/7966 an executor reports a refused root launch
-    // itself, as `CellUnavailableReason::Spawn` with a diagnostic opening
-    // `launch refused before the command ran:`, so the helper's exit never
-    // reaches this classifier. Remove this match once no fleet executor runs a
-    // build older than cairn/7966.
+    // WHY: Older executors return the root launch broker's stderr instead of a structured spawn refusal.
     if exit_code == Some(1)
         && output
             .trim()
@@ -1310,8 +869,6 @@ pub(super) fn classify_check_failure(
         line.to_ascii_lowercase()
             .contains("memory map must have a non-zero length")
     });
-    // A script's own marker is the exit code it left with and the line it
-    // wrote, which opens with the marker; the literal elsewhere is a quotation.
     let explicit_infrastructure = (exit_code == Some(75))
         .then(|| {
             lines
@@ -1319,9 +876,7 @@ pub(super) fn classify_check_failure(
                 .position(|line| line.starts_with("CAIRN_INFRASTRUCTURE_EXIT: "))
         })
         .flatten();
-    // The run computed a pass and the executor's result destination refused
-    // it (`HANDOFF_FAILED_EXIT_CODE` in scripts/lib/rust-process-outcome.ts).
-    // The code and the marker are both required, as for exit 75.
+    // WHY: The wrapper's handoff marker is authoritative only with its reserved exit code.
     let handoff_refused = (exit_code == Some(74))
         .then(|| {
             lines
@@ -1431,9 +986,6 @@ pub(super) fn classify_check_failure(
             implied_requirement: None,
         });
     }
-    // A git dependency the machine could not authenticate to fetch exits as a
-    // build failure, and cargo words it as a bad pin. The cause is the
-    // machine's missing credential, which the same tree fetches fine elsewhere.
     if let Some(failure) =
         cairn_common::git_credential::credential_failure_in(lines.iter().copied())
     {
@@ -1448,9 +1000,6 @@ pub(super) fn classify_check_failure(
             }),
         });
     }
-    // A compile the host ended exits as a build failure (cargo's 101), but the
-    // host's signal or storage error is the cause, not the tree. Storing it as
-    // infrastructure is what charges the death to the machine.
     if let Some(ended) = host_ended_compile(&lines.join("\n")) {
         return Some(FailureClassification {
             kind: CheckFailureKind::Infrastructure,
@@ -1482,11 +1031,7 @@ pub(super) fn classify_check_failure(
         });
     }
 
-    // A shell reports a process ended by a signal as 128 + the signal. The
-    // termination signals are sent from outside (an OOM killer, a supervisor,
-    // a shutdown) and stop the run before it can report, so the exit is the
-    // signal's and says nothing about the change. Crash signals (SIGSEGV,
-    // SIGABRT) stay ordinary failures: those are the process's own outcome.
+    // WHY: Shells encode signal deaths as 128 plus the signal; crash signals remain process-owned failures.
     if let Some(signal) = exit_code.and_then(termination_signal) {
         return Some(FailureClassification {
             kind: CheckFailureKind::Killed,
@@ -1502,18 +1047,11 @@ pub(super) fn classify_check_failure(
     }
 
     if let Some(result) = parsed.filter(|result| result.parser == "vitest") {
-        // Vitest exited nonzero having reported neither a failing test nor a
-        // failing suite. The dominant cause is an error that escaped a test file
-        // asynchronously: Vitest fails the run over it but attributes it to no
-        // test, and its JSON `success` stays true.
+        // WHY: Vitest leaves JSON success true when an escaped async error fails the run without failing a test.
         let unhandled = lines
             .iter()
             .position(|line| line.to_ascii_lowercase().contains("unhandled error"));
-        // The excerpt is a few lines either side of the evidence. Vitest's
-        // banner is followed by a summary and a blank line before each error's
-        // own heading, so an excerpt around the banner shows only whatever
-        // stderr line the run printed before it, which then reads as the error.
-        // Anchor on the first error's message line instead.
+        // WHY: Vitest puts a summary after the banner; anchor the excerpt on the error itself.
         let first_error = unhandled.and_then(|banner| {
             lines[banner + 1..]
                 .iter()
@@ -1547,9 +1085,6 @@ pub(super) fn classify_check_failure(
         });
     }
 
-    // A Vitest command that exited nonzero having emitted no report at all never
-    // reached a test: its config or its dependencies failed to load. Without this
-    // arm the verdict is a bare `exit 1` beside a tail of resolver noise.
     if parsed.is_none() && crate::execution::check_parsers::is_vitest_command(command) {
         return Some(FailureClassification {
             kind: CheckFailureKind::RunnerError,
@@ -1564,9 +1099,6 @@ pub(super) fn classify_check_failure(
     None
 }
 
-/// Whether `line` is the heading Vitest prints above one escaped error, as in
-/// `⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯`. The run-level `Unhandled Errors` banner
-/// shares the rule but not the wording, and callers search below it.
 fn is_vitest_error_heading(line: &str) -> bool {
     line.contains('\u{23af}')
         && [
@@ -1578,8 +1110,6 @@ fn is_vitest_error_heading(line: &str) -> bool {
         .any(|kind| line.contains(kind))
 }
 
-/// The rows a structured result carried that its parse refused, in words, or
-/// `None` when it refused none.
 pub(super) fn ingestion_gap(
     ingestion: &crate::execution::check_evidence::Ingestion,
 ) -> Option<String> {
@@ -1604,8 +1134,6 @@ pub(super) fn ingestion_gap(
     (!gaps.is_empty()).then(|| gaps.join("; "))
 }
 
-/// Why a credential-less dependency fetch is not a verdict on the tree, in
-/// words that point the reader at the machine rather than at the pin.
 pub(super) fn credential_fetch_reason(
     failure: &cairn_common::git_credential::CredentialFailure,
     output: &str,
@@ -1636,15 +1164,10 @@ pub(super) fn credential_fetch_reason(
     )
 }
 
-/// The termination signal a shell exit status of 128 + N reports, for the
-/// signals something outside the process sends to stop it.
 pub(super) fn termination_signal(exit_code: i32) -> Option<&'static str> {
     exit_code.checked_sub(128).and_then(terminating_signal)
 }
 
-/// The name of a signal that is sent from outside a process to end it (an OOM
-/// killer, a supervisor, a shutdown), by number. Crash signals (SIGSEGV,
-/// SIGABRT) have none: those are the process's own outcome.
 pub(super) fn terminating_signal(signal: i32) -> Option<&'static str> {
     match signal {
         1 => Some("SIGHUP"),
@@ -1655,39 +1178,21 @@ pub(super) fn terminating_signal(signal: i32) -> Option<&'static str> {
     }
 }
 
-/// A compile the tree did not fail: cargo reports a crate that could not
-/// compile, the same output says the host ended it, and no compiler error
-/// about the code appears anywhere. The host ends a compile by signalling its
-/// process from outside (a stall stop, a pressure reclaim, a cell operation),
-/// by failing its storage (a full disk, an I/O error), or by refusing the
-/// compiler's write of its own build output (a sandbox or grant that does not
-/// cover the target directory). Each is the execution side of the seam, and
-/// there is no rustc signature to match against a build break.
-///
-/// One predicate serves both halves: the store's classifier reads it over the
-/// run's whole output to store the row as `infrastructure`, and the main
-/// cadence reads it over a stored row's tail to report the row as a death.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HostEndedCompile {
     pub(crate) by: HostEnding,
     pub(crate) krate: Option<String>,
-    /// Index, among the output's lines, of the line that names the ending.
     pub(crate) evidence_line: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HostEnding {
-    /// A compiler process ended by this terminating signal.
     Signal(&'static str),
-    /// The operating system's storage error, as the OS words it.
     Storage(&'static str),
-    /// The operating system refused rustc's write of its own build output
-    /// (dep-info, object, metadata), as the OS words the refusal.
     WriteDenied(&'static str),
 }
 
 impl HostEndedCompile {
-    /// What ended the compile, and which crate it was compiling.
     pub(super) fn describe(&self) -> String {
         let krate = self
             .krate
@@ -1699,10 +1204,7 @@ impl HostEndedCompile {
                 format!("a compiler process was killed by {signal}{krate}")
             }
             HostEnding::Storage(error) => format!("the host's storage failed ({error}){krate}"),
-            // No crate: cargo fails every crate the refusal reaches, in
-            // scheduling order, and the lane breaker signs the reason, so a
-            // named crate would make one standing refusal sign differently on
-            // each run. The evidence line names the refused path.
+            // WHY: Cargo schedules affected crates in varying order; naming one would destabilize the breaker's signature.
             HostEnding::WriteDenied(error) => format!(
                 "the operating system refused the compiler's write of its build output \
                  ({error}), a refusal that recurs on this machine until its write access to \
@@ -1712,22 +1214,15 @@ impl HostEndedCompile {
     }
 }
 
-/// A rustc error fingerprint, independent of the build cell and of duplicate
-/// lib/test diagnostics. Paths are resolved by the caller against the sealed
-/// workspace, not against the orchestrator's current checkout.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompilerDiagnostic {
     pub(crate) code: String,
     pub(crate) message: String,
     pub(crate) sites: Vec<(String, u32, u32)>,
-    /// The diagnostic's inline labels distinguish errors with the same rustc
-    /// code and generic message at the same source span.
     #[serde(default)]
     pub(crate) labels: std::collections::BTreeSet<String>,
 }
 
-/// One source site of a compile error, as its runner named it: a
-/// worktree-relative path or `<external>/…` (`scripts/lib/adapters/clippy.ts`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RustcSpan {
     pub(crate) file: String,
@@ -1736,10 +1231,6 @@ pub(crate) struct RustcSpan {
     pub(crate) label: Option<String>,
 }
 
-/// A compile error from rustc's JSON, with every site it names: the primary
-/// span, and the secondary spans of the error and of its child notes, where a
-/// broken definition (`function defined here`) lives. It describes a break; the
-/// [`CompileFingerprint`] read from the text is what identifies one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RustcDiagnostic {
     pub(crate) code: Option<String>,
@@ -1757,9 +1248,6 @@ pub(crate) struct CompileFingerprint {
     pub(crate) diagnostics: std::collections::BTreeSet<CompilerDiagnostic>,
 }
 
-/// The target kind a Cargo `could not compile` footer names. A lane proves it
-/// builds a crate's library, its library test, or every target, so the kind
-/// decides which lanes a recorded break reaches.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -1785,12 +1273,9 @@ impl CompileTarget {
     }
 }
 
-/// Each failing crate and the target kinds Cargo reported it could not compile.
 pub(crate) type CompileTargets =
     std::collections::BTreeMap<String, std::collections::BTreeSet<CompileTarget>>;
 
-/// A complete compiler failure: its signature, which identifies the break
-/// whichever targets reported it, and the targets that reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompileFailure {
     pub(crate) fingerprint: CompileFingerprint,
@@ -1813,23 +1298,15 @@ pub(crate) const MAIN_COMPILE_LANES: &[&str] = &[
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum StoredCompileEvidence {
     Failed {
-        /// The strict text signature. `None` when only rustc's structured
-        /// diagnostics were readable, e.g. a cascade larger than the text
-        /// shows; such a record is never a hold witness or a recovery pair.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<CompileFingerprint>,
         command: String,
         #[serde(default)]
         cargo_packages: std::collections::BTreeSet<(String, String)>,
-        /// Read through [`StoredCompileEvidence::failure`]: empty in a row
-        /// recorded when the recorder accepted only library failures.
         #[serde(default)]
         targets: CompileTargets,
-        /// rustc's structured errors from the run's result, when it wrote them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<RustcDiagnostic>,
-        /// Trailing diagnostics left out to keep the record within
-        /// [`MAX_COMPILE_EVIDENCE_BYTES`].
         #[serde(default, skip_serializing_if = "is_zero")]
         diagnostics_omitted: usize,
     },
@@ -1844,13 +1321,9 @@ fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
-/// The largest `compile_diagnostic_json` a row stores.
 const MAX_COMPILE_EVIDENCE_BYTES: usize = 64 * 1024;
 
 impl StoredCompileEvidence {
-    /// Whether the record carries what the hold scheduler reads: a pass, or a
-    /// failure with its text signature. A failure with only structured
-    /// diagnostics reads as no record at all.
     pub(crate) fn has_signature(&self) -> bool {
         !matches!(
             self,
@@ -1861,10 +1334,6 @@ impl StoredCompileEvidence {
         )
     }
 
-    /// The recorded failure with each crate's target kinds. A row without
-    /// kinds was recorded when only `(lib)` failures were accepted, so every
-    /// crate it names failed as a library. A failure without a signature has
-    /// none to give.
     pub(crate) fn failure(&self) -> Option<CompileFailure> {
         let Self::Failed {
             fingerprint: Some(fingerprint),
@@ -1922,17 +1391,12 @@ pub(crate) fn main_compile_evidence(
         }
         0 => return None,
         _ => {
-            // A failing test is not a compile break. A lint result counts each
-            // compiler error among its failures, so its tally refuses nothing.
             if parsed.is_some_and(|result| result.is_test_runner() && result.failed > 0) {
                 return None;
             }
             let diagnostics = parsed
                 .map(|result| result.compile_diagnostics.clone())
                 .unwrap_or_default();
-            // The signature comes from the text alone. The structured list
-            // rides beside it, or stands alone when the text could not prove a
-            // complete failure (more errors than the lane's report shows).
             let (fingerprint, targets) = match compile_failure(output, |path| {
                 (path.len() <= 4096).then(|| path.to_string())
             }) {
@@ -1956,11 +1420,6 @@ pub(crate) fn main_compile_evidence(
     bounded_compile_evidence(evidence)
 }
 
-/// The record's JSON within [`MAX_COMPILE_EVIDENCE_BYTES`]. Structured
-/// diagnostics are shed from the end, and counted, before the signature is
-/// given up. With every one shed the count goes too, so a signature that fit
-/// before any list existed still fits; a record left with neither a
-/// signature nor a diagnostic is none.
 fn bounded_compile_evidence(mut evidence: StoredCompileEvidence) -> Option<String> {
     loop {
         let json = serde_json::to_string(&evidence).ok()?;
@@ -1989,7 +1448,6 @@ fn bounded_compile_evidence(mut evidence: StoredCompileEvidence) -> Option<Strin
     }
 }
 
-/// Cargo progress ties a package name to its measured manifest directory.
 pub(crate) fn reported_cargo_packages(
     output: &str,
 ) -> std::collections::BTreeSet<(String, String)> {
@@ -2009,8 +1467,6 @@ pub(crate) fn reported_cargo_packages(
         .collect()
 }
 
-/// A runner's report that the command it wrapped exited nonzero: the test
-/// runner quotes with backticks, bun with double quotes.
 fn compiler_wrapper_exit(line: &str) -> bool {
     ["error: script ", "error: command "]
         .iter()
@@ -2047,8 +1503,6 @@ pub(crate) fn rust_error_code(code: &str) -> bool {
         .is_some_and(|digits| digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Cargo's structured stream must include its unsuccessful build terminator.
-/// A lone diagnostic JSON object in a partial capture does not attest a run.
 pub(crate) fn cargo_json_compile_errors(output: &str) -> Option<Vec<CompileErrorRecord>> {
     #[derive(serde::Deserialize)]
     struct Span {
@@ -2167,10 +1621,6 @@ fn rustc_error_header(line: &str) -> Option<(&str, &str)> {
     (rust_error_code(code) && !message.is_empty()).then_some((code, message))
 }
 
-/// Extract a fingerprint only from complete compiler evidence. Ingestion must
-/// establish completeness independently of whether a retained tail happens to
-/// contain a well-formed error. An unknown error mixed in with known rustc
-/// diagnostics means we cannot attribute the entire failure.
 pub(crate) fn compile_failure(
     output: &str,
     resolve: impl Fn(&str) -> Option<String>,
@@ -2262,7 +1712,6 @@ fn parse_compile_failure(
             {
                 return None;
             }
-            // Cargo appends the crate's warning tally to the same footer.
             let count = match count.split_once("; ") {
                 Some((errors, warnings)) => {
                     let (tally, noun) = warnings.split_once(' ')?;
@@ -2312,9 +1761,6 @@ fn parse_compile_failure(
         }
     }
     finish(&mut diagnostics, &mut current, &mut primary_site)?;
-    // Which lanes a break reaches depends on its target kinds, which ride
-    // beside the fingerprint: one error reported by the library and by its
-    // test target is the same break.
     (seen == reported && !targets.is_empty() && !diagnostics.is_empty()).then(|| CompileFailure {
         fingerprint: CompileFingerprint {
             crates: targets.keys().cloned().collect(),
@@ -2328,9 +1774,6 @@ pub(crate) fn host_ended_compile(output: &str) -> Option<HostEndedCompile> {
     let mut by = None;
     let mut krate = None;
     let mut compiling = false;
-    // Whether the lines being read belong to an uncoded `error:` diagnostic,
-    // which is about the code only when it points at a source location.
-    // Warnings carry locations too, and say nothing about the verdict.
     let mut in_error = false;
     for (index, line) in output.lines().map(str::trim_start).enumerate() {
         if rustc_error_header(line).is_some() || (in_error && line.starts_with("--> ")) {
@@ -2363,9 +1806,7 @@ pub(crate) fn host_ended_compile(output: &str) -> Option<HostEndedCompile> {
     })
 }
 
-/// The storage error an output line reports, in the operating system's words
-/// (Linux and macOS, then Windows). Matched by text: the same `os error` number
-/// means different things on different platforms.
+// WHY: OS error numbers differ by platform; match the diagnostic text.
 pub(super) fn storage_error(line: &str) -> Option<&'static str> {
     let line = line.to_ascii_lowercase();
     [
@@ -2380,12 +1821,6 @@ pub(super) fn storage_error(line: &str) -> Option<&'static str> {
     .find_map(|(needle, words)| line.contains(needle).then_some(words))
 }
 
-/// The operating system's refusal of a write rustc makes to its own build
-/// output, as the OS words it. Only rustc's output-write diagnostics count,
-/// each opening its own `error:` line: dep-info (`error writing dependencies
-/// to`), codegen output (`could not write output to`), and metadata (`failed
-/// to write`). A permission error a program or test prints, or a line that
-/// merely contains a target path and `os error 1`, is not one.
 pub(super) fn output_write_denial(line: &str) -> Option<&'static str> {
     let line = line.to_ascii_lowercase();
     let diagnostic = line.strip_prefix("error: ")?;
@@ -2410,28 +1845,12 @@ pub(super) fn backticked(text: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-/// The terminating signal a cargo process line reports, as in
-/// ``process didn't exit successfully: `rustc …` (signal: 15, SIGTERM: termination signal)``.
-/// The line is often cut at its head in a stored tail, so only its end is read.
 pub(super) fn process_signal(line: &str) -> Option<&'static str> {
     let (_, after) = line.rsplit_once("(signal: ")?;
     let number = after.split(|c: char| !c.is_ascii_digit()).next()?;
     terminating_signal(number.parse().ok()?)
 }
 
-/// Compose the `output_tail` a check row stores, within [`OUTPUT_TAIL_CHARS`]:
-/// the classification and its evidence (when the death was classified), then
-/// the check's own `report` (when its result file carried one), then as much of
-/// the output's tail as still fits. The tail is [`stream_tail`]: stdout and
-/// stderr are bounded separately, so a failure block on one stream survives
-/// any amount of chatter on the other, and within each stream a build error
-/// printed above a long run of warnings survives the cut.
-///
-/// The report leads anyway, because a report is the check's own verdict and
-/// should not compete with chatter on its own stream for the window.
-///
-/// The tail never carries the result-file line: it was parsed already, and on
-/// a run with little stderr it would fill the window with JSON.
 pub(super) fn classified_output_excerpt(
     output: &str,
     classification: Option<&FailureClassification>,
@@ -2446,7 +1865,6 @@ pub(super) fn classified_output_excerpt(
     }
     let mut prefix = String::new();
     if let Some(classification) = classification {
-        // Evidence indices were computed over the original output.
         let lines: Vec<&str> = output.lines().collect();
         let context = classification.evidence_line.map(|index| {
             let start = index.saturating_sub(2);
@@ -2471,7 +1889,6 @@ pub(super) fn classified_output_excerpt(
     prefix.chars().take(OUTPUT_TAIL_CHARS).collect()
 }
 
-/// `output` without the executor's `CAIRN_CHECK_RESULT_JSON=` line(s).
 pub(super) fn without_result_artifact_lines(output: &str) -> std::borrow::Cow<'_, str> {
     if !output.contains(RESULT_ARTIFACT_JSON_MARKER) {
         return std::borrow::Cow::Borrowed(output);
@@ -2485,35 +1902,8 @@ pub(super) fn without_result_artifact_lines(output: &str) -> std::borrow::Cow<'_
     )
 }
 
-/// Append the shared build-cache service's advisory to a verdict — but only for
-/// a failure the service can plausibly explain.
-///
-/// Two failure classes qualify. A check whose OWN output looked like an abnormal
-/// build reaches [`CheckFailureKind::Infrastructure`] through
-/// [`classify_check_failure`]'s evidence arms, which is exactly the shape a sick
-/// cache daemon produces; it carries no [`SubstrateFailure`], so `substrate` is
-/// `None`. And a dispatch refusal the service itself caused is marked
-/// [`SubstrateFailure::implicating_build_service`] where it is composed.
-///
-/// Every other substrate failure — a cell's storage cleanup, a capacity
-/// deadline, a cancellation, a lost result — is unrelated to the cache, and
-/// attaching "this commonly causes failures of this kind" to one would assert a
-/// cause that is not one, however sick the daemon happens to be at that moment.
-/// The snapshot itself is operator vocabulary and rides the log record
-/// regardless.
-/// What the log says when an infrastructure failure carried no substrate
-/// evidence at all — itself the finding, rather than a silently absent key.
 pub(super) const NO_SUBSTRATE_DIAGNOSTIC: &str = "no substrate diagnostic recorded";
 
-/// The operator-facing line for a check that failed on infrastructure.
-///
-/// The cause leads and the environment follows, because the reader's first
-/// question is always "what broke" and only their second is "what else was
-/// true at the time". Sorted into the environment object, the diagnostic
-/// trailed kilobytes of build-service fingerprint and process table — present,
-/// unreadable, and so unread: a `bun: command not found` that would have been
-/// diagnosed at a glance instead went unnoticed across an evening of failed
-/// review checks.
 pub(super) fn infrastructure_failure_log_line(
     check: &str,
     substrate_diagnostic: Option<&str>,
@@ -2536,8 +1926,6 @@ pub(super) fn with_build_service_advisory(
     let Some(advisory) = build_service.and_then(|snapshot| snapshot.agent_advisory()) else {
         return output_tail;
     };
-    // The remainder resumes where the head stopped, so a short verdict is not
-    // printed twice around the advisory.
     let head: String = output_tail.chars().take(1_500).collect();
     let remainder: String = output_tail.chars().skip(1_500).collect();
     let reserved = head.chars().count() + advisory.chars().count() + 4;
@@ -2549,9 +1937,6 @@ pub(super) fn with_build_service_advisory(
     }
 }
 
-/// The operator-facing diagnostic for a build-service failure that must stop
-/// check dispatch, or `None`. The agent-facing half of the same failure is
-/// composed by [`SubstrateFailure`] at the call site.
 pub(super) fn active_build_service_failure(
     snapshot: &crate::orchestrator::build_services::BuildServiceDiagnosticSnapshot,
 ) -> Option<String> {
@@ -2604,14 +1989,6 @@ pub(super) fn append_tracked_modification_evidence(
     }
 }
 
-/// What a check the executor stopped is recorded as: never a red and never a
-/// reusable verdict. A stall names the request's own last output and how long
-/// it was quiet, so the reader looks at this command rather than at whatever
-/// the machine was doing when it was read; a cancellation is a withdrawal.
-///
-/// The executor's account of the command travels with the failure: the stall
-/// is charged to the counter of the platform it happened on, and the result
-/// names the machine.
 pub(super) fn stopped_command_failure(
     stop: &cairn_common::executor_protocol::CommandStop,
     output: &str,
@@ -2628,12 +2005,6 @@ pub(super) fn stopped_command_failure(
                 stop.describe()
             ),
         ),
-        // Cairn ended the command itself: a cancellation, not a substrate
-        // failure, so nothing is charged to the platform it ran on. A
-        // preemption for an inference load is the one cancellation that is
-        // presented again, and it names the machine it was taken from.
-        // A stopping executor ends a check the way a cancellation does: the
-        // check has no verdict, and the boot re-drive runs it again.
         cairn_common::executor_protocol::CommandStop::Cancelled
         | cairn_common::executor_protocol::CommandStop::ExecutorStopping { .. } => {
             match cancelled_check(cancel_cause(account)) {
@@ -2657,9 +2028,6 @@ pub(super) fn capitalized(text: &str) -> String {
     }
 }
 
-/// The cause Cairn recorded for a cancellation the executor reported. The
-/// executor's outcome carries none, and one that went unrecorded is still a
-/// cancellation rather than a failure.
 pub(super) fn cancel_cause(account: &crate::fleet::CellAccount) -> crate::fleet::CancelCause {
     account
         .cancel_cause
@@ -2667,10 +2035,6 @@ pub(super) fn cancel_cause(account: &crate::fleet::CellAccount) -> crate::fleet:
         .unwrap_or(crate::fleet::CancelCause::Unrecorded)
 }
 
-/// A cancellation the runner recorded, as a check's result. Preempted for an
-/// inference load is `CommandPreempted`, naming the model and the measured
-/// memory it needed, which the capacity loop presents again at once; every
-/// other cause is the cancellation it is, and is never stored.
 pub(super) fn cancelled_check(cause: crate::fleet::CancelCause) -> CheckExecutionFailure {
     match cause {
         crate::fleet::CancelCause::Preempted(preemption) => {
@@ -2683,7 +2047,6 @@ pub(super) fn cancelled_check(cause: crate::fleet::CancelCause) -> CheckExecutio
     }
 }
 
-/// What a coalesced wait delivered, as a check result.
 pub(super) fn check_result_from_delivery(
     delivery: crate::fleet::CoalescedDelivery,
 ) -> Result<CheckExecResult, CheckExecutionFailure> {
@@ -2811,10 +2174,6 @@ pub(super) fn outcome_result(
                     now.saturating_sub(started)
                 ));
             }
-            // The shape is what the evidence says the wait was on, read the way
-            // every other deadline is: a working machine is capacity, a
-            // stalled or draining one is not, and calling the second
-            // "capacity unavailable" sends the reader to placement.
             let shape = deadline_shape(host_pressure.as_ref(), Some(&substrate));
             if let Some(pressure) = host_pressure {
                 facts.push(format!("hostPressure={pressure:?}"));
@@ -2827,18 +2186,12 @@ pub(super) fn outcome_result(
         CellOutcome::Unavailable { reason, diagnostic } => match no_start(&reason) {
             NoStart::Cancelled(cause) => Err(CheckExecutionFailure::Cancelled(cause)),
             NoStart::Substrate(shape) => {
-                // "Lost contact" needs a machine that had the work. Before any
-                // claim there was no contact to lose: the fleet had nowhere
-                // to send it.
                 let shape = match (shape, &account.placement) {
                     (SubstrateFailureShape::MachineUnreachable, None) => {
                         SubstrateFailureShape::NoReachableMachine
                     }
                     (shape, _) => shape,
                 };
-                // A silent claim's diagnostic already names the machine, the
-                // silence, and what the machine said last; a `Debug` rendering
-                // of the reason would only repeat it less readably.
                 let diagnostic = if let cairn_common::executor_protocol::CellUnavailableReason::NoMatchingExecutor { rejected } = &reason {
                     let transient = rejected.iter()
                         .filter(|machine| transient_placement_refusal(&machine.reason))
@@ -2982,10 +2335,6 @@ note: function defined here
         ));
     }
 
-    /// rustc's real output for one cascade across a three-crate workspace
-    /// (`fixtures/rustc_cascade.cargo.jsonl` names the toolchain): what a
-    /// rust-tests run stores once it relays the rendered diagnostics, the
-    /// human `cargo check` text, and the structured list the runner extracts.
     const NEXTEST_CASCADE: &str = include_str!("../fixtures/rustc_cascade.nextest.txt");
     const HUMAN_CASCADE: &str = include_str!("../fixtures/rustc_cascade.human.txt");
     const CASCADE_DIAGNOSTICS: &str = include_str!("../fixtures/rustc_cascade.diagnostics.json");
@@ -3036,7 +2385,6 @@ note: function defined here
             panic!("a failed record");
         };
         assert_eq!(kept, &diagnostics);
-        // E0061's definition, in the crate the change broke, is a child note.
         assert!(kept[0].secondary.contains(&RustcSpan {
             file: "src-tauri/os/cairn-domain/src/lib.rs".into(),
             line: 2,
@@ -3128,8 +2476,6 @@ note: function defined here
 
     #[test]
     fn a_failure_with_only_structured_diagnostics_is_recorded_but_never_a_signature() {
-        // cargo printed each error once but counted it for `lib` and `lib
-        // test`, so the text cannot prove a complete failure.
         assert!(compile_failure(HUMAN_CASCADE, |path| Some(path.into())).is_none());
         let json = main_compile_evidence(
             "rust-lint",
@@ -3220,8 +2566,6 @@ note: function defined here
         assert!(*diagnostics_omitted > 0);
         assert_eq!(diagnostics.len() + diagnostics_omitted, many.len());
         assert_eq!(diagnostics[..], many[..diagnostics.len()]);
-        // A signature that fit by fewer bytes than the omission count costs
-        // is kept as it was recorded before the list existed.
         let signed =
             |command: String, diagnostics: Vec<RustcDiagnostic>| StoredCompileEvidence::Failed {
                 fingerprint: stored(&json).failure().map(|failure| failure.fingerprint),
@@ -3241,7 +2585,6 @@ note: function defined here
             kept,
             serde_json::to_string(&signed(tight, Vec::new())).unwrap()
         );
-        // With no signature to keep, a record that sheds every diagnostic is none.
         big.message = "x".repeat(MAX_COMPILE_EVIDENCE_BYTES);
         assert_eq!(
             main_compile_evidence(
