@@ -1,7 +1,3 @@
-//! Shared lifecycle primitives: turn/run state transitions, id-keyed lookups,
-//! and small db-change helpers. Sliced verbatim from the former single-file
-//! `lifecycle.rs`; the module overview lives on the `lifecycle` facade.
-
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, DbError};
@@ -40,10 +36,7 @@ pub(super) fn apply_turn_outcome(
 
 pub(crate) use cairn_db::stored_status::notifications::FailureOwner;
 
-/// Settle without publishing: an ownership handoff publishes only after releasing
-/// launch authority, so notification callbacks cannot reenter the launch lock.
-/// `failure_owner` says who answers a failure this writes: the operator, or an
-/// automatic retry the caller claims next.
+// WHY: Publish only after releasing launch authority so notification callbacks cannot reenter the launch lock.
 pub(super) fn settle_turn_outcome(
     orch: &Orchestrator,
     turn_id: &str,
@@ -279,8 +272,6 @@ pub(super) fn settle_turn_interruption(
                         (end_reason.as_deref(), now, turn_id.as_str()),
                     )
                     .await?;
-                    // A crash or provider failure the unowned-running sweep
-                    // will continue is owed, not yet the operator's.
                     let failure_owner = match failure_owner {
                         FailureOwner::Operator => {
                             super::unowned_running::failure_owner_at_write(conn, &turn_id).await?
@@ -312,8 +303,6 @@ pub(super) fn settle_turn_interruption(
     Ok(change)
 }
 
-/// Route a run-status transition to the run's owning database and apply it
-/// through `transitions::transition_run`, from the synchronous lifecycle paths.
 pub(super) fn transition_owned_run(
     orch: &Orchestrator,
     run_id: &str,
@@ -380,11 +369,7 @@ pub(super) fn blocking_text_lookup(
     query: &'static str,
     column: TextColumn,
 ) -> Option<String> {
-    // Shared id-keyed read helper: the key is a self-routing run/turn/job id, so
-    // parse its team prefix to the owning database in O(1) (CAIRN-2210) instead
-    // of scanning every open database. A team id whose replica is not open routes
-    // to an Err, which collapses to None below — exactly as the old scan returned
-    // None when no open database carried the row.
+    // WHY: The id routes directly to the owning database; a closed team replica is treated as a missing row.
     let dbs = orch.db.clone();
     let key = key.to_string();
     run_db_blocking(move || async move {
@@ -457,10 +442,7 @@ pub(super) fn active_turn_id_for_run(orch: &Orchestrator, run_id: &str) -> Optio
         .or_else(|| current_turn_id_for_run(orch, run_id))
 }
 
-/// The turn a run is serving right now: the process's live turn, else the run's
-/// newest turn while it is still `running` (a failure path that reads before the
-/// turn is settled). A warm run outlives its turns, so a finished turn is never
-/// the answer: a failure to admit the next turn belongs to no turn yet.
+// WHY: A warm run outlives its turns; failure to admit the next turn must not be attributed to an already settled turn.
 pub(crate) fn live_turn_id_for_run(orch: &Orchestrator, run_id: &str) -> Option<String> {
     orch.process_state.get_current_turn_id(run_id).or_else(|| {
         blocking_text_lookup(

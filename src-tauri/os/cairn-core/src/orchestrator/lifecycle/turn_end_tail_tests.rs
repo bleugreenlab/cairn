@@ -1,6 +1,3 @@
-//! The turn-end tail runs off the provider reader, one tail at a time per job,
-//! owed durably until it ends, and fenced against a newer turn on its job.
-
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,9 +39,6 @@ fn owed_markers(orch: &Orchestrator) -> Vec<String> {
     .unwrap()
 }
 
-/// The `turn_end_tail_slow` facts recorded so far, as `(occurred_at_ms,
-/// detail)`: from the runner-event sink's buffer while it has no journal, else
-/// from the journal's rows once flushed.
 fn slow_rows(orch: &Orchestrator) -> Vec<(u64, serde_json::Value)> {
     let events = orch.fleet.runner_events();
     if !events.journal_state().attached {
@@ -82,7 +76,6 @@ async fn wait_idle(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// A hook that reports each arrival and holds the first one until released.
 fn hold_first(arrived: mpsc::Sender<()>, release: mpsc::Receiver<()>) -> test_hooks::Hook {
     let release = Mutex::new(Some(release));
     let arrived = Mutex::new(arrived);
@@ -117,8 +110,6 @@ async fn the_reader_returns_while_its_tail_is_held_and_the_tail_runs_once() {
         .recv_timeout(HOLD)
         .expect("the lane reaches the recompute");
 
-    // The reader is back while its tail is held at the recompute: the turn is
-    // settled and owed, and nothing after the recompute has run.
     assert_eq!(turn_state(&orch, "turn-lane").await, "complete");
     assert_eq!(owed_markers(&orch), vec!["turn-lane".to_string()]);
     assert!(
@@ -133,9 +124,6 @@ async fn the_reader_returns_while_its_tail_is_held_and_the_tail_runs_once() {
     assert!(owed_markers(&orch).is_empty(), "the lane clears the marker");
 }
 
-/// A callback repeated with the owner it captured before the first one released
-/// the turn is refused, and leaves the first callback's owed marker standing
-/// while its tail runs.
 #[tokio::test]
 async fn a_refused_repeat_callback_keeps_the_owed_marker_of_the_first() {
     use crate::models::TurnState;
@@ -188,8 +176,6 @@ async fn a_refused_repeat_callback_keeps_the_owed_marker_of_the_first() {
     assert!(owed_markers(&orch).is_empty());
 }
 
-/// A turn end's launch is fenced where it happens: once another turn heads
-/// the job, the launch is refused under the job's launch lock.
 #[tokio::test]
 async fn a_launch_for_a_turn_that_no_longer_heads_its_job_is_refused() {
     use crate::execution::jobs::{continue_job_impl, ResumeContext, WakeCause};
@@ -236,7 +222,6 @@ async fn a_launch_for_a_turn_that_no_longer_heads_its_job_is_refused() {
     assert_eq!(turns, Some(2), "the refused launch mints no turn");
 }
 
-/// Record each arrival at the given steps, in order.
 fn record_steps(
     orch: &Orchestrator,
     steps: &[&'static str],
@@ -256,9 +241,6 @@ fn record_steps(
     (seen, guards)
 }
 
-/// A tail stops at its first failed step: nothing after it runs, so the
-/// inline waiters never hear of a child whose status was not recomputed. The
-/// retry resumes there, runs each remaining step once, and clears the marker.
 #[tokio::test]
 async fn a_failed_step_stops_the_tail_and_its_retry_resumes_there() {
     let db = test_db().await;
@@ -295,9 +277,6 @@ async fn a_failed_step_stops_the_tail_and_its_retry_resumes_there() {
     assert!(owed_markers(&orch).is_empty());
 }
 
-/// A recompute that fails on every attempt never lets the tail announce the
-/// job: running out of retries proves nothing about its status. The marker
-/// waits for boot.
 #[tokio::test]
 async fn a_recompute_that_keeps_failing_never_announces_a_stale_status() {
     let db = test_db().await;
@@ -325,8 +304,6 @@ async fn a_recompute_that_keeps_failing_never_announces_a_stale_status() {
     assert_eq!(owed_markers(&orch), vec!["turn-stuck".to_string()]);
 }
 
-/// The tail's one slow fact accounts for every attempt: a step that was slow
-/// and failed is in it, beside the retry that then succeeded.
 #[tokio::test]
 async fn a_retried_tails_slow_fact_keeps_every_attempts_steps() {
     let db = test_db().await;
@@ -353,9 +330,6 @@ async fn a_retried_tails_slow_fact_keeps_every_attempts_steps() {
     assert_eq!(recomputes, vec![1], "the retry's recompute is timed");
 }
 
-/// A tail that fails keeps its place: it is retried at the head of its job's
-/// lane, so a later tail of the same job, submitted while it backs off, runs
-/// only after it.
 #[tokio::test]
 async fn a_retried_tail_keeps_its_place_ahead_of_the_jobs_next_tail() {
     let db = test_db().await;
@@ -392,9 +366,6 @@ async fn a_retried_tail_keeps_its_place_ahead_of_the_jobs_next_tail() {
     assert_eq!(order, vec!["run-a".to_string(), "run-b".to_string()]);
 }
 
-/// The sweeps leave a job to its tail exactly while the tail is live, however
-/// old its marker. A tail out of retries has no lane: its job is the sweeps'
-/// again, and its marker waits for boot.
 #[tokio::test]
 async fn the_sweeps_defer_to_a_live_tail_not_to_its_markers_age() {
     let db = test_db().await;
@@ -434,9 +405,6 @@ async fn the_sweeps_defer_to_a_live_tail_not_to_its_markers_age() {
     assert_eq!(owed_markers(&orch), vec!["turn-live".to_string()]);
 }
 
-/// A goal admission waiting on a lane is released when its tail stops short,
-/// whether at a failed step or by panicking, and is told the status may be
-/// stale.
 #[tokio::test]
 async fn a_waiter_is_released_unsettled_by_a_failed_or_panicked_tail() {
     for case in ["failed", "panicked"] {
@@ -459,7 +427,6 @@ async fn a_waiter_is_released_unsettled_by_a_failed_or_panicked_tail() {
             )
         });
         if case == "failed" {
-            // Out of retries: the wait lasts through every backoff.
             orch.turn_end_tails.inject_failure("recompute", usize::MAX);
         }
 
@@ -625,7 +592,7 @@ async fn a_slow_tail_is_recorded_with_every_step() {
     let orch = test_orchestrator(db);
     let order = TailOrder::settled_now("run-slow", Some("job-slow".into()), None);
 
-    // From the sink's buffer while it has no journal, else from its rows.
+    // WHY: Read from the sink buffer until a journal is attached, then from its persisted rows.
     let slow = |orch: &Orchestrator| -> Vec<(u64, serde_json::Value)> {
         let events = orch.fleet.runner_events();
         let mut found: Vec<_> = events

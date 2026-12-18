@@ -1,8 +1,3 @@
-//! A thread's tasks are ordinary delegated jobs: they complete, and their
-//! completion wakes the thread parked on them. Only the thread's session job is
-//! liveness-only. The boot repair settles the tasks a release that projected
-//! every thread-owned job by liveness left stranded `idle` (cairn/5058).
-
 use super::transition_to_warm_state;
 use super::warm_completion_tests::{register_warm_process, test_orchestrator};
 use crate::models::{
@@ -19,23 +14,16 @@ const SESSION: &str = "j-session";
 const EXECUTION: &str = "e-host";
 const STALE_BOOT_AT: i64 = 1_000_000;
 
-/// How the parent session's head rests when the repair runs.
 #[derive(Clone, Copy, PartialEq)]
 enum ParentHead {
-    /// Still the yielded `dependency_wait` anchor the packets name.
     Parked,
-    /// A later turn has replaced the anchor as the session's head.
     MovedOn,
 }
 
-/// How a task's last work turn ended.
 #[derive(Clone, Copy, PartialEq)]
 enum LastTurn {
-    /// Complete, with the packet's `return` artifact written.
     Delivered,
-    /// Interrupted by a user stop, with no artifact.
     Interrupted,
-    /// Still running on a live run (the live regression shape).
     Running,
 }
 
@@ -123,9 +111,6 @@ fn plain_node(id: String, node_type: RecipeNodeType) -> RecipeNode {
     }
 }
 
-/// The thread's host execution with each task lowered the way the DAG expander
-/// lowers a packet: trigger and context nodes feeding the real delegated agent
-/// node, whose inline output schema is the packet's contract.
 fn host_snapshot(tasks: &[Task]) -> String {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
@@ -194,12 +179,7 @@ fn host_snapshot(tasks: &[Task]) -> String {
     .unwrap()
 }
 
-/// A thread's session job parked (or not) on the `anchor` turn, in its host
-/// execution, beside the given tasks. Every task carries the thread's id, as a
-/// task a thread spawns inherits it. Stranded tasks rest `idle`, the status the
-/// liveness-only projection left them in. The session has no current session
-/// id, so a resume that claims the unblock fails fast in `continue_job_impl`
-/// rather than launching a provider: the claimed turn is the observable proof.
+// WHY: Omit the session id so a claimed unblock is observable without launching a provider.
 async fn seed(db: &LocalDb, head: ParentHead, tasks: &[Task]) {
     db.execute(
         "INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
@@ -369,9 +349,6 @@ fn reconcile(orch: &Orchestrator) {
     );
 }
 
-/// The defect itself: a thread task whose turn ends with its artifact derived
-/// Idle under the thread's liveness rule, so its packet never resolved and the
-/// parked thread was never unblocked.
 #[tokio::test]
 async fn thread_task_completion_resumes_parked_thread_once() {
     let db = test_db().await;
@@ -399,18 +376,7 @@ async fn thread_task_completion_resumes_parked_thread_once() {
     );
 }
 
-/// A parent parked on blocking tasks keeps the run-queue seat its place gives
-/// it from parking through its resume: holding the one seat, with running
-/// work and another execution wanting a seat below it, the last task's
-/// completion is admitted rather than held behind the queue, so no queue hold
-/// is armed. The parent has no current session, so its resume then fails for
-/// a reason that is not the queue; its marker records the refused launch and
-/// it reads as having nothing in flight.
-///
-/// The resume is not necessarily this thread's: the task's recompute also
-/// dispatches it on a detached thread, and whichever claims the anchor first
-/// launches and releases. Under load the detached one wins and the warm
-/// transition returns before the marker is released, so the release is awaited.
+// WHY: The detached recompute can claim the anchor before this thread; await marker release, not just the warm transition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_parent_keeps_its_seat_through_its_resume_when_its_task_completes() {
     let db = test_db().await;
@@ -510,8 +476,6 @@ async fn parked_parent_keeps_its_seat_through_its_resume_when_its_task_completes
     .await;
 }
 
-/// The session itself is a standing conversation: whatever its turns and
-/// artifacts say, it rests Idle or runs, through both recompute entry points.
 #[tokio::test]
 async fn thread_session_never_derives_complete() {
     let db = test_db().await;
@@ -546,8 +510,6 @@ async fn thread_session_never_derives_complete() {
     crate::execution::advancement::recompute_job(&orch, SESSION).unwrap();
     assert_eq!(status(&orch, SESSION).await, "idle");
 
-    // A follow-up turn becomes the job's head in the transaction that creates
-    // it, as the canonical turn writer does.
     orch.db
         .local
         .execute_script(format!(
@@ -562,9 +524,6 @@ async fn thread_session_never_derives_complete() {
     assert_eq!(status(&orch, SESSION).await, "running");
 }
 
-/// A thread created from within a thread has its own `threads` row and its own
-/// root session job, so it stays liveness-only. A task that merely runs the
-/// Thread agent has a parent, so it is a task and completes like one.
 #[tokio::test]
 async fn child_thread_session_stays_liveness_only() {
     let db = test_db().await;
@@ -673,10 +632,6 @@ async fn child_thread_session_stays_liveness_only() {
     );
 }
 
-/// (a) The parent moved on long ago: the stranded task settles Complete, and
-/// nothing at all reaches the parent. Its head, which a defective park had
-/// pointed back at the anchor that `later` succeeds (cairn/7764), is first
-/// re-pointed at the chain's tail, and a second boot leaves it there.
 #[tokio::test]
 async fn repair_settles_a_stranded_task_without_touching_a_parent_that_moved_on() {
     let db = test_db().await;
@@ -731,8 +686,6 @@ async fn repair_settles_a_stranded_task_without_touching_a_parent_that_moved_on(
     );
 }
 
-/// (b) and (f): a blocking batch of three whose parent is still parked on the
-/// exact anchor wakes that parent exactly once, and a second boot is a no-op.
 #[tokio::test]
 async fn repair_wakes_a_parent_still_parked_on_its_batch_exactly_once() {
     let db = test_db().await;
@@ -771,11 +724,6 @@ async fn repair_wakes_a_parent_still_parked_on_its_batch_exactly_once() {
     }
 }
 
-/// A boot partway through the packet backfill (cairn/5597): one packet of the
-/// batch already in `delegated_packets`, the other two still inline in the host
-/// snapshot. The parent parked on the batch wakes exactly once, a backfill that
-/// then finishes the move changes nothing on the next boot, and a session
-/// parked beside it that owns none of these packets is never woken.
 #[tokio::test]
 async fn a_boot_mid_backfill_wakes_a_parked_parent_exactly_once() {
     let db = test_db().await;
@@ -801,8 +749,7 @@ async fn a_boot_mid_backfill_wakes_a_parked_parent_exactly_once() {
     )
     .await
     .unwrap();
-    // Any change copies an inline packet into the table first; an empty one
-    // does only that, which is where an interrupted backfill leaves a packet.
+    // WHY: An empty mutation copies the inline packet without changing it, reproducing an interrupted backfill.
     assert!(cairn_workflow::delegated_packets::update_db(
         &db,
         EXECUTION,
@@ -863,8 +810,6 @@ async fn a_boot_mid_backfill_wakes_a_parked_parent_exactly_once() {
     );
 }
 
-/// (c) A background task settles, and its spawner is not pushed: nobody was
-/// parked on it, and a late wake would only interrupt.
 #[tokio::test]
 async fn repair_never_pushes_for_a_background_task() {
     let db = test_db().await;
@@ -885,8 +830,6 @@ async fn repair_never_pushes_for_a_background_task() {
     assert_eq!(unblock_turns(&orch).await, 0);
 }
 
-/// (d) A task whose last turn was interrupted settles Cancelled. Re-deriving it
-/// would say Pending, and the next advance would relaunch long-dead work.
 #[tokio::test]
 async fn repair_cancels_a_task_whose_last_turn_was_interrupted() {
     let db = test_db().await;
@@ -916,7 +859,6 @@ async fn repair_cancels_a_task_whose_last_turn_was_interrupted() {
     );
 }
 
-/// What a parked task is still waiting on.
 #[derive(Clone, Copy, Debug)]
 enum OwnWait {
     Question,
@@ -924,8 +866,6 @@ enum OwnWait {
     AgentWait,
 }
 
-/// Give `job` a terminal run (so the active-run screen does not hide it) and
-/// an open wait of `kind` raised from it.
 async fn park_on_own_wait(db: &LocalDb, job: &str, kind: OwnWait) {
     let run = format!("run-{job}");
     let turn = format!("turn-{job}");
@@ -990,10 +930,6 @@ async fn wait_is_open(orch: &Orchestrator, job: &str, kind: OwnWait) -> bool {
         == 1
 }
 
-/// The safety guard. Under the defect a task parked on its own question also
-/// read `idle`. Its latest turn is yielded and its question is open: it is not
-/// finished, so the repair must leave it exactly as it is rather than settle it
-/// Cancelled and tell its parent it ended.
 #[tokio::test]
 async fn repair_leaves_a_task_parked_on_its_own_question_alone() {
     let db = test_db().await;
@@ -1034,8 +970,6 @@ async fn repair_leaves_a_task_parked_on_its_own_question_alone() {
     );
 }
 
-/// Each open wait guards on its own, even when the last turn reads terminal (a
-/// user stop interrupted the turn that raised it).
 #[tokio::test]
 async fn repair_leaves_a_task_with_any_open_wait_alone() {
     for kind in [OwnWait::Question, OwnWait::Permission, OwnWait::AgentWait] {
@@ -1055,8 +989,6 @@ async fn repair_leaves_a_task_with_any_open_wait_alone() {
     }
 }
 
-/// (e) A node-less task that never started (a Thread-agent task with no packet,
-/// the stranded `automations` shape) settles Cancelled.
 #[tokio::test]
 async fn repair_cancels_a_node_less_task_that_never_started() {
     let db = test_db().await;

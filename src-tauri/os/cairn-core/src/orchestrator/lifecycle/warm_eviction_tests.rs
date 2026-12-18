@@ -1,9 +1,3 @@
-//! The warm collector chooses what to evict from a snapshot and stops each
-//! choice later, so every fence that protects a process is read again at the
-//! stop: under the job's launch lock, taken without waiting. Each test reaches
-//! into the gap between choice and stop through the collector's
-//! `before_warm_eviction_stop` seam.
-
 use super::warm_completion_tests::test_orchestrator;
 use crate::agent_process::gc::{test_hooks, SpawnRoom, WarmProcessGC};
 use crate::agent_process::memory::{StubMemoryProbe, SystemMemory};
@@ -19,8 +13,6 @@ use std::time::{Duration, Instant};
 
 const TOTAL: u64 = 8 * GIB;
 
-/// One job per name, each with an open session, a live run `r{name}` and a
-/// running dev-server terminal.
 async fn fixture(test: &str, names: &[&str]) -> Orchestrator {
     let db = migrated_test_db(test).await;
     let mut sql = TEST_PROJECT_SQL.to_string();
@@ -40,8 +32,6 @@ async fn fixture(test: &str, names: &[&str]) -> Orchestrator {
     test_orchestrator(db)
 }
 
-/// Register `r{name}` warm, idle for `idle_secs`: the staler, the lower its
-/// score and the earlier the collector takes it.
 fn register_warm(orch: &Orchestrator, name: &str, idle_secs: u64) {
     let mut handle = RunHandle::test_handle(Some(&format!("s{name}")), Some(&format!("j{name}")));
     handle.transition_to_warm();
@@ -53,8 +43,7 @@ fn register_warm(orch: &Orchestrator, name: &str, idle_secs: u64) {
         .register(format!("r{name}"), handle);
 }
 
-/// Measured memory short by exactly what `evictions` unmeasured warm
-/// processes free: none is measurable, so each is credited the imputed RSS.
+// WHY: The runs have no measurable RSS, so pressure must use the collector's imputed credit.
 fn memory_pressure(orch: &mut Orchestrator, evictions: u64, spawn_room: u64) {
     let short = evictions * DEFAULT_UNMEASURED_RSS - 100 * MIB;
     let available = (memory_reserve(TOTAL) + spawn_room) - short;
@@ -67,7 +56,6 @@ fn memory_pressure(orch: &mut Orchestrator, evictions: u64, spawn_room: u64) {
     )));
 }
 
-/// No measurable memory: the collector trims to `max_warm` by count.
 fn count_cap(orch: &mut Orchestrator, max_warm: usize) {
     orch.warm_gc = Some(Arc::new(WarmProcessGC::with_probe(
         max_warm,
@@ -75,7 +63,6 @@ fn count_cap(orch: &mut Orchestrator, max_warm: usize) {
     )));
 }
 
-/// Run `act` once per run, just before the collector stops it.
 fn before_stop(
     orch: &Orchestrator,
     act: impl Fn(&Orchestrator, &str) + Send + Sync + 'static,
@@ -102,7 +89,6 @@ fn exec(orch: &Orchestrator, sql: String) {
     .unwrap();
 }
 
-/// What a launch does to a warm process: it leaves warm and a turn runs in it.
 fn launch_into(orch: &Orchestrator, name: &str) {
     orch.process_state.processes.lock().unwrap().register(
         format!("r{name}"),
@@ -117,7 +103,6 @@ fn launch_into(orch: &Orchestrator, name: &str) {
     );
 }
 
-/// A message stamped into a pending turn that awaits the process.
 fn deliver_pending(orch: &Orchestrator, name: &str) {
     exec(
         orch,
@@ -128,7 +113,6 @@ fn deliver_pending(orch: &Orchestrator, name: &str) {
     );
 }
 
-/// A `run` call held open on the process's socket past its provider turn.
 fn hold_inline_run(orch: &Orchestrator, name: &str) {
     exec(
         orch,
@@ -189,7 +173,6 @@ async fn observe(orch: &Orchestrator, name: &str) -> Observed {
     }
 }
 
-/// The run, its process, its job and its terminal exactly as they were.
 fn untouched(turns: &[&str]) -> Observed {
     Observed {
         run: ("live".into(), None),
@@ -201,8 +184,6 @@ fn untouched(turns: &[&str]) -> Observed {
     }
 }
 
-/// Only the provider process is gone: the run exited for memory, the job and
-/// its session continue, and its dev server keeps running.
 fn retired(turns: &[&str]) -> Observed {
     Observed {
         run: ("exited".into(), Some("warm_evict".into())),
@@ -211,8 +192,6 @@ fn retired(turns: &[&str]) -> Observed {
     }
 }
 
-/// Run `collect` on its own thread inside this runtime, failing rather than
-/// hanging if it never returns.
 async fn bounded<T: Send + 'static>(collect: impl FnOnce() -> T + Send + 'static) -> T {
     let runtime = tokio::runtime::Handle::current();
     let (sent, received) = tokio::sync::oneshot::channel();
@@ -231,7 +210,6 @@ async fn collect(orch: &Orchestrator, spawn_room: SpawnRoom) -> Vec<String> {
     bounded(move || collector.collect_warm(spawn_room)).await
 }
 
-/// Two warm runs, `a` staler than `b`, under pressure one eviction relieves.
 async fn two_candidates(test: &str) -> Orchestrator {
     let mut orch = fixture(test, &["a", "b"]).await;
     memory_pressure(&mut orch, 1, 0);
@@ -240,11 +218,6 @@ async fn two_candidates(test: &str) -> Orchestrator {
     orch
 }
 
-/// Whatever reaches the chosen run between choice and stop keeps it, and the
-/// collector takes the next candidate in the same pass: a turn launched into
-/// it, a delivery pending for it, a `run` held open inline, a resolution
-/// response in flight, a delegated child started, and facts that no longer
-/// read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_reaches_a_chosen_run_before_its_stop_keeps_it() {
     type Arrival = fn(&Orchestrator, &str);
@@ -289,7 +262,6 @@ async fn what_reaches_a_chosen_run_before_its_stop_keeps_it() {
             None,
         ),
     ];
-    // Compared whole, so a failure shows every arrival's outcome at once.
     let mut outcomes = Vec::new();
     let mut expected = Vec::new();
     for (arrival, arrive, turns, session) in cases {
@@ -321,8 +293,6 @@ async fn what_reaches_a_chosen_run_before_its_stop_keeps_it() {
     assert_eq!(outcomes, expected);
 }
 
-/// The count fallback (no measurable memory) and the explicit unit ceiling
-/// skip a refused candidate the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn count_and_unit_eviction_move_past_a_refused_candidate() {
     let mut orch = fixture("warm-evict-count", &["a", "b"]).await;
@@ -355,8 +325,6 @@ async fn count_and_unit_eviction_move_past_a_refused_candidate() {
     assert_eq!(observe(&orch, "b").await, retired(&[]));
 }
 
-/// A launch that takes the job's lock after the choice is not waited for:
-/// the stop yields to it at once and the collector moves on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_holding_the_lock_is_not_waited_for() {
     let orch = two_candidates("warm-evict-launch-lock").await;
@@ -372,7 +340,7 @@ async fn a_launch_holding_the_lock_is_not_waited_for() {
         std::thread::spawn(move || {
             let _launch = lock.lock().unwrap();
             held.send(()).unwrap();
-            // Bounded, so a collector that waits on the lock still returns.
+            // WHY: Bound the collection so a lock-order regression fails rather than hanging.
             let _ = released.recv_timeout(Duration::from_secs(2));
         });
         holding.recv().unwrap();
@@ -386,10 +354,7 @@ async fn a_launch_holding_the_lock_is_not_waited_for() {
     assert_eq!(observe(&orch, "b").await, retired(&[]));
 }
 
-/// A spawn asks the collector for room while it holds its own job's launch
-/// lock (ordinary admission takes it before the backend spawns). When the
-/// least relevant warm run is that job's own, the stop yields to the held
-/// lock instead of waiting on its own thread, and the next run is taken.
+// WHY: Spawn admission calls collection while holding the spawning job's own launch lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spawn_holding_its_own_launch_lock_is_not_deadlocked() {
     let mut orch = fixture("warm-evict-spawn-lock", &["a", "b"]).await;
@@ -410,8 +375,6 @@ async fn a_spawn_holding_its_own_launch_lock_is_not_deadlocked() {
     assert_eq!(observe(&orch, "b").await, retired(&[]));
 }
 
-/// When every candidate is refused nothing is stopped and the spawn that
-/// asked for room goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_candidate_refused_stops_nothing_and_the_spawn_proceeds() {
     let orch = two_candidates("warm-evict-all-refused").await;
@@ -426,8 +389,6 @@ async fn every_candidate_refused_stops_nothing_and_the_spawn_proceeds() {
     assert_eq!(observe(&orch, "b").await, untouched(&["running"]));
 }
 
-/// A retired run gives up its provider process and its admission claim and
-/// nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retired_run_releases_its_admission_and_keeps_its_terminal() {
     let mut orch = fixture("warm-evict-retired", &["a"]).await;
@@ -455,15 +416,13 @@ async fn a_retired_run_releases_its_admission_and_keeps_its_terminal() {
     );
 }
 
-/// A run whose stop failed is left live with no exit reason written, so the
-/// next pass can retry it; the collector logs it and takes the next run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_teardown_leaves_the_run_live_and_moves_on() {
     let mut orch = fixture("warm-evict-teardown-failed", &["a", "b"]).await;
     memory_pressure(&mut orch, 1, 0);
     admitted_warm(&orch, "a");
     register_warm(&orch, "b", 0);
-    // `a` was registered just now; a recent view puts `b` after it.
+    // WHY: Use a recent view to rank b after the freshly registered a.
     orch.warm_gc.as_ref().unwrap().record_view("sb");
     orch.db
         .local
@@ -484,8 +443,6 @@ async fn a_failed_teardown_leaves_the_run_live_and_moves_on() {
     assert_eq!(observe(&orch, "b").await, retired(&[]));
 }
 
-/// A resolution's retained run is finished by the resolution path, and its
-/// resolution exit reason survives the eviction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resolution_run_keeps_its_resolution_reason() {
     for reason in ["issue_merged", "issue_closed"] {
@@ -515,8 +472,6 @@ async fn a_resolution_run_keeps_its_resolution_reason() {
     }
 }
 
-/// A child that records, when it is killed, whether its job's launch lock is
-/// held, and then reads as exited.
 #[cfg(unix)]
 struct LockWitness {
     launch: Arc<Mutex<()>>,
@@ -549,9 +504,6 @@ impl cairn_core_base::services::ChildProcess for LockWitness {
     }
 }
 
-/// A resolution run's process is stopped while the retire still holds its
-/// job's launch lock, so a launch arriving after the idle check waits for the
-/// stop instead of interleaving with it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resolution_run_is_stopped_under_its_launch_lock() {
@@ -603,8 +555,6 @@ async fn a_resolution_run_is_stopped_under_its_launch_lock() {
     );
 }
 
-/// Register `r{name}` warm under a dedicated-process admission claim whose
-/// request is active.
 fn admitted_warm(orch: &Orchestrator, name: &str) {
     exec(
         orch,

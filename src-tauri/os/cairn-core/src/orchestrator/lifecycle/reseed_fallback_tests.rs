@@ -28,9 +28,6 @@ pub fn test_orchestrator(db: LocalDb) -> Orchestrator {
     )
     .build()
 }
-/// Seed the shape `finalize_run` observes at a crashed resume: a job on an open
-/// session with a settled transcript to rebuild from, and a crashed run carrying
-/// that session, its start mode, and whatever exit reason the backend recorded.
 pub async fn seed_crashed_run(
     db: &LocalDb,
     run_id: &str,
@@ -67,10 +64,7 @@ pub async fn seed_crashed_run(
     .await
     .unwrap();
 }
-/// The shape a crashed fork leaves: the job's merged Claude session, whose
-/// conversation carries `marker`, replaced by an open successor whose fork
-/// launch crashed before the CLI confirmed a conversation (`backend_id` still
-/// NULL) because the source could not be resolved.
+// WHY: Leave the fork successor without a backend id because the provider never confirmed the fork.
 pub async fn seed_crashed_fork(db: &LocalDb, marker: &str) {
     db.execute_script(format!(
         "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-reseed','W',1,1);
@@ -111,7 +105,6 @@ pub async fn seed_crashed_fork(db: &LocalDb, marker: &str) {
     .await
     .unwrap();
 }
-/// The content of every seed stored on this job.
 pub async fn seed_contents(orch: &Orchestrator) -> Vec<String> {
     use cairn_core_base::storage::RowExt;
     orch.db
@@ -126,8 +119,6 @@ pub async fn seed_contents(orch: &Orchestrator) -> Vec<String> {
         .await
         .unwrap()
 }
-/// Every session boundary on this job that tells the user its conversation was
-/// rebuilt because the native session could not be resumed.
 pub async fn reseed_notices(orch: &Orchestrator) -> Vec<serde_json::Value> {
     orch.db
         .local

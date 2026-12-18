@@ -7,9 +7,7 @@ use crate::orchestrator::Orchestrator;
 use cairn_db::turso::params;
 use std::sync::{Arc, Mutex};
 pub const STEER_PREFIX: &str = "This turn ended without writing";
-/// The steer for a turn that committed since the last one.
 pub const CONTINUE_PREFIX: &str = "You have committed since the last reminder";
-/// The steer for a turn cut off mid-work.
 pub const CUT_PREFIX: &str = "Your last turn was";
 pub const BUILDER: &str = "j-builder";
 pub fn snapshot_json() -> String {
@@ -44,7 +42,6 @@ pub fn snapshot_json() -> String {
     })
     .to_string()
 }
-/// The builder mid-way through its first work turn, `turn-1` on `run-b`.
 pub async fn fixture(db_name: &str) -> Orchestrator {
     let db = cairn_core_base::storage::migrated_test_db(db_name).await;
     db.execute_script(
@@ -135,7 +132,6 @@ pub async fn on_blocking<T: Send + 'static>(
         .await
         .unwrap()
 }
-/// End the builder's turn cleanly, with no artifact, through the warm turn end.
 pub async fn end_turn(orch: &Orchestrator) {
     on_blocking(orch, |orch| {
         assert!(transition_to_warm_state(orch, "run-b", None));
@@ -149,7 +145,6 @@ pub async fn settle_directly(orch: &Orchestrator) -> MissingHandoff {
     })
     .await
 }
-/// Every handoff steer addressed to the builder, by content, oldest first.
 pub async fn steers(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
@@ -192,10 +187,7 @@ pub async fn parent_pushes(orch: &Orchestrator) -> Vec<String> {
         .await
         .unwrap()
 }
-/// The builder's own `/checks`, as an agent subscribes to it.
 pub const OWN_CHECKS: &str = "cairn://p/prj/2/1/builder/checks";
-/// Arm the builder's settled-checks wake on its own node, in `state`, as the
-/// agent arms it through `cairn:~/wakes`.
 pub async fn arm_checks_wake(orch: &Orchestrator, state: &str) {
     orch.db
         .local
@@ -209,7 +201,6 @@ pub async fn arm_checks_wake(orch: &Orchestrator, state: &str) {
         .await
         .unwrap();
 }
-/// Point the builder at a turn-end wave in `state`.
 pub async fn set_wave(orch: &Orchestrator, state: &str) {
     orch.db
         .local
@@ -229,7 +220,6 @@ pub async fn set_wave(orch: &Orchestrator, state: &str) {
         .await
         .unwrap();
 }
-/// The builder's own lanes settle: the wake its armed subscription waits for.
 pub async fn route_own_checks_settled(
     orch: &Orchestrator,
 ) -> crate::orchestrator::wakes::WakeRouteAction {
@@ -246,8 +236,6 @@ pub async fn route_own_checks_settled(
         .await
         .unwrap()
 }
-/// Replaying the turn end that sent the steer, before the node has taken
-/// another turn, neither steers again nor surfaces the node.
 #[tokio::test(flavor = "multi_thread")]
 async fn replaying_the_steered_turn_end_sends_nothing_more() {
     let orch = fixture("handoff-followup-replay.db").await;
@@ -259,8 +247,6 @@ async fn replaying_the_steered_turn_end_sends_nothing_more() {
     assert_eq!(steers(&orch).await.len(), 1);
     assert!(parent_pushes(&orch).await.is_empty());
 }
-/// Record turn 1 as completed and recompute the job, without the turn-end
-/// hook, so a test can call the hook itself.
 pub async fn complete_turn_without_ending(orch: &Orchestrator) {
     orch.db
         .local
@@ -275,7 +261,6 @@ pub async fn complete_turn_without_ending(orch: &Orchestrator) {
     })
     .await;
 }
-/// A node that wrote its artifact handed off; nothing is owed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_wrote_its_handoff_is_untouched() {
     let orch = fixture("handoff-followup-written.db").await;
@@ -300,10 +285,6 @@ async fn a_node_that_wrote_its_handoff_is_untouched() {
     );
     assert_ne!(job_status(&orch).await, "blocked");
 }
-/// A node waiting on something of its own is suspended, not stalled: each of
-/// these wakes it by itself, so it is never steered. The never-started review
-/// task present in every case does not count, which the first test proves by
-/// being steered with it in place.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_self_suspended_node_is_untouched() {
     let cases: [(&str, &str); 8] = [
@@ -369,7 +350,6 @@ async fn a_self_suspended_node_is_untouched() {
         assert!(steers(&orch).await.is_empty(), "{case}");
     }
 
-    // A turn that yielded on a wait or a held batch has not ended its work.
     let orch = fixture("handoff-followup-yielded.db").await;
     orch.db
         .local
@@ -512,7 +492,6 @@ fn job_wait_readers_share_the_permission_predicate() {
             "fn nodes_sql",
             "{JOB_PENDING_PERMISSION_SQL}",
         ),
-        // The router lists cards, not suspended jobs.
         (
             include_str!("../../../../cairn-mcp/src/channels/router.rs"),
             "const PERMISSION_GATES_SQL",
@@ -532,9 +511,6 @@ fn job_wait_readers_share_the_permission_predicate() {
     }
 }
 
-/// A wake the agent armed itself, whose trigger is still to come, will resume
-/// the node: its turn end owes nothing yet (the cairn/8274 shape, a builder
-/// that subscribed to its own checks while its review wave ran).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_armed_wake_still_outstanding_leaves_the_node_alone() {
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -592,9 +568,6 @@ async fn an_armed_wake_still_outstanding_leaves_the_node_alone() {
         assert!(steers(&orch).await.is_empty(), "{case}");
     }
 }
-/// A subscription that is merely present must not turn the follow-up off:
-/// the system rows every node holds, a muted row, and a row whose trigger is
-/// spent or can never come each leave the node owing its handoff.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_armed_wake_that_cannot_fire_does_not_exempt_the_node() {
     const SUB: &str = "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot) VALUES";
@@ -667,9 +640,6 @@ async fn an_armed_wake_that_cannot_fire_does_not_exempt_the_node() {
     }
 }
 
-/// The cairn/9072 rows: the builder's batch yielded on its own permission,
-/// the permission was denied two seconds before its `permission_response`
-/// successor was minted, and the successor never started while the run stayed live.
 fn denied_with_pending_successor(owed_at: i64) -> String {
     let responded_at = owed_at - 2;
     let yielded_at = owed_at - 902;
@@ -699,17 +669,12 @@ async fn stranded_at(
         .unwrap()
 }
 
-/// The specimen reads stranded at the ten-minute checkpoint and not a second
-/// before, naming its predecessor, its never-started successor and its live
-/// run; a yield with no successor minted at all reads the same way. Recording
-/// it twice stores one event.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_yielded_head_nothing_continues_reads_stranded_once() {
     use crate::execution::handoff_followup::{
         record_stranded_yields, StrandedYield, STRANDED_YIELD_EVENT,
     };
-    // The fixture starts the journal's age retention. Keep this event inside
-    // its retention window while testing the exact threshold without waiting.
+    // WHY: Keep the synthetic timestamp inside journal retention while crossing the stranded threshold without waiting.
     let checkpoint = chrono::Utc::now().timestamp();
     let owed_at = checkpoint - crate::execution::handoff_followup::STRANDED_YIELD_SECS;
     let orch = fixture("stranded-yield-specimen.db").await;
@@ -786,10 +751,6 @@ async fn a_yielded_head_nothing_continues_reads_stranded_once() {
     );
 }
 
-/// A yielded head with an owner is not stranded: a live wait or permission,
-/// an intentional hold, an operator stop, a started or launching continuation,
-/// a terminal job. Nor is a turn the watchdog cut (cairn/9108), which did not
-/// yield. Each case starts from the specimen, which reads stranded on its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_yielded_head_with_an_owner_is_not_stranded() {
     let cases: [(&str, &str, &[&str]); 8] = [
@@ -858,8 +819,6 @@ async fn a_yielded_head_with_an_owner_is_not_stranded() {
     }
 }
 
-/// An owed result still undelivered past the checkpoint is the symptom, not an
-/// owner: the head still reads stranded, flagged as owing a delivery.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_undelivered_owed_result_does_not_excuse_a_stranded_head() {
     let orch = fixture("stranded-yield-undelivered.db").await;
@@ -891,7 +850,6 @@ async fn an_undelivered_owed_result_does_not_excuse_a_stranded_head() {
 
 const NODE_URI: &str = "cairn://p/prj/2/1/builder";
 
-/// Settle the builder's turn end as if its branch head read `head`.
 async fn settle_at(orch: &Orchestrator, head: Option<&'static str>) -> MissingHandoff {
     on_blocking(orch, move |orch| {
         crate::execution::handoff_followup::settle_missing_handoff_at_head(
@@ -909,7 +867,6 @@ pub async fn recompute(orch: &Orchestrator) {
     .await;
 }
 
-/// The builder's first turn is cut by the watchdog, and its end recomputed.
 async fn first_turn_cut(orch: &Orchestrator) {
     orch.db
         .local
@@ -923,8 +880,6 @@ async fn first_turn_cut(orch: &Orchestrator) {
     recompute(orch).await;
 }
 
-/// Turn `turn-{n}` carries the pending steer and ends, cut by the watchdog
-/// when `cut`, without the artifact. Returns its id.
 pub async fn steered_turn_ends(orch: &Orchestrator, n: i64, cut: bool) -> String {
     let turn = format!("turn-{n}");
     let at = 10 * n;
@@ -956,7 +911,6 @@ pub async fn steered_turn_ends(orch: &Orchestrator, n: i64, cut: bool) -> String
     turn
 }
 
-/// The builder says `words` on `turn`.
 async fn say(orch: &Orchestrator, turn: &str, words: &str) {
     let data = serde_json::json!({"eventType": "assistant", "content": words}).to_string();
     orch.db
@@ -1016,10 +970,6 @@ async fn parent_body(orch: &Orchestrator) -> String {
         .unwrap()
 }
 
-/// A quiet first miss gets the reminder that says how to end a turn early
-/// without being reported. A quiet turn after it marks the node `quiet`, and
-/// the parent's notice quotes what the node last said and counts its open
-/// todos. Once the node hands off, the notice says it is no longer idle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_turn_after_the_reminder_tells_the_parent_with_its_last_words() {
     let orch = fixture("handoff-followup-quiet.db").await;
@@ -1080,9 +1030,6 @@ async fn a_quiet_turn_after_the_reminder_tells_the_parent_with_its_last_words() 
     );
 }
 
-/// Each turn that moves the branch head is steered again, numbered, with no
-/// parent told and each replay sending nothing; the turn after the cap tells
-/// the parent it is committing without finishing.
 #[tokio::test(flavor = "multi_thread")]
 async fn commits_re_arm_the_reminder_up_to_the_cap() {
     let orch = fixture("handoff-followup-progress.db").await;
@@ -1128,9 +1075,6 @@ async fn commits_re_arm_the_reminder_up_to_the_cap() {
     assert_eq!(settle_at(&orch, Some("h5")).await, MissingHandoff::NotOwed);
 }
 
-/// Cuts and commits share one budget: three cut follow-ups with the head
-/// unmoved, then a turn that moves it, is `progress_cap`, and the notice does
-/// not claim the cut turns made commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn cuts_then_a_commit_share_the_budget_without_calling_cuts_commits() {
     let orch = fixture("handoff-followup-mixed.db").await;
@@ -1157,10 +1101,6 @@ async fn cuts_then_a_commit_share_the_budget_without_calling_cuts_commits() {
     );
 }
 
-/// A notice delivered after the child has ended another turn (with no
-/// commits) quotes and diagnoses the turn the mark is about, in the past,
-/// keeps that turn's recorded cut cause, says the child has turned since, and
-/// never says nothing continued it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delayed_notice_describes_the_marked_turn_not_a_newer_one() {
     for reason in [
@@ -1205,7 +1145,6 @@ async fn a_delayed_notice_describes_the_marked_turn_not_a_newer_one() {
         .await;
         assert_eq!(parent_pushes(&orch).await.len(), 1, "{reason:?}");
 
-        // Messaged, the child ends another turn, uncut and with no commits.
         let newer = steered_turn_ends(&orch, n + 1, false).await;
         say(
             &orch,
@@ -1243,9 +1182,6 @@ async fn a_delayed_notice_describes_the_marked_turn_not_a_newer_one() {
     }
 }
 
-/// A cut first turn gets the cut's words, not the reminder; a cut turn after
-/// it is steered again rather than reported; cuts past the cap tell the
-/// parent in the words every cut surface uses.
 #[tokio::test(flavor = "multi_thread")]
 async fn cut_turns_are_re_steered_then_reported_as_cuts() {
     let orch = fixture("handoff-followup-cut.db").await;
@@ -1281,9 +1217,6 @@ async fn cut_turns_are_re_steered_then_reported_as_cuts() {
     );
 }
 
-/// A node steered before steers were counted (no count, no head, the steer
-/// under its unnumbered key) still reads its steer as seen: a quiet turn marks
-/// it, and a cut turn is steered again as the second steer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_steered_before_steers_were_counted_is_still_judged() {
     const UNCOUNTED: &str = "UPDATE jobs SET handoff_followup_nudges = 0,
@@ -1318,8 +1251,6 @@ async fn a_node_steered_before_steers_were_counted_is_still_judged() {
     );
 }
 
-/// A head that cannot be read is no progress, so the node is marked `quiet`
-/// rather than steered again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_head_counts_as_no_progress() {
     let orch = fixture("handoff-followup-unreadable-head.db").await;
@@ -1333,9 +1264,6 @@ async fn an_unreadable_head_counts_as_no_progress() {
     );
 }
 
-/// A detached batch's settlement queues the owed notice that resumes the node,
-/// so the node stays left alone; once the batch has settled and its notice is
-/// delivered, a quiet turn end is judged as any other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settled_detached_batch_hands_the_node_back_to_the_follow_up() {
     const BATCH: &str =
@@ -1387,7 +1315,6 @@ async fn a_settled_detached_batch_hands_the_node_back_to_the_follow_up() {
     assert_eq!(settle_at(&orch, None).await, MissingHandoff::Asked);
 }
 
-/// Every gated steer addressed to the builder that names an unsubmitted head.
 async fn unsubmitted_steers(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
@@ -1409,7 +1336,6 @@ async fn unsubmitted_steers(orch: &Orchestrator) -> Vec<String> {
         .unwrap()
 }
 
-/// Record the builder's `create-pr` written at `head` as its submission.
 pub async fn submit_head(orch: &Orchestrator, artifact: &str, version: i64, head: &'static str) {
     orch.db
         .local
@@ -1441,16 +1367,9 @@ pub async fn submit_head(orch: &Orchestrator, artifact: &str, version: i64, head
     assert!(submitted.recorded().is_some(), "{submitted:?}");
 }
 
-/// A published delivery builder resting at its submitted head owes no
-/// handoff; once it commits past the submission, its clean turn end owes a
-/// steer naming the unsubmitted head, a replay of that turn end asks nothing
-/// more, and a new submission ends the episode so the next unsubmitted head is
-/// asked afresh.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gated_builder_owes_its_handoff_by_head_not_by_artifact() {
     let orch = fixture("handoff-followup-gated.db").await;
-    // Gated from the start, as a delivery job is from materialization: its
-    // turn end owes nothing it cannot judge by head.
     orch.db
         .local
         .execute(
@@ -1516,8 +1435,6 @@ async fn a_gated_builder_owes_its_handoff_by_head_not_by_artifact() {
     assert_eq!(unsubmitted_steers(&orch).await.len(), 2);
 }
 
-/// A run request the node filed and that is still open will wake it when it
-/// settles: its turn end owes nothing yet.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_run_request_leaves_the_node_alone() {
     let orch = fixture("handoff-followup-run-request.db").await;
@@ -1532,7 +1449,6 @@ async fn an_open_run_request_leaves_the_node_alone() {
     assert!(steers(&orch).await.is_empty());
 }
 
-/// A run request filed from the builder's run, still open.
 pub const OPEN_RUN_REQUEST: &str =
     "INSERT INTO request_cohorts(id, workspace_id, kind, state, created_at, updated_at)
        VALUES ('cohort', 'w', 'rebuild', 'open', 11, 11);
@@ -1545,7 +1461,6 @@ pub const OPEN_RUN_REQUEST: &str =
        VALUES ('rr', 'rq', 'cairn://p/prj/2/1/builder', 'run-b', '{}',
                'cairn://p/prj/2/1/builder', 'rebuild please', '{}', '{}', 'key', 1, 11);";
 
-/// Gate the builder as a delivery job is from materialization.
 async fn gate_builder(orch: &Orchestrator) {
     orch.db
         .local
@@ -1557,9 +1472,7 @@ async fn gate_builder(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// File a child issue `gc` under the builder's issue, spawned by `spawner`,
-/// with one execution in `status`. `held` is filed the way an authored hold is
-/// filed as a new attempt: `pending`, unsequenced, with an unmet `after` gate.
+// WHY: Model an authored hold as an unsequenced pending attempt with an unmet after gate.
 async fn add_child_issue(orch: &Orchestrator, spawner: &str, status: &str) {
     let execution = if status == "held" {
         "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,lifecycle,started_at,seq)
@@ -1585,10 +1498,6 @@ async fn add_child_issue(orch: &Orchestrator, spawner: &str, status: &str) {
         .unwrap();
 }
 
-/// A coordinator ends many clean turns while its children build. A live child
-/// whose attention routes to it, running or held behind an `after` gate, is
-/// what resumes it, so its unsubmitted head owes nothing; once the child
-/// resolves, the same head is owed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gated_coordinator_awaiting_a_live_child_owes_no_submission() {
     for (index, status) in ["running", "held"].into_iter().enumerate() {
@@ -1622,8 +1531,6 @@ async fn a_gated_coordinator_awaiting_a_live_child_owes_no_submission() {
     }
 }
 
-/// A live child of the same issue whose attention routes to another node
-/// awaits nothing of this one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_child_routed_elsewhere_exempts_nothing() {
     let orch = fixture("handoff-followup-child-elsewhere.db").await;
@@ -1647,8 +1554,6 @@ async fn a_live_child_routed_elsewhere_exempts_nothing() {
     );
 }
 
-/// An ungated coordinator is not steered for its missing artifact while a
-/// child it spawned is still being worked.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ungated_coordinator_awaiting_a_live_child_is_untouched() {
     let orch = fixture("handoff-followup-live-child-ungated.db").await;

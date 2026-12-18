@@ -1,24 +1,3 @@
-//! Session lifecycle management
-//!
-//! This module handles cleanup, finalization, and stopping of backend sessions,
-//! including cascading stops to child runs.
-//!
-//! ## Warm Process Retention
-//!
-//! When a turn completes successfully, processes can be transitioned to "warm" state
-//! instead of being terminated. Warm processes:
-//! - Keep their stdin open for follow-up messages
-//! - Retain their MCP authentication token
-//! - Preserve Claude's conversation cache
-//! - Can be reused for continuation without spawning a new process
-//!
-//! The implementation is split into cohesive submodules behind this facade:
-//! - [`common`] — turn/run state-transition primitives and id-keyed lookups
-//! - [`stop`] — stop/kill/suspend paths
-//! - [`unanswered_calls`] — answering the tool calls an interrupted turn left open
-//! - [`review_push`] — review-push creation and turn-end emitters
-//! - [`finalize`] — warm transition, run finalization
-
 mod backend_turn;
 pub(crate) use backend_turn::is_codex_retry_terminal_reason;
 pub(crate) mod child_attention;
@@ -163,25 +142,12 @@ pub(crate) use review_push::record_bounded_rearm_lookup_failure;
 #[cfg(any(test, feature = "test-utils"))]
 pub use stop::{stop_session_internal, StopReason};
 
-/// CAIRN-4609: the parent-facing stalled-child fact — which shapes produce it,
-/// which quiet-but-healthy shapes must not, and that repeated deaths update one
-/// notice rather than accumulating wakes.
 #[cfg(test)]
 mod child_stall_tests;
-/// cairn/4835: the parent-facing fact for a child whose one restart resume did
-/// not take — which row shapes produce it, which must not, and that one episode
-/// is one wake however many ticks and boots observe it.
 #[cfg(test)]
 mod child_unresumed_tests;
-/// Tenet 1548: the dead-air clock through time: the sweep's re-settlement,
-/// the backoff ladder while seated, the operator's one notice, and every
-/// pause that holds it.
 #[cfg(test)]
 mod dead_air_tests;
-/// cairn/8038, cairn/9130: a recipe node whose turn ends without its terminal
-/// artifact is steered, steered again while it commits or is cut off up to a
-/// cap, then marked idle without handoff with its parent told; self-suspended
-/// or finished nodes are left alone.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod handoff_followup_tests;
 #[cfg(test)]
@@ -189,20 +155,9 @@ mod operator_command_handoff_tests;
 #[cfg(test)]
 mod watchdog_recovery_tests;
 
-/// CAIRN-3104: the decide-and-record half of the crashed-resume digest-reseed
-/// fallback, exercised against a migrated database. These cover what the pure
-/// predicate cannot — that the widened `runs` query reads the right columns,
-/// that the notice lands in the transcript, and that the per-session claim holds
-/// across a duplicate finalize.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod reseed_fallback_tests;
 
-/// CAIRN-1582: a run that completes via the terminal-tool warm transition
-/// (instead of `finalize_run`) must still carry the full completion contract —
-/// wake a suspended delegated parent and signal the internal completion
-/// broadcast. CAIRN-1576 routed terminal-tool completion through
-/// `transition_to_warm_state`, and that path had dropped both, leaving batch
-/// parents hung forever.
 #[cfg(test)]
 mod thread_task_completion_tests;
 #[cfg(test)]
@@ -210,16 +165,9 @@ mod turn_end_tail_tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod warm_completion_tests;
 
-/// CAIRN-1882: the work-turn idle edge is the single creator of a review push.
-/// These cover the canonical scenarios from `docs/attention-redesign.md`: a
-/// reviewable work-turn idle pushes exactly one `review:{issue}` to each watcher
-/// (never to the producing node), an idle with no reviewable output does not, and successive idles supersede to one
-/// undelivered row.
 #[cfg(test)]
 mod review_push_tests;
 
-/// The review-push fixtures core's tests share with the artifact-write tests
-/// in cairn-mcp, which reach the review edge through the write handler.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod review_push_testing {
     use super::evaluate_review_readiness;
@@ -260,11 +208,7 @@ pub mod review_push_testing {
         .build()
     }
 
-    /// Producing builder node `j-prod` (issue `i-rev` / `cairn://p/prj/7`, exec
-    /// seq 1) whose just-ended turn carries `start_reason`, a watcher job
-    /// `j-watch` on its parent issue, and active subscriptions for BOTH so the producing
-    /// node's self-exclusion is exercised. The watcher is mid-turn, so a push
-    /// queues for that turn instead of resuming it and taking delivery.
+    // WHY: Keep the watcher mid-turn so the push stays queued for assertions; subscribe the producer too to exercise self-exclusion.
     pub async fn seed(db: &LocalDb, start_reason: &str) {
         db.execute_script(format!(
                 "
@@ -316,12 +260,9 @@ pub mod review_push_testing {
     }
 
     pub async fn run_review_push(orch: &Orchestrator) {
-        // Both trigger edges now run through the single readiness evaluator; this
-        // helper models any semantic or recovery re-evaluation edge.
         evaluate_review_readiness(orch, "i-rev").await;
     }
 
-    /// [`seed_reviewed_plan`] before any review of the plan exists.
     pub async fn seed_plan_under_parent() -> Orchestrator {
         let db = test_db().await;
         seed(&db, "initial").await;
@@ -351,7 +292,6 @@ pub mod review_push_testing {
         test_orchestrator(db)
     }
 
-    /// The builder's turn that makes the change: started at 100, ended at 300.
     pub async fn builder_turn(orch: &Orchestrator) {
         orch.db
             .local
@@ -364,9 +304,6 @@ pub mod review_push_testing {
             .unwrap();
     }
 
-    /// The builder's run sends the parent a steer direct at `at`, written as the
-    /// send path writes it: the message, its recipient row, and the waking
-    /// `direct:` push. Returns the push key.
     pub async fn builder_messages_parent(orch: &Orchestrator, id: &str, at: i64) -> String {
         orch.db
             .local

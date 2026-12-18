@@ -1,6 +1,3 @@
-//! Host policy for backend turn completion. Provider facts arrive as a typed
-//! report; run finalization and task resumption stay here.
-
 use crate::agent_process::completion::{
     ProviderInterruption, SessionLifetime, SessionTurnCompletion, SessionTurnOutcome,
 };
@@ -17,15 +14,12 @@ use std::sync::Arc;
 
 pub(crate) use cairn_session::agent_process::completion::TurnFailureDisposition;
 
-/// Decisions already made by host recovery. These are not provider outcomes.
 pub use cairn_session::agent_process::completion::CodexTurnContext;
 
 pub(crate) fn is_codex_retry_terminal_reason(reason: &str) -> bool {
     CodexRetryTerminal::from_exit_reason(reason).is_some()
 }
 
-/// Apply a report after the backend has flushed its final transcript chunks.
-/// Usage is attributed to the reader's accepted turn, never a moving current pointer.
 pub fn apply_codex_turn_completion(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
@@ -46,9 +40,7 @@ pub fn apply_codex_turn_completion(
     {
         return;
     }
-    // Accounting writes only the bound owner's own result row, so a reader
-    // whose registration was retired (host shutdown) still records it; every
-    // lifecycle effect below requires the registration to be current.
+    // WHY: A retired reader still owes accounting to its bound result row, but must not act on the replacement registration.
     let retired = || {
         context.accounting_only
             || context
@@ -192,9 +184,7 @@ pub fn apply_codex_turn_completion(
                 }
             },
         );
-        // A park/Stop can win launch authority after the initial owner check.
-        // Its shared disposition preserves accounting without finalizing its
-        // successor or publishing completion effects for the retired work.
+        // WHY: Park or stop can revoke launch authority after the first owner check; keep accounting without publishing lifecycle effects.
         if !claimed && retired() {
             store_accounting_only_completion(
                 orch,
@@ -225,9 +215,6 @@ pub fn apply_codex_turn_completion(
                 None,
             );
 
-            // A delegated task's persistent session keeps its run live across
-            // turns, exactly like a top-level run: the re-prompt, follow-up and
-            // wait-resolved turns it takes next all start on this run.
             if super::finalize::transition_owned_completion_to_warm(
                 orch,
                 &context.process_identity,
@@ -238,8 +225,7 @@ pub fn apply_codex_turn_completion(
             }
         }
         SessionTurnOutcome::Interrupted(interruption) => {
-            // Stored even without usage: it is the ledger's record of who
-            // stopped the turn.
+            // WHY: Interruption results record who stopped the turn even when no usage was reported.
             store_usage_result_event(
                 orch,
                 run_db,
@@ -291,10 +277,7 @@ pub fn apply_codex_turn_completion(
                     &format!("Codex turn failed: {}", status),
                 );
             }
-            // A failed provider turn on a persistent session ends the turn, not
-            // the process: the run stays live and the native conversation is
-            // kept. A delegated child or workflow still fails terminally, so the
-            // parent waiting on it hears the failure instead of a stranded child.
+            // WHY: A persistent session can keep its conversation after a failed turn; a delegated child must still unblock its waiting parent.
             if completion.session_lifetime == SessionLifetime::Persistent
                 && !super::finalize::run_fails_terminally(orch, run_id)
             {
@@ -330,7 +313,6 @@ pub fn apply_codex_turn_completion(
                     log::warn!("provider-failure queued delivery flush failed: {error}");
                 }
             }
-            // Terminal failures were claimed before publishing their result above.
         }
     }
 }
@@ -375,8 +357,6 @@ fn store_accounting_only_completion(
     );
 }
 
-/// The `result:interrupted` event's record of who stopped the turn, so the
-/// ledger answers it without the watchdog's lease table.
 fn interruption_record(
     db: &LocalDb,
     run_id: &str,
@@ -431,28 +411,16 @@ fn interruption_record(
     record
 }
 
-/// What an interrupted Codex turn's Cairn turn becomes, by who asked for it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum InterruptSettlement {
-    /// The turn handed its work off through a terminal tool: it completes.
     Handoff,
-    /// It was cut off before finishing: interrupted, with this reason.
     Interrupted(TurnEndReason),
-    /// Whoever asked has already settled the Cairn turn (a stop settles it
-    /// `user_stop`, a park yields it), or the provider turn was never Cairn's
-    /// (a deferred goal turn): nothing is written over that.
     AlreadySettled,
-    /// The process is being torn down. The teardown finalizes the run right
-    /// after, and its finalization settles the turn by the teardown's own
-    /// exit reason, so this abort writes nothing and warms nothing: the
-    /// result cannot depend on whether the abort beat the process exit.
+    // WHY: Teardown owns settlement, so the result cannot depend on whether the provider abort or process exit arrives first.
     Teardown,
 }
 
-/// Decide [`InterruptSettlement`]. A provider abort with no recorded cause
-/// was the provider's own and cuts the turn off. It must never read as
-/// complete; that is how a watchdog's own kill was once mistaken for a
-/// natural completion and no successor started (cairn/4634).
+// WHY: An unexplained abort cannot count as completion: a watchdog kill could otherwise suppress continuation.
 pub(crate) fn interrupt_settlement(
     terminal_tool_called: bool,
     cause: Option<&InterruptCause>,
@@ -473,18 +441,14 @@ pub(crate) fn interrupt_settlement(
             | InterruptCause::DurablePark
             | InterruptCause::GoalDeferral,
         ) => InterruptSettlement::AlreadySettled,
-        // A pooled thread is released only as its run is torn down.
         Some(InterruptCause::Teardown { .. } | InterruptCause::ThreadRelease) => {
             InterruptSettlement::Teardown
         }
-        // A one-shot call is read by its own reader and owns no Cairn turn.
+        // WHY: A one-shot reader owns no Cairn turn to settle.
         Some(InterruptCause::OneShotStop) => InterruptSettlement::AlreadySettled,
     }
 }
 
-/// An interrupted Codex turn settles as [`interrupt_settlement`] decides, and
-/// the process then ends warm: the run stays live and the native conversation
-/// is kept.
 fn handle_codex_interrupted_turn(
     orch: &Orchestrator,
     emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
@@ -556,8 +520,6 @@ fn handle_codex_interrupted_turn(
 mod tests {
     use super::*;
 
-    /// Every cause, and no cause, settles an interrupted Codex turn the one
-    /// way it should. None of them is a crash or a failure.
     #[test]
     fn every_interrupt_cause_settles_its_turn_truthfully() {
         let teardown = |exit_reason: &str| InterruptCause::Teardown {
