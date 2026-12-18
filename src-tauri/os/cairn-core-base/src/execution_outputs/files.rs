@@ -1,7 +1,3 @@
-//! File operations on a verified build volume. On Unix the marker and the
-//! output directory are opened relative to the same root handle, so replacing
-//! the mount path cannot redirect an already authorized mutation.
-
 use cairn_common::executor_paths::BuildRootDeclaration;
 use cairn_common::home_retention::EXECUTION_OUTPUTS_DIR;
 use std::ffi::OsStr;
@@ -147,6 +143,7 @@ fn anchored(build: &BuildRootDeclaration, create: bool) -> io::Result<Directory>
             build.path.display().to_string(),
         )
     };
+    // WHY: Verify the marker and open output beneath one handle so a remount cannot redirect writes.
     let root = openat(CWD, &build.path, flags, Mode::empty()).map_err(|_| unavailable())?;
     let mut marker = String::new();
     open_at(&root, OsStr::new(BUILD_ROOT_MARKER), OFlags::RDONLY)

@@ -625,13 +625,17 @@ the request open defers the work without discarding the ordinary index. Boot
 checks metadata against the serving generation; it does not build the new
 generation's authored-address index in the predecessor's metadata.
 
-The approved action builds a separate generation from the source records, then
-replays changes that the serving index already acknowledged. New writes remain
+The approved action builds a separate generation from the source records,
+including sources registered on the serving index after boot. It replays changes
+that the serving index already acknowledged, first while drains continue and
+then under the drain gate. New writes remain
 in the ordinary outbox. Cutover excludes old-generation drains, publishes the
 replacement pointer and directs new queries to the replacement. Each query
 pins one generation for ranking, metadata and excerpts. If the build fails or
 is interrupted before publication, the old index still serves. A restart after
 publication opens the replacement; the old files are not overwritten in place.
+Recovery recognizes a published replacement by its active generation as well as
+its schema, since a fresh index can already be on the current schema.
 Cutover is refused when more than 250,000 changes were captured during the
 build (`UPGRADE_CAPTURE_LIMIT`); the prior index keeps serving.
 

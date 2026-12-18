@@ -1,5 +1,3 @@
-//! Shared locator and writer admission for terminal and process output.
-
 use super::*;
 use crate::db::DbState;
 use cairn_common::executor_paths::{read_build_root_marker, BuildRootDeclaration};
@@ -20,8 +18,6 @@ const FIFO_PAGE: &str = "FROM execution_outputs
       AND evicted_at IS NULL AND (created_at, id) > (?3, ?4)
     ORDER BY created_at, id LIMIT ?5";
 
-// One tally per output directory. Initial/restart accounting includes live,
-// pinned and abandoned compaction temporaries, not just settled DB rows.
 type DiskTally = Arc<Mutex<Usage>>;
 static DISK: LazyLock<Mutex<HashMap<PathBuf, DiskTally>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -55,7 +51,6 @@ impl DiskMutation {
             drop(usage);
             let measured = measure_root(dir)?;
             usage = tally.lock().unwrap_or_else(|error| error.into_inner());
-            // No mutation can begin before the first tally is published.
             usage.bytes.get_or_insert(measured);
         }
         let projected = usage
@@ -99,7 +94,6 @@ static OWNERS: LazyLock<Mutex<HashMap<String, Weak<OwnerLock>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static PRESSURE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// The database routing and writer state owned by one engine instance.
 #[derive(Clone, Copy)]
 pub struct OutputAccess<'a> {
     pub db: &'a DbState,
@@ -130,7 +124,6 @@ pub fn spawn_maintenance(db: Arc<DbState>, config_dir: PathBuf) {
     });
 }
 
-/// Serializes capture ownership changes with maintenance and accepted writers.
 pub async fn ownership_guard(key: &str) -> OwnedMutexGuard<()> {
     owner_lock(key).lock_owned().await
 }
@@ -185,7 +178,6 @@ impl BatchWriter {
 }
 
 impl WriterBook {
-    // The owner guard, not this map, serializes a writer's file operations.
     fn take(&self, key: &str) -> Option<BatchWriter> {
         self.writers
             .lock()
@@ -273,7 +265,6 @@ impl CaptureRoots {
                     .home
                     .with_file_name(cairn_common::home_retention::LEGACY_TERMINAL_OUTPUT_DIR)
                     .join(&filename);
-                // A previous drain may have renamed before publishing the new locator.
                 return Ok(if legacy.exists() {
                     legacy
                 } else {
@@ -310,7 +301,7 @@ pub(super) fn verify(build: Option<&BuildRootDeclaration>) -> io::Result<()> {
 
 pub(super) fn ensure_dir(dir: &Path, build: Option<&BuildRootDeclaration>) -> io::Result<()> {
     verify(build)?;
-    // Never recursively recreate the mount point or its configured root.
+    // WHY: Recreating a missing volume root can put captures on the wrong disk.
     match std::fs::create_dir(dir) {
         Ok(()) => Ok(()),
         Err(error)
@@ -392,7 +383,6 @@ fn unavailable(root: Option<&Path>) -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, root)
 }
 
-/// Prepared outside the receipt transaction so discovery never holds a write lock.
 #[derive(Clone)]
 pub struct BatchCapture {
     id: String,
@@ -688,10 +678,6 @@ pub async fn read_owner(
     .map(Some)
 }
 
-/// The retained bytes of `owner` at logical offsets `from..from + max`. A
-/// `from` below the first retained byte starts at that byte instead; one past
-/// the end returns no bytes. The snapshot's `start_offset` says where the bytes
-/// begin and its `committed_offset` whether more follow them.
 pub async fn read_owner_range(
     access: OutputAccess<'_>,
     owner: &OutputOwner,
@@ -710,19 +696,13 @@ pub async fn read_owner_range(
     .map(Some)
 }
 
-/// Which retained bytes a read loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadWindow {
-    /// The last `n` bytes, or the whole capture.
     Tail(Option<usize>),
-    /// Logical offsets `from..from + max`, clamped to what is retained.
     Range { from: u64, max: usize },
 }
 
 impl ReadWindow {
-    /// The file span `[start, end)` this window covers, for a file of `len`
-    /// bytes whose captured bytes begin at `base` and stand for logical offset
-    /// `dropped` onward.
     fn span(self, base: u64, len: u64, dropped: u64, whole_cap: usize) -> (u64, u64) {
         match self {
             Self::Tail(bytes) => {
@@ -792,7 +772,6 @@ fn read_window(
             let dropped = parse_compacted_marker(&head[..read]).unwrap_or_default();
             snapshot.dropped_bytes = dropped;
             let base = marker_bytes(dropped);
-            // Unmoved legacy files can still have their original 24 MiB cap.
             let whole_cap = if record.location.root == "legacy_home" {
                 24 * 1024 * 1024
             } else {
@@ -822,8 +801,6 @@ fn read_window(
             }
             if record.is_capturing() {
                 if record.terminal_id.is_some() || record.writer_attempt.is_some() {
-                    // A backup keeps registrations, not their files or writer
-                    // handles. An absent registered log is not a live stream.
                     snapshot.state = OutputState::Evicted { at: None };
                     snapshot.capture = "incomplete".to_owned();
                     snapshot.capture_note.get_or_insert_with(|| {
@@ -859,8 +836,6 @@ impl TerminalLog {
                     .build_for(&record.location)
                     .filter(|build| record.location.identity.as_deref() == Some(build.id.as_str()));
                 if let Some(build) = build.filter(|_| error.kind() == io::ErrorKind::NotConnected) {
-                    // The registration still names this volume. Keep a dormant
-                    // writer so a later chunk can resume after the same drive reattaches.
                     let path = build
                         .path
                         .join(EXECUTION_OUTPUTS_DIR)
@@ -886,8 +861,6 @@ impl TerminalLog {
     }
 }
 
-/// Finalize the terminal row that still owns this capture. Recovery can
-/// repoint a capture to a successor while an older exit callback is queued.
 pub async fn finalize_terminal(
     db: &LocalDb,
     roots: &CaptureRoots,
@@ -926,8 +899,6 @@ pub async fn finalize_terminal(
     finalize(db, &record.id, end, now).await
 }
 
-/// The released residency proves no PTY writer survives. Keep any captured
-/// bytes but never infer a process verdict or complete stream from the release.
 pub async fn finish_released_terminals(
     access: OutputAccess<'_>,
     job_id: Option<&str>,
@@ -972,7 +943,6 @@ pub async fn finish_released_terminals(
     }
 }
 
-/// Bounded maintenance never treats a missing writer handle as liveness evidence.
 pub async fn prune(db: &DbState, roots: &CaptureRoots, now: i64) -> DbResult<PruneReport> {
     let mut report = PruneReport::default();
     for db in db.all_dbs().await {
@@ -1016,8 +986,7 @@ async fn reload_candidate(
     }))
 }
 
-// Hold the guards for the rows actually unlinked until their page commits.
-// Never wait for a second guard while holding any of the page's guards.
+// WHY: Keep unlinked owners guarded through commit; waiting for another guard can deadlock.
 #[derive(Default)]
 struct PrunePage {
     guards: HashMap<String, OwnedMutexGuard<()>>,
@@ -1053,7 +1022,6 @@ impl PrunePage {
 async fn prune_db(db: &LocalDb, roots: &CaptureRoots, now: i64) -> DbResult<PruneReport> {
     let mut report = PruneReport::default();
 
-    // Claimed writers are settled by adoption, not by receipt maintenance.
     let interrupted = db
         .query_all(
             format!("SELECT o.id {UNCLAIMED_INTERRUPTED} LIMIT ?1"),
@@ -1098,8 +1066,6 @@ async fn prune_db(db: &LocalDb, roots: &CaptureRoots, now: i64) -> DbResult<Prun
 
     drain_legacy(db, roots, &mut report).await?;
 
-    // Explicit deletion and age expiry are separate seeks. The latter keeps a
-    // tombstone while the owning address still exists.
     for explicit in [true, false] {
         let (column, state_filter) = if explicit {
             ("delete_requested_at", "")
@@ -1178,7 +1144,6 @@ async fn prune_db(db: &LocalDb, roots: &CaptureRoots, now: i64) -> DbResult<Prun
                 continue;
             }
         };
-        // Leave headroom for an appending chunk and a compaction replacement.
         let target = cap.saturating_sub(roots.headroom);
         let mut after = (i64::MIN, String::new());
         for _ in 0..PRUNE_PAGES {
@@ -1223,8 +1188,6 @@ async fn prune_db(db: &LocalDb, roots: &CaptureRoots, now: i64) -> DbResult<Prun
         }
     }
 
-    // Superseded generations are no longer addressable. Preserve the newest
-    // tombstone, using the same indexed chain as owner reads.
     report.deleted += db
         .execute(
             "DELETE FROM execution_outputs WHERE id IN (
@@ -1255,7 +1218,6 @@ fn refresh_disk(dir: &Path) -> io::Result<u64> {
     };
     let total = measure_root(dir)?;
     let mut usage = tally.lock().unwrap_or_else(|error| error.into_inner());
-    // A scan overlapping writes is not an authoritative replacement tally.
     if usage.mutations == 0 && usage.epoch == epoch {
         usage.bytes = Some(total);
     }
@@ -1352,7 +1314,6 @@ async fn publish_prune_page(
     Ok(())
 }
 
-// The FIFO index also starts with storage_root, but cannot supply this order.
 const LEGACY_DRAIN_PAGE: &str =
     "SELECT id FROM execution_outputs INDEXED BY execution_outputs_legacy
     WHERE storage_root = 'legacy_home' AND capture <> 'capturing'
@@ -1400,7 +1361,6 @@ async fn drain_legacy(
                 report.failed += 1;
                 continue;
             }
-            // Both directories share the home budget. Rename does not grow it.
             let moved = {
                 DiskMutation::begin(&roots.home, u64::MAX, 0).and_then(|_mutation| {
                     ensure_dir(&roots.home, None).and_then(|()| std::fs::rename(&source, &target))
@@ -1411,9 +1371,6 @@ async fn drain_legacy(
                 continue;
             }
         }
-        // A rename already visible here is adopted after an interrupted pass.
-        // Legacy files used a larger cap. The settled writer cannot be holding
-        // the file open, so normalize it before publishing the new locator.
         let mut bytes = file_bytes(&target);
         if bytes > MAX_BYTES {
             let mut log = TerminalLog::open_path(&id, target.clone(), false, None);
@@ -1434,8 +1391,7 @@ async fn drain_legacy(
         ).await?;
     }
 
-    // Only the old writer's exact names belong to this drain. A registered
-    // writer owns its file (and temp file) even when orch has no live handle.
+    // WHY: A registration owns its filenames even when no writer handle survives.
     if let Ok(entries) = std::fs::read_dir(&legacy) {
         let mut removed = 0;
         for entry in entries.flatten() {
@@ -1730,8 +1686,6 @@ mod tests {
             assert_eq!(read_record(&roots, record, None).unwrap().bytes, b"12345");
         }
 
-        // A crash after unlink but before the page publishes must not present
-        // a successful empty result or invent an eviction timestamp.
         let b = load(&db, &b.id).await.unwrap().unwrap();
         std::fs::remove_file(roots.record_path(&b).unwrap()).unwrap();
         let gap = read_record(&roots, &b, None).unwrap();
@@ -1945,7 +1899,6 @@ mod tests {
 
     #[test]
     fn a_range_maps_logical_offsets_onto_the_retained_file() {
-        // A compacted file: a 30-byte marker, then logical bytes 1000..1070.
         let (base, len, dropped) = (30, 100, 1000);
         let span = |from, max| ReadWindow::Range { from, max }.span(base, len, dropped, 1 << 20);
         assert_eq!(span(1010, 20), (40, 60), "inside the retained bytes");

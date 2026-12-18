@@ -1,26 +1,3 @@
-//! Durable promotion of the image blocks a read produced.
-//!
-//! Reading an image is one act that has to land with two audiences. The agent
-//! gets the bytes as a native MCP image content block; the user gets whatever
-//! the transcript kept, and a transcript keeps a tool result's *text*, not its
-//! content blocks. Without promotion the second audience sees an empty section
-//! for an image the agent could describe in detail.
-//!
-//! So every image a producer emitted is stored content-addressed in the owning
-//! project's content store here, and the resulting
-//! `cairn://p/{KEY}/{issue}/images/{n}` URI rides back on the block for the composer
-//! to render as a markdown reference. This is the same promotion
-//! [`crate::durable_content`] performs for messages, issue descriptions, and
-//! artifacts, moved to the read seam so the image outlives the worktree, no
-//! filesystem path (and therefore no asset-protocol scope) is involved, and no
-//! agent has to remember a second deliberate embedding step.
-//!
-//! Promotion is best-effort, unlike the durable-write path's fail-closed
-//! behavior: a read that cannot store its bytes still has an image to hand the
-//! agent, and failing the whole read would be a strictly worse outcome. A refusal
-//! is reported in the segment body instead of vanishing, because a silently blank
-//! image section is the exact failure this module exists to remove.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -34,9 +11,6 @@ use cairn_common::protocol::CallbackRequest;
 
 type StoreFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 
-/// The content-addressed sink promoted image bytes go to. Injected so the
-/// promotion policy — which blocks are eligible, and how a refusal is reported —
-/// is exercised without an orchestrator or a database.
 trait ImageStore: Sync {
     fn store<'a>(&'a self, bytes: Vec<u8>) -> StoreFuture<'a>;
 }
@@ -49,9 +23,6 @@ struct ProjectStore {
 impl ImageStore for ProjectStore {
     fn store<'a>(&'a self, bytes: Vec<u8>) -> StoreFuture<'a> {
         Box::pin(async move {
-            // A promoted block is bytes and nothing else — no filename and no
-            // identity to attribute it to — so the record carries the neutral
-            // name and no provenance rather than an invented one.
             crate::attachments::store_attachment_bytes(
                 &self.db,
                 &self.scope,
@@ -67,17 +38,12 @@ impl ImageStore for ProjectStore {
     }
 }
 
-/// Whether any block in one result still needs promoting. Keeps a text-only batch
-/// — the overwhelming majority — from paying a run lookup.
 fn has_promotable_images(images: &[ImageBlock]) -> bool {
     images
         .iter()
         .any(|image| image.uri.is_none() && !image.data.is_empty())
 }
 
-/// Store every read segment's images. A read is not cited here: the read
-/// renderer writes each stored image's one `![label](uri)` reference, in the
-/// composer that the live batch and archival reconstruction share.
 pub async fn promote_read_images(
     dbs: &DbState,
     request: &CallbackRequest,
@@ -93,16 +59,11 @@ pub async fn promote_read_images(
     }
 }
 
-/// Store every image in a run item's `body` that has no durable address yet,
-/// and cite each stored one in the text beside it. Run output has no renderer
-/// trailer, so this citation is its one reference.
 pub async fn promote_images(dbs: &DbState, request: &CallbackRequest, body: &mut AnchoredText) {
     store_images(dbs, request, body).await;
     cite_stored_images(body);
 }
 
-/// Store every image in `body` that has no durable address yet, recording its
-/// address on the block. A refusal is noted at the end of the text.
 async fn store_images(dbs: &DbState, request: &CallbackRequest, body: &mut AnchoredText) {
     if has_promotable_images(body.images()) {
         match crate::run_context::lookup_run_routed(dbs, request).await {
@@ -127,11 +88,6 @@ async fn store_images(dbs: &DbState, request: &CallbackRequest, body: &mut Ancho
     }
 }
 
-/// Cite every stored image in `body` that the text does not already cite, as a
-/// markdown reference — the only part of an image a transcript keeps. An image
-/// placed in the text is cited on its own line immediately before it, so the
-/// reference and the bytes travel together. An image after all of the text is
-/// cited at the end, which is where its bytes arrive.
 pub fn cite_stored_images(body: &mut AnchoredText) {
     for index in 0..body.images().len() {
         let image = &body.images()[index];
@@ -253,8 +209,6 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfixture")
     }
 
-    /// [`promote_with`] over one segment's body and images, as
-    /// [`promote_read_images`] carries them.
     async fn promote_segment(store: &Fake, segment: &mut ReadSegment) {
         let mut body = AnchoredText::new(
             std::mem::take(&mut segment.body),
@@ -271,8 +225,6 @@ mod tests {
         promote_segment(&store, &mut segments[0]).await;
 
         assert_eq!(segments[0].images[0].uri.as_deref(), Some(STORED));
-        // The reference is composed by the renderer from the block, never spliced
-        // into the producer's body.
         assert!(segments[0].body.is_empty());
     }
 
@@ -288,8 +240,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_storage_refusal_is_reported_in_the_body_not_swallowed() {
-        // A blank image section with no explanation is the failure this module
-        // exists to remove, so a refusal must say so where the user can read it.
         let store = Fake::failing("image exceeds the 5 MiB limit (6000000 bytes)");
         let mut segments = [image_segment("file:huge.png", &png_base64())];
         promote_segment(&store, &mut segments[0]).await;
@@ -303,8 +253,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_note_appends_after_an_existing_body() {
-        // A browser screenshot carries a status banner; the note joins it rather
-        // than replacing it.
         let store = Fake::failing("unsupported image format");
         let mut segments = [image_segment("cairn:~/browser?screenshot", &png_base64())];
         segments[0].body = "Browser: https://example.com".to_string();
@@ -328,7 +276,6 @@ mod tests {
         cite_stored_images(&mut body);
 
         assert_eq!(body.images()[0].uri.as_deref(), Some(STORED));
-        // A trailing image is cited at the end, where its bytes arrive.
         assert_eq!(
             body.text(),
             format!("Axon captured the desktop\n![image]({STORED})")
@@ -340,7 +287,6 @@ mod tests {
         ImageBlock::stored("image/png", "b64", STORED).placed_at(at)
     }
 
-    /// The text immediately before the first image block, as delivered.
     fn text_before_the_image(body: &AnchoredText) -> String {
         let blocks = body.blocks();
         let image = blocks
@@ -355,14 +301,11 @@ mod tests {
 
     #[test]
     fn an_anchored_image_is_cited_in_place_immediately_before_it() {
-        // `[image, text]` from a server: the citation opens the text, then the
-        // bytes, then the description.
         let mut first = AnchoredText::new("its description", vec![stored_at(0)]);
         cite_stored_images(&mut first);
         assert_eq!(first.text(), format!("![image]({STORED})\nits description"));
         assert_eq!(text_before_the_image(&first), format!("![image]({STORED})"));
 
-        // `[text, image, text]`: anchored at the start of the second part.
         let mut between = AnchoredText::new("before\nafter", vec![stored_at(7)]);
         cite_stored_images(&mut between);
         assert_eq!(between.text(), format!("before\n![image]({STORED})\nafter"));
@@ -370,7 +313,6 @@ mod tests {
         let at = between.images()[0].at.unwrap();
         assert!(between.text()[at..].starts_with("after"));
 
-        // Anchored mid-line, the citation still gets a line of its own.
         let mut inline = AnchoredText::new("ab", vec![stored_at(1)]);
         cite_stored_images(&mut inline);
         assert_eq!(inline.text(), format!("a\n![image]({STORED})\nb"));

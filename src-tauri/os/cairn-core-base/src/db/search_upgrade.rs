@@ -1,5 +1,3 @@
-//! Publish a complete search generation without replacing files under readers.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -9,7 +7,6 @@ use crate::storage::{DbError, DbResult, LocalDb, SearchIndex};
 use super::DbState;
 
 impl DbState {
-    /// Target named by the approval; independent of the SQL metadata version.
     pub const SEARCH_UPGRADE_TARGET: &str = "operator-authored-v1";
 
     pub fn open_search(local: Arc<LocalDb>, base: PathBuf) -> DbResult<Self> {
@@ -24,7 +21,6 @@ impl DbState {
         Ok(state)
     }
 
-    /// Pin Tantivy and its companion metadata for the whole query.
     pub fn search_index(&self) -> Arc<SearchIndex> {
         self.search.snapshot()
     }
@@ -33,8 +29,6 @@ impl DbState {
         self.search_path.is_some() && self.search_index().needs_schema_upgrade()
     }
 
-    /// Recovery must distinguish a published upgrade from an index that
-    /// started out on the current schema (for example a fresh search home).
     pub fn search_upgrade_published(&self) -> bool {
         self.search_path.as_ref().is_some_and(|base| {
             let serving = self.search_index();
@@ -48,7 +42,7 @@ impl DbState {
         *self.search_upgrade_phase.read().unwrap()
     }
 
-    /// Called by the approved operator request. Do not call this in boot.
+    // WHY: Boot checks the serving schema; rebuilding requires operator approval.
     pub async fn upgrade_search_index(&self) -> DbResult<usize> {
         let _upgrade = self.search_upgrade_gate.lock().await;
         if !self.search_upgrade_pending() {
@@ -62,14 +56,11 @@ impl DbState {
         let shadow = Arc::new(SearchIndex::open_for_serving(generation_path(
             base, generation,
         ))?);
-        // Sources registered after boot (a project's files, the library)
-        // belong to the serving generation; its replacement indexes them too.
         shadow.inherit_sources(&serving);
         serving.start_upgrade_capture().await;
         let result = async {
             let count = shadow.rebuild_shadow(&self.local).await?;
             progress.set("Replaying search changes");
-            // Replay the long-build backlog without pausing serving drains.
             self.replay(&serving, &shadow, false).await?;
 
             let _drain = self.search.drain_gate.lock().await;
@@ -83,9 +74,6 @@ impl DbState {
         .await;
         if result.is_err() {
             serving.take_upgrade_changes(true).await;
-            // The block owned the only handle to the shadow and has been
-            // dropped, so no query or drain can reach this generation; a retry
-            // builds under a fresh id, so its files would otherwise accumulate.
             discard_unpublished(base, generation);
         }
         result
@@ -124,8 +112,6 @@ fn pointer_path(base: &Path) -> PathBuf {
     base.with_extension("search-active")
 }
 
-/// File-name prefix shared by every replacement generation of `base`. The
-/// pointer shares it too, but `active` never parses as a generation id.
 fn generation_prefix(base: &Path) -> String {
     base.with_extension("search-")
         .file_name()
@@ -137,8 +123,6 @@ fn generation_path(base: &Path, generation: uuid::Uuid) -> PathBuf {
     base.with_file_name(format!("{}{generation}", generation_prefix(base)))
 }
 
-/// What sits beside an index directory: its metadata database and that
-/// database's Turso sidecars (`-wal` and `-log` appended to the `.db` path).
 const COMPANION_SUFFIXES: [&str; 3] = [".db", ".db-wal", ".db-log"];
 
 enum Pointer {
@@ -177,10 +161,6 @@ fn active_path(base: &Path) -> DbResult<PathBuf> {
     }
 }
 
-/// Which generation a directory entry belongs to, if it is an index
-/// directory or companion file of `base` or of one of its replacements.
-/// Anything else in the data directory, including the pointer and names that
-/// merely resemble a generation, is never a candidate.
 fn generation_member(base: &Path, name: &str) -> Option<(PathBuf, bool)> {
     let member = |owner: PathBuf, suffix: &str| {
         if suffix.is_empty() {
@@ -200,7 +180,6 @@ fn generation_member(base: &Path, name: &str) -> Option<(PathBuf, bool)> {
     }
     let rest = name.strip_prefix(generation_prefix(base).as_str())?;
     let (id, suffix) = (rest.get(..36)?, &rest[36..]);
-    // Only the exact form `generation_path` writes.
     let generation = uuid::Uuid::try_parse(id).ok()?;
     if generation.to_string() != id {
         return None;
@@ -208,20 +187,8 @@ fn generation_member(base: &Path, name: &str) -> Option<(PathBuf, bool)> {
     member(generation_path(base, generation), suffix)
 }
 
-/// Remove every search generation other than `serving`, with its companion
-/// files: the predecessor a published upgrade replaced and any generation a
-/// failed or interrupted build left behind.
-///
-/// Safe only before `serving` is opened: the daemon is the single owner of
-/// the data directory (`orch.lock`), so nothing else can be reading a
-/// generation yet. Within a running process a replaced generation may still
-/// be pinned by in-flight queries, whose metadata opens lazily, so replaced
-/// generations wait for this startup sweep. The cache is rebuildable, so every
-/// failure here is logged and ignored.
+// WHY: Only sweep at startup: in-flight queries can open replaced generation metadata lazily.
 fn reclaim_inactive_generations(base: &Path, serving: &Path) {
-    // If the pointer cannot be read, `serving` fell back to `base` without
-    // knowing which generation is published; deleting anything could discard
-    // the real one.
     if let Err(error) = read_pointer(base) {
         log::warn!("Keeping inactive search generations; pointer unreadable: {error}");
         return;
@@ -247,7 +214,6 @@ fn reclaim_inactive_generations(base: &Path, serving: &Path) {
     }
 }
 
-/// Remove a generation this process built but never published.
 fn discard_unpublished(base: &Path, generation: uuid::Uuid) {
     match read_pointer(base) {
         Ok(Pointer::Names(id)) if id == generation => {
@@ -267,8 +233,6 @@ fn discard_unpublished(base: &Path, generation: uuid::Uuid) {
     }
 }
 
-/// Remove one generation member without following links: a symlink, or an
-/// entry of the unexpected kind, is left in place.
 fn remove_member(path: &Path, directory: bool) {
     let file_type = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata.file_type(),
@@ -370,7 +334,6 @@ mod tests {
         for name in unrelated {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
-        // Uppercase is a valid id but not a form `generation_path` writes.
         let foreign = "cairn.search-ABCDEF01-2345-4678-89AB-CDEF01234567".to_string();
         std::fs::create_dir(dir.path().join(&foreign)).unwrap();
         #[cfg(unix)]
@@ -437,7 +400,6 @@ mod tests {
         assert!(base.join("meta.json").is_file());
         assert!(other.join("meta.json").is_file());
 
-        // A generation the pointer names is never discarded.
         let published = uuid::Uuid::new_v4();
         generation_files(&generation_path(&base, published));
         publish(&base, published).unwrap();

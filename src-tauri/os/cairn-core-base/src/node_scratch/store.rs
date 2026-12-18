@@ -1,13 +1,3 @@
-//! The runner's copy of a node scratch: an isolated bare Git store, one per
-//! scratch, at `<cairn home>/node-scratch-store/<project_id>/<scratch_id>.git`.
-//!
-//! This is content storage, not lifecycle state. The scratch's state is the
-//! `node_scratches` row; this store holds the objects that row names, and its
-//! single ref (`refs/heads/head`) exists only so gc keeps the head's objects.
-//! The ref is rewritten from the row before every gc. The store shares no lock
-//! with the project's repository, jj never sees it, and closing the node
-//! deletes the directory.
-
 use std::path::{Path, PathBuf};
 
 use cairn_codec::scratch_tree::{ScratchRepo, TreeFile};
@@ -17,9 +7,7 @@ use super::merge::Tree;
 
 pub const STORE_DIR: &str = "node-scratch-store";
 
-/// Garbage a store may carry beyond twice its head before it is collected.
 const GC_SLACK_BYTES: u64 = 16 * 1024 * 1024;
-/// Every write-back installs a pack; past this many, repack.
 const GC_PACK_LIMIT: u64 = 32;
 
 pub fn store_root(config_dir: &Path) -> PathBuf {
@@ -38,7 +26,6 @@ pub fn open(config_dir: &Path, project_id: &str, scratch_id: &str) -> Result<Scr
     Ok(repo)
 }
 
-/// A commit's files as the merge reads them.
 pub fn tree(repo: &ScratchRepo, commit: Option<&str>) -> Result<Tree, String> {
     Ok(repo
         .files(commit)?
@@ -57,7 +44,6 @@ pub fn tree(repo: &ScratchRepo, commit: Option<&str>) -> Result<Tree, String> {
         .collect())
 }
 
-/// Write `bytes` into the store as a blob and return its id.
 pub fn write_blob(repo: &ScratchRepo, bytes: &[u8]) -> Result<String, String> {
     let output = repo.run(["hash-object", "-w", "--stdin"], Some(bytes))?;
     let oid = String::from_utf8_lossy(&output).trim().to_owned();
@@ -67,7 +53,6 @@ pub fn write_blob(repo: &ScratchRepo, bytes: &[u8]) -> Result<String, String> {
     }
 }
 
-/// Write `tree` as a scratch commit. Fails if any blob is absent.
 pub fn commit(repo: &ScratchRepo, tree: &Tree) -> Result<String, String> {
     let files: Vec<TreeFile> = tree
         .iter()
@@ -83,12 +68,7 @@ pub fn commit(repo: &ScratchRepo, tree: &Tree) -> Result<String, String> {
     repo.commit(&tree, &files)
 }
 
-/// Derive the ref from the authority, then collect garbage once it exceeds
-/// the head or the packs pile up. Returns whether gc ran.
-///
-/// Every state is a parentless commit, so a superseded head is garbage the
-/// moment the ref moves: history never accumulates. Callers hold the
-/// scratch's write lock, so no write-back's objects are in flight.
+// WHY: Callers hold the scratch write lock so prune-now cannot collect an in-flight write-back.
 pub fn maintain(repo: &ScratchRepo, head: Option<&str>, head_bytes: u64) -> Result<bool, String> {
     repo.set_head_ref(head)?;
     let (bytes, packs) = repo.footprint()?;
@@ -101,13 +81,10 @@ pub fn maintain(repo: &ScratchRepo, head: Option<&str>, head_bytes: u64) -> Resu
     Ok(true)
 }
 
-/// Remove a store for good. Renamed aside first, so a reader that races the
-/// removal sees a store that is gone rather than one half-deleted.
 pub fn delete(path: &Path) -> Result<(), String> {
     use std::io::ErrorKind::NotFound;
 
-    // The scratch ID is never reused. Keep the staged path stable so a
-    // failed unlink or a restart can finish the same removal.
+    // WHY: A stable staging name lets closure retry an interrupted unlink.
     let doomed = path.with_extension("deleting");
     if let Err(error) = std::fs::rename(path, &doomed) {
         if error.kind() != NotFound {
@@ -137,7 +114,6 @@ mod tests {
         let repo = open(temp.path(), "project", "scratch").unwrap();
         let mut head: Option<String> = None;
         let mut head_tree = Tree::new();
-        // Enough superseded states to cross the pack limit.
         for round in 0..(GC_PACK_LIMIT + 3) {
             let oid = hash(&repo, format!("round {round}").as_bytes());
             let pack = repo.pack_of(std::slice::from_ref(&oid)).unwrap();
@@ -160,8 +136,6 @@ mod tests {
             head = Some(next);
             head_tree = plan.result;
         }
-        // The ref lags, as it would after a crash between the row's swap and
-        // the ref update: maintenance must rewrite it from the authority.
         repo.set_head_ref(None).unwrap();
         assert!(
             maintain(&repo, head.as_deref(), 8).unwrap(),

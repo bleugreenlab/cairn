@@ -9,14 +9,6 @@ use crate::labels::crud::{
 use cairn_db::models::{CreateLabel, Label};
 use cairn_db::storage::{DbResult, RowExt};
 
-/// Find the label a reference names: its exact id, its display name
-/// case-insensitively, or a name with the same full [`label_key`]. The key arm
-/// keeps prose and slug spellings of the same label ("Needs Review",
-/// "needs-review") on one row instead of minting near-duplicates.
-///
-/// The key arm compares against names, never ids: ids are capped stems, so
-/// two long names sharing a prefix would otherwise resolve to whichever label
-/// minted the stem first.
 async fn find_label_ref(
     conn: &cairn_db::storage::TrackedConnection,
     workspace_id: &str,
@@ -39,14 +31,10 @@ async fn find_label_ref(
             .map_err(|error| error.to_string());
     }
 
-    // A reference with no alphanumerics has an empty key, which names nothing;
-    // matching it would bind it to any other unslugifiable label.
     let key = label_key(value);
     if key.is_empty() {
         return Ok(None);
     }
-    // The key is not expressible in SQL, so this arm walks the workspace
-    // vocabulary; the lowest id wins for determinism.
     let mut labels = list_labels_conn(conn, workspace_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -56,11 +44,6 @@ async fn find_label_ref(
         .find(|label| label_key(&label.name) == key))
 }
 
-/// Resolve a label reference, creating the label when nothing matches.
-///
-/// A label is a descriptor coined in the same breath as the issue it describes,
-/// so a name the vocabulary has not seen yet is a new label rather than a failed
-/// write. Returns the label and whether this call minted it.
 async fn resolve_or_create_label_ref(
     conn: &cairn_db::storage::TrackedConnection,
     workspace_id: &str,
@@ -132,10 +115,6 @@ pub async fn list_labels_for_issues(
     .await
 }
 
-/// Every issue of `project_id`'s labels: the project's issues by
-/// `idx_issues_project_id`, each one's attachments by `issue_labels`' primary
-/// key, each label by its own. A whole project's id list through `json_each`
-/// costs several times this.
 #[cfg(any(test, feature = "test-utils"))]
 const PROJECT_ISSUE_LABELS_SQL: &str = "SELECT il.issue_id,
         l.id, l.workspace_id, l.name, l.color, l.created_at, l.updated_at
@@ -145,7 +124,6 @@ const PROJECT_ISSUE_LABELS_SQL: &str = "SELECT il.issue_id,
   WHERE i.project_id = ?1
   ORDER BY il.issue_id ASC, LOWER(l.name) ASC";
 
-/// [`list_labels_for_issues`] for every issue of one project.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn list_labels_for_project_issues(
     conn: &cairn_db::storage::TrackedConnection,
@@ -154,8 +132,6 @@ pub async fn list_labels_for_project_issues(
     labels_by_issue(conn, PROJECT_ISSUE_LABELS_SQL, params![project_id]).await
 }
 
-/// Run a statement selecting an issue id followed by the label columns, and
-/// group its labels by issue in the statement's order.
 async fn labels_by_issue(
     conn: &cairn_db::storage::TrackedConnection,
     sql: &str,
@@ -173,11 +149,6 @@ async fn labels_by_issue(
     Ok(labels)
 }
 
-/// Replace an issue's labels with `refs`, creating any label the workspace
-/// vocabulary does not have yet.
-///
-/// Returns the labels minted along the way so callers that notify the UI can
-/// refresh the vocabulary, not just the issue's chips.
 pub async fn replace_issue_labels(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -215,7 +186,6 @@ pub async fn replace_issue_labels(
     Ok(created)
 }
 
-/// Add labels without disturbing labels already attached to the issue.
 pub async fn add_issue_labels(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -296,8 +266,6 @@ mod tests {
         db.write(|conn| {
             Box::pin(async move {
                 let id = seed_label(conn, "Needs Review").await;
-                // A slug-only label: its id is the `slugify` fallback, so an
-                // unslugifiable reference must not resolve to it.
                 seed_label(conn, "label").await;
                 for reference in [id.as_str(), "needs review", "Needs-Review"] {
                     let (label, created) =
@@ -321,9 +289,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Ids are capped slugs, so two long names can mint the same stem. The
-    /// stem must not become the identity: each name is its own label, and
-    /// each resolves back to itself by name or by its full slug spelling.
     #[tokio::test]
     async fn names_sharing_a_capped_slug_prefix_are_distinct_labels() {
         let db = test_db().await;
@@ -366,8 +331,6 @@ mod tests {
                     }
                 }
 
-                // The stem spelled as prose is a shorter, different name: it is
-                // a new label, not whichever long name minted the stem first.
                 let stem_prose = created[0].id.replace('-', " ");
                 let (label, minted) =
                     resolve_or_create_label_ref(conn, DEFAULT_WORKSPACE_ID, &stem_prose, 5)
@@ -434,8 +397,6 @@ mod tests {
         .unwrap();
     }
 
-    /// The project-scoped read groups exactly what the id-list read does for
-    /// that project's issues, leaves other projects' out, and seeks indexes.
     #[tokio::test]
     async fn a_projects_labels_are_read_by_index_as_the_id_list_reads_them() {
         let db = test_db().await;
@@ -485,7 +446,6 @@ mod tests {
             .await
             .unwrap()
             .join("\n");
-        // Either of the indexes that lead with `project_id`.
         assert!(plan.contains("USING INDEX idx_issues_project_"), "{plan}");
         assert!(
             plan.contains("USING COVERING INDEX sqlite_autoindex_issue_labels_1"),
@@ -516,8 +476,6 @@ mod tests {
                     vec!["bug".to_string(), "execution-fabric".to_string()]
                 );
 
-                // The same label named as prose resolves to the row the first
-                // attach minted instead of minting a near-duplicate.
                 let created_again =
                     replace_issue_labels(conn, "i-one", &["Execution Fabric".to_string()], 4)
                         .await

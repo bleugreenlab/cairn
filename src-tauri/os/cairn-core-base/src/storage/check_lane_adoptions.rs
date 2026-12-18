@@ -1,6 +1,3 @@
-//! Runner-local claims on remote check attempts. Open claims are debts, not
-//! leases: pruning never expires them, even when their executor stays offline.
-
 use super::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Row};
 
@@ -27,9 +24,6 @@ pub struct Claim {
     pub evidence: Option<String>,
     pub observation_id: Option<String>,
     pub updated_ms: i64,
-    /// The protocol the grant's link negotiated, which an adopted result is
-    /// recorded at whatever link later delivers it. `None` on grants written
-    /// before it was kept.
     pub executor_protocol_version: Option<u32>,
 }
 
@@ -72,7 +66,6 @@ pub async fn insert(db: &LocalDb, claim: &Claim) -> DbResult<()> {
     insert_grant(db, claim, &[]).await
 }
 
-/// The grant and all initial consumers become durable in one commit.
 pub async fn insert_grant(db: &LocalDb, claim: &Claim, waiters: &[Waiter]) -> DbResult<()> {
     let claim = claim.clone();
     let waiters = waiters.to_vec();
@@ -113,7 +106,6 @@ fn encode(value: &impl serde::Serialize) -> DbResult<String> {
         .map_err(|error| DbError::internal(format!("encode check adoption metadata: {error}")))
 }
 
-/// All unresolved attempts, including grants whose runner died abruptly.
 pub async fn open(db: &LocalDb) -> DbResult<Vec<Claim>> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM check_lane_adoptions WHERE state IN ('running','awaiting_adoption','joined') ORDER BY granted_at_ms,request_id,attempt_id"),
@@ -122,8 +114,6 @@ pub async fn open(db: &LocalDb) -> DbResult<Vec<Claim>> {
     ).await
 }
 
-/// Terminal claims remain discoverable so a resent result is not misclassified
-/// as an unowned request.
 pub async fn lookup(db: &LocalDb, request_id: &str, attempt_id: &str) -> DbResult<Option<Claim>> {
     db.query_opt(
         format!("SELECT {COLUMNS} FROM check_lane_adoptions WHERE request_id=?1 AND attempt_id=?2"),
@@ -133,10 +123,6 @@ pub async fn lookup(db: &LocalDb, request_id: &str, attempt_id: &str) -> DbResul
     .await
 }
 
-/// Settled observations are immutable. Cancellation can only be refined to
-/// lost when a stray retained result arrives; that cannot attach an observation.
-/// Open states may recur across multiple runner restarts. Missing optional
-/// metadata preserves what an earlier transition already knew.
 pub async fn transition(
     db: &LocalDb,
     request_id: &str,
@@ -163,7 +149,6 @@ pub async fn transition(
     Ok(())
 }
 
-/// Housekeeping only: age never settles an outstanding adoption debt.
 pub async fn prune(db: &LocalDb) -> DbResult<()> {
     prune_before(db, chrono::Utc::now().timestamp_millis() - RETENTION_MS).await
 }
@@ -185,8 +170,7 @@ async fn prune_before(db: &LocalDb, cutoff_ms: i64) -> DbResult<()> {
         )"
     );
     for _ in 0..PRUNE_MAX_PAGES {
-        // Empty housekeeping must not enter the write pool. Recheck the
-        // predicate in the delete because a waiter can change after the probe.
+        // WHY: A waiter can change after the read-only probe; recheck eligibility in the delete.
         if db
             .query_opt(probe.as_str(), (cutoff_ms,), |row| row.i64(0))
             .await?
@@ -200,8 +184,6 @@ async fn prune_before(db: &LocalDb, cutoff_ms: i64) -> DbResult<()> {
         if deleted < PRUNE_PAGE_SIZE as u64 {
             break;
         }
-        // Each execute commits independently. Cascading waiter deletes can
-        // be expensive, so give other writers a turn between pages.
         tokio::task::yield_now().await;
     }
     Ok(())
@@ -224,13 +206,10 @@ pub struct Waiter {
 }
 
 impl Waiter {
-    /// A withdrawn consumer keeps its observation, but no longer owns adoption.
     pub fn is_cadence_adopter(&self) -> bool {
         self.consumer == "main_cadence" && self.owns_adoption()
     }
 
-    /// A check request's waiter (`consumer_ref` is its `check_requests` id):
-    /// the request's driver adopts the lane after a restart.
     pub fn is_request_adopter(&self) -> bool {
         matches!(
             self.consumer.as_str(),
@@ -246,8 +225,6 @@ impl Waiter {
     }
 }
 
-/// The newest attempt of a physical request, open or settled: what a check
-/// request's row learns about its lane after a restart.
 pub async fn latest_for_request(db: &LocalDb, request_id: &str) -> DbResult<Option<Claim>> {
     db.query_opt(
         format!("SELECT {COLUMNS} FROM check_lane_adoptions WHERE request_id=?1 ORDER BY granted_at_ms DESC, attempt_id DESC LIMIT 1"),
@@ -273,7 +250,6 @@ fn waiter_from_row(row: &Row) -> DbResult<Waiter> {
     })
 }
 
-/// Idempotent registration never reopens an existing consumer.
 pub async fn insert_waiter(db: &LocalDb, waiter: &Waiter) -> DbResult<()> {
     let waiter = waiter.clone();
     db.write(move |conn| {
@@ -319,7 +295,6 @@ pub async fn waiters(db: &LocalDb, request_id: &str, attempt_id: &str) -> DbResu
     ).await
 }
 
-/// Recorded cadence consumers are still open until their report is delivered.
 #[cfg(test)]
 pub async fn open_waiters(db: &LocalDb) -> DbResult<Vec<Waiter>> {
     db.query_all(
@@ -360,8 +335,6 @@ pub async fn transition_waiter(
     Ok(())
 }
 
-/// Preserve the physical item's recording evidence even when its consumer
-/// withdrew first. This does not reopen or deliver the cancelled consumer.
 pub async fn record_cancelled_waiter_observation(
     db: &LocalDb,
     waiter: &Waiter,
@@ -405,8 +378,6 @@ pub async fn record_cancelled_waiter_observation(
     Ok(())
 }
 
-/// Commit the failure decision for the physical grant and every consumer before
-/// the caller cancels remote work or acknowledges its retained result.
 pub async fn settle_failure(
     db: &LocalDb,
     request_id: &str,
@@ -473,9 +444,6 @@ mod tests {
         ))
         .await
         .unwrap();
-        // The rows below are written through today's insert, which names the
-        // column a later migration adds; 0490's rebuild drops it again, and it
-        // is restored after that, as the later migration would.
         const GRANT_PROTOCOL: &str =
             "ALTER TABLE check_lane_adoptions ADD COLUMN executor_protocol_version INTEGER;";
         db.execute_script(GRANT_PROTOCOL).await.unwrap();
