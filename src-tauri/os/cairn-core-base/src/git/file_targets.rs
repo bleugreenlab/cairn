@@ -1,20 +1,13 @@
-//! File target resolution and read-error helpers for MCP handlers.
-
 use std::path::{Component, Path, PathBuf};
 
 use cairn_common::path_suffix::ends_in_path;
 
-/// The `file:` URI scheme prefix for logical project and explicit host targets.
 const FILE_URI_SCHEME: &str = "file:";
 
-/// Cap on "did you mean" path suggestions surfaced for a missing `file:` target.
 const MAX_PATH_SUGGESTIONS: usize = 5;
 
-/// Cap on candidates collected before ranking, bounding work for a basename
-/// (e.g. `mod.rs`) that recurs throughout the tree.
 const MAX_PATH_CANDIDATES: usize = 64;
 
-/// Safety net so a suggestion walk on a huge tree can't stall an error path.
 const SUGGEST_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,9 +17,6 @@ pub struct ResolvedFileTarget {
     pub full_path: PathBuf,
 }
 
-/// Resolve a repository-relative logical target without consulting process cwd.
-/// Absolute paths are explicit host capabilities and are therefore not logical
-/// targets. Parent traversal is rejected before any repository lookup.
 pub fn resolve_logical_file_target(target: &str) -> Result<ResolvedFileTarget, String> {
     let (uri, relative_path) = match classify_file_target(target)? {
         FileTargetKind::Root => (FILE_URI_SCHEME.to_string(), String::new()),
@@ -52,18 +42,9 @@ pub fn resolve_logical_file_target(target: &str) -> Result<ResolvedFileTarget, S
     })
 }
 
-/// Classification of a `file:` target under shell-style path rules.
-///
-/// The discriminator is the shell rule: a leading `/` after the scheme means
-/// absolute; anything else is repository-relative. Bare `file:` is the logical project
-/// root. There are no URI-authority / triple-slash semantics.
 enum FileTargetKind {
-    /// Bare `file:` — the logical project root.
     Root,
-    /// Repository-relative path. May contain `..`; escape enforcement is
-    /// per-operation (`read` permits escapes, `write` rejects them).
     Relative(String),
-    /// Absolute path (leading `/` after the scheme).
     Absolute(PathBuf),
 }
 
@@ -83,10 +64,6 @@ fn legacy_tilde_message(target: &str) -> String {
     )
 }
 
-/// Normalize the repository-relative portion of a `file:` target.
-///
-/// Drops `.` and empty segments and preserves `..` — escape enforcement is the
-/// caller's job, per operation.
 fn normalize_relative_components(path: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     for component in Path::new(path).components() {
@@ -110,7 +87,6 @@ fn classify_file_target(target: &str) -> Result<FileTargetKind, String> {
     if rest.starts_with('/') {
         return Ok(FileTargetKind::Absolute(PathBuf::from(rest)));
     }
-    // Hard cut: the old `file:~`/`file:~/...` convention is gone.
     if rest == "~" || rest.starts_with("~/") {
         return Err(legacy_tilde_message(target));
     }
@@ -122,10 +98,6 @@ fn classify_file_target(target: &str) -> Result<FileTargetKind, String> {
     }
 }
 
-/// Normalize a `file:` target to its canonical URI string.
-///
-/// Repository-relative only: absolute targets are explicit host capabilities
-/// and therefore require the crossing-aware resolver.
 pub fn normalize_file_uri(target: &str) -> Result<String, String> {
     match classify_file_target(target)? {
         FileTargetKind::Root => Ok(FILE_URI_SCHEME.to_string()),
@@ -134,22 +106,11 @@ pub fn normalize_file_uri(target: &str) -> Result<String, String> {
     }
 }
 
-/// The line a missing-path refusal carries when exactly one file's path ends
-/// in the path that was asked for (most often a missing leading directory).
-/// The read batch follows it and names the resolution.
 pub const UNIQUE_SUFFIX_LINE: &str = "The one file whose path ends in it: file:";
 
-/// How every `file:` read's refusal of a path that is not there begins, at the
-/// logical project tree and on the host alike. The read batch tells a missing
-/// path from any other failure by it.
+// WHY: The read batch recognizes missing-path refusals by this prefix.
 pub const MISSING_PATH: &str = "Entered path does not exist";
 
-/// Resolve a `file:` target to a concrete path.
-///
-/// `allow_absolute` co-varies with the jail: when true (read), absolute targets
-/// are permitted and the logical-root containment check is skipped (explicit
-/// host reads, including `..`, are allowed); when false (change), absolute
-/// targets are rejected and the resolved path must stay within the supplied root.
 fn resolve_file_target_internal(
     root_path: &Path,
     target: &str,
@@ -231,14 +192,6 @@ fn resolve_file_target_internal(
     })
 }
 
-/// Search the supplied project projection for files sharing the missing target's basename and
-/// return up to [`MAX_PATH_SUGGESTIONS`] `file:`-prefixed relative paths,
-/// best-effort. Handles the common "right filename, wrong directory" typo by
-/// ranking paths that are a suffix of the entered path first, then preferring
-/// shallower paths. Walks with the same `.gitignore`-aware walker the glob/grep
-/// handlers use, so heavy build dirs (`target/`, `node_modules/`) are skipped.
-/// Returns empty on any error, when the basename can't be determined, or when
-/// nothing matches.
 fn suggest_similar_paths(root_path: &Path, missing_uri: &str) -> Vec<String> {
     let entered = missing_uri
         .strip_prefix(FILE_URI_SCHEME)
@@ -282,9 +235,6 @@ fn suggest_similar_paths(root_path: &Path, missing_uri: &str) -> Vec<String> {
         }
     }
 
-    // Rank: a candidate that is a path-suffix of the entered path is the
-    // "missing a directory prefix" case and almost always the intended file, so
-    // surface those first; then prefer shallower, shorter paths.
     candidates.sort_by_key(|rel| {
         let is_suffix = rel == entered || ends_in_path(rel, entered);
         (!is_suffix, rel.matches('/').count(), rel.len())
@@ -296,9 +246,6 @@ fn suggest_similar_paths(root_path: &Path, missing_uri: &str) -> Vec<String> {
         .collect()
 }
 
-/// Format a "Did you mean:" block (leading newline included) for a missing
-/// `file:` target, or an empty string when there are no close matches. Callers
-/// append it directly to a "does not exist" error message.
 pub fn did_you_mean_block(root_path: &Path, missing_uri: &str) -> String {
     let entered = missing_uri
         .strip_prefix(FILE_URI_SCHEME)
@@ -322,19 +269,14 @@ pub fn did_you_mean_block(root_path: &Path, missing_uri: &str) -> String {
     block
 }
 
-/// Validate that a file URI stays within the supplied logical root.
 pub fn validate_file_path(root_path: &Path, file_uri: &str) -> Result<ResolvedFileTarget, String> {
     resolve_file_target_internal(root_path, file_uri, true, false, false)
 }
 
-/// Validate file URI for read operations.
 pub fn validate_read_path(root_path: &Path, file_uri: &str) -> Result<ResolvedFileTarget, String> {
     resolve_file_target_internal(root_path, file_uri, false, true, true)
 }
 
-/// Classify whether a `file:` target explicitly crosses the logical repository
-/// namespace. This is lexical and fail-closed: process cwd and host
-/// canonicalization never participate in deciding the logical root.
 pub fn target_crosses_logical_root(target: &str) -> Result<bool, String> {
     match classify_file_target(target)? {
         FileTargetKind::Root => Ok(false),
@@ -345,22 +287,13 @@ pub fn target_crosses_logical_root(target: &str) -> Result<bool, String> {
     }
 }
 
-/// Whether a path resolves into any of a set of directories. The canonical
-/// implementation lives in [`cairn_symbols::search_util`] so structural search
-/// and the read/write namespace checks share one copy.
 pub use cairn_symbols::search_util::path_within_any;
 
-/// Resolve a `file:` read target to an absolute path **without** requiring it to
-/// exist. Lets the read denylist gate run before existence validation, so a
-/// denylisted path is denied uniformly whether or not it exists (no
-/// deny-vs-"does not exist" existence enumeration).
+// WHY: The denylist must run before any existence check to avoid leaking denied path existence.
 pub fn resolve_file_path_lenient(root_path: &Path, target: &str) -> Result<PathBuf, String> {
     resolve_file_target_internal(root_path, target, false, false, true).map(|t| t.full_path)
 }
 
-/// Normalize a `file:` change target, permitting absolute paths when
-/// `allow_escape` (the logical namespace fence adjudicates the crossing). With
-/// `allow_escape` false this is exactly [`normalize_file_uri`].
 pub fn normalize_change_target(target: &str, allow_escape: bool) -> Result<String, String> {
     match classify_file_target(target)? {
         FileTargetKind::Root => Ok(FILE_URI_SCHEME.to_string()),
@@ -375,11 +308,6 @@ pub fn normalize_change_target(target: &str, allow_escape: bool) -> Result<Strin
     }
 }
 
-/// Resolve a `file:` change target to a concrete path, permitting absolute and
-/// escaping targets when `allow_escape`. Used by explicit host writes so the
-/// logical namespace fence can adjudicate the crossing instead of hard-
-/// rejecting it. Never creates directories or requires existence (the caller
-/// checks existence per mutation mode).
 pub fn resolve_change_target(
     root_path: &Path,
     file_uri: &str,
@@ -447,7 +375,6 @@ mod tests {
     fn test_validate_read_path_resolves_absolute_global() {
         let temp = tempdir().unwrap();
         let worktree = temp.path();
-        // A global file outside the worktree resolves for read.
         let outside = tempdir().unwrap();
         let global = outside.path().join("global.txt");
         std::fs::write(&global, "global").unwrap();
@@ -464,7 +391,6 @@ mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::write(temp.path().join("outside.txt"), "content").unwrap();
 
-        // read permits ".." escapes (global reach).
         let result = validate_read_path(&worktree, "file:../outside.txt").unwrap();
         assert!(result.full_path.ends_with("outside.txt"));
     }
@@ -475,7 +401,6 @@ mod tests {
         let worktree = temp.path();
         std::fs::create_dir_all(worktree.join("a/turso_migrations")).unwrap();
         std::fs::create_dir_all(worktree.join("unrelated")).unwrap();
-        // A suffix match (right tail, wrong prefix) and an unrelated same-name file.
         std::fs::write(worktree.join("a/turso_migrations/0007.sql"), "x").unwrap();
         std::fs::write(worktree.join("unrelated/0007.sql"), "x").unwrap();
 
@@ -508,8 +433,6 @@ mod tests {
         )
         .unwrap();
 
-        // Exactly one file ends in the missing path, so the refusal names it
-        // on the line the read batch follows.
         let err =
             validate_read_path(worktree, "file:turso_migrations/0007_add_uri.sql").unwrap_err();
         assert!(
@@ -519,7 +442,6 @@ mod tests {
             "got: {err}"
         );
 
-        // Two files ending in it: no single meaning, so both are suggested.
         std::fs::create_dir_all(worktree.join("other/turso_migrations")).unwrap();
         std::fs::write(
             worktree.join("other/turso_migrations/0007_add_uri.sql"),

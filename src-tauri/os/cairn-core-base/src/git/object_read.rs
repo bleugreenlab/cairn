@@ -16,10 +16,6 @@ pub struct ObjectReadService {
     limits: ObjectReadLimits,
 }
 
-/// The read budget every store-native projection shares: tree depth, entry
-/// count, blob size, and wall clock. Callers that address the project overlay
-/// directly take their limits from here so they are bounded exactly as an
-/// [`ObjectReadService`] read would have been.
 pub fn serve_limits() -> ObjectReadLimits {
     ObjectReadLimits::new(
         Some(SERVE_MAX_DEPTH),
@@ -29,10 +25,6 @@ pub fn serve_limits() -> ObjectReadLimits {
     )
 }
 
-/// The limits a read on behalf of `request` runs under. A read composed into a
-/// model's context keeps [`serve_limits`]; a read from code (the CLI, an SDK
-/// script, a service, a page) is bounded only by the wall clock, so it gets
-/// the tree and blobs it named rather than a refusal.
 pub fn read_limits_for(request: &CallbackRequest) -> ObjectReadLimits {
     if request.is_model_facing() {
         serve_limits()
@@ -50,7 +42,6 @@ impl ObjectReadService {
         Self::with_limits(repository_path, commit_id, prefix, serve_limits())
     }
 
-    /// A service reading under [`read_limits_for`] `request`.
     pub fn for_request(
         repository_path: PathBuf,
         commit_id: String,
@@ -108,8 +99,6 @@ impl ObjectReadService {
             .read_path_at_commit(&self.commit_id, &self.prefix, &self.limits)
     }
 
-    /// Every file in the commit whose path ends in `/suffix`, for a path
-    /// asked for without its leading directories.
     pub fn paths_ending_with(&self, suffix: &str) -> Result<Vec<String>, ObjectReadError> {
         let tail = format!("/{}", suffix.trim_start_matches('/'));
         Ok(self
@@ -128,8 +117,6 @@ impl ObjectReadService {
             .entries_at_commit(&self.commit_id, &self.prefix, &self.limits)
     }
 
-    /// Classify an untracked direct path against the gitignore files stored in
-    /// the selected coordinate. Directory/tree projections remain store-only.
     pub fn is_ignored_path(&self, path: &str) -> Result<bool, ObjectReadError> {
         let entries = self
             .store
@@ -182,8 +169,6 @@ impl ObjectReadService {
         Ok(ignored)
     }
 
-    /// Tracked files under this prefix, including tracked ignored entries.
-    /// Mutation planning must not use a human read's visibility filtering.
     pub fn tracked_files(&self) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
         let entries = match self
             .store
@@ -246,8 +231,6 @@ pub fn visible_files(
         .collect()
 }
 
-/// The entries `read` shows: no symlinks, nothing the stored `.gitignore`
-/// files ignore. Search's file source indexes exactly these.
 pub fn visible_entries(
     entries: Vec<ContentEntry>,
     prefix: &str,

@@ -1,71 +1,33 @@
-//! VCS mutation seam for the commit-barrier and write-commit paths.
-//!
-//! Physical-checkout VCS helpers retained for user live checkouts and executor
-//! projections. Agent identity and logical file mutations never resolve through
-//! process cwd: the runner-owned branch store and logical-head transaction are
-//! authoritative. The trait remains as a deterministic test seam for physical
-//! checkout barriers used outside agent residence.
-//!
-//! This trait deliberately carries NO publication operation. An agent process
-//! lives in scratch and owns no jj workspace, so a publication routed through a
-//! worktree resolves to the read-only [`NonWorktreeVcs`] and silently publishes
-//! nothing — which is exactly how commit after commit reported success while the
-//! branch stayed where it was. Publication addresses the shared store instead,
-//! through the leased push that `publish_managed_branch` in
-//! `orchestrator/base_advance.rs` drives.
-
 use std::path::Path;
 
 use super::CommitResult;
 use cairn_vcs::PublicationIdentity;
 
-/// Opaque pre-batch working-copy snapshot, captured before a batch runs so the
-/// barrier can attribute new dirt to the call that caused it. Carries the jj `@`
-/// change id.
 #[derive(Debug, Clone)]
 pub struct VcsSnapshot(pub String);
 
 impl VcsSnapshot {
-    /// The backend-internal string this snapshot carries.
     pub fn raw(&self) -> &str {
         &self.0
     }
 }
 
-/// What the ambient commit barrier may do to a physical checkout: observe it,
-/// and commit it when the backend allows. No implementation reverts a checkout.
-/// None of the checkouts an ambient run can land in is Cairn's to roll back,
-/// because a restore takes every uncommitted change with it, not just the
-/// batch's.
 pub trait WorktreeVcs: Send + Sync {
-    /// Capture pre-batch working-copy state.
     fn snapshot(&self, worktree: &Path) -> Result<VcsSnapshot, String>;
-    /// Did the working copy change versus `before`?
     fn changed_since(&self, worktree: &Path, before: &VcsSnapshot) -> Result<bool, String>;
-    /// Is the working copy dirty right now?
     fn is_dirty(&self, worktree: &Path) -> Result<bool, String>;
-    /// Seal the whole working copy into one addressable commit.
     fn seal_all(
         &self,
         worktree: &Path,
         msg: &str,
         author: Option<&PublicationIdentity>,
     ) -> Result<CommitResult, String>;
-    /// The working copy's current edits as a unified patch, read before a seal
-    /// so the barrier can scan the touched files for conflict markers and report
-    /// the commit's line counts. `None` when there is nothing to capture or the
-    /// backend cannot produce one.
     fn capture_patch(&self, worktree: &Path) -> Option<String> {
         let _ = worktree;
         None
     }
 }
 
-/// jj backend for a jj checkout Cairn does not own: a repository the user
-/// colocated themselves and pointed an ambient session at. It seals `@` into one
-/// addressable commit that nominates no branch, and it never reverts. A checkout
-/// that belongs to Cairn's shared store resolves to [`CairnResidenceVcs`]
-/// instead.
 pub struct JjBackend {
     jj: crate::jj::JjEnv,
 }
@@ -84,9 +46,6 @@ impl WorktreeVcs for JjBackend {
     }
 
     fn changed_since(&self, worktree: &Path, _before: &VcsSnapshot) -> Result<bool, String> {
-        // Any non-empty `@` is reported. The answer only ever produces a
-        // warning, so counting the user's own earlier edits costs a line of text,
-        // never their work.
         crate::jj::is_working_copy_dirty(&self.jj, worktree)
     }
 
@@ -100,42 +59,22 @@ impl WorktreeVcs for JjBackend {
         msg: &str,
         author: Option<&PublicationIdentity>,
     ) -> Result<CommitResult, String> {
-        // No branch: the checkout is not Cairn's, so the commit lands locally and
-        // no bookmark advances.
         Ok(crate::jj::seal_paths(&self.jj, worktree, msg, author, &[], None)?.into())
     }
 
     fn capture_patch(&self, worktree: &Path) -> Option<String> {
-        // Best-effort: a diff failure (e.g. jj refusing on a stale copy) yields
-        // `None`, which only drops the marker scan's file list and the line count.
         crate::jj::working_copy_diff(&self.jj, worktree)
             .ok()
             .filter(|patch| !patch.trim().is_empty())
     }
 }
 
-/// Rejection returned when a seal is attempted in a non-worktree cwd. Changes
-/// can only happen in a worktree; the project's live checkout is read-only for
-/// agents.
 const NON_WORKTREE_SEAL_ERROR: &str =
     "Changes can only be made in a worktree. This agent runs on the project's live \
      checkout (no worktree) and cannot commit.";
 
-/// Read-only [`WorktreeVcs`] for a non-jj cwd: the project's live checkout used
-/// by long-lived triage / read-only-analysis agents and other no-worktree runs.
-/// Changes can only happen in worktrees, so there is nothing here for
-/// Cairn to *manage* — but it is NOT inert. `snapshot`/`changed_since` perform a
-/// read-only `git status` so the no-`commit_msg` barrier can detect when a run
-/// left stray dirt in the live checkout and WARN about it. Detection is
-/// read-only, and the warning never reverts. See `docs/worktree-fence.md`.
 pub struct NonWorktreeVcs;
 
-/// Read-only `git status --porcelain` line set for a checkout, best-effort.
-///
-/// Returns `None` when the directory is not a git repo or git is unavailable —
-/// detection is advisory, so a missing signal must never fail a run. Respects
-/// `.gitignore`, so build artifacts (`target/`, `node_modules/`) never appear:
-/// the warning fires only on real, status-visible source dirt.
 fn checkout_status(worktree: &Path) -> Option<String> {
     let output = cairn_platform::env::git()
         .arg("-C")
@@ -151,17 +90,10 @@ fn checkout_status(worktree: &Path) -> Option<String> {
 
 impl WorktreeVcs for NonWorktreeVcs {
     fn snapshot(&self, worktree: &Path) -> Result<VcsSnapshot, String> {
-        // Capture the checkout's pre-batch dirt set so `changed_since` can
-        // attribute NEW dirt to this batch and not blame the user's own
-        // pre-existing uncommitted work. Best-effort: empty on a non-repo.
         Ok(VcsSnapshot(checkout_status(worktree).unwrap_or_default()))
     }
 
     fn changed_since(&self, worktree: &Path, before: &VcsSnapshot) -> Result<bool, String> {
-        // New dirt = any porcelain line present now but not at batch entry. A
-        // line the user already had stays attributed to them. Best-effort: a
-        // missing post-batch status reports "unchanged" so we never fabricate a
-        // warning.
         let Some(after) = checkout_status(worktree) else {
             return Ok(false);
         };
@@ -183,39 +115,18 @@ impl WorktreeVcs for NonWorktreeVcs {
     }
 }
 
-/// Leads every refusal [`CairnResidenceVcs`] returns, so the barrier reports it
-/// as the refusal it is rather than as a failed commit in somebody else's
-/// checkout.
 const CAIRN_RESIDENCE: &str = "This checkout is a Cairn-managed agent workspace";
 
-/// Whether `error` is a [`CairnResidenceVcs`] refusal.
 pub fn is_cairn_residence_refusal(error: &str) -> bool {
     error.starts_with(CAIRN_RESIDENCE)
 }
 
-/// A physical jj checkout that belongs to Cairn: a workspace of a Cairn project
-/// store, or one carrying Cairn's branch marker. Cairn no longer provisions
-/// these. The ones an ambient run can still land in are legacy agent residences
-/// that boot cleanup could not prove or deregister, still attached to the shared
-/// store.
-///
-/// An ambient run carries no authenticated run identity, and the only identity
-/// such a checkout offers is a marker inside the tree the batch itself can
-/// write. So nothing here publishes or rolls back: an agent branch lands only
-/// through its owning run's prepared publication, under that branch's
-/// reservation, and a seal here would move the bookmark under neither. The
-/// backend does not run jj at all, because any jj command that reads the working
-/// copy snapshots it, which records an operation in the shared store with no
-/// lock held.
+// WHY: Even read-only jj commands can snapshot the checkout and mutate the shared store without its lock.
 pub struct CairnResidenceVcs {
-    /// The branch marker as preflight read it. It only names the branch in the
-    /// refusal; nothing is published to it.
     branch: Option<String>,
 }
 
 impl CairnResidenceVcs {
-    /// Classify `worktree` before the batch runs. `stores_root` is the directory
-    /// every Cairn project store lives in.
     fn detect(worktree: &Path, stores_root: &Path) -> Option<Self> {
         let branch = crate::jj::read_branch_marker(worktree);
         (branch.is_some() || repository_is_under(worktree, stores_root)).then_some(Self { branch })
@@ -235,11 +146,6 @@ impl CairnResidenceVcs {
     }
 }
 
-/// Whether the jj repository behind `worktree` lives under `stores_root`,
-/// compared canonically so a symlinked home or a relative pointer gives the
-/// same answer. A secondary workspace's `.jj/repo` is a file naming the repo
-/// directory relative to its `.jj`, as jj itself resolves it; a store's own
-/// `.jj/repo` is that directory.
 fn repository_is_under(worktree: &Path, stores_root: &Path) -> bool {
     let Ok(root) = std::fs::canonicalize(stores_root) else {
         return false;
@@ -263,8 +169,6 @@ impl WorktreeVcs for CairnResidenceVcs {
     }
 
     fn changed_since(&self, _worktree: &Path, _before: &VcsSnapshot) -> Result<bool, String> {
-        // Unobservable without a snapshot, so every run here is told it was left
-        // alone.
         Err(self.refusal(
             "Cairn neither inspected nor reverted this checkout: anything this run changed was \
              left in place.",
@@ -272,8 +176,7 @@ impl WorktreeVcs for CairnResidenceVcs {
     }
 
     fn is_dirty(&self, _worktree: &Path) -> Result<bool, String> {
-        // Unknown for the same reason. Reported dirty so that a `commit_msg`
-        // reaches the refusal rather than a silent "nothing to commit".
+        // WHY: Report unknown dirt as dirty so a requested seal reaches the refusal.
         Ok(true)
     }
 
@@ -290,12 +193,6 @@ impl WorktreeVcs for CairnResidenceVcs {
     }
 }
 
-/// Resolve the physical VCS backend for an ambient run's cwd, before the batch
-/// runs. A checkout of Cairn's shared store resolves to the refusing
-/// [`CairnResidenceVcs`], any other `.jj` checkout to [`JjBackend`], and
-/// anything else (a plain checkout) to the read-only [`NonWorktreeVcs`], so the
-/// commit barrier never shells jj in, or reverts, a checkout that is not its to
-/// change.
 pub fn resolve_worktree_vcs(
     config_dir: &Path,
     jj_binary_path: &str,
@@ -313,46 +210,6 @@ pub fn resolve_worktree_vcs(
     Box::new(JjBackend::new(jj))
 }
 
-/// Env that makes a bare `git`/`jj` shell command run through the run tool
-/// behave correctly inside an explicitly selected jj executor projection. Empty
-/// for a user live checkout, where bare git already resolves the checkout.
-///
-/// Two distinct fixes compose here, both scoped to an explicit `.jj` projection:
-///
-/// 1. **Managed jj identity** ([`crate::jj::JjEnv::shell_env`]). A non-colocated
-///    jj workspace has no `.git`, so a bare `jj` shell command that never saw
-///    `JJ_CONFIG` would commit with an empty/wrong committer and be unpushable.
-///    This injects exactly the env managed jj already runs with, giving a bare
-///    `jj` the managed fallback identity (`Cairn Agent <agent@cairn.local>`) —
-///    a valid, pushable committer. The *per-project* author used on managed
-///    seals is injected only as `--config user.{name,email}=…` args on each
-///    seal (`JjEnv::author_args`); a bare jj command cannot carry those, and
-///    that is correct — do NOT "fix" it by leaking project identity into the
-///    global jj config; the managed fallback is itself a valid committer.
-/// 2. **`GIT_CEILING_DIRECTORIES`**. A non-colocated workspace has no `.git`, so
-///    a bare `git` walks *up* the tree and silently resolves the `~/.cairn`
-///    HOME repo (`git rev-parse --show-toplevel` returns `~/.cairn`,
-///    `git status` reports `On branch main`) — answering about the wrong repo
-///    with no error. A ceiling stops git's upward repo discovery at the
-///    worktree boundary, so a bare `git` in a non-colocated workspace fails
-///    loudly ("not a git repository") instead.
-///
-///    The ceiling is the worktree root's **parent**, not the worktree root
-///    itself. git's `longest_ancestor_length` (setup.c) only honors a ceiling
-///    entry that is a *strict* ancestor of the cwd — a prefix followed by `/` —
-///    so a ceiling equal to the cwd is ignored. A bare `git` most often runs
-///    *from* the worktree root (cwd == worktree root), so a worktree-root
-///    ceiling would be inert there and git would ascend to `~/.cairn` anyway.
-///    The parent is a strict ancestor of both the worktree root and any subdir
-///    an agent `cd`-ed into, so git examines the worktree subtree, finds no
-///    `.git`, and stops at the parent without ever reaching `~/.cairn`.
-///
-///    jj's own git-backend ops (`jj git push`/`fetch`, seal, log) address the
-///    store by absolute path via libgit2/gitoxide, not by the git CLI's
-///    cwd-anchored discovery walk, so this knob is inert for them — see the
-///    bare-`jj git push` non-regression test in `mcp_run_commit_hygiene`. (The
-///    jj store lives under `~/.cairn/jj-stores`, never between a worktree and
-///    this parent ceiling, so even a discovery-based op could not be trapped.)
 pub fn worktree_shell_vcs_env(
     config_dir: &Path,
     jj_binary_path: &str,
@@ -363,26 +220,15 @@ pub fn worktree_shell_vcs_env(
     }
     let jj = crate::jj::environment(jj_binary_path, config_dir);
     let mut env = jj.shell_env();
-    // Parent, not cwd: git ignores a ceiling equal to the cwd (see doc above).
+    // WHY: Git ignores a discovery ceiling equal to cwd; the parent covers commands from the root.
     let ceiling = cwd.parent().unwrap_or(cwd);
     env.push((
         "GIT_CEILING_DIRECTORIES".into(),
         ceiling.to_string_lossy().into_owned(),
     ));
-    // The universal `<cairn_home>/bin/jj` shim (installed at startup and already
-    // on every agent PATH via `agent_shell_path`) intercepts
-    // `jj workspace update-stale` and forwards every other jj to the bundled
-    // binary, so no projection-specific shim dir is composed here anymore and the
-    // interception now reaches Windows too. `shell_env` above already carries the
-    // managed jj config and non-interactive editor.
     env
 }
 
-/// In-memory [`WorktreeVcs`] double for deterministic, binary-free coverage of
-/// the commit barrier's control flow. Each query returns a programmed result,
-/// and the seal counter lets a test assert whether a seal was attempted.
-/// Defined at module scope (not inside `mod tests`) so the barrier tests in
-/// other modules can reach it.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct FakeVcs {
     dirty: Result<bool, String>,
@@ -499,9 +345,6 @@ mod tests {
         git(repo, &["commit", "-q", "-m", "base"]);
     }
 
-    /// On a path that is not a git repo the non-worktree sentinel is fully
-    /// inert: snapshot/changed_since report nothing (git can't run), and it
-    /// rejects every seal.
     #[test]
     fn non_worktree_vcs_is_inert_on_a_non_git_path() {
         let vcs = NonWorktreeVcs;
@@ -522,8 +365,6 @@ mod tests {
     const OWNED_BRANCH: &str = "agent/cairn-3280-builder-0";
     const PLANTED_BRANCH: &str = "agent/planted-mid-batch";
 
-    /// A workspace of a Cairn project store under `home/jj-stores`, the shape a
-    /// legacy agent residence keeps when boot cleanup leaves it on disk.
     struct Residence {
         home: TempDir,
         _proj: TempDir,
@@ -555,8 +396,6 @@ mod tests {
         }
     }
 
-    /// A jj repository the user colocated in their own checkout, outside any
-    /// Cairn store.
     fn users_own_jj_repository(bin: &str, home: &Path) -> TempDir {
         let repo = TempDir::new().unwrap();
         init_project(repo.path());
@@ -566,9 +405,6 @@ mod tests {
         repo
     }
 
-    /// Membership of a Cairn store is what makes a checkout Cairn's, so a
-    /// residence whose marker was deleted, before or during the batch, is still
-    /// one. The comparison is canonical, so a symlinked home does not hide it.
     #[test]
     #[serial_test::serial(jj)]
     fn a_workspace_of_a_cairn_store_is_a_residence_with_or_without_its_marker() {
@@ -600,8 +436,6 @@ mod tests {
         }
     }
 
-    /// The user's own jj repository keeps its behaviour; a Cairn marker inside
-    /// one is still treated as Cairn's, so it is refused rather than published.
     #[test]
     #[serial_test::serial(jj)]
     fn a_users_own_jj_repository_is_a_residence_only_when_it_carries_cairns_marker() {
@@ -619,7 +453,6 @@ mod tests {
         assert!(CairnResidenceVcs::detect(repo.path(), &stores_root).is_some());
     }
 
-    /// In the user's own jj repository an ambient commit lands locally.
     #[test]
     #[serial_test::serial(jj)]
     fn a_users_own_jj_repository_commits_locally() {
@@ -637,8 +470,6 @@ mod tests {
         assert!(!backend.is_dirty(repo.path()).unwrap());
     }
 
-    /// The residence backend refuses without running jj, so its answers hold on
-    /// a path where jj could not run at all.
     #[test]
     fn a_residence_refuses_every_mutation_and_names_its_branch() {
         let vcs = CairnResidenceVcs {
@@ -654,8 +485,6 @@ mod tests {
         assert!(!is_cairn_residence_refusal(NON_WORKTREE_SEAL_ERROR));
     }
 
-    /// In a real checkout, the sentinel READ-ONLY detects dirt a run left behind
-    /// so the barrier can warn, without ever mutating the checkout.
     #[test]
     fn non_worktree_vcs_detects_new_dirt_read_only() {
         let dir = TempDir::new().unwrap();
@@ -663,11 +492,9 @@ mod tests {
         init_project(repo);
         let vcs = NonWorktreeVcs;
 
-        // Clean entry: nothing changed yet.
         let before = vcs.snapshot(repo).unwrap();
         assert!(!vcs.changed_since(repo, &before).unwrap());
 
-        // A stray write into the live checkout is detected as new dirt.
         std::fs::write(repo.join("stray.txt"), "oops\n").unwrap();
         assert!(
             vcs.changed_since(repo, &before).unwrap(),
@@ -676,37 +503,26 @@ mod tests {
         assert!(repo.join("stray.txt").exists());
     }
 
-    /// The user's OWN pre-existing uncommitted work is not attributed to the
-    /// batch: only dirt that appeared AFTER the entry snapshot is flagged.
     #[test]
     fn non_worktree_vcs_ignores_preexisting_user_dirt() {
         let dir = TempDir::new().unwrap();
         let repo = dir.path();
         init_project(repo);
-        // The user already has uncommitted work before the batch runs.
         std::fs::write(repo.join("mine.txt"), "user work\n").unwrap();
 
         let vcs = NonWorktreeVcs;
         let before = vcs.snapshot(repo).unwrap();
-        // The batch changed nothing new; the user's dirt is not blamed on it.
         assert!(
             !vcs.changed_since(repo, &before).unwrap(),
             "pre-existing user dirt must not be attributed to the batch"
         );
     }
 
-    /// `worktree_shell_vcs_env` is empty for a non-`.jj` cwd (the live checkout,
-    /// left untouched) and, for a `.jj` worktree, carries the managed jj env
-    /// (`JJ_CONFIG` under the orchestrator config dir) plus
-    /// `GIT_CEILING_DIRECTORIES` pinned to the worktree root. Needs an
-    /// orchestrator but no jj binary: `shell_env` only ensures the managed config
-    /// file exists.
     #[test]
     fn worktree_shell_vcs_env_shape() {
         let temp = TempDir::new().unwrap();
         let config_dir = temp.path().join("config");
 
-        // Non-`.jj` cwd: empty, so the live-checkout path is untouched.
         let plain = temp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert!(
@@ -714,7 +530,6 @@ mod tests {
             "a non-worktree cwd injects no VCS env"
         );
 
-        // `.jj` worktree: managed JJ_CONFIG + ceiling at the worktree root.
         let ws = temp.path().join("ws");
         std::fs::create_dir_all(ws.join(".jj")).unwrap();
         let env: std::collections::HashMap<String, String> =
@@ -734,10 +549,6 @@ mod tests {
         assert_eq!(env.get("JJ_EDITOR").map(String::as_str), Some("true"));
     }
 
-    // ---- resolve_store_lock: the agent seal/discard serialization seam ----
-
-    /// Run a jj command directly with the managed config, asserting success
-    /// (`JjEnv::run` is private to the jj module, so vcs tests shell out).
     fn jj_raw(bin: &str, cfg: &Path, cwd: &Path, args: &[&str]) {
         let out = cairn_platform::env::command(bin)
             .args(args)

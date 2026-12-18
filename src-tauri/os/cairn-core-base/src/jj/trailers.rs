@@ -1,12 +1,3 @@
-//! Commit-message trailers Cairn writes and verifies. Two readers:
-//! [`trailer_values`] takes a `Key: value` line of its own anywhere in the
-//! message (what request-attempt seals check), and [`final_trailer_block`]
-//! takes only the message's final trailer block (what a cut's
-//! `Cairn-Fork-Commit` provenance is read from).
-
-/// The values of every `key: value` line in `message`. A line counts only
-/// when it is the trailer and nothing else, so a sentence that mentions a
-/// trailer inline is not one.
 pub fn trailer_values<'a>(message: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     message.lines().filter_map(move |line| {
         let (name, value) = line.trim().split_once(':')?;
@@ -14,10 +5,6 @@ pub fn trailer_values<'a>(message: &'a str, key: &'a str) -> impl Iterator<Item 
     })
 }
 
-/// The message's final trailer block, as git reads one: its last paragraph,
-/// when that is not the subject paragraph and every line of it is
-/// `Token: value` (`Token` letters, digits and `-`; `value` may be empty).
-/// Empty when the message has no such block.
 pub fn final_trailer_block(message: &str) -> Vec<(&str, &str)> {
     let mut paragraphs: Vec<Vec<&str>> = Vec::new();
     let mut current: Vec<&str> = Vec::new();

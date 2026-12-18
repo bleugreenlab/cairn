@@ -1,8 +1,6 @@
 use super::tests::{git, git_stdout, init_project, jj_bin};
 use super::*;
 
-/// Both application constructors must carry the lockfile policy through a real
-/// export and checkout repair, including when the driver crosses a clone seam.
 #[test]
 #[serial_test::serial(jj)]
 fn application_environments_repair_export_with_generated_lockfile_dirt() {

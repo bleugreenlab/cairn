@@ -1,25 +1,11 @@
-//! In-place text replacement: the `{old_string, new_string, replace_all?}`
-//! edit that artifact, recipe and issue patches all accept.
-//!
-//! Each caller decides WHICH text the edit applies to (an artifact field, a
-//! recipe's YAML source, an issue's description or title); this module owns the
-//! operation itself, so every target matches, refuses and explains a miss or an
-//! ambiguous match the same way; a miss is explained by
-//! [`crate::text_edits::text_match`], which file patches share. When the caller names no field and the target
-//! has several, [`TextReplacement::apply_where_found`] is the one rule that
-//! chooses among them.
-
 use cairn_common::adjustment::Adjustment;
 
 use super::text_match::{self, Searched};
 use super::wildcard;
 
-/// What a [`FieldSearch`]'s candidates are called in its reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldNoun {
-    /// A thread-database row's text columns.
     Column,
-    /// An issue's or an artifact's text fields.
     Field,
 }
 
@@ -50,41 +36,27 @@ impl FieldNoun {
     }
 }
 
-/// The texts an edit that names no `field` may land in.
 pub struct FieldSearch<'a> {
     pub noun: FieldNoun,
-    /// Whose fields these are, as a refusal names them: "`briefs`", "this issue".
     pub owner: &'a str,
-    /// The field the edit means whenever old_string occurs in it. `None` when
-    /// the target has no default and every candidate is searched alike.
     pub default: Option<&'a str>,
-    /// Every candidate's name and current text (`None` where it holds none).
     pub texts: &'a [(&'a str, Option<&'a str>)],
 }
 
-/// One field an edit landed in.
 #[derive(Debug)]
 pub struct EditedField {
     pub name: String,
-    /// The field's whole new text.
     pub replaced: String,
-    /// How many matches of old_string were replaced in it.
     pub matches: usize,
 }
 
-/// Where [`TextReplacement::apply_where_found`] put an edit: one field, or,
-/// for a `replace_all` found in several, each of them in search order.
 #[derive(Debug)]
 pub struct FieldsEdited {
     pub fields: Vec<EditedField>,
-    /// Present when the fields were found by searching rather than being the
-    /// default, so the reply can say where the edit went.
     pub adjustment: Option<Adjustment>,
 }
 
 impl FieldsEdited {
-    /// `Replaced 3 matches in `note` and 1 in `refs`.` when the edit landed in
-    /// more than one field; `None` for one, whose count the caller asked for.
     pub fn replaced_summary(&self) -> Option<String> {
         let [first, rest @ ..] = self.fields.as_slice() else {
             return None;
@@ -107,7 +79,6 @@ impl FieldsEdited {
     }
 }
 
-/// One requested replacement, borrowed from the payload that carried it.
 #[derive(Debug, Clone, Copy)]
 pub struct TextReplacement<'a> {
     pub old: &'a str,
@@ -116,17 +87,12 @@ pub struct TextReplacement<'a> {
 }
 
 impl<'a> TextReplacement<'a> {
-    /// Whether a payload asks for a text replacement at all: it carries
-    /// `old_string` or `new_string`.
     pub fn requested(payload: &serde_json::Value) -> bool {
         payload
             .as_object()
             .is_some_and(|obj| obj.contains_key("old_string") || obj.contains_key("new_string"))
     }
 
-    /// Read the replacement a payload carries. `None` when it asks for none;
-    /// an error when it asks for one without a string `old_string` and
-    /// `new_string`.
     pub fn from_payload(payload: &'a serde_json::Value) -> Result<Option<Self>, String> {
         if !Self::requested(payload) {
             return Ok(None);
@@ -153,9 +119,6 @@ impl<'a> TextReplacement<'a> {
         }))
     }
 
-    /// Whether `old_string` occurs in `current` at all, however many times:
-    /// the question a caller asks when choosing which of several texts an
-    /// edit was aimed at, before [`Self::apply`] judges the match count.
     pub fn occurs_in(&self, current: &str) -> bool {
         match wildcard::parse_wildcard(self.old) {
             Some(anchors) => wildcard::apply_wildcard_edit(current, &anchors, self.new).is_ok(),
@@ -163,9 +126,6 @@ impl<'a> TextReplacement<'a> {
         }
     }
 
-    /// Apply the replacement to `current`. A literal `old_string` must match
-    /// exactly once unless `replace_all`; a `~~*~~` marker in it spans the gap
-    /// between two anchors (see [`crate::text_edits::wildcard`]).
     pub fn apply(&self, current: &str) -> Result<String, String> {
         if let Some(anchors) = wildcard::parse_wildcard(self.old) {
             return wildcard::apply_wildcard_edit(current, &anchors, self.new)
@@ -196,9 +156,6 @@ impl<'a> TextReplacement<'a> {
         }
     }
 
-    /// How many matches [`Self::apply`] replaces in `current`, which contains
-    /// old_string: every literal match under `replace_all`, otherwise one. A
-    /// `~~*~~` edit spans one region.
     fn replaced_count(&self, current: &str) -> usize {
         match wildcard::parse_wildcard(self.old) {
             Some(_) => 1,
@@ -217,15 +174,6 @@ impl<'a> TextReplacement<'a> {
         })
     }
 
-    /// Apply an edit that names no field to the field or fields it means.
-    ///
-    /// A default field that contains old_string takes the edit exactly as if it
-    /// had been named, even when other fields contain it too. Otherwise the
-    /// other fields are searched: the one that contains old_string takes the
-    /// edit (reported as an adjustment). Several are edited alike under
-    /// `replace_all`, which asked for every match changed (also reported), and
-    /// refused by name without it, since one exact replacement cannot say which
-    /// it meant. None is refused naming every field searched.
     pub fn apply_where_found(&self, search: &FieldSearch<'_>) -> Result<FieldsEdited, String> {
         if let Some(default) = search.default {
             let text = search
@@ -292,9 +240,6 @@ impl<'a> TextReplacement<'a> {
         }
     }
 
-    /// The refusal for an old_string no searched field contains. It names every
-    /// field searched, and for a `~~*~~` edit, each field where the head anchor
-    /// was found but the rest of the edit did not resolve, with why.
     fn matched_nowhere(&self, search: &FieldSearch<'_>) -> String {
         let noun = search.noun.as_str();
         let mut message = match wildcard::parse_wildcard(self.old) {
@@ -415,9 +360,6 @@ mod tests {
         );
     }
 
-    /// replace_all asked for every match changed, so a match in several
-    /// fields edits each of them, counted, and says so; without it the same
-    /// search stays refused.
     #[test]
     fn replace_all_edits_every_fallback_field_containing_old_string() {
         let texts = [
@@ -466,10 +408,6 @@ mod tests {
         );
     }
 
-    /// The miss is reported for the edit as a whole, not as the error of
-    /// whichever field happened to be first: a field holding the head anchor
-    /// but not the tail is named with its own reason, and a field holding
-    /// neither is not blamed.
     #[test]
     fn a_wildcard_found_nowhere_names_the_field_whose_head_anchor_matched() {
         let texts = [

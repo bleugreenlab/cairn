@@ -1,8 +1,6 @@
 use crate::services::GitClient;
 use std::path::Path;
 
-/// Delete a local branch after the owning issue's landed/closed policy has
-/// authorized removal. Missing branches are already in the desired state.
 pub fn delete_with_services(
     git: &dyn GitClient,
     repository: &Path,

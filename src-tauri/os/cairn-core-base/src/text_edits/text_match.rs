@@ -1,49 +1,18 @@
-//! Why a literal `old_string` did not match: the one reply every text
-//! replacement gives when its `old_string` is absent, for file patches and for
-//! resource text fields alike.
-//!
-//! The reply always opens with [`NOT_FOUND`], so failures keep one stable
-//! leading sentence to be counted by (`error_shape LIKE '<NOT_FOUND>%'`).
-//! What follows says what was found instead, in a few lines:
-//!
-//! - old_string matches once if runs of whitespace compare loosely: where, and
-//!   what kind of whitespace differs (tabs against spaces, indentation width,
-//!   trailing whitespace, CRLF, a missing final newline);
-//! - it matches loosely in several places: their lines, and to add context;
-//! - otherwise the nearest text: the window of lines that agrees with most of
-//!   old_string's lines, and the first line and column where it differs, with
-//!   both texts shown aligned at that column. With no agreeing line at all,
-//!   the single most similar line stands in; with none similar, it says so.
-//!
-//! A loose match is a diagnosis only, never applied: measured over 14 days of
-//! failures (`bench/edit-misses`), whitespace-only misses were about 3% of
-//! them, too few to justify editing text the caller did not send verbatim.
-
 use std::collections::HashMap;
 
 use super::wildcard::WILDCARD_TOKEN;
 
-/// The leading sentence of every literal miss.
 pub const NOT_FOUND: &str = "old_string not found; make sure the text matches exactly.";
 
-/// How many of old_string's lines are scored when looking for the nearest
-/// window; a longer old_string is placed by its head.
 const MAX_SCORED_LINES: usize = 64;
-/// Characters shown before the first difference.
 const CONTEXT_CHARS: usize = 48;
-/// Characters shown from the first difference on.
 const TAIL_CHARS: usize = 64;
-/// Most characters of a line shown whole (whitespace made visible).
 const MAX_SHOWN_CHARS: usize = 120;
-/// Least bigram similarity for a lone line to be offered as the nearest.
 const MIN_RESEMBLANCE: f64 = 0.5;
-/// Most candidate line numbers listed.
 const MAX_LISTED: usize = 5;
 
-/// One text an edit was matched against: a file, or a resource's field.
 #[derive(Debug, Clone, Copy)]
 pub struct Searched<'a> {
-    /// How the reply names it (`content`); `None` for the edit's one target.
     pub name: Option<&'a str>,
     pub text: &'a str,
 }
@@ -61,11 +30,8 @@ impl<'a> Searched<'a> {
     }
 }
 
-/// The reply for a literal `old_string` (wildcard markers already unescaped)
-/// that occurs in none of `searched`.
 pub fn not_found(old: &str, new: &str, searched: &[Searched<'_>]) -> String {
     let mut reply = String::from(NOT_FOUND);
-    // A tilde run that isn't a valid `~~*~~` marker is almost always a typo.
     if old.contains("~~") && !old.contains(WILDCARD_TOKEN) {
         reply.push_str(
             "\nThat `~~` looks like a wildcard marker — use `~~*~~` to punch a hole between two anchors, or escape a literal with `\\~~*~~`.",
@@ -90,8 +56,6 @@ pub fn not_found(old: &str, new: &str, searched: &[Searched<'_>]) -> String {
     reply
 }
 
-/// The most telling miss among `searched`: a whitespace-only match first,
-/// then the window agreeing with most lines, then the most similar line.
 fn diagnose<'s, 'a>(old: &str, searched: &'s [Searched<'a>]) -> Option<(&'s Searched<'a>, Miss)> {
     let old_lines = Lines::of(old);
     if old_lines.squashed.iter().all(String::is_empty) {
@@ -107,7 +71,6 @@ fn diagnose<'s, 'a>(old: &str, searched: &'s [Searched<'a>]) -> Option<(&'s Sear
         })
 }
 
-/// A text split into lines, each without its `\r`.
 struct Lines<'a> {
     raw: Vec<&'a str>,
     squashed: Vec<String>,
@@ -140,14 +103,10 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// A line with every run of whitespace one space and none at either end.
 fn squash(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether old_string's line `i` agrees, whitespace aside, with a target line.
-/// Its first line may end a target line and its last begin one, the way an
-/// exact match may start and stop mid-line.
 fn agrees(old: &Lines<'_>, i: usize, target: &str) -> bool {
     let want = old.squashed[i].as_str();
     let last = old.len() - 1;
@@ -159,8 +118,6 @@ fn agrees(old: &Lines<'_>, i: usize, target: &str) -> bool {
     }
 }
 
-/// Every target line where old_string starts a match once whitespace runs
-/// compare loosely (a line holding it twice is listed twice).
 fn loose_matches(target: &Lines<'_>, old: &Lines<'_>) -> Vec<usize> {
     let (n, k) = (target.len(), old.len());
     if k == 1 {
@@ -173,7 +130,6 @@ fn loose_matches(target: &Lines<'_>, old: &Lines<'_>) -> Vec<usize> {
         .filter(|&start| {
             (0..k).all(|i| match target.squashed.get(start + i) {
                 Some(line) => agrees(old, i, line),
-                // old_string's final newline where the target has none.
                 None => start + i == n && i == k - 1 && old.raw[i].is_empty(),
             })
         })
@@ -181,15 +137,12 @@ fn loose_matches(target: &Lines<'_>, old: &Lines<'_>) -> Vec<usize> {
 }
 
 enum Miss {
-    /// old_string matches loosely at these start lines (0-based).
     Loose {
         starts: Vec<usize>,
         end: usize,
         why: String,
         shown: Option<(usize, String, String)>,
     },
-    /// The window at `start` agrees with `agreeing` of old_string's lines and
-    /// first differs at `diff`.
     Near {
         start: usize,
         end: usize,
@@ -197,14 +150,15 @@ enum Miss {
         others: Vec<usize>,
         diff: Difference,
     },
-    /// No window agrees with any line; this target line resembles old_string's
-    /// first line.
-    Resembles { similarity: f64, diff: Difference },
-    /// Nothing in the target resembles old_string.
-    Unrelated { first: String },
+    Resembles {
+        similarity: f64,
+        diff: Difference,
+    },
+    Unrelated {
+        first: String,
+    },
 }
 
-/// Where a target line and one of old_string's lines first differ.
 struct Difference {
     line: usize,
     target_col: usize,
@@ -315,7 +269,6 @@ impl Miss {
 }
 
 impl Difference {
-    /// Both lines, aligned so their first difference sits under one caret.
     fn render(&self) -> String {
         let reach = CONTEXT_CHARS.min(self.target_col.max(self.old_col));
         let target = aligned(&self.target_text, self.target_col, reach);
@@ -331,8 +284,6 @@ impl Difference {
     }
 }
 
-/// `text` shown from `reach` characters before `col` (left-padded when it has
-/// fewer) to [`TAIL_CHARS`] after it, so `col` lands at offset `reach`.
 fn aligned(text: &str, col: usize, reach: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     let col = col.min(chars.len());
@@ -350,8 +301,6 @@ fn aligned(text: &str, col: usize, reach: usize) -> String {
     format!("{}{head}{tail}", " ".repeat(pad))
 }
 
-/// The window of target lines agreeing (whitespace aside) with the most of
-/// old_string's non-blank lines, and where it first differs.
 fn nearest_window(target: &Lines<'_>, old: &Lines<'_>) -> Option<Miss> {
     let (n, k) = (target.len(), old.len());
     let scored: Vec<usize> = (0..k.min(MAX_SCORED_LINES))
@@ -395,8 +344,6 @@ fn nearest_window(target: &Lines<'_>, old: &Lines<'_>) -> Option<Miss> {
     })
 }
 
-/// The target line most similar (character bigrams, whitespace aside) to
-/// old_string's first non-blank line, when similar enough to be worth showing.
 fn most_similar_line(target: &Lines<'_>, old: &Lines<'_>) -> Option<Miss> {
     let first = old.squashed.iter().position(|line| !line.is_empty())?;
     let want = bigrams(&old.squashed[first]);
@@ -433,9 +380,6 @@ fn dice(a: &HashMap<(char, char), usize>, b: &HashMap<(char, char), usize>) -> f
     2.0 * shared as f64 / total as f64
 }
 
-/// Where target line `line` and old_string's line `old_line` first differ
-/// once whitespace runs compare loosely. old_string's first line may start
-/// mid-line, so it is aligned at the first occurrence of its first word.
 fn difference(target: &Lines<'_>, old: &Lines<'_>, line: usize, old_line: usize) -> Difference {
     let target_text = target.raw[line];
     let old_text = old.raw[old_line];
@@ -481,8 +425,6 @@ fn difference(target: &Lines<'_>, old: &Lines<'_>, line: usize, old_line: usize)
     }
 }
 
-/// What kind of whitespace keeps a loose match at `start` from being exact,
-/// and the first differing pair of lines (target line, target text, old text).
 fn whitespace_difference(
     target: &Lines<'_>,
     old: &Lines<'_>,
@@ -523,7 +465,6 @@ fn whitespace_difference(
         let shown = Some((line, have.to_string(), want.to_string()));
         let have_indent = leading_whitespace(have);
         let want_indent = leading_whitespace(want);
-        // old_string's first line may start mid-line, where it has no indent.
         let compares_indent = !(i == 0 && k > 1 && want_indent.is_empty());
         let why = if compares_indent && have_indent != want_indent {
             match (have_indent.contains('\t'), want_indent.contains('\t')) {
@@ -558,7 +499,6 @@ fn leading_whitespace(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
-/// A line with its whitespace made visible (tabs as `\t`), cut when long.
 fn visible(line: &str) -> String {
     let shown: String = line.chars().take(MAX_SHOWN_CHARS).collect();
     let cut = if shown.len() < line.len() { "…" } else { "" };
@@ -585,7 +525,6 @@ fn list_lines(lines: &[usize]) -> String {
     listed.join(", ")
 }
 
-/// Shorten a hint fragment so diagnostics stay readable.
 fn truncate_for_hint(s: &str) -> String {
     const MAX: usize = 40;
     let first_line = s.lines().next().unwrap_or("");
@@ -599,15 +538,11 @@ fn truncate_for_hint(s: &str) -> String {
     }
 }
 
-/// If `old` and `new` share a nontrivial common prefix and suffix with a
-/// differing middle, return the shared prefix and suffix (a replace-the-middle
-/// edit that a wildcard could express more robustly).
 fn shared_affixes<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
     if old == new {
         return None;
     }
 
-    // Common prefix (char-aligned).
     let mut prefix_end = 0;
     for ((oi, oc), (_, nc)) in old.char_indices().zip(new.char_indices()) {
         if oc != nc {
@@ -616,7 +551,6 @@ fn shared_affixes<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> 
         prefix_end = oi + oc.len_utf8();
     }
 
-    // Common suffix (char-aligned), not overlapping the prefix on either side.
     let mut suffix_len = 0;
     let old_rest = &old[prefix_end..];
     let new_rest = &new[prefix_end..];
@@ -630,7 +564,6 @@ fn shared_affixes<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> 
     let prefix = &old[..prefix_end];
     let suffix = &old[old.len() - suffix_len..];
 
-    // Require a meaningful shared head and tail, and an actually-differing middle.
     let nontrivial = prefix.trim().len() >= 4 && suffix.trim().len() >= 4;
     let differing_middle =
         prefix_end < old.len() - suffix_len || prefix_end < new.len() - suffix_len;
@@ -742,9 +675,6 @@ mod tests {
         assert!(!reply.contains("whitespace is ignored"), "{reply}");
     }
 
-    /// The loose comparison only diagnoses; an edit that changes nothing but
-    /// whitespace is never reported as found, and the reply points at the
-    /// target's own whitespace rather than offering to apply it.
     #[test]
     fn a_whitespace_only_edit_is_never_loosely_matched_into_success() {
         let text = "\tindented\n";

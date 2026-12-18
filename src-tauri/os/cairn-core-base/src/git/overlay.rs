@@ -1,5 +1,3 @@
-//! Runner-owned commit tree overlays and immutable Git blob caches.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,11 +48,6 @@ struct ByteLruInner {
     resident_bytes: usize,
 }
 
-/// A byte-bounded least-recently-used map from string keys to immutable bytes.
-///
-/// Every key must name content that can never change (an object id, or an
-/// answer keyed by resolved commit ids), so entries are only ever evicted for
-/// space, never invalidated.
 pub struct ByteLru {
     capacity: usize,
     inner: Mutex<ByteLruInner>,
@@ -80,8 +73,6 @@ impl ByteLru {
         }
     }
 
-    /// The cached bytes for `key`, refreshing its recency. Counts a hit or a
-    /// miss.
     pub fn get(&self, key: &str) -> Option<Arc<[u8]>> {
         let mut inner = self.inner.lock().unwrap();
         let Some(bytes) = inner.entries.get(key).cloned() else {
@@ -97,10 +88,6 @@ impl ByteLru {
         Some(bytes)
     }
 
-    /// Cache `bytes` under `key`, evicting the least recently used entries to
-    /// make room, and return what the cache now holds for `key` (an entry a
-    /// racing insert landed first wins). Bytes larger than the whole capacity
-    /// are returned uncached.
     pub fn insert(&self, key: &str, bytes: Arc<[u8]>) -> Arc<[u8]> {
         if bytes.len() > self.capacity {
             self.oversize_rejections.fetch_add(1, Ordering::Relaxed);
@@ -136,7 +123,6 @@ impl ByteLru {
     }
 }
 
-/// Blob bytes by object id, read through on a miss.
 struct BlobCache {
     lru: ByteLru,
 }
@@ -464,8 +450,6 @@ impl<'a> QueryByteBudget<'a> {
             return Err(ObjectReadError::DeadlineExceeded);
         }
         self.bytes = self.bytes.saturating_add(amount);
-        // Unbounded blob readers also have no aggregate byte ceiling. The
-        // shared blob cache still evicts by capacity without refusing content.
         if self.limits.max_blob_bytes.is_some() && self.bytes > self.capacity {
             return Err(ObjectReadError::AggregateBlobLimitExceeded {
                 size: self.bytes,
@@ -514,9 +498,6 @@ impl ProjectOverlayRegistry {
             .entries(base_commit, head_commit, prefix, limits)
     }
 
-    /// Every path the coordinate `head` changes against `base` (edited, added
-    /// or deleted): the paths whose text on that branch differs from the base
-    /// tree's. Read-only, from the same cached corrections reads use.
     pub fn changed_paths(
         &self,
         project_id: &str,
@@ -660,8 +641,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("new-name.txt", repo.join("regular-to-link.txt")).unwrap();
         git(repo, &["add", "-f", "."]);
-        // Build the second case-distinct tree entry through the index so this
-        // fixture remains valid on case-insensitive macOS filesystems.
+        // WHY: Construct case-distinct entries through the index for case-insensitive filesystems.
         write_file(repo, "lower-content", b"fn lower() {}\n");
         let lower_blob = git(repo, &["hash-object", "-w", "lower-content"])
             .trim()

@@ -1,8 +1,3 @@
-//! Unified diff application for file changes submitted through the `write` verb.
-//!
-//! Parses and applies standard unified diffs (`@@ -start,count +start,count @@`)
-//! and supported patch envelopes to file content.
-
 const ACCEPTED_PATCH_FORMATS_ERROR: &str = "patch text must be a unified diff with `@@ -old,+new @@` hunks or a supported `*** Begin Patch` envelope";
 
 fn is_hunk_header(line: &str) -> bool {
@@ -17,9 +12,6 @@ pub enum PatchEnvelopeFileChange {
 }
 
 impl PatchEnvelopeFileChange {
-    /// The file this section touches. An envelope carries its own paths, so a
-    /// caller inspecting what a batch would reach has to look inside it rather
-    /// than at the change item's target.
     pub fn path(&self) -> &str {
         match self {
             PatchEnvelopeFileChange::Add { path, .. }
@@ -29,9 +21,6 @@ impl PatchEnvelopeFileChange {
     }
 }
 
-/// Apply a unified diff to file content.
-/// The diff must be for a single file. Multi-file diffs are rejected.
-/// Returns the patched content on success.
 pub fn apply_unified_diff(content: &str, diff: &str) -> Result<String, String> {
     let hunks = parse_hunks(diff)?;
 
@@ -46,7 +35,6 @@ pub fn apply_unified_diff(content: &str, diff: &str) -> Result<String, String> {
             lines = apply_hunk(&lines, hunk)?;
         }
     } else {
-        // Apply hunks in reverse order so line numbers stay valid.
         let mut sorted_hunks = hunks;
         sorted_hunks.sort_by_key(|hunk| std::cmp::Reverse(hunk.old_start));
 
@@ -57,7 +45,6 @@ pub fn apply_unified_diff(content: &str, diff: &str) -> Result<String, String> {
 
     let mut result = lines.join("\n");
 
-    // Preserve trailing newline if original had one
     if content.ends_with('\n') && !result.ends_with('\n') {
         result.push('\n');
     }
@@ -65,7 +52,6 @@ pub fn apply_unified_diff(content: &str, diff: &str) -> Result<String, String> {
     Ok(result)
 }
 
-/// Normalize supported patch payloads into a canonical single-file unified diff body.
 pub fn normalize_single_file_patch(diff: &str, expected_path: &str) -> Result<String, String> {
     if diff.trim().is_empty() {
         return Err(ACCEPTED_PATCH_FORMATS_ERROR.to_string());
@@ -79,7 +65,6 @@ pub fn normalize_single_file_patch(diff: &str, expected_path: &str) -> Result<St
     }
 }
 
-/// Validate that a diff is for a single file and matches the expected path.
 #[cfg_attr(not(test), allow(dead_code))]
 fn validate_single_file_diff(diff: &str, expected_path: &str) -> Result<(), String> {
     normalize_single_file_patch(diff, expected_path).map(|_| ())
@@ -283,7 +268,7 @@ fn path_matches_expected(path: &str, expected_path: &str) -> bool {
 
 #[derive(Debug)]
 struct Hunk {
-    old_start: usize, // 1-based line number in original file; 0 for native contextual hunks
+    old_start: usize,
     old_count: usize,
     contextual: bool,
     anchor: Option<String>,
@@ -297,14 +282,12 @@ enum HunkLine {
     Remove(String),
 }
 
-/// Parse unified diff hunks from diff text.
 fn parse_hunks(diff: &str) -> Result<Vec<Hunk>, String> {
     let mut hunks = Vec::new();
     let mut current_hunk: Option<Hunk> = None;
     let mut in_header = true;
 
     for line in diff.lines() {
-        // Skip file headers
         if line.starts_with("diff --git")
             || line.starts_with("index ")
             || line.starts_with("--- ")
@@ -314,9 +297,7 @@ fn parse_hunks(diff: &str) -> Result<Vec<Hunk>, String> {
             continue;
         }
 
-        // Parse hunk header: @@ -old_start,old_count +new_start,new_count @@
         if is_hunk_header(line) {
-            // Save previous hunk
             if let Some(hunk) = current_hunk.take() {
                 hunks.push(hunk);
             }
@@ -337,7 +318,6 @@ fn parse_hunks(diff: &str) -> Result<Vec<Hunk>, String> {
             continue;
         }
 
-        // Parse hunk content
         if let Some(ref mut hunk) = current_hunk {
             if let Some(rest) = line.strip_prefix('+') {
                 hunk.new_lines.push(HunkLine::Add(rest.to_string()));
@@ -346,15 +326,12 @@ fn parse_hunks(diff: &str) -> Result<Vec<Hunk>, String> {
             } else if let Some(rest) = line.strip_prefix(' ') {
                 hunk.new_lines.push(HunkLine::Context(rest.to_string()));
             } else if line == "\\ No newline at end of file" {
-                // Ignore this marker
             } else {
-                // Treat unrecognized lines as context (some diffs omit the space prefix)
                 hunk.new_lines.push(HunkLine::Context(line.to_string()));
             }
         }
     }
 
-    // Save last hunk
     if let Some(hunk) = current_hunk {
         hunks.push(hunk);
     }
@@ -369,10 +346,7 @@ struct HunkHeader {
     anchor: Option<String>,
 }
 
-/// Parse @@ -start,count +start,count @@ or native apply_patch contextual headers.
 fn parse_hunk_header(line: &str) -> Result<HunkHeader, String> {
-    // Find the old range: -start,count or -start. Native apply_patch envelopes
-    // also allow contextual headers such as `@@ fn example() {`.
     let at_idx = line.find("@@").unwrap_or(0);
     let rest = &line[at_idx + 2..];
     let range_payload = rest.trim_start();
@@ -397,7 +371,6 @@ fn parse_hunk_header(line: &str) -> Result<HunkHeader, String> {
 
     let old_range = range_payload[1..plus_idx].trim().trim_end_matches(',');
 
-    // Parse "start,count" or just "start"
     let (old_start, old_count) = if let Some(comma) = old_range.find(',') {
         let start = old_range[..comma]
             .trim()
@@ -479,7 +452,6 @@ fn find_contextual_hunk_start(lines: &[String], hunk: &Hunk) -> Result<usize, St
     ))
 }
 
-/// Apply a single hunk to the file lines.
 fn apply_hunk(lines: &[String], hunk: &Hunk) -> Result<Vec<String>, String> {
     let start_idx = if hunk.contextual {
         find_contextual_hunk_start(lines, hunk)?
@@ -489,7 +461,6 @@ fn apply_hunk(lines: &[String], hunk: &Hunk) -> Result<Vec<String>, String> {
         hunk.old_start - 1
     };
 
-    // Verify context lines match before applying
     let mut old_idx = start_idx;
     for hunk_line in &hunk.new_lines {
         match hunk_line {
@@ -529,31 +500,23 @@ fn apply_hunk(lines: &[String], hunk: &Hunk) -> Result<Vec<String>, String> {
                 }
                 old_idx += 1;
             }
-            HunkLine::Add(_) => {
-                // Additions don't consume old lines
-            }
+            HunkLine::Add(_) => {}
         }
     }
 
-    // Build result: keep lines before hunk, apply hunk, keep lines after
     let mut result = Vec::new();
 
-    // Lines before the hunk
     result.extend_from_slice(&lines[..start_idx]);
 
-    // Apply hunk
     for hunk_line in &hunk.new_lines {
         match hunk_line {
             HunkLine::Context(text) | HunkLine::Add(text) => {
                 result.push(text.clone());
             }
-            HunkLine::Remove(_) => {
-                // Skip removed lines
-            }
+            HunkLine::Remove(_) => {}
         }
     }
 
-    // Lines after the hunk
     let end_idx = start_idx
         + if hunk.contextual {
             consumed_old_count(hunk)

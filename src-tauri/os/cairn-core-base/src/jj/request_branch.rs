@@ -1,62 +1,37 @@
-//! The `request/` branch namespace: the one branch an accepted operator request
-//! may own, for the length of one attempt.
-//!
-//! A request branch holds exactly one sealed commit whose parent is the tip of
-//! the default branch it lands on. It is never prepared or advanced (base
-//! preparation refuses the namespace by name), it lands only when that parent
-//! is still the target's tip, and it ends one of two ways: retired once its
-//! commit landed, or discarded unlanded, and then only when its head carries
-//! the attempt's own trailer. No job and no merge request ever owns one.
-
 use std::path::Path;
 
-/// The namespace every operator request's branch lives under.
 pub const REQUEST_BRANCH_PREFIX: &str = "request/";
 
-/// The trailer naming the request attempt a sealed commit belongs to.
 pub const REQUEST_ATTEMPT_TRAILER: &str = "Cairn-Request-Attempt";
 
-/// The attempt-id prefix of an upstream sync
-/// (the engine’s upstream merge), which seals its commit on a request
-/// branch like an operator request and lands it the same way, with no job and
-/// no merge request. Its journal rows say `upstreamSync` instead of
-/// `operatorRequest`.
 pub const UPSTREAM_SYNC_ATTEMPT_PREFIX: &str = "sync-";
 
-/// Whether `attempt_id` is an upstream sync's.
 pub fn is_upstream_sync_attempt(attempt_id: &str) -> bool {
     attempt_id.starts_with(UPSTREAM_SYNC_ATTEMPT_PREFIX)
 }
 
-/// Whether `branch` is in the request namespace.
 pub fn is_request_branch(branch: &str) -> bool {
     branch.starts_with(REQUEST_BRANCH_PREFIX)
 }
 
-/// The branch request attempt `attempt_id` seals onto.
 pub fn request_branch(attempt_id: &str) -> String {
     format!("{REQUEST_BRANCH_PREFIX}{attempt_id}")
 }
 
-/// The attempt a request branch belongs to: its non-empty suffix.
 pub fn request_attempt_of(branch: &str) -> Option<&str> {
     branch
         .strip_prefix(REQUEST_BRANCH_PREFIX)
         .filter(|attempt| !attempt.is_empty())
 }
 
-/// The trailer line a request attempt's sealed commit carries.
 pub fn request_attempt_trailer(attempt_id: &str) -> String {
     format!("{REQUEST_ATTEMPT_TRAILER}: {attempt_id}")
 }
 
-/// Whether `message` carries `attempt_id`'s trailer as a line of its own.
 fn carries_attempt_trailer(message: &str, attempt_id: &str) -> bool {
     super::trailer_values(message, REQUEST_ATTEMPT_TRAILER).any(|value| value == attempt_id)
 }
 
-/// Whether `commit`'s message carries `attempt_id`'s trailer as a line of its
-/// own: how a sealed commit is told from any other with the same parents.
 pub fn commit_carries_attempt_trailer(
     store: &Path,
     commit: &str,
@@ -68,7 +43,6 @@ pub fn commit_carries_attempt_trailer(
     ))
 }
 
-/// The full message of `commit`, read from the store's backing repository.
 fn commit_message(store: &Path, commit: &str) -> Result<String, String> {
     let git_dir = super::store_git_dir(store)
         .ok_or_else(|| format!("resolve the backing repository of {}", store.display()))?;
@@ -86,16 +60,7 @@ fn commit_message(store: &Path, commit: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Remove a request branch whose commit never landed, if it still holds
-/// exactly `expected_head`: the bookmark, and the git ref when it has one.
-///
-/// [`super::retire_bookmark_expecting`] alone retires a branch only as its
-/// caller judged it, which for a landed branch is its landing. An unlanded
-/// branch has no such proof, so this refuses everything but the one shape a
-/// request attempt leaves: a name in [`REQUEST_BRANCH_PREFIX`] whose head
-/// carries that attempt's own [`REQUEST_ATTEMPT_TRAILER`]. A branch that
-/// moved since `expected_head` is kept and reported as refused. The caller
-/// holds the branch reserved and the store lock.
+// WHY: The caller holds the branch reservation and store lock across the ownership check and retirement.
 pub fn discard_unlanded_bookmark_expecting(
     store: &Path,
     branch: &str,
