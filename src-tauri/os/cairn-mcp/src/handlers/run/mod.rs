@@ -59,7 +59,6 @@ mod redact;
 mod rerun;
 mod resolve;
 use cairn_core::internal::runs::batches::process_env::placed_process_env;
-use cairn_core::internal::runs::batches::sandbox_policy;
 mod selector;
 mod tip;
 use cairn_core::internal::runs::batches::types;

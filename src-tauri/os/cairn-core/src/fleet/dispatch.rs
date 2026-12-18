@@ -3272,8 +3272,8 @@ impl Fleet {
             Self::batch_sandbox_mode(resolved_fence, &request.repository)
         };
         // A project-declared check among the batch's shell items runs as the
-        // check cadences run it, judged by the same reading of the canonical
-        // main checkout a host spawn makes (`resolve_run_confinement`). Never
+        // check cadences run it, judged by what the project's canonical main
+        // checkout declares (`DeclaredChecks`). Never
         // in the project's live checkout, which stays read-only, and never in
         // a page call, whose policy is its whole regime.
         let declared_checks = match batch.run_context.as_ref() {
