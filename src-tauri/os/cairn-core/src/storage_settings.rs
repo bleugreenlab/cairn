@@ -123,7 +123,7 @@ impl BackupProposal {
 
     pub fn act_type(&self) -> Option<OperatorActType> {
         match &self.destination {
-            Some(destination) => destination_act_type(destination.kind),
+            Some(destination) => destination_act_type(destination.kind).map(Into::into),
             None => self
                 .edit
                 .raises
@@ -234,13 +234,13 @@ pub fn destination_summary(edit: &DestinationEdit) -> Option<String> {
 
 pub fn destination_act_type(
     kind: DestinationEditKind,
-) -> Option<cairn_common::operator_act::OperatorActType> {
-    use cairn_common::operator_act::OperatorActType as Act;
+) -> Option<cairn_common::operator_act::StorageBackupDestinationAct> {
+    use cairn_common::operator_act::StorageBackupDestinationAct as Act;
     match kind {
-        DestinationEditKind::Add => Some(Act::StorageBackupDestinationAdd),
-        DestinationEditKind::Retarget => Some(Act::StorageBackupDestinationRetarget),
-        DestinationEditKind::Reduce => Some(Act::StorageBackupDestinationReduce),
-        DestinationEditKind::Remove => Some(Act::StorageBackupDestinationRemove),
+        DestinationEditKind::Add => Some(Act::Add),
+        DestinationEditKind::Retarget => Some(Act::Retarget),
+        DestinationEditKind::Reduce => Some(Act::Reduce),
+        DestinationEditKind::Remove => Some(Act::Remove),
         DestinationEditKind::Plain => None,
     }
 }

@@ -218,27 +218,29 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["db"] | ["task", _, "db"] => {
             return Ok(CairnResource::ThreadDb { project, home });
         }
-        ["db", "schema"] | ["task", _, "db", "schema"] => {
-            return Ok(CairnResource::ThreadDbSchema { project, home });
-        }
-        ["db", "schema", _] | ["task", _, "db", "schema", _] => {
-            return Err(reserved_table_segment_refusal(&format!(
-                "{}/db",
-                crate::build_thread_uri(&project, &home)
-            )));
-        }
         ["db", table] | ["task", _, "db", table] => {
+            let table = decode_db_segment("table", table)?;
+            if table == RESERVED_TABLE_SEGMENT {
+                return Ok(CairnResource::ThreadDbSchema { project, home });
+            }
             return Ok(CairnResource::ThreadDbTable {
                 project,
                 home,
-                table: decode_db_segment("table", table)?,
+                table,
             });
         }
         ["db", table, pk] | ["task", _, "db", table, pk] => {
+            let table = decode_db_segment("table", table)?;
+            if table == RESERVED_TABLE_SEGMENT {
+                return Err(reserved_table_segment_refusal(&format!(
+                    "{}/db",
+                    crate::build_thread_uri(&project, &home)
+                )));
+            }
             return Ok(CairnResource::ThreadDbRow {
                 project,
                 home,
-                table: decode_db_segment("table", table)?,
+                table,
                 pk: decode_db_segment("primary key", pk)?,
             });
         }

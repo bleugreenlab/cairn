@@ -45,6 +45,25 @@ pub enum OperatorActType {
     StorageBackupDestinationRemove,
 }
 
+#[derive(Clone, Copy)]
+pub enum StorageBackupDestinationAct {
+    Add,
+    Retarget,
+    Reduce,
+    Remove,
+}
+
+impl From<StorageBackupDestinationAct> for OperatorActType {
+    fn from(act: StorageBackupDestinationAct) -> Self {
+        match act {
+            StorageBackupDestinationAct::Add => Self::StorageBackupDestinationAdd,
+            StorageBackupDestinationAct::Retarget => Self::StorageBackupDestinationRetarget,
+            StorageBackupDestinationAct::Reduce => Self::StorageBackupDestinationReduce,
+            StorageBackupDestinationAct::Remove => Self::StorageBackupDestinationRemove,
+        }
+    }
+}
+
 impl OperatorActType {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -136,7 +155,7 @@ pub enum OperatorAct<'a> {
         to: &'a str,
     },
     StorageBackupDestination {
-        act_type: OperatorActType,
+        act_type: StorageBackupDestinationAct,
         destination: &'a str,
         from: &'a str,
         to: &'a str,
@@ -254,7 +273,7 @@ impl<'a> OperatorAct<'a> {
                 from,
                 to,
             } => (
-                act_type,
+                act_type.into(),
                 vec![
                     ("destination", Text(destination)),
                     ("from", Text(from)),
@@ -298,6 +317,10 @@ pub enum EncodingError {
     FieldTooLong(&'static str),
     #[error("The operator act's challenge expires before or at issue time")]
     InvalidExpiry,
+    #[error(
+        "The operator act's audience field {0} must be printable ASCII and at most 4096 bytes"
+    )]
+    InvalidAudience(&'static str),
     #[error("An operator act field does not fit its length prefix")]
     LengthOverflow,
 }
@@ -344,6 +367,15 @@ pub fn encode(
     let summary = ascii(summary);
     if summary.len() > MAX_TEXT_BYTES {
         return Err(EncodingError::SummaryTooLong);
+    }
+    for (field, value) in [
+        ("installation_id", audience.installation_id),
+        ("rp_id", audience.rp_id),
+    ] {
+        if value.len() > MAX_TEXT_BYTES || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        {
+            return Err(EncodingError::InvalidAudience(field));
+        }
     }
     let (act_type, fields) = act.schema();
     let mut bytes = DOMAIN.to_vec();
@@ -551,7 +583,49 @@ mod tests {
         assert!(vectors.next().is_none(), "extra published vector");
     }
 
-    fn destination_vectors() -> [(OperatorActType, &'static str, &'static str, &'static str); 4] {
+    #[test]
+    fn audience_fields_require_bounded_printable_ascii() {
+        let installation_id = "550e8400-e29b-41d4-a716-446655440000";
+        let encode_for = |installation_id: &str, rp_id: &str| {
+            encode(
+                &OperatorAct::MacKeyEnroll { key_label: "k" },
+                Audience {
+                    installation_id,
+                    rp_id,
+                },
+                Challenge {
+                    nonce: &[0; 32],
+                    issued_at_ms: 1,
+                    expires_at_ms: 2,
+                },
+                "ok",
+            )
+        };
+
+        assert!(encode_for(installation_id, RP_ID).is_ok());
+        let limit = " ~".repeat(MAX_TEXT_BYTES / 2);
+        assert!(encode_for(&limit, RP_ID).is_ok());
+        assert!(encode_for(installation_id, &limit).is_ok());
+
+        let oversized = format!("{limit}x");
+        for invalid in [oversized.as_str(), "\0", "\n", "\x7f", "é"] {
+            assert_eq!(
+                encode_for(invalid, RP_ID).err(),
+                Some(EncodingError::InvalidAudience("installation_id"))
+            );
+            assert_eq!(
+                encode_for(installation_id, invalid).err(),
+                Some(EncodingError::InvalidAudience("rp_id"))
+            );
+        }
+    }
+
+    fn destination_vectors() -> [(
+        StorageBackupDestinationAct,
+        &'static str,
+        &'static str,
+        &'static str,
+    ); 4] {
         const NAS: &str = "id=nas label=NAS target=(directory path=%2FVolumes%2Fnas) \
              enabled=true interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240";
         const MOVED: &str = "id=nas label=NAS target=(directory path=%2FVolumes%2Fnas2) \
@@ -560,7 +634,7 @@ mod tests {
              enabled=false interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240";
         [
             (
-                OperatorActType::StorageBackupDestinationAdd,
+                StorageBackupDestinationAct::Add,
                 "absent",
                 NAS,
                 "Add backup destination \"NAS\" (id nas): send backups to directory \
@@ -568,14 +642,14 @@ mod tests {
                  retention=24/14/8/2 minFree=10737418240",
             ),
             (
-                OperatorActType::StorageBackupDestinationRetarget,
+                StorageBackupDestinationAct::Retarget,
                 NAS,
                 MOVED,
                 "Move backup destination \"NAS\" (id nas) from directory path=%2FVolumes%2Fnas \
                  to directory path=%2FVolumes%2Fnas2",
             ),
             (
-                OperatorActType::StorageBackupDestinationReduce,
+                StorageBackupDestinationAct::Reduce,
                 NAS,
                 OFF,
                 "Reduce backup recovery depth for \"NAS\" (id nas, directory \
@@ -584,7 +658,7 @@ mod tests {
                  interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240",
             ),
             (
-                OperatorActType::StorageBackupDestinationRemove,
+                StorageBackupDestinationAct::Remove,
                 NAS,
                 "removed",
                 "Remove backup destination \"NAS\" (id nas, directory path=%2FVolumes%2Fnas); \

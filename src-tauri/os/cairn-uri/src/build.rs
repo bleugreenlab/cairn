@@ -21,7 +21,7 @@ pub fn canonicalize_uri_identity(value: &str) -> String {
     };
     let project_start = marker_start + MARKER.len();
     let project_end = value[project_start..]
-        .find('/')
+        .find(['/', '?', '#'])
         .map(|offset| project_start + offset)
         .unwrap_or(value.len());
     format!(

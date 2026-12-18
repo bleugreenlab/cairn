@@ -8,6 +8,40 @@ fn uri_identity_canonicalization_preserves_non_project_segments() {
         "review:cairn://p/cairn/42/1/Builder?View=Raw"
     );
     assert_eq!(canonicalize_uri_identity("direct:ABC"), "direct:ABC");
+    for suffix in ["?View=Raw", "#Section", "?View=Raw%2F/UP#Section"] {
+        assert_eq!(
+            canonicalize_uri_identity(&format!("cairn://p/CAIRN{suffix}")),
+            format!("cairn://p/cairn{suffix}")
+        );
+    }
+}
+
+#[test]
+fn thread_db_classifies_reserved_table_after_decoding() {
+    let resolve = |uri: &str| delegate_thread_descendant(parse_uri(uri).unwrap());
+    let root = "cairn://p/cairn/general/db";
+    let canonical = format!("{root}/schema");
+    for prefix in [
+        root.to_owned(),
+        "cairn://p/cairn/general/task/example/db".into(),
+    ] {
+        for table in ["schema", "%73chema"] {
+            let parsed = resolve(&format!("{prefix}/{table}")).unwrap();
+            assert!(matches!(parsed, CairnResource::ThreadDbSchema { .. }));
+            assert_eq!(parsed.to_uri(), canonical);
+            assert_eq!(resolve(&parsed.to_uri()).unwrap(), parsed);
+            for pk in ["1", "%ZZ"] {
+                assert_eq!(
+                    resolve(&format!("{prefix}/{table}/{pk}")).unwrap_err(),
+                    crate::thread::reserved_table_segment_refusal(root)
+                );
+            }
+        }
+    }
+    let row = resolve(&format!("{root}/my%2Ftable/key%3Fvalue")).unwrap();
+    assert!(matches!(&row, CairnResource::ThreadDbRow { table, pk, .. }
+        if table == "my/table" && pk == "key?value"));
+    assert_eq!(resolve(&row.to_uri()).unwrap(), row);
 }
 
 #[test]

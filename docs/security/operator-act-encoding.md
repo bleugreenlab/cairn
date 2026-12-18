@@ -15,6 +15,8 @@ normalization, or padding is added to a length-prefixed item.
 3. Act type string and the act schema version, u16 (1).
 4. Installation id string and relying-party id string
    (`approvals.cairn.computer`). Together these are the intended audience.
+   Each is at most 4,096 bytes and contains only printable ASCII (0x20–0x7E).
+   Both are encoded verbatim, without escaping or normalization.
 5. Exactly 32 nonce bytes: the ASCII lowercase hexadecimal suffix of the
    ceremony id, without `skc_`. No length prefix. The runner samples 128
    random bits for the suffix.

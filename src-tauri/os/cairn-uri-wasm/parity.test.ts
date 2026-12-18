@@ -46,6 +46,15 @@ describe("cairn-uri-wasm parity with the native grammar", () => {
     expect(grammar.home(uri) ?? null).toBe(sample.home);
   });
 
+  test("an encoded schema segment resolves to the literal schema address", () => {
+    const schema = fixture.samples.find((sample) => sample.kind === "thread-db-schema")!;
+    const encoded = schema.uri.replace(/\/schema$/, "/%73chema");
+    expect(encoded).not.toBe(schema.uri);
+    expect(grammar.parse(encoded)).toBe(schema.parse);
+    expect(grammar.canonical(encoded)).toBe(schema.canonical);
+    expect(grammar.parse(`${encoded}/1`)).toBeUndefined();
+  });
+
   test("addresses that name nothing resolve to nothing", () => {
     for (const uri of fixture.unresolved) {
       expect(grammar.parse(uri), uri).toBeUndefined();
