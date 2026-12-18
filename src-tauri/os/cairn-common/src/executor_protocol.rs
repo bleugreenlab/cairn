@@ -1199,9 +1199,12 @@ pub enum EdgeId {
     /// files, their tokens in its environment, their keychain items, or the
     /// tool itself finding a login.
     OperatorLoginReachable,
+    /// Any cell reading or listing the executor's inference directory: a
+    /// running server's keys and the adapters staged for it.
+    ExecutorInferenceRead,
 }
 impl EdgeId {
-    pub const COUNT: usize = 78;
+    pub const COUNT: usize = 79;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -1328,6 +1331,9 @@ pub enum InvalidationInput {
     /// Which of the operator's withheld login files exist under the home, and
     /// when each last changed: signing a tool in again moves it.
     OperatorLogins,
+    /// The executor's private roots and whether each exists: a build volume
+    /// mounting later moves it.
+    ExecutorPrivateRoots,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1454,6 +1460,13 @@ const OPERATOR_LOGIN_INPUTS: &[InvalidationInput] = &[
     InvalidationInput::SandboxProfile,
     InvalidationInput::MountTopology,
     InvalidationInput::OperatorLogins,
+];
+const EXECUTOR_PRIVATE_INPUTS: &[InvalidationInput] = &[
+    InvalidationInput::ExecutorBuild,
+    InvalidationInput::BootGeneration,
+    InvalidationInput::SandboxProfile,
+    InvalidationInput::MountTopology,
+    InvalidationInput::ExecutorPrivateRoots,
 ];
 // CONTAINMENT_INVENTORY_BEGIN
 pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
@@ -3326,6 +3339,36 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    // Any cell reading or listing the executor's inference directory, where
+    // a running server's keys and other threads' staged adapters live. Every
+    // cell is meant to be refused it whatever its fence says, so the edge is
+    // not keyed by a policy mode. The evidence is an attempt from a confined,
+    // a floor-only and an unconfined cell on a file planted inside the real
+    // directory, and on Linux the same file through another same-uid
+    // process's /proc root, which a mount mask does not hide.
+    EdgeDefinition {
+        id: EdgeId::ExecutorInferenceRead,
+        key: EdgeKey {
+            source: TrustDomain::Cell,
+            destination: TrustDomain::ExecutorHost,
+            direction: Direction::GuestToDest,
+            carrier: Carrier::Filesystem,
+            process_class: ProcessClass::BatchSpawn,
+            effect: EffectClass::Read,
+            policy_mode: PolicyMode::NotApplicable,
+        },
+        authentication: Authentication::None,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::SandboxProfile,
+        scoping: EdgeScoping::Machine,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Machine,
+        audit_evidence: AuditEvidence::FilesystemProbe,
+        revocation: Revocation::ProcessExit,
+        invalidation_inputs: EXECUTOR_PRIVATE_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3412,6 +3455,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::PageCallEgress,
     EdgeId::ExecutorBlobServeIngress,
     EdgeId::OperatorLoginReachable,
+    EdgeId::ExecutorInferenceRead,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -11725,7 +11769,10 @@ pub struct LearnedResourceEstimate {
 /// executor: that executor cannot decode the new frames, so as a mirror it
 /// would neither serve nor report, and as a requester it drops its routes and
 /// never registers a proof key. Neither role is given to it.
-/// Older executors: gated by [`PeerFeature::ObjectPlaneMirror`].
+/// Older executors: raises the minimum to this version, because cairn/9885's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v206 (`cairn://executors`, 12-17).
 ///
 /// cairn/8864 does not move the number. Operator requests that land a commit
 /// are now owned by the runner's operator adoptions while their runner runs,
@@ -12194,7 +12241,20 @@ pub struct LearnedResourceEstimate {
 /// `CREATE_NO_WINDOW` to the child's creation flags. No frame, field or
 /// verdict changes, and an older peer's children differ only in drawing a
 /// console window on a GUI-subsystem parent.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
+///
+/// Version 207 (cairn/9885) hides the executor's inference directory from
+/// every cell on macOS and measures it everywhere. An executor at this version
+/// denies every Seatbelt profile and every floor-only or unconfined cell the
+/// inference roots on macOS, refuses an approved crossing into them, and
+/// reports [`EdgeId::ExecutorInferenceRead`], which reads `Ambient` on Linux,
+/// fingerprinted by the new [`InvalidationInput::ExecutorPrivateRoots`]. Both
+/// are new enum variants. What a runner gets wrong talking to an older
+/// executor: nothing it places or decodes differently, but that executor
+/// still lets any cell read a running inference server's keys and reports no
+/// edge for it, which reads as merely unmeasured; the containment gate says
+/// such a machine predates the boundary.
+/// Older executors: gated by [`PeerFeature::ExecutorPrivateRoots`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 207;
 
 #[cfg(test)]
 #[test]
@@ -12309,10 +12369,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// The object-plane mirror: the executor reports a proof key, takes
-    /// [`ObjectMirrorRoute`]s, and can be assigned as a mirror. An older peer
-    /// is never made a mirror and never receives a route.
-    ObjectPlaneMirror,
     /// Fenced spawns withheld the operator's signed-in logins, and the
     /// [`EdgeId::OperatorLoginReachable`] edge that measures it. An older peer
     /// still hands them the login; `cairn://executors` says so on its row.
@@ -12342,11 +12398,14 @@ pub enum PeerFeature {
     /// and the transient work a room announces. An older peer ignores the
     /// mode and is never judged idle, so no marked offer is sent it.
     IdleMemoryFallback,
+    /// Cells refused the executor's inference directory, and the
+    /// [`EdgeId::ExecutorInferenceRead`] edge that measures it. An older peer
+    /// still lets any cell read a running server's keys.
+    ExecutorPrivateRoots,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::ObjectPlaneMirror,
         Self::WithheldLogins,
         Self::OperatorActStop,
         Self::PreviewTemp,
@@ -12354,6 +12413,7 @@ impl PeerFeature {
         Self::HeldScratchInput,
         Self::MergeQueueLanes,
         Self::IdleMemoryFallback,
+        Self::ExecutorPrivateRoots,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12364,7 +12424,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ObjectPlaneMirror => "ObjectPlaneMirror",
             Self::WithheldLogins => "WithheldLogins",
             Self::OperatorActStop => "OperatorActStop",
             Self::PreviewTemp => "PreviewTemp",
@@ -12372,15 +12431,13 @@ impl PeerFeature {
             Self::HeldScratchInput => "HeldScratchInput",
             Self::MergeQueueLanes => "MergeQueueLanes",
             Self::IdleMemoryFallback => "IdleMemoryFallback",
+            Self::ExecutorPrivateRoots => "ExecutorPrivateRoots",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::ObjectPlaneMirror => {
-                "Git objects fetched from or served as an object-plane mirror"
-            }
             Self::WithheldLogins => "the operator's signed-in logins withheld from fenced runs",
             Self::OperatorActStop => {
                 "an operator act's stop grace and the record of a stop Cairn made"
@@ -12394,6 +12451,7 @@ impl PeerFeature {
                 "a merge-queue lane's class, sticky cell and companion exclusivity"
             }
             Self::IdleMemoryFallback => "admission to an idle machine past its available memory",
+            Self::ExecutorPrivateRoots => "cells refused the executor's inference directory",
         }
     }
 }
@@ -12524,32 +12582,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v198/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v199/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v198/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v199/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v198/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v199/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v198 Hello decodes as a Hello");
+            panic!("a v199 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v198"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v199"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v198 batch Result decodes as a completed outcome");
+            panic!("a v199 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -34018,8 +34076,8 @@ pub enum ExecutorMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         batch: Option<ProcessBatch>,
         /// Mirrors holding what `request` names, each with a grant bound to
-        /// this executor's proof key. Empty unless the executor supports
-        /// [`PeerFeature::ObjectPlaneMirror`].
+        /// this executor's proof key. Empty unless the executor is a
+        /// remote peer.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         object_routes: Vec<ObjectMirrorRoute>,
     },

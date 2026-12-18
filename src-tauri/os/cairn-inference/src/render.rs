@@ -1279,7 +1279,7 @@ fn omlx_setup(out: &mut String, served: &str, snapshot: &str, context: Option<u6
     );
     let _ = writeln!(
         out,
-        "models=\"$run/$name.models\"\nbase=\"$run/$name.omlx\"\nrm -rf \"$models\"\nmkdir -p \"$models\" \"$base\"\nln -s {} \"$models\"/{}\nprintf '%s\\n' {} >\"$base/model_settings.json\"",
+        "models=\"$run/$name.models\"\nbase=\"$run/$name.omlx\"\nrm -rf \"$models\"\nrm -f \"$base/settings.json\"\nmkdir -p \"$models\" \"$base\"\nln -s {} \"$models\"/{}\nprintf '%s\\n' {} >\"$base/model_settings.json\"",
         native_word(snapshot),
         quote(served),
         quote(&settings),
@@ -2317,6 +2317,14 @@ mod tests {
             "a health answer with nothing loaded is a failed load"
         );
         assert!(start.find("ln -s").unwrap() < start.find("nohup env").unwrap());
+        assert!(
+            start.find("rm -f \"$base/settings.json\"").unwrap() < start.find("nohup env").unwrap(),
+            "a restart never serves the keys the last start persisted: {start}"
+        );
+        assert!(
+            !start.contains("rm -rf \"$base\""),
+            "the SSD cache survives a restart: {start}"
+        );
         // WHY: the server is exec'd, never wrapped, so `$!` is the engine whose memory the
         // executor attributes through this pid file.
         assert!(

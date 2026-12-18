@@ -14,6 +14,7 @@ pub(crate) use check_adoptions::{CheckConsumerGuard, RETAINED_RESULT_RETRY};
 pub(crate) use operator_adoptions::OperatorActRecovery;
 pub use operator_adoptions::OperatorActStanding;
 mod coalescing;
+pub mod containment_gate;
 pub mod counters;
 mod dispatcher;
 mod drain_projection;

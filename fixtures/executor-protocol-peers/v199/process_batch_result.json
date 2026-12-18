@@ -1,5 +1,5 @@
 {
-  "description": "Derived from the v198 fixture: v198 added stated admission (a defaulted reservation and batch-item field), not this frame.",
+  "description": "Derived from the v198 fixture: v199 added the object-plane mirror (new frames), not this frame.",
   "frame": {
     "type": "result",
     "request_id": "request-v198",

@@ -43,7 +43,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 14] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 15] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -161,6 +161,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 14] = [
         gated_at: "32f346153afb",
         retired_by: "cairn://p/cairn/9596",
         minimum_raised_to: 198,
+    },
+    RetiredPeerFeature {
+        name: "ObjectPlaneMirror",
+        since: 199,
+        retired_in: 207,
+        gated_at: "ebd7d225354d",
+        retired_by: "cairn://p/cairn/9885",
+        minimum_raised_to: 199,
     },
 ];
 
@@ -715,6 +723,14 @@ mod tests {
                     "cairn://p/cairn/9596",
                     198
                 ),
+                (
+                    "ObjectPlaneMirror",
+                    199,
+                    207,
+                    "ebd7d225354d",
+                    "cairn://p/cairn/9885",
+                    199
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -763,17 +779,17 @@ mod tests {
         let mut resident = corpus.traces[0].arrivals[0].clone();
         resident.id = "retired-resident".into();
         resident.required_peer_features =
-            vec!["BlobPeerTransfer".into(), "OperatorUnsandboxed".into()];
+            vec!["PreviewSandbox".into(), "OperatorUnsandboxed".into()];
         corpus.traces[0].initial_running.push(InitialRunning {
             arrival: resident,
             machine: "m01".into(),
             remaining_ms: 500,
         });
-        corpus.traces[0].arrivals[0].required_peer_features = vec!["BlobPeerTransfer".into()];
+        corpus.traces[0].arrivals[0].required_peer_features = vec!["PreviewSandbox".into()];
         let bytes = corpus.to_jsonl().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        let arrival = r#""required_peer_features":["BlobPeerTransfer"]"#;
-        let seeded = r#""required_peer_features":["BlobPeerTransfer","OperatorUnsandboxed"]"#;
+        let arrival = r#""required_peer_features":["PreviewSandbox"]"#;
+        let seeded = r#""required_peer_features":["PreviewSandbox","OperatorUnsandboxed"]"#;
         assert!(text.contains(arrival) && text.contains(seeded));
         let parsed = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
         assert_eq!(parsed.to_jsonl().unwrap(), bytes);
@@ -782,7 +798,7 @@ mod tests {
             json!({"basis": HISTORICAL, "machine_versions": {HISTORICAL.to_string(): 1},
                 "capacity_event_versions": {},
                 "retired_requirements": {
-                    "BlobPeerTransfer": {"arrivals": 1, "seeded_occupants": 1},
+                    "BlobPeerTransfer": {"arrivals": 0, "seeded_occupants": 0},
                     "BoundedBatchPreparation": {"arrivals": 0, "seeded_occupants": 0},
                     "BranchPreviewResidency": {"arrivals": 0, "seeded_occupants": 0},
                     "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
@@ -792,7 +808,8 @@ mod tests {
                     "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 0},
                     "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 1},
                     "ResidencyBesideAlone": {"arrivals": 0, "seeded_occupants": 0},
-                    "PreviewSandbox": {"arrivals": 0, "seeded_occupants": 0},
+                    "ObjectPlaneMirror": {"arrivals": 0, "seeded_occupants": 0},
+                    "PreviewSandbox": {"arrivals": 1, "seeded_occupants": 1},
                     "ResidencySupersededRefusal": {"arrivals": 0, "seeded_occupants": 0},
                     "StatedAdmission": {"arrivals": 0, "seeded_occupants": 0},
                     "WholeMemoryCharge": {"arrivals": 0, "seeded_occupants": 0}},
@@ -808,10 +825,10 @@ mod tests {
         assert!(error.contains("peer_protocol_basis 0"), "{error}");
         // At its retirement a retired name is refused, and an unknown name is never dropped.
         let mut retired = corpus.clone();
-        retired.header.peer_protocol_basis = 199;
-        retired.machines[0].peer_protocol_version = 199;
+        retired.header.peer_protocol_basis = 201;
+        retired.machines[0].peer_protocol_version = 201;
         let error = retired.validate().unwrap_err();
-        assert!(error.contains("BlobPeerTransfer"), "{error}");
+        assert!(error.contains("PreviewSandbox"), "{error}");
         let mut unknown = fixture();
         unknown.traces[0].arrivals[1].required_peer_features = vec!["Unknown".into()];
         let error = unknown.validate().unwrap_err();

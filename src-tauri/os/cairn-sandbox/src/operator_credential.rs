@@ -34,6 +34,7 @@ pub struct OperatorCredentialFloor {
     os_home: Option<PathBuf>,
     homes: Vec<PathBuf>,
     named: Vec<PathBuf>,
+    private_roots: Vec<PathBuf>,
 }
 
 impl OperatorCredentialFloor {
@@ -42,6 +43,70 @@ impl OperatorCredentialFloor {
             cairn_common::paths::os_home_dir(),
             [cairn_common::paths::cairn_home()],
         )
+        .with_private_roots(crate::held_executor_private_roots().iter().cloned())
+    }
+
+    pub fn with_private_root(self, root: impl AsRef<Path>) -> Self {
+        self.with_private_roots([root.as_ref().to_path_buf()])
+    }
+
+    fn with_private_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        for spelling in crate::executor_private::spellings(roots) {
+            if !self.private_roots.contains(&spelling) {
+                self.private_roots.push(spelling);
+            }
+        }
+        self
+    }
+
+    pub fn private_roots(&self) -> &[PathBuf] {
+        &self.private_roots
+    }
+
+    pub fn names_private_root(&self, path: &Path) -> bool {
+        [resolve(path), lexically_normalize(path)]
+            .iter()
+            .any(|candidate| {
+                self.private_roots.iter().any(|root| {
+                    candidate
+                        .ancestors()
+                        .any(|ancestor| same_path(ancestor, root))
+                })
+            })
+    }
+
+    pub fn private_root_reached_by(&self, path: &Path) -> Option<PathBuf> {
+        [resolve(path), lexically_normalize(path)]
+            .iter()
+            .find_map(|candidate| {
+                self.private_roots
+                    .iter()
+                    .find(|root| {
+                        candidate
+                            .ancestors()
+                            .any(|ancestor| same_path(ancestor, root))
+                            || root
+                                .ancestors()
+                                .any(|ancestor| same_path(ancestor, candidate))
+                    })
+                    .cloned()
+            })
+    }
+
+    pub fn private_root_named_by_denial(
+        &self,
+        output: &str,
+        cwd: Option<&Path>,
+    ) -> Option<PathBuf> {
+        output
+            .lines()
+            .filter(|line| crate::line_has_denial_signature(line))
+            .flat_map(path_tokens)
+            .map(|token| match cwd {
+                Some(cwd) if Path::new(token).is_relative() => cwd.join(token),
+                _ => PathBuf::from(token),
+            })
+            .find(|path| self.names_private_root(path))
     }
 
     pub fn discovered(os_home: Option<PathBuf>, homes: impl IntoIterator<Item = PathBuf>) -> Self {
@@ -140,6 +205,7 @@ impl OperatorCredentialFloor {
             os_home: os_home.map(|home| resolve(&home)),
             homes: Vec::new(),
             named: Vec::new(),
+            private_roots: Vec::new(),
         };
         homes.into_iter().fold(floor, Self::with_home)
     }
@@ -281,6 +347,56 @@ impl OperatorCredentialFloor {
     // WHY: Seatbelt applies the last matching rule, so these rules must follow every allow.
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn sbpl_rules(&self) -> String {
+        let mut rules = self.credential_sbpl_rules();
+        rules.push_str(&self.private_root_sbpl_rules());
+        rules
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn private_root_sbpl_rules(&self) -> String {
+        if self.private_roots.is_empty() {
+            return String::new();
+        }
+        let mut roots: Vec<String> = self
+            .private_roots
+            .iter()
+            .map(|root| {
+                format!(
+                    "(subpath \"{}\")",
+                    crate::escape_sbpl(&root.to_string_lossy())
+                )
+            })
+            .collect();
+        roots.sort();
+        roots.dedup();
+        // WHY: renaming an ancestor of a root would carry the tree out from under the rule that
+        // names it.
+        let mut ancestors: Vec<String> = self
+            .private_roots
+            .iter()
+            .flat_map(|root| {
+                root.ancestors()
+                    .skip(1)
+                    .filter(|path| path.parent().is_some())
+                    .map(literal_rule)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ancestors.sort();
+        ancestors.dedup();
+        let unlink = if ancestors.is_empty() {
+            String::new()
+        } else {
+            format!("(deny file-write-unlink {})\n", ancestors.join(" "))
+        };
+        format!(
+            ";; executor private roots: not a fence rule, never granted\n(deny file-read* file-write* {})\n{unlink}",
+            roots.join(" ")
+        )
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn credential_sbpl_rules(&self) -> String {
         let mut credentials = Vec::new();
         let mut home_nodes = Vec::new();
         let mut planted_links = String::new();
@@ -419,6 +535,8 @@ pub enum Confinement {
     Unconfined,
     CredentialFloor,
     Fenced(SandboxPolicy),
+    SandboxHost,
+    OperatorAct,
 }
 
 impl Confinement {
@@ -434,6 +552,7 @@ impl Confinement {
         // WHY: on macOS branch code carries the floor before any credential or rebuild state
         // exists, so it cannot preplant rebuild inputs.
         if floor.holds_a_credential()
+            || !floor.private_roots.is_empty()
             || (cfg!(target_os = "macos") && (floor.os_home.is_some() || !floor.named.is_empty()))
         {
             Self::CredentialFloor
@@ -445,21 +564,27 @@ impl Confinement {
     pub fn policy(&self) -> Option<&SandboxPolicy> {
         match self {
             Self::Fenced(policy) => Some(policy),
-            Self::Unconfined | Self::CredentialFloor => None,
+            Self::Unconfined | Self::CredentialFloor | Self::SandboxHost | Self::OperatorAct => {
+                None
+            }
         }
     }
 
     pub fn policy_mut(&mut self) -> Option<&mut SandboxPolicy> {
         match self {
             Self::Fenced(policy) => Some(policy),
-            Self::Unconfined | Self::CredentialFloor => None,
+            Self::Unconfined | Self::CredentialFloor | Self::SandboxHost | Self::OperatorAct => {
+                None
+            }
         }
     }
 
     pub fn storage_roots(&self) -> Vec<PathBuf> {
         match self {
             Self::Fenced(policy) => policy.writable_paths(),
-            Self::Unconfined | Self::CredentialFloor => crate::host_temp_roots(),
+            Self::Unconfined | Self::CredentialFloor | Self::SandboxHost | Self::OperatorAct => {
+                crate::host_temp_roots()
+            }
         }
     }
 
@@ -468,7 +593,7 @@ impl Confinement {
     }
 
     pub fn carries_credential_floor(&self) -> bool {
-        !matches!(self, Self::Unconfined)
+        matches!(self, Self::CredentialFloor | Self::Fenced(_))
     }
 
     pub fn macos_profile(&self) -> Option<MacosProfile> {
@@ -480,7 +605,10 @@ impl Confinement {
                     .is_empty()
             };
             match self {
-                Self::Unconfined => None,
+                Self::Unconfined => self.seatbelt_profile().map(|_| MacosProfile {
+                    carries_credential_floor: false,
+                }),
+                Self::SandboxHost | Self::OperatorAct => None,
                 Self::CredentialFloor => floor_has_rules().then_some(MacosProfile {
                     carries_credential_floor: true,
                 }),
@@ -504,25 +632,60 @@ impl Confinement {
     }
 
     pub fn wrap_argv(&self, program: &str, args: &[String]) -> (String, Vec<String>) {
+        self.wrap_argv_on(&OperatorCredentialFloor::for_this_machine(), program, args)
+    }
+
+    pub(crate) fn wrap_argv_on(
+        &self,
+        floor: &OperatorCredentialFloor,
+        program: &str,
+        args: &[String],
+    ) -> (String, Vec<String>) {
         match self {
-            Self::Unconfined => (program.to_string(), args.to_vec()),
-            Self::CredentialFloor => credential_floor_wrap_argv(program, args),
-            Self::Fenced(policy) => crate::wrap_argv(program, args, policy),
+            Self::SandboxHost | Self::OperatorAct => (program.to_string(), args.to_vec()),
+            Self::Unconfined => private_root_wrap_argv(floor, program, args),
+            Self::CredentialFloor => credential_floor_wrap_argv(floor, program, args),
+            Self::Fenced(policy) => crate::wrap_argv_on(floor, program, args, policy),
         }
     }
 
     pub fn install_pre_exec(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        self.install_pre_exec_on(crate::held_executor_private_roots(), command)
+    }
+
+    pub(crate) fn install_pre_exec_on(
+        &self,
+        private_roots: &[PathBuf],
+        command: &mut std::process::Command,
+    ) -> std::io::Result<()> {
         match self {
+            Self::OperatorAct | Self::Unconfined | Self::CredentialFloor => Ok(()),
             Self::Fenced(policy) => crate::install_pre_exec(command, policy),
-            Self::Unconfined | Self::CredentialFloor => Ok(()),
+            Self::SandboxHost => {
+                #[cfg(target_os = "macos")]
+                if crate::executor_private::inference_activated()
+                    || crate::executor_private::holds_content(private_roots)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        crate::SANDBOX_HOST_REFUSED,
+                    ));
+                }
+                let _ = private_roots;
+                Ok(())
+            }
         }
     }
 }
 
-fn credential_floor_wrap_argv(program: &str, args: &[String]) -> (String, Vec<String>) {
+fn credential_floor_wrap_argv(
+    floor: &OperatorCredentialFloor,
+    program: &str,
+    args: &[String],
+) -> (String, Vec<String>) {
     #[cfg(target_os = "macos")]
     {
-        let rules = OperatorCredentialFloor::for_this_machine().sbpl_rules();
+        let rules = floor.sbpl_rules();
         if !rules.is_empty() {
             return crate::macos::wrap_argv_with_profile(
                 program,
@@ -531,6 +694,29 @@ fn credential_floor_wrap_argv(program: &str, args: &[String]) -> (String, Vec<St
             );
         }
     }
+    let _ = floor;
+    (program.to_string(), args.to_vec())
+}
+
+// WHY: a process already under a Seatbelt profile cannot apply a second one, and its cells inherit
+// that outer profile either way.
+fn private_root_wrap_argv(
+    floor: &OperatorCredentialFloor,
+    program: &str,
+    args: &[String],
+) -> (String, Vec<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        let rules = floor.private_root_sbpl_rules();
+        if !rules.is_empty() && !crate::current_process_is_confined() {
+            return crate::macos::wrap_argv_with_profile(
+                program,
+                args,
+                format!("(version 1)\n(allow default)\n{rules}"),
+            );
+        }
+    }
+    let _ = floor;
     (program.to_string(), args.to_vec())
 }
 
@@ -559,6 +745,36 @@ fn credential_denial_on(
         }
     }
     floor.credential_named_by_denial(output, cwd)
+}
+
+pub fn private_root_denial(
+    output: &str,
+    cwd: Option<&Path>,
+    logged: Option<&crate::SandboxDenial>,
+) -> Option<PathBuf> {
+    private_root_denial_on(
+        &OperatorCredentialFloor::for_this_machine(),
+        output,
+        cwd,
+        logged,
+    )
+}
+
+fn private_root_denial_on(
+    floor: &OperatorCredentialFloor,
+    output: &str,
+    cwd: Option<&Path>,
+    logged: Option<&crate::SandboxDenial>,
+) -> Option<PathBuf> {
+    if let Some(crate::SandboxDenial::Path { path, .. }) = logged {
+        if floor.names_private_root(path) {
+            return Some(path.clone());
+        }
+    }
+    if !crate::has_denial_signature(output) {
+        return None;
+    }
+    floor.private_root_named_by_denial(output, cwd)
 }
 
 pub fn detect_credential_floor_denial(output: &str, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -659,7 +875,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn lexically_normalize(path: &Path) -> PathBuf {
+pub(crate) fn lexically_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -673,7 +889,7 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn resolve(path: &Path) -> PathBuf {
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     if let Ok(resolved) = path.canonicalize() {
         return resolved;
     }
@@ -1092,6 +1308,70 @@ mod tests {
         } else {
             assert_eq!(floor, None, "no platform profile is applied off macOS");
         }
+    }
+
+    #[test]
+    fn the_private_root_block_stands_without_any_credential() {
+        let floor =
+            OperatorCredentialFloor::new(None, []).with_private_root("/Volumes/Builds/x/inference");
+        let rules = floor.sbpl_rules();
+        assert!(
+            rules.contains(
+                "(deny file-read* file-write* (subpath \"/Volumes/Builds/x/inference\"))"
+            ),
+            "{rules}"
+        );
+        for ancestor in ["/Volumes/Builds/x", "/Volumes/Builds", "/Volumes"] {
+            assert!(
+                rules.contains(&format!("(literal \"{ancestor}\")")),
+                "{rules}"
+            );
+        }
+        assert!(!rules.contains("(literal \"/\")"), "{rules}");
+        assert!(!rules.contains("operator_auth_secret"), "{rules}");
+        assert!(OperatorCredentialFloor::new(None, [])
+            .sbpl_rules()
+            .is_empty());
+        assert!(matches!(
+            Confinement::for_branch_code_on(&floor),
+            Confinement::CredentialFloor
+        ));
+    }
+
+    #[test]
+    fn only_an_operator_act_and_a_sandbox_host_spawn_without_the_block() {
+        let floor =
+            OperatorCredentialFloor::new(None, []).with_private_root("/Volumes/Builds/x/inference");
+        let args = ["-c".to_string(), "true".to_string()];
+        for bare in [Confinement::OperatorAct, Confinement::SandboxHost] {
+            assert_eq!(
+                bare.wrap_argv_on(&floor, "/bin/sh", &args),
+                ("/bin/sh".to_string(), args.to_vec())
+            );
+            assert!(!bare.carries_credential_floor());
+        }
+        if cfg!(target_os = "macos") && !crate::current_process_is_confined() {
+            for wrapped in [Confinement::Unconfined, Confinement::CredentialFloor] {
+                let (program, argv) = wrapped.wrap_argv_on(&floor, "/bin/sh", &args);
+                assert_eq!(program, "/usr/bin/sandbox-exec");
+                assert!(argv[1].contains("executor private roots"), "{}", argv[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_denial_under_a_private_root_is_its_own_and_not_a_credential() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("inference");
+        let floor = OperatorCredentialFloor::new(None, []).with_private_root(&root);
+        let settings = root.join("run/test.omlx/settings.json");
+        let output = format!("cat: {}: Operation not permitted", settings.display());
+        assert!(private_root_denial_on(&floor, &output, None, None).is_some());
+        assert!(credential_denial_on(&floor, &output, None, None).is_none());
+        assert!(
+            private_root_denial_on(&floor, "cat: /etc/x: Operation not permitted", None, None)
+                .is_none()
+        );
     }
 
     #[test]

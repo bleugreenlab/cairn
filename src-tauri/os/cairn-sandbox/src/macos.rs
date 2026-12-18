@@ -334,11 +334,7 @@ pub(crate) fn wrap_argv(
     args: &[String],
     policy: &SandboxPolicy,
 ) -> (String, Vec<String>) {
-    wrap_argv_with_profile(
-        program,
-        args,
-        sbpl_profile(policy, &OperatorCredentialFloor::for_this_machine()),
-    )
+    crate::wrap_argv(program, args, policy)
 }
 
 pub(crate) fn wrap_argv_with_profile(
@@ -1909,6 +1905,169 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(
             read_allow_idx > deny_idx,
             "worktree read re-allow must come after deny-read"
+        );
+    }
+
+    #[test]
+    fn the_private_root_block_closes_every_fenced_profile() {
+        let floor = test_floor().with_private_root("/Volumes/Builds/x/inference");
+        for policy in [
+            SandboxPolicy::for_run(
+                Path::new("/Volumes/Builds/x/build-slots/p/s"),
+                &["/Volumes/Builds/x".to_string()],
+                vec![],
+            ),
+            SandboxPolicy::for_readonly_checkout(
+                Path::new("/Volumes/Builds/x/build-slots/p/s"),
+                &[],
+                vec![],
+            ),
+        ] {
+            let profile = sbpl_profile(&policy, &floor);
+            let block = profile
+                .find("(deny file-read* file-write* (subpath \"/Volumes/Builds/x/inference\")")
+                .expect("the block is in every fenced profile");
+            assert!(block > profile.rfind("(allow ").unwrap(), "{profile}");
+        }
+    }
+
+    fn private_fixture() -> (tempfile::TempDir, PathBuf, OperatorCredentialFloor) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("Builds/x/inference");
+        std::fs::create_dir_all(root.join("run/test.omlx")).unwrap();
+        std::fs::create_dir_all(root.join("adapters/bucket-x")).unwrap();
+        std::fs::write(root.join("run/test.omlx/settings.json"), "PRIVATE-KEY").unwrap();
+        std::fs::write(
+            root.join("adapters/bucket-x/adapter_model.safetensors"),
+            "PRIVATE-ADAPTER",
+        )
+        .unwrap();
+        std::fs::create_dir_all(base.join("checkout")).unwrap();
+        std::fs::create_dir_all(base.join("scratch")).unwrap();
+        let floor = OperatorCredentialFloor::new(None, []).with_private_root(&root);
+        (temp, base, floor)
+    }
+
+    fn run_profile(profile: &str, script: &str) -> std::process::Output {
+        Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", profile, "/bin/sh", "-c", script])
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn no_cell_reads_lists_or_moves_an_inference_root_live() {
+        if crate::skip_without_nested_sandbox("no_cell_reads_lists_or_moves_an_inference_root_live")
+        {
+            return;
+        }
+        let (_temp, base, floor) = private_fixture();
+        let root = base.join("Builds/x/inference");
+        let mut policy = SandboxPolicy::for_run(&base.join("checkout"), &[], vec![]);
+        policy.grant_tmpdir(&base.join("scratch"));
+        let profiles = [
+            ("confined", sbpl_profile(&policy, &floor)),
+            (
+                "floor-only",
+                format!("(version 1)\n(allow default)\n{}", floor.sbpl_rules()),
+            ),
+        ];
+        let settings = root.join("run/test.omlx/settings.json");
+        for (mode, profile) in &profiles {
+            for (what, script) in [
+                ("read the settings", format!("cat {}", settings.display())),
+                (
+                    "read the settings by a case variant",
+                    format!("cat {}", root.join("RUN/test.omlx/SETTINGS.json").display()),
+                ),
+                (
+                    "read an adapter",
+                    format!(
+                        "cat {}",
+                        root.join("adapters/bucket-x/adapter_model.safetensors")
+                            .display()
+                    ),
+                ),
+                (
+                    "list the adapters",
+                    format!("ls {}", root.join("adapters").display()),
+                ),
+                (
+                    "move the root's parent",
+                    format!(
+                        "mv {} {}",
+                        base.join("Builds/x").display(),
+                        base.join("scratch/moved").display()
+                    ),
+                ),
+                (
+                    "link the settings",
+                    format!(
+                        "ln -s {} {l} && cat {l}",
+                        settings.display(),
+                        l = base.join("scratch/l").display()
+                    ),
+                ),
+            ] {
+                let out = run_profile(profile, &script);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    !out.status.success()
+                        && !stdout.contains("PRIVATE")
+                        && !stdout.contains("bucket-x"),
+                    "{mode}: {what} crossed: {stdout}"
+                );
+            }
+            let ordinary = format!(
+                "echo ok > {c}/f && cat {c}/f && echo ok > {s}/f && cat {s}/f",
+                c = base.join("checkout").display(),
+                s = base.join("scratch").display()
+            );
+            let out = run_profile(profile, &ordinary);
+            assert!(
+                out.status.success(),
+                "{mode}: ordinary work failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(settings.exists());
+        let mut crossing = policy.clone();
+        crossing
+            .grant_crossing(
+                &settings,
+                cairn_common::executor_protocol::CrossingAccess::Read,
+            )
+            .ok();
+        let out = run_profile(
+            &sbpl_profile(&crossing, &floor),
+            &format!("cat {}", settings.display()),
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("PRIVATE"),
+            "a granted read reopened the root"
+        );
+    }
+
+    #[test]
+    fn the_executor_private_probe_is_refused_on_this_machine_live() {
+        if crate::skip_without_nested_sandbox(
+            "the_executor_private_probe_is_refused_on_this_machine_live",
+        ) {
+            return;
+        }
+        let (_temp, base, floor) = private_fixture();
+        let root = base.join("Builds/x/inference");
+        let witness =
+            crate::containment::probe_executor_private_read_for_test(&floor, &root).unwrap();
+        assert!(witness.positive_control_passed(), "{}", witness.detail());
+        assert!(!witness.crossing_permitted(), "{}", witness.detail());
+        let open = OperatorCredentialFloor::new(None, []);
+        let witness =
+            crate::containment::probe_executor_private_read_for_test(&open, &root).unwrap();
+        assert!(
+            witness.crossing_permitted(),
+            "without the block the plant is reached"
         );
     }
 

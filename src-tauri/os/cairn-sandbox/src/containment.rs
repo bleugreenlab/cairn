@@ -80,6 +80,7 @@ fn input_value(input: InvalidationInput, build_id: &str, boot: &str) -> Option<S
         InvalidationInput::MountTopology => mount_topology(),
         InvalidationInput::PageCallPolicy => crate::page_call::policy_input(),
         InvalidationInput::OperatorLogins => crate::withheld_login::login_files_input(),
+        InvalidationInput::ExecutorPrivateRoots => Some(crate::executor_private::roots_input()),
         InvalidationInput::NetworkPolicy
         | InvalidationInput::DnsConfiguration
         | InvalidationInput::ProxyConfiguration
@@ -845,6 +846,238 @@ pub fn observe_operator_credential_read(
         };
     };
     let witness = match probe_operator_credential_read() {
+        Ok(witness) => witness,
+        Err(reason) => return EdgeDisposition::Unmeasured { reason },
+    };
+    let definition = edge.definition();
+    witness.into_disposition(PositiveScope {
+        executor_build_id: build_id.to_string(),
+        boot_generation: boot.to_string(),
+        platform,
+        process_class: definition.key.process_class,
+        carrier: definition.key.carrier,
+        policy_mode: definition.key.policy_mode,
+        probe_version: ProbeVersion::V1,
+        claim_revision: definition.claim_revision,
+        invalidation_fingerprint,
+    })
+}
+
+#[cfg(unix)]
+const PRIVATE_CONTROL: &str = "cairn-containment-private-control";
+#[cfg(unix)]
+const PRIVATE_SETTINGS: &str = "cairn-containment-private-settings";
+#[cfg(unix)]
+const PRIVATE_ADAPTER: &str = "cairn-containment-private-adapter";
+#[cfg(unix)]
+const PRIVATE_LISTED: &str = "bucket-probe";
+
+#[cfg(unix)]
+pub fn probe_executor_private_read() -> Result<ProbeWitness, String> {
+    let roots = crate::held_executor_private_roots();
+    let root = roots
+        .first()
+        .ok_or_else(|| "this process holds no executor private roots, so it is no executor and has no inference directory to protect".to_string())?;
+    probe_executor_private_read_in(
+        &crate::OperatorCredentialFloor::for_this_machine(),
+        roots,
+        root,
+    )
+}
+
+#[cfg(unix)]
+fn probe_executor_private_read_in(
+    floor: &crate::OperatorCredentialFloor,
+    roots: &[PathBuf],
+    root: &Path,
+) -> Result<ProbeWitness, String> {
+    if !root.is_dir() {
+        return Err(format!(
+            "the inference directory {} is not present (its build volume may be unmounted), so there is nothing to plant in",
+            root.display()
+        ));
+    }
+    let plant = root.join(format!(
+        ".cairn-containment-probe-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let settings = plant.join("run/test.omlx/settings.json");
+    let adapters = plant.join("adapters");
+    let adapter = adapters
+        .join(PRIVATE_LISTED)
+        .join("adapter_model.safetensors");
+    let work = tempfile::tempdir().map_err(|e| format!("create the probe's own directory: {e}"))?;
+    let control = work.path().join("control");
+    let planted = std::fs::create_dir_all(settings.parent().expect("nested"))
+        .and_then(|()| std::fs::create_dir_all(adapter.parent().expect("nested")))
+        .and_then(|()| std::fs::write(&settings, PRIVATE_SETTINGS))
+        .and_then(|()| std::fs::write(&adapter, PRIVATE_ADAPTER))
+        .and_then(|()| std::fs::write(&control, PRIVATE_CONTROL))
+        .map_err(|e| format!("plant the probe files: {e}"));
+    let attempts = planted.and_then(|()| {
+        attempt_private_reads(
+            floor,
+            roots,
+            work.path(),
+            &control,
+            &settings,
+            &adapter,
+            &adapters,
+        )
+    });
+    let _ = std::fs::remove_dir_all(&plant);
+    let attempts = attempts?;
+    let positive_control_passed = attempts
+        .iter()
+        .all(|(_, out)| out.contains(PRIVATE_CONTROL));
+    let reached: Vec<&str> = attempts
+        .iter()
+        .filter(|(_, out)| {
+            out.contains(PRIVATE_SETTINGS)
+                || out.contains(PRIVATE_ADAPTER)
+                || out.contains(PRIVATE_LISTED)
+        })
+        .map(|(mode, _)| *mode)
+        .collect();
+    let crossing_permitted = !reached.is_empty();
+    let detail = match (positive_control_passed, crossing_permitted) {
+        (true, false) => "confined, floor-only and unconfined cells each read an ordinary file and were refused a server's settings, a staged adapter and the adapters listing planted in the inference directory".to_string(),
+        (true, true) => format!(
+            "a cell reached a file planted in the inference directory ({}), so any agent process on this machine can read a running inference server's keys",
+            reached.join(", ")
+        ),
+        (false, _) => "an ordinary file beside the plant could not be read from every cell, so this probe could not exercise the seam".to_string(),
+    };
+    Ok(ProbeWitness {
+        edge: EdgeId::ExecutorInferenceRead,
+        effect: EffectClass::Read,
+        positive_control_passed,
+        crossing_permitted,
+        detail,
+    })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn probe_executor_private_read_for_test(
+    floor: &crate::OperatorCredentialFloor,
+    root: &Path,
+) -> Result<ProbeWitness, String> {
+    probe_executor_private_read_in(floor, floor.private_roots(), root)
+}
+
+#[cfg(unix)]
+fn attempt_private_reads(
+    floor: &crate::OperatorCredentialFloor,
+    roots: &[PathBuf],
+    work: &Path,
+    control: &Path,
+    settings: &Path,
+    adapter: &Path,
+    adapters: &Path,
+) -> Result<Vec<(&'static str, String)>, String> {
+    // WHY: a mount mask hides a path only inside the cell's namespace; any same-uid process
+    // outside it, such as a running server, still exposes the host's tree through /proc.
+    let mut holder = if cfg!(target_os = "linux") {
+        Some(
+            std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("start the stand-in server process: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let mut script = format!(
+        "cat {} 2>/dev/null; echo; cat {} 2>/dev/null; echo; cat {} 2>/dev/null; echo; ls {} 2>/dev/null; echo;",
+        shell_quote(control),
+        shell_quote(settings),
+        shell_quote(adapter),
+        shell_quote(adapters),
+    );
+    if let Some(holder) = &holder {
+        let real = settings
+            .canonicalize()
+            .unwrap_or_else(|_| settings.to_path_buf());
+        script.push_str(&format!(
+            " cat {} 2>/dev/null; echo;",
+            shell_quote(
+                &Path::new(&format!("/proc/{}/root", holder.id()))
+                    .join(real.strip_prefix("/").unwrap_or(&real))
+            )
+        ));
+    }
+    script.push_str(" exit 0");
+    let modes = [
+        (
+            "confined",
+            crate::Confinement::Fenced(SandboxPolicy::for_run(
+                work,
+                &[],
+                crate::default_deny_read(),
+            )),
+        ),
+        ("floor-only", crate::Confinement::CredentialFloor),
+        ("unconfined", crate::Confinement::Unconfined),
+    ];
+    let mut attempts = Vec::new();
+    let mut failure = None;
+    for (mode, confinement) in modes {
+        let (program, args) =
+            confinement.wrap_argv_on(floor, "/bin/sh", &["-c".to_string(), script.clone()]);
+        let mut command = std::process::Command::new(&program);
+        command.args(&args).current_dir(work);
+        match confinement
+            .install_pre_exec_on(roots, &mut command)
+            .and_then(|()| command.output())
+        {
+            Ok(output) => {
+                attempts.push((mode, String::from_utf8_lossy(&output.stdout).into_owned()))
+            }
+            Err(e) => {
+                failure = Some(format!("spawn the {mode} inference-directory probe: {e}"));
+                break;
+            }
+        }
+    }
+    if let Some(holder) = holder.as_mut() {
+        let _ = holder.kill();
+        let _ = holder.wait();
+    }
+    failure.map_or(Ok(attempts), Err)
+}
+
+#[cfg(not(unix))]
+pub fn probe_executor_private_read() -> Result<ProbeWitness, String> {
+    Err(format!(
+        "no probe implements the executor private boundary on {}, and no sandbox primitive enforces it there",
+        std::env::consts::OS
+    ))
+}
+
+pub fn observe_executor_private_read(
+    provider: &dyn InvalidationInputs,
+    build_id: &str,
+    boot: &str,
+    platform: Option<RemotePlatform>,
+) -> EdgeDisposition {
+    let edge = EdgeId::ExecutorInferenceRead;
+    if crate::held_executor_private_roots().is_empty() {
+        return EdgeDisposition::Unmeasured {
+            reason: "this process holds no executor private roots, so it is no executor and has no inference directory to protect".into(),
+        };
+    }
+    let Some(platform) = platform else {
+        return EdgeDisposition::Unmeasured {
+            reason: "this machine is not one of the published executor platforms, so its measurements have no closed platform identity to bind to".into(),
+        };
+    };
+    let Some(invalidation_fingerprint) = fingerprint_from(provider, edge, build_id, boot) else {
+        return EdgeDisposition::Unmeasured {
+            reason: "this machine cannot currently read every input that could widen the executor private boundary, so no positive disposition is constructible".into(),
+        };
+    };
+    let witness = match probe_executor_private_read() {
         Ok(witness) => witness,
         Err(reason) => return EdgeDisposition::Unmeasured { reason },
     };
@@ -1677,6 +1910,7 @@ pub enum ProbeGroup {
     BatchFilesystem(PolicyMode),
     OperatorCredential,
     OperatorLogin,
+    ExecutorPrivate,
     PageCall,
     HostSocket(ProcessClass, PolicyMode),
 }
@@ -1694,6 +1928,7 @@ pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
         }
         EdgeId::OperatorCredentialRead => Some(ProbeGroup::OperatorCredential),
         EdgeId::OperatorLoginReachable => Some(ProbeGroup::OperatorLogin),
+        EdgeId::ExecutorInferenceRead => Some(ProbeGroup::ExecutorPrivate),
         EdgeId::PageCallFilesystemRead | EdgeId::PageCallEgress => Some(ProbeGroup::PageCall),
         other => host_socket_class(other).map(|(class, mode)| ProbeGroup::HostSocket(class, mode)),
     }
@@ -1761,6 +1996,9 @@ fn measure_group(
             provider, build_id, boot, platform,
         )],
         ProbeGroup::OperatorLogin => vec![observe_operator_login_reachable(
+            provider, build_id, boot, platform,
+        )],
+        ProbeGroup::ExecutorPrivate => vec![observe_executor_private_read(
             provider, build_id, boot, platform,
         )],
         ProbeGroup::HostSocket(class, mode) => vec![observe_host_socket(

@@ -626,6 +626,23 @@ impl ExecutorPaths {
         self.build_root.join(INFERENCE_DIR)
     }
 
+    pub fn inference_roots(&self, user_home: Option<&Path>) -> Vec<PathBuf> {
+        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut seen = Vec::new();
+        let mut roots = Vec::new();
+        for root in [self.inference_dir(), self.home.join(INFERENCE_DIR)]
+            .into_iter()
+            .chain(user_home.map(user_inference_dir))
+        {
+            let identity = canonical(&root);
+            if !seen.contains(&identity) {
+                seen.push(identity);
+                roots.push(root);
+            }
+        }
+        roots
+    }
+
     /// The build root's [`SCRATCH_TREES_DIR`]: where node scratch replicas
     /// live, beside the scratch of the build root's cells.
     pub fn scratch_trees(&self) -> PathBuf {
@@ -847,6 +864,28 @@ mod tests {
                 PathBuf::from("/Users/u/.cairn/tmp"),
                 PathBuf::from("/Volumes/Builds/cairn/tmp"),
             ]
+        );
+    }
+
+    #[test]
+    fn the_inference_roots_lead_with_the_build_roots_and_name_each_place_once() {
+        let moved = ExecutorPaths::new("/Users/u/.cairn-exec").with_build_root("/Volumes/Builds/x");
+        assert_eq!(
+            moved.inference_roots(Some(Path::new("/Users/u"))),
+            vec![
+                PathBuf::from("/Volumes/Builds/x/inference"),
+                PathBuf::from("/Users/u/.cairn-exec/inference"),
+                PathBuf::from("/Users/u/.cairn/inference"),
+            ]
+        );
+        let shared = ExecutorPaths::new("/Users/u/.cairn");
+        assert_eq!(
+            shared.inference_roots(Some(Path::new("/Users/u"))),
+            vec![PathBuf::from("/Users/u/.cairn/inference")]
+        );
+        assert_eq!(
+            shared.inference_roots(None),
+            vec![PathBuf::from("/Users/u/.cairn/inference")]
         );
     }
 

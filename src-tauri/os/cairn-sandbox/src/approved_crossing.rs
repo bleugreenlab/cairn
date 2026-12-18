@@ -66,6 +66,11 @@ impl SandboxPolicy {
         if let Some(tool) = self.withheld_login_holding(path) {
             return Err(crate::withheld_login_refusal(tool));
         }
+        if let Some(root) =
+            OperatorCredentialFloor::for_this_machine().private_root_reached_by(path)
+        {
+            return Err(private_root_refusal(path, &root));
+        }
         if !matches!(
             (&self.reach.reads, &self.reach.network),
             (ReadScope::Broad, NetworkScope::Ambient)
@@ -131,10 +136,23 @@ impl SandboxPolicy {
     }
 }
 
+fn private_root_refusal(path: &Path, root: &Path) -> String {
+    format!(
+        "Approving access to {} would reach {}. {}",
+        path.display(),
+        root.display(),
+        crate::EXECUTOR_PRIVATE_REFUSAL
+    )
+}
+
 pub fn cairn_state_reached_by(path: &Path) -> Option<PathBuf> {
+    let floor = OperatorCredentialFloor::for_this_machine();
+    if let Some(root) = floor.private_root_reached_by(path) {
+        return Some(root);
+    }
     let resolved = resolve_through_existing_ancestor(path);
     for candidate in [path, resolved.as_path()] {
-        if let Some(home) = OperatorCredentialFloor::for_this_machine()
+        if let Some(home) = floor
             .every_home()
             .into_iter()
             .find(|home| paths_overlap(candidate, home))
@@ -347,6 +365,32 @@ mod tests {
                 assert!(cairn_state_reached_by(&hosts).is_some(), "{reason}");
             }
         }
+    }
+
+    #[test]
+    fn no_grant_reaches_into_or_holds_an_executor_private_root() {
+        let outside = outside_cairn_state();
+        let root = outside.path().join("Builds/x/inference");
+        std::fs::create_dir_all(root.join("run/test.omlx")).unwrap();
+        let floor = OperatorCredentialFloor::new(None, []).with_private_root(&root);
+        for reached in [
+            root.join("run/test.omlx/settings.json"),
+            root.join("adapters/bucket-x/adapter_model.safetensors"),
+            root.clone(),
+            outside.path().join("Builds/x"),
+        ] {
+            let found = floor
+                .private_root_reached_by(&reached)
+                .unwrap_or_else(|| panic!("{} reaches the root", reached.display()));
+            let reason = private_root_refusal(&reached, &found);
+            assert!(reason.contains(crate::EXECUTOR_PRIVATE_REFUSAL), "{reason}");
+        }
+        assert_eq!(
+            floor.private_root_reached_by(&outside.path().join("Builds/x/build-slots")),
+            None
+        );
+        assert!(floor.names_private_root(&root.join("run/test.omlx/settings.json")));
+        assert!(!floor.names_private_root(&outside.path().join("Builds/x")));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod approved_crossing;
 pub mod containment;
+mod executor_private;
 mod here;
 #[cfg(all(test, target_os = "linux"))]
 mod host_socket_tests;
@@ -22,6 +23,10 @@ mod write_refusal;
 pub use approved_crossing::{
     bounded_rerun, cairn_state_reached_by, crossing_access, NO_PATH_RECOVERED, NO_POLICY_TO_WIDEN,
 };
+pub use executor_private::{
+    activate_inference, held_executor_private_roots, hold_executor_private_roots,
+    EXECUTOR_PRIVATE_REFUSAL, SANDBOX_HOST_REFUSED,
+};
 pub use here::{
     nested_sandbox_here, skip_without_nested_sandbox, CrossCheck, LaneNestedSandboxRecord,
     NestedSandboxHere, LANE_NESTED_SANDBOX_ENV, NESTED_SANDBOX_DISAGREEMENT,
@@ -30,8 +35,8 @@ pub use host_temp_refusal::{host_temp_denial, host_temp_refusal, HostTempDenial,
 pub use isolated::{IsolatedChild, IsolatedLimits};
 pub use nested::lane_nested_sandbox_handoff;
 pub use operator_credential::{
-    credential_denial, detect_credential_floor_denial, Confinement, MacosProfile,
-    OperatorCredentialFloor, OPERATOR_CREDENTIAL_REFUSAL,
+    credential_denial, detect_credential_floor_denial, private_root_denial, Confinement,
+    MacosProfile, OperatorCredentialFloor, OPERATOR_CREDENTIAL_REFUSAL,
 };
 pub use preview::{preview_quiet_probes, preview_toolchain_reads, PreviewScope, QuietProbe};
 pub use profile_refusal::{explained_profile_refusal, profile_refusal, profile_refusal_note};
@@ -564,13 +569,27 @@ pub fn fence_unavailable_error(reason: &str) -> std::io::Error {
 }
 
 pub fn wrap_argv(program: &str, args: &[String], policy: &SandboxPolicy) -> (String, Vec<String>) {
+    wrap_argv_on(
+        &OperatorCredentialFloor::for_this_machine(),
+        program,
+        args,
+        policy,
+    )
+}
+
+pub(crate) fn wrap_argv_on(
+    floor: &OperatorCredentialFloor,
+    program: &str,
+    args: &[String],
+    policy: &SandboxPolicy,
+) -> (String, Vec<String>) {
     #[cfg(target_os = "macos")]
     {
-        macos::wrap_argv(program, args, policy)
+        macos::wrap_argv_with_profile(program, args, macos::sbpl_profile(policy, floor))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = policy;
+        let _ = (floor, policy);
         (program.to_string(), args.to_vec())
     }
 }

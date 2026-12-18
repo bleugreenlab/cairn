@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use cairn_common::executor_protocol::{
     BlobServing, ExecutorMessage, GitObjectFormat, ObjectServeOutcome, ObjectTransferCoordinate,
-    PeerFeature, RepositoryIdentity, EXECUTOR_PROGRESS_FRESHNESS_MS,
+    RepositoryIdentity, EXECUTOR_PROGRESS_FRESHNESS_MS,
 };
 use cairn_common::identity::PrincipalRef;
 use cairn_common::object_grant::{proof_key_thumbprint, ObjectGrantRefusal, ALG_ED25519};
@@ -145,7 +145,7 @@ pub(crate) struct RouteTarget {
 }
 
 fn supports(entry: &ExecutorConnectionState) -> bool {
-    !entry.colocated && entry.peer_protocol.supports(PeerFeature::ObjectPlaneMirror)
+    !entry.colocated
 }
 
 fn machine(entry: &ExecutorConnectionState) -> PrincipalRef {
