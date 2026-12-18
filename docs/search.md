@@ -97,7 +97,7 @@ Indexed content, by public kind:
 | Tenets | `tenet`, `cairn://p/P/tenets/N` | Statement and rationale in force, and once answered the verdict and its comment. Earlier revisions and evidence are below. |
 | Artifacts | `artifact`, the node's or task's `/artifact` | Every stored version, each its own document at the artifact's one URI. The title is the artifact's string `title`, else its type. The body is `content`, else title and `body` together (PR bodies, reports), else `summary`, else the title. A ranked read shows one hit per artifact, labelled when the best match is in an earlier version. |
 | Chat transcripts | `chat_turn`, `.../chat/turn/T` | The `content` of `user`, `assistant`, `tool_result` and legacy `text` events, archived history included. Tool inputs, thinking, `user:seed`/`launch`/`continuation` briefings and read results are not indexed. |
-| Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `route:*`), `operator` for the operator, else `agent`. A message is found from its sender's and every recipient's thread and issue. |
+| Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. A channel message is placed in its channel's project; a direct takes its first recipient's project, issue and thread. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `default-branch watch`, `route:*`), `operator` for the operator (in-app as `operator`, through a channel as `operator via …`, on a thread's opening as `external`), else `agent`. A message is found from its sender's and every recipient's thread and issue. |
 | Thread database rows | `thread_row`, `cairn://p/P/THREAD/db/TABLE/PK` | Every row of a thread table with a single-column primary key, text columns as `column: value` lines. A table without such a key has no row address and is not indexed. |
 | Project files | `file`, `file:PATH?branch=main` | Each project's default-branch tree, read from its object store at a commit: the files `read` shows (no symlinks, nothing git ignores), less any path under a read refusal or a sandbox deny entry, less binaries (a NUL byte in the first 8 KiB, or not UTF-8), less data and generated files (lockfiles, minified bundles, source maps, test snapshots, JSON/JSONL/CSV/TSV over 64 KiB, anything over 1 MiB) and whatever the project's own `.cairn/searchignore` (gitignore syntax, read from the indexed commit) lists. At most the first 512 KiB of a file; a cut file's title says so. The title is the path, so `in=title` finds a file by name. Found only by a caller whose run is in that project. |
 | Library definitions | `skill`, `agent`, `recipe`, `workflow`, `response`, `route`; `cairn://skills/ID` and the like | The definitions in force in each scope (every project, and the workspace as the empty scope): rows `LibraryRoots::list` marks Active, so an untrusted project layer, a shadowed definition, a pack collision and an item a pack offers but nobody installed never enter. The body is the definition file (`SKILL.md`, the agent, recipe, response or route file, a workflow's `workflow.yaml`), capped like a file. A search finds one scope's definitions: the project it names, else the caller's run project, else (for a caller with no run) the workspace's. A project's hit addresses `cairn://p/KEY/skills/ID` (and the like), which opens that project's definition whoever reads it; a workspace hit keeps the bare `cairn://skills/ID`, which means the workspace's for the run-less caller it is shown to. A project skill can be both a `file` hit (the default branch's text) and a `skill` hit (the text in force). |
@@ -117,7 +117,8 @@ authority covers them as it covers rows. A full rebuild reads every
 registered source, so a rebuild never drops them. A source that cannot be
 read leaves its entry pending for the next drain, since its marker already
 moved and nothing else would queue the work again; the rest of the batch
-applies.
+applies. An entry for an external source not registered yet (the orchestrator
+registers some after startup) also stays pending; it is never read as a delete.
 
 ### Two rings: records, then documents
 
@@ -537,6 +538,10 @@ fails, subsequent reads return healthy databases' rows promptly while the failed
 replica retries in the background. Warm reads use the last committed index.
 Reads never ingest; the background outbox drain takes the index's operation
 gate, preserving ordering between full snapshots and incremental writes.
+A drain ingests only rows of the projects its database is authoritative for,
+so a retained copy never replaces an owning replica's document, and a rebuild
+collects every open database's documents before it clears the index. Posts
+live in the private lineage, so a rebuild reads them only where the table exists.
 
 Metadata, content and census aggregation isolate failures by database.
 `get_navigation_availability` reports whether snapshots are refreshing and which
@@ -558,6 +563,17 @@ so compressed history stays searchable. The metadata row is written after the
 index commit and before the outbox entry is acknowledged, so a replay after a
 crash converges both halves. A delete whose document the index no longer holds
 takes its project from the recorded row.
+
+One drain applies at most 2,000 outbox entries (`DRAIN_BATCH`) and writes their
+metadata in one transaction. The batch's documents publish in one index commit;
+when the batch moves issues between threads, re-tagging the documents already
+filed under them takes a second commit, so the two do not publish atomically,
+and the metadata write follows both. It takes them in insertion order, not by
+`created_at`, because triggers stamp that from their source row in seconds or
+milliseconds depending on the table. Several entries for one source collapse to
+the last. An upsert for a transcript event whose hot row has gone leaves the
+index alone: if history eviction archived the row, its pack keeps the document;
+if the row was deleted, its own delete op follows.
 
 Every document's `created_at` is epoch seconds. Sources disagree (thread
 tables are written by agent SQL, which may stamp milliseconds), so the time is
@@ -611,6 +627,8 @@ replacement pointer and directs new queries to the replacement. Each query
 pins one generation for ranking, metadata and excerpts. If the build fails or
 is interrupted before publication, the old index still serves. A restart after
 publication opens the replacement; the old files are not overwritten in place.
+Cutover is refused when more than 250,000 changes were captured during the
+build (`UPGRADE_CAPTURE_LIMIT`); the prior index keeps serving.
 
 The search index is a rebuildable cache, so inactive generations are deleted
 only where no reader can hold them. A failed attempt deletes the generation it
@@ -639,8 +657,14 @@ the last row is in.
 
 ## Query semantics: scored disjunction, ordered by coverage
 
-A multi-word query is a disjunction: every distinct word the corpus holds is a
-`Should` clause, so a document holding one of them is reachable. Requiring
+A multi-word query is a disjunction with two alternative paths, either of which
+qualifies a document. The words path takes every distinct word the corpus holds
+as a `Should` clause and requires `1 + (words − 1) / 3` of them (integer
+division, at most the word count): one of up to three words, two of four to six,
+three of a seven-word question, so a long question is not answered by its filler
+alone. The identifier path is one phrase clause per identifier, beside the words
+path rather than inside it, so a document holding only an identifier qualifies
+whatever the word floor. Requiring
 every word in one document was an earlier behavior, and it made a whole class
 of question structurally unanswerable: the words of a discussion are spread
 across adjacent events, and no single event carries the phrase. Ranking, not
@@ -653,7 +677,8 @@ splits into several words joined by `_ : . / # $ -` (a test path, `cairn/7486`,
 `durable_suspend::tests::adoption::cancelling_…` outranks records that only
 share `durable`, `suspend` and `tests`. Then a place holding more of the query's
 **distinctive words**, each counted in any of its forms. Then **relevance**:
-BM25 with the title boost and a small recency term. A stretch of conversation
+BM25 with title matches weighted 2× (`TITLE_BOOST`) and a recency term of
+`0.5 / (1 + age / 30 days)`. A stretch of conversation
 counts the words of its adjacent turns, or of its hits within ten minutes of
 each other when its turns are not numbered; an artifact counts its best-matching
 version; a closed duplicate sits directly below the issue it was closed into.
@@ -667,12 +692,17 @@ a commoner compound (`all-or-nothing`) still scores through its phrase but is
 not counted. The collector counts both per document by gathering each counted
 word's and identifier's documents once per segment, which is cheap precisely
 because they are rare, and it does so before its candidate limit, so an exact
-holder is never cut before places are built.
+holder is never cut before places are built. Coverage is one bit per word or
+identifier, so past 64 a query's trailing words take no part; identifiers keep
+their bits.
 
 A word's forms are found at query time, not indexed: the words in the term
 dictionary that share its Snowball English stem, with an `-able`/`-ible` ending
-removed first (Snowball keeps `pinnabl` apart from `pin`), at most 32. A number
-with a listed unit matches joined or apart (`256gb` and `256 GB`). Forms score
+removed first (Snowball keeps `pinnabl` apart from `pin`), at most 32, read from
+at most 4,096 term-dictionary entries per field per segment (`FORM_SCAN_LIMIT`).
+A number with a listed unit matches joined or apart (`256gb` and `256 GB`), and
+a decimal does too: `1.5gb` gives `5gb` and the apart spelling `1 5 gb`, which
+matches as a phrase so the decimal keeps its whole quantity. Forms score
 at half weight, so the spelling the searcher wrote leads among places holding
 as many words, and a word's distinctiveness counts the documents of all its
 forms. Words under four letters, numbers, identifiers' words and commit ids are
@@ -700,10 +730,10 @@ hex characters with a digit, so a short sha finds a longer one; the analyzer
 drops tokens of 40 bytes or more, so a full sha is never indexed) also
 contribute a prefix-fuzzy term; coverage never counts a prefix. Title matches carry a
 boost; a small recency term breaks ties between near-equal scores without
-reordering meaningfully different ones. A long body's excerpt comes from a
-window around the first query word found in its first 256 KiB, rather than from
-tokenizing the whole body, which cost up to a second on a multi-megabyte
-document.
+reordering meaningfully different ones. An excerpt runs to about 150 characters
+before its cuts. A body over 32 KiB is excerpted from a 4 KiB window around the
+first query word found in its first 256 KiB, rather than from tokenizing the
+whole body, which cost up to a second on a multi-megabyte document.
 
 ### The asking turn is never a result
 

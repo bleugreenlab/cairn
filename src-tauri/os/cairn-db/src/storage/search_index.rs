@@ -37,136 +37,69 @@ pub use documents::{
 };
 use documents::{Locator, MetaChange};
 
-/// Pending outbox entries one drain applies: one index commit and one
-/// metadata transaction per batch, however long the queue.
 const DRAIN_BATCH: usize = 2000;
 
-// Refuse cutover rather than holding unbounded unacknowledged shadow work.
 const UPGRADE_CAPTURE_LIMIT: usize = 250_000;
 
 const INDEX_WRITER_MEMORY_BUDGET: usize = 50_000_000;
 
-/// Multiplier applied to title-field matches so a hit in the title outranks the
-/// same term appearing only in the body.
 const TITLE_BOOST: tantivy::Score = 2.0;
 
-/// The share of documents under which a query word is distinctive: held by
-/// fewer than one document in a thousand. Ranking counts how many distinctive
-/// words a document holds before it weighs relevance (see `build_text_query`).
-/// Measured on real multi-word searches (`bench/search-ranking`): counting
-/// every word let filler (`of`, `the`, `when`) buy as much rank as the words
-/// that carry the topic, and a wider share reached words common enough that
-/// gathering their documents cost seconds.
 const DISTINCTIVE_SHARE: f64 = 0.001;
 
-/// The fewest documents a word may be held by and still be distinctive,
-/// whatever the share: below 15,000 documents `DISTINCTIVE_SHARE` alone admits
-/// almost nothing (under 1,000 it is less than one document, so no word could
-/// count and ranking fell back to BM25 alone). Measured on subsamples of
-/// `bench/search-ranking` from 300 to 10,000 documents: 15 recovered the
-/// accuracy those sizes lost, a larger floor began to lose top-ten hits, and
-/// filler held by most documents never came near it.
+// WHY: measured on bench/search-ranking subsamples of 300 to 10,000 documents: 15
+// recovered the accuracy the share alone lost, and a larger floor lost top-ten hits.
 const DISTINCTIVE_FLOOR: f64 = 15.0;
 
-/// The share of documents under which an identifier's rarest word lets ranking
-/// gather the identifier's documents for its exact tier (see `ranked`). A
-/// commoner identifier (`all-or-nothing`) still scores through its phrase
-/// clause; gathering it would cost a walk of common postings.
 const EXACT_SHARE: f64 = 0.01;
 
-/// The characters that join an identifier's words (`durable_suspend::tests`,
-/// `cairn/7486`, `stage:runtime`, `publish-executor-protocol.yml`).
 const IDENTIFIER_JOINERS: &[char] = &['_', ':', '.', '/', '#', '$', '-'];
 
-/// The most other forms one query word is expanded to.
 const MAX_FORMS: usize = 32;
 
-/// Index terms one word's expansion reads per field per segment at most: a
-/// short stem such as `run` begins thousands of terms, and each read term is
-/// stemmed.
 const FORM_SCAN_LIMIT: usize = 4096;
 
-/// The weight of a word's other forms beside its typed spelling, so the
-/// spelling the searcher wrote leads among places holding as many words.
 const FORM_WEIGHT: Score = 0.5;
 
-/// Units a number is written joined to or apart from (`256gb`, `256 GB`).
 const UNITS: &[&str] = &[
     "b", "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib", "ms", "s", "ghz", "mhz", "hz", "k",
     "m", "x", "px", "w",
 ];
 
-/// Bodies longer than this are excerpted from a window around their first
-/// query word rather than tokenized whole: an excerpt of a multi-megabyte
-/// document otherwise costs most of a search.
 const SNIPPET_SCAN_BYTES: usize = 32 * 1024;
 
-/// An excerpt's length before its cuts, in characters.
 const SNIPPET_CHARS: usize = 150;
 
-/// The window a long body is excerpted from.
 const SNIPPET_WINDOW_BYTES: usize = 4 * 1024;
 
-/// How far into a long body its excerpt window is looked for; a match past
-/// it excerpts the body's start instead. Searching a whole multi-hundred-
-/// megabyte body for each query word cost a second, and a megabyte per
-/// candidate still cost a third of one across a page's candidates.
 const SNIPPET_SEARCH_BYTES: usize = 256 * 1024;
 
-/// How many query tokens each additional required match buys. A longer query is
-/// more evidence about the topic, so the bar rises with it: two tokens require
-/// one match (either word may be the topic), while a seven-word question
-/// requires three. Without this, a natural-language query drowns in its own
-/// filler — six low-value tokens (`what`, `did`, `we`, `about`) outscore the one
-/// word that carried the meaning, no matter how rare that word is.
 const TOKENS_PER_REQUIRED_MATCH: usize = 3;
 
-/// Ceiling of the additive recency term (in BM25 score points). Kept well below
-/// a single point so relevance differences dominate and recency only breaks
-/// ties between near-equal scores.
 const RECENCY_WEIGHT: f32 = 0.5;
 
-/// Recency half-life in seconds (~30 days): a document this old contributes half
-/// the recency bonus of a brand-new one.
 const RECENCY_HALF_LIFE_SECS: f64 = 60.0 * 60.0 * 24.0 * 30.0;
 
 #[derive(Debug, Clone)]
 pub struct SearchIndexHit {
-    /// The document's source key (see [`source_key`]): the key of its
-    /// metadata row.
     pub key: String,
     pub id: String,
     pub content_type: SearchContentType,
     pub project_id: String,
     pub issue_id: Option<String>,
     pub job_id: Option<String>,
-    /// The thread the document belongs to (see [`ThreadOwners`]).
     pub thread_id: Option<String>,
-    /// Every issue and thread the document is filed under: its own, then a
-    /// message's parties'. The `issue_id`/`thread_id` filters match any.
     issue_ids: Vec<String>,
     thread_ids: Vec<String>,
-    /// Author-role facet (see `SearchFilters::role`); empty when not applicable.
     role: String,
     pub title: String,
     pub snippet: Excerpt,
     pub rank: f64,
-    /// The query words this document holds: bit `i` is word `i` of
-    /// [`SearchIndex::query_terms`], and each identifier's bit
-    /// ([`QueryPhrase::bit`]) follows every word's. Zero for a hit the text
-    /// index did not produce.
     pub matched: u64,
     pub created_at: i64,
 }
 
 impl SearchIndexHit {
-    /// Build a transcript hit that did not come from the text index.
-    ///
-    /// The semantic lane retrieves turns by vector similarity, and its hits
-    /// must land in the SAME span structure as text hits before the two are
-    /// fused — fusion happens at span rank, not raw hit rank. So it produces
-    /// hits in this shape rather than a parallel one. `role` is the index's own
-    /// filter facet and means nothing off the index, so it stays empty.
     #[allow(clippy::too_many_arguments)]
     pub fn transcript(
         id: String,
@@ -198,72 +131,36 @@ impl SearchIndexHit {
     }
 }
 
-/// How many of a query's distinct words and identifiers take part in it.
-/// Coverage is one bit per word or identifier, so past 64 the trailing words
-/// are ignored (identifiers keep their bits).
 pub const MAX_QUERY_TERMS: usize = 64;
 
-/// One distinct word of a lexical query, as the index's analyzer reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTerm {
     pub text: String,
-    /// The query's last word (the word a searcher may still be typing), or a
-    /// commit id (7 to 40 hex characters with a digit, so a short sha finds
-    /// the full one): it also matches as a prefix.
     pub prefix: bool,
-    /// Whether any indexed document holds the word in any of its forms (or,
-    /// for a prefix word, a word it begins) in its title or body. A word the
-    /// corpus never holds takes no part in matching, so it cannot keep any
-    /// document from holding every word that can be held.
     pub in_corpus: bool,
-    /// Documents holding the word, in title or body (the larger of the two
-    /// fields' counts), summed over its typed spelling and its one-word forms.
     pub doc_freq: u64,
-    /// Held by some document but by fewer than `DISTINCTIVE_SHARE` of them
-    /// (or `DISTINCTIVE_FLOOR`, in a small corpus): a word that carries the
-    /// query's topic, which coverage counts.
     pub distinctive: bool,
-    /// The word's other indexed spellings, each of which holds it: the words
-    /// sharing its stem, and a number with its unit joined or apart (an apart
-    /// pair, written with a space, matches as a phrase). Empty for a word
-    /// under four letters, a number, a commit id, or a word of an identifier.
     pub forms: Vec<String>,
 }
 
-/// A chunk of the query written without spaces that the analyzer splits into
-/// several words joined by [`IDENTIFIER_JOINERS`] (a test path, an issue or
-/// file reference, a lane identity): matched as a phrase, and ranked above
-/// documents that only share its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryPhrase {
-    /// As written, without surrounding punctuation.
     pub text: String,
-    /// Its words, as the analyzer reads them.
     pub tokens: Vec<String>,
-    /// Its bit in a hit's `matched`, after every word's.
     pub bit: u32,
-    /// Documents holding its rarest word, in title or body.
     pub doc_freq: u64,
-    /// Every one of its words is held by some document.
     pub in_corpus: bool,
-    /// Its rarest word is held by fewer than `EXACT_SHARE` of the documents
-    /// (or `DISTINCTIVE_FLOOR`, in a small corpus), so ranking gathers its
-    /// documents and holding it forms a tier.
     pub counted: bool,
 }
 
-/// A lexical query's distinct words, in query order, and its identifiers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryTerms {
     pub terms: Vec<QueryTerm>,
     pub phrases: Vec<QueryPhrase>,
-    /// Documents in the index when the words were counted.
     pub num_docs: u64,
 }
 
 impl QueryTerms {
-    /// The bits of the distinctive words: the ones a hit's coverage counts.
-    /// Identifiers are not among them.
     pub fn counted_mask(&self) -> u64 {
         self.terms
             .iter()
@@ -272,7 +169,6 @@ impl QueryTerms {
             .fold(0, |mask, (bit, _)| mask | 1 << bit)
     }
 
-    /// The bits of the identifiers ranking's exact tier counts.
     pub fn exact_mask(&self) -> u64 {
         self.phrases
             .iter()
@@ -280,7 +176,6 @@ impl QueryTerms {
             .fold(0, |mask, phrase| mask | 1 << phrase.bit)
     }
 
-    /// The distinctive words.
     pub fn counted(&self) -> Vec<&str> {
         self.terms
             .iter()
@@ -304,7 +199,6 @@ impl QueryTerms {
             .collect()
     }
 
-    /// The words no document holds.
     pub fn dead(&self) -> Vec<&str> {
         self.terms
             .iter()
@@ -321,26 +215,17 @@ struct SearchDocument {
     project_id: String,
     issue_id: Option<String>,
     job_id: Option<String>,
-    /// Set by [`ThreadOwners::tag`] after the document's source row is read.
     thread_id: Option<String>,
     role: String,
     title: String,
     body: String,
     operator_authored: Option<String>,
-    /// Carrier coordinates for the alternate event address in metadata.
     authored_event: Option<(String, i32)>,
     created_at: i64,
-    /// An event's turn and session, carried from its row so the locator can
-    /// place it without reading the event (or its pack) again.
     turn_id: Option<String>,
     session_id: Option<String>,
-    /// A message's parties (its sender's and every recipient's thread and
-    /// issue), indexed beside the document's own thread and issue so a scoped
-    /// search from any party finds it. Empty for every other kind.
     party_threads: Vec<String>,
     party_issues: Vec<String>,
-    /// A direct's recipient jobs in position order, which the locator renders
-    /// into its title. Not stored in the index.
     recipient_jobs: Vec<String>,
 }
 
@@ -358,18 +243,10 @@ impl SearchDocument {
     }
 }
 
-/// Raw timestamps at or above this are milliseconds: as seconds it would be
-/// the year 5138, and as milliseconds it is March 1973.
 const MILLISECONDS_FLOOR: i64 = 100_000_000_000;
 
-/// How far past now a document's time may be once normalized.
 const MAX_FUTURE_SECS: i64 = 30 * 365 * 24 * 60 * 60;
 
-/// A timestamp in epoch seconds, whichever unit its writer used. Every
-/// document's `created_at` passes through here at ingest, so the index and
-/// the metadata file hold one unit and `since=`/`until=` compare like with
-/// like. Thread tables in particular are written by agent SQL, which stamps
-/// whatever it likes.
 pub fn epoch_seconds(raw: i64) -> i64 {
     if raw >= MILLISECONDS_FLOOR {
         raw / 1000
@@ -378,9 +255,6 @@ pub fn epoch_seconds(raw: i64) -> i64 {
     }
 }
 
-/// A document whose time, normalized, still lies implausibly far ahead (a
-/// microsecond stamp, or garbage). It is refused rather than written: it
-/// would pass every `since=` and fail every `until=`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FutureTimestamp {
     pub key: String,
@@ -399,7 +273,6 @@ impl std::fmt::Display for FutureTimestamp {
 
 impl std::error::Error for FutureTimestamp {}
 
-/// Refuse a document dated past `now` plus [`MAX_FUTURE_SECS`].
 fn admit_time(document: &SearchDocument, now: i64) -> Result<(), FutureTimestamp> {
     if document.created_at > now.saturating_add(MAX_FUTURE_SECS) {
         return Err(FutureTimestamp {
@@ -410,82 +283,51 @@ fn admit_time(document: &SearchDocument, now: i64) -> Result<(), FutureTimestamp
     Ok(())
 }
 
-/// Ranked keys from [`SearchIndex::search_keys`].
 #[derive(Debug, Clone, Default)]
 pub struct SearchKeyHits {
-    /// `(source key, rank)`, best first.
     pub hits: Vec<(String, f64)>,
-    /// Every document the query matched, beyond the cap too.
     pub matched: usize,
 }
 
-/// A document's indexed text, from [`SearchIndex::stored_documents`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredBody {
     pub body: String,
-    /// An excerpt of about 150 characters around the query's words, when a
-    /// query was given.
     pub snippet: Option<Excerpt>,
 }
 
-/// One row of a thread's database, as a search document's text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadRowDoc {
     pub table: String,
-    /// The row's primary key (its rowid for a rowid table), as URI text.
     pub pk: String,
-    /// The row's TEXT columns, one `column: value` line each.
     pub body: String,
-    /// From a `ts` or `created_at` column when one parses.
     pub created_at: Option<i64>,
 }
 
-/// Reads thread databases for the index. Thread stores belong to the core
-/// crate, which registers an implementation with
-/// [`SearchIndex::set_thread_row_source`]; without one, thread rows are not
-/// indexed.
 #[async_trait::async_trait]
 pub trait ThreadRowSource: Send + Sync {
-    /// The indexable rows of `table`: those keyed by `pks`, or every row.
     async fn rows(
         &self,
         thread_id: &str,
         table: &str,
         pks: Option<&[String]>,
     ) -> DbResult<Vec<ThreadRowDoc>>;
-    /// The thread's indexable tables: user tables with a single-column
-    /// primary key or a rowid.
     async fn tables(&self, thread_id: &str) -> DbResult<Vec<String>>;
 }
 
-/// One document an [`ExternalSource`] supplies.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternalDoc {
     pub content_type: SearchContentType,
-    /// Unique within the scope and content type; it may hold colons.
     pub key: String,
     pub title: String,
     pub body: String,
     pub created_at: i64,
 }
 
-/// Text outside the database that the index holds: help pages, project
-/// files, library definitions. Each source is registered once with
-/// [`SearchIndex::add_external_source`] and fed by outbox rows whose
-/// `source_table` is its own: `upsert` and `delete` name `{scope}:{key}`, and
-/// `resync` names `{scope}`, which re-reads the scope and deletes the keys
-/// it no longer lists. A scope is a project id, or empty for the workspace;
-/// it is the documents' `project_id`, so the drain's project authority
-/// covers them as it covers rows.
 #[async_trait::async_trait]
 pub trait ExternalSource: Send + Sync {
-    /// The outbox `source_table` this source answers.
     fn source_table(&self) -> &'static str;
-    /// Every content type its documents carry.
     fn content_types(&self) -> &'static [SearchContentType];
-    /// The scopes it holds documents for in `db`, for a rebuild.
     async fn scopes(&self, db: &LocalDb) -> DbResult<Vec<String>>;
-    /// The scope's documents: those keyed by `keys`, or every one.
     async fn documents(
         &self,
         db: &LocalDb,
@@ -494,7 +336,6 @@ pub trait ExternalSource: Send + Sync {
     ) -> DbResult<Vec<ExternalDoc>>;
 }
 
-/// What one queued external entry asks of the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalOp {
     Upsert,
@@ -512,8 +353,6 @@ impl ExternalOp {
     }
 }
 
-/// One external outbox entry: `source_id` is `{scope}:{key}`, or `{scope}`
-/// for a resync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalEntry {
     pub source_table: &'static str,
@@ -522,7 +361,6 @@ pub struct ExternalEntry {
     pub op: ExternalOp,
 }
 
-/// Queue external entries in one write.
 pub async fn queue_external(db: &LocalDb, entries: Vec<ExternalEntry>) -> DbResult<()> {
     if entries.is_empty() {
         return Ok(());
@@ -530,14 +368,6 @@ pub async fn queue_external(db: &LocalDb, entries: Vec<ExternalEntry>) -> DbResu
     write_external(db, entries, None).await.map(|_| ())
 }
 
-/// Queue external entries and move what `source` is indexed at in `scope`
-/// from `previous` (`None`: no cursor yet) to `stamp`, in one transaction.
-/// A source whose documents are read at the recorded stamp (a project's
-/// files at a commit) needs both together: a drain between two writes would
-/// read the old stamp for the new entries. The move is a compare-and-swap:
-/// when the cursor is no longer `previous` (a concurrent refresh moved it
-/// first) nothing is written and the result is `false`, so a refresh that
-/// read an older head can never overwrite a newer one; its caller re-reads.
 pub async fn queue_external_at(
     db: &LocalDb,
     entries: Vec<ExternalEntry>,
@@ -615,7 +445,6 @@ async fn write_external(
     .await
 }
 
-/// The search document of one external document in `scope`.
 fn external_document(scope: &str, doc: ExternalDoc) -> SearchDocument {
     SearchDocument {
         source_id: format!("{scope}:{}", doc.key),
@@ -638,43 +467,28 @@ fn external_document(scope: &str, doc: ExternalDoc) -> SearchDocument {
     }
 }
 
-/// The outbox `source_table` of a thread-database row. `source_id` is
-/// `{thread_id}:{table}:{pk}` for an upsert or delete, and `{thread_id}:{table}`
-/// or `{thread_id}` for a `resync`, which re-reads a table (or every table)
-/// and drops the rows that are gone.
 pub const THREAD_ROWS_OUTBOX_TABLE: &str = "thread_rows";
 
-/// What one drained outbox entry does to the index and the metadata file.
 enum Action {
     Upsert(Box<SearchDocument>),
     Delete(String),
     DeleteJobEvents(String),
 }
 
-/// A search's text query (for snippets), its filtered query (for retrieval),
-/// each distinctive word's clause (for ranking's coverage), and each live
-/// word's clause (for the words a returned hit holds).
 struct PreparedQuery {
     snippet: Box<dyn Query>,
     search: Box<dyn Query>,
     coverage: Coverage,
     held: Coverage,
-    /// The coverage bits that are identifiers (ranking's exact tier).
     exact: u64,
-    /// The words the corpus holds, which a long body's excerpt centres on.
     words: Vec<String>,
 }
 
-/// Query words' clauses (each word in any of its forms) and identifiers'
-/// phrase clauses, each by its bit in a hit's `matched`.
 struct Coverage(Vec<(u32, Box<dyn Query>)>);
 
-/// [`Coverage`]'s clauses as weights, shared by every segment's collector.
 type WordWeights = Arc<Vec<(u32, Box<dyn Weight>)>>;
 
 impl Coverage {
-    /// The clauses as weights a collector can open per segment. Scoring is
-    /// off: a clause only answers whether a document holds its word.
     fn weights(&self, searcher: &Searcher) -> DbResult<WordWeights> {
         let weights = self
             .0
@@ -689,11 +503,6 @@ impl Coverage {
         Ok(Arc::new(weights))
     }
 
-    /// The words each of `addresses` holds, in order. Each word costs one seek
-    /// per document, never a walk of its postings, so a word as common as
-    /// "the" costs no more than a rare one: it suits a page of hits, where
-    /// ranking's per-document coverage ([`ranked`]) would have to gather
-    /// every document a common word holds.
     fn held_by(&self, searcher: &Searcher, addresses: &[DocAddress]) -> DbResult<Vec<u64>> {
         let mut held = vec![0u64; addresses.len()];
         let mut order: Vec<usize> = (0..addresses.len()).collect();
@@ -730,14 +539,6 @@ impl Coverage {
     }
 }
 
-/// The two corpora one index holds, each ranked on its own statistics.
-/// Records (issues, comments, messages, transcripts, ...) are short authored
-/// rows; documents outside the database (files, help pages, library
-/// definitions) are long natural text. Scored on one table, seven thousand
-/// files would decide which words are distinctive for an issue. So a search
-/// is either a records search, which never returns an outside document, or
-/// an outside search, and each is scored, and judged distinctive, on its own
-/// group's document counts, token counts and document frequencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Records,
@@ -745,8 +546,6 @@ pub enum Group {
 }
 
 impl Group {
-    /// An outside search names only outside kinds; anything else, including
-    /// no kind filter at all, is a records search.
     pub fn of(filters: &SearchFilters) -> Self {
         match &filters.content_types {
             Some(types)
@@ -764,15 +563,6 @@ impl Group {
     }
 }
 
-/// A [`Group`]'s BM25 statistics. The outside group is small, so its figures
-/// are counted directly; the records group's are the whole index's less the
-/// outside group's. Document counts and document frequencies are exact. The
-/// token totals (BM25's average field length) are not: Tantivy keeps each
-/// document's field length quantized, so the outside group's total is a sum
-/// of approximations, and a records search's average length can differ
-/// slightly from a records-only index's. Exactness would need each
-/// document's exact token count stored, a schema change that rebuilds the
-/// index.
 struct GroupStatistics<'a> {
     searcher: &'a Searcher,
     group: Group,
@@ -783,10 +573,6 @@ struct GroupStatistics<'a> {
     cache: &'a Mutex<Option<OutsideTotals>>,
 }
 
-/// The outside group's document count and per-field token totals for one
-/// searcher generation. They change only when the index commits, so every
-/// search of a generation shares them rather than walking the outside
-/// documents again.
 #[derive(Debug, Clone, Default)]
 struct OutsideTotals {
     generation: u64,
@@ -836,7 +622,6 @@ impl<'a> GroupStatistics<'a> {
         })
     }
 
-    /// Keep this generation's totals for the next search.
     fn remember(&self) {
         let tokens = self
             .outside_tokens
@@ -896,7 +681,6 @@ impl<'a> GroupStatistics<'a> {
         Ok(tokens)
     }
 
-    /// The group's document frequency of `term` in the widest of `fields`.
     fn doc_freq_in(&self, text: &str, fields: &[Field]) -> DbResult<u64> {
         let mut freq = 0;
         for &field in fields {
@@ -940,7 +724,6 @@ impl Bm25StatisticsProvider for GroupStatistics<'_> {
     }
 }
 
-/// One database's share of a rebuild.
 struct RebuildPart {
     documents: Vec<SearchDocument>,
     locator: Locator,
@@ -962,36 +745,21 @@ struct SearchRebuildSnapshot {
 }
 
 impl SearchOutboxEntry {
-    /// A [`JOB_EVENTS_OUTBOX_TABLE`] row: delete every event document of the
-    /// job named by `source_id`.
     fn deletes_job_events(&self) -> bool {
         self.op == SearchOutboxOp::Delete
             && self.source_table == JOB_EVENTS_OUTBOX_TABLE
             && self.content_type == SearchContentType::Event
     }
 
-    /// An [`ISSUE_THREAD_OUTBOX_TABLE`] row: re-tag the documents of the issue
-    /// named by `source_id` and of its descendants with their current thread.
     fn retags_issue_thread(&self) -> bool {
         self.source_table == ISSUE_THREAD_OUTBOX_TABLE
     }
 }
 
-/// The outbox `source_table` of a job-scoped delete: a `delete` op of content
-/// type `event` whose `source_id` is a job id removes every event document of
-/// that job. Owner deletion queues it for runs whose events were archived into
-/// history packs, which no hot delete trigger can name one by one.
 pub const JOB_EVENTS_OUTBOX_TABLE: &str = "jobs";
 
-/// The outbox `source_table` of a thread re-tag: an `upsert` whose `source_id`
-/// is an issue id. The `search_issues_thread_edge` trigger queues one whenever
-/// an issue's `parent_issue_id` or `parent_thread_id` changes, from whichever
-/// write site, because that moves the thread of the issue's documents and of
-/// every descendant's. The drain rewrites those documents from their stored
-/// fields, so archived events move without being reconstructed.
 pub const ISSUE_THREAD_OUTBOX_TABLE: &str = "issue_thread";
 
-/// The event types the index holds.
 const INDEXED_EVENT_TYPES: [&str; 4] = ["assistant", "text", "tool_result", "user"];
 const CARRIER_EVENT_TYPES: [&str; 5] = [
     "assistant",
@@ -1001,14 +769,10 @@ const CARRIER_EVENT_TYPES: [&str; 5] = [
     VISIBLE_ATTENTION_CARRIER,
 ];
 
-/// What the hot `events` table holds for an event an upsert names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotEvent {
-    /// No row: archived into a history pack, or deleted.
     Missing,
-    /// A gitcoord/zstd stub that must reconstruct before it is indexed.
     Stub,
-    /// The row's text is inline.
     Inline,
 }
 
@@ -1035,8 +799,6 @@ struct SearchFields {
     created_at: Field,
 }
 
-/// Entries consumed by the serving generation while a replacement builds.
-/// The replacement is unpublished, so this journal need not survive a crash.
 #[derive(Default)]
 pub struct SearchUpgradeChanges {
     entries: Vec<SearchOutboxEntry>,
@@ -1046,35 +808,22 @@ pub struct SearchUpgradeChanges {
 pub struct SearchIndex {
     index: Index,
     reader: IndexReader,
-    /// Opened by the first write (see [`SearchIndex::with_writer`]): a writer
-    /// takes the directory's `.tantivy-writer.lock`, reserves its memory
-    /// budget and spawns indexing and merge threads, which an index that is
-    /// only ever read never needs.
     writer: Mutex<Option<IndexWriter<TantivyDocument>>>,
-    // Serialize source reads through commit and acknowledgement: a stale
-    // snapshot must never overwrite a newer, already-acknowledged outbox drain.
+    // WHY: source reads are serialized through commit and acknowledgement, so a stale
+    // snapshot cannot overwrite a newer, already-acknowledged outbox drain.
     operation_gate: tokio::sync::Mutex<()>,
     upgrade_changes: Mutex<Option<SearchUpgradeChanges>>,
     fields: SearchFields,
     needs_rebuild: AtomicBool,
-    /// The metadata file, `<index path>.db`, opened on first use.
     metadata_path: PathBuf,
     metadata: tokio::sync::OnceCell<Arc<LocalDb>>,
     thread_rows: OnceLock<Arc<dyn ThreadRowSource>>,
     external: std::sync::RwLock<Vec<Arc<dyn ExternalSource>>>,
-    /// [`GroupStatistics`]' outside totals for the current searcher generation.
     outside_totals: Mutex<Option<OutsideTotals>>,
 }
 
-/// Open the index writer, tolerating a directory write lock that a just-dropped
-/// writer is still releasing.
-///
-/// Tantivy guards each index with an on-disk `.tantivy-writer.lock`. Dropping an
-/// `IndexWriter` releases that lock, but its background merge thread can keep it
-/// held for a few milliseconds after the owning `SearchIndex` is dropped.
-/// Opening a fresh writer on the same directory immediately afterward (a reopen,
-/// or two indices over one directory under the parallel test suite) then races
-/// and returns `LockFailure(LockBusy)`. Retry briefly before surfacing it.
+// WHY: tantivy's merge thread can hold .tantivy-writer.lock briefly after the writer
+// drops, so opening a writer on the same directory retries LockBusy.
 fn open_writer_with_retry(index: &Index) -> DbResult<IndexWriter<TantivyDocument>> {
     const MAX_RETRIES: u32 = 12;
     let mut attempt = 0u32;
@@ -1095,8 +844,6 @@ impl SearchIndex {
         Self::open(path.as_ref(), false)
     }
 
-    /// Keep a complete predecessor generation available for ordinary search
-    /// until its replacement has been built and published.
     pub fn open_for_serving(path: impl AsRef<Path>) -> DbResult<Self> {
         Self::open(path.as_ref(), true)
     }
@@ -1109,9 +856,6 @@ impl SearchIndex {
         let existed = path.join("meta.json").exists();
         let (index, needs_rebuild) = if existed {
             match Index::open_in_dir(path) {
-                // Any difference from the current schema (a field's options
-                // as well as its presence) rebuilds: documents indexed under
-                // the old options would not answer the new queries.
                 Ok(index) if index.schema() == schema => (index, false),
                 Ok(index)
                     if keep_predecessor
@@ -1169,9 +913,6 @@ impl SearchIndex {
         self.needs_rebuild.load(Ordering::SeqCst)
     }
 
-    /// Run `write` against the index writer, opening it on first use. Only
-    /// the paths that change the index come through here, so an index that is
-    /// only searched never holds the directory's writer lock.
     fn with_writer<R>(
         &self,
         write: impl FnOnce(&mut IndexWriter<TantivyDocument>) -> DbResult<R>,
@@ -1187,13 +928,10 @@ impl SearchIndex {
         write(writer)
     }
 
-    /// Register the reader of thread databases. The first registration wins.
     pub fn set_thread_row_source(&self, source: Arc<dyn ThreadRowSource>) {
         let _ = self.thread_rows.set(source);
     }
 
-    /// Register an external source. A second registration for the same
-    /// `source_table` replaces the first.
     pub fn add_external_source(&self, source: Arc<dyn ExternalSource>) {
         let mut sources = self
             .external
@@ -1216,8 +954,6 @@ impl SearchIndex {
             .find(|source| source.source_table() == source_table)
     }
 
-    /// Register every source `other` has: a generation built to replace
-    /// `other` indexes what it indexes.
     pub fn inherit_sources(&self, other: &SearchIndex) {
         if let Some(thread_rows) = other.thread_rows.get() {
             self.set_thread_row_source(thread_rows.clone());
@@ -1227,9 +963,6 @@ impl SearchIndex {
         }
     }
 
-    /// The metadata version describes the generation being served, not the
-    /// executable. The additive migration does not invalidate ordinary rows
-    /// written by the predecessor or grant them authored evidence.
     pub async fn prepare(&self) -> DbResult<()> {
         let db = self.metadata_db().await?;
         if documents::schema_version(&db).await?.as_deref() != Some(self.metadata_version()) {
@@ -1238,9 +971,6 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// The metadata file's database, opened and migrated on first use. A log
-    /// past the fold threshold, left by a process that never folded it, folds
-    /// here, so its rows stop being held in memory from the first use.
     pub async fn metadata_db(&self) -> DbResult<Arc<LocalDb>> {
         self.metadata
             .get_or_try_init(|| async {
@@ -1254,7 +984,6 @@ impl SearchIndex {
             .cloned()
     }
 
-    /// Metadata rows by source key (at most 1,000 keys per statement).
     pub async fn document_metadata(
         &self,
         keys: &[String],
@@ -1265,9 +994,6 @@ impl SearchIndex {
         documents::rows_by_key(&*self.metadata_db().await?, keys).await
     }
 
-    /// The newest stored version's time of each artifact. Every version is
-    /// its own document; this is what a hit on an older one is compared
-    /// against.
     pub async fn newest_artifact_versions(
         &self,
         artifacts: &[DocumentAddress],
@@ -1278,8 +1004,6 @@ impl SearchIndex {
         documents::newest_artifact_versions(&*self.metadata_db().await?, artifacts).await
     }
 
-    /// The newest document stored at each address: a kept search result's
-    /// title, kind and date as they are now, looked up by its address alone.
     pub async fn documents_at(
         &self,
         addresses: &[DocumentAddress],
@@ -1307,8 +1031,6 @@ impl SearchIndex {
         Ok(indexed_count)
     }
 
-    /// Build an unpublished generation without acknowledging work owed to the
-    /// serving generation or marking a global backfill complete.
     pub async fn rebuild_shadow(self: &Arc<Self>, db: &LocalDb) -> DbResult<usize> {
         let metadata = self.metadata_db().await?;
         let metadata = metadata.as_ref();
@@ -1377,8 +1099,8 @@ impl SearchIndex {
                         log::warn!("search: {refused}");
                         continue;
                     }
-                    // Eviction can publish a pack after a hot page was read.
-                    // The packed projection is authoritative for that key.
+                    // WHY: eviction can publish a pack after a hot page was read, so the packed
+                    // projection wins for that key.
                     if packed {
                         let key = source_key(&document.content_type, &document.source_id);
                         writer.delete_term(Term::from_field_text(index.fields.source_key, &key));
@@ -1394,8 +1116,6 @@ impl SearchIndex {
         documents::append_rebuild_rows(metadata, rows).await
     }
 
-    /// Reopen the metadata contract and verify that its sampled keys resolve
-    /// in the committed Tantivy reader before publishing either store.
     pub async fn validate_upgrade(&self) -> DbResult<()> {
         self.prepare().await?;
         if self.needs_rebuild() || self.needs_schema_upgrade() {
@@ -1419,14 +1139,11 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Call before the shadow starts reading source data.
     pub async fn start_upgrade_capture(&self) {
         let _operation = self.operation_gate.lock().await;
         *self.upgrade_changes.lock().unwrap() = Some(SearchUpgradeChanges::default());
     }
 
-    /// Take the queued entries in original drain order. The last take must run
-    /// with serving drains excluded until the new generation is published.
     pub async fn take_upgrade_changes(&self, finish: bool) -> SearchUpgradeChanges {
         let _operation = self.operation_gate.lock().await;
         let mut capture = self.upgrade_changes.lock().unwrap();
@@ -1459,13 +1176,6 @@ impl SearchIndex {
         }
     }
 
-    /// Rebuilds the index from the source rows of EVERY supplied database.
-    ///
-    /// Like [`rebuild`], but collects documents from all databases BEFORE the
-    /// single `delete_all_documents`, so rebuilding never drops already-applied
-    /// rows that live in another open database (e.g. a team replica). Documents
-    /// are URI-keyed and URIs are project-encoded, so one index serves all
-    /// databases without collision.
     pub async fn rebuild_many(&self, dbs: &[std::sync::Arc<LocalDb>]) -> DbResult<usize> {
         let metadata = self.metadata_db().await?;
         let _operation = self.operation_gate.lock().await;
@@ -1474,8 +1184,6 @@ impl SearchIndex {
             parts.push(self.rebuild_part(db).await?);
         }
         let (indexed_count, pending) = self.write_rebuild(&metadata, parts).await?;
-        // Each database's drained outbox ids, marked applied only after the
-        // rebuild commits.
         for (db, outbox_ids) in dbs.iter().zip(pending) {
             mark_applied(db, &outbox_ids).await?;
             backfill::complete_all(db).await?;
@@ -1485,14 +1193,8 @@ impl SearchIndex {
         Ok(indexed_count)
     }
 
-    /// Every document one database sources, tagged with its thread, and the
-    /// coordinates that place them.
     async fn rebuild_part(&self, db: &LocalDb) -> DbResult<RebuildPart> {
         let mut snapshot = load_rebuild_snapshot(db).await?;
-        // Events are indexed separately so archived rows reconstruct from git
-        // coordinates before their text is indexed (a SQL json_extract over a
-        // gitcoord/zstd stub would index nothing). Live `full` events pass
-        // through reconstruction untouched.
         snapshot.documents.extend(load_event_documents(db).await?);
         snapshot
             .documents
@@ -1511,8 +1213,6 @@ impl SearchIndex {
         })
     }
 
-    /// Replace the index with `parts`' documents, then the metadata file with
-    /// their rows. Returns the document count and each part's outbox ids.
     async fn write_rebuild(
         &self,
         metadata: &LocalDb,
@@ -1525,8 +1225,6 @@ impl SearchIndex {
         self.with_writer(|writer| {
             writer.delete_all_documents()?;
             for part in parts {
-                // Consumed one by one, so each body is handed to the writer
-                // and dropped while the metadata rows accumulate.
                 for mut document in part.documents {
                     if let Err(refused) = admit_time(&document, now) {
                         log::warn!("search: {refused}");
@@ -1546,9 +1244,6 @@ impl SearchIndex {
         Ok((indexed_count, pending))
     }
 
-    /// The rows of every thread's database, when a reader is registered. A
-    /// store that cannot be read is skipped with a warning: one broken thread
-    /// must not hold every other document out of the index.
     async fn load_thread_row_documents(&self, db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
         let mut documents = Vec::new();
         self.visit_thread_row_documents(db, |batch| {
@@ -1584,10 +1279,6 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// A rebuild replaces every document, so a source that was not registered
-    /// when it ran (one the orchestrator registers after a startup rebuild)
-    /// has none left. Its recorded stamps no longer describe the index, so
-    /// they are forgotten, and its next sweep indexes it from scratch.
     async fn forget_unloaded_sources(&self, db: &LocalDb) -> DbResult<()> {
         let loaded: Vec<String> = self
             .external_sources()
@@ -1611,9 +1302,6 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Every external source's documents in every scope it holds. A source
-    /// or scope that cannot be read is skipped with a warning, as a thread
-    /// store is: it must not hold the rest of the rebuild out.
     async fn load_external_documents(&self, db: &LocalDb) -> Vec<SearchDocument> {
         let mut documents = Vec::new();
         for source in self.external_sources() {
@@ -1643,8 +1331,6 @@ impl SearchIndex {
         self.apply_pending_scoped(db, None).await
     }
 
-    /// Ingest only rows this database is authoritative for. Retained copies in
-    /// another scope must not replace an owning replica's documents.
     pub async fn apply_pending_in_projects(
         &self,
         db: &LocalDb,
@@ -1653,7 +1339,6 @@ impl SearchIndex {
         self.apply_pending_scoped(db, Some(project_ids)).await
     }
 
-    /// The project of the first indexed document `query` matches.
     fn indexed_project(&self, query: &dyn Query) -> DbResult<Option<String>> {
         let searcher = self.reader.searcher();
         let docs = searcher.search(query, &TopDocs::with_limit(1).order_by_score())?;
@@ -1674,10 +1359,6 @@ impl SearchIndex {
         self.apply_pending_locked(db, project_ids).await
     }
 
-    /// One drain batch: read the source rows the pending entries name, then
-    /// (1) commit the index, (2) write the metadata rows in one transaction,
-    /// (3) acknowledge the entries. A crash between steps leaves the entries
-    /// pending, and replaying them is idempotent in both halves.
     async fn apply_pending_locked(
         &self,
         db: &LocalDb,
@@ -1699,8 +1380,6 @@ impl SearchIndex {
         }
         let metadata = self.metadata_db().await?;
 
-        // Several entries for one source collapse to the last: it alone
-        // describes the source's current state.
         let last: HashMap<(&str, &str), usize> = entries
             .iter()
             .enumerate()
@@ -1719,11 +1398,6 @@ impl SearchIndex {
             })
             .collect();
 
-        // Every entry is acknowledged: applied, superseded, skipped, or a
-        // thread re-tag, which applies after the documents commit. The one
-        // exception is an entry for an external source not registered yet
-        // (the orchestrator registers some after startup): it stays pending
-        // rather than being read as a delete.
         let unregistered: HashSet<String> = entries
             .iter()
             .filter(|entry| {
@@ -1737,8 +1411,6 @@ impl SearchIndex {
             .filter(|entry| !unregistered.contains(&entry.id))
             .map(|entry| entry.id.clone())
             .collect();
-        // Entries whose external source could not be read this time: left
-        // pending, so the next drain retries them.
         let mut unread: HashSet<String> = HashSet::new();
         let mut actions: Vec<Action> = Vec::new();
         let mut retagged_issues: Vec<String> = Vec::new();
@@ -1747,8 +1419,6 @@ impl SearchIndex {
                 continue;
             }
             if entry.retags_issue_thread() {
-                // Authorized by the issue row's project: the issue's own
-                // document may not be indexed yet.
                 let project = issue_project(db, &entry.source_id).await?;
                 if project.is_some_and(|project| {
                     project_ids.is_none_or(|projects| projects.contains(&project))
@@ -1785,7 +1455,6 @@ impl SearchIndex {
             let key = source_key(&entry.content_type, &entry.source_id);
             match entry.op {
                 SearchOutboxOp::Delete => actions.push(Action::Delete(key)),
-                // Only thread rows resync.
                 SearchOutboxOp::Resync => {}
                 SearchOutboxOp::Upsert => {
                     let hot_event = match entry.content_type {
@@ -1796,29 +1465,11 @@ impl SearchIndex {
                     };
                     let document = match hot_event {
                         Some(HotEvent::Missing) => {
-                            // The row left the hot table without this upsert
-                            // applying: either history eviction archived it
-                            // into its pack (which keeps its document, and
-                            // deletes the trigger's delete op), or it was
-                            // deleted, which queued its own delete op after
-                            // this one. Either way the index is left alone.
                             continue;
                         }
                         Some(HotEvent::Stub) => {
-                            // An archived event's inline row is a
-                            // gitcoord/zstd stub: the SQL source query would
-                            // read the stub and index nothing, so the event
-                            // reconstructs first (as in rebuild).
-                            // Reconstruction yields the original text, so
-                            // re-adding replaces an already-indexed document
-                            // with identical content, and indexes events
-                            // whose pending upsert had not yet applied when
-                            // the row was archived.
                             match load_event_document(db, &entry.source_id, true).await? {
                                 Some(document) => Some(document),
-                                // No reconstructable document: keep whatever
-                                // the index already holds rather than delete
-                                // without re-adding.
                                 None => continue,
                             }
                         }
@@ -1840,10 +1491,6 @@ impl SearchIndex {
             for action in actions {
                 let project = match &action {
                     Action::Upsert(document) => Some(document.project_id.clone()),
-                    // A deleted row can no longer name its project. Consult
-                    // its stored index identity before authorizing the delete,
-                    // then the metadata row: a replay after the index commit
-                    // finds only the latter.
                     Action::Delete(key) => match self.indexed_project(
                         self.exact_filter_query(self.fields.source_key, key)
                             .as_ref(),
@@ -1917,8 +1564,6 @@ impl SearchIndex {
         documents::apply_changes(&metadata, changes).await?;
         applied_ids.retain(|id| !unread.contains(id));
         if acknowledge {
-            // Record before acknowledging: even if a retry is needed, the
-            // shadow replays idempotently and no acknowledged row can escape.
             if let Some(capture) = self.upgrade_changes.lock().unwrap().as_mut() {
                 if capture.entries.len().saturating_add(entries.len()) > UPGRADE_CAPTURE_LIMIT {
                     capture.entries = Vec::new();
@@ -1933,9 +1578,6 @@ impl SearchIndex {
         Ok(applied_ids.len())
     }
 
-    /// The actions of one [`THREAD_ROWS_OUTBOX_TABLE`] entry. A thread store
-    /// that cannot be read leaves the index as it is (with a warning) rather
-    /// than holding the rest of the queue behind it.
     async fn thread_row_actions(
         &self,
         db: &LocalDb,
@@ -1991,7 +1633,6 @@ impl SearchIndex {
                     Some(project_id) => {
                         thread_documents(source.as_ref(), thread_id, project_id, rest, now).await
                     }
-                    // The thread is gone: so is everything indexed from it.
                     None => Ok(Vec::new()),
                 };
                 current.map(|current| {
@@ -2023,10 +1664,6 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Rewrite the thread of every indexed document of each issue, from the
-    /// document's stored fields. It reads the index only after this drain's
-    /// upserts have committed: re-adding a copy read before them would put back
-    /// the content they replaced. Returns the metadata changes that follow.
     fn retag_issue_documents(
         &self,
         threads: &HashMap<String, Option<String>>,
@@ -2038,9 +1675,6 @@ impl SearchIndex {
             for address in searcher.search(query.as_ref(), &DocSetCollector)? {
                 let mut document =
                     self.stored_document(&searcher.doc::<TantivyDocument>(address)?)?;
-                // A message filed under the issue only as a party keeps its
-                // own thread; its party thread refreshes when it is next
-                // indexed.
                 if document.issue_id.as_ref() != Some(issue_id) {
                     continue;
                 }
@@ -2079,9 +1713,7 @@ impl SearchIndex {
         self.search_scoped(query, filters, None)
     }
 
-    /// Restrict retrieval before TopDocs, not after truncation. An empty
-    /// authority must never mean an unrestricted index read. Include the empty
-    /// project id explicitly only for the private DB's workspace posts.
+    // WHY: restrict by project before TopDocs, not after truncation.
     pub fn search_in_projects(
         &self,
         query: &str,
@@ -2094,8 +1726,6 @@ impl SearchIndex {
         self.search_scoped(query, filters, Some(project_ids))
     }
 
-    /// The text query (for snippets) and the filtered query (for retrieval),
-    /// or `None` when the search cannot match anything.
     fn prepared_query(
         &self,
         searcher: &Searcher,
@@ -2130,8 +1760,6 @@ impl SearchIndex {
         }))
     }
 
-    /// `in=title` restricts matching to the title field alone; otherwise a
-    /// query matches over both title and body.
     fn query_fields(&self, title_only: bool) -> Vec<Field> {
         if title_only {
             vec![self.fields.title]
@@ -2183,16 +1811,10 @@ impl SearchIndex {
         )
     }
 
-    /// The words the index's analyzer reads `text` as: what tells which of a
-    /// query's words a passage the index did not match (a semantic hit's
-    /// excerpt) holds.
     pub fn analyze(&self, text: &str) -> DbResult<Vec<String>> {
         self.tokenize(text)
     }
 
-    /// The distinct words `query` searches for, as [`Self::search`] reads
-    /// it: bit `i` of a hit's `matched` is word `i`. Read as a records search
-    /// reads it.
     pub fn query_terms(&self, query: &str, title_only: bool) -> DbResult<QueryTerms> {
         let searcher = self.reader.searcher();
         let statistics = GroupStatistics::new(self, &searcher, Group::Records)?;
@@ -2311,9 +1933,6 @@ impl SearchIndex {
         })
     }
 
-    /// Documents holding `words` as a phrase, in title or body (the larger of
-    /// the two fields' counts). A phrase has no stored frequency, so this is
-    /// a search; it runs only for a number written apart from its unit.
     fn phrase_freq(&self, searcher: &Searcher, words: &[&str], fields: &[Field]) -> DbResult<u64> {
         let mut freq = 0;
         for &field in fields {
@@ -2328,10 +1947,6 @@ impl SearchIndex {
         Ok(freq)
     }
 
-    /// The indexed words, other than `word` itself, that share its stem
-    /// ([`Stems::of`]), at most [`MAX_FORMS`] of them. The term dictionary
-    /// is read from the stem (less a trailing `e` or `i`, which a surface form
-    /// may not keep: `note` from `noting`, `happi` from `happy`).
     fn stem_forms(
         &self,
         searcher: &Searcher,
@@ -2378,7 +1993,6 @@ impl SearchIndex {
         Ok(forms)
     }
 
-    /// Whether the corpus holds a word the trailing query word begins.
     fn prefix_in_corpus(
         &self,
         searcher: &Searcher,
@@ -2410,8 +2024,6 @@ impl SearchIndex {
         filters: Option<SearchFilters>,
         project_ids: Option<&[String]>,
     ) -> DbResult<Vec<SearchIndexHit>> {
-        // `limit` is exact and `None` is every match: the caller owns any page
-        // size (`cairn_core::search` applies the model-facing one).
         let filters = filters.unwrap_or_default();
         let limit = filters.limit;
         if limit == Some(0) {
@@ -2426,8 +2038,6 @@ impl SearchIndex {
             SnippetGenerator::create(&searcher, prepared.snippet.as_ref(), snippet_field)?;
         snippet_generator.set_max_num_chars(SNIPPET_CHARS);
 
-        // TopDocs needs a concrete size; an unlimited search sizes it by
-        // counting the matches, so it collects exactly every one.
         let collect = match limit {
             Some(limit) => limit,
             None => searcher.search(prepared.search.as_ref(), &Count)?,
@@ -2467,10 +2077,6 @@ impl SearchIndex {
         Ok(hits)
     }
 
-    /// Ranked source keys for a search: the same query, filters and ranking as
-    /// [`Self::search`], capped at `cap` (`None` is every match), with the keys
-    /// read from the `source_key` fast field rather than the document store,
-    /// and the total number of matching documents counted alongside.
     pub fn search_keys(
         &self,
         query: &str,
@@ -2495,8 +2101,6 @@ impl SearchIndex {
                 &(ranked(cap, coverage, exact), Count),
                 &statistics,
             )?,
-            // TopDocs needs a concrete size: count the matches, then collect
-            // exactly every one.
             None => {
                 let matched = searcher.search(search_query.as_ref(), &Count)?;
                 if matched == 0 {
@@ -2535,8 +2139,6 @@ impl SearchIndex {
         Ok(SearchKeyHits { hits, matched })
     }
 
-    /// The indexed text of each key, with a highlighted excerpt when `query`
-    /// is given. A key the index does not hold is absent.
     pub fn stored_documents(
         &self,
         keys: &[String],
@@ -2545,8 +2147,6 @@ impl SearchIndex {
         self.stored_documents_with_projection(keys, query, None)
     }
 
-    /// Keep the ordinary body for SQL documents, but render a hit's snippet
-    /// from the same authored field used to retrieve it.
     pub fn stored_documents_for_snippets(
         &self,
         keys: &[String],
@@ -2565,8 +2165,6 @@ impl SearchIndex {
         let searcher = self.reader.searcher();
         let fields = self.filtered_query_fields(false, authored)?;
         let snippet_field = self.snippet_field(authored)?;
-        // Excerpts of outside documents read the words as an outside search
-        // does: a word only files hold is in their corpus, not the records'.
         let group = if !keys.is_empty()
             && keys.iter().all(|key| {
                 key.split_once(':')
@@ -2630,7 +2228,6 @@ impl SearchIndex {
         Ok(stored)
     }
 
-    /// Tokenize the query with the index's default analyzer, dropping empties.
     fn tokenize(&self, query: &str) -> DbResult<Vec<String>> {
         let mut analyzer = self.index.tokenizers().get("default").ok_or_else(|| {
             DbError::Search("default search tokenizer not registered".to_string())
@@ -2646,43 +2243,6 @@ impl SearchIndex {
         Ok(tokens)
     }
 
-    /// Build the scored text query, its coverage clauses, and every live
-    /// word's and identifier's clause (for the words a returned hit holds).
-    ///
-    /// Every word the corpus holds becomes a `Should` clause, so a multi-word
-    /// query is a scored disjunction: one document need not hold every word.
-    /// That matters because the corpus is largely single-event documents, and a
-    /// conversation spreads its vocabulary across adjacent events — requiring
-    /// all words in one document made every multi-word question about a
-    /// discussion structurally unanswerable. A word no document holds is left
-    /// out entirely, so it can neither match nor stand between a document and
-    /// holding every word that can be held.
-    ///
-    /// Ranking, not exclusion, does the filtering. It weighs the query's
-    /// identifiers first: a document holding more of them, each as a phrase,
-    /// ranks above one that only shares their words. Then coverage: a document
-    /// holding more of the query's distinctive words (`DISTINCTIVE_SHARE`,
-    /// `DISTINCTIVE_FLOOR`) ranks above one holding fewer, however often the
-    /// fewer repeat. BM25 orders documents that hold as many. A word is held
-    /// in any of its forms (`QueryTerm::forms`). Each distinctive word's clause
-    /// and each counted identifier's phrase is returned as [`Coverage`] for
-    /// the collector to count. Consumers that group event hits into
-    /// conversation spans then count a span's words across its turns (see
-    /// `cairn_core::search`).
-    ///
-    /// Identifiers join the query as `Should` clauses beside the words, so a
-    /// document holding only an identifier is still a candidate.
-    ///
-    /// A floor of required matches scales with query length
-    /// (`TOKENS_PER_REQUIRED_MATCH`) so a long question is not answered by its
-    /// filler words alone.
-    ///
-    /// Within a token, each field contributes a forgiving `Should` of an exact
-    /// term plus — only on the trailing token, the word the user is still typing,
-    /// or a commit id — a prefix-fuzzy term. That is classic search-as-you-type
-    /// without fuzzing words the user already finished, the biggest source of
-    /// fuzz noise. Title-field clauses are boosted so title matches outrank body
-    /// matches.
     fn build_text_query(
         &self,
         terms: &QueryTerms,
@@ -2729,9 +2289,6 @@ impl SearchIndex {
                     .collect(),
             )),
         };
-        // A word counts in any of its forms but never by prefix: the trailing
-        // word's prefix widens what matches, but gathering every word it
-        // begins would make counting as costly as a common word.
         let clauses = |keep_word: fn(&QueryTerm) -> bool, keep_phrase: fn(&QueryPhrase) -> bool| {
             Coverage(
                 terms
@@ -2762,9 +2319,6 @@ impl SearchIndex {
         ))
     }
 
-    /// A query word's cross-field clause: its typed spelling (see
-    /// [`Self::token_clause`]) and, at [`FORM_WEIGHT`], each of its other
-    /// forms.
     fn word_clause(&self, term: &QueryTerm, prefix: bool, fields: &[Field]) -> Box<dyn Query> {
         let typed = self.token_clause(&term.text, prefix, fields);
         if term.forms.is_empty() {
@@ -2786,8 +2340,6 @@ impl SearchIndex {
         Box::new(BooleanQuery::new(clauses))
     }
 
-    /// `words` as a phrase in any of `fields`, the title's boosted when
-    /// `boost` is set.
     fn phrase_clause<S: AsRef<str>>(
         &self,
         words: &[S],
@@ -2812,9 +2364,7 @@ impl SearchIndex {
         Box::new(BooleanQuery::new(inner))
     }
 
-    /// A single token's cross-field `Should` group (see `build_text_query`).
     fn token_clause(&self, token: &str, is_last: bool, fields: &[Field]) -> Box<dyn Query> {
-        // `is_last`: the word also matches as a prefix.
         let mut inner: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for &field in fields {
             let boost_title = field == self.fields.title;
@@ -2916,8 +2466,7 @@ impl SearchIndex {
             ));
         }
 
-        // Must-not clauses need a positive clause beside them, which the text
-        // query always is.
+        // WHY: a tantivy must-not clause needs a positive sibling, which the text query is.
         for content_type in &filters.exclude_content_types {
             clauses.push((
                 Occur::MustNot,
@@ -2933,8 +2482,6 @@ impl SearchIndex {
         for prefix in &filters.exclude_key_prefixes {
             clauses.push((Occur::MustNot, self.key_prefix_query(prefix)));
         }
-        // A records search never returns an outside document; an outside one
-        // names its kinds in `content_types`.
         if Group::of(filters) == Group::Records {
             for content_type in SearchContentType::ALL
                 .iter()
@@ -2947,7 +2494,6 @@ impl SearchIndex {
             }
         }
         if let Some(scope) = &filters.library_project {
-            // Must not: a library definition of any other scope.
             let library = SearchContentType::LIBRARY
                 .iter()
                 .map(|content_type| {
@@ -2975,7 +2521,6 @@ impl SearchIndex {
             ));
         }
         if let Some(project) = &filters.file_project {
-            // Must not: a file of any other project.
             clauses.push((
                 Occur::MustNot,
                 Box::new(BooleanQuery::new(vec![
@@ -3001,8 +2546,6 @@ impl SearchIndex {
         }
     }
 
-    /// Every document whose source key starts with `prefix`: the term range
-    /// from `prefix` up to, not including, its successor.
     fn key_prefix_query(&self, prefix: &str) -> Box<dyn Query> {
         let term = |text: &str| Term::from_field_text(self.fields.source_key, text);
         let upper = prefix_successor(prefix)
@@ -3023,9 +2566,6 @@ impl SearchIndex {
         ))
     }
 
-    /// The oldest [`DRAIN_BATCH`] pending entries, in the order they were
-    /// queued. Insertion order, not `created_at`: triggers stamp that from
-    /// their source row, in seconds or milliseconds depending on the table.
     async fn pending_entries(&self, db: &LocalDb) -> DbResult<Vec<SearchOutboxEntry>> {
         db.read(|conn| {
             Box::pin(async move {
@@ -3061,7 +2601,6 @@ impl SearchIndex {
         .await
     }
 
-    /// Every event document of one job.
     fn job_events_query(&self, job_id: &str) -> Box<dyn Query> {
         let term = |field, value: &str| -> Box<dyn Query> {
             Box::new(TermQuery::new(
@@ -3081,7 +2620,6 @@ impl SearchIndex {
         ]))
     }
 
-    /// What the hot `events` table holds for an event id (see `apply_pending`).
     async fn hot_event(&self, db: &LocalDb, event_id: &str) -> DbResult<HotEvent> {
         let event_id = event_id.to_string();
         db.read(|conn| {
@@ -3135,9 +2673,6 @@ impl SearchIndex {
         doc.add_text(self.fields.source_id, document.source_id);
         doc.add_text(self.fields.content_type, document.content_type.to_string());
         doc.add_text(self.fields.project_id, document.project_id);
-        // The document's own issue and thread are each field's first value
-        // (empty when absent), and a message's parties follow: the fields are
-        // multi-valued, so a term filter matches any of them.
         doc.add_text(self.fields.issue_id, document.issue_id.unwrap_or_default());
         for issue_id in document.party_issues {
             doc.add_text(self.fields.issue_id, issue_id);
@@ -3162,8 +2697,6 @@ impl SearchIndex {
         doc
     }
 
-    /// The document an indexed copy was built from. Every field is stored, so
-    /// this round-trips through [`Self::tantivy_document`].
     fn stored_document(&self, doc: &TantivyDocument) -> DbResult<SearchDocument> {
         Ok(SearchDocument {
             source_id: doc_text(doc, self.fields.source_id)?,
@@ -3230,14 +2763,6 @@ impl SearchIndex {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl SearchIndex {
-    /// Replace the index and its metadata with `fixture`: each document's
-    /// metadata row and the body indexed under it. The key's content-type
-    /// prefix names the document's type; the title is the row's.
-    ///
-    /// `background` adds that many documents of `background_body` with no
-    /// metadata row and no project, which no scoped search returns: they stand
-    /// in for the rest of a large corpus, so a word's rarity weighs as it
-    /// would there.
     pub async fn load_fixture(
         &self,
         fixture: Vec<(SearchDocumentMeta, String)>,
@@ -3307,7 +2832,6 @@ impl SearchIndex {
 fn search_schema(with_operator_authored: bool) -> Schema {
     let mut builder = Schema::builder();
     let stored_string = STRING | STORED;
-    // FAST so ranked key lists read a column instead of the document store.
     builder.add_text_field("source_key", stored_string.clone() | FAST);
     builder.add_text_field("source_id", stored_string.clone());
     builder.add_text_field("content_type", stored_string.clone());
@@ -3346,14 +2870,8 @@ fn search_fields(schema: &Schema) -> DbResult<SearchFields> {
     })
 }
 
-// Each source's SELECT, shared by the single-row drain (`source_query`) and the
-// rebuild (`REBUILD_SOURCES`) so the two cannot drift. Columns: 0 id,
-// 1 content type, 2 project, 3 issue, 4 job, 5 title, 6 body, 7 created_at;
-// messages reserve 8 and 9, then add 10 role, 11 thread, 12 the recipient
-// parties and 13 the sender party (`message_parties`). Events use the history
-// projection so authored evidence sees exactly the same reconstructed carrier.
-
-/// An issue's body is its description and a `labels:` line.
+// WHY: the single-row drain and the rebuild read these SELECTs by column position, so
+// every source keeps the same column order.
 macro_rules! issues_select {
     () => {
         "SELECT i.id, 'issue', i.project_id, i.id, NULL, i.title,
@@ -3377,11 +2895,6 @@ macro_rules! comments_select {
     };
 }
 
-/// An artifact's title is its own string `title` (a plan's, a PR's), falling
-/// back to its type when it has none or one of only whitespace. Its body is its
-/// `content`; else, for the `{title, body}` shape (PR bodies, reports,
-/// implementation and verification records), the title and body together;
-/// else its `summary`; else its title alone.
 macro_rules! artifacts_select {
     () => {
         "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id,
@@ -3409,8 +2922,6 @@ macro_rules! artifacts_select {
     };
 }
 
-/// A tenet's body is its statement and rationale, then its verdict and the
-/// verdict comment once answered.
 macro_rules! tenets_select {
     () => {
         "SELECT t.id, 'tenet', t.project_id, NULL, NULL, t.statement,
@@ -3422,13 +2933,6 @@ macro_rules! tenets_select {
     };
 }
 
-/// A message, placed by the rule its URI's read applies (`message_in_project`
-/// in cairn-resources): a channel message in the project its channel names
-/// (`KEY` for a project board, `KEY/NUMBER` for an issue, a thread's id); a
-/// direct in the project of its first recipient job. A direct also takes that
-/// recipient's issue and thread. The role is `system` for a machine sender,
-/// `operator` for the operator (in-app as `operator`, through a channel as
-/// `operator via ...`, on a thread's opening as `external`), else `agent`.
 macro_rules! messages_select {
     () => {
         "SELECT m.id, 'message',
@@ -3524,27 +3028,16 @@ fn source_query(source_table: &str) -> Option<&'static str> {
     }
 }
 
-/// Which thread each indexed document belongs to. A document of a thread's own
-/// job (its chat events and artifacts) belongs to that thread. Any other
-/// document belongs to its issue's thread: the issue's own `parent_thread_id`,
-/// or for a sub-issue without one, the nearest ancestor's through
-/// `parent_issue_id`. Only the index derives the sub-issue's thread; its row
-/// keeps no thread edge, since its attention routes to its parent issue.
 #[derive(Debug, Default)]
 struct ThreadOwners {
     jobs: HashMap<String, String>,
     issues: HashMap<String, String>,
 }
 
-/// Every thread job.
 const THREAD_JOBS_SQL: &str = "SELECT id, thread_id FROM jobs WHERE thread_id IS NOT NULL";
 
-/// One job's thread.
 const JOB_THREAD_SQL: &str = "SELECT thread_id FROM jobs WHERE id = ?1 AND thread_id IS NOT NULL";
 
-/// Every issue that has a thread, own or inherited, walked down from the
-/// thread-parented issues. Each step seeks `idx_issues_parent_id`, and `UNION`
-/// ends the walk even over a parent cycle.
 const ISSUE_THREADS_SQL: &str = "WITH RECURSIVE owner(id, thread_id) AS (
          SELECT id, parent_thread_id FROM issues WHERE parent_thread_id IS NOT NULL
          UNION
@@ -3554,8 +3047,6 @@ const ISSUE_THREADS_SQL: &str = "WITH RECURSIVE owner(id, thread_id) AS (
      )
      SELECT id, thread_id FROM owner";
 
-/// One issue's thread: its own, else the nearest ancestor's. The walk stops at
-/// the first issue with a thread, so at most one row carries one.
 const ISSUE_THREAD_SQL: &str = "WITH RECURSIVE up(id, parent_issue_id, thread_id, depth) AS (
          SELECT id, parent_issue_id, parent_thread_id, 0 FROM issues WHERE id = ?1
          UNION ALL
@@ -3565,8 +3056,6 @@ const ISSUE_THREAD_SQL: &str = "WITH RECURSIVE up(id, parent_issue_id, thread_id
      )
      SELECT thread_id FROM up WHERE thread_id IS NOT NULL LIMIT 1";
 
-/// An issue (`?1`, whose thread is `?2`) and every descendant, each with the
-/// thread it inherits unless it carries its own.
 const ISSUE_SUBTREE_THREADS_SQL: &str = "WITH RECURSIVE sub(id, thread_id) AS (
          SELECT ?1, ?2
          UNION
@@ -3576,7 +3065,6 @@ const ISSUE_SUBTREE_THREADS_SQL: &str = "WITH RECURSIVE sub(id, thread_id) AS (
      SELECT id, thread_id FROM sub";
 
 impl ThreadOwners {
-    /// Owners for a whole rebuild: two reads, however many documents.
     async fn load_all(db: &LocalDb) -> DbResult<Self> {
         let pair = |row: &turso::Row| Ok((row.text(0)?, row.text(1)?));
         let jobs = db.query_all(THREAD_JOBS_SQL, (), pair).await?;
@@ -3587,7 +3075,6 @@ impl ThreadOwners {
         })
     }
 
-    /// Owners for the jobs and issues an incremental drain's documents name.
     async fn load_for<'a>(
         db: &LocalDb,
         documents: impl Iterator<Item = &'a SearchDocument>,
@@ -3624,7 +3111,6 @@ impl ThreadOwners {
     }
 
     fn tag(&self, document: &mut SearchDocument) {
-        // A thread row names its thread itself.
         if document.content_type == SearchContentType::ThreadRow {
             return;
         }
@@ -3639,8 +3125,6 @@ impl ThreadOwners {
                     .and_then(|issue_id| self.issues.get(issue_id))
             })
             .cloned();
-        // A message under no issue thread keeps the thread its row names (a
-        // thread channel's, a direct's first recipient's).
         document.thread_id = match document.content_type {
             SearchContentType::Message => derived.or(document.thread_id.take()),
             _ => derived,
@@ -3662,8 +3146,6 @@ impl ThreadOwners {
     }
 }
 
-/// The current thread of each named issue and of every descendant, keyed by
-/// issue id (`None` for an issue under no thread).
 async fn issue_subtree_threads(
     db: &LocalDb,
     issue_ids: Vec<String>,
@@ -3707,8 +3189,6 @@ async fn issue_project(db: &LocalDb, issue_id: &str) -> DbResult<Option<String>>
     .await
 }
 
-/// Rebuild sources that are safe to read straight from SQL. Events are handled
-/// separately by `load_event_documents` so archived rows reconstruct first.
 #[derive(Clone, Copy)]
 struct RebuildSource {
     table: &'static str,
@@ -3757,7 +3237,6 @@ const REBUILD_SOURCES: [RebuildSource; 7] = [
     },
 ];
 
-/// Collect the bounded producer for rebuilds that still take a snapshot.
 async fn load_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
     let mut documents = Vec::new();
     let mut packed = Vec::new();
@@ -3770,7 +3249,8 @@ async fn load_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
         Box::pin(std::future::ready(Ok(())))
     })
     .await?;
-    // An execution can finish eviction between the hot and packed reads.
+    // WHY: eviction can publish a pack after a hot page was read, so the packed
+    // projection wins for that key.
     let packed_ids: HashSet<_> = packed.iter().map(|doc| doc.source_id.as_str()).collect();
     documents.retain(|doc| !packed_ids.contains(doc.source_id.as_str()));
     documents.extend(packed);
@@ -3780,10 +3260,6 @@ async fn load_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
 type EventPageFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<()>> + Send + 'a>>;
 
-/// Emit projected events in bounded pages. Hot reads end before reconstruction
-/// and before calling the visitor. Packed pages come last; their documents
-/// replace any hot document with the same key. Read and visitor failures abort
-/// the load, so callers must not publish a partially visited generation.
 async fn visit_event_documents<'a>(
     db: &LocalDb,
     mut visit: impl FnMut(Vec<SearchDocument>, bool) -> EventPageFuture<'a> + Send,
@@ -3800,9 +3276,6 @@ async fn visit_event_documents<'a>(
     let deliveries = operator_deliveries::search_deliveries(db, None).await?;
     if let Some(high_water) = high_water {
         let archived = crate::storage::events::history::archived_run_sql(db, "events.run_id");
-        // Keep EVENT_COLUMNS unambiguous against the joined run. The ordinary
-        // scan uses the rowid range: the type/run index cannot serve rowid
-        // order and would sort the remaining matching suffix on every page.
         let sql = |from: &str, filter: &str| {
             format!(
                 "SELECT e.*, r.project_id, r.issue_id, r.job_id
@@ -3816,8 +3289,6 @@ async fn visit_event_documents<'a>(
             "events NOT INDEXED",
             "event_type = ?1 AND rowid > ?2 AND rowid <= ?3",
         );
-        // Cap the candidate range too. A rare or absent event type must not
-        // hold a read open while its filter walks the entire history.
         let mut after = i64::MIN;
         let window = format!(
             "SELECT MAX(rowid) FROM (
@@ -3847,8 +3318,8 @@ async fn visit_event_documents<'a>(
             after = end;
         }
 
-        // The wake arm looks up only ledger event IDs. The unary + keeps the
-        // type and rowid predicates from displacing the primary-key lookups.
+        // WHY: the unary + keeps the type and rowid predicates from displacing the
+        // primary-key lookups.
         let wake = sql(
             "events",
             &format!(
@@ -3944,8 +3415,6 @@ async fn visit_hot_event_pages<'a>(
     Ok(())
 }
 
-/// Walk evicted runs through the history reader, including its quarantine gate.
-/// Keep at most one opened archive scope and one event page at a time.
 async fn visit_packed_event_documents<'a>(
     db: &LocalDb,
     deliveries: &HashMap<String, Vec<OperatorDelivery>>,
@@ -4033,8 +3502,6 @@ async fn visit_packed_event_documents<'a>(
     Ok(())
 }
 
-/// Build the search document for a (reconstructed) event row: `None` when the
-/// event has no owning project or no extractable `content` text.
 fn event_search_document(
     event: crate::models::Event,
     project_id: Option<String>,
@@ -4054,8 +3521,6 @@ fn event_search_document(
     let (title, body) = if ordinary {
         (event.event_type, normalize_search_body(content))
     } else {
-        // This carrier had no ordinary chat document. Do not index the wake's
-        // title or its combined body in the ordinary lexical fields.
         operator_authored.as_ref()?;
         (String::new(), String::new())
     };
@@ -4084,7 +3549,6 @@ fn event_search_document(
     })
 }
 
-/// Load a single hot event row, reconstructing it first if it is a storage stub.
 async fn load_event_document(
     db: &LocalDb,
     event_id: &str,
@@ -4148,7 +3612,6 @@ async fn load_event_document(
     ))
 }
 
-/// Ledger changes also reach carriers that have left the hot event table.
 async fn load_carrier_document(
     db: &LocalDb,
     run_id: &str,
@@ -4187,7 +3650,6 @@ async fn visit_rebuild_sources<'a>(
     mut visit: impl FnMut(Vec<SearchDocument>) -> RebuildVisit<'a> + Send,
 ) -> DbResult<()> {
     for source in REBUILD_SOURCES {
-        // Posts live in the private lineage, not in every team replica.
         if matches!(source.table, "posts" | "post_comments")
             && db
                 .query_opt_i64(
@@ -4308,19 +3770,13 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
     Ok(Some(document))
 }
 
-/// A message's parties, read from its source row's party columns.
 #[derive(Debug, Default, PartialEq)]
 struct MessageParties {
-    /// Recipient jobs, in position order.
     recipient_jobs: Vec<String>,
-    /// Every party's thread and issue, recipients then sender.
     threads: Vec<String>,
     issues: Vec<String>,
 }
 
-/// Parse the recipient column (one `position US job US thread US issue` per
-/// recipient, joined by RS, in no promised order) and the sender column
-/// (`job US thread US issue`). Empty fields are absent values.
 fn message_parties(recipients: Option<&str>, sender: Option<&str>) -> MessageParties {
     const UNIT: char = '\u{1f}';
     const RECORD: char = '\u{1e}';
@@ -4392,10 +3848,6 @@ fn parse_outbox_op(value: &str) -> DbResult<SearchOutboxOp> {
     }
 }
 
-/// A document's identity in the index and the key of its metadata row.
-/// The least string greater than every string starting with `prefix`, or
-/// `None` when there is none (an empty prefix). UTF-8 byte order is code point
-/// order, so this is also the bound in the term dictionary's order.
 fn prefix_successor(prefix: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
     while let Some(last) = chars.pop() {
@@ -4411,15 +3863,6 @@ pub fn source_key(content_type: &SearchContentType, source_id: &str) -> String {
     format!("{content_type}:{source_id}")
 }
 
-/// Top documents by relevance plus a small recency term.
-///
-/// BM25 relevance dominates; the recency term (bounded well under a single
-/// point) tips ties toward newer documents without reordering meaningfully
-/// different scores. `created_at` is the existing FAST field.
-///
-/// `exact` names the coverage bits that are identifiers: ranking counts them
-/// before words, so a document holding a query's exact identifier is not cut
-/// by the limit before places are built.
 fn ranked(
     limit: usize,
     coverage: WordWeights,
@@ -4445,9 +3888,6 @@ fn ranked(
     })
 }
 
-/// A hit's place in the ranking: how many of the query's identifiers it holds,
-/// how many of its distinctive words, then relevance (BM25 plus the recency
-/// term), compared in that order.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 struct RankKey {
     exact: u32,
@@ -4456,11 +3896,6 @@ struct RankKey {
     matched: u64,
 }
 
-/// `chunk`, one whitespace-delimited piece of a query, as an identifier: two
-/// or more words, at least one of three or more characters, joined only by
-/// [`IDENTIFIER_JOINERS`] (surrounding punctuation and a trailing `'s` are
-/// not part of it). `durable_suspend::tests::x`, `cairn/7486` and
-/// `stage:runtime` are identifiers; `I/O`, `a/b` and `don't` are not.
 fn identifier(chunk: &str) -> Option<&str> {
     let outside = |c: char| !c.is_alphanumeric();
     let chunk = chunk.trim_matches(outside);
@@ -4482,9 +3917,6 @@ fn identifier(chunk: &str) -> Option<&str> {
     (words.len() >= 2 && words.iter().any(|word| word.chars().count() >= 3)).then_some(chunk)
 }
 
-/// Whether an analyzed token reads as a commit id: 7 to 40 hex characters,
-/// at least one a digit. (The analyzer drops a token of 40 bytes or more, so
-/// only an abbreviated sha is ever indexed or queried.)
 fn commit_id(token: &str) -> bool {
     (7..=40).contains(&token.len())
         && token.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -4495,8 +3927,6 @@ fn is_unit(word: &str) -> bool {
     UNITS.contains(&word)
 }
 
-/// `number`'s digit groups (`1.5` is `1`, `5`, as the analyzer splits it),
-/// when it is an integer or a decimal.
 fn number_parts(number: &str) -> Option<Vec<&str>> {
     let parts: Vec<&str> = number.split('.').collect();
     (parts.len() <= 2
@@ -4506,12 +3936,6 @@ fn number_parts(number: &str) -> Option<Vec<&str>> {
     .then_some(parts)
 }
 
-/// Each number-with-unit `query` writes, read from its whitespace chunks
-/// before the analyzer splits a decimal: the analyzed words that carry it in
-/// the spelling written, and the other spelling as the analyzer would read
-/// it. `256gb` gives (`256gb`; `256 gb`), `1.5gb` gives (`5gb`; `1 5 gb`),
-/// and `1.5 GB` gives (`5`, `gb`; `1 5gb`). A form with a space matches as a
-/// phrase, so a decimal keeps its whole quantity.
 fn unit_forms(query: &str) -> Vec<(Vec<String>, String)> {
     let chunks: Vec<String> = query
         .split_whitespace()
@@ -4557,7 +3981,6 @@ fn unit_forms(query: &str) -> Vec<(Vec<String>, String)> {
     out
 }
 
-/// English stems for query words and the index terms that may be their forms.
 struct Stems(TextAnalyzer);
 
 impl Stems {
@@ -4569,8 +3992,6 @@ impl Stems {
         )
     }
 
-    /// `word`'s Snowball English stem, less an `-able`/`-ible` ending
-    /// ([`underived`]): Snowball keeps `pinnabl` apart from `pin`.
     fn of(&mut self, word: &str) -> String {
         let mut stream = self.0.token_stream(word);
         let stem = if stream.advance() {
@@ -4582,9 +4003,6 @@ impl Stems {
     }
 }
 
-/// A stem ending in `abl` or `ibl` with at least three letters before it,
-/// without that ending and then without a doubled final consonant:
-/// `pinnabl` is `pin`, `searchabl` is `search`.
 fn underived(stem: String) -> String {
     for ending in ["abl", "ibl"] {
         let Some(rest) = stem.strip_suffix(ending) else {
@@ -4608,10 +4026,6 @@ fn underived(stem: String) -> String {
     stem
 }
 
-/// Each counted word's and identifier's documents in one segment, gathered
-/// once. The counted words are the corpus's distinctive ones and the counted
-/// identifiers' rarest words are rare, so each set is small; a word as common
-/// as "the" is never gathered.
 struct WordMatchers(Vec<(u32, HashSet<DocId>)>);
 
 impl WordMatchers {
@@ -4640,9 +4054,6 @@ impl WordMatchers {
     }
 }
 
-/// A hit's excerpt around the query's words, or the body's start when the
-/// query matched no body text. Built from the snippet's raw fragment and
-/// ranges, never its HTML, so it holds no tags or entities.
 fn snippet_text(
     generator: &SnippetGenerator,
     doc: &TantivyDocument,
@@ -4661,9 +4072,6 @@ fn snippet_text(
     }
 }
 
-/// `SNIPPET_WINDOW_BYTES` of `body` around the first place any of `words`
-/// appears within its first `SNIPPET_SEARCH_BYTES` (ASCII case folded, as the
-/// analyzer folds), or its start when none does.
 fn match_window<'a>(body: &'a str, words: &[String]) -> &'a str {
     let mut searched = body.len().min(SNIPPET_SEARCH_BYTES);
     while !body.is_char_boundary(searched) {
@@ -4686,11 +4094,6 @@ fn match_window<'a>(body: &'a str, words: &[String]) -> &'a str {
     &body[start..end]
 }
 
-/// The actions of one external outbox entry, and whether it was resolved. A
-/// source that cannot be read leaves the index as it is and the entry
-/// unresolved, so the caller leaves it pending for the next drain: its
-/// source's stamp already moved, so nothing would queue the work again. The
-/// rest of the batch applies regardless. A delete of an absent key is a no-op.
 async fn external_actions(
     db: &LocalDb,
     metadata: &LocalDb,
@@ -4769,7 +4172,6 @@ async fn external_actions(
     }
 }
 
-/// The search document of one thread-database row.
 fn thread_row_document(
     thread_id: &str,
     project_id: &str,
@@ -4797,7 +4199,6 @@ fn thread_row_document(
     }
 }
 
-/// Every indexable row of one table of a thread, or of all its tables.
 async fn thread_documents(
     source: &dyn ThreadRowSource,
     thread_id: &str,
@@ -4822,9 +4223,6 @@ async fn thread_documents(
     Ok(documents)
 }
 
-/// How many of a query's tokens a document must match to be a candidate at all.
-/// One for a short query, rising by one every `TOKENS_PER_REQUIRED_MATCH`
-/// tokens, never above the token count.
 fn required_matches(token_count: usize) -> usize {
     if token_count == 0 {
         return 0;
@@ -4832,8 +4230,6 @@ fn required_matches(token_count: usize) -> usize {
     (1 + (token_count - 1) / TOKENS_PER_REQUIRED_MATCH).min(token_count)
 }
 
-/// Wrap a query in a title `BoostQuery` when `apply` is set, else pass it
-/// through unchanged.
 fn boost_if(query: Box<dyn Query>, apply: bool) -> Box<dyn Query> {
     if apply {
         Box::new(BoostQuery::new(query, TITLE_BOOST))
@@ -4842,21 +4238,14 @@ fn boost_if(query: Box<dyn Query>, apply: bool) -> Box<dyn Query> {
     }
 }
 
-/// Small additive recency bonus in `(0, RECENCY_WEIGHT]`, decaying with document
-/// age. `created_at` is epoch seconds for every document ([`epoch_seconds`]).
 fn recency_bonus(now_secs: i64, created_at: i64) -> f32 {
     let age = (now_secs - created_at).max(0) as f64;
     (RECENCY_WEIGHT as f64 / (1.0 + age / RECENCY_HALF_LIFE_SECS)) as f32
 }
 
-/// Derive the author-role facet from content type and the document title, which
-/// carries the event type (events) or the author label (comments). Empty for
-/// content types without a meaningful role axis.
 fn derive_role(content_type: &SearchContentType, title: &str) -> String {
     match content_type {
         SearchContentType::Event => match title {
-            // Current backends emit assistant text as `assistant`; `text` is the
-            // legacy event type kept for old stored transcripts.
             "assistant" | "text" => "assistant",
             "user" => "user",
             "tool_result" => "tool",
@@ -4886,7 +4275,6 @@ fn doc_text(doc: &TantivyDocument, field: Field) -> DbResult<String> {
         .ok_or_else(|| DbError::Search(format!("missing stored text field {field:?}")))
 }
 
-/// Every value of a multi-valued text field, in the order it was written.
 fn doc_texts(doc: &TantivyDocument, field: Field) -> impl Iterator<Item = String> + '_ {
     doc.get_all(field)
         .filter_map(|value| value.as_str().map(ToString::to_string))
@@ -4976,17 +4364,7 @@ mod tests {
 
     #[test]
     fn read_tool_results_are_not_content_indexed() {
-        // A reconstructed gitcoord/hybrid read carries its rendered bytes under
-        // `toolResult`, never `content`; the event search body is extracted from
-        // `$.content` only (`event_search_document`),
-        // so a read is never indexed by search. This is the invariant that keeps
-        // the startup search refresh non-corrupting even though it reconstructs
-        // archived reads before the mcp render seam is registered: whether the
-        // read reconstructs to real bytes or a coordinate stub, its `toolResult`
-        // never reaches the index and `apply_pending` skips it identically. If
-        // read tool_results ever become searchable, the renderer-registration
-        // ordering (`init_database` / `OrchestratorBuilder::build`) becomes
-        // load-bearing and this test should change deliberately.
+        // WHY: searchable read tool_results would make renderer registration order load-bearing.
         let data = r#"{"eventType":"tool_result","toolUseId":"t1","toolName":"read","toolInput":{"paths":["file:a.txt"]},"toolResult":"=== file:a.txt ===\nALPHA\nbeta"}"#;
         let event = crate::storage::events::reconstruct_fixture::make_event(
             "read-ev",
@@ -5000,7 +4378,6 @@ mod tests {
         assert!(event_search_document(event, Some("proj".to_string()), None, None, &[]).is_none());
     }
 
-    /// Search through an execution archived out of the hot table.
     mod archived_history {
         use super::*;
         use crate::storage::history_pack::testing::{
@@ -5015,7 +4392,6 @@ mod tests {
             events: FixtureEvents,
         }
 
-        /// The fixture execution, resolved, packed and indexed, still hot.
         async fn packed(name: &str) -> Fixture {
             let db_dir = tempfile::tempdir().unwrap();
             let index_dir = tempfile::tempdir().unwrap();
@@ -5035,7 +4411,6 @@ mod tests {
             }
         }
 
-        /// The event ids each query finds, in query order.
         fn found(index: &SearchIndex) -> Vec<Vec<String>> {
             ["task", "restored", "second"]
                 .into_iter()
@@ -5075,8 +4450,6 @@ mod tests {
                 }
                 Box::pin(async move {
                     if contains_event && !is_packed {
-                        // The producer must have released its hot read before
-                        // it hands off a page, making this eviction possible.
                         archive_for_test(db).await;
                     }
                     Ok(())
@@ -5206,8 +4579,6 @@ mod tests {
 
             archive_for_test(&fixture.db).await;
             assert_eq!(hot_events(&fixture.db).await, 0);
-            // A pending upsert for the event, as the insert trigger queues one,
-            // now meets no hot row.
             fixture
                 .db
                 .execute(
@@ -5236,8 +4607,6 @@ mod tests {
                 ]
             );
 
-            // Marked but not yet drained: the hot rows are still there, and the
-            // pack alone answers for them, so nothing is indexed twice.
             fixture
                 .db
                 .execute_script("UPDATE history_tier SET evicted_at = 5")
@@ -5246,8 +4615,6 @@ mod tests {
             fixture.db.mark_history_evicted();
             fixture.index.rebuild(&fixture.db).await.unwrap();
             assert_eq!(found(&fixture.index), before);
-            // A rebuild leaves its metadata rows folded into the main file,
-            // not in a log every later open replays into memory.
             let metadata = fixture.index.metadata_db().await.unwrap();
             assert_eq!(metadata.logical_log_bytes(), 0);
             assert_eq!(
@@ -5266,9 +4633,6 @@ mod tests {
             fixture.index.rebuild(&fixture.db).await.unwrap();
             assert_eq!(found(&fixture.index), before);
 
-            // Each document carries its thread: a thread job's own, else its
-            // issue's, inherited by a sub-issue. A parent edge change re-tags
-            // the issue's and its sub-issue's documents, archived events too.
             fixture
                 .db
                 .execute_script(
@@ -5325,9 +4689,6 @@ mod tests {
             moved.sort();
             assert_eq!(under("th-b"), moved);
 
-            // The packed event's metadata row addresses its chat turn (run-1's
-            // session is the job's first), the re-tag moved the row's thread
-            // with the index document, and its body hydrates from the index.
             let plain = source_key(&SearchContentType::Event, &fixture.events.plain);
             let meta = fixture
                 .index
@@ -5374,9 +4735,6 @@ mod tests {
             assert_eq!(every.matched, ranked.matched);
             assert_eq!(every.hits.len(), every.matched, "no cap keeps every match");
 
-            // An apply writes and deletes metadata rows in step with the
-            // index: a comment, a tenet, and a thread row each round-trip
-            // through the outbox.
             struct Journal;
             #[async_trait::async_trait]
             impl ThreadRowSource for Journal {
@@ -5386,7 +4744,6 @@ mod tests {
                     table: &str,
                     pks: Option<&[String]>,
                 ) -> DbResult<Vec<ThreadRowDoc>> {
-                    // The row exists until a resync reads the whole table.
                     Ok(match (table, pks) {
                         ("journal", Some(_)) => vec![ThreadRowDoc {
                             table: "journal".to_string(),
@@ -5475,9 +4832,6 @@ mod tests {
                 .unwrap()
                 .is_empty());
 
-            // A drain that committed the index and died before its metadata
-            // write leaves the row behind; the replayed delete, authorized by
-            // project, finds the project on that row and removes it.
             let metadata = fixture.index.metadata_db().await.unwrap();
             documents::apply_changes(&metadata, vec![MetaChange::Upsert(Box::new(comment_meta))])
                 .await
@@ -5534,7 +4888,6 @@ mod tests {
         let old = dir.path().join("cairn.search");
         std::fs::create_dir(&old).unwrap();
         Index::create_in_dir(&old, search_schema(false)).unwrap();
-        // Model the companion file already initialized on a previous boot.
         let metadata = PathBuf::from(format!("{}.db", old.display()));
         std::fs::File::create(metadata).unwrap();
         let serving = SearchIndex::open_for_serving(&old).unwrap();
@@ -5664,8 +5017,6 @@ mod tests {
         );
     }
 
-    /// A returned hit's `matched` names every query word it holds, the common
-    /// ones too, while ranking's coverage counts only the distinctive ones.
     #[tokio::test]
     async fn a_hit_names_every_query_word_it_holds() {
         let dir = tempfile::tempdir().unwrap();
@@ -5704,9 +5055,6 @@ mod tests {
         );
     }
 
-    /// An index of `docs` (`(key, body)`, every document an issue of project
-    /// `p`) beside 2,000 filler documents, so a word a few documents hold is
-    /// as rare as it would be live.
     async fn ranking_fixture(docs: &[(&str, &str)]) -> (tempfile::TempDir, SearchIndex) {
         let dir = tempfile::tempdir().unwrap();
         let index = SearchIndex::open_or_create(dir.path().join("index")).unwrap();
@@ -5788,7 +5136,6 @@ mod tests {
             ranked_ids(&index, identity).first().map(String::as_str),
             Some("exact")
         );
-        // The siblings hold two more distinctive words; the exact name still leads.
         let ids = ranked_ids(&index, &format!("{identity} flaky timeout"));
         assert_eq!(ids.first().map(String::as_str), Some("exact"), "{ids:?}");
         assert_eq!(ids.len(), 4, "{ids:?}");
@@ -5806,8 +5153,6 @@ mod tests {
                 "apart",
                 "7486 tests in cairn regressed after a merge landed",
             ),
-            // The analyzer drops a token of 40 bytes or more, so a full sha is
-            // never indexed; the shorter ones written in text are.
             ("sha", "landed in d1a11965f0e2c3b4"),
         ])
         .await;
@@ -5855,8 +5200,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_number_and_its_unit_match_joined_or_apart() {
-        // Only the apart spelling is indexed, beside places repeating `ultra`:
-        // `256gb` still counts, and the place holding both words leads.
         let (_dir, index) = ranking_fixture(&[
             ("apart", "M5 Ultra with 256 GB of unified memory"),
             ("ultra-1", "ultra ultra ultra"),
@@ -5868,11 +5211,9 @@ mod tests {
         assert!(terms.terms[0].distinctive, "{terms:?}");
         assert_eq!(terms.terms[0].doc_freq, 1);
         assert_eq!(ranked_ids(&index, "256gb ultra")[0], "apart");
-        // A decimal keeps its whole quantity.
         let terms = index.query_terms("1.5gb", false).unwrap();
         assert_eq!(terms.terms[1].forms, ["1 5 gb"]);
 
-        // `256 GB` finds the joined spelling, holding both words.
         let (_dir, index) =
             ranking_fixture(&[("joined", "the 256gb machine"), ("other", "256 reasons")]).await;
         let hits = index
@@ -5936,7 +5277,6 @@ mod tests {
 
     #[test]
     fn required_matches_rises_with_query_length() {
-        // Short queries stay fully disjunctive; long ones demand more evidence.
         assert_eq!(required_matches(0), 0);
         assert_eq!(required_matches(1), 1);
         assert_eq!(required_matches(2), 1);
