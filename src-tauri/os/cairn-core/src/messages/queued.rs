@@ -846,6 +846,40 @@ async fn peek_waking_pending_count_for_job_async(
     .map_err(|error| format!("Failed to count waking queued messages: {error}"))
 }
 
+pub(crate) async fn peek_waking_operator_count_for_job_async(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<usize, String> {
+    let job_id = job_id.to_string();
+    db.read(|conn| {
+        let job_id = job_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT operator_author_provenance FROM queued_messages
+                     WHERE job_id = ?1 AND delivered_at IS NULL
+                       AND delivery IN ('queue', 'steer', 'interrupt')",
+                    params![job_id.as_str()],
+                )
+                .await?;
+            let mut count = 0;
+            while let Some(row) = rows.next().await? {
+                if row
+                    .opt_text(0)?
+                    .as_deref()
+                    .and_then(cairn_db::operator_deliveries::author_principal)
+                    .is_some()
+                {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to count operator queued messages: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

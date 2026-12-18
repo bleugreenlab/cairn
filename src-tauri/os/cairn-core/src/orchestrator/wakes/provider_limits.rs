@@ -1826,12 +1826,12 @@ async fn restore_resume_claim_inner(
         let failure = serde_json::json!({"at":now,"cause":error,"retryable":true}).to_string();
         let carried = conn.query(
             "UPDATE provider_limit_holds SET resume_json=COALESCE(resume_json,?2),
-               boundary_source=CASE WHEN ?3 AND COALESCE(json_extract(resume_json,'$.cause'),'system')<>'addressed' THEN ?4 ELSE boundary_source END,
-               created_at=CASE WHEN ?3 AND COALESCE(json_extract(resume_json,'$.cause'),'system')<>'addressed' THEN ?5 ELSE created_at END,
-               retry_not_before=CASE WHEN COALESCE(json_extract(resume_json,'$.cause'),'system')<>'addressed' THEN MAX(COALESCE(retry_not_before,0),?6) ELSE retry_not_before END,
-               launch_attempts=launch_attempts+CASE WHEN COALESCE(json_extract(resume_json,'$.cause'),'system')<>'addressed' THEN 1 ELSE 0 END,
-               launch_failures_json=CASE WHEN COALESCE(json_extract(resume_json,'$.cause'),'system')<>'addressed' THEN json_insert(launch_failures_json,'$[#]',json(?7)) ELSE launch_failures_json END,
-               updated_at=CASE WHEN COALESCE(json_extract(resume_json,'$.cause'),'system')<>'addressed' THEN ?8 ELSE updated_at END
+               boundary_source=CASE WHEN ?3 AND COALESCE(json_extract(resume_json,'$.cause'),'system') NOT IN ('addressed','operator') THEN ?4 ELSE boundary_source END,
+               created_at=CASE WHEN ?3 AND COALESCE(json_extract(resume_json,'$.cause'),'system') NOT IN ('addressed','operator') THEN ?5 ELSE created_at END,
+               retry_not_before=CASE WHEN COALESCE(json_extract(resume_json,'$.cause'),'system') NOT IN ('addressed','operator') THEN MAX(COALESCE(retry_not_before,0),?6) ELSE retry_not_before END,
+               launch_attempts=launch_attempts+CASE WHEN COALESCE(json_extract(resume_json,'$.cause'),'system') NOT IN ('addressed','operator') THEN 1 ELSE 0 END,
+               launch_failures_json=CASE WHEN COALESCE(json_extract(resume_json,'$.cause'),'system') NOT IN ('addressed','operator') THEN json_insert(launch_failures_json,'$[#]',json(?7)) ELSE launch_failures_json END,
+               updated_at=CASE WHEN COALESCE(json_extract(resume_json,'$.cause'),'system') NOT IN ('addressed','operator') THEN ?8 ELSE updated_at END
              WHERE id=?1
              RETURNING job_id, boundary_source, retry_not_before, resume_gate",
             params![

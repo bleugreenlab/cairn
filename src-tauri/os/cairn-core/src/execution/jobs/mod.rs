@@ -115,9 +115,9 @@ pub(crate) use lifecycle::{
 // `prepare_job`; the delegation edge's regression imports it to run the mode it
 // emits all the way to the commit a delegated task starts from.
 pub use lifecycle::{
-    compose_launch_inputs, continue_job_impl, continue_job_or_enqueue, on_job_complete_impl,
-    prepare_job, preview_job_digest, resume_job_from_digest, DigestPreview, ResumeContext,
-    ResumeMessage,
+    compose_launch_inputs, continue_job_impl, continue_job_or_enqueue,
+    continue_job_or_enqueue_as_operator, on_job_complete_impl, prepare_job, preview_job_digest,
+    resume_job_from_digest, DigestPreview, ResumeContext, ResumeMessage,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use lifecycle::{

@@ -578,6 +578,9 @@ pub enum Hold {
         retry_not_before: Option<i64>,
         gate: Option<ProviderLimitGate>,
     },
+    /// Its last turn stopped where resuming could replay a tool call, or its
+    /// retries ended; only the operator's Continue starts its next turn.
+    Continue,
     /// Its launch or continuation was refused because nothing can serve
     /// `subject` now. It retries at `retry_not_before` (the soonest declared
     /// reset, on `account`), or on the bounded re-check when none is declared,
@@ -726,6 +729,9 @@ impl Hold {
                 "it is held for a provider usage limit with no known reset time; it re-checks every {} minutes, and sooner when an account is added or signed in, and reads this when the limit clears or the operator resumes it",
                 crate::orchestrator::wakes::SUPPLY_RECHECK_SECS / 60
             ),
+            Hold::Continue => {
+                "its last turn stopped with a tool call that may already have run (or its retries ended); it waits for the operator's Continue, and this message stays queued until then".into()
+            }
             Hold::NoSupply {
                 subject,
                 retry_not_before,
@@ -819,6 +825,7 @@ impl Hold {
             } => format!("held: no supply until {}", Self::time(*at)),
             Hold::NoSupply { .. } => "held: no supply".into(),
             Hold::Queue => "queued".into(),
+            Hold::Continue => "held: needs continue".into(),
         }
     }
 
@@ -902,7 +909,14 @@ pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
         return Hold::no_supply(&hold);
     }
     let row = head_turn_row(db, job_id).await.ok()??;
-    Some(match row.self_suspend_reason()? {
+    let Some(reason) = row.self_suspend_reason() else {
+        return crate::execution::jobs::lifecycle::explicit_continue_gate(db, job_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|_| Hold::Continue);
+    };
+    Some(match reason {
         TurnYieldReason::Wait => {
             let waits = crate::runs::durable_suspend::parked_waits_of_turn(db, job_id, &row.id)
                 .await
@@ -1443,40 +1457,62 @@ fn pending_wake_cause(
     queued_count: usize,
 ) -> Result<crate::execution::jobs::WakeCause, String> {
     use crate::execution::jobs::WakeCause;
-    if queued_count > 0 {
-        return Ok(WakeCause::Addressed);
-    }
     let job = job_id.to_string();
-    let addressed = run_db_blocking(move || async move {
+    run_db_blocking(move || async move {
+        if crate::messages::queued::peek_waking_operator_count_for_job_async(db, &job).await? > 0 {
+            return Ok(WakeCause::Operator);
+        }
         let pending = crate::orchestrator::attention_push::list_pending_live(db, &job)
             .await
             .map_err(|e| e.to_string())?;
+        let mut cause = if queued_count > 0 {
+            WakeCause::Addressed
+        } else {
+            WakeCause::System
+        };
         for push in pending {
             if push.wake == crate::orchestrator::attention_push::Wake::Passive {
+                continue;
+            }
+            if crate::orchestrator::attention_push::operator_message_id_from_key(&push.key)
+                .is_some()
+            {
+                return Ok(WakeCause::Operator);
+            }
+            if cause == WakeCause::Addressed {
                 continue;
             }
             if let Some(id) =
                 crate::orchestrator::attention_push::direct_message_id_from_key(&push.key)
             {
-                let cause = db
+                let stored = db
                     .query_opt_text(
                         "SELECT wake_cause FROM messages WHERE id=?1",
                         (id.to_string(),),
                     )
                     .await
                     .map_err(|e| e.to_string())?;
-                if cause.as_deref() == Some("addressed") {
-                    return Ok(true);
+                if stored.as_deref() == Some("addressed") {
+                    cause = WakeCause::Addressed;
                 }
             }
         }
-        Ok(false)
-    })?;
-    Ok(if addressed {
-        WakeCause::Addressed
-    } else {
-        WakeCause::System
+        Ok(cause)
     })
+}
+
+async fn has_pending_operator_push(db: &LocalDb, job_id: &str) -> Result<bool, String> {
+    Ok(
+        crate::orchestrator::attention_push::list_pending_live(db, job_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|push| {
+                push.wake != crate::orchestrator::attention_push::Wake::Passive
+                    && crate::orchestrator::attention_push::operator_message_id_from_key(&push.key)
+                        .is_some()
+            }),
+    )
 }
 
 struct PendingFlush {
@@ -1589,14 +1625,23 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
     // never wake an idle agent. Direct messages are now `direct:` pushes, so they
     // are covered here too. This site only decides whether to resume; the render +
     // atomic stamp happen in `continue_job_impl`.
-    let waking_push = !self_suspended && {
+    // WHY: a gated head is held by the operator's gate, not by its own work, so
+    // the operator's relayed input wakes it the way a Continue would.
+    let waking_push = {
         let job_id = job_id.clone();
         run_db_blocking(move || async move {
-            Ok(
-                crate::orchestrator::attention_push::has_pending_waking_live(db, &job_id)
-                    .await
-                    .unwrap_or(false),
-            )
+            if !self_suspended {
+                return Ok(
+                    crate::orchestrator::attention_push::has_pending_waking_live(db, &job_id)
+                        .await
+                        .unwrap_or(false),
+                );
+            }
+            Ok(has_pending_operator_push(db, &job_id).await? && {
+                crate::execution::jobs::lifecycle::explicit_continue_gate(db, &job_id)
+                    .await?
+                    .is_some()
+            })
         })
         .unwrap_or(false)
     };
@@ -1638,6 +1683,19 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
 
     let cause = pending_wake_cause(db, &job_id, queued_count)
         .map_err(|error| declined(FlushDecline::Unknown(error)))?;
+    if !cause.releases_explicit_continue() {
+        let gate = {
+            let job_id = job_id.clone();
+            run_db_blocking(move || async move {
+                crate::execution::jobs::lifecycle::explicit_continue_gate(db, &job_id).await
+            })
+        };
+        match gate {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(declined(FlushDecline::AwaitsContinue)),
+            Err(error) => return Err(declined(FlushDecline::Unknown(error))),
+        }
+    }
     Ok(PendingFlush {
         cause,
         job_id,
@@ -1659,6 +1717,9 @@ enum FlushDecline {
     SelfSuspended,
     /// Nothing queued for the job is a reason to resume it.
     NothingPending,
+    /// The job waits for the operator's Continue, and nothing queued is the
+    /// operator's.
+    AwaitsContinue,
 }
 
 impl FlushDecline {
@@ -1674,6 +1735,7 @@ impl FlushDecline {
             Self::Unknown(_) => "deliverability_unknown",
             Self::SelfSuspended => "self_suspended",
             Self::NothingPending => "nothing_pending",
+            Self::AwaitsContinue => "awaits_explicit_continue",
         }
     }
 }
@@ -2356,19 +2418,42 @@ fn nudge_unobserved(
                 )))
             }
         }
-        if let Err(error) = crate::execution::jobs::continue_job_impl(
-            pending_wake_cause(
-                &db,
-                job_id,
-                crate::messages::queued::peek_waking_pending_count_for_job(&db, job_id)
-                    .unwrap_or(0),
-            )?,
-            orch,
+        let cause = pending_wake_cause(
+            &db,
             job_id,
-            None,
-            None,
-            None,
-        ) {
+            crate::messages::queued::peek_waking_pending_count_for_job(&db, job_id).unwrap_or(0),
+        )?;
+        if !cause.releases_explicit_continue() {
+            let gate = run_db_blocking({
+                let job_id = job_id.to_string();
+                let db = db.clone();
+                move || async move {
+                    crate::execution::jobs::lifecycle::explicit_continue_gate(&db, &job_id).await
+                }
+            });
+            match gate {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    let job_id = job_id.to_string();
+                    return Ok(
+                        match run_db_blocking(move || async move {
+                            Ok(describe_hold(&db, &job_id).await)
+                        }) {
+                            Ok(Some(hold)) => NudgeOutcome::Held(hold),
+                            _ => NudgeOutcome::Held(Hold::Continue),
+                        },
+                    );
+                }
+                Err(error) => {
+                    return Ok(NudgeOutcome::Declined(format!(
+                        "whether it can take a turn could not be read ({error})"
+                    )))
+                }
+            }
+        }
+        if let Err(error) =
+            crate::execution::jobs::continue_job_impl(cause, orch, job_id, None, None, None)
+        {
             return queue_held_or(
                 &db,
                 job_id,
@@ -2383,7 +2468,7 @@ fn nudge_unobserved(
             NudgeOutcome::Declined("a newer turn heads the job and delivers what is queued".into())
         }
         FlushOutcome::Declined(FlushDecline::Refused(refusal)) => NudgeOutcome::Refused(refusal),
-        FlushOutcome::Declined(FlushDecline::SelfSuspended) => {
+        FlushOutcome::Declined(FlushDecline::SelfSuspended | FlushDecline::AwaitsContinue) => {
             let job_id = job_id.to_string();
             match run_db_blocking(move || async move { Ok(describe_hold(&db, &job_id).await) }) {
                 Ok(Some(hold)) => NudgeOutcome::Held(hold),
@@ -4342,11 +4427,10 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_nudge_to_an_idle_recipient_reports_the_turn_it_started() {
-        let orch = test_orchestrator(migrated_db().await);
-        let db = orch.db.local.clone();
-        seed_thread_session_run(&db).await;
+    /// [`seed_thread_session_run`] with an open session and a completed head
+    /// turn `turn-1`, so a resume has a real head to continue from.
+    async fn seed_thread_head(db: &LocalDb) {
+        seed_thread_session_run(db).await;
         db.execute_script(
             "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
                VALUES('sess-1','job-thread','claude','open',1,1,1);
@@ -4358,6 +4442,346 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A direct another agent sent the thread, pushed under `key`.
+    async fn seed_agent_direct(db: &LocalDb, id: &str, key: &str) {
+        db.execute(
+            "INSERT INTO messages (id, channel_type, sender_name, content, created_at, urgency, wake_cause)
+             VALUES (?1, 'direct', 'cairn://p/proj/1/1/coordinator', 'rebase now', 1, 'queue', 'addressed')",
+            params![id],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_recipients (message_id, position, recipient_job_id, recipient_run_id, created_at)
+             VALUES (?1, 0, 'job-thread', 'run-1', 1)",
+            params![id],
+        )
+        .await
+        .unwrap();
+        crate::orchestrator::attention_push::push(
+            db,
+            "job-thread",
+            "cairn://p/proj/thread",
+            crate::orchestrator::attention_push::Wake::Wake,
+            crate::orchestrator::attention_push::Boundary::Event,
+            key,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn end_head_turn(db: &LocalDb, state: &str, end_reason: Option<String>) {
+        db.execute(
+            "UPDATE turns SET state = ?1, end_reason = ?2 WHERE id = 'turn-1'",
+            params![state, end_reason],
+        )
+        .await
+        .unwrap();
+    }
+
+    const AWAITS_CONTINUE: [crate::models::TurnEndReason; 5] = [
+        crate::models::TurnEndReason::ProviderRetryTerminal,
+        crate::models::TurnEndReason::ProviderDepletedToolInFlight,
+        crate::models::TurnEndReason::CodexServerLostToolOutstanding,
+        crate::models::TurnEndReason::CodexPooledInterruptUnconfirmed,
+        crate::models::TurnEndReason::CodexPooledResumeFailed,
+    ];
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_operator_input_releases_a_turn_that_awaits_continue() {
+        use crate::execution::jobs::WakeCause;
+        let db = migrated_db().await;
+        seed_thread_head(&db).await;
+        seed_agent_direct(&db, "m-agent", "direct:m-agent").await;
+
+        for reason in AWAITS_CONTINUE {
+            assert!(reason.awaits_explicit_continue(), "{reason}");
+            for run_status in ["live", "exited"] {
+                db.execute(
+                    "UPDATE runs SET status = ?1 WHERE id = 'run-1'",
+                    params![run_status],
+                )
+                .await
+                .unwrap();
+                end_head_turn(&db, "interrupted", Some(reason.to_string())).await;
+                let declined = collect_pending_for_flush(&db, "run-1")
+                    .err()
+                    .expect("an agent's direct must not resume a turn awaiting Continue");
+                assert_eq!(
+                    declined.decline,
+                    FlushDecline::AwaitsContinue,
+                    "{reason} {run_status}"
+                );
+                assert_eq!(describe_hold(&db, "job-thread").await, Some(Hold::Continue));
+            }
+        }
+        assert_eq!(
+            crate::orchestrator::attention_push::list_pending(&db, "job-thread")
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the held direct stays queued"
+        );
+        assert_eq!(Hold::Continue.qualifier(), "held: needs continue");
+
+        end_head_turn(&db, "complete", None).await;
+        let ordinary = collect_pending_for_flush(&db, "run-1")
+            .expect("an agent's direct still wakes an ordinary idle turn");
+        assert_eq!(ordinary.cause, WakeCause::Addressed);
+        assert_eq!(describe_hold(&db, "job-thread").await, None);
+
+        end_head_turn(
+            &db,
+            "failed",
+            Some(crate::models::TurnEndReason::ProviderRetryTerminal.to_string()),
+        )
+        .await;
+        let relayed = crate::orchestrator::attention_push::direct_push_key(
+            "m-relay",
+            Some(cairn_attention::push::DirectTrigger::Operator("m-op")),
+        );
+        seed_agent_direct(&db, "m-relay", &relayed).await;
+        let operator = collect_pending_for_flush(&db, "run-1")
+            .expect("the operator's relayed thread input releases the gate");
+        assert_eq!(operator.cause, WakeCause::Operator);
+
+        db.execute(
+            "DELETE FROM attention_pushes WHERE key = ?1",
+            params![relayed.as_str()],
+        )
+        .await
+        .unwrap();
+        assert!(collect_pending_for_flush(&db, "run-1").is_err());
+        crate::execution::jobs::lifecycle::enqueue_continuation_message(
+            &db,
+            "job-thread",
+            "the permission was answered but not performed",
+            Some("perm-1"),
+        )
+        .unwrap();
+        let notice = collect_pending_for_flush(&db, "run-1")
+            .err()
+            .expect("a generated queued notice must not release the gate");
+        assert_eq!(notice.decline, FlushDecline::AwaitsContinue);
+
+        crate::messages::queued::enqueue_idempotent_attributed(
+            &db,
+            "job-thread",
+            "carry on",
+            DeliveryUrgency::Queue,
+            "req-op",
+            &cairn_common::identity::PrincipalRef::Machine {
+                device_id: "desktop".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let queued = collect_pending_for_flush(&db, "run-1")
+            .expect("a queued operator message releases the gate");
+        assert_eq!(queued.cause, WakeCause::Operator);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_agent_direct_waits_for_the_operator_and_rides_the_continued_turn() {
+        use crate::execution::jobs::WakeCause;
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_thread_head(&db).await;
+        db.execute("UPDATE runs SET status = 'exited' WHERE id = 'run-1'", ())
+            .await
+            .unwrap();
+        end_head_turn(
+            &db,
+            "failed",
+            Some(crate::models::TurnEndReason::CodexServerLostToolOutstanding.to_string()),
+        )
+        .await;
+        seed_agent_direct(&db, "m-agent", "direct:m-agent").await;
+        let turns = "SELECT COUNT(*) FROM turns WHERE job_id = 'job-thread'";
+
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Queue).unwrap(),
+            NudgeOutcome::Held(Hold::Continue)
+        );
+        let refused = crate::execution::jobs::continue_job_impl(
+            WakeCause::Addressed,
+            &orch,
+            "job-thread",
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(refused.contains("explicit continuation"), "{refused}");
+        assert_eq!(count(&db, turns).await, 1);
+
+        crate::execution::jobs::lifecycle::enqueue_continuation_message(
+            &db,
+            "job-thread",
+            "the permission was answered but not performed",
+            Some("perm-1"),
+        )
+        .unwrap();
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Queue).unwrap(),
+            NudgeOutcome::Held(Hold::Continue)
+        );
+        assert_eq!(count(&db, turns).await, 1);
+
+        crate::messages::queued::enqueue_idempotent_attributed(
+            &db,
+            "job-thread",
+            "carry on",
+            DeliveryUrgency::Queue,
+            "req-op",
+            &cairn_common::identity::PrincipalRef::Machine {
+                device_id: "desktop".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Queue).unwrap(),
+            NudgeOutcome::Resumed
+        );
+        assert_eq!(count(&db, turns).await, 2);
+        assert!(
+            crate::orchestrator::attention_push::list_pending(&db, "job-thread")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the operator's turn carries the agent's direct"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_operators_inbox_reply_to_a_node_releases_its_gated_turn() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_thread_head(&db).await;
+        db.execute("UPDATE runs SET status = 'exited' WHERE id = 'run-1'", ())
+            .await
+            .unwrap();
+        end_head_turn(
+            &db,
+            "failed",
+            Some(crate::models::TurnEndReason::ProviderRetryTerminal.to_string()),
+        )
+        .await;
+        let message = crate::operator::messages::Message {
+            id: "om-1".into(),
+            project_id: "proj-1".into(),
+            sender_home: "cairn://p/proj/42/1/builder".into(),
+            sender_job_id: "job-thread".into(),
+            via: crate::operator::messages::Via::App,
+            content: "which base should I rebase onto?".into(),
+            default_text: None,
+            headline: None,
+            headline_thread_id: None,
+            headline_row_id: None,
+            created_at: 1,
+            seen_at: None,
+            seen_via: None,
+            answered_at: None,
+            answered_via: None,
+            answer_ref: None,
+            number: 1,
+        };
+        crate::operator::messages::deliver_answer(
+            &orch,
+            &message,
+            "operator",
+            "main",
+            crate::operator::messages::AnswerHeader::Reply,
+        )
+        .await
+        .unwrap();
+
+        let turns = "SELECT COUNT(*) FROM turns WHERE job_id = 'job-thread'";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while count(&db, turns).await < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the operator's reply must start the gated node's next turn"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_the_operator_launches_past_a_gated_provider_limit_hold() {
+        use crate::execution::jobs::WakeCause;
+        for gate in [
+            crate::orchestrator::wakes::RESUME_GATE_TOOL_IN_FLIGHT,
+            crate::orchestrator::wakes::RESUME_GATE_LAUNCH_FAILED,
+        ] {
+            let orch = test_orchestrator(migrated_db().await);
+            let db = orch.db.local.clone();
+            seed_thread_head(&db).await;
+            db.execute_script(
+                "UPDATE turns SET state = 'yielded', yield_reason = 'provider_limit' WHERE id = 'turn-1';",
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "INSERT INTO provider_limit_holds
+                   (id, job_id, run_id, turn_id, backend, retry_not_before, boundary_source, resume_gate, created_at, updated_at)
+                 VALUES ('hold-1', 'job-thread', 'run-1', 'turn-1', 'claude', 1, 'rate_limit_event', ?1, 1, 1)",
+                params![gate],
+            )
+            .await
+            .unwrap();
+            let turns = "SELECT COUNT(*) FROM turns WHERE job_id = 'job-thread'";
+            seed_agent_direct(&db, "m-agent", "direct:m-agent").await;
+            let held = collect_pending_for_flush(&db, "run-1")
+                .err()
+                .expect("an agent's direct must not wake a gated hold");
+            assert_eq!(held.decline, FlushDecline::SelfSuspended, "{gate}");
+
+            let refused = crate::execution::jobs::continue_job_impl(
+                WakeCause::Addressed,
+                &orch,
+                "job-thread",
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                refused.contains("explicit continuation"),
+                "{gate}: {refused}"
+            );
+            assert_eq!(count(&db, turns).await, 1, "{gate}");
+
+            let relayed = crate::orchestrator::attention_push::direct_push_key(
+                "m-relay",
+                Some(cairn_attention::push::DirectTrigger::Operator("m-op")),
+            );
+            seed_agent_direct(&db, "m-relay", &relayed).await;
+            assert_eq!(
+                nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Queue).unwrap(),
+                NudgeOutcome::Resumed,
+                "{gate}: the operator's relayed thread input releases the hold"
+            );
+            assert_eq!(count(&db, turns).await, 2, "{gate}");
+            assert!(
+                crate::orchestrator::attention_push::list_pending(&db, "job-thread")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{gate}: the operator's turn carries the agent's direct"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_nudge_to_an_idle_recipient_reports_the_turn_it_started() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_thread_head(&db).await;
         crate::messages::queued::enqueue_async(
             &db,
             "job-thread",

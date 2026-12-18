@@ -398,8 +398,20 @@ async fn a_failed_hold_write_with_a_tool_in_flight_waits_for_an_explicit_continu
     );
     assert_eq!(turns(&db).await, 1);
 
-    continue_job_impl(
+    let refused = continue_job_impl(
         cairn_core::models::WakeCause::Addressed,
+        &orch,
+        "a",
+        None,
+        None,
+        None,
+    )
+    .expect_err("another agent's message must not resume it either");
+    assert!(refused.contains("explicit continuation"), "{refused}");
+    assert_eq!(turns(&db).await, 1);
+
+    continue_job_impl(
+        cairn_core::models::WakeCause::Operator,
         &orch,
         "a",
         None,
@@ -646,10 +658,22 @@ async fn a_tool_in_flight_holds_without_a_timer() {
     assert_eq!(turns(&db).await, 1);
     assert_eq!(recorder.spawn_count(), 0);
 
+    let refused = continue_job_impl(
+        cairn_core::models::WakeCause::Addressed,
+        &orch,
+        "a",
+        None,
+        None,
+        None,
+    )
+    .expect_err("another agent's message must not release the gated hold");
+    assert!(refused.contains("explicit continuation"), "{refused}");
+    assert_eq!(turns(&db).await, 1);
+
     // One explicit continue is authoritative over the gated hold, which then has
     // no head left to own.
     continue_job_impl(
-        cairn_core::models::WakeCause::Addressed,
+        cairn_core::models::WakeCause::Operator,
         &orch,
         "a",
         None,
@@ -1021,7 +1045,7 @@ async fn operator_stop_cancels_hold_but_explicit_resume_still_runs() {
     assert_eq!(turns(&db).await, 1);
     assert_eq!(recorder.spawn_count(), 0);
     continue_job_impl(
-        cairn_core::models::WakeCause::Addressed,
+        cairn_core::models::WakeCause::Operator,
         &orch,
         "a",
         None,

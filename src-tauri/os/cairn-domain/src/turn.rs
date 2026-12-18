@@ -3,8 +3,19 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeCause {
+    Operator,
     Addressed,
     System,
+}
+
+impl WakeCause {
+    pub fn is_addressed(self) -> bool {
+        matches!(self, WakeCause::Operator | WakeCause::Addressed)
+    }
+
+    pub fn releases_explicit_continue(self) -> bool {
+        self == WakeCause::Operator
+    }
 }
 
 const _: () = {
@@ -366,6 +377,20 @@ impl std::str::FromStr for TurnStartReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_operator_releases_an_explicit_continue() {
+        for (cause, wire, addressed, releases) in [
+            (WakeCause::Operator, "\"operator\"", true, true),
+            (WakeCause::Addressed, "\"addressed\"", true, false),
+            (WakeCause::System, "\"system\"", false, false),
+        ] {
+            assert_eq!(serde_json::to_string(&cause).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<WakeCause>(wire).unwrap(), cause);
+            assert_eq!(cause.is_addressed(), addressed, "{cause:?}");
+            assert_eq!(cause.releases_explicit_continue(), releases, "{cause:?}");
+        }
+    }
 
     #[test]
     fn roundtrip_turn_state_display_parse() {

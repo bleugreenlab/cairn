@@ -94,10 +94,7 @@ pub async fn insert_direct_message_conn(
                 direct.content.as_str(),
                 direct.created_at,
                 direct.urgency.map(DeliveryUrgency::as_str),
-                match direct.cause {
-                    cairn_domain::WakeCause::Addressed => "addressed",
-                    cairn_domain::WakeCause::System => "system",
-                },
+                stored_wake_cause(direct.cause),
                 direct
                     .sender_client
                     .as_ref()
@@ -156,6 +153,15 @@ pub async fn insert_client_reply_conn(
     Ok(())
 }
 
+// WHY: `messages.wake_cause` is CHECK-constrained to addressed/system; an
+// operator direct's provenance rides its push key (`:operator_message:`).
+fn stored_wake_cause(cause: cairn_domain::WakeCause) -> &'static str {
+    match cause {
+        cairn_domain::WakeCause::Operator | cairn_domain::WakeCause::Addressed => "addressed",
+        cairn_domain::WakeCause::System => "system",
+    }
+}
+
 async fn verify_existing_direct(
     conn: &cairn_db::storage::TrackedConnection,
     direct: &NewDirect,
@@ -174,11 +180,7 @@ async fn verify_existing_direct(
                 && row.text(2)? == direct.sender_name
                 && row.text(3)? == direct.content
                 && row.opt_text(4)?.as_deref() == direct.urgency.map(DeliveryUrgency::as_str)
-                && row.text(5)?
-                    == match direct.cause {
-                        cairn_domain::WakeCause::Addressed => "addressed",
-                        cairn_domain::WakeCause::System => "system",
-                    }
+                && row.text(5)? == stored_wake_cause(direct.cause)
         }
         None => false,
     };
@@ -515,6 +517,40 @@ async fn insert_sent_direct_push_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_operator_direct_is_stored_as_addressed_and_verifies_on_replay() {
+        let db = cairn_db::storage::migrated_test_db("operator-direct.db").await;
+        let mut direct = NewDirect::system_to_one(
+            "m-op",
+            "operator",
+            "carry on",
+            DeliveryUrgency::Queue,
+            "job",
+            None,
+            Wake::Wake,
+            1,
+            cairn_domain::WakeCause::Operator,
+        );
+        direct.recipients.clear();
+        db.write(move |conn| {
+            let direct = direct.clone();
+            Box::pin(async move {
+                assert!(insert_direct_message_conn(conn, &direct, OnExisting::Fail).await?);
+                assert!(!insert_direct_message_conn(conn, &direct, OnExisting::Verify).await?);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.query_opt_text("SELECT wake_cause FROM messages WHERE id = 'm-op'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("addressed")
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn recipients_load_through_the_primary_key() {

@@ -474,7 +474,7 @@ fn deliver_held_input(orch: &Orchestrator, db: &Arc<LocalDb>, job_id: &str) {
         Ok(false) => {}
         Ok(true) => {
             if let Err(error) = crate::execution::jobs::continue_job_impl(
-                crate::execution::jobs::WakeCause::Addressed,
+                crate::execution::jobs::WakeCause::Operator,
                 orch,
                 job_id,
                 None,

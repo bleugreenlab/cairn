@@ -732,13 +732,17 @@ pub async fn deliver_answer(
     let orch = orch.clone();
     let job_id = message.sender_job_id.clone();
     let attributed = format!("[Direct message from {sender_name}] {delivered}");
+    let operator = cairn_common::identity::PrincipalRef::Machine {
+        device_id: orch.anon_device_manager.device_id().to_string(),
+    };
     tokio::task::spawn_blocking(move || {
-        crate::execution::jobs::continue_job_or_enqueue(
+        crate::execution::jobs::continue_job_or_enqueue_as_operator(
             &orch,
             &job_id,
             Some(&attributed),
             None,
             None,
+            &operator,
         )
         .map(|_| ())
     })

@@ -2607,7 +2607,7 @@ pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
         })
         .unwrap_or_else(|| (FORCED_DIGEST_RESUME_TRIGGER.to_string(), String::new()));
     continue_job_launch_locked(
-        WakeCause::Addressed,
+        WakeCause::Operator,
         orch,
         job_id,
         Some(ResumeMessage {
@@ -2649,7 +2649,7 @@ pub(crate) fn continue_job_launch_locked_for_replacement<'a>(
     launch_guard: std::sync::MutexGuard<'a, ()>,
 ) -> Result<Run, String> {
     continue_job_launch_locked(
-        WakeCause::Addressed,
+        WakeCause::Operator,
         orch,
         job_id,
         None,
@@ -2739,7 +2739,7 @@ pub fn resume_job_from_digest(
     job_id: &str,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
 ) -> Result<Run, String> {
-    force_digest_reseed(WakeCause::Addressed, orch, job_id, identity_override, None)
+    force_digest_reseed(WakeCause::Operator, orch, job_id, identity_override, None)
 }
 
 /// The automatic recovery for a resume whose native session handle the backend
@@ -2886,7 +2886,34 @@ pub fn continue_job_or_enqueue(
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
     request_id: Option<&str>,
 ) -> Result<Option<Run>, String> {
-    continue_job_or_enqueue_inner(orch, job_id, message, identity_override, request_id, || {})
+    continue_job_or_enqueue_inner(
+        orch,
+        job_id,
+        message,
+        identity_override,
+        request_id,
+        None,
+        || {},
+    )
+}
+
+pub fn continue_job_or_enqueue_as_operator(
+    orch: &Orchestrator,
+    job_id: &str,
+    message: Option<&str>,
+    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    request_id: Option<&str>,
+    operator: &cairn_common::identity::PrincipalRef,
+) -> Result<Option<Run>, String> {
+    continue_job_or_enqueue_inner(
+        orch,
+        job_id,
+        message,
+        identity_override,
+        request_id,
+        Some(operator),
+        || {},
+    )
 }
 
 pub fn enqueue_continuation_message(
@@ -2918,6 +2945,7 @@ fn continue_job_or_enqueue_inner(
     message: Option<&str>,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
     request_id: Option<&str>,
+    operator: Option<&cairn_common::identity::PrincipalRef>,
     before_resume: impl FnOnce(),
 ) -> Result<Option<Run>, String> {
     // Only a message-bearing send can be queued; a bare continue has nothing to
@@ -2935,7 +2963,25 @@ fn continue_job_or_enqueue_inner(
                     .map_err(|e| e.to_string())
             }
         })?;
-        enqueue_continuation_message(&owning_db, job_id, text, request_id)?;
+        match operator {
+            Some(actor) => {
+                let request_id = request_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| ids::mint_child(job_id));
+                crate::messages::queued::enqueue_idempotent_attributed(
+                    &owning_db,
+                    job_id,
+                    text,
+                    crate::messages::queued::Delivery::Queue,
+                    &request_id,
+                    actor,
+                    None,
+                )?;
+            }
+            None => {
+                enqueue_continuation_message(&owning_db, job_id, text, request_id)?;
+            }
+        }
         let _ = orch.services.emitter.emit(
             "db-change",
             serde_json::json!({"table": "queued_messages", "action": "update"}),
@@ -2967,7 +3013,11 @@ fn continue_job_or_enqueue_inner(
         return Ok(latest);
     }
     continue_job_impl(
-        crate::execution::jobs::WakeCause::Addressed,
+        if operator.is_some() {
+            WakeCause::Operator
+        } else {
+            WakeCause::Addressed
+        },
         orch,
         job_id,
         message.map(ResumeMessage::authored),
@@ -2989,7 +3039,15 @@ pub fn continue_job_or_enqueue_with_before_resume_for_test(
     request_id: &str,
     before_resume: impl FnOnce(),
 ) -> Result<Option<Run>, String> {
-    continue_job_or_enqueue_inner(orch, job_id, message, None, Some(request_id), before_resume)
+    continue_job_or_enqueue_inner(
+        orch,
+        job_id,
+        message,
+        None,
+        Some(request_id),
+        None,
+        before_resume,
+    )
 }
 
 // ============================================================================
@@ -3198,7 +3256,7 @@ pub(crate) fn resume_held_continuation(
         ContinuationIntent::Normal
     };
     continue_job_impl_with_intent(
-        if cause == WakeCause::Addressed {
+        if cause.is_addressed() {
             cause
         } else {
             held.cause
@@ -3631,6 +3689,71 @@ struct ResumeTrace<'a> {
     started: std::time::Instant,
 }
 
+pub(crate) async fn explicit_continue_gate(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Option<&'static str>, String> {
+    let ended = db
+        .query_opt(
+            "SELECT t.end_reason, r.exit_reason
+             FROM jobs j JOIN turns t ON t.id = j.current_turn_id
+             LEFT JOIN runs r ON r.id = t.run_id WHERE j.id = ?1",
+            (job_id.to_owned(),),
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .and_then(|(turn_reason, run_reason)| {
+            let held = turn_reason
+                .as_deref()
+                .and_then(|reason| reason.parse::<crate::models::TurnEndReason>().ok())
+                .filter(crate::models::TurnEndReason::awaits_explicit_continue);
+            match held {
+                Some(crate::models::TurnEndReason::ProviderRetryTerminal) => {
+                    Some("Codex retries ended")
+                }
+                Some(crate::models::TurnEndReason::ProviderDepletedToolInFlight) => Some(
+                    "a tool call may already have run when the provider limit cut the turn",
+                ),
+                Some(_) => Some("its Codex session was interrupted and waits for Continue"),
+                None => match run_reason.as_deref() {
+                    Some(reason)
+                        if crate::orchestrator::lifecycle::is_codex_retry_terminal_reason(
+                            reason,
+                        ) =>
+                    {
+                        Some("Codex retries ended")
+                    }
+                    Some(
+                        crate::orchestrator::lifecycle::CODEX_POOLED_RESUME_FAILED_EXIT_REASON
+                        | crate::orchestrator::lifecycle::CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON,
+                    ) => Some("its Codex session was interrupted and waits for Continue"),
+                    _ => None,
+                },
+            }
+        });
+    if ended.is_some() {
+        return Ok(ended);
+    }
+    let gated_hold = db
+        .query_opt_i64(
+            format!(
+                "SELECT 1 FROM jobs j
+                 JOIN provider_limit_holds supply_hold ON supply_hold.job_id = j.id
+                 WHERE j.id = ?1 AND supply_hold.resume_gate IS NOT NULL
+                   AND ((supply_hold.state = 'active' AND supply_hold.kind = 'yield'
+                         AND supply_hold.turn_id = j.current_turn_id)
+                        OR ({}))
+                 LIMIT 1",
+                cairn_db::supply_hold_owns_job_sql!()
+            ),
+            (job_id.to_owned(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(gated_hold.map(|_| "its provider-limit hold waits for the operator's Continue"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn continue_job_launch_locked(
     cause: WakeCause,
@@ -3649,11 +3772,27 @@ fn continue_job_launch_locked(
     if crate::messages::replacement::launch_fenced(job_id) {
         return Err(REPLACEMENT_FENCE_REFUSAL.to_string());
     }
+    let owning_db_for_intent = run_db({
+        let dbs = orch.db.clone();
+        let job_id = job_id.to_string();
+        async move {
+            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    })?;
+    if !cause.releases_explicit_continue() {
+        if let Some(why) = run_db_borrowed(explicit_continue_gate(&owning_db_for_intent, job_id))? {
+            return Err(format!(
+                "{why}; this job requires an explicit continuation."
+            ));
+        }
+    }
     // An addressed continuation supersedes the hold, not the input it was
     // carrying. Queued pushes stay in their queues; only inline held input is
     // combined here, under this job's launch mutex. A release racing it blocks
     // on that mutex and then finds the head turn moved, so it stands down.
-    let addressed_hold = if cause == WakeCause::Addressed {
+    let addressed_hold = if cause.is_addressed() {
         run_db_borrowed(async {
             let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
                 .await
@@ -3712,65 +3851,6 @@ fn continue_job_launch_locked(
     // A replacement that never installed may have rewound the provider
     // conversation. The old history is still active, so the next ordinary
     // launch rebuilds its context from it rather than resuming that state.
-    let owning_db_for_intent = run_db({
-        let dbs = orch.db.clone();
-        let job_id = job_id.to_string();
-        async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
-                .await
-                .map_err(|e| e.to_string())
-        }
-    })?;
-    if cause == WakeCause::System {
-        let retry_terminal = run_db_borrowed(async {
-            owning_db_for_intent
-                .query_opt(
-                    "SELECT t.end_reason, r.exit_reason
-                     FROM jobs j JOIN turns t ON t.id = j.current_turn_id
-                     LEFT JOIN runs r ON r.id = t.run_id WHERE j.id = ?1",
-                    (job_id.to_owned(),),
-                    |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
-                )
-                .await
-                .map_err(|error| error.to_string())
-        })?
-        .and_then(|(turn_reason, run_reason)| {
-            let held = turn_reason
-                .as_deref()
-                .and_then(|reason| reason.parse::<crate::models::TurnEndReason>().ok())
-                .filter(crate::models::TurnEndReason::awaits_explicit_continue);
-            match held {
-                Some(crate::models::TurnEndReason::ProviderRetryTerminal) => {
-                    Some("Codex retries ended")
-                }
-                Some(crate::models::TurnEndReason::ProviderDepletedToolInFlight) => Some(
-                    "a tool call may already have run when the provider limit cut the turn",
-                ),
-                Some(_) => Some("its Codex session was interrupted and waits for Continue"),
-                None => match run_reason.as_deref() {
-                    Some(reason)
-                        if crate::orchestrator::lifecycle::is_codex_retry_terminal_reason(
-                            reason,
-                        ) =>
-                    {
-                        Some("Codex retries ended")
-                    }
-                    // A pooled session that could not be resumed, or whose
-                    // interrupt went unconfirmed, ended its run so.
-                    Some(
-                        crate::orchestrator::lifecycle::CODEX_POOLED_RESUME_FAILED_EXIT_REASON
-                        | crate::orchestrator::lifecycle::CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON,
-                    ) => Some("its Codex session was interrupted and waits for Continue"),
-                    _ => None,
-                },
-            }
-        });
-        if let Some(why) = retry_terminal {
-            return Err(format!(
-                "{why}; this job requires an explicit continuation."
-            ));
-        }
-    }
     let unsafe_reseed = matches!(continuation_intent, ContinuationIntent::Normal)
         && super::replacement::provider_continuation_unsafe(&owning_db_for_intent, job_id)?;
     let continuation_intent = if unsafe_reseed {
