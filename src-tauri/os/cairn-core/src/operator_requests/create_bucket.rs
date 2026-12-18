@@ -1,21 +1,3 @@
-//! `create_bucket`: a thread asks the operator for a durable bucket it will
-//! own, and the bucket exists only once the operator accepts (tenet 1551).
-//!
-//! Filing freezes the whole act (project, owning thread by id, name, quota,
-//! retention, sensitivity, lineage, and the requester's principal and
-//! appearance) into the request's canonical target, so the card shows and
-//! acceptance creates exactly one thing. Nothing about the bucket exists
-//! before acceptance. Filing never waits; the verdict wakes the requester.
-//!
-//! Only the thread that will own the bucket asks for it: its own session or
-//! a task it spawned, the same acting-thread rule that lets a thread ask for
-//! its child threads. An issue run never acts for its parent thread.
-//!
-//! Acceptance inserts the `buckets` row and the attempt's settled report in
-//! one transaction on the database that holds both, so an attempt still
-//! acting after a restart proves no bucket was created, and recovery performs
-//! the same insert under the same claim with the same id.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -34,16 +16,12 @@ pub(crate) const ACTOR: &str = "buckets.create";
 const KIND: &str = "create_bucket";
 const RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The one sentence a filing replies with.
 pub fn filed_reply(request_uri: &str) -> String {
     format!(
         "The bucket does not exist yet; request {request_uri} is with the operator, and the verdict will wake you."
     )
 }
 
-/// What a thread asks for, before it is validated and frozen. The owning
-/// thread is never part of the ask: it is the thread the calling run acts
-/// for.
 #[derive(Debug, Clone)]
 pub struct BucketAsk {
     pub name: String,
@@ -70,10 +48,6 @@ fn taken(act: &CreateBucketAct) -> String {
     )
 }
 
-/// Ask the operator for a bucket owned by the thread the calling run acts
-/// for. Refuses a caller that acts for no thread, an invalid name, quota or
-/// retention, and a name a live bucket of that thread already holds; files
-/// the frozen act otherwise, without waiting.
 pub async fn request_create(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -87,7 +61,6 @@ pub async fn request_create(
         ));
     };
     let name = BucketName::parse(&ask.name)?;
-    // The origin of a thread's own run is that thread's canonical address.
     let (project, home) = cairn_uri::parse_uri(&origin.uri)
         .as_ref()
         .and_then(cairn_uri::thread_root)
@@ -123,11 +96,6 @@ pub async fn request_create(
     file(orch, origin, act).await
 }
 
-/// The appearance frozen with an act carries the moment it was observed, so
-/// asking again for the same bucket freezes an act that differs only in it.
-/// When a live request already holds this address with an act equal in every
-/// other field, the ask takes that request's appearance, so the store's own
-/// same-caller check returns the standing request instead of refusing it.
 async fn same_as_held(
     orch: &Orchestrator,
     mut act: CreateBucketAct,
@@ -165,10 +133,6 @@ async fn same_as_held(
     Ok(act)
 }
 
-/// Whether the act can be performed now exactly as frozen: the project still
-/// has its key, the owning thread exists in it and is open, and no live
-/// bucket of that thread has the name. The thread is matched by id, so a
-/// renamed thread still owns what it asked for.
 async fn available(orch: &Orchestrator, act: &CreateBucketAct) -> Result<(), String> {
     let db = orch.db.for_project(&act.project_key).await;
     let (project_id, _) = super::create_thread::project_by_key(&db, &act.project_key)
@@ -215,7 +179,6 @@ async fn available(orch: &Orchestrator, act: &CreateBucketAct) -> Result<(), Str
     Ok(())
 }
 
-/// File the request for a frozen act, attributed to the run that asked.
 async fn file(
     orch: &Orchestrator,
     origin: super::Origin,
@@ -282,9 +245,6 @@ fn accepted_act(acceptance: &RequestAcceptance) -> Result<CreateBucketAct, Strin
     Ok(act)
 }
 
-/// Why a bucket was not created: the act can no longer be performed as
-/// frozen (settled, visibly), or something that may pass on a retry (left
-/// acting for recovery).
 enum NotCreated {
     Unavailable(String),
     Retry(String),
@@ -294,7 +254,6 @@ pub(crate) struct CreateBucketConsumer {
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Register the consumer; the orchestrator does this as it is built.
 pub(crate) fn register(orch: &Orchestrator) -> Result<(), String> {
     orch.operator_requests
         .register(Arc::new(CreateBucketConsumer {
@@ -302,9 +261,6 @@ pub(crate) fn register(orch: &Orchestrator) -> Result<(), String> {
         }))
 }
 
-/// The recovery sweep, started with the other background workers: its first
-/// pass runs at once, so a creation a previous process claimed and did not
-/// finish completes at startup.
 pub(crate) fn spawn_recovery(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let mut interval = tokio::time::interval(RECOVERY_INTERVAL);
@@ -318,9 +274,6 @@ pub(crate) fn spawn_recovery(orch: Orchestrator) {
     });
 }
 
-/// Finish every claimed creation a previous process left acting, under the
-/// same exclusion dispatch holds. The insert and its report commit together,
-/// so an acting attempt created no bucket.
 pub(crate) async fn recover(orch: &Orchestrator) -> Result<(), String> {
     let adapter = orch.operator_requests.consumer(KIND)?;
     let _gate = adapter.exclusion().await;
@@ -353,7 +306,6 @@ pub(crate) async fn recover(orch: &Orchestrator) -> Result<(), String> {
     first_error.map_or(Ok(()), Err)
 }
 
-/// Create the bucket, or settle why it cannot be created.
 async fn settle(
     orch: &Orchestrator,
     context: &AcceptedRequestContext,
@@ -403,7 +355,6 @@ async fn create(
     let retention = encode(serde_json::to_string(&act.retention))?;
     let claim = context.claim_id().to_string();
     let now = super::now();
-    // Bucket timestamps are milliseconds, the unit retention is measured in.
     let created_at = chrono::Utc::now().timestamp_millis();
     let db = orch.db.for_project(&act.project_key).await;
     let created = db
@@ -418,8 +369,6 @@ async fn create(
                 (principal.clone(), appearance.clone(), retention.clone());
             Box::pin(async move {
                 fence_conn(conn, &act).await?;
-                // The attempt's own id, so a creation recovery finishes is
-                // the same bucket the first dispatch would have made.
                 let id = acceptance.attempt_id.clone();
                 conn.execute(
                     "INSERT INTO buckets
@@ -480,10 +429,6 @@ async fn create(
     }
 }
 
-/// The approved coordinates, checked inside the creation's own transaction
-/// so nothing between the last validation and the commit can move them: the
-/// project still has the key the card showed, the owning thread is open in
-/// it, and the name is still free among its live buckets.
 async fn fence_conn(
     conn: &cairn_db::storage::TrackedConnection,
     act: &CreateBucketAct,
@@ -547,8 +492,6 @@ impl RequestConsumer for CreateBucketConsumer {
         Ok(())
     }
 
-    /// The card is the frozen act; whether it can be performed now is the
-    /// availability, so a taken name or a closed thread disables Accept.
     async fn facts(
         &self,
         orch: &Orchestrator,
@@ -595,8 +538,6 @@ impl RequestConsumer for CreateBucketConsumer {
         Err("create_bucket names no executor".into())
     }
 
-    /// Only the pre-creation refusal reports through the generic path; a
-    /// creation's success is reported inside its own transaction.
     async fn verify_report(
         &self,
         _: &Orchestrator,
@@ -617,8 +558,6 @@ impl RequestConsumer for CreateBucketConsumer {
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
-        // A retryable failure leaves the attempt acting for recovery rather
-        // than recording an inconclusive outcome no later creation upgrades.
         let act = accepted_act(context.acceptance())?;
         if let Err(error) = settle(orch, context, &act, Ok(())).await {
             tracing::warn!(attempt = %context.acceptance().attempt_id, %error, "create_bucket left for recovery");
@@ -654,7 +593,6 @@ mod tests {
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','W',1,1)",
             "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('project','workspace','P','project','/tmp/buckets',1,1)",
             "INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES('thread','project','devops',1,1)",
-            // An issue hanging from the thread: its run acts for no thread.
             "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at) VALUES('issue','project',1,'Ask','active','thread',1,1)",
             "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('execution','recipe','issue','project','running',1,1)",
             "INSERT INTO jobs(id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES('job','execution','issue','project','Builder','running',1,1,'builder')",
@@ -704,7 +642,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Accept `id` as the operator and deliver what that leaves.
     async fn accept_and_create(orch: &Orchestrator, id: &str) {
         accept(orch, &stored(orch, id).await).await.unwrap();
         drain(orch).await;
@@ -775,7 +712,6 @@ mod tests {
             "{outcome}"
         );
 
-        // The bucket belongs to the thread by id, never by its name.
         orch.db
             .local
             .execute("UPDATE threads SET name = 'ops' WHERE id = 'thread'", ())
@@ -840,7 +776,6 @@ mod tests {
         let first = request_create(&orch, &callback("thread-run"), ask("crawl", 1 << 30))
             .await
             .unwrap();
-        // The retry freezes a later appearance; it still finds the same request.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let again = request_create(&orch, &callback("thread-run"), ask("crawl", 1 << 30))
             .await
@@ -895,7 +830,6 @@ mod tests {
                     .contains("unique"),
             "{duplicate}"
         );
-        // A deleted bucket frees its name.
         orch.db
             .local
             .execute(
@@ -907,8 +841,6 @@ mod tests {
         orch.db.local.execute(raw("raw"), ()).await.unwrap();
     }
 
-    /// The name is taken between acceptance and creation: the fence inside
-    /// the transaction refuses it and the request settles with the reason.
     #[tokio::test]
     async fn a_name_taken_after_acceptance_settles_without_a_second_bucket() {
         let orch = fixture().await;

@@ -1,10 +1,3 @@
-//! Install-local operator requests: durable intent, not standing permission.
-//!
-//! The transport proves the operator; this service freezes the displayed act;
-//! storage commits that acceptance and its authority journal together. Runner
-//! components alone hold checked attempt references. Production adapters are
-//! intentionally absent until their physical enforcement is implemented.
-
 pub(crate) mod carry;
 pub(crate) mod chain;
 pub mod create_bucket;
@@ -60,16 +53,10 @@ fn scrub_document(mut value: Value) -> Value {
     value
 }
 
-/// A request as served: its kind's availability, and for an open request the
-/// unavailability its latest facts version records. A request whose cohort
-/// revision moved past its facts (a join or a withdrawal) is republished here,
-/// so filing and withdrawal publish synchronously.
 async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> OperatorRequest {
     let available = consumer(orch, request.kind).await;
     request.unavailable_reason = match available {
         Err(error) => Some(error),
-        // An acceptance a restart interrupted waits for its machine to come
-        // back before it is carried; the read says so.
         Ok(adapter) if matches!(request.state, RequestState::Accepted | RequestState::Acting) => {
             request.progress = adapter.progress(orch).map(scrub_text);
             carry::waiting(orch, &request).await
@@ -110,8 +97,6 @@ async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> Operator
     request
 }
 
-/// The requests `filter` matches, at most `limit` of them; `None` lists every
-/// matching request.
 pub async fn list(
     orch: &Orchestrator,
     filter: RequestFilter,
@@ -133,7 +118,6 @@ pub async fn list(
     Ok(out)
 }
 
-/// The thread or issue that asked: the first requester still asking, else the first.
 fn asking_origin(request: &OperatorRequest) -> Option<&str> {
     request
         .requesters
@@ -143,10 +127,6 @@ fn asking_origin(request: &OperatorRequest) -> Option<&str> {
         .map(|asker| asker.origin_uri.as_str())
 }
 
-/// Give each request the line a thread in its asker's project wrote about it,
-/// its origin, or the origin's issue (`threads::headlines::about`, the rule
-/// notification entries use). Each project's headlines are read once per
-/// call; an unreadable project costs the line, never the request.
 async fn attach_headlines(orch: &Orchestrator, requests: &mut [OperatorRequest]) {
     use std::collections::HashMap;
     let mut indexes: HashMap<String, Option<HeadlineIndex>> = HashMap::new();
@@ -168,13 +148,11 @@ async fn attach_headlines(orch: &Orchestrator, requests: &mut [OperatorRequest])
     }
 }
 
-/// A project's canonical key and its live headlines by `ref`.
 type HeadlineIndex = (
     String,
     std::collections::HashMap<String, headlines::HeadlineAbout>,
 );
 
-/// One project's live headlines by `ref`, read from the database that owns it.
 async fn headline_index(orch: &Orchestrator, key: &str) -> Option<HeadlineIndex> {
     for db in orch.db.all_dbs().await {
         let found = db
@@ -265,10 +243,6 @@ pub async fn get(orch: &Orchestrator, id: &str) -> Result<Option<OperatorRequest
     }
 }
 
-/// Refresh asks the registered runner provider for new evidence, published
-/// under the same rule as every other recomputation ([`publish`]). It accepts
-/// no facts document from the caller. Nothing requires it: facts republish on
-/// the events that change them ([`republish`]).
 pub async fn refresh(orch: &Orchestrator, id: &str) -> Result<Option<OperatorRequest>, String> {
     if let Some(request) = lookup(orch, id).await? {
         if request.state == RequestState::Open {
@@ -294,22 +268,13 @@ async fn consumer(
     Ok(adapter)
 }
 
-/// Who files a request, resolved from a live run and its structural owners.
 pub(crate) struct Origin {
-    /// The filing issue, or the thread for a thread's own session: what
-    /// attribution, coalescing and withdrawal key on.
     pub(crate) uri: String,
-    /// The filing run's own home (node, task or thread), where its outcome
-    /// wakes it.
     pub(crate) home: String,
-    /// The owning thread, or the issue when it has none: told passively, and
-    /// woken when the filer is gone.
     pub(crate) owner: String,
     acting_thread_id: Option<String>,
     pub(crate) run_id: String,
     pub(crate) principal: PrincipalRef,
-    /// The operator's appearance, for an operator's filing; a run's own
-    /// credentials attribute it otherwise.
     appearance: Option<AppearanceSnapshot>,
 }
 
@@ -358,9 +323,6 @@ fn settings_filing_origin(operator: &OperatorOrigin) -> Origin {
     }
 }
 
-/// An operator's filing on an issue: the issue is its origin and the only
-/// place its outcome is read, the issue's thread (or the issue) its owner,
-/// both from stored lineage, and no run.
 async fn operator_filing_origin(
     orch: &Orchestrator,
     operator: &OperatorOrigin,
@@ -395,9 +357,6 @@ async fn operator_filing_origin(
     })
 }
 
-/// Attribution is always resolved from a live run and its structural owners.
-/// The outcome belongs to the run that asked; the owning thread is told, and a
-/// parentless issue stands in as the owner instead of disappearing.
 async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin, String> {
     if request.row_write_origin().is_some() {
         return Err("Operator requests must be filed by an authenticated issue or thread run, not a page or service".into());
@@ -482,17 +441,11 @@ fn commit_id(commit: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-/// The most commits one rebuild filing may require.
 const MAX_REQUIRED_COMMITS: usize = 100;
 
 const RESOLVED_COMMIT: &str =
     "a rebuild stores each required commit as the full id its revision named on main when filed";
 
-/// A rebuild's required commits as the full ids they name now, each reachable
-/// on `main`, with one adjustment for every entry not written as that full
-/// id. Each entry goes through the consumer's resolver, so a prefix, a branch
-/// or a node URI means what `vcs/*` would read it as, and is frozen at filing:
-/// a later commit sharing a prefix cannot change what was required.
 async fn resolve_required_commits(
     orch: &Orchestrator,
     adapter: &dyn RequestConsumer,
@@ -591,9 +544,6 @@ async fn identical_open_filing(
                     && contribution.waiting.as_slice() == waiting
                     && contribution.normalized_target.get("filing") == Some(filing)
                 {
-                    // This read is the linearization point of an unchanged
-                    // redelivery. A concurrent acceptance cannot gain any new
-                    // obligation from it, and no later write reopens the act.
                     return Ok(Some((contribution.request_id, contribution.id)));
                 }
             }
@@ -605,8 +555,6 @@ async fn identical_open_filing(
     }
 }
 
-/// The text target of a kind whose target is one address or version. Only a
-/// kind that declares a structured target accepts an object.
 fn text_target(kind: RequestKind, target: Option<Value>) -> Result<Option<String>, String> {
     match target {
         None | Some(Value::Null) => Ok(None),
@@ -618,7 +566,6 @@ fn text_target(kind: RequestKind, target: Option<Value>) -> Result<Option<String
     }
 }
 
-/// Files (or joins) a request for the calling run, whose outcome wakes it.
 pub async fn file(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -627,9 +574,6 @@ pub async fn file(
     file_for(orch, request, input, false).await
 }
 
-/// [`file`], where `answered_by_call` says the filing call holds for the
-/// outcome, which then reaches the filer as that call's result instead of a
-/// wake.
 pub(crate) async fn file_for(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -657,9 +601,6 @@ pub async fn file_from_storage_settings(
     .await
 }
 
-/// Files a request whose frozen target Cairn built itself, never the filer:
-/// an `upstream_contribution` `adopt`, filed on behalf of the run naming the
-/// PR in an execution, or of the operator starting the round.
 pub(crate) async fn file_frozen(
     orch: &Orchestrator,
     filer: Filer<'_>,
@@ -763,10 +704,6 @@ async fn file_inner(
         );
     }
     let mut waiting = waiting_uris(input.waiting)?;
-    // A run request is the filer's own blocker, so with no waiting work named
-    // its own issue or thread is the one waiting: the bell and the issue's
-    // attention point at the requester. An operator's filing blocks no run:
-    // its round is held on the request itself.
     if waiting.is_empty()
         && request.is_some()
         && matches!(
@@ -778,8 +715,6 @@ async fn file_inner(
     {
         waiting.push(origin_uri.clone());
     }
-    // A slot is checked against live configuration before anything is filed,
-    // and a filled slot this filing describes exactly answers it at once.
     let slot = match input.kind {
         RequestKind::SecretSlot => {
             let slot = secret_slot::freeze(orch, input.target.as_ref()).await?;
@@ -802,8 +737,6 @@ async fn file_inner(
         }
         _ => None,
     };
-    // A structured target is frozen into its canonical stored form before
-    // anything reads it, so facts, filing identity and storage name one act.
     let target_text = match input.kind {
         RequestKind::FencedCommand => Some(fenced_command::encode_act(
             &fenced_command::freeze(orch, run_request()?, input.target.as_ref()).await?,
@@ -825,8 +758,6 @@ async fn file_inner(
     let install = orch.anon_device_manager.device_id();
     let mut requirements = input.requirements;
     let mut adjustments = Vec::new();
-    // Resolved before the filing identity is taken, so a prefix and the full
-    // id it names are one filing.
     if input.kind == RequestKind::Rebuild && !requirements.commits.is_empty() {
         let main = required_text(&facts.main_commit, "main commit")?;
         let (commits, adjusted) =
@@ -872,8 +803,6 @@ async fn file_inner(
                     "rebuild has no target; use requirements.commits for verification".into(),
                 );
             }
-            // A bare rebuild requires main as it is now; named commits were
-            // resolved and checked against main above.
             if requirements.commits.is_empty() {
                 requirements
                     .commits
@@ -978,8 +907,6 @@ async fn file_inner(
             unreachable!("refused at the top of file_inner")
         }
     };
-    // Filing identity describes what was asked, not the moving source state
-    // that resolved its fixed minimum. A redelivery must preserve that minimum.
     normalized["filing"] = filing;
     let contribution = RequestContribution {
         id: String::new(),
@@ -1040,8 +967,6 @@ async fn file_inner(
             .await
             .map_err(|error| error.to_string())?;
     drop(filing_guard);
-    // A concurrent join invalidates this refresh rather than letting older
-    // actor facts describe the newer card.
     filed.request = require_request(orch, &filed.request.id).await?;
     filed.adjustments = adjustments;
     Ok(filed)
@@ -1136,8 +1061,6 @@ async fn withdraw_as(
             .or_default()
             .push(c.id.clone());
     }
-    // Prefer direct ownership without reading unrelated lineage. The selected
-    // origin and exact contribution set are pinned across the carry gate.
     let direct = active.contains_key(&actor.uri)
         && input
             .origin
@@ -1145,8 +1068,6 @@ async fn withdraw_as(
             .is_none_or(|selected| selected == &actor.uri);
     let mut parent = None;
     let mut withdrawer_uri = actor.uri.clone();
-    // The one accepted act a parent may withdraw: a raw run request that
-    // outlived its filing issue's merge or done and was never sent.
     let mut retained = None;
     let mut routed_parent = None;
     let selected = if direct {
@@ -1201,8 +1122,6 @@ async fn withdraw_as(
             Some((project, number))
         } else {
             routed_parent = Some((db.clone(), project.clone(), number, thread_id.clone()));
-            // Requests are install-local. Re-read the authoritative routed
-            // edge immediately before mutation; it cannot share our commit.
             match issue_parent(&db, &project, number).await? {
                 Some((current, uri)) if thread_id == current => withdrawer_uri = uri,
                 Some((_, uri)) => {
@@ -1232,10 +1151,7 @@ async fn withdraw_as(
     let mut retained_withdrawn = None;
     let mut _issue_guard = None;
     let _gate = if let Some(attempt_id) = retained {
-        // Carry's lock order: the carry gate, then the filing issue's
-        // resolution guard. Under both, the committed edge is applied and a
-        // routed parent re-read, so a close or a parent change while waiting
-        // cannot let stale authority withdraw.
+        // WHY: Take the carry gate before the issue resolution guard, matching carry's lock order.
         let guard = gate.lock().await;
         let issue = resolution::filing_issue(orch, current.kind, current.target.as_deref())
             .await
@@ -1267,8 +1183,6 @@ async fn withdraw_as(
             .into_iter()
             .find(|attempt| attempt.id == attempt_id)
             .ok_or("the request no longer holds that attempt; nothing was withdrawn")?;
-        // The store compares this attempt and its grant marker again in the
-        // withdrawing transaction: the first of grant and withdrawal wins.
         interrupted = Some(store::InterruptedWithdrawal {
             attempt,
             reason: scrub_text(format!(
@@ -1317,8 +1231,6 @@ async fn withdraw_as(
     .await
     .map_err(|error| error.to_string())?;
     if let Some(attempt_id) = retained_withdrawn {
-        // Its queue entry would otherwise wait for a machine only to be
-        // refused at the grant.
         orch.fleet
             .cancel_request(&format!("fenced_command:{attempt_id}"));
     } else if let Some(attempt_id) = interrupted_id {
@@ -1331,8 +1243,6 @@ async fn withdraw_as(
     })
 }
 
-/// Roll back a filing of this caller's own origin. Automatic cleanup does not
-/// select a delegated issue even if the caller could withdraw it explicitly.
 pub(crate) async fn withdraw(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -1347,9 +1257,6 @@ pub(crate) async fn withdraw(
     Ok(withdraw_as(orch, actor, id, input).await?.request)
 }
 
-/// Roll back an operator's filing whose round did not start: exactly the one
-/// contribution it made, withdrawn by its issue. A runless contribution has
-/// no run to tell, so nothing is queued for it.
 pub(crate) async fn withdraw_operator_filing(
     orch: &Orchestrator,
     _operator: &OperatorOrigin,
@@ -1377,24 +1284,12 @@ pub(crate) async fn withdraw_operator_filing(
     Ok(withdrawn)
 }
 
-/// The facts standing now for an open request, and the facts version a card
-/// should show for them.
 pub(crate) struct Recomputed {
-    /// The facts computed now, or the last available document when they
-    /// cannot be computed.
     pub(crate) facts: ActorFacts,
-    /// Why the request cannot be accepted now, when it cannot.
     pub(crate) unavailable: Option<String>,
-    /// The latest stored version after publishing.
     pub(crate) latest: RequestFacts,
 }
 
-/// Recompute a request's facts and publish a version only when something the
-/// card prints or the operator authorises differs from the latest version
-/// (`materiality::needs_republish`), or the cohort revision or schema moved.
-/// An immaterial change writes nothing, so a card whose version is behind the
-/// machine is normal. Facts that cannot be computed publish an unavailable
-/// version that keeps the last available document and says why.
 pub(crate) async fn publish(
     orch: &Orchestrator,
     request: &OperatorRequest,
@@ -1463,7 +1358,6 @@ pub(crate) async fn publish(
     })
 }
 
-/// Only runner code with a registered facts provider can publish actor facts.
 pub(crate) async fn refresh_facts(orch: &Orchestrator, id: &str) -> Result<(), String> {
     let request = store::get_request(&orch.db.local, id)
         .await
@@ -1473,9 +1367,6 @@ pub(crate) async fn refresh_facts(orch: &Orchestrator, id: &str) -> Result<(), S
     publish(orch, &request, adapter.as_ref()).await.map(|_| ())
 }
 
-/// Whether an acceptance's appearance carries the assurance its kind requires.
-/// `now_ms` is the acceptance moment; a recheck at claim passes `None`, since
-/// freshness belonged to the acceptance and the appearance is immutable.
 fn meets_policy(
     kind: RequestKind,
     appearance: &AppearanceSnapshot,
@@ -1503,12 +1394,6 @@ fn meets_policy(
     Ok(())
 }
 
-/// This is defense in depth, not a credential verifier. Only the invoke
-/// boundary can establish operator proof; a snapshot is immutable attribution,
-/// never a bearer granting authority.
-/// The principal and appearance an operator act is attributed to agree and
-/// were proven over an operator transport. Shared by every operator act that
-/// records its attribution.
 pub(crate) fn validate_operator(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
@@ -1525,15 +1410,11 @@ pub(crate) fn validate_operator(
     Ok(())
 }
 
-/// How many times an acceptance that lost its write to a concurrent republish
-/// recomputes before answering `changed`.
 const ACCEPT_RETRIES: usize = 2;
 
 pub(crate) const FACTS_REPLACED: &str =
     "This card's facts were replaced while it was open; review what it shows now";
 
-/// Record an acceptance answer the operator saw, for the two-week measure of
-/// how often a press does not simply accept.
 pub(crate) fn record_accept_answer(
     orch: &Orchestrator,
     kind: crate::fleet::runner_events::RunnerEventKind,
@@ -1551,7 +1432,6 @@ pub(crate) fn record_accept_answer(
     );
 }
 
-/// A refusal, recorded and returned as the error to show.
 pub(crate) fn refused(orch: &Orchestrator, request: &OperatorRequest, why: String) -> String {
     let why = scrub_text(why);
     record_accept_answer(
@@ -1564,8 +1444,6 @@ pub(crate) fn refused(orch: &Orchestrator, request: &OperatorRequest, why: Strin
     why
 }
 
-/// The `changed` answer: nothing was accepted, and the request carries the
-/// facts standing now.
 pub(crate) async fn changed(
     orch: &Orchestrator,
     request: &OperatorRequest,
@@ -1586,9 +1464,6 @@ pub(crate) async fn changed(
     })
 }
 
-/// Name, in a `Requesters` change, the cohort the server is binding: each
-/// active contribution's origin and id beside the revision, so a rebind
-/// record says who was asking at the press and not only that the cohort moved.
 pub(crate) fn name_requesters(
     changes: &mut [cairn_common::requests::materiality::FactChange],
     request: &OperatorRequest,
@@ -1609,8 +1484,6 @@ pub(crate) fn name_requesters(
     }
 }
 
-/// The commits the active requesters require that `facts`' candidate lacks.
-/// A containment that cannot be decided counts as lacking.
 async fn uncovered_commits(
     orch: &Orchestrator,
     request: &OperatorRequest,
@@ -1649,12 +1522,6 @@ async fn uncovered_commits(
     lacking
 }
 
-/// Accept what the card shows. The server recomputes the facts standing at the
-/// press and compares them with the version the card showed
-/// (`materiality::compare`): a frozen difference is refused; a material one,
-/// or any difference at all when the appearance's method signs the act,
-/// answers `changed` with the current facts; otherwise the acceptance binds
-/// the current facts, recording the shown version beside them.
 pub async fn accept(
     orch: &Orchestrator,
     id: &str,
@@ -1682,8 +1549,6 @@ pub async fn accept(
     .await
 }
 
-/// [`accept`], settled with `key`'s ceremony proof when the appearance was
-/// raised by a verified security-key tap (`security_key`).
 pub(crate) async fn accept_with(
     orch: &Orchestrator,
     id: &str,
@@ -1704,8 +1569,6 @@ pub(crate) async fn accept_with(
                 .into(),
         );
     }
-    // Refused before any fact is read or anything is written: the kind's
-    // code, not the request or the caller, sets the assurance required.
     meets_policy(
         request.kind,
         appearance,
@@ -1777,8 +1640,6 @@ pub(crate) async fn accept_with(
             ));
         }
         if let Some(why) = &now_facts.unavailable {
-            // A card already showing this request unavailable has no enabled
-            // accept, so this press did not come from it: say why, plainly.
             if shown_row.unavailable.is_some() {
                 return Err(refused(orch, &request, why.clone()));
             }
@@ -1807,8 +1668,6 @@ pub(crate) async fn accept_with(
             kind: request.kind,
             target: request.target.clone(),
             target_identity: request.target_identity.clone(),
-            // Computed after the rebind, from the facts actually accepted:
-            // the claim compares the live machine with exactly these.
             binding: ActBinding::fresh(&registry::act_digest(
                 request.kind,
                 request.target.as_deref(),
@@ -1900,8 +1759,7 @@ pub(crate) async fn accept_with(
             let db = orch.db.local.clone();
             let key = key.cloned();
             let guard = filing_guard.map(|(_, guard, _)| guard);
-            // The DB can finish a commit after its caller is cancelled.
-            // Detach the guarded publication from that caller's lifetime.
+            // WHY: The database can commit after caller cancellation; the detached task must keep the staged pin guarded through publication.
             cairn_common::task::spawn(async move {
                 let (_pin, _guard) = (pin, guard);
                 let result = match key {
@@ -1941,8 +1799,6 @@ pub(crate) async fn accept_with(
                     request: require_request(orch, id).await?,
                 });
             }
-            // A republish or a join landed between the recomputation and the
-            // write: recompute against it.
             Err(error) if error.to_string().contains("stale") => {
                 if attempt == ACCEPT_RETRIES {
                     return changed(orch, &request, vec![], FACTS_REPLACED.into()).await;
@@ -1954,10 +1810,6 @@ pub(crate) async fn accept_with(
     unreachable!("the last attempt answers")
 }
 
-/// Answer `changed` with the facts standing now. An immaterial difference
-/// publishes nothing, so the card would keep showing the version just refused
-/// and every signed press would answer `changed` again: publish what stands
-/// now first, so the next signature can cover it.
 pub(crate) async fn reask(
     orch: &Orchestrator,
     request: &OperatorRequest,
@@ -1984,13 +1836,6 @@ pub(crate) async fn reask(
     changed(orch, request, changes, line).await
 }
 
-/// Whether the signature behind `appearance` asks the press again, beyond what
-/// the materiality ruling asks. A method that signs nothing never does. A
-/// signature over a material projection carries only when the current facts
-/// project to the digest it signed, under its version and ceremony. A
-/// signature that records no coverage shows nothing about what it covered, so
-/// any difference at all asks again. Refused when the signature covers a
-/// secret act or a projection version this runner cannot compute.
 pub(crate) fn signature_reasks(
     kind: RequestKind,
     appearance: &AppearanceSnapshot,
@@ -2012,8 +1857,6 @@ pub(crate) fn signature_reasks(
     }
 }
 
-/// What the comparison does not decide: the shape each kind's acceptance must
-/// carry, and the frozen act. The kind's consumer then validates it.
 async fn check_snapshot(
     orch: &Orchestrator,
     request: &OperatorRequest,
@@ -2100,8 +1943,6 @@ pub async fn decline(
     decline_at(orch, id, revision, None, reason, principal, appearance).await
 }
 
-/// [`decline`], refused unless the request's published facts are still
-/// `facts_version`: for a decline justified by what those facts said.
 pub async fn decline_at_facts(
     orch: &Orchestrator,
     id: &str,
@@ -2151,9 +1992,6 @@ async fn decline_at(
     require_request(orch, id).await
 }
 
-/// Operator-proven bounded cancel of an acting attempt. The consumer decides
-/// whether its actor can still stop safely; the attempt settles only through
-/// the actor's own reported outcome.
 pub async fn cancel(
     orch: &Orchestrator,
     id: &str,
@@ -2169,9 +2007,6 @@ pub async fn cancel(
     require_request(orch, id).await
 }
 
-/// Operator-proven end of an acting attempt's wait: a rebuild waiting to
-/// relaunch for operator acts still running goes ahead now. Authorized as a
-/// cancel is; the consumer refuses outside its wait.
 pub async fn proceed(
     orch: &Orchestrator,
     id: &str,
@@ -2187,7 +2022,6 @@ pub async fn proceed(
     require_request(orch, id).await
 }
 
-/// The consumer and checked context of a request's acting attempt.
 async fn acting_attempt(
     orch: &Orchestrator,
     id: &str,
@@ -2228,9 +2062,6 @@ async fn acting_attempt(
     Ok((adapter, context))
 }
 
-/// A runner-owned checked reference, deliberately neither serializable nor
-/// constructible outside this module. Rechecking is required before each live
-/// privileged operation; owning this value does not freeze live policy.
 #[derive(Clone)]
 pub(crate) struct AcceptedRequestContext {
     event_id: String,
@@ -2248,14 +2079,12 @@ impl AcceptedRequestContext {
         &self.claim_id
     }
 
-    #[allow(dead_code)] // Runner adapter API, not an agent resource.
+    #[allow(dead_code)]
     pub(crate) fn acceptance(&self) -> &RequestAcceptance {
         &self.acceptance
     }
 
-    /// The journal record this context was checked against; a consumer names
-    /// it in its own physical records, never presents it as authority.
-    #[allow(dead_code)] // Read by the macOS rebuild consumer.
+    #[allow(dead_code)]
     pub(crate) fn authorization_event_id(&self) -> &str {
         &self.event_id
     }
@@ -2264,9 +2093,6 @@ impl AcceptedRequestContext {
         self.recheck_for(orch, &self.acceptance).await
     }
 
-    /// Effect adapters compare their intended operation with the complete
-    /// frozen envelope before touching a live privileged boundary. Comparing
-    /// the whole typed record forbids silently dropping an optional restriction.
     pub(crate) async fn recheck_for(
         &self,
         orch: &Orchestrator,
@@ -2276,11 +2102,6 @@ impl AcceptedRequestContext {
         self.adapter.validate_snapshot(orch, &self.acceptance).await
     }
 
-    /// Everything [`Self::recheck`] checks except the adapter's own live
-    /// snapshot: the acceptance, its binding and policy, the stored claim, and
-    /// the kind's availability. For an adapter that rechecks its live state
-    /// itself against what its own earlier effect in this attempt left, which
-    /// the snapshot taken at acceptance no longer describes.
     pub(crate) async fn recheck_claim(&self, orch: &Orchestrator) -> Result<(), String> {
         self.recheck_claim_for(orch, &self.acceptance).await
     }
@@ -2318,16 +2139,13 @@ impl AcceptedRequestContext {
         self.adapter.availability(orch).await
     }
 
-    #[allow(dead_code)] // Physical consumers supply decisive evidence through this API.
+    #[allow(dead_code)]
     pub(crate) async fn report(
         &self,
         orch: &Orchestrator,
         receipt_id: &str,
         report: ConsumerReport,
     ) -> Result<(), String> {
-        // Reporting is effect-free reconciliation, not permission to keep
-        // acting. A failed-but-unsettled actor must still be able to report
-        // positive settlement after its live-operation context is fenced.
         let mut verified = self.adapter.verify_report(orch, self, report).await?;
         verified.document = scrub_document(
             json!({"evidence":verified.document,"builtCommit":verified.built_commit}),
@@ -2345,9 +2163,6 @@ impl AcceptedRequestContext {
                 );
             }
         }
-        // A recovered receipt may arrive before startup maintenance replays
-        // the filing issue's edge. A settled refusal must not reoffer a card
-        // whose historical resolution already ended its approval.
         let _resolution = resolution::reconcile_target(
             orch,
             self.acceptance.kind,
@@ -2370,8 +2185,6 @@ impl AcceptedRequestContext {
     }
 }
 
-/// Called by the durable dispatch outbox only. A duplicate/replayed claim
-/// refuses; physical reconciliation is the consumer's job, not a new launch.
 pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Result<(), String> {
     let attempt = store::get_attempt_by_event(&orch.db.local, event_id)
         .await
@@ -2410,8 +2223,6 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
             "Request acceptance has already been claimed or spent; no dispatch is repeated".into(),
         );
     }
-    // A runner stopping is no evidence about the act: leave the acceptance
-    // standing for the next runner, which dispatches or carries it.
     if orch.fleet.runner_stopping_since().is_some() {
         return Err("the runner is stopping; the acceptance stands for the next runner".into());
     }
@@ -2424,9 +2235,6 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
     let adapter = match validation {
         Ok(adapter) => adapter,
         Err(error) => {
-            // Accepted before this runner booted: the restart, not the
-            // operator's act, moved what the check compares. Measure again
-            // and carry it, reopen it, or wait for its machine.
             let interrupted = store::get_attempt_by_event(&orch.db.local, event_id)
                 .await
                 .ok()
@@ -2451,8 +2259,6 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
             {
                 return Ok(());
             }
-            // No consumer claim or dispatch exists here. Positive knowledge
-            // that no actor was launched permits settlement, not an old retry.
             store::fail_unclaimed_request(
                 &orch.db.local,
                 event_id,
@@ -2509,8 +2315,6 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
         return Err(error);
     }
     if let Err(error) = adapter.dispatch(orch, &context).await {
-        // Dispatch may have produced effects before returning an error. Keep
-        // its physical fence until the consumer positively reconciles liveness.
         let recording = store::report_request(
             &orch.db.local,
             &context.acceptance.attempt_id,
@@ -2530,14 +2334,7 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
     Ok(())
 }
 
-/// Reconstruct an effect-free reference after a runner restart. Possession of
-/// event/claim ids is not authority: the caller must hold the exact registered
-/// consumer instance, and the durable journal must match its whole intended act.
-/// Live effects still require recheck_for; reporting settlement remains possible
-/// when a failed actor is fenced or live policy now refuses the physical act.
-/// A settled context permits only replay of its existing exact report receipt;
-/// storage and live rechecks still reject every new outcome or physical effect.
-#[allow(dead_code)] // Consumer recovery entry point, never a resource or invoke.
+#[allow(dead_code)]
 pub(crate) async fn recover_claimed_request(
     orch: &Orchestrator,
     event_id: &str,

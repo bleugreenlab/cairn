@@ -1,21 +1,3 @@
-//! The chain: an accepted act whose bound declaration names `then` yields,
-//! once its verified `Done` report lands a commit, one chain per element of
-//! that list, each independent of the others. A request element files one
-//! request of that kind for exactly that commit, and the acceptance for it; a
-//! publication element starts the project's publication at that commit.
-//!
-//! Storage writes the chain rows inside the parent's report transaction and
-//! wakes this processor through the outbox, once per row. The processor
-//! re-reads the row on every pass, so a replay after a crash resumes where the
-//! last one stopped: it files the chained request once, then settles the chain
-//! or writes the chained acceptance. It never creates authority of its own:
-//! the acceptance it writes names its parent, which storage re-verifies on
-//! every checked read, and the child then takes the ordinary dispatch path
-//! with its own live rechecks. A publication starts under the parent's
-//! acceptance only while the declaration it bound is still the default
-//! branch's, keyed by its chain slot ([`start_key`]): a replay after the
-//! start but before its settlement finds the publication that slot started
-//! and settles with it, even once the window has closed.
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,19 +12,12 @@ use super::{consumer, now, publish};
 use crate::orchestrator::Orchestrator;
 use crate::publications::StartRequest;
 
-/// What a chain past its window says. The chained request stays open, so the
-/// operator accepts it as an ordinary card.
 pub(crate) const WINDOW_CLOSED: &str =
     "the acceptance's chain window closed; accept the rebuild card";
 
-/// What a publication chain past its window says: nothing was started, and the
-/// declared retry starts it.
 pub(crate) const PUBLICATION_WINDOW_CLOSED: &str =
     "the acceptance's chain window closed before the release started; nothing was started. Accept the project's declared release to start it";
 
-/// What a publication chain does beyond the store: the parent's declaration
-/// recheck, and the start itself. Production goes through [`Live`]; tests
-/// stand in for the project's store and publication actor.
 #[async_trait]
 pub(crate) trait ChainEffects: Send + Sync {
     async fn declaration_unchanged(
@@ -51,14 +26,12 @@ pub(crate) trait ChainEffects: Send + Sync {
         act: &FencedCommandAct,
         declared: &DeclaredAct,
     ) -> Result<(), String>;
-    /// Starts the publication and answers its `cairn://p/<project>/publish/<id>`.
     async fn start_publication(
         &self,
         orch: &Orchestrator,
         project_id: &str,
         request: StartRequest,
     ) -> Result<String, String>;
-    /// The address of the publication `start_key` already started, if any.
     async fn started_by(
         &self,
         orch: &Orchestrator,
@@ -66,8 +39,6 @@ pub(crate) trait ChainEffects: Send + Sync {
     ) -> Result<Option<String>, String>;
 }
 
-/// The replay identity of a publication chain: one per parent attempt and
-/// `then` slot, so a replayed wake can never start a second publication.
 pub(crate) fn start_key(parent_attempt_id: &str, ordinal: u32) -> String {
     format!("chain:{parent_attempt_id}:{ordinal}")
 }
@@ -103,7 +74,6 @@ impl ChainEffects for Live {
     }
 }
 
-/// Starts a publication and names it by address.
 pub(crate) async fn start_publication(
     orch: &Orchestrator,
     project_id: &str,
@@ -113,7 +83,6 @@ pub(crate) async fn start_publication(
     publication_uri(orch, &started.publication).await
 }
 
-/// The address of the publication an accepted effect's `start_key` started.
 pub(crate) async fn started_by(
     orch: &Orchestrator,
     start_key: &str,
@@ -153,17 +122,11 @@ async fn publication_uri(
     ))
 }
 
-/// Why a pass did not write the chained acceptance.
 enum Stop {
-    /// The chain cannot be accepted as it stands: it settles refused.
     Refuse(String),
-    /// A transient store refusal: the outbox retries, bounded by the window.
     Retry(String),
 }
 
-/// One pass over a chain. `Ok` acknowledges the wake: the chain is settled,
-/// accepted, or waiting on an acting attempt whose settlement, or the close of
-/// the chain's window, wakes it again.
 pub(crate) async fn process(
     orch: &Orchestrator,
     parent_attempt_id: &str,
@@ -190,8 +153,6 @@ pub(crate) async fn process_with(
         ChainKind::Publication => return publication(orch, &chain, effects).await,
         ChainKind::Rebuild => RequestKind::Rebuild,
     };
-    // Filed before anything that can refuse the chain: the child card, which
-    // requires the landed commit, is the operator's retry for every refusal.
     let child = match &chain.child_request_id {
         Some(child) => child.clone(),
         None => file_child(orch, &chain).await?,
@@ -200,7 +161,6 @@ pub(crate) async fn process_with(
         Ok(adapter) => adapter,
         Err(error) => return refuse(orch, &chain, error).await,
     };
-    // An attempt that was already acting may have built the commit itself.
     let done = store::done_attempts_since(db, kind, chain.created_at)
         .await
         .map_err(|error| error.to_string())?;
@@ -229,9 +189,6 @@ pub(crate) async fn process_with(
         .await
         .map_err(|error| error.to_string())?
     {
-        // Storage wakes every pending chain of this kind when that attempt
-        // settles, and the outbox sweep wakes it once its window closes, so
-        // the chain waits without holding the outbox.
         return Ok(());
     }
     match accept_child(orch, &chain, kind, &child, adapter).await {
@@ -241,19 +198,12 @@ pub(crate) async fn process_with(
     }
 }
 
-/// A publication element: under the parent's acceptance, and only while the
-/// declaration it bound is still the default branch's, start the publication
-/// at the landed commit. It files no request, so a refusal leaves no card;
-/// the declared release act is the retry.
 async fn publication(
     orch: &Orchestrator,
     chain: &store::RequestChain,
     effects: &dyn ChainEffects,
 ) -> Result<(), String> {
     let key = start_key(&chain.parent_attempt_id, chain.ordinal);
-    // Asked before the window: a pass that started the publication and then
-    // stopped short of settling reports that start, however late it replays.
-    // A failed read is transient; the outbox retries it.
     if let Some(child_uri) = effects.started_by(orch, &key).await? {
         return settle_started(orch, chain, child_uri).await;
     }
@@ -314,8 +264,6 @@ async fn publication(
         .await
     {
         Ok(child_uri) => settle_started(orch, chain, child_uri).await,
-        // A start that inserted its row and then failed (naming it, say)
-        // still started: the key says so, and the chain reports it.
         Err(reason) => match effects.started_by(orch, &key).await? {
             Some(child_uri) => settle_started(orch, chain, child_uri).await,
             None => refuse(orch, chain, reason).await,
@@ -357,8 +305,6 @@ async fn refuse(
     Ok(())
 }
 
-/// The chained rebuild: this install's rebuild cohort, joined or opened, with
-/// a contribution storage attributes to the parent request.
 async fn file_child(orch: &Orchestrator, chain: &store::RequestChain) -> Result<String, String> {
     let install = orch.anon_device_manager.device_id();
     let parent = store::get_attempt(&orch.db.local, &chain.parent_attempt_id)
@@ -459,9 +405,6 @@ async fn accept_child(
         .ok_or_else(|| Stop::Refuse("the chained request has no actor facts".into()))?;
     let facts: ActorFacts = serde_json::from_value(shown.document.clone())
         .map_err(|error| Stop::Refuse(format!("actor facts are unreadable: {error}")))?;
-    // The landed commit was the default branch's tip when it landed, so it
-    // normally contains every other ask in the cohort. One it does not cover
-    // leaves the card for the operator.
     let required: Vec<String> = request
         .requesters
         .iter()

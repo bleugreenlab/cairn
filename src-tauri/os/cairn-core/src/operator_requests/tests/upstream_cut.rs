@@ -1,12 +1,3 @@
-//! A job cut from upstream's default branch (`execution.cutFrom`) end to end
-//! against real repositories: resolved from a fork issue's landing, minted at
-//! upstream's tip, refused at its PR step until every commit names its
-//! landing, and then handed to the contribution seam with nothing pushed and
-//! no merge request.
-//!
-//! `upstream` and `origin` are bare repositories in a tempdir; the store holds
-//! `main@upstream` as the upstream poll imports it.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -24,8 +15,6 @@ struct Cut {
     upstream_git: PathBuf,
     jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
-    /// Issue 2's two landings on the fork's `main`, in first-parent order,
-    /// which upstream lacks: the issue was reopened and merged again.
     landings: [String; 2],
 }
 
@@ -55,10 +44,6 @@ fn import_upstream(fx: &Cut) {
     });
 }
 
-/// A fork whose `main` carries issue 2's two landings on top of upstream's
-/// `main`,
-/// followed by the project, with `main@upstream` in the store. `None` when jj
-/// is not resolvable here.
 async fn forked() -> Option<Cut> {
     let bin = jj_bin()?;
     let orch = fixture().await;
@@ -142,7 +127,6 @@ async fn resolve(fx: &Cut, numbers: &[&str]) -> Result<cut::ResolvedCut, String>
     cut::resolve(&fx.orch, "project", &named(numbers), None, None, false).await
 }
 
-/// One sealed commit on the cut branch writing `file`, with `message`.
 fn commit(fx: &Cut, file: &str, message: &str) -> String {
     let workspace = fx.root.path().join("cut");
     if !workspace.exists() {
@@ -169,16 +153,6 @@ async fn merge_requests(orch: &Orchestrator) -> i64 {
         .unwrap()
 }
 
-/// The acceptance path, through the PR node as the workflow runs it. The cut
-/// resolves issue 2 to both its landings in first-parent order, and its
-/// branch is minted at upstream's tip even though the issue has an earlier
-/// ordinary branch at the fork's tip that plain `continuity: auto` would
-/// otherwise adopt. The PR step refuses a commit with no trailer, then a
-/// branch naming only one of the two landings; once both are named it
-/// reaches the seam, the action run is held `blocked` and its publish
-/// attempt settles as `contribution` with the seam's "not available yet".
-/// At no point does a merge request exist, and neither origin nor upstream
-/// moves.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_request() {
@@ -211,7 +185,6 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         "every landing of the issue, oldest first"
     );
 
-    // The execution runs the bundled build recipe with its PR node kept.
     let recipe = crate::models::RecipeFile::from_yaml(include_str!(
         "../../../../../packs/core/recipes/build.yaml"
     ))
@@ -264,8 +237,6 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
     )
     .await;
 
-    // An earlier, ordinary execution of the same issue left a branch at the
-    // fork's tip. A cut never continues it.
     fx.jj
         .run(
             &fx.store,
@@ -286,7 +257,6 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         .await
         .unwrap();
 
-    // The mint admits the upstream base for a cut and starts at its tip.
     let job = crate::execution::jobs::persistence::load_job(
         fx.orch.db.local.clone(),
         "job".to_string(),
@@ -354,8 +324,6 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
     let run_pr_node =
         || crate::execution::actions::execute_action_node(&fx.orch, "ar-cut", &pr_node);
 
-    // A commit without provenance is refused at the PR step, naming the
-    // trailer it needs and both landings.
     commit(&fx, "feature.rs", "Port the feature");
     let refused = run_pr_node().await.unwrap_err();
     assert!(
@@ -365,8 +333,6 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
     assert!(refused.contains(&fx.landings[0][..12]), "{refused}");
     assert_eq!(merge_requests(&fx.orch).await, 0);
 
-    // Named for the first landing only, the branch is still refused: the
-    // issue's second landing is not carried.
     let [first, second] = &resolved.cut.sources[..] else {
         panic!("two sources");
     };
@@ -393,8 +359,6 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         "{refused}"
     );
 
-    // A new commit carrying the second landing changes the input, and the
-    // step reaches the seam.
     commit(
         &fx,
         "fix.rs",
@@ -427,7 +391,6 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
         (attempt.outcome.as_deref(), attempt.detail.as_deref()),
         (Some("contribution"), Some(OPEN_UNAVAILABLE))
     );
-    // Nothing reads it as a published pull request.
     let retry = cairn_workflow::pr_publish_attempts::validate_pr_publish_retry(
         &crate::workflow_host::runtime(&fx.orch),
         "ar-cut",
@@ -464,8 +427,6 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
     );
 }
 
-/// Filing refuses, writing nothing, a source that is not a fork landing
-/// upstream lacks, and a project that does not follow its upstream.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn filing_a_cut_refuses_what_it_cannot_carry() {
@@ -485,7 +446,6 @@ async fn filing_a_cut_refuses_what_it_cannot_carry() {
         "{other}"
     );
 
-    // A recorded landing that is not in the fork's history is refused.
     sql(
         &fx.orch,
         "INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch,
@@ -498,7 +458,6 @@ async fn filing_a_cut_refuses_what_it_cannot_carry() {
     assert!(gone.contains("is not reachable from `main`"), "{gone}");
     sql(&fx.orch, "DELETE FROM merge_requests WHERE id='mr-gone'").await;
 
-    // Once upstream has the landing there is nothing to carry.
     git(&fx.checkout, &["push", "-q", "upstream", "main"]);
     git(&fx.checkout, &["fetch", "-q", "upstream"]);
     import_upstream(&fx);
@@ -516,8 +475,6 @@ async fn filing_a_cut_refuses_what_it_cannot_carry() {
     }
 }
 
-/// A live job on a read-only upstream base never makes the base-branch poll
-/// track a branch of that name on origin, while an ordinary base is tracked.
 #[tokio::test]
 async fn an_upstream_base_is_never_tracked_on_origin() {
     let orch = fixture().await;
@@ -549,9 +506,6 @@ async fn an_upstream_base_is_never_tracked_on_origin() {
     );
 }
 
-/// Continuity never crosses between a cut and an ordinary execution of the
-/// same issue, in either direction, while ordinary executions still
-/// continue each other.
 #[tokio::test]
 async fn a_cut_and_an_ordinary_execution_never_continue_each_other() {
     let orch = fixture().await;
@@ -595,9 +549,6 @@ async fn a_cut_and_an_ordinary_execution_never_continue_each_other() {
     assert_eq!(candidates(CUT, CUT).await, vec!["prior-job".to_string()]);
 }
 
-/// A cut never runs on an issue that stewards an upstream pull request: the
-/// filing refuses it by name before writing anything, and the launch's own
-/// admission refuses it as a plain launch, since a cut holds no reservation.
 #[tokio::test]
 async fn a_cut_on_a_stewarded_issue_is_refused() {
     let orch = fixture().await;

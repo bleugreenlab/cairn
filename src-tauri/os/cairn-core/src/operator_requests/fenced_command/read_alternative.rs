@@ -1,27 +1,3 @@
-//! Run requests a `cairn://` read answers or covers (cairn/9089).
-//!
-//! Agents file run requests to grep Cairn's own logs and to list this
-//! repository's pull requests. [`read_alternative`] is the one place that
-//! decides, from a command's text, whether a read answers it completely
-//! (`Serves`), reaches what a read covers but cannot be reproduced by it
-//! (`Covers`), or neither.
-//!
-//! Only a plain `gh pr list` of the project's own repository is served, from
-//! Cairn's records at `cairn://p/PROJECT/pull-requests`. No log command is
-//! served. The logs read greps rendered lines, while a grep of the file matches
-//! raw JSON, including the `span` and `spans` objects the rendering drops
-//! (about one orchestrator line in fifty carries them), so no pattern can be
-//! shown to select the same lines; and an orchestrator day is larger than one
-//! read's scan budget, so a whole-day read is not complete. A log command is
-//! covered: filed as before, with the read named beside it.
-//!
-//! A covered read is a fact of the request: `readAlternative` in its card
-//! facts, set by `fenced_command::facts`, so it is stored when the request is
-//! filed, whichever route filed it, and the filing reply names it
-//! ([`reply_line`]). A served command is answered by [`serve_filing`] before
-//! anything is filed, and recorded as a `fenced_command_served_by_read`
-//! runner event.
-
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{FencedCommandAct, OperatorRequest, RequestKind};
 use cairn_common::shell_words::{command_for_classification, command_line, Element, Piece, Word};
@@ -30,16 +6,11 @@ use std::path::Path;
 
 use crate::orchestrator::Orchestrator;
 
-/// The most pull requests the listing returns in one read; a `gh pr list`
-/// asking for more is only covered.
 const PULL_REQUESTS_MAX_LIMIT: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadAlternative {
-    /// The read answers the command completely.
     Serves { uri: String },
-    /// The command reads Cairn's logs or lists this repository's pull
-    /// requests, but the read cannot reproduce it.
     Covers { uri: String },
 }
 
@@ -51,18 +22,12 @@ impl ReadAlternative {
     }
 }
 
-/// What a command is judged against: the filing project, its GitHub
-/// repository, and the runner's log directory.
 pub struct ReadScope<'a> {
     pub project_key: &'a str,
-    /// `owner/repo`, when the project's checkout has a GitHub remote.
     pub repository: Option<&'a str>,
     pub log_dir: &'a Path,
 }
 
-/// Whether a read serves or covers `command`. The caller has already
-/// established that it would run on the orchestrator's own machine, whose
-/// `~/.cairn/logs` the logs read serves.
 pub fn read_alternative(command: &str, scope: &ReadScope<'_>) -> Option<ReadAlternative> {
     let command = command_for_classification(command);
     let Some(elements) = command_line(&command) else {
@@ -85,8 +50,6 @@ pub fn read_alternative(command: &str, scope: &ReadScope<'_>) -> Option<ReadAlte
     covers(&pieces, scope)
 }
 
-/// A Cairn log file named in a path: its `cairn://logs` process, and its day
-/// when the name is one daily file.
 #[derive(Debug, PartialEq, Eq)]
 struct LogRef {
     process: &'static str,
@@ -102,8 +65,6 @@ fn log_prefixes(log_dir: &Path) -> [String; 4] {
     ]
 }
 
-/// A log file named anywhere in `text`: a path argument, or a path inside a
-/// script's string.
 fn log_mention(text: &str, scope: &ReadScope<'_>) -> Option<LogRef> {
     log_prefixes(scope.log_dir).iter().find_map(|prefix| {
         text.match_indices(prefix.as_str())
@@ -111,9 +72,6 @@ fn log_mention(text: &str, scope: &ReadScope<'_>) -> Option<LogRef> {
     })
 }
 
-/// `cairn-<process>.<YYYY-MM-DD>.jsonl`, or a pattern over one process's
-/// files (`cairn-orch.*`). A file only written beside them, such as
-/// `cairn-orch-sample.txt`, names no process.
 fn log_name(rest: &str) -> Option<LogRef> {
     let name: String = rest
         .chars()
@@ -147,8 +105,6 @@ fn pull_requests_uri(scope: &ReadScope<'_>) -> String {
     format!("cairn://p/{}/pull-requests", scope.project_key)
 }
 
-/// A `gh pr list` of this project's repository, with its options as written;
-/// `None` for any other command or another repository's listing.
 fn pr_list_options<'w>(words: &'w [Word], scope: &ReadScope<'_>) -> Option<&'w [Word]> {
     let [gh, pr, list, options @ ..] = words else {
         return None;
@@ -174,8 +130,6 @@ fn pr_list_options<'w>(words: &'w [Word], scope: &ReadScope<'_>) -> Option<&'w [
 }
 
 fn serve_pr_list(words: &[Word], scope: &ReadScope<'_>) -> Option<ReadAlternative> {
-    // A bare `gh pr list` lists whatever repository its checkout's remote
-    // names; without that identity Cairn cannot say its records are that list.
     scope.repository?;
     let options = pr_list_options(words, scope)?;
     if words.iter().any(|word| !word.literal) {
@@ -198,8 +152,7 @@ fn serve_pr_list(words: &[Word], scope: &ReadScope<'_>) -> Option<ReadAlternativ
                 value()?;
             }
             "-s" | "--state" => {
-                // gh's `closed` and Cairn's `closed` disagree about merged
-                // pull requests, so only the states both spell alike map.
+                // WHY: GitHub CLI's closed filter includes merged pull requests; Cairn's closed filter does not.
                 state = match value()?.as_str() {
                     "open" => "open",
                     "merged" => "merged",
@@ -211,7 +164,6 @@ fn serve_pr_list(words: &[Word], scope: &ReadScope<'_>) -> Option<ReadAlternativ
             _ => return None,
         }
     }
-    // One read returns at most this many; a larger listing is not complete.
     if limit > PULL_REQUESTS_MAX_LIMIT {
         return None;
     }
@@ -238,8 +190,6 @@ fn covers(pieces: &[Vec<Word>], scope: &ReadScope<'_>) -> Option<ReadAlternative
         })
 }
 
-/// [`covers`] for a command the shell reader cannot split (a heredoc, a
-/// process substitution, a subshell): its text is searched instead.
 fn covers_by_text(command: &str, scope: &ReadScope<'_>) -> Option<ReadAlternative> {
     if let Some(found) = log_mention(command, scope) {
         return Some(ReadAlternative::Covers {
@@ -254,14 +204,12 @@ fn covers_by_text(command: &str, scope: &ReadScope<'_>) -> Option<ReadAlternativ
     })
 }
 
-/// The reply a filing a read answered carries in place of a request.
 pub fn served_reply(uri: &str, content: &str) -> String {
     format!(
         "Nothing was filed: `{uri}` answers this from Cairn's own records, so the operator was not asked. They list the pull requests Cairn opened or bound for this project, with Cairn's state (merged where GitHub says closed). For a pull request Cairn has no record of, file the request again with --search or another option the listing lacks.\n\n{content}"
     )
 }
 
-/// The line a covered request's filing reply ends with.
 pub fn covered_line(uri: &str, machine: &str) -> String {
     if uri.starts_with("cairn://logs") {
         format!(
@@ -272,7 +220,6 @@ pub fn covered_line(uri: &str, machine: &str) -> String {
     }
 }
 
-/// The covered-read line for a filed request, from its stored card facts.
 pub fn reply_line(request: &OperatorRequest) -> Option<String> {
     if request.kind != RequestKind::FencedCommand {
         return None;
@@ -286,9 +233,6 @@ pub fn reply_line(request: &OperatorRequest) -> Option<String> {
     Some(covered_line(uri, machine))
 }
 
-/// The read a frozen act's command is served or covered by, for its card
-/// facts. Only a raw command on the orchestrator's own machine qualifies:
-/// that is the machine whose logs `cairn://logs` reads.
 pub(crate) async fn for_act(orch: &Orchestrator, act: &FencedCommandAct) -> Option<String> {
     if act.declaration.is_some() || act.executor_id != crate::fleet::desktop_executor() {
         return None;
@@ -303,15 +247,11 @@ pub(crate) async fn for_act(orch: &Orchestrator, act: &FencedCommandAct) -> Opti
     read_alternative(&act.command, &scope).map(|found| found.uri().to_string())
 }
 
-/// A filing a read answers completely, answered.
 pub struct Served {
     pub uri: String,
     pub content: String,
 }
 
-/// Answer a run request with a read when one serves it completely, before
-/// anything is filed. The read runs as the filing run. A read that fails
-/// leaves the filing to go ahead, where it is recorded as covered.
 pub async fn serve_filing(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -364,8 +304,6 @@ pub async fn serve_filing(
     })
 }
 
-/// The project's key and its GitHub `owner/repo`, read off its checkout's
-/// remote on a blocking thread.
 async fn project_scope(orch: &Orchestrator, project_id: &str) -> Option<(String, Option<String>)> {
     let (repo_path, project_key) =
         cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)

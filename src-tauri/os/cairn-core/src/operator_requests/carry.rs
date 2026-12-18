@@ -1,21 +1,3 @@
-//! An accepted request that a runner restart interrupted before any machine
-//! acted on it keeps its acceptance (tenet 1512).
-//!
-//! A candidate was accepted before this runner booted, never reached its
-//! effect (a `fenced_command` whose `granted_at` is empty, or a rebuild or
-//! lift-drain its consumer proves never launched), and is unsettled. The
-//! restart moved facts the acceptance froze (the executor's boot generation,
-//! at least), so the claim-time check refuses it as it stands. Instead of
-//! failing it, [`evaluate`] measures the facts again in this boot and asks
-//! the press's own question (`materiality::compare`): a change the operator
-//! must read again reopens the request with the sentence that says so;
-//! anything else is carried. A carry supersedes the attempt with a new one
-//! the runner journals on the operator's behalf, bound to the facts measured
-//! now and naming the root acceptance it continues (`CarriedFrom`), and
-//! dispatches it like any accepted attempt. Nothing is written while the
-//! machine has not come back, so the request simply waits, bounded by its own
-//! timeout and the filer's withdrawal.
-
 use cairn_common::authorization::ActBinding;
 use cairn_common::requests::materiality::{
     carries_after_acceptance, compare, method_permits_carry, needs_reask, summary, Class, Current,
@@ -31,24 +13,15 @@ use serde_json::json;
 use super::registry::{self, ActorFacts};
 use crate::orchestrator::Orchestrator;
 
-/// What [`evaluate`] did with one candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Carry {
-    /// The machine the act runs on has not come back and been measured in
-    /// this boot; nothing was written.
     Waiting(String),
-    /// Superseded by the named attempt, which is queued for dispatch.
     Carried(String),
-    /// Settled with nothing run, and the request reopened, saying why.
     Reopened(String),
 }
 
-/// Why an attempt is not a candidate, when it is not.
 fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String> {
     let accepted = &attempt.acceptance;
-    // When this attempt was written: a carried one keeps its root's
-    // `accepted_at` for expiry, so its own carry moment decides whether a
-    // restart has interrupted it since.
     let written = accepted
         .carried_from
         .as_ref()
@@ -62,22 +35,15 @@ fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String
     if accepted.kind == RequestKind::SecretSlot {
         return Err("a secret_slot supply is its own effect; there is nothing to carry".into());
     }
-    // Its birth commits with its report, so an unclaimed acceptance is
-    // dispatched as it stands and a claimed one is finished by its own
-    // recovery under the same claim: neither needs a new attempt.
     if accepted.kind == RequestKind::CreateThread {
         return Err("a create_thread acceptance is dispatched or recovered by its own consumer, never carried".into());
     }
     if accepted.kind == RequestKind::CreateBucket {
         return Err("a create_bucket acceptance is dispatched or recovered by its own consumer, never carried".into());
     }
-    // An unclaimed acceptance is dispatched as it stands, and a claimed one
-    // is settled by its own recovery, which never reruns the rebuild.
     if accepted.kind == RequestKind::SearchUpgrade {
         return Err("a search_upgrade acceptance is dispatched or settled by its own consumer, never carried".into());
     }
-    // A claimed action may already have started its publication under this
-    // attempt's key; a carry's new attempt would start another.
     let action = accepted
         .fenced_command
         .as_ref()
@@ -91,9 +57,6 @@ fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String
     Ok(())
 }
 
-/// Whether the act's machine has come back in this boot and advertised its
-/// containment on the connection it holds now: the only facts a carry may
-/// read. A fact from before the restart is never carried from.
 fn waiting_for(orch: &Orchestrator, accepted: &RequestAcceptance) -> Option<String> {
     let fenced = accepted.fenced_command.as_ref()?;
     let executor_id = &fenced.act.executor_id;
@@ -122,8 +85,6 @@ fn waiting_text(orch: &Orchestrator, executor_id: &str) -> String {
     )
 }
 
-/// The facts an acceptance bound: the card document of the version it bound,
-/// with every typed field the acceptance froze laid over it.
 async fn bound_facts(
     orch: &Orchestrator,
     accepted: &RequestAcceptance,
@@ -146,8 +107,6 @@ async fn bound_facts(
     Ok(facts)
 }
 
-/// Settle the interrupted attempt with nothing run and reopen its requests,
-/// so the card shows the facts standing now beside `why`.
 async fn reopen(
     orch: &Orchestrator,
     attempt: &RequestAttempt,
@@ -158,8 +117,6 @@ async fn reopen(
         .map(Carry::Reopened)
 }
 
-/// Settle a candidate with nothing run (it never reached its effect), reopen
-/// its requests and republish their facts. Returns the scrubbed reason.
 pub(crate) async fn settle_unstarted(
     orch: &Orchestrator,
     attempt: &RequestAttempt,
@@ -219,9 +176,6 @@ async fn settle_unstarted_for(
     Ok(why)
 }
 
-/// Measure the candidate's facts again in this boot and carry it, reopen it,
-/// or leave it waiting (see the module docs). `Err` means it is not a
-/// candidate, or the evaluation itself failed and wrote nothing.
 pub(crate) async fn evaluate(
     orch: &Orchestrator,
     attempt: &RequestAttempt,
@@ -294,7 +248,6 @@ pub(crate) async fn evaluate(
                     .map(Carry::Reopened);
             }
         }
-        // Remeasure the executor, not a reopened node's different input.
         super::fenced_command::facts_for_held_inputs(
             orch,
             accepted.target.as_deref(),
@@ -402,8 +355,6 @@ pub(crate) async fn evaluate(
     Ok(Carry::Carried(carried.id))
 }
 
-/// [`evaluate`] under the carry gate, re-reading the attempt once it is held
-/// so an evaluation that waited never acts on a superseded read.
 pub(crate) async fn evaluate_gated(
     orch: &Orchestrator,
     attempt: &RequestAttempt,
@@ -416,9 +367,6 @@ pub(crate) async fn evaluate_gated(
     evaluate(orch, &attempt).await
 }
 
-/// Evaluate every `fenced_command` candidate. Called once the restart's
-/// adoptions are loaded, whenever an executor attaches or is re-measured, and
-/// on the consumer's reconciliation pass; evaluations never overlap.
 pub(crate) async fn sweep(orch: &Orchestrator) -> Result<(), String> {
     let candidates = store::carry_candidates(&orch.db.local, orch.boot_at)
         .await
@@ -438,8 +386,6 @@ pub(crate) async fn sweep(orch: &Orchestrator) -> Result<(), String> {
     Ok(())
 }
 
-/// What a request's read says while its interrupted acceptance waits for its
-/// machine to come back, when it is waiting.
 pub(crate) async fn waiting(
     orch: &Orchestrator,
     request: &cairn_common::requests::OperatorRequest,

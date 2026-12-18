@@ -1,6 +1,3 @@
-//! The issue-store resolution guard orders local request mutations with the
-//! authoritative edge, even when the two ledgers are on different stores.
-
 use std::sync::Arc;
 
 use cairn_common::requests::{FencedCommandAct, RequestKind};
@@ -29,10 +26,6 @@ pub(super) fn raw_act(
     Ok(act.declaration.is_none().then_some(act))
 }
 
-/// The issue whose node filed a raw run request, from the issue's owning
-/// store. `None` when no issue filed it, and when the issue was deleted: the
-/// deletion is applied first (see [`settle_deleted`]), and what remains runs
-/// unheld, as a request no issue filed.
 pub(super) async fn filing_issue(
     orch: &Orchestrator,
     kind: RequestKind,
@@ -45,8 +38,6 @@ pub(super) async fn filing_issue(
     let Some((project, number)) = node.project_key().zip(node.issue_number()) else {
         return Ok(None);
     };
-    // The owning store is authoritative for its issues, so an absent row is a
-    // deleted issue rather than one not yet replicated.
     let db = orch.db.for_project(project).await;
     let uri = CairnResource::Issue {
         project: project.into(),
@@ -72,10 +63,6 @@ pub(super) async fn filing_issue(
     }))
 }
 
-/// A deleted issue leaves no row to lock or journal edges on, and cannot be
-/// reopened, so its deletion is applied as a final edge: every request its
-/// nodes filed that no machine was sent settles as not run
-/// (`filing_issue_deleted`), and one already sent runs on, as after a close.
 async fn settle_deleted(orch: &Orchestrator, issue_uri: &str) -> Result<(), String> {
     let at = super::now();
     let deleted = RunRequestResolutionEdge {
@@ -108,7 +95,6 @@ impl FilingIssue {
     }
 }
 
-/// Called with the owning issue's resolution guard.
 pub(crate) async fn reconcile(
     orch: &Orchestrator,
     owning_db: &LocalDb,
@@ -162,20 +148,10 @@ pub(crate) async fn reconcile(
     Ok((generation, terminal))
 }
 
-/// What maintenance may do once [`reconcile_pending`] has run. A request that
-/// cannot be reconciled holds back only what it could need: reclamation when
-/// its commit may not yet be pinned, and its own filing issue's scratch.
 #[derive(Debug, Default)]
 pub(crate) struct PendingReconciliation {
-    /// Why object reclamation waits: an acceptance recorded before held run
-    /// inputs could not be reconciled, so its commit may have no pin. An
-    /// acceptance with held inputs had its pin staged before it was recorded,
-    /// and `run_commit_is_held` keeps that pin while it is unsettled.
     pub(crate) reclaim_deferred: Option<String>,
-    /// Lowercased owner prefixes (`cairn://p/KEY/NUMBER/`, or the filing node
-    /// itself) whose scratches stay open this pass.
     scratch_deferred: Vec<String>,
-    /// A candidate whose filing node cannot be read holds every scratch.
     all_scratch_deferred: bool,
 }
 
@@ -200,8 +176,6 @@ impl PendingReconciliation {
     }
 }
 
-/// The scratches a raw request's filing could reach: its issue's nodes, or the
-/// filing node alone when no issue owns it.
 fn scratch_owner_prefix(target: &str) -> Option<String> {
     let act = raw_act(RequestKind::FencedCommand, Some(target)).ok()??;
     let node = parse_uri(&act.node)?;
@@ -219,10 +193,6 @@ fn scratch_owner_prefix(target: &str) -> Option<String> {
     ))
 }
 
-/// Maintenance may only reclaim after it has observed the same committed
-/// history a first grant would observe. No issue lock spans reclamation.
-/// Every candidate is attempted; a failure is logged and narrows what the pass
-/// may do rather than ending it.
 pub(crate) async fn reconcile_pending(orch: &Orchestrator, project: &str) -> PendingReconciliation {
     let db = &orch.db.local;
     let mut pending = PendingReconciliation::default();
@@ -255,7 +225,6 @@ pub(crate) async fn reconcile_pending(orch: &Orchestrator, project: &str) -> Pen
         };
         log::warn!("Run request reconciliation deferred for {project}: {error}");
         let legacy = match attempt_id.as_deref() {
-            // Nothing was accepted, so no commit is owed a pin yet.
             None => false,
             Some(id) => !matches!(store::held_run_inputs(db, id).await, Ok(Some(_))),
         };
@@ -296,8 +265,6 @@ async fn reconcile_candidate(
             .map_err(|error| error.to_string())?
             .is_none()
         {
-            // The commit is known even when a legacy grant doesn't
-            // identify its scratch. Protect the object, not a new run.
             let accepted = attempt
                 .acceptance
                 .fenced_command

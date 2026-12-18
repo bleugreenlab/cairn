@@ -1,23 +1,3 @@
-//! A waiting `cairn://requests` filing: the filer's call holds for the
-//! request's outcome and resumes with it rendered as the tool result.
-//!
-//! `wait` is a call flag, not a request fact, so it is split off the payload
-//! before the filing record is parsed ([`split_filing`]). A waiting filing is a
-//! blocking append (`resources::mutations::blocking`): the write applies its
-//! other items first, then files and waits, and the outcome or the hand-off
-//! marker rides in the report's `blocking.text` like a question's answer.
-//!
-//! The wait is the inline-then-park shape every durable call shares. It holds
-//! inline for [`INLINE_DURABLE_WAIT_BUDGET`]; past that it parks on a
-//! [`Condition::OperatorRequest`] `agent_waits` row and the turn resumes through
-//! [`durable_suspend::drive_resolution`], which answers each row exactly once.
-//! Nothing polls. Every request transition enqueues a `changed` intent in the
-//! transaction that makes it, and that intent's post-commit delivery
-//! ([`super::delivery`]) calls [`request_changed`]. A waiter re-reads the
-//! request on every signal, so a redelivered intent or another install's id
-//! costs one read and never a second answer, and a restart re-arms the row from
-//! the request itself (`durable_suspend::reconcile`).
-
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -38,46 +18,27 @@ use crate::runs::durable_suspend::{self, Condition, Record};
 use crate::runs::tool_use_correlation::{claim_tool_use_id, Claim};
 use cairn_core_base::storage::LocalDb;
 
-/// What a waiting filer reads when its request outlived the inline budget. The
-/// transcript mirrors this phrase (`suspensionHandoff.ts`) to keep the call in
-/// flight until the outcome lands on the same tool-use id.
+// WHY: The transcript's suspensionHandoff.ts recognizes this exact phrase and keeps the tool call in flight.
 pub(crate) const REQUEST_WAIT_SUSPENDED_MARKER: &str =
     "Request wait suspended; the same write call will resume with the request's outcome.";
 
-/// Request ids whose rows just changed, published after the change committed.
-/// Install-wide rather than per orchestrator because requests are install-local
-/// and a waiter re-reads its own database on every signal: a signal for an id
-/// in another database is one wasted read, never a wrong answer.
 static CHANGES: LazyLock<broadcast::Sender<String>> = LazyLock::new(|| broadcast::channel(256).0);
 
-/// Signal that `request_id`'s row changed. Called only from post-commit outbox
-/// delivery, so a waiter that wakes always reads the committed transition.
 pub(crate) fn request_changed(request_id: &str) {
-    // No receiver is the ordinary case: nobody is waiting.
     let _ = CHANGES.send(request_id.to_string());
 }
 
-/// Whether a filing payload asks its call to wait. Absent, it waits for
-/// `fenced_command` (whose agent wants the command's result) and not for the
-/// kinds whose outcome is a wake, not an answer.
 pub(crate) fn wait_requested(payload: &Value) -> Result<bool, String> {
     cairn_common::blocking_append::request_filing_waits(payload)
 }
 
-/// One filing as its append payload asked for it.
 #[derive(Debug)]
 pub struct ParsedFiling {
     pub input: FileOperatorRequest,
-    /// Whether the call holds for the outcome.
     pub wait: bool,
-    /// What was read differently from how it was written.
     pub adjustments: Vec<Adjustment>,
 }
 
-/// The one parse of a `cairn://requests` append payload, waiting or not: the
-/// `wait` flag is split off, a `fenced_command` filing's flat keys are lifted
-/// into its target ([`super::fenced_command::lift_filing`]), and the record's
-/// own `deny_unknown_fields` still refuses every other stray key.
 pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
     let wait = wait_requested(payload)?;
     let mut filing = payload.clone();
@@ -88,7 +49,6 @@ pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
         .map_err(|error| format!("Invalid request filing: {error}"))?;
     super::grant::lift_filing(&mut filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
-    // A value-shaped filing is refused in exactly the one sentence.
     adjustments.extend(cairn_common::secret_slot::lift_filing(&mut filing)?);
     let input = serde_json::from_value(filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
@@ -99,14 +59,10 @@ pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
     })
 }
 
-/// The adjustments the payload was parsed with, then those the filing path
-/// made while resolving it.
 fn all_adjustments(filed: &FiledOperatorRequest, parsed: &[Adjustment]) -> Vec<Adjustment> {
     parsed.iter().chain(&filed.adjustments).cloned().collect()
 }
 
-/// The applied-change summary for a filing, waiting or not, with each
-/// adjustment its payload was read with on the lines after it.
 pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> String {
     let mut summary = format!(
         "{} operator request {}",
@@ -120,11 +76,6 @@ pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -
     cairn_common::adjustment::with_summary(summary, &all_adjustments(filed, adjustments))
 }
 
-/// What a filing that does not wait answers with: the request's address, kind
-/// and state, what it is waiting for, and how its outcome reaches the filer,
-/// with the adjustments its payload was read with on the lines after. `data`
-/// carries only what a program would use; the full record is one read away at
-/// the request's own address.
 pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> (String, Value) {
     let request = &filed.request;
     let uri = &request.uri;
@@ -241,8 +192,6 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
     (text, data)
 }
 
-/// The `data` every request mutation reply carries: what a program would use,
-/// with the full record one read away at `uri`.
 pub fn request_data(request: &OperatorRequest) -> Value {
     serde_json::json!({
         "uri": request.uri,
@@ -252,8 +201,6 @@ pub fn request_data(request: &OperatorRequest) -> Value {
     })
 }
 
-/// Report exactly the contributions affected by this mutation, even if the
-/// cohort stays open. Historical attempt reports remain on the request read.
 pub fn withdrawal_reply(
     result: &super::WithdrawalResult,
     adjustments: &[Adjustment],
@@ -290,10 +237,6 @@ pub fn withdrawal_reply(
     )
 }
 
-/// File a waiting request and hold the call for its outcome: the filing, its
-/// applied summary, and the rendered outcome when it arrives inside the
-/// inline budget, otherwise the hand-off marker with the call parked. Fails
-/// only when nothing was filed.
 pub async fn file_and_wait(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -301,13 +244,8 @@ pub async fn file_and_wait(
 ) -> Result<(FiledOperatorRequest, String, String), String> {
     let parsed = split_filing(payload)?;
     let filed = super::file_for(orch, request, parsed.input, true).await?;
-    // Filed: the write's effect. Holding for its outcome is not.
     crate::callback::delivery::note_effect_landed(None, None);
     let summary = filed_summary(&filed, &parsed.adjustments);
-    // Attempts already settled when this call joined are some earlier
-    // filer's outcome; only a later one answers this wait. A fresh request has
-    // none. An attempt cannot settle between the filing's commit and this read
-    // without an operator acceptance in between.
     let baseline = settled_attempts(&filed.request);
     let outcome = match hold_inline(
         orch,
@@ -328,7 +266,6 @@ pub async fn file_and_wait(
     Ok((filed, summary, outcome))
 }
 
-/// Ids of the attempts that have already reported an outcome.
 fn settled_attempts(request: &OperatorRequest) -> Vec<String> {
     request
         .attempts
@@ -338,10 +275,6 @@ fn settled_attempts(request: &OperatorRequest) -> Vec<String> {
         .collect()
 }
 
-/// Whether the request has reached an outcome this wait answers with. A
-/// settled pre-effect failure reopens the request (its state is `open` again),
-/// and an inconclusive attempt leaves it `failed`, so a newly reported attempt
-/// ends the wait whatever state it left behind.
 fn reached(request: &OperatorRequest, contribution_id: Option<&str>, baseline: &[String]) -> bool {
     contribution_withdrawal(request, contribution_id).is_some()
         || store::outcome_reached(request, baseline)
@@ -360,10 +293,6 @@ fn contribution_withdrawal<'a>(
         .as_ref()
 }
 
-/// The call of the run `run_id` that held for `request_id`'s outcome will not
-/// carry it: it could not park, or its parked wait was abandoned. The outcome
-/// goes back to independent delivery: a passive withdrawal notice or an
-/// ordinary settlement wake. Returns the request's address for the call's text.
 pub(crate) async fn hand_back(
     orch: &Orchestrator,
     run_id: &str,
@@ -392,7 +321,6 @@ pub(crate) async fn hand_back(
         .map(|request| request.uri))
 }
 
-/// What the parked call is told after handing back its outcome.
 pub(crate) fn abandoned_text(uri: Option<&str>, why: &str) -> String {
     let uri = uri.unwrap_or("the operator request");
     format!(
@@ -400,17 +328,13 @@ pub(crate) fn abandoned_text(uri: Option<&str>, why: &str) -> String {
     )
 }
 
-/// Await the request's outcome, level-triggered: the row is read first and
-/// again on every change signal, so an outcome committed before this was
-/// called, or across a restart, is found by the first read.
 async fn outcome_of(
     db: &LocalDb,
     request_id: &str,
     contribution_id: Option<&str>,
     baseline: &[String],
 ) -> Result<OperatorRequest, String> {
-    // Subscribe before reading, so a change committed between the read and
-    // the first receive is still signalled.
+    // WHY: Subscribe before reading so a commit between the read and the first receive cannot be missed.
     let mut changes = CHANGES.subscribe();
     loop {
         let request = store::get_request(db, request_id)
@@ -424,7 +348,6 @@ async fn outcome_of(
             match changes.recv().await {
                 Ok(changed) if changed == request_id => break,
                 Ok(_) => {}
-                // Missed signals may include ours: re-read rather than guess.
                 Err(broadcast::error::RecvError::Lagged(_)) => break,
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err("request change signals stopped".into())
@@ -434,7 +357,6 @@ async fn outcome_of(
     }
 }
 
-/// The outcome if it arrives within `budget`, `None` if it does not.
 async fn hold_inline(
     orch: &Orchestrator,
     request_id: &str,
@@ -453,7 +375,6 @@ async fn hold_inline(
     }
 }
 
-/// The rendered outcome, or why the request could not be read.
 pub(crate) async fn trigger(
     orch: &Orchestrator,
     request_id: &str,
@@ -468,7 +389,6 @@ pub(crate) async fn trigger(
     }
 }
 
-/// The same trigger serves a live park and a row re-armed at startup.
 pub(crate) async fn parked_trigger(orch: &Orchestrator, db: &LocalDb, record: &Record) -> String {
     let Condition::OperatorRequest {
         request_id,
@@ -492,10 +412,6 @@ pub(crate) async fn parked_trigger(orch: &Orchestrator, db: &LocalDb, record: &R
     .await
 }
 
-/// Old parks did not store an ID. Recover it only when the filing run or its
-/// home (which also covers a deduplicated filing) identifies exactly one held
-/// contribution. Never bind an old park to a later filing or guess among
-/// several calls from the same home.
 async fn legacy_parked_contribution(
     orch: &Orchestrator,
     wait_db: &LocalDb,
@@ -519,7 +435,6 @@ async fn legacy_parked_contribution(
     candidates.next().is_none().then_some(candidate.id)
 }
 
-/// Resolve a parked request wait once its contribution or request settles.
 pub(crate) async fn resolve_parked(
     orch: Orchestrator,
     db: std::sync::Arc<LocalDb>,
@@ -529,11 +444,6 @@ pub(crate) async fn resolve_parked(
     durable_suspend::drive_resolution(&orch, &db, &record, &result, false).await;
 }
 
-/// Park the filing call on its request's outcome. The row is written and the
-/// turn yielded before anything that can resolve it is armed (see
-/// `durable_suspend`), and the resolver re-reads the request after the park,
-/// so an outcome landing during the hand-off is still found. Answers the
-/// hand-off marker, or why the call could not park.
 async fn park(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -588,8 +498,6 @@ async fn park(
     Ok(REQUEST_WAIT_SUSPENDED_MARKER.to_string())
 }
 
-/// The `write` invocation a waiting filing came from, for a transport that
-/// carries no tool-use id.
 fn files_a_request(name: &str, input: &Value) -> bool {
     (name == "write" || name.ends_with("__write"))
         && input
@@ -612,9 +520,6 @@ fn files_a_request(name: &str, input: &Value) -> bool {
             })
 }
 
-/// What the filer is told when the request is filed but the call cannot wait:
-/// the request stands, and its outcome is handed back to a wake at the filer's
-/// home, since no call will carry it.
 async fn not_waiting(
     orch: &Orchestrator,
     filed: &FiledOperatorRequest,
@@ -660,8 +565,6 @@ pub(crate) fn render_withdrawal(uri: &str, withdrawal: &RequestWithdrawal) -> St
     ))
 }
 
-/// The outcome a waiting filer resumes with, rendered from the request's typed
-/// record: a decline's reason, a withdrawal, or the newest reported attempt.
 pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
     let uri = &request.uri;
     if let Some(report) = request
@@ -700,7 +603,6 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
         }
         _ => {}
     }
-    // Attempts come oldest first, so the last reported one is this outcome.
     let Some((attempt, outcome)) = request
         .attempts
         .iter()
@@ -828,20 +730,15 @@ fn outcome_phrase(outcome: &RequestAttemptOutcome) -> &'static str {
     }
 }
 
-/// The most of a run request's output its waiting call shows inline: what a
-/// run result carries when its reader's limits are unknown. The rest pages
-/// from the request.
 const OUTPUT_WINDOW_BYTES: usize = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
 
-/// The most of a refused first attempt's output shown beside the rerun's.
 const REFUSED_OUTPUT_WINDOW_BYTES: usize = 4 * 1024;
 
-/// Whether a result is a bounded waiting-call reply or a pageable member read.
 #[derive(Clone, Copy)]
 pub enum FencedCommandOutput<'a> {
     Window,
-    /// A member may keep a refusal's distinct output in a numbered block.
     Whole {
+        // WHY: The member read can page the first run separately; the waiting reply must carry its own bounded output.
         refusal_reference: Option<&'a str>,
     },
 }
@@ -849,8 +746,6 @@ pub enum FencedCommandOutput<'a> {
 pub const STORED_OUTPUT_OMISSION_NOTICE: &str =
     "[the request kept this output's head and tail; the middle was too large to keep]";
 
-/// A run request's report as text: the one renderer the resumed write and
-/// the request's read both use.
 pub fn render_fenced_command(
     uri: &str,
     report: &FencedCommandReport,
@@ -987,8 +882,6 @@ pub fn render_fenced_command(
             "Output (stdout, then stderr after its `stderr:` line, as `run` shows it):\n{fence}text\n{shown}{separator}{fence}"
         ));
         if shown.len() != output.len() {
-            // The window keeps the output's head whole, so the lines it
-            // delivered are the head's: page on from the first one cut.
             let kept = output
                 .bytes()
                 .zip(shown.bytes())
@@ -1011,7 +904,6 @@ pub fn render_fenced_command(
     lines.join("\n")
 }
 
-/// `04:33:52Z`: a wall-clock moment as the UTC time of day.
 fn utc_clock(unix_ms: u64) -> String {
     let seconds = (unix_ms / 1_000) % 86_400;
     format!(
@@ -1030,14 +922,11 @@ fn duration(ms: u64) -> String {
     }
 }
 
-/// A backtick fence longer than any backtick run in `text`, so command output
-/// can never close the block it is quoted in.
 fn fence_for(text: &str) -> String {
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     "`".repeat(longest.max(2) + 1)
 }
 
-/// Run-request fixtures that core's tests and cairn-resources' request read share.
 #[cfg(any(test, feature = "test-utils"))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod testing {
@@ -1058,8 +947,6 @@ pub mod testing {
         .unwrap()
     }
 
-    /// An attempt with an outcome and report. The renderer never reads its
-    /// acceptance, which is only well-formed enough to construct.
     pub fn with_attempt(
         mut request: OperatorRequest,
         id: &str,
@@ -1145,8 +1032,6 @@ pub mod testing {
         }
     }
 
-    /// A done run request whose one attempt reported `report`, for the request
-    /// read's tests.
     pub fn test_request_with_report(target: String, report: Value) -> OperatorRequest {
         let mut request = with_attempt(
             request(RequestKind::FencedCommand, RequestState::Done),
@@ -1199,9 +1084,6 @@ mod tests {
         }, "builtCommit": null})
     }
 
-    /// A rerun's result says it ran twice, under what, why, and that what ran
-    /// before the refusal ran twice, and shows the first attempt's output
-    /// before the second's.
     #[test]
     fn a_rerun_reports_both_attempts_and_that_the_command_ran_twice() {
         let mut report = fenced(true, Some(0), "Filtering the log data\n2026-12-05 entry");
@@ -1299,8 +1181,6 @@ mod tests {
         assert!(!text.contains("continue:"), "{text}");
     }
 
-    /// An output past the window shows its head and tail and pages on from
-    /// the first line it cut.
     #[test]
     fn a_large_output_pages_with_a_continue_footer() {
         let output: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
@@ -1318,7 +1198,6 @@ mod tests {
             .and_then(|rest| rest.split(']').next())
             .and_then(|n| n.parse().ok())
             .unwrap_or_else(|| panic!("no continue footer: {}", &text[text.len() - 300..]));
-        // The line at that offset is the first the window did not show.
         let next = output.lines().nth(offset).unwrap();
         assert!(!text.contains(&format!("\n{next}\n")), "{next} was shown");
         assert!(text.contains(&format!("\nline {}\n", offset - 1)));
@@ -1416,8 +1295,6 @@ mod tests {
         let parsed = split_filing(&filing(json!({"wait":true}))).unwrap();
         assert!(parsed.wait);
         assert_eq!(parsed.input.kind, RequestKind::Rebuild);
-        // The flat run-request shape parses, waits by default, and lifts its
-        // keys into the target the kind reads.
         let flat = split_filing(&json!({
             "kind":"fenced_command","command":"gh auth status","rationale":"r","timeout":5_000
         }))
@@ -1428,13 +1305,11 @@ mod tests {
             flat.input.target,
             Some(json!({"command":"gh auth status","timeout":5_000}))
         );
-        // Flat keys belong to fenced_command alone.
         assert!(split_filing(&filing(json!({"command":"ls"}))).is_err());
         for bad in [json!("yes"), json!(1), json!(null), json!({"until":"done"})] {
             let error = split_filing(&filing(json!({ "wait": bad }))).unwrap_err();
             assert!(error.contains("`wait`"), "{error}");
         }
-        // Only `wait` is a call flag; every other stray key still fails the record.
         assert!(split_filing(&filing(json!({"wait":false,"status":"done"}))).is_err());
     }
 
@@ -1524,8 +1399,6 @@ mod tests {
                 hold_inline(&orch, "wait-request", None, &[], Duration::from_secs(30)).await
             })
         };
-        // The waiter subscribes before its first read, so the change may land
-        // at any point after the spawn without being missed.
         tokio::task::yield_now().await;
         decline_and_deliver(&orch).await;
         let settled = tokio::time::timeout(Duration::from_secs(10), held)

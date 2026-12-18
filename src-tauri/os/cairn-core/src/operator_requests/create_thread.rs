@@ -1,22 +1,3 @@
-//! `create_thread`: an agent asks the operator for a thread, top-level or
-//! child, and the thread exists only once the operator accepts (tenet 1527).
-//!
-//! Filing freezes the whole act (project, parent, name, charter, definition,
-//! model, opening message) into the request's canonical target, so the act
-//! binding names every field and acceptance creates exactly what the card
-//! showed. Nothing about the thread exists before acceptance: no row, alias,
-//! session, private store or announcement. Filing never waits; the verdict
-//! wakes the requester.
-//!
-//! Acceptance dispatches the birth under this consumer's exclusion. The birth
-//! ([`crate::threads::crud::birth_conn`]) and the attempt's settled report
-//! commit in one transaction on the local database that holds both threads
-//! and requests, so an attempt still acting after a restart proves no thread
-//! was born, and recovery performs the same birth under the same claim. The
-//! channel surface, the insert announcement and the opening message are
-//! queued in that transaction as a `thread_birth` outbox item, delivered after
-//! commit; a retry of them never births again.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -32,28 +13,19 @@ use cairn_core_base::storage::{DbError, RowExt};
 
 pub(crate) const ACTOR: &str = "threads.create";
 const KIND: &str = "create_thread";
-/// How long a charter may be: bounded so the card stays readable, and refused
-/// past it rather than truncated.
 pub const MAX_CHARTER_BYTES: usize = 32 * 1024;
 const MAX_OPENING_BYTES: usize = 64 * 1024;
 const RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The one sentence a filing replies with: what the agent's write did, in
-/// the words the Thread role prompt, the delegation skill and the docs use.
 pub fn filed_reply(request_uri: &str) -> String {
     format!(
         "The thread does not exist yet; request {request_uri} is with the operator, and the verdict will wake you."
     )
 }
 
-/// What a thread collection append asks for, before it is frozen.
 pub struct ThreadAsk {
     pub project_key: String,
-    /// The parent's home as the append addressed it; `None` for top level.
     pub parent: Option<cairn_uri::ThreadHome>,
-    /// The parent's stable id, when the door already resolved it to check
-    /// who may ask: freezing uses that thread and no other, refusing if its
-    /// home has moved since rather than resolving the name again.
     pub parent_id: Option<String>,
     pub name: String,
     pub charter: String,
@@ -71,10 +43,6 @@ pub fn decode_act(target: Option<&str>) -> Result<CreateThreadAct, String> {
     serde_json::from_str(target).map_err(|error| format!("the thread act is unreadable: {error}"))
 }
 
-/// Resolve and validate an ask into the act the card will show and the birth
-/// will perform. Refuses, with the reason, anything the birth would refuse
-/// now: a name that resolves (a former address included), a missing, closed
-/// or nested parent, an unreadable definition, a model the catalog refuses.
 pub async fn freeze(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -176,11 +144,6 @@ pub(super) async fn project_by_key(
     .ok_or_else(|| format!("project {key} does not exist"))
 }
 
-/// Whether the act can be performed now exactly as frozen: the project and
-/// its displayed key stand, the parent is the same open top-level thread at
-/// the address the card showed, the address resolves to no thread (a former
-/// address included), and the definition and model still resolve to what was
-/// frozen. Nothing is followed or substituted; the reason says what moved.
 async fn available(orch: &Orchestrator, act: &CreateThreadAct) -> Result<(), String> {
     let db = orch.db.for_project(&act.project_key).await;
     let (project_id, key) = project_by_key(&db, &act.project_key).await.map_err(|_| {
@@ -269,9 +232,6 @@ async fn available(orch: &Orchestrator, act: &CreateThreadAct) -> Result<(), Str
     Ok(())
 }
 
-/// File the request for a frozen act. Called only by the thread collection
-/// appends, after their own authority checks; the generic `cairn://requests`
-/// filing refuses this kind. Never waits: the verdict wakes the requester.
 pub async fn file(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -286,8 +246,6 @@ pub async fn file(
         principal,
         ..
     } = super::origin(orch, request).await?;
-    // A thread asking (its session, or a task it spawned) is bound by id, so
-    // a request it leaves behind when it closes is never carried out.
     act.requester_thread_id = match cairn_uri::parse_uri(&origin_uri)
         .as_ref()
         .and_then(cairn_uri::thread_root)
@@ -343,8 +301,6 @@ pub async fn file(
     Ok(filed)
 }
 
-/// The requests an owner has asked for that have not yet settled: what its
-/// seed and its child list show as pending, never as threads.
 pub async fn pending_for(
     orch: &Orchestrator,
     origin_uri: &str,
@@ -378,7 +334,6 @@ pub async fn pending_for(
     Ok(out)
 }
 
-/// The address the requested thread would have.
 pub fn thread_home(act: &CreateThreadAct) -> cairn_uri::ThreadHome {
     match &act.parent_home {
         Some(parent) => cairn_uri::ThreadHome::nested(parent.clone(), act.name.clone()),
@@ -401,9 +356,6 @@ fn accepted_act(acceptance: &RequestAcceptance) -> Result<CreateThreadAct, Strin
     Ok(act)
 }
 
-/// Why a birth did not happen: the act can no longer be performed as frozen
-/// (settled, visibly, with nothing created), or something that may pass on a
-/// retry (left acting for recovery, never turned into a terminal outcome).
 enum NotBorn {
     Unavailable(String),
     Retry(String),
@@ -413,7 +365,6 @@ pub(crate) struct CreateThreadConsumer {
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Register the consumer; the orchestrator does this as it is built.
 pub(crate) fn register(orch: &Orchestrator) -> Result<(), String> {
     orch.operator_requests
         .register(Arc::new(CreateThreadConsumer {
@@ -421,9 +372,6 @@ pub(crate) fn register(orch: &Orchestrator) -> Result<(), String> {
         }))
 }
 
-/// The recovery sweep, started with the other background workers: its first
-/// pass runs at once, so a birth a previous process claimed and did not
-/// finish completes at startup without a new press.
 pub(crate) fn spawn_recovery(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let mut interval = tokio::time::interval(RECOVERY_INTERVAL);
@@ -437,10 +385,6 @@ pub(crate) fn spawn_recovery(orch: Orchestrator) {
     });
 }
 
-/// Finish every claimed birth a previous process left acting, under the same
-/// exclusion dispatch holds. The birth and its report commit together, so an
-/// acting attempt bore no thread: revalidate and perform the same birth under
-/// the same claim.
 pub(crate) async fn recover(orch: &Orchestrator) -> Result<(), String> {
     let adapter = orch.operator_requests.consumer(KIND)?;
     {
@@ -475,9 +419,6 @@ pub(crate) async fn recover(orch: &Orchestrator) -> Result<(), String> {
     }
 }
 
-/// Test hooks for crates whose tests ask for threads through the doors:
-/// the operator's acceptance or decline, and the outbox pass a running app
-/// makes on its own.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use cairn_common::identity::*;
@@ -485,7 +426,6 @@ pub mod testing {
 
     use crate::orchestrator::Orchestrator;
 
-    /// A verified desktop operator, as the desktop's credential proves one.
     pub fn operator() -> (PrincipalRef, AppearanceSnapshot) {
         let principal = PrincipalRef::Machine {
             device_id: "test-device".into(),
@@ -517,7 +457,6 @@ pub mod testing {
         (principal, appearance)
     }
 
-    /// The newest open `create_thread` request.
     pub async fn newest_open(orch: &Orchestrator) -> OperatorRequest {
         cairn_db::storage::requests::list_requests(
             &orch.db.local,
@@ -536,14 +475,12 @@ pub mod testing {
         .expect("an open create_thread request")
     }
 
-    /// Deliver the request outbox once, as the running app's sweep does.
     pub async fn drain(orch: &Orchestrator) {
         crate::operator_requests::delivery::drain_once(orch)
             .await
             .unwrap();
     }
 
-    /// Accept `request` as the operator, at the facts its card shows.
     pub async fn accept(orch: &Orchestrator, request: &OperatorRequest) -> Result<(), String> {
         let request = crate::operator_requests::get(orch, &request.id)
             .await?
@@ -565,8 +502,6 @@ pub mod testing {
         }
     }
 
-    /// Accept the newest open request and deliver what that leaves, so the
-    /// thread it asked for exists when this returns.
     pub async fn accept_newest(orch: &Orchestrator) {
         let request = newest_open(orch).await;
         accept(orch, &request).await.unwrap();
@@ -574,7 +509,6 @@ pub mod testing {
         drain(orch).await;
     }
 
-    /// Decline `request` as the operator with `reason`.
     pub async fn decline(orch: &Orchestrator, request: &OperatorRequest, reason: &str) {
         let (principal, appearance) = operator();
         crate::operator_requests::decline(
@@ -590,8 +524,6 @@ pub mod testing {
     }
 }
 
-/// Perform the birth, or settle why it cannot happen. `recheck` is the
-/// claim and snapshot recheck the caller just made.
 async fn settle(
     orch: &Orchestrator,
     context: &AcceptedRequestContext,
@@ -641,13 +573,9 @@ async fn birth(
     };
     crate::threads::crud::validate_create(&input)
         .map_err(|error| NotBorn::Unavailable(error.to_string()))?;
-    // Whether the model can be had was revalidated with the act; reading the
-    // agent files for its host is setup, retried under the same claim.
     let host = crate::threads::crud::prepare_host(orch, &db, &input)
         .await
         .map_err(|error| NotBorn::Retry(error.to_string()))?;
-    // The attempt's own id: a birth retried after a restart reopens the same
-    // private store rather than leaving another behind.
     let id = acceptance.attempt_id.clone();
     let store_path = crate::threads::crud::prepare_store(&db, &id)
         .await
@@ -673,9 +601,6 @@ async fn birth(
                 fence_conn(conn, &act).await?;
                 let thread =
                     crate::threads::crud::birth_conn(conn, &input, &id, now, &birth).await?;
-                // The opening is the session's first input, handed over with
-                // the birth itself: written once or not at all, and taken
-                // from the push queue once by the session's first turn.
                 if let Some(opening) = &act.opening {
                     let job = crate::threads::live_session_job_id_conn(conn, &thread.id)
                         .await?
@@ -724,7 +649,6 @@ async fn birth(
         Err(error) => {
             crate::threads::crud::discard_store(&id, &store_path).await;
             Err(match error {
-                // The birth's own refusals: a name taken, a parent closed.
                 DbError::Row(why) => NotBorn::Unavailable(why),
                 other => NotBorn::Retry(other.to_string()),
             })
@@ -732,11 +656,6 @@ async fn birth(
     }
 }
 
-/// The approved coordinates, checked inside the birth's own transaction so
-/// nothing between the last validation and the commit can move them: the
-/// project still has the key the card showed, the parent is the same open
-/// top-level thread at the home the card showed, and the thread that asked
-/// is still open. A difference refuses the birth with its reason.
 async fn fence_conn(
     conn: &cairn_db::storage::TrackedConnection,
     act: &CreateThreadAct,
@@ -783,11 +702,6 @@ async fn fence_conn(
     Ok(())
 }
 
-/// The work a committed birth left for after its commit, from its outbox
-/// item. Repeating it never births again and never delivers the opening twice:
-/// the surface is ensured, the announcement only invalidates, and the opening
-/// is already queued for the session by the birth, so this only nudges the
-/// session to take it.
 pub(crate) async fn deliver_birth(orch: &Orchestrator, payload: &Value) -> Result<(), String> {
     let thread_id = payload
         .get("thread_id")
@@ -802,7 +716,6 @@ pub(crate) async fn deliver_birth(orch: &Orchestrator, payload: &Value) -> Resul
         .await
         .map_err(|error| error.to_string())?
     else {
-        // Deleted since its birth: nothing is left to announce or greet.
         return Ok(());
     };
     if thread.parent_thread_id.is_none() {
@@ -830,7 +743,6 @@ pub(crate) async fn deliver_birth(orch: &Orchestrator, payload: &Value) -> Resul
     Ok(())
 }
 
-/// The frozen opening of a birth's outbox item, if it has one.
 pub(crate) fn birth_opening(payload: &Value) -> Option<CreateThreadOpening> {
     payload
         .get("opening")
@@ -856,8 +768,6 @@ impl RequestConsumer for CreateThreadConsumer {
         Ok(())
     }
 
-    /// The card is the frozen act; whether it can be performed now is the
-    /// availability, so a taken name or a renamed parent disables Accept.
     async fn facts(
         &self,
         orch: &Orchestrator,
@@ -880,8 +790,6 @@ impl RequestConsumer for CreateThreadConsumer {
         })
     }
 
-    /// At acceptance, at claim, and again on recovery: the act can still be
-    /// performed exactly as frozen.
     async fn validate_snapshot(
         &self,
         orch: &Orchestrator,
@@ -904,8 +812,6 @@ impl RequestConsumer for CreateThreadConsumer {
         Err("create_thread names no executor".into())
     }
 
-    /// Only this consumer's pre-birth refusal reports through the generic
-    /// path; a birth's success is reported inside its own transaction.
     async fn verify_report(
         &self,
         _: &Orchestrator,
@@ -926,10 +832,6 @@ impl RequestConsumer for CreateThreadConsumer {
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
-        // The primitive holds `exclusion` and has rechecked the claim and the
-        // snapshot. A retryable failure leaves the attempt acting for
-        // recovery: returning it would record an inconclusive outcome, which
-        // a later birth could never upgrade.
         let act = accepted_act(context.acceptance())?;
         if let Err(error) = settle(orch, context, &act, Ok(())).await {
             tracing::warn!(attempt = %context.acceptance().attempt_id, %error, "create_thread birth left for recovery");
@@ -1036,8 +938,6 @@ mod tests {
             .unwrap()
     }
 
-    /// A JSON path's text in the report of the attempt `requests.current_attempt`
-    /// names, which is what `harness.thread-create-outcomes-recorded` reads.
     async fn current_report(orch: &Orchestrator, request: &str, path: &str) -> Option<String> {
         orch.db
             .local
@@ -1078,7 +978,6 @@ mod tests {
             )
         );
         assert_eq!(filed.request.state, RequestState::Open);
-        // Nothing about the thread exists: no row, address, session or announcement.
         assert_eq!(threads_named(&orch, "latency").await, 0);
         assert_eq!(
             count(&orch, "SELECT count(*) FROM thread_address_aliases").await,
@@ -1119,7 +1018,6 @@ mod tests {
         assert_eq!(jurisdiction.as_deref(), Some(CHARTER));
         let done = stored(&orch, &filed.request.id).await;
         assert_eq!(done.state, RequestState::Done);
-        // The metric's done path, and the join to the thread it names.
         assert_eq!(
             current_report(&orch, &filed.request.id, "$.evidence.thread.uri")
                 .await
@@ -1146,7 +1044,6 @@ mod tests {
             .events_named("db-change")
             .iter()
             .any(|event| event["table"] == "threads" && event["action"] == "insert"));
-        // Replaying the outbox births nothing more.
         drain(&orch).await;
         assert_eq!(threads_named(&orch, "latency").await, 1);
         assert!(pending_for(&orch, "cairn://p/project/devops")
@@ -1193,14 +1090,12 @@ mod tests {
         let first = ask_for(&orch, "thread-run", ask("latency", Some("devops"), CHARTER))
             .await
             .unwrap();
-        // The same caller retrying the same act gets its request back.
         let again = ask_for(&orch, "thread-run", ask("latency", Some("devops"), CHARTER))
             .await
             .unwrap();
         assert!(!again.created);
         assert_eq!(again.request.id, first.request.id);
         assert_eq!(again.request.requesters.len(), 1);
-        // A different charter, or another requester, is refused naming the first.
         let other = ask_for(
             &orch,
             "thread-run",
@@ -1221,7 +1116,6 @@ mod tests {
             .await,
             1
         );
-        // A decline releases the address.
         decline(&orch, &stored(&orch, &first.request.id).await, "Not now").await;
         let fresh = ask_for(&orch, "thread-run", ask("latency", Some("devops"), CHARTER))
             .await
@@ -1236,7 +1130,6 @@ mod tests {
             .await
             .unwrap();
         accept(&orch, &newest_open(&orch).await).await.unwrap();
-        // The operator creates the same address directly before dispatch.
         crate::threads::crud::create(
             &orch.db.local,
             crate::models::CreateThread {
@@ -1265,7 +1158,6 @@ mod tests {
         assert_eq!(jurisdiction.as_deref(), Some("the operator's own"));
         let settled = stored(&orch, &filed.request.id).await;
         assert_ne!(settled.state, RequestState::Done);
-        // Refused before the claim: the error is stored at `$.error`.
         assert!(current_report(&orch, &filed.request.id, "$.error")
             .await
             .is_some_and(|error| error.contains("already resolves")));
@@ -1314,7 +1206,6 @@ mod tests {
             .await
             .unwrap();
         accept(&orch, &newest_open(&orch).await).await.unwrap();
-        // The previous runner claimed the acceptance and stopped before the birth.
         let attempt = stored(&orch, &filed.request.id).await.attempts[0].clone();
         store::claim_request(
             &orch.db.local,
@@ -1326,7 +1217,6 @@ mod tests {
         .await
         .unwrap();
         let orch = restart(orch).await;
-        // The dispatch intent never relaunches a claimed act.
         drain(&orch).await;
         assert_eq!(threads_named(&orch, "latency").await, 0);
         recover(&orch).await.unwrap();
@@ -1347,8 +1237,6 @@ mod tests {
         );
     }
 
-    /// A birth that recovery can no longer perform settles with its reason at
-    /// `$.evidence.error`, creates nothing, and leaves the operator's thread be.
     #[tokio::test]
     async fn a_claimed_birth_whose_address_was_taken_settles_with_its_reason() {
         let (orch, _) = fixture().await;
@@ -1395,10 +1283,6 @@ mod tests {
         );
     }
 
-    /// The window between the last validation and the birth's commit: the
-    /// parent is renamed after the claim's recheck passed. The fence inside
-    /// the birth transaction refuses it, so nothing is born at the new home
-    /// and the request does not report success.
     #[tokio::test]
     async fn a_parent_renamed_after_validation_is_refused_inside_the_birth() {
         let (orch, _) = fixture().await;
@@ -1426,7 +1310,6 @@ mod tests {
         .await
         .unwrap();
         let act = accepted_act(context.acceptance()).unwrap();
-        // Validation passed here; the rename lands before the transaction.
         orch.db
             .local
             .execute(
@@ -1446,8 +1329,6 @@ mod tests {
         );
     }
 
-    /// A request outlives nothing it was asked by: once the asking thread
-    /// closes, the card cannot be accepted and nothing is created.
     #[tokio::test]
     async fn a_request_whose_asking_thread_closed_cannot_be_accepted() {
         let (orch, _) = fixture().await;
@@ -1475,8 +1356,6 @@ mod tests {
         assert_eq!(threads_named(&orch, "surprises").await, 0);
     }
 
-    /// The child door authorizes one parent by id; freezing never swaps in a
-    /// different thread that took that parent's old name meanwhile.
     #[tokio::test]
     async fn freezing_refuses_an_authorized_parent_that_moved_meanwhile() {
         let (orch, _) = fixture().await;

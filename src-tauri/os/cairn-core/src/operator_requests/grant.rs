@@ -1,17 +1,3 @@
-//! `grant`: an agent asks the operator for a standing grant of reach (tenet
-//! 1531), a host it logs in to or a signed-in tool, under a label its
-//! holder's runs then cite with `run`'s `grants`.
-//!
-//! Filing resolves the ask once and freezes it into the request's canonical
-//! target ([`GrantAct`]): the executor's triple, each reach's widening, the
-//! tool account the executor observes, the holder and the lifetime. The card
-//! prints only that act, the press signs its material projection, and
-//! acceptance mints exactly its rows. Nothing is resolved again: the facts
-//! and every snapshot check confirm that what was frozen still holds (the
-//! same device, the same observed account, an executor that carries the
-//! widening) and refuse when it does not, so the agent files again rather
-//! than the operator's press silently binding something else.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -37,11 +23,9 @@ use cairn_core_base::storage::{DbError, RowExt};
 
 pub(crate) const ACTOR: &str = "harness.grants";
 const KIND: &str = "grant";
-/// The keys a `grant` filing carries flat beside `kind` and `rationale`.
 const FLAT_KEYS: [&str; 4] = ["label", "reach", "lifetime", "executor"];
 const SHAPE: &str = "a grant filing is {kind:\"grant\", label, reach:[{kind:\"host\", account:\"user@host\"} | {kind:\"tool\", tool:\"gh\", account?}], lifetime?: \"always\"|\"once\", executor?, rationale}";
 
-/// What a filing names, before Cairn resolves it.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrantTarget {
@@ -53,8 +37,6 @@ struct GrantTarget {
     executor: Option<String>,
 }
 
-/// Lift a `grant` filing's flat keys into its `target`, so the shared filing
-/// record keeps refusing every stray key. Other kinds pass untouched.
 pub(crate) fn lift_filing(payload: &mut Value) -> Result<(), String> {
     if payload.get("kind").and_then(Value::as_str) != Some(KIND) {
         return Ok(());
@@ -84,8 +66,6 @@ fn parse_target(raw: Option<&Value>) -> Result<GrantTarget, String> {
     serde_json::from_value(raw.clone()).map_err(|error| format!("{error}; {SHAPE}"))
 }
 
-/// One reach as filed, refusing the kinds this version does not grant with
-/// what to do instead.
 fn parse_reach(raw: &Value) -> Result<ReachAsk, String> {
     match raw.get("kind").and_then(Value::as_str) {
         Some("folder") | Some("device") => Err(
@@ -98,8 +78,6 @@ fn parse_reach(raw: &Value) -> Result<ReachAsk, String> {
     }
 }
 
-/// The canonical stored target: one encoding, so the store, the digest and
-/// the coalescing key all name the same bytes.
 pub fn encode_act(act: &GrantAct) -> Result<String, String> {
     serde_json::to_string(act).map_err(|error| format!("the grant act is unencodable: {error}"))
 }
@@ -114,13 +92,11 @@ pub fn decode_act(target: Option<&str>) -> Result<GrantAct, String> {
     Ok(act)
 }
 
-/// Two filings coalesce exactly when their frozen acts are equal.
 pub(crate) fn coalescing_key(encoded: &str) -> String {
     use sha2::Digest;
     format!("{KIND}:{:x}", sha2::Sha256::digest(encoded.as_bytes()))
 }
 
-/// The executor a grant lives on, as the registry and its link describe it now.
 pub(crate) struct LiveExecutor {
     pub executor_id: String,
     pub device_id: String,
@@ -141,7 +117,6 @@ impl LiveExecutor {
         }
     }
 
-    /// Refuse an executor that would drop a cited widening.
     pub(crate) fn carries_grants(&self) -> Result<(), String> {
         match self.peer {
             Some(peer) if peer.supports(PeerFeature::StandingGrants) => Ok(()),
@@ -155,8 +130,6 @@ impl LiveExecutor {
         }
     }
 
-    /// The account `provider`'s login selects on this machine, as its
-    /// executor asserts it. Missing is a refusal, never "any account".
     pub(crate) fn observed_account(&self, provider: &str) -> Result<String, String> {
         let label = model::withheld_provider(provider)
             .map(|tool| tool.tool)
@@ -179,7 +152,6 @@ impl LiveExecutor {
     }
 }
 
-/// The live state of the executor with this stable id, or why there is none.
 pub(crate) fn live_executor(
     orch: &Orchestrator,
     executor_id: &str,
@@ -210,10 +182,6 @@ async fn project_key(orch: &Orchestrator, project_id: &str) -> Result<String, St
         .ok_or_else(|| format!("project {project_id} does not exist"))
 }
 
-/// Resolve and freeze a filing into the act the card shows and acceptance
-/// mints. Refuses, before anything is persisted, a reach the asking run
-/// already has, a label its holder holds for something else, an account the
-/// executor does not observe, and an executor that cannot carry a grant.
 pub(crate) async fn freeze(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -242,8 +210,6 @@ pub(crate) async fn freeze(
     };
     let live = live_executor(orch, &executor_id)?;
     live.carries_grants()?;
-    // A run whose fence is `allow` already reaches every host and login the
-    // operator's account can; a grant would add only a card.
     if matches!(
         crate::authorization::fence::resolve_fence_policy(orch, Some(&agent.run_id)).await,
         Some(crate::models::Fence::Allow)
@@ -337,9 +303,6 @@ fn resolve_reach(
     }
 }
 
-/// Refuse a filing whose reach the asking run's holder already holds, saying
-/// which label to cite, and one whose label its holder holds for another
-/// reach.
 async fn refuse_held(orch: &Orchestrator, act: &GrantAct, run_id: &str) -> Result<(), String> {
     let held = grants_store::reach_grants_for_project(
         &orch.db.local,
@@ -402,10 +365,6 @@ async fn refuse_held(orch: &Orchestrator, act: &GrantAct, run_id: &str) -> Resul
     Ok(())
 }
 
-/// Whether the frozen act still describes what would be minted now: the
-/// executor connected with the same device, able to carry a grant, and every
-/// tool reach's account still the one observed at filing. Any difference is
-/// a refusal naming it; nothing is re-resolved.
 pub(crate) fn recheck(orch: &Orchestrator, act: &GrantAct) -> Result<(), String> {
     let executor = act.executor().ok_or("the grant names no reach")?;
     let live = live_executor(orch, &executor.executor_id)?;
@@ -416,7 +375,6 @@ pub(crate) fn recheck(orch: &Orchestrator, act: &GrantAct) -> Result<(), String>
     )
 }
 
-/// [`recheck`] against an executor's state as read.
 fn recheck_against(act: &GrantAct, live: &LiveExecutor, runner_device: &str) -> Result<(), String> {
     let executor = act.executor().ok_or("the grant names no reach")?;
     if live.device_id != executor.device_id || runner_device != executor.runner_device_id {
@@ -442,8 +400,6 @@ fn recheck_against(act: &GrantAct, live: &LiveExecutor, runner_device: &str) -> 
     Ok(())
 }
 
-/// The card: the frozen act and the lines derived from it, or why it cannot
-/// be accepted now.
 pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<ActorFacts, String> {
     let act = decode_act(target)?;
     recheck(orch, &act)?;
@@ -476,9 +432,6 @@ fn receipt_id(attempt_id: &str) -> String {
     format!("{KIND}:{attempt_id}")
 }
 
-/// The rows an acceptance mints: one per reach, each bound to the holder and
-/// to the fingerprint of the widening stored beside it, attributed to the
-/// operator who accepted with the asker as provenance.
 pub(crate) fn rows_for(
     act: &GrantAct,
     attempt_id: &str,
@@ -534,8 +487,6 @@ pub(crate) fn rows_for(
         .collect()
 }
 
-/// Mint the act's rows and settle the attempt in one transaction, or settle
-/// why nothing was minted.
 async fn mint(
     orch: &Orchestrator,
     context: &AcceptedRequestContext,
@@ -642,7 +593,6 @@ pub(crate) struct GrantConsumer {
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Register the consumer; the orchestrator does this as it is built.
 pub(crate) fn register(orch: &Orchestrator) -> Result<(), String> {
     orch.operator_requests.register(Arc::new(GrantConsumer {
         gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -676,7 +626,6 @@ impl RequestConsumer for GrantConsumer {
         facts(orch, target).await
     }
 
-    /// At acceptance, at claim, and on recovery: the frozen act still holds.
     async fn validate_snapshot(
         &self,
         orch: &Orchestrator,
@@ -698,8 +647,6 @@ impl RequestConsumer for GrantConsumer {
         Err("grant names its executor in its frozen act".into())
     }
 
-    /// Only a refusal before the mint reports through the generic path; a
-    /// mint's success is reported inside its own transaction.
     async fn verify_report(
         &self,
         _: &Orchestrator,
@@ -799,8 +746,6 @@ mod tests {
         }
     }
 
-    /// The account is observed, never claimed: a claim that differs is
-    /// refused naming both, and the frozen reach names the observed one.
     #[test]
     fn a_claimed_account_that_differs_from_the_observed_login_is_refused() {
         let live = live(current(), Ok("bleugreen"));
@@ -827,8 +772,6 @@ mod tests {
         .is_err());
     }
 
-    /// Missing is a refusal: an environment-token override, a pre-feature
-    /// executor, and no measurements are each refused, never "any account".
     #[test]
     fn an_unobservable_account_and_a_pre_feature_executor_are_refused() {
         let overridden = live(
@@ -852,9 +795,6 @@ mod tests {
         assert!(unmeasured.observed_account("github").is_err());
     }
 
-    /// Identity condition 1: a login that moved between filing and acceptance
-    /// refuses the acceptance; with nothing moved, the minted rows carry the
-    /// stored act's reach and widening exactly.
     #[test]
     fn the_signed_resolution_is_what_gets_minted_or_nothing_is() {
         let act = github_act("bleugreen");
@@ -884,7 +824,6 @@ mod tests {
             Some(act.reach[0].widening.fingerprint().as_str())
         );
         assert_eq!(grant.constraints.holder(), Some(&act.holder));
-        // The accepting operator is the decision actor; the asker is provenance.
         assert_eq!(grant.provenance.decision_actor.as_ref(), Some(&principal));
         assert_eq!(
             grant.provenance.node_uri.as_deref(),

@@ -1,15 +1,3 @@
-//! An upstream pull request whose head branch lives on the fork, stewarded end
-//! to end against real repositories (cairn/9036): filed, adopted, worked on,
-//! and pushed.
-//!
-//! `upstream` and `origin` are bare repositories in a tempdir. The project's
-//! checkout reaches origin through a `url.<dir>.insteadOf` rewrite of a GitHub
-//! URL, and the directory's own path ends `github.com/bleugreen/omlx.git`, so
-//! every reader of origin's name (the configured URL and `git remote get-url`
-//! alike) answers `bleugreen/omlx` while git talks to the directory. GitHub's
-//! reads of the PR are served by a double that logs each call and reports the
-//! PR's head as origin's branch tip, read live, as GitHub reports a fork PR.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -25,8 +13,6 @@ use crate::upstream_contributions::testing::{Fork, HEAD_REF, ORIGIN, PR};
 use cairn_core_base::jj::tests::{git, git_stdout};
 const BRANCH: &str = "agent/project-1-builder-1";
 
-/// A round whose `adopt` act the operator accepted and whose branch is
-/// minted, with everything a test reads afterwards.
 struct Steward {
     orch: Orchestrator,
     root: tempfile::TempDir,
@@ -34,19 +20,15 @@ struct Steward {
     origin: PathBuf,
     upstream_git: PathBuf,
     upstream_refs: BTreeMap<String, String>,
-    /// `owner/name` of the upstream repository, unique to the test so its
-    /// GitHub double is its own.
     upstream: String,
     gh_log: PathBuf,
     jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
     contribution_id: String,
     adopt_id: String,
-    /// The PR's head as filed: work on the fork that its default branch lacks.
     tip: String,
 }
 
-/// Every ref of a repository, by name.
 fn refs(repo: &Path) -> BTreeMap<String, String> {
     git_stdout(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
         .lines()
@@ -59,10 +41,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Through the round's preparation: the PR filed as `execution.contribution`
-/// and imported, the `adopt` act accepted and done, and the round's branch
-/// minted at the fork tip with merge catch-up mode set by the accepting
-/// operator. `None` when jj is not resolvable here.
 async fn adopted() -> Option<Steward> {
     let orch = fixture().await;
     let Fork {
@@ -78,9 +56,6 @@ async fn adopted() -> Option<Steward> {
     } = crate::upstream_contributions::testing::fork(&orch, "project").await?;
     let upstream_refs = refs(&upstream_git);
 
-    // Filing `execution.contribution: "#5780"` reads the PR on GitHub, records
-    // it with its head as imported, and files `adopt` for the thread naming
-    // it; the execution it starts stewards that row.
     let named = ContributionRef::parse(&serde_json::json!(format!("#{PR}"))).unwrap();
     let checked = filing::check(&orch, "project", Some(1), &named, None, None)
         .await
@@ -124,8 +99,6 @@ async fn adopted() -> Option<Steward> {
     assert_eq!(row.head_repository, ORIGIN);
     let mut target = checked.target.clone();
     target.contribution_id = row.id.clone();
-    // The round runs the bundled build recipe as a contribution launch shapes
-    // it: its PR step pruned, its review and verdict kept.
     let recipe = crate::models::RecipeFile::from_yaml(include_str!(
         "../../../../../packs/core/recipes/build.yaml"
     ))
@@ -186,8 +159,6 @@ async fn adopted() -> Option<Steward> {
     .unwrap()
     .request;
 
-    // The operator accepts `adopt` with a fresh device-owner check; the act
-    // fetches the tip again and journals it.
     let card = get(&orch, &adopt.id).await.unwrap().unwrap();
     assert_eq!(card.state, RequestState::Open);
     let accepted = accept_as(&orch, &card, device_owner(now_ms()))
@@ -208,8 +179,6 @@ async fn adopted() -> Option<Steward> {
     let done = get(&orch, &adopt.id).await.unwrap().unwrap();
     assert_eq!(done.state, RequestState::Done);
 
-    // The round's preparation mints its branch at the adopted tip and sets
-    // merge catch-up mode as the accepting operator.
     let job = crate::execution::jobs::persistence::load_job(
         orch.db.local.clone(),
         "job".to_string(),
@@ -258,13 +227,9 @@ async fn adopted() -> Option<Steward> {
         "{}",
         mode.set_by
     );
-    // The foreign branch never became a name: its observation is gone and no
-    // ref of the backing repository names it.
     let backing = git_stdout(&checkout, &["for-each-ref", "--format=%(refname)"]);
     assert!(!backing.contains("contribution-observed"), "{backing}");
     assert!(!backing.contains(HEAD_REF), "{backing}");
-    // The round's builder, and the review its recipe runs after it on the
-    // same branch.
     orch.db
         .local
         .execute_script(format!(
@@ -291,8 +256,6 @@ async fn adopted() -> Option<Steward> {
     })
 }
 
-/// One sealed commit on the round's branch, writing `file`; returns the new
-/// head.
 fn commit(steward: &Steward, file: &str, contents: &str) -> String {
     let workspace = steward.root.path().join("round");
     if !workspace.exists() {
@@ -313,7 +276,6 @@ fn commit(steward: &Steward, file: &str, contents: &str) -> String {
     head
 }
 
-/// The agent's work this round: one sealed commit on the round's branch.
 fn commit_round(steward: &Steward) -> String {
     commit(
         steward,
@@ -322,9 +284,6 @@ fn commit_round(steward: &Steward) -> String {
     )
 }
 
-/// The round's review writes a verdict at `head`, as the newest version.
-/// Inserted directly: the write path has its own tests, and these test the
-/// gate that reads it.
 async fn verdict(steward: &Steward, head: &str, approved: bool) {
     let data = if approved {
         r#"{"verdict":"approved"}"#
@@ -352,7 +311,6 @@ async fn verdict(steward: &Steward, head: &str, approved: bool) {
         .unwrap();
 }
 
-/// The round's job files `update`, naming only its act.
 async fn file_update(steward: &Steward) -> Result<OperatorRequest, String> {
     file(
         &steward.orch,
@@ -370,7 +328,6 @@ async fn file_update(steward: &Steward) -> Result<OperatorRequest, String> {
     .map(|filed| filed.request)
 }
 
-/// How many `update` cards this round has.
 async fn update_cards(steward: &Steward) -> i64 {
     steward
         .orch
@@ -388,7 +345,6 @@ async fn update_cards(steward: &Steward) -> i64 {
         .unwrap()
 }
 
-/// The card's review row and why it cannot be accepted, if it cannot.
 fn review_of(card: &OperatorRequest) -> (serde_json::Value, Option<String>) {
     let facts = card.facts.as_ref().expect("the card has facts");
     (
@@ -404,13 +360,9 @@ async fn reviewer_node(steward: &Steward) -> String {
         .unwrap()
 }
 
-/// The review approves `head`, the round's job files `update`, and the
-/// operator accepts the card that freezes the fast-forward from the tip to
-/// `head`.
 async fn accepted_update(steward: &Steward, head: &str) -> OperatorRequest {
     verdict(steward, head, true).await;
     let filed = file_update(steward).await.unwrap();
-    // A filing that joins an open card leaves its facts as last published.
     refresh_facts(&steward.orch, &filed.id).await.unwrap();
     let card = get(&steward.orch, &filed.id).await.unwrap().unwrap();
     let (review, unavailable) = review_of(&card);
@@ -439,10 +391,6 @@ async fn accepted_update(steward: &Steward, head: &str) -> OperatorRequest {
     accepted
 }
 
-/// The whole path: filed, adopted, worked on, and pushed. Origin's PR branch
-/// fast-forwards to the round's head and nothing else on origin moves,
-/// upstream is untouched, GitHub is only read, and the act journal records
-/// both acts with the heads they moved between.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_adopted_pr_is_pushed_as_a_fast_forward_of_its_head_branch_alone() {
@@ -522,9 +470,6 @@ async fn an_adopted_pr_is_pushed_as_a_fast_forward_of_its_head_branch_alone() {
     );
 }
 
-/// Someone pushes to the PR's branch after the operator accepted: the claim
-/// sees origin's tip moved, nothing is pushed, their commit stays, and the
-/// card reopens on what stands now.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_head_branch_moved_after_acceptance_pushes_nothing_and_reopens_the_card() {
@@ -573,8 +518,6 @@ async fn a_head_branch_moved_after_acceptance_pushes_nothing_and_reopens_the_car
         .unwrap());
 }
 
-/// Someone outside Cairn (the PR's author, a maintainer) pushes one commit
-/// writing `file` to the PR's head branch on origin; returns that commit.
 fn push_to_pr_branch(steward: &Steward, file: &str, contents: &str) -> String {
     let clone = steward
         .root
@@ -618,7 +561,6 @@ fn push_to_pr_branch(steward: &Steward, file: &str, contents: &str) -> String {
     git_stdout(&clone, &["rev-parse", "HEAD"])
 }
 
-/// The round's builder asks for `merge-origin` on its own branch.
 async fn merge_origin(steward: &Steward) -> Result<String, String> {
     let contribution =
         crate::execution::contribution_branch::job_contribution(&steward.orch.db.local, "job")
@@ -642,18 +584,12 @@ fn origin_head(steward: &Steward) -> String {
     )
 }
 
-/// Neither the PR's branch name nor its observation outlives a merge.
 fn assert_no_foreign_ref(steward: &Steward) {
     let backing = git_stdout(&steward.checkout, &["for-each-ref", "--format=%(refname)"]);
     assert!(!backing.contains("contribution-observed"), "{backing}");
     assert!(!backing.contains(HEAD_REF), "{backing}");
 }
 
-/// The PR's author pushes to its head branch while the round holds it. The
-/// round's `update` is refused naming `merge-origin`; the merge is one
-/// two-parent commit in the store with nothing pushed; the merged head needs a
-/// fresh review; and once approved, `update` fast-forwards origin from exactly
-/// the author's tip to the merge.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_pr_head_moved_during_the_round_is_merged_in_and_update_then_fast_forwards() {
@@ -715,8 +651,6 @@ async fn a_pr_head_moved_during_the_round_is_merged_in_and_update_then_fast_forw
     );
 }
 
-/// The author's push and the round change the same lines: the merge is
-/// refused naming the path, and nothing moves anywhere.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_conflicting_pr_head_move_is_refused_naming_paths_and_moves_nothing() {
@@ -739,9 +673,6 @@ async fn a_conflicting_pr_head_move_is_refused_naming_paths_and_moves_nothing() 
     assert_no_foreign_ref(&steward);
 }
 
-/// With no outside push there is nothing to merge and nothing moves; and the
-/// store-only move is a compare-and-swap, so a bookmark that moved after it
-/// was read is refused rather than overwritten.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn merge_origin_on_a_round_that_already_contains_the_pr_head_merges_nothing() {
@@ -750,8 +681,6 @@ async fn merge_origin_on_a_round_that_already_contains_the_pr_head_merges_nothin
     };
     let round = commit_round(&steward);
 
-    // Origin repointed at another fork with a same-named branch is not the
-    // adopted PR's head repository: nothing is fetched from it.
     let url = git_stdout(&steward.checkout, &["remote", "get-url", "origin"]);
     git(
         &steward.checkout,
@@ -785,8 +714,6 @@ async fn merge_origin_on_a_round_that_already_contains_the_pr_head_merges_nothin
     );
     let stale = round.clone();
     let refused = tokio::task::spawn_blocking(move || {
-        // Read at the adopted tip, but the bookmark has since moved to the
-        // round's commit.
         cairn_core_base::jj::advance_local_bookmark(&jj, &store, BRANCH, &tip, &stale, &[])
     })
     .await
@@ -799,8 +726,6 @@ async fn merge_origin_on_a_round_that_already_contains_the_pr_head_merges_nothin
     );
 }
 
-/// The round's bookmark moves between the merge's plan and its install: the
-/// compare-and-swap refuses, so the later commit stays and nothing is pushed.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_round_that_moves_between_plan_and_install_is_not_overwritten() {
@@ -830,10 +755,6 @@ async fn a_round_that_moves_between_plan_and_install_is_not_overwritten() {
     assert_no_foreign_ref(&steward);
 }
 
-/// An adoption whose verification fails leaves no observation behind: the
-/// observed fork tip is not the one the operator accepted, so verification
-/// refuses it and deletes `refs/cairn/contribution-observed/<id>`, and no
-/// foreign tip outlives the act that fetched it.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_refused_adoption_verification_deletes_its_observation_ref() {
@@ -886,11 +807,6 @@ async fn a_refused_adoption_verification_deletes_its_observation_ref() {
     assert!(!backing.contains("contribution-observed"), "{backing}");
 }
 
-/// A later round's filing reserves the PR and files its `adopt` card, then its
-/// launch stalls past the reservation's lifetime and another filing takes the
-/// PR over. The stale card is refused at acceptance and at dispatch, and
-/// neither the dispatch nor its verification fetches the observation ref or
-/// journals an act for the round that never started.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
@@ -905,8 +821,6 @@ async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
     let target = contribution::decode(first.target.as_deref())
         .unwrap()
         .contribution;
-    // The first round has ended; the next filing reserves the PR for
-    // `execution-2` and files its card.
     sql(
         orch,
         "UPDATE executions SET status='completed' WHERE id='execution'",
@@ -942,9 +856,6 @@ async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
     .await
     .unwrap()
     .request;
-    // Its launch stalls; past the reservation's lifetime another filing takes
-    // the PR over, so `execution-2` can never be inserted. The tip the card's
-    // facts fetched is cleared, to see whether anything fetches it again.
     let claimed = rows::claim(
         db,
         &reserve(filed_at + rows::RESERVATION_TTL_MS + 1),
@@ -971,8 +882,6 @@ async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
         "{refused}"
     );
 
-    // A dispatch and verification of the stale round, as if it had been
-    // accepted before the takeover, refuse before fetching or journalling.
     let (mut filing, act) = contribution::frozen(&first_attempt.acceptance).unwrap();
     filing.execution_id = "execution-2".into();
     let act = act.clone();
@@ -1005,9 +914,6 @@ async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
     );
 }
 
-/// Filing `update` is refused, and nothing is filed, unless the latest review
-/// approves the round's head: with no verdict the reviewer is named, and an
-/// approval of an earlier head names both heads.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_update_the_latest_review_has_not_approved_files_nothing() {
@@ -1034,9 +940,6 @@ async fn an_update_the_latest_review_has_not_approved_files_nothing() {
     assert_eq!(update_cards(&steward).await, 0);
 }
 
-/// An execution started before stewardship required a verdict, on a recipe
-/// with no review that writes one, is told to start a new round rather than
-/// to message a reviewer that cannot approve anything.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_update_from_a_round_whose_recipe_writes_no_verdict_is_refused() {
@@ -1072,9 +975,6 @@ async fn an_update_from_a_round_whose_recipe_writes_no_verdict_is_refused() {
     assert_eq!(update_cards(&steward).await, 0);
 }
 
-/// An approval carries to a head reached from it only through an accepted
-/// replay whose comparison found the patch unchanged. Without that
-/// comparison (as a merge-mode catch-up leaves it) it does not.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_approval_carries_only_across_a_replay_proven_unchanged() {
@@ -1117,8 +1017,6 @@ async fn an_approval_carries_only_across_a_replay_proven_unchanged() {
     assert_eq!(pushed, replayed.as_str());
 }
 
-/// A commit after the card was filed leaves the open card unacceptable with
-/// the reason, and accepting it pushes nothing.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_head_moved_after_filing_leaves_the_card_unacceptable() {
@@ -1144,10 +1042,6 @@ async fn a_head_moved_after_filing_leaves_the_card_unacceptable() {
     assert_eq!(refs(&steward.origin), origin_before, "nothing was pushed");
 }
 
-/// Changes requested after the card was presented void it: before
-/// acceptance, acceptance is refused through the card's facts; after
-/// acceptance, the claim refuses and nothing is pushed or journalled. The
-/// `review` row is printed rather than material only because of these gates.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn changes_requested_after_presentation_void_the_card_and_push_nothing() {
@@ -1189,10 +1083,6 @@ async fn changes_requested_after_presentation_void_the_card_and_push_nothing() {
     assert!(!acts.iter().any(|act| act.act == "update"), "{acts:?}");
 }
 
-/// A withdrawal written while the claim's recheck is in its remote reads is
-/// seen: the approval is read after them, so the claim refuses and nothing is
-/// pushed. The push reads the approval once more itself, immediately before it
-/// starts.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_withdrawal_during_the_claims_remote_reads_pushes_nothing() {
@@ -1232,13 +1122,6 @@ async fn a_withdrawal_during_the_claims_remote_reads_pushes_nothing() {
     assert_eq!(refs(&steward.origin), origin_before, "nothing was pushed");
 }
 
-/// A later round on the stewarded issue names no contribution: the issue
-/// remembers its PR, and the round is filed held on a fresh `adopt` keyed to
-/// its own execution, never on the earlier round's act. The fork moved on
-/// since that act, so the new card freezes the tip as it stands now; once the
-/// operator accepts it the release creates the round's jobs, and the builder's
-/// branch is minted at that tip while its declared base stays the read-only
-/// upstream branch.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builder_starts() {
@@ -1252,15 +1135,12 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
     let (moved, upstream_next) = diverge(&steward).await;
     let upstream_refs = refs(&steward.upstream_git);
 
-    // Preparation names nothing and finds the PR the issue stewards, at its
-    // current head; the preview says why the round adopts again.
     let prepared = filing::prepare_round(orch, "project", 1, None, "build", None, None, None)
         .await
         .unwrap()
         .expect("the issue remembers the PR it stewards");
     assert_eq!(prepared.target.contribution_id, steward.contribution_id);
     assert_eq!(prepared.head_sha, moved);
-    // Naming the same PR explicitly prepares the same round.
     let named =
         ContributionRef::parse(&serde_json::json!(format!("{}#{PR}", steward.upstream))).unwrap();
     let explicit =
@@ -1305,8 +1185,6 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
     assert!(started.account.contains("HELD"), "{}", started.account);
     assert_eq!(update_cards(&steward).await, requests_before);
 
-    // The round is held with no jobs, its snapshot names the same PR, and its
-    // PR step is pruned.
     let round = db
         .query_opt_text(
             "SELECT id FROM executions WHERE issue_id='issue' ORDER BY seq DESC LIMIT 1",
@@ -1347,8 +1225,6 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
         "the PR step is pruned"
     );
 
-    // A fresh adopt card, keyed to this round's execution, freezes the tip
-    // as it stands now rather than reusing the first round's act.
     let key = format!("{}:adopt:{round}", contribution::KIND);
     let adopt_id = db
         .query_opt_text("SELECT id FROM requests WHERE coalescing_key=?1", (key,))
@@ -1408,12 +1284,6 @@ async fn a_remembered_round_adopts_the_current_fork_tip_afresh_before_its_builde
     );
 }
 
-/// The composer starts the next round for the operator. Its adopt card is its
-/// own, keyed to its execution and filed with no run under the operator's
-/// appearance, so the first round's done adoption releases nothing; the round
-/// is held with no jobs until the operator accepts it, and its builder starts
-/// at the fork tip accepted then, writing nothing upstream and running no PR
-/// step.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_accepted_tip() {
@@ -1430,8 +1300,6 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         .lines()
         .count();
 
-    // A caller the transport found no operator in is refused before GitHub
-    // is read or anything is written.
     let refused = filing::prepare_composer_round(
         orch,
         || Ok(None),
@@ -1461,9 +1329,6 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
             .unwrap()
     };
 
-    // A launch that fails once its adoption is filed (here, a graph that
-    // lost its builder after the composer checked it) withdraws exactly that
-    // contribution, tells nobody, starts nothing and hands the PR back.
     let executions_before = db
         .query_opt_i64("SELECT COUNT(*) FROM executions", ())
         .await
@@ -1581,9 +1446,6 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         .unwrap();
     assert_eq!(jobs, Some(0), "no jobs while held");
 
-    // Its own adopt card, filed by the operator from the issue: no run, the
-    // issue as origin and destination, its thread as owner, the operator's
-    // appearance, and nothing told.
     let key = format!("upstream_contribution:adopt:{round}");
     let adopt_id = db
         .query_opt_text("SELECT id FROM requests WHERE coalescing_key=?1", (key,))
@@ -1616,7 +1478,6 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         .unwrap();
     assert_eq!(told, Some(0));
 
-    // The first round's done adoption does not release this round.
     crate::execution::gates::sweep::evaluate_execution(orch, &round)
         .await
         .unwrap();
@@ -1631,7 +1492,6 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
         Some("held")
     );
 
-    // The operator's acceptance is its own act, checked as any adoption's.
     let accepted = accept_as(orch, &card, device_owner(now_ms()))
         .await
         .unwrap();
@@ -1671,14 +1531,8 @@ async fn a_composer_round_holds_on_the_operators_own_adopt_and_starts_at_the_acc
     );
 }
 
-/// End the first round, then move the PR's branch on origin (a reviewer's
-/// suggestion) and upstream's `main` (its own `prefill.rs`) so the fork tip
-/// and the followed branch diverge and conflict, as omlx's did. The `build`
-/// recipe loads from disk, as a launch's does. Returns the fork's new tip and
-/// upstream's new `main`.
 async fn diverge(steward: &Steward) -> (String, String) {
     let orch = &steward.orch;
-    // The round launches `build` from disk, as an agent's append does.
     for (path, body) in [
         (
             "recipes/build.yaml",
@@ -1701,8 +1555,6 @@ async fn diverge(steward: &Steward) -> (String, String) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
     }
-    // The first round has ended, and a reviewer pushed to the PR's branch
-    // since its adopt act fixed the tip.
     sql(
         orch,
         "UPDATE executions SET status='complete' WHERE id='execution'",
@@ -1741,8 +1593,6 @@ async fn diverge(steward: &Steward) -> (String, String) {
     let base = git_stdout(checkout, &["rev-parse", "main"]);
     assert_ne!(moved, steward.tip);
     assert_ne!(moved, base);
-    // Upstream's main moved too, adding its own `prefill.rs`: the fork tip
-    // and the followed branch have diverged and conflict, as omlx's did.
     git(checkout, &["checkout", "-q", "-b", "upstream-next", "main"]);
     std::fs::write(checkout.join("prefill.rs"), "pub fn upstream() {}\n").unwrap();
     git(checkout, &["add", "-A"]);
@@ -1768,10 +1618,6 @@ async fn diverge(steward: &Steward) -> (String, String) {
     (moved, upstream_next)
 }
 
-/// Release a held round whose adopt act is done, and mint its builder's
-/// branch as `branch`. Merge catch-up mode is in force for the branch, set by
-/// `adopt_id`'s acceptance. Returns the builder's declared base and the
-/// commit its branch starts at.
 async fn release_and_mint(
     steward: &Steward,
     round: &str,

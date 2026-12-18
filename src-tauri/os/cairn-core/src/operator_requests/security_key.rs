@@ -1,29 +1,3 @@
-//! Accepting an operator request on a key signature: an enrolled security
-//! key's tap, or this Mac's enrolled key (`security_key_acts::Signer`).
-//!
-//! [`prepare_request_key_verification`] recomputes the card's facts before any
-//! prompt. When they moved materially it answers `changed` and issues nothing;
-//! otherwise it issues one single-use ceremony whose hash is the SHA-256 of the
-//! card's shared material projection (`materiality::project`) under the
-//! ceremony's random id, so what the key signs is what the card showed.
-//!
-//! [`accept_request_key_verification`] verifies the assertion against that
-//! issued hash and the enrolled key (`security_key_acts::verify_issued`), then
-//! runs the same acceptance as every other method ([`super::accept_with`]):
-//! the facts standing now must project to the signed digest under the same
-//! ceremony id ([`super::signature_reasks`]), and the server's own checks
-//! (frozen act, availability, the kind's snapshot validation with the current
-//! executor witness) pass independently. Label-only changes therefore carry and
-//! a fresh salted act binding is minted over the facts actually accepted;
-//! anything the projection covers answers `changed` and ends the ceremony
-//! unconsumed. The ceremony is consumed, the key's counter applied and the
-//! proof recorded in the acceptance's own transaction
-//! (`requests::accept_request_with_key_proof`), so a duplicate or replayed
-//! completion finds it already consumed and accepts nothing.
-//!
-//! Device-owner verification (Touch ID or the Mac password) keeps its existing
-//! path through [`super::accept`], which refuses a key appearance outright.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::requests::materiality::{
     self, compare, needs_reask, summary, Class, Current, Shown,
@@ -43,10 +17,6 @@ use super::{
 use crate::orchestrator::Orchestrator;
 use crate::security::security_key_acts::{self as acts, IssuedChallenge, PresentedProof, Signer};
 
-/// What a press that chose the key gets before any touch: the challenge to
-/// sign, or the card's current facts when they moved since it was shown.
-/// Serialized as the inner value, so the desktop reads a plain challenge or a
-/// plain `changed` outcome.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum RequestKeyChallenge {
@@ -54,8 +24,6 @@ pub enum RequestKeyChallenge {
     Changed(Box<AcceptOutcome>),
 }
 
-/// The local installation and desktop operator credential the keys and
-/// ceremonies of this runner belong to.
 fn scope(orch: &Orchestrator) -> Result<SecurityKeyScope, String> {
     crate::security::local_verification::operator_scope(orch)
 }
@@ -64,9 +32,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Issue the security-key ceremony for accepting what the card shows at
-/// `revision` and `facts_version`. `template` is the desktop operator's
-/// credential-proven appearance; the key will raise it at acceptance.
 pub async fn prepare_request_key_verification(
     orch: &Orchestrator,
     id: &str,
@@ -148,9 +113,6 @@ pub async fn prepare_request_key_verification(
         ceremony.as_str(),
     )
     .map_err(|error| error.to_string())?;
-    // The key signs what the card showed, so it is asked only when that
-    // still carries to what stands now: a projection difference is a
-    // signed difference even where the ruling alone would rebind it.
     let carries = materiality::project(request.kind, &current, ceremony.as_str())
         .map_err(|error| error.to_string())?
         .digest()
@@ -185,11 +147,6 @@ pub async fn prepare_request_key_verification(
     .map(RequestKeyChallenge::Issued)
 }
 
-/// Accept the card a ceremony was issued for, on the key's assertion over it.
-/// `revision` and `facts_version` are the card's values the desktop resends;
-/// the facts version must be the one the ceremony was issued for. Any refusal
-/// or `changed` answer ends the ceremony unconsumed, so it never completes
-/// later; after an acceptance commits, the request itself says so.
 pub async fn accept_request_key_verification(
     orch: &Orchestrator,
     id: &str,
@@ -235,8 +192,6 @@ pub async fn accept_request_key_verification(
         scope: scope.clone(),
         proof: verified.proof,
     };
-    // The card's values as the ceremony recorded them, which the press
-    // resent unchanged (checked above).
     let outcome = accept_with(
         orch,
         id,

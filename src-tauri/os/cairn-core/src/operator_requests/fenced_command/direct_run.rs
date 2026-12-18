@@ -1,25 +1,3 @@
-//! Run requests the filer's own `run` already runs (cairn/9530).
-//!
-//! A raw `fenced_command` filing asks the operator to run one command outside
-//! the filer's fence. When the filer's `run` would already run that exact
-//! command (its fence is `allow`, or the command is a check the project
-//! declares or a dev command the operator accepted), the operator's press adds
-//! nothing, so the filing is carried out through that `run` instead of being
-//! filed: a nested call into the run handler, under the run's own admission,
-//! fence, credential floor and containment. No operator grant is minted and
-//! no request row is written. The reply is the run's result, headed by one
-//! `Adjusted:` line naming the change (tenet 1463).
-//!
-//! A filing with `sandbox: "none"` and a declared filing never take this path:
-//! both ask for what only the operator's act gives.
-//!
-//! The run handler lives above this crate, so the work is split: [`plan`]
-//! judges a filing and builds the nested `run` request, the caller runs it
-//! through the run handler, and [`DirectRun::conclude`] turns what it
-//! answered into the write item's reply. The resource layer's one entry that
-//! answers a filing without filing it tries the read
-//! ([`super::read_alternative::serve_filing`]) first, then this.
-
 use cairn_common::adjustment::Adjustment;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::read::RunBatchEnvelope;
@@ -44,40 +22,24 @@ fn reason(posture: RunPosture) -> &'static str {
     }
 }
 
-/// What a nested run answered with.
 pub struct NestedRun {
     pub envelope: RunBatchEnvelope,
-    /// The batch's handle when the call answered with it and the batch runs
-    /// on; its result reaches the job as a notice.
     pub detached: Option<String>,
 }
 
-/// A filing carried out through the filer's own `run`.
 pub struct RanDirectly {
-    /// The write item's applied summary: what happened, then each
-    /// `Adjusted:` line.
     pub summary: String,
-    /// The run's own result: its output and exit status, or the batch's
-    /// handle when it runs on detached.
     pub text: String,
-    /// `{ranBy, executor, posture}`, and `batch` when the run detached.
     pub data: Value,
-    /// The batch's handle when the run detached.
     pub batch: Option<String>,
 }
 
 impl RanDirectly {
-    /// The summary and the run's result as one reply, for a filing that does
-    /// not hold its call.
     pub fn reply(&self) -> String {
         format!("{}\n\n{}", self.summary, self.text)
     }
 }
 
-/// The command `run` executes for a filing: the filing's command, preceded by
-/// a `cd` into its checkout-relative `cwd` on a line of its own, so a failed
-/// `cd` runs no part of it (as [`super::lift_filing`] rewrites a `cwd`
-/// outside the checkout).
 fn run_command(command: &str, cwd: &str) -> String {
     if cwd.is_empty() {
         command.to_string()
@@ -86,9 +48,6 @@ fn run_command(command: &str, cwd: &str) -> String {
     }
 }
 
-/// The `run` payload a filing becomes. The executor is named on the call, so
-/// it overrides any node default; no `commit_msg`, so a managed branch's
-/// tracked changes are discarded as a `fenced_command` act's are.
 fn run_payload(command: String, timeout: Option<u64>, executor: &str) -> Value {
     let mut item = json!({ "command": command });
     if let Some(timeout) = timeout {
@@ -97,10 +56,7 @@ fn run_payload(command: String, timeout: Option<u64>, executor: &str) -> Value {
     json!({ "commands": [item], "executor": { "name": executor } })
 }
 
-/// A filing the filer's own `run` would run, ready to run: the nested `run`
-/// request and how its call answers, with what the reply and the count need.
 pub struct DirectRun {
-    /// A clone of the filing's callback, as `run` with the filing's command.
     pub request: CallbackRequest,
     pub answer: NestedAnswer,
     posture: RunPosture,
@@ -111,9 +67,6 @@ pub struct DirectRun {
     wait: bool,
 }
 
-/// Judge a run request: `Some` when the filer's own `run` would run it, with
-/// `Err` for a `cwd` filing would refuse too, and `None` to leave it to the
-/// filing path.
 pub async fn plan(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -152,8 +105,7 @@ pub async fn plan(
 
     let mut nested = request.clone();
     nested.tool = "run".into();
-    // The write's tool use is not the run's: without one the batch is never
-    // correlated with, steered through, or parked on the write's call.
+    // WHY: The nested run must not park or steer using the outer write's tool-use identity.
     nested.tool_use_id = None;
     nested.payload = run_payload(command, target.timeout, &executor);
     Some(Ok(DirectRun {
@@ -173,10 +125,6 @@ pub async fn plan(
 }
 
 impl DirectRun {
-    /// The write item's reply to what the nested run answered, and the count:
-    /// the log line and the `fenced_command_ran_directly` runner event, both
-    /// only for a batch `run` carried out, since one it refused started no
-    /// work.
     pub fn conclude(self, orch: &Orchestrator, ran: NestedRun) -> Result<RanDirectly, String> {
         let concluded = conclude(self.posture, &self.executor, self.adjustments, ran);
         if let (Ok(ran), Some(label)) = (&concluded, self.posture.label()) {
@@ -202,10 +150,6 @@ impl DirectRun {
     }
 }
 
-/// The reply to a filing the nested run answered: the run's result headed by
-/// the `Adjusted:` lines, or `Err` when `run` refused the batch. A command
-/// that ran and exited non-zero is still carried out; only a batch that ran
-/// nothing and runs on nowhere was refused.
 fn conclude(
     posture: RunPosture,
     executor: &str,
@@ -252,8 +196,6 @@ fn conclude(
 mod tests {
     use super::*;
 
-    /// The command is judged as `run` executes it, so a checkout-relative cwd
-    /// is a first line of its own that ends the script when it fails.
     #[test]
     fn a_cwd_becomes_the_run_commands_first_line() {
         assert_eq!(run_command("make", ""), "make");
@@ -264,8 +206,6 @@ mod tests {
         );
     }
 
-    /// The filing's timeout is the item's, its executor is the call's, and no
-    /// commit is asked for.
     #[test]
     fn the_run_payload_carries_the_timeout_and_executor_and_no_commit() {
         assert_eq!(
@@ -294,9 +234,6 @@ mod tests {
         }
     }
 
-    /// A batch `run` refused (it ran nothing and runs on nowhere) is the
-    /// item's failure, and so is never counted as a run; a detached batch is
-    /// carried out and names its handle.
     #[test]
     fn a_refused_batch_is_a_failure_and_a_detached_one_a_run() {
         let Err(refused) = conclude(
@@ -335,7 +272,6 @@ mod tests {
             .contains("`run` on studio (`executor:{name:\"studio\"}`)"));
     }
 
-    /// Each posture that runs directly says why in its own words.
     #[test]
     fn each_posture_names_its_reason() {
         assert!(reason(RunPosture::FenceAllows).contains("fence is `allow`"));

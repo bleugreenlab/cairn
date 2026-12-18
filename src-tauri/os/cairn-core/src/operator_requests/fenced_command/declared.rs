@@ -1,23 +1,3 @@
-//! Project-declared approved commands (`approvedCommands` in
-//! `.cairn/config.yaml`), as `fenced_command` resolves, freezes, rechecks and
-//! lands them.
-//!
-//! A declaration is executable text, so it is read only from the project's
-//! governing config: for an in-tree project the default branch's tip, so
-//! changing it means landing a change on that branch under the project's own
-//! landing path; for a workspace-held project the config store's current HEAD,
-//! never a tree. The act binds the default branch's tip and the digest of the
-//! declaration, and every recheck reads the declaration again. A declaration
-//! that changed since the card was shown is a different act and is refused.
-//!
-//! A `lands` act runs at the tip standing when it is claimed (a card may wait
-//! for hours while the branch moves), so what it binds is the declaration and
-//! each param's resolution (for a release version, `sm` from `0.13.8` to
-//! `0.13.9`), never one commit's bytes. Its sealed commit carries
-//! `Cairn-Request-Act: <sha256 of the encoded act>`, and that trailer on the
-//! default branch is how every later path adopts the commit instead of running
-//! the command a second time.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -42,14 +22,10 @@ use crate::config::project_source::{resolve as resolve_project_config, Revision,
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::tree_readers::JjStoreTree;
 
-/// The trailer naming the act a declared command's sealed commit performs.
 pub(crate) const REQUEST_ACT_TRAILER: &str = "Cairn-Request-Act";
 
 pub(crate) const DECLARATION_CHANGED: &str = "the declaration changed since this card was shown; nothing ran. The card is current; accept again to run what main declares now";
 
-/// Refuses a declared command that lands a commit on a project whose
-/// `human_base_merge_policy` is anything but `disabled`: a desktop acceptance
-/// cannot supply the provably-human base-merge approval that policy demands.
 pub(crate) async fn landing_policy(
     orch: &Orchestrator,
     project_id: &str,
@@ -69,8 +45,6 @@ pub(crate) async fn landing_policy(
     Ok(())
 }
 
-/// Plain release versions only: a parameter cannot smuggle prerelease or build
-/// metadata into the command it is substituted into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ReleaseVersion(pub u64, pub u64, pub u64);
 
@@ -96,8 +70,6 @@ impl ReleaseVersion {
         Ok(Self(numbers[0], numbers[1], numbers[2]))
     }
 
-    /// Resolves `sm`, `md` or `lg` against `self` as the current version, or
-    /// accepts a plain `X.Y.Z` strictly greater than it.
     pub(crate) fn resolve(self, requested: &str) -> Result<Self, String> {
         let overflow = || "release version component overflows".to_string();
         match requested {
@@ -120,10 +92,6 @@ impl ReleaseVersion {
         }
     }
 
-    /// Accepts a plain `X.Y.Z` no greater than `self`: a version that a bump
-    /// already set, which is all a publish `action` can release or rehearse
-    /// (its commit is that version's tag or accepted bump). The `sm`, `md` and
-    /// `lg` tiers only ever name a version not bumped yet, so they are refused.
     pub(crate) fn resolve_existing(self, requested: &str) -> Result<Self, String> {
         if matches!(requested, "sm" | "md" | "lg") {
             return Err(format!(
@@ -150,7 +118,6 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// A project's default branch as its store holds it.
 #[derive(Debug, Clone)]
 pub(crate) struct DefaultTip {
     pub(crate) store: PathBuf,
@@ -166,8 +133,6 @@ pub(crate) async fn default_tip(
     default_tip_in(orch, &config).await
 }
 
-/// [`default_tip`] under an already selected config source, so a caller that
-/// also reads a declaration sees the one snapshot that chose the branch.
 async fn default_tip_in(
     orch: &Orchestrator,
     config: &ProjectSourceContext,
@@ -185,8 +150,6 @@ async fn default_tip_in(
         .await
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {project_id} is gone"))?;
-    // Declarations are executable text: an untrusted in-tree project declares
-    // none in force; a Workspace store's are trusted by construction.
     let source = config.source();
     if let Some(checkout) = crate::config::project_settings::untrusted_checkout(&source) {
         return Err(crate::config::library::untrusted_config_reason(
@@ -205,8 +168,6 @@ async fn default_tip_in(
     Ok(DefaultTip { store, branch, tip })
 }
 
-/// The project's selected config source. One that cannot be selected is an
-/// error, never a read of the default branch's tree in its place.
 async fn config_source(
     orch: &Orchestrator,
     project_id: &str,
@@ -221,9 +182,6 @@ async fn config_source(
         })
 }
 
-/// The declaration `name` that `config` governs at the default branch's
-/// `commit`: that commit's tree for an in-tree project, the config store's
-/// pinned HEAD for a workspace-held one.
 fn declaration_at(
     config: &ProjectSourceContext,
     jj: &cairn_core_base::jj::JjEnv,
@@ -267,14 +225,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
-/// SHA-256 of the declaration's canonical JSON encoding.
 pub(crate) fn declaration_digest(spec: &ApprovedCommandSpec) -> Result<String, String> {
     let encoded = serde_json::to_string(spec)
         .map_err(|error| format!("the declaration is unencodable: {error}"))?;
     Ok(sha256_hex(encoded.as_bytes()))
 }
 
-/// The string at top-level `key` of the JSON file `path` at `commit`.
 fn json_key_at(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -293,7 +249,6 @@ fn json_key_at(
         .ok_or_else(|| format!("{path} at {} has no string `{key}`", short(commit)))
 }
 
-/// A declaration resolved against what one filing asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub command: String,
@@ -302,18 +257,11 @@ pub struct Resolved {
 }
 
 fn expand(text: &str, values: &BTreeMap<&str, String>) -> String {
-    // Every placeholder is closed and declared (config validation), and every
-    // value is a validated literal with no braces, so one pass per name is
-    // exact.
     values.iter().fold(text.to_string(), |text, (name, value)| {
         text.replace(&format!("{{{name}}}"), value)
     })
 }
 
-/// Resolve declaration `name` against the params a filing supplied. Pure:
-/// `read_current(path, jsonKey)` reads a release version's current value at
-/// `defined_by_commit`. Only validated literals reach the command (a release
-/// version's digits and dots, or a declared choice), so no shell syntax does.
 pub fn resolve(
     name: &str,
     spec: &ApprovedCommandSpec,
@@ -340,8 +288,6 @@ pub fn resolve(
                 let value = read_current(&current.path, &current.json_key)?;
                 let current_version = ReleaseVersion::parse(&value)
                     .map_err(|error| format!("the current version in {}: {error}", current.path))?;
-                // A command proposes the next version; a publish action
-                // names one a bump already set.
                 let resolved = if spec.action.is_some() {
                     current_version.resolve_existing(asked)
                 } else {
@@ -381,8 +327,6 @@ pub fn resolve(
             seconds.saturating_mul(1_000)
         });
     let publish = |field: &str, declared: &ApprovedCommandPublish| {
-        // A rehearsal of main, and a dev release, keep `main`: the version is
-        // derived from the approved snapshot when the action starts.
         let dev = declared.channel.as_deref() == Some("dev");
         if field == "action" && (declared.rehearsal || dev) && declared.version == REHEARSE_MAIN {
             return Ok(DeclaredPublish {
@@ -446,9 +390,6 @@ pub fn resolve(
     })
 }
 
-/// Every release version still reads, through `read_now`, the value the act
-/// resolved from. The installed app is built from the default branch, so this
-/// is at least as strong as comparing with the running version.
 pub(crate) fn current_unchanged(
     declared: &DeclaredAct,
     read_now: &dyn Fn(&str, &str) -> Result<String, String>,
@@ -467,9 +408,6 @@ pub(crate) fn current_unchanged(
     Ok(())
 }
 
-/// The one executor a declared act runs on: the named one, or else the only
-/// online executor whose credential floor is measured refused and which
-/// advertises every required toolchain.
 fn choose_executor(
     orch: &Orchestrator,
     name: &str,
@@ -526,9 +464,6 @@ fn choose_executor(
     }
 }
 
-/// Freeze a declared filing: the declaration and the versions it reads are
-/// taken at the default branch's tip, never the filer's branch, and a `lands`
-/// act is refused here first when the project's base-merge policy forbids it.
 pub(crate) async fn freeze(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -549,8 +484,6 @@ pub(crate) async fn freeze(
         &tip.tip,
         &|path, key| json_key_at(&jj, &tip.store, &tip.tip, path, key),
     )?;
-    // A dev release's version is derived from the snapshot; freeze it into the
-    // act so the card the operator accepts names the release it starts.
     if let Some(action) = resolved
         .declaration
         .action
@@ -565,9 +498,6 @@ pub(crate) async fn freeze(
                 .map_err(|error| format!("deriving the dev version panicked: {error}"))??,
         );
     }
-    // An action runs no cell, so no machine is chosen for it: the act binds
-    // the operator's own desktop, whose floor the card and acceptance carry
-    // as every fenced_command's does.
     let floor = if resolved.declaration.action.is_some() {
         if target.executor.is_some() {
             return Err(format!(
@@ -607,24 +537,15 @@ pub(crate) async fn freeze(
     })
 }
 
-/// Whether a declared action rehearses the approved main snapshot rather than
-/// a released version.
 pub(crate) fn rehearses_main(action: &DeclaredPublish) -> bool {
     action.rehearsal && action.version == REHEARSE_MAIN
 }
 
-/// Whether a declared action publishes the approved main snapshot to the
-/// desktop dev channel, at the dev version that snapshot derives.
 pub(crate) fn publishes_dev(action: &DeclaredPublish) -> bool {
     action.channel.as_deref() == Some("dev") && action.version == REHEARSE_MAIN
 }
 
-/// What the declared act's card says it does, beside the command.
-///
-/// This sentence uses only the frozen act/declaration and the executor's
-/// display name. That is why materiality can treat it as Printed: the signed
-/// projection already covers every non-label input. Adding live confinement
-/// or floor inputs here requires revisiting that ruling and the projection.
+// WHY: The consequence is printed-only because all non-label inputs are already signed. Revisit the material projection before adding a live input.
 pub(crate) fn card_consequence(
     act: &FencedCommandAct,
     declared: &DeclaredAct,
@@ -693,8 +614,6 @@ pub(crate) fn card_consequence(
     )
 }
 
-/// SHA-256 of the act's canonical encoding: what its sealed commit's
-/// `Cairn-Request-Act` trailer names.
 pub fn act_sha(act: &FencedCommandAct) -> Result<String, String> {
     Ok(sha256_hex(super::encode_act(act)?.as_bytes()))
 }
@@ -703,8 +622,6 @@ fn act_trailer(act_sha: &str) -> String {
     format!("{REQUEST_ACT_TRAILER}: {act_sha}")
 }
 
-/// The sealed commit's message: the declared subject, then the act's and the
-/// attempt's trailers.
 pub(crate) fn sealed_message(subject: &str, act_sha: &str, attempt_id: &str) -> String {
     format!(
         "{subject}\n\n{}\n{}\n",
@@ -735,9 +652,6 @@ fn store_git_text(store: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Why `commit` is not the commit this act lands, or `None` when it is: one
-/// parent, authored by Cairn's managed identity, carrying the act's trailer
-/// as a line of its own, and changing only paths inside `lands.paths`.
 fn not_the_landing(
     store: &Path,
     commit: &str,
@@ -789,8 +703,6 @@ fn not_the_landing(
     Ok(None)
 }
 
-/// The commit on the default branch's first-parent line after
-/// `defined_by_commit` that is this act's landing, if one is.
 pub(crate) fn adopted_commit(
     store: &Path,
     defined_by_commit: &str,
@@ -821,8 +733,6 @@ pub(crate) fn adopted_commit(
     Ok(None)
 }
 
-/// The sealed tree reads, for every release version, the value the card
-/// resolved: the command did what the operator accepted.
 pub(crate) fn sealed_reads_resolved(
     orch: &Orchestrator,
     store: &Path,
@@ -844,8 +754,6 @@ pub(crate) fn sealed_reads_resolved(
     Ok(())
 }
 
-/// A reported landed commit is on the default branch and is this act's
-/// landing.
 pub async fn verify_landed(
     orch: &Orchestrator,
     act: &FencedCommandAct,
@@ -870,20 +778,12 @@ pub async fn verify_landed(
     }
 }
 
-/// Where a declared act stands at a recheck.
 #[derive(Debug, Clone)]
 pub(crate) enum Standing {
-    /// A `lands` act's commit is already on the default branch.
     Adopted(String),
-    /// Nothing landed, and the act may run at this tip.
     Current(DefaultTip),
 }
 
-/// The declared half of every recheck (acceptance, before the claim, at the
-/// claim, and before each run): an act that already landed is adopted;
-/// otherwise the declaration at the tip must be the one bound, and for a
-/// `lands` act every version it resolved from must still be the tip's and the
-/// base-merge policy must still allow the landing.
 pub(crate) async fn recheck(
     orch: &Orchestrator,
     act: &FencedCommandAct,
@@ -913,7 +813,6 @@ pub(crate) async fn recheck(
     Ok(Standing::Current(tip))
 }
 
-/// The declaration at `tip` is still the one `declared` bound.
 fn digest_unchanged(
     config: &ProjectSourceContext,
     jj: &cairn_core_base::jj::JjEnv,
@@ -928,10 +827,6 @@ fn digest_unchanged(
     Ok(())
 }
 
-/// The declaration half of a chain's recheck: what follows a landing acts
-/// under the declaration the operator accepted, so a declaration changed on
-/// the default branch since then refuses the chain. Unlike [`recheck`], a
-/// landed act is not adopted here: its landing is the chain's premise.
 pub(crate) async fn declaration_unchanged(
     orch: &Orchestrator,
     act: &FencedCommandAct,
@@ -943,27 +838,16 @@ pub(crate) async fn declaration_unchanged(
     digest_unchanged(&config, &jj, &tip, declared)
 }
 
-/// The subject of the commit a declared `bump` lands for `version`.
 pub(crate) fn bump_subject(version: &str) -> String {
     format!("Bump version to {version}")
 }
 
-/// What resolving a release's commit reads of the project's history.
 pub(crate) trait ReleaseHistory {
-    /// The commit tag `tag` names, if the tag exists.
     fn tag_commit(&self, tag: &str) -> Result<Option<String>, String>;
-    /// Whether `commit` is on the default branch.
     fn on_default(&self, commit: &str) -> Result<bool, String>;
-    /// The default branch's first-parent commits whose subject is `subject`,
-    /// newest first, each with its whole message.
     fn landed_with_subject(&self, subject: &str) -> Result<Vec<(String, String)>, String>;
 }
 
-/// The commit a declared `release` of `version` publishes: the tag
-/// `v{version}` when it exists and is on the default branch, else the one
-/// default-branch commit an accepted `bump` landed for that version (its
-/// subject is the bump's and it carries the act trailer). Anything else is
-/// refused: a release never publishes a commit no acceptance landed.
 pub(crate) fn release_commit(
     history: &dyn ReleaseHistory,
     version: &str,
@@ -1005,7 +889,6 @@ pub(crate) fn release_commit(
     }
 }
 
-/// [`ReleaseHistory`] over the project's store at the default branch's tip.
 struct StoreHistory<'a> {
     tip: &'a DefaultTip,
 }
@@ -1060,7 +943,6 @@ impl ReleaseHistory for StoreHistory<'_> {
     }
 }
 
-/// `package.json`'s `version` at `commit` in the project's store.
 fn manifest_version_at(store: &Path, commit: &str) -> Result<String, String> {
     let manifest = store_git_text(store, &["show", &format!("{commit}:package.json")])?;
     serde_json::from_str::<serde_json::Value>(&manifest)
@@ -1070,8 +952,6 @@ fn manifest_version_at(store: &Path, commit: &str) -> Result<String, String> {
         .ok_or_else(|| format!("package.json at {} names no version", short(commit)))
 }
 
-/// The release version `package.json` names at `commit`: what a rehearsal of
-/// the approved main snapshot rehearses.
 pub(crate) async fn version_at(
     orch: &Orchestrator,
     project_id: &str,
@@ -1093,9 +973,6 @@ pub(crate) async fn version_at(
     .map_err(|error| format!("reading the snapshot's version panicked: {error}"))?
 }
 
-/// The dev channel's version of `commit`: the next patch above the X.Y.Z its
-/// `package.json` names, numbered by its first-parent commit count
-/// (`publications::dev_version`).
 pub(crate) async fn dev_version_at(
     orch: &Orchestrator,
     project_id: &str,
@@ -1108,7 +985,6 @@ pub(crate) async fn dev_version_at(
         .map_err(|error| format!("reading the snapshot's dev version panicked: {error}"))?
 }
 
-/// [`dev_version_at`] over a project store already resolved.
 fn dev_version_in(store: &Path, commit: &str) -> Result<String, String> {
     let base = manifest_version_at(store, commit)?;
     let count = store_git_text(store, &["rev-list", "--count", "--first-parent", commit])?;
@@ -1120,9 +996,6 @@ fn dev_version_in(store: &Path, commit: &str) -> Result<String, String> {
         .map_err(|error| format!("package.json at {}: {error}", short(commit)))
 }
 
-/// The default branch's version (`package.json`'s `version` at its tip) and,
-/// once a commit for it landed (its tag, else the accepted bump
-/// [`release_commit`] finds), that commit's time in Unix milliseconds.
 pub(crate) async fn default_version_landed(
     orch: &Orchestrator,
     project_id: &str,
@@ -1143,7 +1016,6 @@ pub(crate) async fn default_version_landed(
     .map_err(|error| format!("reading the default branch's version panicked: {error}"))?
 }
 
-/// [`release_commit`] for `project_id`'s default branch as its store holds it.
 pub(crate) async fn resolve_release_commit(
     orch: &Orchestrator,
     project_id: &str,
@@ -1240,7 +1112,6 @@ mod tests {
         }
     }
 
-    /// One of Cairn's own declarations, as the repository's config holds it.
     fn cairn_declared(name: &str) -> ApprovedCommandSpec {
         let config = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml"),
@@ -1254,9 +1125,6 @@ mod tests {
         cairn_declared("bump")
     }
 
-    /// Cairn's `release` and `rehearse-release` file for the version main is
-    /// at (the retry after a bump) and for an older one, and refuse a version
-    /// no bump has set; `bump` still refuses the current one.
     #[test]
     fn cairns_publish_acts_file_for_the_version_a_bump_already_set() {
         for (name, rehearsal) in [("release", false), ("rehearse-release", true)] {
@@ -1436,8 +1304,6 @@ mod tests {
                 }),
             ]))
         );
-        // A list changes the declaration, so its digest differs from the
-        // single rebuild's.
         let mut rebuild_only = cairn_bump();
         rebuild_only.then = None;
         assert_ne!(
@@ -1477,8 +1343,6 @@ mod tests {
         let error = resolve("release", &release, &asked("latest"), "c", &none).unwrap_err();
         assert!(error.contains("resolves to `latest`, not X.Y.Z"), "{error}");
 
-        // A rehearsal is carried into the act it binds, and is part of the
-        // declaration's digest only when it is set.
         let mut rehearsal = release.clone();
         rehearsal.action = Some(ApprovedCommandAction::Publish(ApprovedCommandPublish {
             rehearsal: true,
@@ -1491,8 +1355,6 @@ mod tests {
             resolved.declaration.declaration_digest
         );
 
-        // A rehearsal of main keeps `main`, never parsing it as X.Y.Z; the
-        // version is the snapshot's, read when the action starts.
         let mut main = rehearsal.clone();
         main.params = BTreeMap::new();
         main.consequence = "Rehearses main.".into();
@@ -1507,7 +1369,6 @@ mod tests {
             .unwrap();
         assert_eq!(action.version, REHEARSE_MAIN);
         assert!(rehearses_main(&action));
-        // A live release of `main` is still refused.
         main.action = Some(ApprovedCommandAction::Publish(publish(REHEARSE_MAIN)));
         let error = resolve("rehearse", &main, &BTreeMap::new(), "c", &none).unwrap_err();
         assert!(error.contains("resolves to `main`, not X.Y.Z"), "{error}");
@@ -1523,8 +1384,6 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
-    /// A rehearsal of main reads the version at the approved snapshot, never
-    /// at the tip that moved on since, through the project's real store.
     #[test]
     fn the_snapshot_version_is_read_at_the_given_commit_not_the_tip() {
         let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {

@@ -1,25 +1,3 @@
-//! `secret_slot`: an agent asks for a named secret; the operator supplies it on
-//! the card, typed or read from a host file by the desktop, and binds it to one
-//! consumer and audience.
-//!
-//! # Why this kind has its own answer path
-//!
-//! The generic accept persists what it accepts immutably, in the attempt's
-//! acceptance and the authorization journal. A value must reach neither, so a
-//! `secret_slot` card is never accepted through it (storage refuses the kind
-//! there). It is answered by [`supply`], which the desktop reaches through its
-//! own operator invoke after a device-owner check: the values go to the
-//! sealed secret store, and one transaction then records the slot, rotates its
-//! grant and settles the request with a presence report.
-//!
-//! # What binds
-//!
-//! The binding is whatever the card showed when the operator pressed Store:
-//! the scope, consumer and audience, which the agent may pre-fill and the
-//! operator may edit. The agent's filing is kept only as the requester's
-//! assertion. The grant minted from the binding is the only thing that lets a
-//! consumer use the value ([`crate::security::broker::slot`]).
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -63,16 +41,10 @@ use crate::orchestrator::Orchestrator;
 pub(crate) const KIND: &str = cairn_common::secret_slot::KIND;
 pub(crate) const ACTOR: &str = "security.secret_slot";
 
-/// How long startup registration of stored slots may take before it is
-/// abandoned (cairn/6176): it runs beside startup, never on its path.
 const STARTUP_REGISTRATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The runner component for `secret_slot`. It publishes card facts; it never
-/// accepts or dispatches, because the kind is answered only by [`supply`].
 pub(crate) struct SecretSlotConsumer;
 
-/// Register the consumer, give the broker its grant store, and register every
-/// stored slot's values for scrubbing in the background.
 pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
     orch.operator_requests
         .register(Arc::new(SecretSlotConsumer))?;
@@ -92,9 +64,6 @@ pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse and check a filing's structured target: its spec's shape, and the
-/// consumer and audience against live configuration. The audience is stored
-/// in its canonical form.
 pub(crate) async fn freeze(
     orch: &Orchestrator,
     target: Option<&Value>,
@@ -126,9 +95,6 @@ pub(crate) async fn freeze(
     Ok(target)
 }
 
-/// The MCP server a consumer names, with the credential key it resolves under:
-/// a workspace server for a workspace slot, the project's own for a project
-/// slot.
 async fn mcp_server(
     orch: &Orchestrator,
     scope: &SlotScope,
@@ -148,7 +114,6 @@ async fn mcp_server(
                 project_id,
             )
             .await?;
-            // Credentials stay keyed by checkout, whichever source declares the server.
             mcp_servers::load_project_mcp_servers(&project.source())
                 .remove(server)
                 .map(|config| (credential_key(server, Some(&project.checkout)), config))
@@ -159,10 +124,6 @@ async fn mcp_server(
     }
 }
 
-/// Resolve a binding to the consumer and canonical audience a grant binds,
-/// checking the audience against what the consumer actually reaches: required
-/// for the storage backend, the remote origin for an MCP server, none for a
-/// local one.
 async fn bind(
     orch: &Orchestrator,
     binding: &SecretSlotBinding,
@@ -217,8 +178,6 @@ async fn bind(
     }
 }
 
-/// What a local MCP server runs, read from its authored configuration: the
-/// bytes its configuration digest covers, never a resolved value.
 fn runs(authored: &McpServerConfig, slot_name: &str) -> cairn_common::secret_slot::SlotMcpRuns {
     let references = |value: &str| {
         value.contains(&format!("${{slot:{slot_name}/"))
@@ -244,25 +203,16 @@ fn runs(authored: &McpServerConfig, slot_name: &str) -> cairn_common::secret_slo
     }
 }
 
-/// The coalescing key: one open card per slot.
 pub(crate) fn coalescing_key(spec: &SecretSlotSpec) -> String {
     format!("{KIND}:{}:{}", spec.scope.key(), spec.name)
 }
 
-/// The request's target identity: the slot's scope and name.
 pub(crate) fn target_identity(spec: &SecretSlotSpec) -> String {
     format!("{}/{}", spec.scope.key(), spec.name)
 }
 
-/// A filled slot: the binding its last supply recorded is one the broker's
-/// admission rule admits now ([`crate::security::broker::slot::admit`]). A
-/// store write that outran its transaction, or a revoked or expired grant, is
-/// not filled, so the next filing offers the card again.
 pub(crate) type Filled = crate::security::broker::slot::Admitted;
 
-/// Whether the slot `name` in `scope` is filled. A store that cannot answer is
-/// an error, never "not filled"; a slot never supplied is not filled whatever
-/// the store's state.
 pub(crate) async fn filled(
     orch: &Orchestrator,
     scope: &SlotScope,
@@ -278,8 +228,6 @@ pub(crate) async fn filled(
     crate::security::broker::slot::filled(&orch.db.local, scope, name).await
 }
 
-/// What the card and the resume text show of a slot: its row's spec, the
-/// store's generation, label and supply time, and the grant's binding.
 fn presence_of(
     row: &SecretSlotRow,
     meta: &cairn_secret_store::SlotMeta,
@@ -323,8 +271,6 @@ fn presence(filled: &Filled) -> SecretSlotPresence {
     )
 }
 
-/// The filled slot a filing is already answered by: same spec, same binding,
-/// no rotation asked. Its last supply's request carries the presence report.
 pub(crate) async fn already_filled(
     orch: &Orchestrator,
     target: &SecretSlotTarget,
@@ -419,8 +365,6 @@ fn spec_of(request: &OperatorRequest) -> Result<SecretSlotTarget, String> {
         .map_err(|error| format!("The request's slot is unreadable: {error}"))
 }
 
-/// The digest an acceptance's binding names: the slot, its reference and
-/// generation, and the consumer and audience bound.
 fn act_digest(acceptance: &SecretSlotAcceptance) -> ActDigest {
     ActDigest::of(KIND, |encoder| {
         encoder.field("name", &acceptance.name);
@@ -443,32 +387,22 @@ fn act_digest(acceptance: &SecretSlotAcceptance) -> ActDigest {
     })
 }
 
-/// The operator's answer to a `secret_slot` card.
 pub struct Supply {
     pub id: String,
     pub revision: i64,
     pub facts_version: i64,
     pub binding: SecretSlotBinding,
     pub source: SlotSource,
-    /// The file the desktop read at the press, in file mode.
     pub source_path: Option<String>,
-    /// Field name to value. Never logged, serialized or stored outside the
-    /// credential store.
     pub values: BTreeMap<String, Zeroizing<String>>,
-    /// The security-key tap that authorizes this supply, when the operator
-    /// chose the key; `None` for the device-owner check.
     pub security_key: Option<SupplyKey>,
 }
 
-/// A key's signature over a supply's issued challenge, and the operator
-/// credential's key scope it was issued in.
 pub struct SupplyKey {
     pub scope: SecurityKeyScope,
     pub presented: PresentedProof,
 }
 
-/// The non-secret terms a key signs for a supply, in the text the encoding
-/// takes. The consumer is encoded as [`act_digest`] encodes it.
 struct SupplyTerms {
     scope: String,
     consumer: String,
@@ -535,8 +469,6 @@ impl SupplyTerms {
     }
 }
 
-/// The supplied values in the card's field order: every field the card names
-/// has a nonblank value and no other is named.
 fn supplied_fields(
     spec: &SecretSlotSpec,
     input: &Supply,
@@ -566,10 +498,6 @@ fn supplied_fields(
     Ok(fields)
 }
 
-/// Issue the security-key challenge for a supply of exactly these values,
-/// binding and source to the card as the operator saw it (`facts_version`).
-/// Nothing is stored; [`supply`] with the same input and the key's assertion
-/// does that, and refuses any input that differs.
 pub async fn prepare_supply_with_key(
     orch: &Orchestrator,
     input: &Supply,
@@ -631,12 +559,7 @@ pub async fn prepare_supply_with_key(
     .await
 }
 
-/// One lock per destination slot (scope and name), held by a supply from its
-/// fresh read of the card and the slot through the store write and the
-/// database commit. Without it two supplies that both read generation N would
-/// both write N+1, and the loser's values could overwrite the winner's under
-/// the winner's grant. Every supply runs in this runner process, so an
-/// in-process lock covers them all, whichever card they came from.
+// WHY: Serialize the read, secret-store write and database commit by destination slot. Otherwise two supplies can write the same generation under the winner's grant.
 fn supply_lock(scope: &SlotScope, name: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -650,8 +573,6 @@ fn supply_lock(scope: &SlotScope, name: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Store the values the operator supplied, bind the slot to what the card
-/// showed, and settle the request with a presence report.
 pub async fn supply(
     orch: &Orchestrator,
     input: Supply,
@@ -660,15 +581,10 @@ pub async fn supply(
 ) -> Result<AcceptOutcome, String> {
     super::validate_operator(principal, appearance)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
-    // A key tap is checked below against the challenge it answers, once the
-    // card and the slot are read under the slot's lock; `appearance` is then
-    // the desktop credential's, which the key raises.
     if input.security_key.is_none() {
         super::meets_policy(RequestKind::SecretSlot, appearance, Some(now_ms))?;
         crate::security::local_verification::admit_appearance(orch, appearance, None).await?;
     }
-    // The destination is the slot's name on the card and the scope the card
-    // shows now; everything below is read fresh under that slot's lock.
     let name = spec_of(&super::require_request(orch, &input.id).await?)?
         .slot
         .name;
@@ -682,8 +598,6 @@ pub async fn supply(
         return Err("Only an open secret_slot request can be supplied".into());
     }
     pinned_binding(&request, &spec_of(&request)?.slot, &input.binding)?;
-    // The card's version against the facts standing at the press, under the
-    // same rule as an acceptance (`super::accept`).
     let adapter = super::consumer(orch, RequestKind::SecretSlot).await?;
     let shown_row = cairn_db::storage::requests::get_facts_version(
         &orch.db.local,
@@ -750,8 +664,6 @@ pub async fn supply(
     let target = spec_of(&request)?;
     let spec = &target.slot;
     let (consumer, audience, _) = bind(orch, &input.binding, &spec.name).await?;
-    // An MCP binding binds the server configuration the card shows now, and
-    // no other: the card's facts carry its digest.
     if let SlotConsumer::McpServer {
         canonical_name: _,
         fingerprint,
@@ -795,13 +707,6 @@ pub async fn supply(
     let previous = secret_slots::get_slot(&orch.db.local, WORKSPACE_ID, &scope, &spec.name)
         .await
         .map_err(|error| error.to_string())?;
-    // The key signed these exact values, binding, source and material facts
-    // under its ceremony; any difference ends the ceremony before anything is
-    // stored. A verified tap is then claimed (ceremony consumed, key checked
-    // active, counter applied) before the sealed store is written, so a
-    // revoked key, an expired ceremony or a replay stops here with nothing
-    // written. A duplicate completion waits on this slot's lock and then finds
-    // its ceremony spent.
     let keyed = match &input.security_key {
         None => None,
         Some(key) => {
@@ -855,8 +760,6 @@ pub async fn supply(
     };
     let at = chrono::Utc::now().timestamp();
     let stored_meta = (|| {
-        // Registered before it is stored: a value the registry cannot protect
-        // is refused, never stored unprotected.
         for (name, value) in &fields {
             let label = spec
                 .fields
@@ -866,9 +769,6 @@ pub async fn supply(
             crate::security::broker::slot::register_supplied(&scope, &spec.name, name, value)
                 .map_err(|reason| format!("{label} was not stored: {reason}."))?;
         }
-        // The supplier is whoever the invoke carrying the press was
-        // attributed to, with the press as its evidence; the asking agent is
-        // the requester, and this runner wrote the bytes.
         let provenance = cairn_secret_store::Provenance {
             requester: Some(requester.principal.clone()),
             supplier: Some(principal.clone()),
@@ -881,10 +781,6 @@ pub async fn supply(
             supplied_at: at,
             via: cairn_secret_store::Via::Request,
         };
-        // The store assigns the reference and the generation. A write that
-        // lands here but not in the transaction below leaves the slot
-        // refused, and not filled, until it is supplied again. A returned
-        // error comes before the store publishes anything.
         crate::security::broker::slot::store_fields(
             &scope,
             &spec.name,
@@ -1022,9 +918,6 @@ pub async fn supply(
         evidence,
     };
     let supplied = match (&keyed, &input.security_key) {
-        // A failure here leaves the claim open: the store was written but the
-        // slot is not bound, so it stays refused until supplied again, and
-        // the claim reads as outcome unknown. The spent ceremony cannot retry.
         (Some(verified), Some(key)) => {
             cairn_db::storage::requests::supply_secret_slot_with_key_proof(
                 &orch.db.local,
@@ -1045,7 +938,6 @@ pub async fn supply(
                 request: super::require_request(orch, &input.id).await?,
             })
         }
-        // A republish or a join landed after the comparison.
         Err(error) if error.to_string().contains("stale") => {
             let summary = if keyed.is_some() {
                 format!(
@@ -1061,9 +953,7 @@ pub async fn supply(
     }
 }
 
-/// The resume text of a supplied slot: presence only. No value, and no
-/// fingerprint of one: a short hash of a low-entropy secret is an offline
-/// guessing oracle.
+// WHY: Do not include a value fingerprint: a hash of a low-entropy secret permits offline guessing.
 pub(crate) fn render_presence(presence: &SecretSlotPresence) -> String {
     let set_at = chrono::DateTime::from_timestamp(presence.set_at, 0)
         .map(|at| {
@@ -1120,8 +1010,6 @@ impl super::registry::RequestConsumer for SecretSlotConsumer {
         request_id: Option<&str>,
         _target: Option<&str>,
     ) -> Result<ActorFacts, String> {
-        // A filing's facts are published after it is stored, from its own
-        // normalized slot; nothing is known before there is a request.
         let document = match request_id {
             None => Value::Null,
             Some(id) => {
@@ -1131,8 +1019,6 @@ impl super::registry::RequestConsumer for SecretSlotConsumer {
                     .ok_or("The request does not exist")?;
                 let target = spec_of(&request)?;
                 let spec = target.slot.clone();
-                // A store that cannot answer shows no current value; the
-                // supply then refuses with the store's own reason.
                 let current = filled(orch, &spec.scope, &spec.name)
                     .await
                     .unwrap_or_else(|error| {

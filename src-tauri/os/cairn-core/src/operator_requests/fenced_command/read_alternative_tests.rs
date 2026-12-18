@@ -35,9 +35,6 @@ fn a_plain_pr_listing_of_this_repository_is_served() {
     );
 }
 
-/// With no GitHub repository established for the project (no remote, a
-/// failed lookup, a local-only project), a listing is never answered from
-/// Cairn's records; it is only pointed at them.
 #[test]
 fn a_listing_of_an_unknown_repository_is_only_covered() {
     let scope = ReadScope {
@@ -62,14 +59,11 @@ fn a_listing_of_an_unknown_repository_is_only_covered() {
 #[test]
 fn a_listing_one_read_cannot_complete_is_covered() {
     let covered = covers("cairn://p/cairn/pull-requests");
-    // Request 205 as filed: a search the listing has no filter for.
     assert_eq!(
         judge("gh pr list --state all --limit 1000 --search 'created:>2026-11-11'"),
         covered
     );
-    // More than one read returns.
     assert_eq!(judge("gh pr list --state all --limit 1001"), covered);
-    // gh's `closed` includes what Cairn records as merged.
     assert_eq!(judge("gh pr list --state closed"), covered);
     assert_eq!(
         judge("gh pr list --state all --json number | jq length"),
@@ -77,9 +71,6 @@ fn a_listing_one_read_cannot_complete_is_covered() {
     );
 }
 
-/// The logs read greps rendered lines, never the raw JSON a file grep
-/// matches, and stops at a scan budget an orchestrator day exceeds, so no
-/// log command is served, however simple.
 #[test]
 fn every_log_command_is_covered_and_none_is_served() {
     for (command, uri) in [
@@ -87,7 +78,6 @@ fn every_log_command_is_covered_and_none_is_served() {
             "grep -F 'retention pass: end=' ~/.cairn/logs/cairn-orch.2026-12-11.jsonl",
             "cairn://logs?process=orch&date=2026-12-11",
         ),
-        // An anchor matches every rendered timestamp and no raw line.
         (
             "grep -E '^2026' ~/.cairn/logs/cairn-orch.2026-12-11.jsonl",
             "cairn://logs?process=orch&date=2026-12-11",
@@ -120,9 +110,7 @@ fn every_log_command_is_covered_and_none_is_served() {
 #[test]
 fn what_no_read_reaches_is_neither() {
     for command in [
-        // Only writes beside the logs.
         "sample cairn-orch 5 -file ~/.cairn/logs/cairn-orch-sample.2026-12-11.txt",
-        // A dev instance's logs, which cairn://logs does not serve.
         "grep x ~/projects/cairn/.cairn-dev/logs/cairn-orch.2026-12-11.jsonl",
         "gh pr view 12",
         "gh pr list -R other/repo",

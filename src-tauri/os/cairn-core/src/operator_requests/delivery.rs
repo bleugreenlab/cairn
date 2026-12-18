@@ -1,5 +1,3 @@
-//! Retry install-local intents into their owning database. Sink receipts use
-//! the intent's stable ID, so commit-before-ack is safe across runner restarts.
 use std::sync::Arc;
 
 use cairn_common::requests::RequestOutbox;
@@ -17,17 +15,10 @@ use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 static KICK: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
-/// Deliver committed intents now instead of at the next interval tick. Called
-/// after a commit that enqueued one, so a card's change event reaches it
-/// within milliseconds of the write. A kick with no pass waiting is kept for
-/// the next one.
 pub(crate) fn kick() {
     KICK.notify_one();
 }
 
-/// Hosts call this once with the other process-lifetime workers. The immediate
-/// first tick recovers committed intents even when no new request is filed;
-/// the interval is the backstop for a commit nobody kicked.
 pub(crate) fn spawn(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let mut passes = 0_u32;
@@ -88,11 +79,7 @@ pub(crate) async fn drain_once(orch: &Orchestrator) -> Result<usize, String> {
 async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
     match intent.kind.as_str() {
         "changed" => {
-            // Every transition enqueues this per member in its own transaction,
-            // so it is the one post-commit signal a waiting filer needs.
             super::wait::request_changed(&intent.request_id);
-            // Requests belong to the install, not to one project's replica. An
-            // unscoped frame invalidates every project's private-request badge.
             orch.services.emitter.emit(
                 "db-change",
                 json!({
@@ -141,8 +128,7 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
             }
         }
         "chain" => {
-            // A wake written before `then` became a list names no ordinal:
-            // its parent's only chain.
+            // WHY: An intent written before chained effects were a list omitted the ordinal; its only slot is zero.
             let ordinal = match intent.payload.get("ordinal") {
                 None => 0,
                 Some(ordinal) => ordinal
@@ -153,7 +139,7 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
             super::chain::process(orch, payload_str(intent, "parent_attempt_id")?, ordinal).await
         }
         "thread_birth" => {
-            // Delivered until acknowledged; every step is safe to repeat.
+            // WHY: The opening input was queued in the birth transaction; replay only nudges its session.
             super::create_thread::deliver_birth(orch, &intent.payload).await
         }
         other => Err(format!("unknown request outbox kind '{other}'")),
@@ -258,8 +244,6 @@ fn wake_content(intent: &RequestOutbox) -> Result<String, String> {
     Ok(super::scrub_text(content))
 }
 
-/// Each named request's outcome as a waiting call would have resumed with it,
-/// so a filer that did not wait reads the same answer.
 async fn outcomes(orch: &Orchestrator, intent: &RequestOutbox) -> Result<String, String> {
     let mut text = String::new();
     let ids = intent
@@ -281,14 +265,12 @@ async fn outcomes(orch: &Orchestrator, intent: &RequestOutbox) -> Result<String,
     Ok(super::scrub_text(text))
 }
 
-/// Whether the run that filed a contribution can still act on its outcome.
 enum Filer {
     Live {
         db: Arc<LocalDb>,
         job_id: String,
         run_id: String,
     },
-    /// Why it cannot: its node ended, or its issue is resolved.
     Gone(&'static str),
 }
 
@@ -331,15 +313,12 @@ async fn filer(orch: &Orchestrator, run_id: &str) -> Result<Filer, String> {
         "cancelled" => return Ok(Filer::Gone("its node was cancelled")),
         _ => {}
     }
-    // The outcome reaches the node's current session, not the filing one.
     let run_id = cairn_core_base::jobs::queries::latest_run_id_for_job(&db, &job_id)
         .await
         .unwrap_or_else(|| run_id.to_string());
     Ok(Filer::Live { db, job_id, run_id })
 }
 
-/// A notice to the live node of run `run_id`, queued for its next turn and
-/// delivered at most once per `key`. Nothing is sent to a filer that is gone.
 pub(crate) async fn notify_filer(
     orch: &Orchestrator,
     run_id: &str,
@@ -363,10 +342,6 @@ pub(crate) async fn notify_filer(
     }
 }
 
-/// One idempotent system direct to a job, keyed by the intent that carries
-/// it. Every urgency but passive also nudges, and the nudge is retried even
-/// when the receipt already exists: a previous process may have stopped
-/// between its commit and its nudge.
 async fn push_to_job(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -410,10 +385,6 @@ async fn push_to_job(
     Ok(())
 }
 
-/// Delivers `content` to an owner: a thread's session, or a parentless issue's
-/// channel. A passive notice rides along with the owner's next turn and
-/// raises no issue attention; anything else wakes the thread or asks for the
-/// issue's attention.
 async fn notify_owner(
     orch: &Orchestrator,
     owner: &str,
@@ -458,10 +429,6 @@ fn gone_notice(home: &str, why: &str) -> String {
     )
 }
 
-/// A request's outcome to the run that filed it. A thread that filed its own
-/// request is woken at the thread. A filer that is gone by delivery cannot act
-/// on it: its owner's settlement line names it and carries the outcome, or,
-/// when no line was written for this filer, its owner is woken here.
 async fn deliver_wake(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
     let destination = intent
         .destination
@@ -469,13 +436,10 @@ async fn deliver_wake(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(),
         .ok_or("request wake lacks destination")?;
     let content = format!("{}{}", wake_content(intent)?, outcomes(orch, intent).await?);
     let parsed = parse_uri(destination);
-    // A thread's own session, top-level or a child, is woken at the thread.
     if parsed.as_ref().and_then(cairn_uri::thread_root).is_some() {
         return notify_owner(orch, destination, intent, &content, DeliveryUrgency::Steer).await;
     }
     match parsed {
-        // Filed before a request's outcome reached its filer: the issue was
-        // the parentless owner.
         Some(CairnResource::Issue { .. }) => {
             notify_owner(orch, destination, intent, &content, DeliveryUrgency::Steer).await
         }
@@ -502,10 +466,6 @@ async fn deliver_wake(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(),
     }
 }
 
-/// The owner's line about a settled request its children filed: the request,
-/// its filers and its outcome, passively, since the filers hold the outcome.
-/// When a filer that still had the outcome coming is gone, the owner is the
-/// only party left to act, so the line wakes it and carries the outcome.
 async fn deliver_settled(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
     let owner = intent
         .destination
@@ -585,8 +545,6 @@ async fn deliver_settled(orch: &Orchestrator, intent: &RequestOutbox) -> Result<
         )
         .await;
     }
-    // A request its filing issue's resolution settled or outlived belongs to
-    // the owner even when a reopen has made the filer look live again.
     let force_owner = intent.payload.get("force_owner") == Some(&json!(true));
     let mut content = format!(
         "Operator request settled, filed by {}:\n{}",
@@ -632,9 +590,6 @@ async fn deliver_settled(orch: &Orchestrator, intent: &RequestOutbox) -> Result<
     .await
 }
 
-/// One notice in an issue's channel, once per intent. With `attention` it
-/// asks for the operator's attention, unless that was already handled or a
-/// stronger decision is pending; without, it is a line in the channel.
 async fn deliver_issue_notice(
     db: &LocalDb,
     uri: &str,
@@ -658,8 +613,6 @@ async fn deliver_issue_notice(
                  VALUES(?1, 'issue', ?2, 'system', ?3, ?4, 'steer')",
                 params![id.as_str(), issue.issue_id.as_str(), content.as_str(), now],
             ).await?;
-            // Do not re-arm attention after the operator has handled an already
-            // delivered notice, and never replace a stronger human decision.
             if inserted > 0 && attention {
                 conn.execute(concat!("UPDATE issues SET attention = 'needs_input', updated_at = ?2
                     WHERE id = ?1 AND attention IN ('none','idle') AND status NOT IN (", cairn_db::resolved_issue_statuses_sql!(), ")"),
@@ -670,10 +623,6 @@ async fn deliver_issue_notice(
     }).await
 }
 
-/// The owner's one notice, per resolution edge, that an accepted raw run
-/// request outlived its filing issue's merge or done: still owed, with its
-/// inputs held. Withdrawal is offered only while no machine may have been
-/// sent the act; a request that settled first is told by its settlement.
 async fn deliver_retained(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
     let owner = intent
         .destination
@@ -700,8 +649,6 @@ async fn deliver_retained(orch: &Orchestrator, intent: &RequestOutbox) -> Result
     ) {
         return Ok(());
     }
-    // The intent belongs to the retained request, not one consumer claim.
-    // An authorized restart carry can replace that claim before replay.
     let sent = requests::retained_unsent_attempt(&orch.db.local, &request.id)
         .await
         .map_err(|e| e.to_string())?
@@ -718,7 +665,6 @@ async fn deliver_retained(orch: &Orchestrator, intent: &RequestOutbox) -> Result
     .await
 }
 
-/// Enough of a command to recognise it: its first line, bounded.
 fn command_excerpt(command: &str) -> String {
     const LIMIT: usize = 160;
     let first = command
@@ -795,8 +741,6 @@ async fn deliver_withdrawal(orch: &Orchestrator, intent: &RequestOutbox) -> Resu
         })
         .await
         .map_err(|e| e.to_string())?;
-    // Use the filing job even when it has ended. Retrying addresses the same
-    // job and run, without arming attention or following its filing-time owner.
     if let Some(job) = job {
         push_to_job(
             orch,
@@ -875,8 +819,6 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
                     })
                 }
             }).await.map_err(|e|e.to_string())?;
-            // A replay stays on its committed run even if the destination has
-            // since rotated sessions; it never appends a second live card.
             let run_id = match existing {
                 Some(run) => run,
                 None => thread_run(&db, &thread_id).await?.1,
@@ -936,7 +878,6 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
     Ok(())
 }
 
-/// The request's canonical address, `cairn://requests/{n}`.
 async fn request_uri(orch: &Orchestrator, intent: &RequestOutbox) -> Result<String, String> {
     use cairn_db::storage::address_numbers::{number_of, Numbered};
     number_of(
@@ -1067,7 +1008,6 @@ mod tests {
             .await,
             1
         );
-        // Simulate stopping after sink commit but before acknowledgement.
         db.execute(
             "UPDATE request_outbox SET delivered_at=NULL WHERE id='card'",
             (),
@@ -1195,7 +1135,6 @@ mod tests {
 
         let start_ms = chrono::Utc::now().timestamp_millis();
         for request in [&armed, &cancelled, &pending] {
-            // An identical filing is one watch, not two lifecycle entries.
             for _ in 0..2 {
                 requests::subscribe_settlement(
                     &db,
@@ -1247,8 +1186,6 @@ mod tests {
             .unwrap();
         assert_eq!(filed.len(), 4, "filing events before restart: {filed:?}");
 
-        // The issue's node has no run yet. Queue its direct before trying to
-        // continue it. Fail only the post-delivery consumption of that watch.
         db.execute_batch(&format!(
             "CREATE TRIGGER fail_consumption BEFORE DELETE ON wake_subscriptions
              WHEN OLD.source_ref='{}' BEGIN SELECT RAISE(ABORT, 'fixture crash'); END;",
@@ -1440,8 +1377,6 @@ WHERE filed.project_id=?3"#,
             serde_json::from_str(parsed.content.as_deref().unwrap()).unwrap();
         assert_eq!(content["requestUri"], "cairn://requests/1");
         persist_reference(&db, event.clone()).await.unwrap();
-        // The outbox ack is deliberately absent. A new connection, as on boot,
-        // retries the exact same stable sink receipt.
         let reopened = Arc::new(LocalDb::open(db.path()).await.unwrap());
         persist_reference(&reopened, event.clone()).await.unwrap();
         assert_eq!(
@@ -1455,8 +1390,6 @@ WHERE filed.project_id=?3"#,
         assert!(persist_reference(&reopened, conflicting).await.is_err());
     }
 
-    /// A chat already open on a session reads new rows through a forward delta
-    /// keyed on `session_id`; a card or notice stored without one never arrives.
     #[tokio::test]
     async fn out_of_band_events_reach_an_open_sessions_next_forward_delta() {
         use cairn_db::storage::events::history::{EventFilter, HistoryReader};
@@ -1506,7 +1439,6 @@ WHERE filed.project_id=?3"#,
     async fn parentless_request_attention_is_durable_and_not_rearmed_by_ack_retry() {
         let (_temp, db) = test_db().await;
         insert_run(&db, "run-1").await;
-        // stream-store fixture creates proj/1 as issue-1.
         let uri = db.read(|conn| Box::pin(async move {
             let mut rows = conn.query("SELECT p.key,i.number FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id='issue-1'",()).await?;
             let row = rows.next().await?.unwrap();

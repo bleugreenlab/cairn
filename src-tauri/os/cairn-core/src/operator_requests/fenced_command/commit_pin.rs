@@ -1,6 +1,3 @@
-//! Exact Git roots for accepted raw commands. The local acceptance ledger owns
-//! their lifetime; a ref alone is not evidence that an act was accepted.
-
 use std::future::Future;
 use std::path::Path;
 
@@ -9,10 +6,7 @@ use tokio::sync::{Mutex, MutexGuard};
 
 const PREFIX: &str = "refs/cairn/operator-requests/";
 
-// Only this module writes the private namespace. In particular, the cleanup
-// predicate and deletion must not straddle publication of a staged acceptance.
-// Keep this independent of jj's bookmark writer lock: neither operation
-// imports/exports bookmarks and update-ref uses compare-and-swap.
+// WHY: Serialize the ledger liveness check and deletion with publication of a staged pin. The private ref is not a jj bookmark.
 static PUBLICATION: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,10 +92,6 @@ fn list(repo: &Path, prefix: &str) -> Result<Vec<(String, CommitPin)>, String> {
     .collect()
 }
 
-/// Stage a create-only pin in the same repository that supplies the pinned
-/// executor checkout. The caller keeps the guard until the ledger publication
-/// succeeds or fails, then drops it. A failed publication leaves a safe orphan
-/// for reconciliation; the guard never travels with the queued act.
 pub(crate) async fn stage(
     repo_path: &Path,
     request_id: &str,
@@ -115,8 +105,7 @@ pub(crate) async fn stage(
     let repo = repo_path.to_owned();
     let name = format!("{PREFIX}{request_id}/{acceptance_id}");
     let commit = commit.to_owned();
-    // Move the guard into the blocking task so cancellation cannot release it
-    // before a started ref mutation has completed.
+    // WHY: Cancellation must not release the publication guard while the blocking ref mutation is still running.
     tokio::task::spawn_blocking(move || {
         let git_dir = git(
             &repo,
@@ -146,9 +135,7 @@ pub(crate) async fn stage(
     .map_err(|error| format!("stage accepted commit pin: {error}"))?
 }
 
-/// Remove roots proved not live by the authoritative local acceptance ledger.
-/// The predicate runs inside the publication guard and must not stage another
-/// pin or take an issue resolution lock. A failed read performs no deletions.
+// WHY: The liveness callback runs under the publication lock. It must not stage a pin or acquire the issue resolution guard.
 pub(crate) async fn reconcile<F, Fut>(repo_path: &Path, mut is_live: F) -> Result<usize, String>
 where
     F: FnMut(CommitPin) -> Fut,
@@ -204,8 +191,6 @@ mod tests {
 
         let staged = stage(repo, "request", "acceptance", &commit).await.unwrap();
         let mut cleanup = Box::pin(reconcile(repo, |_| async { Ok(false) }));
-        // Poll once while publication is in flight. This must stop before
-        // consulting a ledger in which the staged acceptance is still absent.
         assert!(
             std::future::poll_fn(|cx| {
                 use std::task::Poll;
@@ -215,8 +200,6 @@ mod tests {
         );
         drop(cleanup);
         drop(staged);
-        // Model publication by letting a new reconciliation see the durable
-        // coordinate.
         assert!(stage(repo, "request", "acceptance", &base).await.is_err());
         assert_eq!(
             reconcile(repo, |pin| {
@@ -242,8 +225,6 @@ mod tests {
         };
         reclaim();
 
-        // Materialize by exact hash from the same source into an independent
-        // Git object database, not by using a shared worktree or the pin name.
         let executor = tempfile::tempdir().unwrap();
         git(executor.path(), &["init", "-b", "main"]).unwrap();
         git(

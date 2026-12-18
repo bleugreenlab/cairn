@@ -1,31 +1,11 @@
-//! The text a refusal appends when a denied `run` item recovered no path, or
-//! when a sandbox profile refused a tool that will not run inside any: a
-//! `fenced_command` request the agent can file itself, or why that act is not
-//! available where the item ran.
-//!
-//! This only chooses words. It files nothing and authorizes nothing: filing is
-//! the agent's own `write`, and only the operator's acceptance runs anything.
-
 use serde_json::json;
 
-/// What a declared check needs instead of an operator request, said by the
-/// denial's offer and by a filing of such a command.
 pub(crate) const DECLARED_CHECK_RUNS_AS_CHECK: &str =
     "This command is a check the project declares, and declared checks already run \
      unfenced as checks: a check request (append {suite} to cairn:~/checks, or \
      `cairn check run <suite>` from a shell) runs it that way and records the verdict, \
      with no operator request needed.";
 
-/// The offer appended to a no-path denial of `command` on `executor` (its
-/// public name).
-///
-/// `on_desktop` is whether that executor is the operator's desktop machine,
-/// the filing's default, so the ready payload can leave it out. `floor` is
-/// whether that executor can take a `fenced_command` now, with the sentence
-/// that says why not. `declared_check` is whether the canonical project
-/// configuration declares the command as a check, which already runs unfenced
-/// through the check cadences. `unsandboxed` asks for the act with no sandbox
-/// (`sandbox:"none"`), for a tool the item's profile refused.
 pub fn offer_for(
     command: &str,
     executor: Option<&str>,
@@ -67,8 +47,6 @@ pub fn offer_for(
         "command": command,
         "rationale": rationale,
     });
-    // The desktop machine is the act's default, so only another executor is
-    // named.
     if !on_desktop {
         payload["executor"] = json!(executor);
     }
@@ -109,7 +87,6 @@ pub fn offer_for(
 mod tests {
     use super::*;
 
-    /// The payload line of an offer, parsed back as the `write` call it is.
     fn filed(offer: &str) -> serde_json::Value {
         let line = offer
             .lines()
@@ -130,7 +107,6 @@ mod tests {
             "the desktop is the default"
         );
         assert!(payload.get("target").is_none());
-        // The payload is exactly what the filing path accepts.
         let parsed = crate::operator_requests::wait::split_filing(payload).unwrap();
         assert!(parsed.wait && parsed.adjustments.is_empty());
 
@@ -146,9 +122,6 @@ mod tests {
         assert!(elsewhere["changes"][0]["payload"].get("sandbox").is_none());
     }
 
-    /// A refusal no profile lifts offers the same request with no sandbox,
-    /// which the filing path parses as that; an executor that cannot take the
-    /// act gets the reason instead of a payload.
     #[test]
     fn an_unsandboxed_offer_files_sandbox_none_or_says_why_not() {
         let command = "echo a; log show --last 1m; echo b";

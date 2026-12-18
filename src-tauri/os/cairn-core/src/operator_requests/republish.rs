@@ -1,13 +1,3 @@
-//! Facts republish themselves when what they describe changes. Emitters send a
-//! [`FactsInput`] naming what moved; the worker maps it to the open requests
-//! whose facts read it and recomputes each through
-//! [`super::publish`], which writes a version only for a change the card
-//! prints or the operator authorises. No timer polls: the material inputs are
-//! events (a link attaching or detaching, a containment re-measurement, the
-//! drain set, main advancing, a check settling, a slot or MCP configuration
-//! write), and the acceptance recomputes at the press whatever the worker
-//! missed. The scratch head is deliberately not an input: it is immaterial.
-
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -19,35 +9,20 @@ use tokio::time::Instant;
 
 use crate::orchestrator::Orchestrator;
 
-/// What moved, as an emitter knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FactsInput {
-    /// An executor's link, health or containment measurement, by stable id.
     Executor(String),
-    /// The fleet's drain set.
     Drains,
-    /// A project's default bookmark moved in the store. Emitted only after the
-    /// move, so a recomputation reads the new tip.
     ProjectMain(String),
-    /// A check verdict settled.
     MainChecks,
-    /// A secret slot's stored value or an MCP server's configuration.
     SecretSlots,
-    /// Every open request, once at startup.
     Sweep,
 }
 
-/// Each request is recomputed at most once per interval, and always once more
-/// after the last signal. The inputs change rarely; this guards a reconnect
-/// or re-measurement loop, capping one request at 30 recomputations a minute
-/// while keeping the card within a glance of the machine. Correctness never
-/// depends on it: the acceptance recomputes at the press.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(2);
 
 static SENDER: OnceLock<mpsc::UnboundedSender<FactsInput>> = OnceLock::new();
 
-/// Every signal sent in this test process, so an emitter's test can assert
-/// when it signalled. Filter by the id an input carries: tests share it.
 #[cfg(test)]
 static SIGNALLED: std::sync::Mutex<Vec<FactsInput>> = std::sync::Mutex::new(Vec::new());
 
@@ -56,8 +31,6 @@ pub(crate) fn signalled() -> Vec<FactsInput> {
     SIGNALLED.lock().unwrap().clone()
 }
 
-/// Tell the worker something moved. Never blocks, and is a no-op before the
-/// worker runs (a test, or a host that runs no operator requests).
 pub(crate) fn signal(input: FactsInput) {
     #[cfg(test)]
     SIGNALLED.lock().unwrap().push(input.clone());
@@ -72,15 +45,12 @@ struct Slot {
     due: bool,
 }
 
-/// The per-request rate limit: the leading signal runs at once, later ones
-/// within the interval collapse into one trailing run.
 #[derive(Debug, Default)]
 pub(crate) struct Coalescer {
     slots: HashMap<String, Slot>,
 }
 
 impl Coalescer {
-    /// Whether `id` runs now; otherwise it is due at the end of its interval.
     pub(crate) fn signal(&mut self, id: &str, now: Instant) -> bool {
         match self.slots.get_mut(id) {
             Some(slot) if slot.due || now < slot.last + INTERVAL => {
@@ -104,7 +74,6 @@ impl Coalescer {
         }
     }
 
-    /// When the next trailing run is due.
     pub(crate) fn next_due(&self) -> Option<Instant> {
         self.slots
             .values()
@@ -113,8 +82,6 @@ impl Coalescer {
             .min()
     }
 
-    /// The requests whose trailing run is due at `now`, each starting a new
-    /// interval. Idle slots past their interval are forgotten.
     pub(crate) fn take_due(&mut self, now: Instant) -> Vec<String> {
         let mut due = Vec::new();
         self.slots.retain(|id, slot| {
@@ -134,14 +101,12 @@ impl Coalescer {
     }
 }
 
-/// Hosts call this once beside the request outbox's delivery worker.
 pub(crate) fn spawn(orch: Orchestrator) {
     let (sender, mut receiver) = mpsc::unbounded_channel();
     if SENDER.set(sender).is_err() {
         return;
     }
     signal(FactsInput::Sweep);
-    // A rebuild card prints check verdicts.
     cairn_common::task::spawn(async {
         let mut settled = crate::execution::checks::requests::subscribe_settlements();
         while settled.changed().await.is_ok() {
@@ -166,8 +131,6 @@ pub(crate) fn spawn(orch: Orchestrator) {
             };
             let now = Instant::now();
             let mut run = Vec::new();
-            // A machine attaching or being re-measured, and startup, are
-            // when an acceptance a restart interrupted can be carried.
             if matches!(input, Some(FactsInput::Executor(_) | FactsInput::Sweep)) {
                 let orch = orch.clone();
                 cairn_common::task::spawn(async move {
@@ -193,7 +156,6 @@ pub(crate) fn spawn(orch: Orchestrator) {
     });
 }
 
-/// The open requests whose facts read what `input` names.
 pub(crate) async fn concerned(orch: &Orchestrator, input: &FactsInput) -> Vec<String> {
     let kind = match input {
         FactsInput::Executor(_) => Some(RequestKind::FencedCommand),
@@ -233,7 +195,6 @@ pub(crate) async fn concerned(orch: &Orchestrator, input: &FactsInput) -> Vec<St
         .collect()
 }
 
-/// Recompute one request's facts under the publish rule.
 pub(crate) async fn recompute(orch: &Orchestrator, id: &str) {
     let request = match store::get_request(&orch.db.local, id).await {
         Ok(Some(request)) if request.state == RequestState::Open => request,
@@ -261,7 +222,6 @@ mod tests {
         let start = Instant::now();
         let mut coalescer = Coalescer::default();
         let mut runs = Vec::new();
-        // Fifty link flaps within one second.
         for flap in 0..50u64 {
             let at = start + Duration::from_millis(flap * 20);
             if coalescer.signal("r", at) {
@@ -280,11 +240,9 @@ mod tests {
         assert!(due > last_flap);
         assert_eq!(coalescer.take_due(due), vec!["r".to_string()]);
         runs.push(due);
-        // At most ceil(1s / 2s) + 1 runs, and exactly one after the last flap.
         assert!(runs.len() <= 2);
         assert_eq!(runs.iter().filter(|at| **at > last_flap).count(), 1);
         assert_eq!(coalescer.next_due(), None);
-        // Quiet afterwards: the slot is forgotten and the next signal leads.
         assert!(coalescer.take_due(due + INTERVAL).is_empty());
         assert!(coalescer.signal("r", due + INTERVAL * 2));
     }

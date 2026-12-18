@@ -1,20 +1,3 @@
-//! The `upstream_contribution` operator request: the operator's acts on an
-//! upstream pull request whose head branch lives on the fork (cairn/9036).
-//!
-//! `adopt` starts a round's agent branch at the PR's fork tip and acts only
-//! inside Cairn: its consumer verifies the tip it fetched into
-//! `refs/cairn/contribution-observed/<id>` against GitHub and the acceptance,
-//! and journals the act; preparation imports the agent's own ref from there.
-//! `update` fast-forwards the PR's head branch on origin to the round's head,
-//! refused unless the branch is still exactly at the accepted tip, with the
-//! operator's git credential.
-//!
-//! Nothing an agent files names a ref, a head or a PR. The frozen target
-//! ([`Filing`]) is built by Cairn from the filing run's execution (`update`)
-//! or from the execution filing names (`adopt`), and every fact the card
-//! shows is read live: the PR on GitHub, origin's tip by `ls-remote` or a
-//! fetch, and the round's head from the store.
-
 pub(crate) mod adopt;
 pub(crate) mod update;
 
@@ -41,11 +24,8 @@ use cairn_core_base::storage::LocalDb;
 pub use crate::models::contribution_filing::KIND;
 pub const ACTOR: &str = "github.contribution";
 
-/// The credential an act runs on, as the journal records it. Cairn cannot
-/// verify which account a git credential belongs to, so none is named.
 pub(crate) const CREDENTIAL: &str = "operator git credential via checkout config, remote origin";
 
-/// The same credential, as the card words it.
 pub(crate) const CREDENTIAL_CARD: &str =
     "this Mac's git credential for origin (account not verified by Cairn)";
 
@@ -54,24 +34,16 @@ pub(crate) const VISIBILITY: &str = "This push updates a pull request upstream's
 const NOT_STEWARD: &str = "upstream_contribution is filed only by the job of an execution that \
      stewards an upstream PR (filed with `execution.contribution`); nothing was filed";
 
-// The frozen filing is the request store's contract too, so it lives in
-// cairn-domain where storage admission decodes it the same way.
 pub(crate) use crate::models::contribution_filing::{
     coalescing_key, decode, encode, ContributionFiling as Filing,
 };
 
-/// File this round's `adopt` act on behalf of whoever files the execution: a
-/// run, or the operator starting it from the composer. The execution need not
-/// exist yet: everything the facts read is in the filing and the
-/// `upstream_contributions` row.
 pub(crate) async fn file_adopt(
     orch: &Orchestrator,
     filer: super::Filer<'_>,
     contribution: &ContributionTarget,
     execution_id: &str,
 ) -> Result<FiledOperatorRequest, String> {
-    // Every project's rows live in the local database today; the row names
-    // its project, which is what routes everything after it.
     let row = rows::get(&orch.db.local, &contribution.contribution_id)
         .await
         .map_err(|error| error.to_string())?
@@ -107,9 +79,6 @@ pub(crate) async fn file_adopt(
     super::file_frozen(orch, filer, input, encode(&filing)?).await
 }
 
-/// The frozen target of an agent's `update` filing, from its own run: the
-/// job's execution must steward a PR, and the job must be that execution's
-/// own (not a sub-agent task). The payload names no ref, head or PR.
 pub(crate) async fn freeze_update(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -153,8 +122,6 @@ pub(crate) async fn freeze_update(
         .branch
         .filter(|branch| !branch.trim().is_empty())
         .ok_or("this job has no branch whose head could be pushed; nothing was filed")?;
-    // The early refusal: nothing is filed for a head the latest review has not
-    // approved. Facts and recheck bind the head and run the same gate again.
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &job.project_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -189,9 +156,7 @@ pub(crate) async fn freeze_update(
     })
 }
 
-/// The project as every act reads it.
 pub(crate) struct Repo {
-    /// The project's key, for the `cairn://p/<key>/...` addresses facts name.
     pub key: String,
     pub checkout: PathBuf,
     pub store: PathBuf,
@@ -200,7 +165,6 @@ pub(crate) struct Repo {
     pub origin: String,
 }
 
-/// The database holding the project's contribution rows.
 pub(crate) async fn db(orch: &Orchestrator, filing: &Filing) -> Result<Arc<LocalDb>, String> {
     cairn_core_base::routing::owning_db_for_project(&orch.db, &filing.project_id)
         .await
@@ -214,7 +178,6 @@ async fn project(db: &LocalDb, project_id: &str) -> Result<crate::db_records::Db
         .ok_or_else(|| "the project this request belongs to no longer exists".to_string())
 }
 
-/// The project's store, without the upstream and origin reads [`repo`] makes.
 pub(crate) async fn store_for(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -268,8 +231,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|error| format!("the {what} worker failed: {error}"))?
 }
 
-/// The PR as GitHub reports it now. A GitHub that does not answer is no fault
-/// of the request: the card says it can be accepted once GitHub answers.
 pub(crate) async fn read_pr(repo: &Repo, filing: &Filing) -> Result<UpstreamPr, String> {
     let upstream = UpstreamRepo::new(&repo.upstream)?;
     github::read_pr(&upstream, filing.contribution.pr_number)
@@ -287,7 +248,6 @@ pub(crate) async fn read_pr(repo: &Repo, filing: &Filing) -> Result<UpstreamPr, 
         })
 }
 
-/// Why GitHub's PR cannot be acted on now, when it cannot.
 pub(crate) fn pr_refusal(pr: &UpstreamPr, filing: &Filing, repo: &Repo) -> Option<String> {
     let display = filing.contribution.display();
     if pr.state != "open" {
@@ -325,7 +285,6 @@ pub(crate) fn pr_refusal(pr: &UpstreamPr, filing: &Filing, repo: &Repo) -> Optio
     None
 }
 
-/// The PR as the card shows it.
 pub(crate) fn pr_document(pr: &UpstreamPr, upstream: &str) -> Value {
     json!({
         "repository": upstream,
@@ -338,8 +297,6 @@ pub(crate) fn pr_document(pr: &UpstreamPr, upstream: &str) -> Value {
     })
 }
 
-/// Fetch the PR's head branch from origin into the contribution's
-/// observation ref, under the repository's fetch lock.
 pub(crate) async fn fetch_tip(
     orch: &Orchestrator,
     repo: &Repo,
@@ -356,8 +313,6 @@ pub(crate) async fn fetch_tip(
     .await
 }
 
-/// `git <args>` in the backing checkout, which holds every object the store
-/// does. Trimmed stdout.
 pub(crate) fn git(checkout: &Path, args: &[&str]) -> Result<String, String> {
     let output = cairn_platform::env::git()
         .args(args)
@@ -387,7 +342,6 @@ pub(crate) fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-/// The filing and act an acceptance froze, checked against each other.
 pub(crate) fn frozen(
     acceptance: &RequestAcceptance,
 ) -> Result<(Filing, &UpstreamContributionAct), String> {
@@ -409,9 +363,6 @@ pub(crate) fn frozen(
     Ok((filing, act))
 }
 
-/// The newest head Cairn put on the PR's branch or saw there: the last
-/// settled act's, else the row's (recorded at import). An `unconfirmed`
-/// update counts: origin took that push, though GitHub had not yet shown it.
 pub(crate) fn last_known_head(
     row: &rows::ContributionRow,
     acts: &[rows::ContributionActRow],
@@ -424,10 +375,6 @@ pub(crate) fn last_known_head(
         .or_else(|| row.imported_head_sha.clone())
 }
 
-/// Journal a settled act as `outcome` (`done`, or `unconfirmed` for a push
-/// GitHub has not yet shown). Recorded only once the act took effect: an
-/// attempt that fails reopens the same request, and the journal keeps one row
-/// per request.
 pub(crate) async fn journal(
     db: &LocalDb,
     acceptance: &RequestAcceptance,
@@ -471,7 +418,6 @@ pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
 
 #[derive(Default)]
 struct UpstreamContributionConsumer {
-    /// One act at a time: two pushes or two adoptions never interleave.
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -506,9 +452,6 @@ impl RequestConsumer for UpstreamContributionConsumer {
         }
     }
 
-    /// At acceptance and again at claim: the PR, its head repository and
-    /// origin's tip still stand as accepted. A difference re-presents the
-    /// card and nothing acts.
     async fn validate_snapshot(
         &self,
         orch: &Orchestrator,
@@ -569,7 +512,6 @@ impl RequestConsumer for UpstreamContributionConsumer {
             context.acceptance().attempt_id
         );
         context.report(orch, &receipt, report).await?;
-        // A settled failure reopened the card: publish what stands now.
         if reopened {
             for id in &context.acceptance().request_ids {
                 if let Err(error) = super::refresh_facts(orch, id).await {
@@ -583,8 +525,6 @@ impl RequestConsumer for UpstreamContributionConsumer {
     }
 }
 
-/// A report that settles the attempt: `Done`, or a failure that reopens the
-/// card with `why`.
 pub(crate) fn settled(
     outcome: cairn_common::requests::RequestAttemptOutcome,
     document: Value,
@@ -661,8 +601,6 @@ mod tests {
         );
     }
 
-    /// A PR Cairn cannot act on is refused with the reason, and a head
-    /// repository other than origin names both repositories.
     #[test]
     fn the_pr_is_refused_unless_open_on_upstream_with_its_head_on_origin() {
         let (filing, repo) = (filing(ContributionAct::Update), repo());
@@ -733,7 +671,6 @@ mod tests {
         assert_eq!(last_known_head(&row, &[]).as_deref(), Some("i"));
         let acts = [act("a", Some("done")), act("b", None)];
         assert_eq!(last_known_head(&row, &acts).as_deref(), Some("a"));
-        // Origin took an unconfirmed push: a tip there is not a hand push.
         let acts = [act("a", Some("done")), act("u", Some("unconfirmed"))];
         assert_eq!(last_known_head(&row, &acts).as_deref(), Some("u"));
     }

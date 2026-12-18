@@ -1,14 +1,3 @@
-//! The `update` act: fast-forward the PR's head branch on origin to the
-//! round's head, fast-forward only and conditional on the branch still being
-//! exactly at the accepted tip, with the operator's git credential.
-//!
-//! Its facts read the PR on GitHub, origin's tip by `ls-remote` (which must be
-//! GitHub's `head.sha`), and the round's head and tree from the store. The
-//! head must descend from origin's tip. When the project declares identifier
-//! conventions (`landing.identifiers`), a provisional `NEXT` identifier the
-//! round adds is refused, since no landing binds one on this path; a project
-//! that declares none is not checked and the card says nothing about it.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -26,13 +15,9 @@ use crate::operator_requests::registry::{ActorFacts, ConsumerReport};
 use crate::operator_requests::AcceptedRequestContext;
 use crate::orchestrator::Orchestrator;
 
-/// How long the report waits for GitHub to show the pushed head.
 const GITHUB_CONFIRM: Duration = Duration::from_secs(60);
 const GITHUB_POLL: Duration = Duration::from_secs(3);
-/// A diff stat longer than this is cut, saying so.
 const DIFF_LIMIT: usize = 24 * 1024;
-/// The most of each patch the card carries. A longer patch is cut at a line
-/// boundary, and the facts say so and where the whole patch reads.
 const PATCH_LIMIT: usize = 64 * 1024;
 
 pub(crate) fn grandfathering(imported_head: &str) -> String {
@@ -75,8 +60,6 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
     let branch = filing.contribution.head_ref.clone();
     let expected_old = origin_tip(&repo, &branch).await?;
     if expected_old == pr.head_sha {
-        // GitHub shows origin's tip: an earlier push it had not shown is now
-        // confirmed, before anything on this card counts it.
         rows::confirm_update(&db, id, &expected_old)
             .await
             .map_err(|error| error.to_string())?;
@@ -87,7 +70,6 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
     )
     .filter(|pushed| *pushed == expected_old)
     {
-        // Origin holds Cairn's own push; it is never offered again.
         return Err(format!(
             "origin's `{branch}` holds {}, which Cairn pushed and GitHub has not yet shown as \
              the PR's head; the card can be accepted once GitHub shows it",
@@ -119,9 +101,6 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
             short(&new_head)
         ));
     }
-    // The head the card binds must be the one the latest review approved. A
-    // refusal at filing files nothing; on an open card it leaves the card
-    // unavailable with this reason, so it cannot be accepted.
     let approval = crate::execution::review_verdicts::require_approval(
         &db,
         &repo.store,
@@ -184,8 +163,6 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
         "credential": CREDENTIAL_CARD,
         "grandfathered": grandfathered,
         "checks": checks,
-        // `commit` differs from the pushed head only across proven-unchanged
-        // base replays.
         "review": {
             "verdictUri": approval.verdict_uri,
             "version": approval.version,
@@ -217,7 +194,6 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
     })
 }
 
-/// The head of the newest `update` origin took that GitHub has not shown.
 fn unconfirmed_push(acts: &[rows::ContributionActRow]) -> Option<String> {
     acts.iter()
         .rev()
@@ -226,8 +202,6 @@ fn unconfirmed_push(acts: &[rows::ContributionActRow]) -> Option<String> {
         .and_then(|act| act.new_head.clone())
 }
 
-/// The identifier conventions the project itself declares, read from its
-/// config as of `head`. None declared is an empty list: nothing is checked.
 async fn identifier_rules(
     orch: &Orchestrator,
     filing: &Filing,
@@ -260,7 +234,6 @@ async fn identifier_rules(
     .await
 }
 
-/// What the card shows about the round's commits.
 struct Round {
     commits: Vec<Value>,
     commit_count: usize,
@@ -270,9 +243,6 @@ struct Round {
     new_tree: String,
 }
 
-/// Read the round from the checkout. Refuses a head that does not descend
-/// from origin's tip, and a provisional identifier the project's declared
-/// rules would have bound.
 #[allow(clippy::too_many_arguments)]
 fn read_round(
     checkout: &Path,
@@ -366,14 +336,10 @@ fn read_round(
         Some(base) => diff(checkout, project_key, base, head, true)?,
         None => Value::Null,
     };
-    // Beyond a clean merge: the tree a merge of the newest upstream commit the
-    // round brought in would give with no resolution, against the head. With
-    // no merge in the round, everything since origin's tip is the round's.
     let clean = match &merged_upstream {
         Some(merged) => clean_merge_tree(checkout, old, merged)?,
         None => old.to_string(),
     };
-    // A clean merge's tree is no commit, so the store's diff cannot address it.
     let mut round_diff = diff(
         checkout,
         project_key,
@@ -393,8 +359,7 @@ fn read_round(
 }
 
 fn clean_merge_tree(checkout: &Path, ours: &str, theirs: &str) -> Result<String, String> {
-    // `merge-tree` exits 1 for a conflicted merge and still prints its tree
-    // (with markers) first, which is what "beyond a clean merge" compares to.
+    // WHY: Git merge-tree exits one on conflicts but still prints the tree with conflict markers; keep that tree for the comparison.
     let output = cairn_platform::env::git()
         .args(["merge-tree", "--write-tree", ours, theirs])
         .current_dir(checkout)
@@ -415,11 +380,6 @@ fn clean_merge_tree(checkout: &Path, ours: &str, theirs: &str) -> Result<String,
     Ok(tree)
 }
 
-/// One diff as the card shows it: its stat, its patch up to [`PATCH_LIMIT`],
-/// and where the whole patch reads. `from_commit` says whether `from` is a
-/// commit the store's diff can address; a tree is named by a `git diff` in
-/// the project's checkout instead. The patch is display: what the act binds is
-/// the head and its tree.
 fn diff(
     checkout: &Path,
     project_key: &str,
@@ -458,8 +418,6 @@ fn diff(
     }))
 }
 
-/// `text` cut to at most `limit` bytes, at the last line boundary before it
-/// when there is one, and whether it was cut.
 fn bounded(mut text: String, limit: usize) -> (String, bool) {
     if text.len() <= limit {
         return (text, false);
@@ -482,7 +440,6 @@ fn stat(checkout: &Path, from: &str, to: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// `git diff --name-status` lines as `(status, path)`.
 fn name_status(listing: &str) -> Vec<(String, String)> {
     listing
         .lines()
@@ -493,9 +450,6 @@ fn name_status(listing: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Each provisional identifier the round adds under a declared rule: a
-/// numbered file it adds whose name starts `NEXT`, or a line of a declared
-/// version file naming `NEXT` that the base did not have.
 pub(crate) fn unbound_identifiers(
     rules: &[(String, IdentifierRule)],
     changes: &[(String, String)],
@@ -539,7 +493,6 @@ pub(crate) fn unbound_identifiers(
     found
 }
 
-/// The newest verdict of each check at `head`, shown and not bound.
 async fn checks_at(db: &cairn_core_base::storage::LocalDb, project_id: &str, head: &str) -> Value {
     let rows = db
         .query_all(
@@ -571,9 +524,6 @@ async fn checks_at(db: &cairn_core_base::storage::LocalDb, project_id: &str, hea
     )
 }
 
-/// Whether the latest review still approves the accepted head. Read after
-/// every remote read the caller makes, so a verdict written while those reads
-/// were outstanding is seen.
 async fn still_approved(
     orch: &Orchestrator,
     filing: &Filing,
@@ -602,8 +552,6 @@ async fn still_approved(
     .map_err(|why| format!("{why} Nothing was pushed."))
 }
 
-/// A parking point after recheck's remote reads and before its approval read,
-/// for a test to write a verdict while those reads are outstanding.
 #[cfg(test)]
 pub mod recheck_pause {
     use std::collections::HashMap;
@@ -613,8 +561,6 @@ pub mod recheck_pause {
     type Pause = (Arc<Notify>, Arc<Notify>);
     static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> = LazyLock::new(Default::default);
 
-    /// Park the next recheck of `execution_id`'s update once its remote reads
-    /// return. Returns `(reached, resume)`.
     pub fn after_remote_reads(execution_id: &str) -> Pause {
         let pause = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         PAUSES
@@ -633,13 +579,6 @@ pub mod recheck_pause {
     }
 }
 
-/// At acceptance and at claim: the PR, its head repository, and origin's tip
-/// stand as accepted, and then the latest review still approves the accepted
-/// head. Anything moved re-presents the card; nothing is pushed. The approval
-/// is read last, after the remote reads, and is the latest verdict's, so one
-/// written before that read (changes requested, or an approval of a later
-/// head) voids the acceptance. [`dispatch`] reads it once more just before it
-/// pushes.
 pub(crate) async fn recheck(
     orch: &Orchestrator,
     filing: &Filing,
@@ -674,10 +613,6 @@ pub(crate) async fn recheck(
     still_approved(orch, filing, accepted).await
 }
 
-/// Push the accepted head. What is pushed is the frozen sha, never the
-/// branch's head now. The approval is read one last time immediately before
-/// the push starts; a verdict recorded after that read is not seen by this
-/// push.
 pub(crate) async fn dispatch(
     orch: &Orchestrator,
     filing: &Filing,
@@ -735,8 +670,6 @@ pub(crate) async fn dispatch(
             RequestAttemptOutcome::Failed,
             document(json!({"error": why})),
         ),
-        // A push that may or may not have reached origin. The report's own
-        // `ls-remote` decides; the card reopens on what origin holds.
         Err(why) => settled(
             RequestAttemptOutcome::Inconclusive,
             document(json!({"error": why})),
@@ -744,11 +677,6 @@ pub(crate) async fn dispatch(
     }
 }
 
-/// What verification can say about a dispatch. Only a push git acknowledged is
-/// this act's ([`Pushed`](Settled::Pushed)), and it stands even if origin has
-/// moved on since. An uncertain dispatch whose head origin now holds is an
-/// observation, not attribution: the commit is there, but someone else may
-/// have pushed it. A definitive refusal stays one whatever origin holds.
 #[derive(Debug, PartialEq, Eq)]
 enum Settled {
     Pushed,
@@ -764,13 +692,6 @@ fn settle(reported: &RequestAttemptOutcome, origin_at_head: bool) -> Settled {
     }
 }
 
-/// Settle the outcome ([`settle`]). A push is `Done`: the accepted act
-/// happened and is never pushed again. GitHub is then read until it reports
-/// the same head, for up to a minute. A head GitHub shows is journalled
-/// `done` and becomes the row's known head; one it has not shown is
-/// journalled `unconfirmed`, and the row's head stays where GitHub last
-/// confirmed it until a later read of the PR shows the pushed head
-/// ([`rows::confirm_update`]).
 pub(crate) async fn verify(
     orch: &Orchestrator,
     context: &AcceptedRequestContext,
@@ -787,8 +708,6 @@ pub(crate) async fn verify(
     match settle(&report.outcome, tip.as_deref() == Some(new_head.as_str())) {
         Settled::Pushed => {}
         Settled::AsReported => return Ok(report),
-        // Stays inconclusive and is not journalled as this act's push. The
-        // head is on origin, so the next card has nothing left to push.
         Settled::ObservedAtOrigin => {
             if let Value::Object(document) = &mut report.document {
                 document.insert("observedAtOrigin".into(), json!(new_head));
@@ -880,9 +799,6 @@ mod tests {
         ("A".into(), path.into())
     }
 
-    /// With no declared conventions, a file or line that merely contains
-    /// `NEXT` is not looked at: a third party's repository is not ours to
-    /// number.
     #[test]
     fn without_declared_rules_nothing_is_checked() {
         let changes = [
@@ -926,15 +842,11 @@ mod tests {
             unbound_identifiers(&versioned(), &changes, head, base),
             ["protocol: src/protocol.rs (/// Version NEXT)"]
         );
-        // Already there before the round: not this round's to bind.
         assert!(unbound_identifiers(&versioned(), &changes, head, head).is_empty());
-        // A word that merely contains NEXT is no provisional identifier.
         let nextish = |_: &str| Some("// NEXTGEN support".to_string());
         assert!(unbound_identifiers(&versioned(), &changes, nextish, base).is_empty());
     }
 
-    /// A patch over the card's bound is cut at a line boundary and says so;
-    /// one within it is carried whole.
     #[test]
     fn a_long_patch_is_cut_at_a_line_and_says_so() {
         let short = "+a\n+b".to_string();
@@ -942,15 +854,11 @@ mod tests {
         let (cut, truncated) = bounded("+aaaa\n+bbbb\n+cccc".into(), 13);
         assert!(truncated);
         assert_eq!(cut, "+aaaa\n+bbbb");
-        // No newline before the bound: cut at a character boundary.
         let (cut, truncated) = bounded("ééé".into(), 3);
         assert!(truncated);
         assert_eq!(cut, "é");
     }
 
-    /// Only an acknowledged push is this act's, and it stays so after origin
-    /// moves on. Origin holding the head after an uncertain dispatch is an
-    /// observation, never attribution; a refusal stays a refusal.
     #[test]
     fn only_an_acknowledged_push_is_attributed_to_the_act() {
         use RequestAttemptOutcome::{Done, Failed, Inconclusive};
@@ -962,8 +870,6 @@ mod tests {
         assert_eq!(settle(&Done, false), Settled::Pushed);
     }
 
-    /// Only the newest settled update counts: a later done or failed one
-    /// supersedes an older unconfirmed push.
     #[test]
     fn the_unconfirmed_push_is_the_newest_settled_update() {
         let act = |head: &str, outcome: &str| rows::ContributionActRow {

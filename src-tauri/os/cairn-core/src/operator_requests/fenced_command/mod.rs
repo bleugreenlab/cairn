@@ -1,22 +1,3 @@
-//! `fenced_command`: the operator accepts one exact command, and Cairn runs it
-//! once on one executor, outside the requesting agent's path fence but under
-//! the operator-credential floor.
-//!
-//! Everything the card shows and the act binds is fixed by Cairn, never taken
-//! from the agent: the commit is the filing run's branch head, the executor's
-//! stable and device identities come from the live registry, and the working
-//! directory is resolved inside the checkout. The act is offered only on an
-//! executor whose measured `OperatorCredentialRead` edge is `Refused` and
-//! current, and the acceptance binds that exact measurement and connection,
-//! because the executor re-probes an edge whose inputs moved, and a floor
-//! measured after acceptance is not the one the operator accepted.
-//!
-//! A raw filing the filer's own `run` could already run (its fence is
-//! `allow`, or the command is a declared check or an accepted dev command) is
-//! never filed: [`direct_run::plan`] judges it, and the resource layer carries
-//! it out through that `run` before anything reaches this module's filing
-//! path.
-
 use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
     ContainmentDeficiency, EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus,
@@ -36,8 +17,6 @@ use super::registry::ActorFacts;
 use crate::orchestrator::Orchestrator;
 
 pub(crate) mod commit_pin;
-// Public only to the cross-crate landing tests, which drive a declared act
-// through the PR crate's store fixture.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod consumer;
 #[cfg(not(any(test, feature = "test-utils")))]
@@ -54,45 +33,24 @@ pub(crate) use offer::offer_for;
 pub(crate) const KIND: &str = "fenced_command";
 pub(crate) const ACTOR: &str = "execution.fenced_command";
 
-/// The one value the fleet's operator-act path accepts. Its fields are private
-/// to this module, so only the consumer of an accepted, rechecked request can
-/// build one: an agent's `run` verb cannot reach an unfenced spawn by type.
 pub(crate) struct OperatorAct {
     act: FencedCommandAct,
-    /// The project's repository, as a run batch's `ColocatedPath` names it.
     repository: String,
     cell_request_id: String,
     cell_attempt_id: String,
     node_scratch: Option<NodeScratchGrant>,
-    /// The commit the cell checks out: the frozen commit, or for a declared
-    /// `lands` act the default branch's tip at the run.
     base_commit: String,
-    /// `AllowDelta` only for a declared `lands` act, whose tracked changes come
-    /// back to be sealed; every other act's are discarded with the cell.
     mutation_policy: MutationPolicy,
-    /// What the batch runs under: [`filed_sandbox`] of the act, or no sandbox
-    /// for Cairn's one rerun of a floored act a sandbox refused. The batch,
-    /// the card's facts and the report all read it from here.
     sandbox: ProcessSandboxMode,
-    /// Whether the fleet records this cell's grant against its request
-    /// attempt before sending it. Required, never optional: a `fenced_command`
-    /// cell that reaches its grant with no policy is refused, not sent.
     grant_record: GrantRecord,
 }
 
-/// A `fenced_command` cell's grant-record policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GrantRecord {
-    /// The attempt's first cell: write `granted_at` under this claim, then
-    /// send. A failed write sends nothing.
     RecordBeforeSend(GrantMarker),
-    /// A rerun with no sandbox, or a later `lands` run: an earlier cell of
-    /// the same attempt was sent, and its record already stands.
     AlreadyGranted,
 }
 
-/// Which request attempt a cell's grant is recorded against, and under which
-/// consumer claim (`store::mark_attempt_granted`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GrantMarker {
     pub(crate) attempt_id: String,
@@ -151,7 +109,6 @@ impl OperatorAct {
         }
     }
 
-    /// [`Self::for_test`] as the named cell of an attempt.
     #[cfg(test)]
     pub(crate) fn for_test_cell(
         act: FencedCommandAct,
@@ -165,8 +122,6 @@ impl OperatorAct {
         }
     }
 
-    /// This act as its attempt's first cell, whose grant is recorded before
-    /// it is sent.
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn recording_its_grant(self) -> Self {
         Self {
@@ -178,8 +133,6 @@ impl OperatorAct {
         }
     }
 
-    /// Submit this act on the fleet's operator-act path, as the consumer
-    /// does, on a task of its own.
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn submitted_on_a_task(
         self,
@@ -192,7 +145,6 @@ impl OperatorAct {
     }
 }
 
-/// How a run request's result names the confinement a run ran under.
 pub(crate) fn confinement_phrase(sandbox: Option<ProcessSandboxMode>) -> &'static str {
     match sandbox {
         Some(ProcessSandboxMode::CredentialFloor) => ", under the credential floor",
@@ -201,9 +153,6 @@ pub(crate) fn confinement_phrase(sandbox: Option<ProcessSandboxMode>) -> &'stati
     }
 }
 
-/// The confinement an act runs under as filed: the operator credential floor
-/// (outside the path fence, still unable to read Cairn's credentials), or no
-/// sandbox when the filing asked for none.
 pub(crate) fn filed_sandbox(act: &FencedCommandAct) -> ProcessSandboxMode {
     match act.sandbox {
         Some(FencedCommandSandbox::Unsandboxed) => ProcessSandboxMode::OperatorUnsandboxed,
@@ -211,12 +160,8 @@ pub(crate) fn filed_sandbox(act: &FencedCommandAct) -> ProcessSandboxMode {
     }
 }
 
-/// The card shows the command in full, so it is bounded where a person can
-/// still read every byte of it.
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
-/// The containment a `fenced_command` executor must prove: an agent process
-/// there is measured unable to read Cairn's operator credential.
 pub(crate) fn credential_floor_envelope() -> WorkloadEnvelope {
     WorkloadEnvelope {
         process_class: ProcessClass::BatchSpawn,
@@ -227,7 +172,6 @@ pub(crate) fn credential_floor_envelope() -> WorkloadEnvelope {
     }
 }
 
-/// One executor as the act binds it, read from the live registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExecutorFloor {
     pub executor_id: String,
@@ -238,8 +182,6 @@ pub(crate) struct ExecutorFloor {
     pub witness: ExecutorFloorWitness,
 }
 
-/// Why an executor cannot take the act, phrased for the agent and the card.
-/// `deficiency` is what placement refused the floor for, when it got that far.
 fn floor_refusal(
     name: &str,
     os: &str,
@@ -272,7 +214,6 @@ fn floor_refusal(
     )
 }
 
-/// Read one executor's identity and credential floor from an inspection.
 pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor, String> {
     let health = &inspection.health;
     let capabilities = &health.advertisement.capabilities;
@@ -311,8 +252,6 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
     })
 }
 
-/// The live floor of the executor with this stable id. An executor that is
-/// not connected has no current measurement, so it cannot take the act.
 pub(crate) fn executor_floor(
     orch: &Orchestrator,
     executor_id: &str,
@@ -331,8 +270,6 @@ pub(crate) fn executor_floor(
     floor_of(&inspection)
 }
 
-/// Normalize a repository-relative directory, refusing anything that could
-/// leave the checkout. The repository root is the empty string.
 pub(crate) fn normalize_cwd(cwd: Option<&str>) -> Result<String, String> {
     let Some(raw) = cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) else {
         return Ok(String::new());
@@ -354,13 +291,10 @@ pub(crate) fn normalize_cwd(cwd: Option<&str>) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// The keys a `fenced_command` filing carries flat beside `kind` and
-/// `rationale`.
 const FLAT_KEYS: [&str; 7] = [
     "command", "declared", "params", "cwd", "timeout", "executor", "sandbox",
 ];
 
-/// The one filing shape, as every refusal of a malformed filing quotes it.
 pub(crate) const FLAT_SHAPE: &str = "a fenced_command filing is {kind:\"fenced_command\", command, rationale, cwd?, timeout?, executor?, sandbox?: \"none\"} or {kind:\"fenced_command\", declared, params?, rationale, executor?}, with the keys beside kind";
 
 const DECLARED_TAKES_NO_SANDBOX: &str =
@@ -371,12 +305,6 @@ const NESTED_TARGET: &str =
 const TIMEOUT_MS: &str = "a run request's timeout is `timeout`, in milliseconds like a run item's";
 const CWD_ELSEWHERE: &str = "a run request's cwd is inside the checkout; a directory elsewhere is reached with cd, which the operator sees on the card";
 
-/// Lift a `fenced_command` filing's flat keys into the structured `target`
-/// the kind parses, so the shared filing record keeps refusing every stray
-/// key. The older nested `target:{executor, command, cwd, timeoutMs}` means
-/// exactly one flat filing, so it is mapped rather than refused, and a `cwd`
-/// outside the checkout becomes a leading `cd` on the command. Each mapping
-/// is returned as an adjustment for the reply. Other kinds pass untouched.
 pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String> {
     if payload.get("kind").and_then(Value::as_str) != Some(KIND) {
         return Ok(Vec::new());
@@ -454,9 +382,7 @@ pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String
         }
         if let Some(command) = filing.get("command").and_then(Value::as_str) {
             let quoted = quote_directory(&cwd);
-            // Its own statement, so a failed `cd` ends the script before any
-            // part of the command runs; `cd x && a; b` would still run `b`
-            // in the checkout.
+            // WHY: A failed directory change must stop the whole script; a shell AND-list would still run later statements.
             let command = format!("cd {quoted} || exit\n{command}");
             filing.insert("command".into(), Value::String(command));
             filing.remove("cwd");
@@ -480,8 +406,6 @@ pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String
     Ok(adjustments)
 }
 
-/// `directory` as one shell word that still expands a leading `~` or
-/// `~user`, so `~/my dir` reaches the operator's home.
 pub(super) fn quote_directory(directory: &str) -> String {
     let (home, rest) = match directory.strip_prefix('~') {
         Some(after) => {
@@ -491,8 +415,7 @@ pub(super) fn quote_directory(directory: &str) -> String {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
             {
-                // The slash ending the tilde prefix stays unquoted, or bash
-                // would not expand it.
+                // WHY: Bash needs the slash unquoted to expand a leading tilde.
                 let prefix_end = (user_end + 2).min(directory.len());
                 (&directory[..prefix_end], &directory[prefix_end..])
             } else {
@@ -514,16 +437,12 @@ pub(super) fn quote_directory(directory: &str) -> String {
     }
 }
 
-/// What a filing asks for: one exact command, or a project-declared one by
-/// name. The two shapes never combine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FilingTarget {
     Raw(FencedCommandTarget),
     Declared(DeclaredCommandTarget),
 }
 
-/// Parse and validate what the agent asked for, after [`lift_filing`]. Pure:
-/// no registry or branch state is consulted here.
 pub(crate) fn parse_target(raw: Option<&Value>) -> Result<FilingTarget, String> {
     let shape = format!("fenced_command needs a command: {FLAT_SHAPE}");
     let raw = raw.ok_or(shape.clone())?;
@@ -574,22 +493,15 @@ pub(crate) fn parse_target(raw: Option<&Value>) -> Result<FilingTarget, String> 
     Ok(FilingTarget::Raw(target))
 }
 
-/// Whether the filer's own `run` could already run this command, which makes
-/// the operator's press needless. Only what is exact before running counts:
-/// path-level denials are seen only after a run, so every other command is
-/// `Fenced` and is filed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunPosture {
     Fenced,
-    /// The run's fence is `allow`.
     FenceAllows,
     DeclaredCheck,
     AcceptedDevCommand,
 }
 
 impl RunPosture {
-    /// The posture as the log line and runner event name it; `None` for one
-    /// that is filed.
     pub(crate) fn label(self) -> Option<&'static str> {
         match self {
             Self::Fenced => None,
@@ -600,23 +512,15 @@ impl RunPosture {
     }
 }
 
-/// Everything a raw filing's act is frozen from, gathered from the live run,
-/// fleet and project. Separate from [`derive_act`] so the act's derivation is
-/// pure.
 #[derive(Debug, Clone)]
 pub(crate) struct FilingContext {
-    /// The floor of the executor the act would run on, or why it cannot.
     pub floor: Result<ExecutorFloor, String>,
     pub project_id: String,
-    /// The filing run's branch and its head.
     pub branch: String,
     pub commit: String,
-    /// The requesting agent's home URI.
     pub node: String,
 }
 
-/// The act a raw filing freezes. A cwd outside the checkout is refused first,
-/// then an executor that cannot take the act.
 pub(crate) fn derive_act(
     target: FencedCommandTarget,
     context: FilingContext,
@@ -638,11 +542,6 @@ pub(crate) fn derive_act(
     })
 }
 
-/// The run posture of `command` for the filing run: its fence mode, then the
-/// project's declared checks and accepted dev commands, both read from the
-/// project's canonical checkout as `run` reads them. `command` is the exact
-/// text `run` would execute, so this and `run`'s own confinement decision
-/// read the same command.
 pub(super) async fn run_posture(
     orch: &Orchestrator,
     run_id: &str,
@@ -696,11 +595,6 @@ pub(super) async fn run_posture(
     RunPosture::Fenced
 }
 
-/// Freeze the act a filing names: for a raw command, the run's own branch
-/// head, the executor's registry identity (the operator's desktop machine when
-/// the filing names none), and a cwd inside the checkout; for a declared one,
-/// what [`declared::freeze`] reads at the default branch's tip. Refuses before
-/// anything is persisted when the executor's floor is not measured refused.
 pub(crate) async fn freeze(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -729,8 +623,6 @@ pub(crate) async fn freeze(
     )
 }
 
-/// The canonical stored target: one encoding, so the store, the digest and
-/// the coalescing key all name the same bytes.
 pub fn encode_act(act: &FencedCommandAct) -> Result<String, String> {
     serde_json::to_string(act)
         .map_err(|error| format!("fenced_command act is unencodable: {error}"))
@@ -746,16 +638,11 @@ pub fn decode_act(target: Option<&str>) -> Result<FencedCommandAct, String> {
     Ok(act)
 }
 
-/// Two filings coalesce exactly when their frozen acts are equal.
 pub(crate) fn coalescing_key(encoded: &str) -> String {
     use sha2::Digest;
     format!("{KIND}:{:x}", sha2::Sha256::digest(encoded.as_bytes()))
 }
 
-/// The requesting node's open scratch, if it has one and the act carries it.
-/// Never creates one. A declared act runs the default branch's own scripts,
-/// not the filer's files, so it carries no scratch and runs with a private
-/// `$TMPDIR`.
 pub(crate) async fn node_scratch_now(
     orch: &Orchestrator,
     act: &FencedCommandAct,
@@ -768,8 +655,6 @@ pub(crate) async fn node_scratch_now(
         .map_err(|error| format!("the requesting node's $TMPDIR is unreadable: {error}"))
 }
 
-/// Legacy acceptances can only recover a nonempty accepted head belonging
-/// to one extant scratch that demonstrably preceded the approval.
 pub(super) async fn recover_legacy_inputs(
     orch: &Orchestrator,
     acceptance: &cairn_common::requests::RequestAcceptance,
@@ -854,9 +739,6 @@ pub(super) async fn recover_legacy_inputs(
     .map_err(temporary)
 }
 
-/// The facts the card renders, and the witness an acceptance freezes. Any
-/// error is why the request cannot be accepted now, published as an
-/// unavailable facts version.
 pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<ActorFacts, String> {
     let act = decode_act(target)?;
     let floor = available_floor(orch, &act)?;
@@ -925,11 +807,6 @@ fn facts_with_floor(
     })
 }
 
-/// The card for `act` on `floor`. A raw command's card carries no consequence
-/// sentence: its command, machine and commit lines are the whole of it. The
-/// requesting node's scratch is not printed: the card cannot show its
-/// contents, so its row says only that the act runs what it holds at the press.
-/// `slot_width` is the compile slot width the machine last announced.
 fn card(
     act: &FencedCommandAct,
     floor: &ExecutorFloor,
@@ -968,11 +845,6 @@ fn card(
     }
 }
 
-/// Whether `act`'s command will hold `machine` alone, in the executor's own
-/// verdict (`build_jobs::ShellJobs::runs_alone`) and the hold's own wording
-/// (`AloneReason::consequence`), at the compile slot width the machine last
-/// announced. The executor decides at launch from its own width; without a
-/// width, a literal count proves no fit and the note says it runs alone.
 pub(crate) fn alone(
     act: &FencedCommandAct,
     machine: &str,
@@ -990,8 +862,6 @@ pub(crate) fn alone(
             FencedCommandAloneReason::CommandSetsJobs,
             "it sets cargo's build jobs itself".to_string(),
         ),
-        // A filed command states no admission, and shell text never earns an
-        // idle-memory fallback, so neither hold applies.
         (AloneReason::CallerStated | AloneReason::IdleMemoryFallback, ..) => return None,
     };
     Some(FencedCommandAlone {
@@ -1003,7 +873,6 @@ pub(crate) fn alone(
     })
 }
 
-/// What a filer can do about a command that will run alone.
 pub(crate) const ALONE_WAY_OUT: &str = "To share the machine, drop the jobs setting (the executor sets cargo's jobs to the slot's width) or write it as a plain number within that width, or withdraw it and build elsewhere.";
 
 #[cfg(test)]
@@ -1047,8 +916,6 @@ mod alone_tests {
         alone(&act(command), "local", None)
     }
 
-    /// The machine's announced slot width decides whether a literal count
-    /// fits, as the executor will at launch; an unknown width proves no fit.
     #[test]
     fn a_literal_count_is_named_alone_only_where_it_outgrows_the_machines_slot() {
         let specimen = act("CARGO_BUILD_JOBS=6 nice -n 10 cargo build --release");
@@ -1070,9 +937,6 @@ mod alone_tests {
 
 pub(crate) const SCRATCH_MOVED: &str = "the requesting node's $TMPDIR changed since this was accepted (a batch of that node wrote to it); nothing ran. The card is current; accept again to run what it holds now";
 
-/// Whether the machine and scratch standing now are the ones accepted. The
-/// branch is deliberately not compared: the cell checks out the frozen commit,
-/// so what runs is what the operator reviewed however the branch has moved.
 fn check_live(
     accepted: &FencedCommandAcceptance,
     floor: &ExecutorFloor,
@@ -1085,8 +949,6 @@ fn check_live(
     Ok(())
 }
 
-/// Whether the machine standing now is the one accepted: the same device, on
-/// the same connection, with the same credential-floor measurement, online.
 pub(crate) fn check_machine(
     accepted: &FencedCommandAcceptance,
     floor: &ExecutorFloor,
@@ -1134,8 +996,6 @@ pub(crate) fn check_machine(
     Ok(())
 }
 
-/// The act and witness this request accepted, unchanged against the registry
-/// and the node's scratch now. Every refusal here is before any effect.
 pub(crate) async fn recheck_live(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
@@ -1225,8 +1085,6 @@ mod tests {
         assert!(check_live(&empty, &live(&empty), None).is_ok());
     }
 
-    /// A raw command's card says nothing beyond its command, machine and
-    /// commit; only a declared command's card carries a consequence sentence.
     #[test]
     fn only_a_declared_card_carries_a_consequence() {
         let accepted = accepted_act();
@@ -1253,8 +1111,6 @@ mod tests {
             "{consequence}"
         );
 
-        // An action's card says what it starts and where that builds, and
-        // that acceptance runs no shell command.
         let mut action = declared.clone();
         if let Some(declared) = action.declaration.as_mut() {
             declared.consequence = "Publishes 1.2.4.".into();
@@ -1275,7 +1131,6 @@ mod tests {
             "{consequence}"
         );
 
-        // A rehearsal's card says nothing is published.
         if let Some(declared) = action.declaration.as_mut() {
             declared.consequence = "Rehearses 1.2.4.".into();
             declared.action.as_mut().unwrap().rehearsal = true;
@@ -1288,7 +1143,6 @@ mod tests {
             "{consequence}"
         );
 
-        // A rehearsal of main names the snapshot it builds, not a version.
         if let Some(declared) = action.declaration.as_mut() {
             declared.consequence = "Rehearses main.".into();
             declared.action.as_mut().unwrap().version = "main".into();
@@ -1341,7 +1195,6 @@ mod tests {
         }
     }
 
-    /// A payload lifted as the filing path lifts it, and the target it parses to.
     fn lifted(mut payload: Value) -> (Result<FilingTarget, String>, Vec<Adjustment>) {
         match lift_filing(&mut payload) {
             Ok(adjustments) => (parse_target(payload.get("target")), adjustments),
@@ -1390,14 +1243,11 @@ mod tests {
         assert!(blank.unwrap_err().contains("omit it"));
         let long = "x".repeat(MAX_COMMAND_BYTES + 1);
         assert!(lifted(filing(json!({ "command": long }))).0.is_err());
-        // A raw command and a declared name never combine.
         assert!(lifted(filing(json!({"command":"ls","declared":"bump"})))
             .0
             .is_err());
     }
 
-    /// The older nested target names exactly one flat filing, so it is mapped
-    /// and reported; only a flat and a nested key that disagree are refused.
     #[test]
     fn a_nested_target_is_mapped_and_reported() {
         let (target, adjustments) = lifted(filing(json!({"target":{
@@ -1415,7 +1265,6 @@ mod tests {
         );
         assert_eq!(adjustments.len(), 1);
         assert!(adjustments[0].to_string().contains("`payload.target`"));
-        // A flat key repeating the nested one's value is the same filing.
         let (same, _) = lifted(filing(json!({"command":"ls","target":{"command":"ls"}})));
         assert!(same.is_ok());
         let (flat_timeout, adjustments) = lifted(filing(json!({"command":"ls","timeoutMs":9})));
@@ -1449,9 +1298,6 @@ mod tests {
         assert!(lifted(filing(json!({"target":"ls"}))).0.is_err());
     }
 
-    /// A floor whose inputs moved under it is refused saying so and what to
-    /// do, and the same machine is accepted again once its executor has
-    /// re-measured, bound to the new measurement.
     #[test]
     fn a_drifted_floor_is_refused_until_the_executor_re_measures_it() {
         use cairn_common::executor_protocol::{
@@ -1515,10 +1361,6 @@ mod tests {
         assert_eq!(accepted.witness.floor_fingerprint, "after the mount");
     }
 
-    /// `sandbox:"none"` is the one value the key takes; it lifts from the
-    /// flat and the nested spelling, freezes into the act, runs the act with
-    /// no sandbox, and is part of what coalesces. A declared filing takes no
-    /// sandbox, and an act filed without the key encodes as it always did.
     #[test]
     fn a_filing_may_ask_for_no_sandbox_and_nothing_else() {
         let none = raw(filing(
@@ -1569,9 +1411,6 @@ mod tests {
         );
     }
 
-    /// The rewritten command, run by bash as the act runs it: a `cd` that fails
-    /// runs no part of a multi-statement command, and one that succeeds runs
-    /// all of it in that directory.
     #[cfg(unix)]
     #[test]
     fn a_failed_cd_runs_no_part_of_the_command() {
@@ -1622,8 +1461,6 @@ mod tests {
         );
     }
 
-    /// A cwd outside the checkout is reached with a visible `cd`, quoted so a
-    /// space or quote stays one word and `~` still means the operator's home.
     #[test]
     fn a_cwd_outside_the_checkout_becomes_a_leading_cd() {
         let cases = [
@@ -1651,14 +1488,12 @@ mod tests {
                 "{cwd}"
             );
         }
-        // A checkout-relative cwd stays the act's cwd.
         let (inside, adjustments) = lifted(filing(json!({"command":"make","cwd":"web"})));
         assert!(adjustments.is_empty());
         assert!(matches!(
             inside.unwrap(),
             FilingTarget::Raw(FencedCommandTarget { cwd: Some(_), .. })
         ));
-        // A declared command is not the agent's to rewrite.
         let error = lifted(filing(json!({"declared":"bump","cwd":"~/x"})))
             .0
             .unwrap_err();
@@ -1685,8 +1520,6 @@ mod tests {
         }
     }
 
-    /// The minimal filing an agent writes derives every fact the act binds,
-    /// on the operator's desktop machine.
     #[test]
     fn a_minimal_filing_lifts_and_derives_the_desktop_target() {
         let parsed = crate::operator_requests::wait::split_filing(&json!({
@@ -1711,9 +1544,6 @@ mod tests {
         assert_eq!(act.declaration, None);
     }
 
-    /// A filing's act is derived without regard to how `run` would treat the
-    /// command (that is decided before filing); an executor that cannot take
-    /// the act is why it cannot be frozen.
     #[test]
     fn an_executor_that_cannot_take_the_act_is_named() {
         let target = || raw(filing(json!({"command":"gh auth status"})));
@@ -1725,8 +1555,6 @@ mod tests {
             .contains("linux-box"));
     }
 
-    /// A declared filing names the command and its params, never the text,
-    /// commit or branch, and never mixes with the raw shape.
     #[test]
     fn a_declared_target_names_the_command_and_never_its_text() {
         let declared =

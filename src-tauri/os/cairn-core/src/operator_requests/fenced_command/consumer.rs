@@ -1,44 +1,3 @@
-//! The `fenced_command` consumer. Dispatch hands the frozen act to the fleet's
-//! operator-act path on a task of its own, because the request outbox delivers
-//! one intent at a time and a command may run for hours. The attempt settles
-//! once, from the cell outcome, through the primitive's checked report.
-//!
-//! While its runner runs, every act's cell is owned by the fleet's operator
-//! adoptions from before its grant, a `lands` act's runs included: a cell
-//! whose link closes after the grant waits for the machine's own outcome or
-//! its loss, and never reads as not run (`Fleet::await_operator_act_cell`).
-//!
-//! Raw acts retain executor custody across runner restarts. Reconciliation
-//! consumes the existing cell's outcome, waits while its executor is away, and
-//! reports an inconclusive result only on evidence that the cell is gone. It
-//! never relaunches the command: another run needs another acceptance. An
-//! attempt no machine was ever sent (`granted_at` empty) has no cell: it is
-//! handed to [`operator_requests::carry`], and a runner stopping settles none.
-//!
-//! A project-declared `lands` act ([`super::declared`]) goes further, in
-//! [`perform_lands`]: adopt the act's commit if the default branch already has
-//! it; otherwise recheck the starting version, run the command at the tip with
-//! its tracked changes returned, seal them as one commit on
-//! `request/<attempt>` whose only parent is that tip, recheck the acceptance,
-//! and land exactly that commit through the landing core. A tip that moved
-//! first discards the sealed commit and runs the command again on the new tip,
-//! at most [`MAX_LANDS_RUNS`] times in all. The report carries the landed
-//! commit as `built_commit`. Its recovery adopts a commit that landed, waits
-//! while landing recovery still owns an unsettled publication, and otherwise
-//! discards the sealed branch.
-//!
-//! A declared `action` ([`perform_action`]) runs no cell at all: the primitive
-//! has rechecked the claim, including the declaration's digest, so dispatch
-//! resolves the commit the action names and starts it directly, and the start
-//! (or its refusal) is the attempt's one report.
-//!
-//! Every other act runs through [`perform_raw`]: once under the confinement it
-//! was filed with, and, when it was floored and its output shows a refusal of
-//! a tool that will not run inside any sandbox profile, once more from the
-//! start with no sandbox ([`ActRunner`]). The attempt reports once, after the
-//! last run, which is what keeps a waiting filer's call parked through the
-//! first outcome.
-
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -72,23 +31,13 @@ use crate::orchestrator::Orchestrator;
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Runs of a `lands` act's command within one attempt, the first included.
-/// The operator accepted a command and a starting version, not one base
-/// commit, so a run on a moved tip is inside the acceptance; a command that
-/// cannot finish before the branch moves this many times is refused.
 pub(crate) const MAX_LANDS_RUNS: u32 = 3;
 
 pub(crate) struct FencedCommandConsumer {
-    /// Held by the primitive from before the DB claim until dispatch returns,
-    /// and by every reconciliation pass, so a pass never sees a claim whose
-    /// act has not yet been recorded in `running`.
     gate: Arc<tokio::sync::Mutex<()>>,
-    /// Attempts whose act this process is still awaiting.
     running: Arc<Mutex<HashSet<String>>>,
 }
 
-/// Register the consumer and start its reconciler. Call before the request
-/// delivery worker, so no accepted act is dispatched to an unregistered kind.
 pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
     let consumer = FencedCommandConsumer::new();
     orch.operator_requests.register(consumer.clone())?;
@@ -106,8 +55,6 @@ pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
     Ok(())
 }
 
-/// The receipt and the cell request share one name, so the cell an attempt
-/// ran is findable from the request's report and back.
 fn receipt_id(attempt_id: &str) -> String {
     format!("{KIND}:{attempt_id}")
 }
@@ -126,20 +73,16 @@ fn accepted(acceptance: &RequestAcceptance) -> Result<&FencedCommandAcceptance, 
     Ok(accepted)
 }
 
-/// Whether the act is a declared command that lands a commit.
 fn lands(act: &FencedCommandAct) -> bool {
     act.declaration
         .as_ref()
         .is_some_and(|declared| declared.lands.is_some())
 }
 
-/// The project action a declared act starts in place of a command.
 fn action(act: &FencedCommandAct) -> Option<&DeclaredPublish> {
     act.declaration.as_ref()?.action.as_ref()
 }
 
-/// What starting a declared action reaches beyond the report: the commit it
-/// publishes, and the publication actor.
 #[async_trait]
 pub(crate) trait ActionEffects: Send + Sync {
     async fn release_commit(
@@ -148,29 +91,24 @@ pub(crate) trait ActionEffects: Send + Sync {
         project_id: &str,
         version: &str,
     ) -> Result<String, String>;
-    /// The release version `commit`'s `package.json` names: what a rehearsal
-    /// of the approved main snapshot rehearses.
     async fn version_at(
         &self,
         orch: &Orchestrator,
         project_id: &str,
         commit: &str,
     ) -> Result<String, String>;
-    /// The dev channel's version of `commit`: what a dev release publishes.
     async fn dev_version_at(
         &self,
         orch: &Orchestrator,
         project_id: &str,
         commit: &str,
     ) -> Result<String, String>;
-    /// Starts the publication and answers its address.
     async fn start(
         &self,
         orch: &Orchestrator,
         project_id: &str,
         request: crate::publications::StartRequest,
     ) -> Result<String, String>;
-    /// The address of the publication `start_key` already started, if any.
     async fn started_by(
         &self,
         orch: &Orchestrator,
@@ -178,8 +116,6 @@ pub(crate) trait ActionEffects: Send + Sync {
     ) -> Result<Option<String>, String>;
 }
 
-/// The replay identity of a declared action: one per accepted attempt, so a
-/// restart that re-runs the action finds the publication it already started.
 pub(crate) fn action_start_key(attempt_id: &str) -> String {
     format!("action:{attempt_id}")
 }
@@ -233,20 +169,12 @@ impl ActionEffects for LiveAction {
     }
 }
 
-/// What one pass of a declared action found or did.
 enum ActionStart {
     Started(String),
     NotStarted(String),
-    /// Whether the start happened could not be read.
     Unknown(String),
 }
 
-/// Start a declared action once, under this attempt, and report what
-/// happened: `Done` with the publication's address when it started, `Failed`
-/// with the reason when nothing was started, `Inconclusive` when the start's
-/// record could not be read. It first asks whether this attempt's key already
-/// started one, so a dispatch and a restart's recovery both run it, and a
-/// replay reports the publication the first pass started.
 pub(crate) async fn perform_action(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
@@ -258,8 +186,6 @@ pub(crate) async fn perform_action(
     let mut report = empty_report(attempt_id);
     let start = async {
         let action = action(act).ok_or("the act declares no action")?;
-        // A rehearsal of main builds the snapshot the card was approved at,
-        // at the version it names; a release builds its tag or accepted bump.
         let (commit, version) = if declared::publishes_dev(action)
             || declared::rehearses_main(action)
         {
@@ -272,7 +198,6 @@ pub(crate) async fn perform_action(
                 let derived = effects
                     .dev_version_at(orch, &act.project_id, &snapshot)
                     .await?;
-                // The card named a release; start exactly that one or none.
                 if let Some(frozen) = action.release_version.as_deref() {
                     if frozen != derived {
                         return Err(format!(
@@ -310,7 +235,6 @@ pub(crate) async fn perform_action(
         Ok(Some(uri)) => ActionStart::Started(uri),
         Ok(None) => match start.await {
             Ok(uri) => ActionStart::Started(uri),
-            // A start that inserted its row and then failed still started.
             Err(reason) => match effects.started_by(orch, &key).await {
                 Ok(Some(uri)) => ActionStart::Started(uri),
                 Ok(None) => ActionStart::NotStarted(reason),
@@ -345,8 +269,6 @@ pub(crate) async fn perform_action(
     }
 }
 
-/// What a cell outcome says about the command, reduced to what the report
-/// needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observed {
     Ran {
@@ -357,26 +279,17 @@ pub enum Observed {
         device_id: String,
         connection_generation: u64,
         environment: Option<OperatorEnvironment>,
-        /// The sandbox refusal the executor recognised in the output, when
-        /// the spawn carried a profile.
         profile_refusal: Option<Box<ProfileRefusal>>,
-        /// What the command's own sandbox refused it.
         sandbox_denials: Vec<SandboxDenialEvidence>,
-        /// Why the executor ended the command, when it did.
         stopped: Option<Box<CommandStop>>,
-        /// How the executor's teardown ended it, when it ended it.
         teardown: Option<Box<CommandTeardown>>,
-        /// When the command spawned, by its executor's clock.
         started_at_ms: Option<u64>,
     },
-    /// Positive knowledge that no process started.
     NotRun(String),
     InputRefused(cairn_common::requests::HeldRunInputFailure, String),
-    /// The command may have started; what it did is unknown.
     Unknown(String),
 }
 
-/// The act's one item as the batch reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActItem {
     exit_code: Option<i32>,
@@ -390,10 +303,6 @@ struct ActItem {
     started_at_ms: Option<u64>,
 }
 
-/// The act's one item as the batch reported it: a batch's `Completed` output
-/// is its items' outcomes as JSON, and its exit code only says whether every
-/// item succeeded. The item's own exit code, body, environment, refusal and
-/// sandbox denials are the command's. Output that is not one item outcome is kept as it came.
 fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
     match serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(output) {
         Ok(items) if items.len() == 1 => {
@@ -435,8 +344,6 @@ fn observe(outcome: &CellOutcome) -> Observed {
             ..
         } => {
             let item = act_item(*exit_code, *timed_out, output);
-            // The act is the batch's one item, so the cell's evidence is the
-            // item's when the item outcome itself could not be read.
             let sandbox_denials = if item.sandbox_denials.is_empty() {
                 sandbox_denials.clone()
             } else {
@@ -480,24 +387,12 @@ fn observe(outcome: &CellOutcome) -> Observed {
     }
 }
 
-/// What an unavailable cell says about the act's command.
-///
-/// `NotRun` settles the attempt as a pre-effect failure, which reopens the
-/// request for a fresh acceptance, so a reason is `NotRun` only when its
-/// definition guarantees that no process of the act started. The match has no
-/// catch-all so that a new reason is placed here on purpose.
 fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
     use CellUnavailableReason as Reason;
     match reason {
-        // A runner stopping says nothing about the machine, which may be
-        // running the command: whether it ran is established after restart.
         Reason::RunnerStopping { .. } => Observed::Unknown(format!(
             "the runner stopped while the act was in flight ({diagnostic}); whether the command ran is established when it restarts"
         )),
-        // Emitted only for work that started: the executor stops the command
-        // when the volume goes, and this is the attempt's final outcome. The
-        // cell's later adoption takes back its tree for other work and reports
-        // nothing more for this attempt.
         Reason::BuildVolumeLost { path } => Observed::Unknown(format!(
             "the command started, and the build volume at {path} went away while it ran, so the executor stopped it; what it did before then is unknown ({diagnostic})"
         )),
@@ -509,12 +404,7 @@ fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
             "{executor_name} was sent the command and then gave no account of it for {}s, so whether it ran is unknown ({diagnostic})",
             quiet_ms / 1000
         )),
-        // Refused before the act's own process: in placement, admission,
-        // provisioning, materialization, setup or the spawn itself. A
-        // `Deadline` or `ExecutorUnavailable` the runner raises after a grant
-        // never reaches an operator act, raw or `lands`: once its grant
-        // crosses, the fleet answers it with the machine's own outcome or
-        // with its loss (`Fleet::await_operator_act_cell`).
+        // WHY: A runner-side deadline or disconnect after grant is not evidence of no start; the fleet waits for the executor's result or loss.
         Reason::HeldScratchInput { failure } => {
             use cairn_common::executor_protocol::HeldScratchFailure;
             use cairn_common::requests::HeldRunInputFailure as Input;
@@ -560,27 +450,16 @@ fn observe_with_held_inputs(outcome: &CellOutcome, held: bool) -> Observed {
     observe(outcome)
 }
 
-/// How much of an act's output its request keeps. The waiting call shows a
-/// window of it and pages the rest from the request
-/// (`cairn://requests/N?section=output`).
 pub(crate) const STORED_OUTPUT_BYTES: usize = 256 * 1024;
-/// Of a longer output, the head kept beside its tail: what a command printed
-/// first often says what it was doing.
 const STORED_OUTPUT_HEAD_BYTES: usize = 16 * 1024;
 
-/// How much of a refused first attempt's output a rerun's report keeps: the
-/// refusal and what led to it, beside the second run's whole output.
 const REFUSED_OUTPUT_BYTES: usize = 16 * 1024;
 const REFUSED_OUTPUT_HEAD_BYTES: usize = 4 * 1024;
 
-/// The output as the request stores it: whole up to [`STORED_OUTPUT_BYTES`],
-/// otherwise its head and tail on line boundaries with the omission marked.
 fn stored_output(output: &str) -> String {
     head_and_tail(output, STORED_OUTPUT_BYTES, STORED_OUTPUT_HEAD_BYTES)
 }
 
-/// `output` whole up to `cap` bytes, otherwise its first `head` bytes and its
-/// tail, on line boundaries, with the omission marked.
 fn head_and_tail(output: &str, cap: usize, head: usize) -> String {
     if output.len() <= cap {
         return output.to_string();
@@ -631,9 +510,6 @@ fn empty_report(attempt_id: &str) -> FencedCommandReport {
     }
 }
 
-/// Record what the cell outcome says in `report`, adding its notes, and
-/// return the outcome a raw act reports for it. `sandbox` is what that run
-/// ran under.
 fn apply_observed(
     report: &mut FencedCommandReport,
     observed: Observed,
@@ -659,9 +535,6 @@ fn apply_observed(
         } => {
             report.started_at_ms = started_at_ms;
             report.sandbox_denials = sandbox_denials;
-            // A pinned request cannot land on another machine id, but a
-            // re-enrolled machine keeps its id; a different device is not the
-            // machine the operator accepted, so success is not claimed.
             let retargeted = !device_id.is_empty() && device_id != accepted.act.device_id;
             if retargeted {
                 notes.push(format!(
@@ -698,10 +571,6 @@ fn apply_observed(
             let stopped_by_cairn = stopped.as_deref().is_some_and(CommandStop::is_cairns_own);
             report.stopped = stopped.map(|stop| *stop);
             report.teardown = teardown.map(|teardown| *teardown);
-            // A non-zero exit or a timeout is still the act performed: the
-            // command ran and failed. A command Cairn itself stopped did not
-            // get to finish, which is a failed run, never an unknown one: the
-            // request reopens for the operator to accept again.
             if retargeted {
                 RequestAttemptOutcome::Inconclusive
             } else if stopped_by_cairn {
@@ -778,8 +647,6 @@ fn inconclusive_report(
     report
 }
 
-/// A retained outcome still carries the scratch replica's account. Project it
-/// before acknowledging the result, without reopening permission to run.
 async fn recovered_run(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
@@ -807,7 +674,6 @@ async fn recovered_run(
         .await?
         .is_some()
         {
-            // Legacy receipts do not prove which scratch identity was sent.
             return Ok(None);
         }
         super::node_scratch_now(orch, &accepted.act).await
@@ -853,11 +719,6 @@ impl From<ScratchRefusal> for Observed {
     }
 }
 
-/// The requesting node's scratch, exactly as accepted, and the grant that
-/// carries it. A node that never ran a batch has none, and the act runs with a
-/// private `$TMPDIR`; the act never creates a scratch for a node. A scratch
-/// whose head moved since acceptance is refused: its files are what the
-/// command may run, and the operator accepted the ones it held then.
 pub(in crate::operator_requests) async fn node_scratch(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
@@ -914,15 +775,9 @@ pub(in crate::operator_requests) async fn node_scratch(
     Ok(Some((scratch, grant)))
 }
 
-// ─── A declared act that lands its commit ─────────────────────────────────────────────────────────
-
-/// One run of a `lands` act's command.
 pub struct CommandRun {
     pub observed: Observed,
-    /// The cell request as placement prepared it: the delta's origin, which
-    /// the seal installs it under.
     pub request: CellRequest,
-    /// The tracked changes the command made, on the base it ran at.
     pub delta: Option<crate::fleet::MutationDelta>,
 }
 
@@ -943,46 +798,32 @@ impl CommandRun {
     }
 }
 
-/// What [`perform_lands`] needs from outside: one run of the accepted command
-/// at a base, and the live recheck of the acceptance before its landing.
 #[async_trait]
 pub trait LandsRunner: Send + Sync {
     async fn run(&self, orch: &Orchestrator, base: &str) -> CommandRun;
     async fn recheck(&self, orch: &Orchestrator) -> Result<(), String>;
 }
 
-/// How a `lands` attempt ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandsEnd {
-    /// The act's commit is on the default branch: landed now (`sealed` and
-    /// `base` set), or adopted from an earlier attempt of the same act.
     Landed {
         commit: String,
         sealed: Option<String>,
         base: Option<String>,
     },
-    /// Nothing landed, and nothing of this attempt is left behind.
     Failed(String),
-    /// Nothing landed, and what the command did is unknown.
     Inconclusive(String),
-    /// Not reported: landing recovery still owns an unsettled publication, or
-    /// the sealed branch could not be discarded. The attempt stays claimed and
-    /// the consumer's recovery settles it.
     LeftClaimed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandsOutcome {
-    /// The last run's observation, if the command ran in this attempt.
     pub observed: Option<Observed>,
     pub runs: u32,
     pub end: LandsEnd,
     pub notes: Vec<String>,
 }
 
-/// Perform a declared `lands` act once accepted and claimed (see the module
-/// doc). Every refusal before a seal leaves nothing; every one after it
-/// discards the sealed branch, which carries this attempt's trailer.
 pub async fn perform_lands(
     orch: &Orchestrator,
     attempt_id: &str,
@@ -999,7 +840,6 @@ pub async fn perform_lands(
     outcome
 }
 
-/// The end a run's observation forces before anything is sealed, if any.
 fn unclean(observed: &Observed, accepted_device: &str) -> Option<LandsEnd> {
     match observed {
         Observed::Ran { device_id, .. } if !device_id.is_empty() && device_id != accepted_device => {
@@ -1035,8 +875,6 @@ fn unclean(observed: &Observed, accepted_device: &str) -> Option<LandsEnd> {
     }
 }
 
-/// Discard this attempt's sealed branch, then end as `end`; a branch that
-/// cannot be discarded leaves the attempt to recovery instead.
 async fn discarded(
     orch: &Orchestrator,
     act: &FencedCommandAct,
@@ -1119,7 +957,6 @@ async fn lands_loop(
         .await
         {
             Ok(sealed) => sealed,
-            // Nothing was sealed, so nothing is discarded before running again.
             Err(crate::runs::publication::SealRefusal::BaseMoved(why)) => {
                 moved = why;
                 continue;
@@ -1186,8 +1023,6 @@ async fn lands_loop(
                 moved = why;
             }
             Err(RequestLandingError::PolicyRefused(why) | RequestLandingError::Failed(why)) => {
-                // A publication whose outcome is unknown may have landed, or
-                // may yet be settled by landing recovery.
                 if let Ok(Standing::Adopted(commit)) = declared::recheck(orch, act, declared).await
                 {
                     return LandsEnd::Landed {
@@ -1210,9 +1045,7 @@ async fn lands_loop(
     ))
 }
 
-/// Whether landing recovery still owns an unsettled publication of the
-/// attempt. An unreadable journal counts as pending: discarding the branch
-/// under a publication that landed would lose it.
+// WHY: An unreadable landing journal counts as pending. Discarding the sealed branch before recovery could lose a publication that landed.
 async fn publication_pending(orch: &Orchestrator, project_id: &str, attempt_id: &str) -> bool {
     let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await {
         Ok(db) => db,
@@ -1223,8 +1056,6 @@ async fn publication_pending(orch: &Orchestrator, project_id: &str, attempt_id: 
         .unwrap_or(true)
 }
 
-/// The report a `lands` attempt settles with, or `None` when it is left to
-/// recovery.
 fn lands_report(
     outcome: &LandsOutcome,
     accepted: &FencedCommandAcceptance,
@@ -1279,8 +1110,6 @@ fn lands_report(
     })
 }
 
-/// The fleet's operator-act path as a [`LandsRunner`]: each run its own cell
-/// on the accepted machine, at the base it is given, returning its delta.
 struct FleetLands {
     act: FencedCommandAct,
     repository: String,
@@ -1293,8 +1122,6 @@ struct FleetLands {
 impl LandsRunner for FleetLands {
     async fn run(&self, orch: &Orchestrator, base: &str) -> CommandRun {
         let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
-        // The first run's cell keeps the attempt's own name, as a raw act's
-        // does; each later run is a cell attempt of its own.
         let cell_attempt_id = if run == 1 {
             self.attempt_id.clone()
         } else {
@@ -1308,7 +1135,6 @@ impl LandsRunner for FleetLands {
             node_scratch: None,
             base_commit: base.to_string(),
             mutation_policy: MutationPolicy::AllowDelta,
-            // A lands act is never rerun: its output is sealed into a commit.
             sandbox: filed_sandbox(&self.act),
             grant_record: if run == 1 {
                 GrantRecord::RecordBeforeSend(GrantMarker {
@@ -1328,54 +1154,31 @@ impl LandsRunner for FleetLands {
     }
 }
 
-// ─── Every other act, and its one rerun with no sandbox ──────────────────────────────────────────
-
-/// One run of an act's command, its scratch write-back settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActRun {
     pub(crate) observed: Observed,
-    /// What the scratch write-back said, for the report.
     pub(crate) scratch_note: Option<String>,
-    /// The node scratch head this run left: the head its write-back applied,
-    /// or the one it started from when it wrote nothing back. `Err` when the
-    /// write-back did not apply, so the head no longer says what the run left.
     pub(crate) scratch_after: Result<Option<String>, String>,
 }
 
-/// What [`perform_raw`] needs from outside: one run of the accepted command,
-/// the live recheck before a rerun, and the one report.
 #[async_trait]
 pub(crate) trait ActRunner: Send + Sync {
-    /// Run the command once under `sandbox` as cell attempt `cell_attempt_id`,
-    /// carrying the node scratch as it last stood.
     async fn run(&self, sandbox: ProcessSandboxMode, cell_attempt_id: &str) -> ActRun;
-    /// Whether the acceptance still holds and its machine is the one
-    /// accepted, and the node scratch stands at `scratch_head` (what the
-    /// first run left), reopened for the rerun to carry.
     async fn recheck_for_rerun(&self, scratch_head: Option<&str>) -> Result<(), String>;
     async fn report(&self, report: ConsumerReport);
 }
 
-/// How [`perform_raw`] ran an act.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawOutcome {
     pub(crate) first: ActRun,
-    /// The rerun with no sandbox, when there was one.
     pub(crate) rerun: Option<ActRun>,
     pub(crate) notes: Vec<String>,
 }
 
-/// The cell attempt a rerun with no sandbox runs as, in the first run's cell
-/// request.
 pub(crate) fn rerun_cell_attempt_id(attempt_id: &str) -> String {
     format!("{attempt_id}-unsandboxed")
 }
 
-/// Why a refused first run is not run again, or `None` when it is. Only a
-/// floored run that exited non-zero on its own, with a refusal the executor
-/// recognised, is: a zero exit, a timeout, no exit code, no refusal, a run that
-/// never started or whose end is unknown, and a run already without a sandbox
-/// are all reported as they are.
 fn rerun_refusal(
     sandbox: ProcessSandboxMode,
     observed: &Observed,
@@ -1405,8 +1208,6 @@ fn rerun_refusal(
     }
 }
 
-/// Run an act that does not land (see the module doc), then report it once.
-/// At most one rerun, from the start, with the act's whole timeout again.
 pub(crate) async fn perform_raw(
     accepted: &FencedCommandAcceptance,
     name: &str,
@@ -1452,7 +1253,6 @@ pub(crate) async fn perform_raw(
         .await;
 }
 
-/// The refused first run as a rerun's report keeps it.
 fn refused_attempt(first: &ActRun, attempt_id: &str) -> Option<FencedCommandRefusedAttempt> {
     let Observed::Ran {
         exit_code,
@@ -1479,8 +1279,6 @@ fn refused_attempt(first: &ActRun, attempt_id: &str) -> Option<FencedCommandRefu
     })
 }
 
-/// The report an act that does not land settles with. The top-level fields
-/// are the run that counts: the rerun when it ran, the first run otherwise.
 fn raw_report(
     outcome: RawOutcome,
     accepted: &FencedCommandAcceptance,
@@ -1496,8 +1294,6 @@ fn raw_report(
         notes: sequence_notes,
     } = outcome;
     let refused = refused_attempt(&first, attempt_id);
-    // The attempt's wait ended when its first command spawned, whichever
-    // run's fields the report carries.
     let first_started = match &first.observed {
         Observed::Ran { started_at_ms, .. } => *started_at_ms,
         _ => None,
@@ -1525,16 +1321,12 @@ fn raw_report(
                     ProcessSandboxMode::OperatorUnsandboxed,
                     &mut notes,
                 );
-                // The cell whose result this is; the refused first run keeps
-                // the attempt's own cell name in `sandbox_refusal`.
                 report.cell_attempt_id = rerun_cell_attempt_id(attempt_id);
                 report.sandbox_refusal = refused;
                 notes.extend(first.scratch_note);
                 notes.extend(rerun.scratch_note);
                 result
             }
-            // The first run ran, so the act was performed whatever became of
-            // the rerun: its report is the first run's.
             Observed::NotRun(detail) | Observed::InputRefused(_, detail) => {
                 let result = apply_observed(
                     &mut report,
@@ -1579,9 +1371,6 @@ fn raw_report(
     }
 }
 
-/// Run an accepted act's whole attempt, every run of it, beside the watch
-/// that tells its filers once if its command has not started by the bound
-/// counted from the acceptance (`operator_requests::not_started`).
 async fn with_not_started_watch<F: std::future::Future>(
     orch: &Orchestrator,
     acceptance: &cairn_common::requests::RequestAcceptance,
@@ -1605,9 +1394,6 @@ async fn with_not_started_watch<F: std::future::Future>(
     }
 }
 
-/// The fleet's operator-act path as an [`ActRunner`]: each run a cell on the
-/// accepted machine at the frozen commit, discarding tracked changes, with the
-/// node scratch brought current before and written back after.
 struct FleetAct {
     orch: Orchestrator,
     accepted: FencedCommandAcceptance,
@@ -1615,8 +1401,6 @@ struct FleetAct {
     attempt_id: String,
     context: AcceptedRequestContext,
     held_inputs: bool,
-    /// The node scratch the next run carries: the accepted one, then the one
-    /// reopened for the rerun.
     scratch: tokio::sync::Mutex<Option<(NodeScratch, NodeScratchGrant)>>,
 }
 
@@ -1677,10 +1461,6 @@ impl ActRunner for FleetAct {
         }
     }
 
-    /// The claim and the machine as at acceptance; a declared act's
-    /// declaration unchanged; and the node scratch where the first run left
-    /// it, which the acceptance's own snapshot no longer describes once that
-    /// run wrote to it.
     async fn recheck_for_rerun(&self, scratch_head: Option<&str>) -> Result<(), String> {
         let orch = &self.orch;
         let act = &self.accepted.act;
@@ -1736,13 +1516,9 @@ impl ActRunner for FleetAct {
     }
 
     async fn report(&self, mut report: ConsumerReport) {
-        // A runner stopping is not evidence that its executor stopped. Leave
-        // custody with the executor and let the next runner recover its result.
         if self.orch.fleet.runner_stopping_since().is_some() {
             return;
         }
-        // A lost connection cannot invalidate the executor's definitive
-        // input refusal: it was observed before any shell could be started.
         if let (true, crate::fleet::OperatorActRecovery::Gone { detail, output }) = (
             report.document.get("notRunReason").is_none(),
             self.orch
@@ -1766,8 +1542,6 @@ impl ActRunner for FleetAct {
     }
 }
 
-/// Settle a `lands` attempt this process is not running. `None` leaves it
-/// claimed for a later pass.
 async fn recover_lands(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
@@ -1838,8 +1612,6 @@ impl FencedCommandConsumer {
         })
     }
 
-    /// Follow existing claims without submitting another command. An absent
-    /// observer or an executor that has not reconnected is not a lost cell.
     pub(crate) async fn recover(&self, orch: &Orchestrator) -> Result<(), String> {
         orch.fleet.await_restart_adoptions_loaded().await;
         let _gate = self.gate.lock().await;
@@ -1852,10 +1624,6 @@ impl FencedCommandConsumer {
             if self.running.lock().unwrap().contains(&attempt_id) {
                 continue;
             }
-            // A declared action is never sent to a machine, so it never has a
-            // cell to follow nor a grant mark; carrying it would mint a new
-            // attempt, and with it a new start key. Its own key answers
-            // whether it started: recovery reports that start, or runs it.
             if attempt
                 .acceptance
                 .fenced_command
@@ -1867,9 +1635,6 @@ impl FencedCommandConsumer {
                 }
                 continue;
             }
-            // An attempt no machine was ever sent has no cell to follow and
-            // no account to wait for: it is carried or reopened, never made
-            // inconclusive by an account that does not list it.
             match store::attempt_granted(&orch.db.local, &attempt_id).await {
                 Ok(false) => {
                     if let Err(error) =
@@ -1950,9 +1715,6 @@ impl FencedCommandConsumer {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// A claimed declared action whose report never landed: run it again
-    /// under the same attempt, which reports the publication its key already
-    /// started or, when the first pass stopped before inserting, starts it.
     async fn recover_action(
         &self,
         orch: &Orchestrator,
@@ -1990,8 +1752,6 @@ impl RequestConsumer for FencedCommandConsumer {
         Some(self.gate.clone().lock_owned().await)
     }
 
-    /// Availability is per executor and is decided by its measured floor in
-    /// `facts`; the kind itself is always served.
     async fn availability(&self, _: &Orchestrator) -> Result<(), String> {
         Ok(())
     }
@@ -2005,12 +1765,6 @@ impl RequestConsumer for FencedCommandConsumer {
         super::facts(orch, target).await
     }
 
-    /// At acceptance, before the claim, and again at claim: the act is the
-    /// request's, the executor is the same device on the same connection with
-    /// the same floor measurement, and it is online. A declared act also
-    /// passes the declared recheck: its declaration is unchanged at the tip,
-    /// and a `lands` act that has not landed still starts from the version it
-    /// resolved from, under a base-merge policy that allows the landing.
     async fn validate_snapshot(
         &self,
         orch: &Orchestrator,
@@ -2046,11 +1800,6 @@ impl RequestConsumer for FencedCommandConsumer {
         Err("fenced_command names its executor inside the frozen act".into())
     }
 
-    /// The report is this consumer's own reading of the cell outcome; what is
-    /// checked here is that it describes this attempt and is internally
-    /// consistent, so nothing else can settle the attempt. A `lands` act's
-    /// success names its landed commit, which must be on the default branch
-    /// as exactly this act's commit.
     async fn verify_report(
         &self,
         orch: &Orchestrator,
@@ -2061,8 +1810,6 @@ impl RequestConsumer for FencedCommandConsumer {
         let act = &accepted(acceptance)?.act;
         let parsed: FencedCommandReport = serde_json::from_value(report.document.clone())
             .map_err(|error| format!("fenced_command report is unreadable: {error}"))?;
-        // A rerun's report names the rerun's cell, and only beside the refused
-        // first run, which names the attempt's own.
         let cell_attempt_named = match &parsed.sandbox_refusal {
             None => {
                 parsed.cell_attempt_id == acceptance.attempt_id
@@ -2119,7 +1866,6 @@ impl RequestConsumer for FencedCommandConsumer {
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
-        // The primitive holds `exclusion` and has rechecked the claim.
         let acceptance = context.acceptance().clone();
         let attempt_id = acceptance.attempt_id.clone();
         let accepted = accepted(&acceptance)?.clone();
@@ -2180,8 +1926,6 @@ impl RequestConsumer for FencedCommandConsumer {
         let (repository, scratch, held_inputs) = match prepared {
             Ok(prepared) => prepared,
             Err(observed) => {
-                // Nothing was submitted, so this is positive knowledge of no
-                // effect rather than the primitive's inconclusive dispatch error.
                 let report = report_for(observed, &accepted, &name, &attempt_id, None);
                 return context.report(orch, &receipt_id(&attempt_id), report).await;
             }
@@ -2207,8 +1951,6 @@ impl RequestConsumer for FencedCommandConsumer {
                 )
                 .await;
                 match lands_report(&outcome, &accepted, &name, &attempt_id) {
-                    // As for a raw act: a runner stopping is not evidence
-                    // about the act. The next runner recovers or carries it.
                     Some(_) if orch.fleet.runner_stopping_since().is_some() => {
                         tracing::info!(attempt = %attempt_id, "fenced_command lands attempt left claimed: the runner is stopping");
                     }
@@ -2306,7 +2048,6 @@ mod tests {
 
     const LOG_REFUSAL: &str = "log: Cannot run while sandboxed";
 
-    /// A run whose output shows `log` refusing its sandbox profile.
     fn refused(exit_code: i32, timed_out: bool) -> Observed {
         Observed::Ran {
             exit_code: Some(exit_code),
@@ -2337,8 +2078,6 @@ mod tests {
         }
     }
 
-    /// An [`ActRunner`] that hands out scripted runs and records, in order,
-    /// every run, recheck and report it was asked for.
     struct FakeRunner {
         runs: Mutex<std::collections::VecDeque<ActRun>>,
         recheck: Result<(), String>,
@@ -2374,8 +2113,6 @@ mod tests {
         }
     }
 
-    /// Perform `accepted` against scripted runs: the events in order, and the
-    /// one report.
     async fn perform(
         accepted: &FencedCommandAcceptance,
         runs: Vec<ActRun>,
@@ -2390,7 +2127,6 @@ mod tests {
         perform_raw(accepted, "mac", "att", &runner).await;
         let events = runner.events.into_inner().unwrap();
         let mut reports = runner.reports.into_inner().unwrap();
-        // The parked-wait property: one report, after the last run.
         assert_eq!(reports.len(), 1, "{events:?}");
         assert_eq!(events.last().map(String::as_str), Some("report"));
         (events, reports.remove(0))
@@ -2427,8 +2163,6 @@ mod tests {
         let body = read(&report);
         assert_eq!(body.exit_code, Some(0));
         assert_eq!(body.sandbox, Some(ProcessSandboxMode::OperatorUnsandboxed));
-        // The result shown is the rerun's cell; the refused run keeps the
-        // attempt's own.
         assert_eq!(body.cell_attempt_id, "att-unsandboxed");
         let first = body.sandbox_refusal.unwrap();
         assert_eq!(first.sandbox, ProcessSandboxMode::CredentialFloor);
@@ -2437,7 +2171,6 @@ mod tests {
         assert_eq!(first.duration_ms, Some(400));
         assert!(first.output.contains(LOG_REFUSAL));
         assert_eq!(first.cell_attempt_id, "att");
-        // The floor's denial stays with the run it refused, not the rerun.
         assert_eq!(first.sandbox_denials, [denial]);
         assert!(body.sandbox_denials.is_empty());
     }
@@ -2456,8 +2189,6 @@ mod tests {
         assert!(body.sandbox_refusal.is_some());
     }
 
-    /// A failure with no signature, a zero exit and a timeout are each reported
-    /// as they are, after one run; a refusal the run outlived says so.
     #[tokio::test]
     async fn only_a_refused_nonzero_exit_is_run_again() {
         let mut no_exit_code = refused(64, false);
@@ -2487,10 +2218,6 @@ mod tests {
         }
     }
 
-    /// cairn/9125: an act its executor halted while stopping (a runner
-    /// restart) ran and failed; it is never 'whether the command ran is
-    /// unknown'. The report keeps the cause, the teardown and the output, and
-    /// the request page and the filer's wake say Cairn stopped it.
     #[tokio::test]
     async fn an_act_its_executor_stopped_is_a_failed_run_saying_so() {
         use cairn_common::executor_protocol::TeardownSignal;
@@ -2566,8 +2293,6 @@ mod tests {
         assert!(body.sandbox_refusal.is_none());
     }
 
-    /// The rerun waits on the claim, the machine and the node scratch standing
-    /// where the first run left it; any of them moved, it does not run.
     #[tokio::test]
     async fn a_failed_recheck_or_a_moved_scratch_leaves_one_run_and_says_why() {
         let mut wrote = act_run(refused(64, false));
@@ -2598,9 +2323,6 @@ mod tests {
             .contains("write-back did not apply"));
     }
 
-    /// The first run ran, so the act was performed whatever became of the
-    /// rerun: one that never started leaves the first run's report, and one
-    /// whose end is unknown makes the attempt inconclusive.
     #[tokio::test]
     async fn a_rerun_that_did_not_start_or_was_lost_reports_the_first_run() {
         let (_, report) = perform(
@@ -2652,8 +2374,6 @@ mod tests {
         }
     }
 
-    /// The executor's record of what the act's sandbox refused reaches the
-    /// report from the cell outcome, and a run with none adds no key.
     #[test]
     fn the_report_carries_the_sandbox_denials_the_item_recorded() {
         let output = json!([{
@@ -2773,9 +2493,6 @@ mod tests {
         assert!(!detail.contains("internal diagnostic"));
     }
 
-    /// A reason whose definition has the command started is never "nothing
-    /// ran": the attempt is inconclusive and the request is not reopened. One
-    /// refused before the start still reopens it.
     #[test]
     fn an_unavailable_cell_is_nothing_ran_only_when_its_reason_rules_out_a_start() {
         use cairn_common::executor_protocol::ClaimedAttemptAccount;
@@ -2818,9 +2535,6 @@ mod tests {
         assert!(read(&report).detail.unwrap().starts_with("nothing ran: "));
     }
 
-    /// A lands act lands nothing unless its command ran cleanly on the
-    /// accepted machine: a non-zero exit or a timeout fails, another device
-    /// or an unknown outcome is inconclusive.
     #[test]
     fn a_lands_run_seals_only_after_a_clean_exit_on_the_accepted_device() {
         assert_eq!(unclean(&ran(0, "device-1", 4), "device-1"), None);
@@ -2847,11 +2561,6 @@ mod tests {
         ));
     }
 
-    /// A `lands` run's cell is owned from before its grant, as a raw act's
-    /// is: a result channel that closes after the grant waits for the
-    /// machine, and the machine's loss settles the attempt inconclusive,
-    /// never "nothing ran". Refused before its grant, the same fallback still
-    /// settles it failed with nothing run.
     #[tokio::test(start_paused = true)]
     async fn a_lands_run_whose_link_closes_after_its_grant_is_never_nothing_ran() {
         let mut accepted = accepted();
@@ -2903,7 +2612,6 @@ mod tests {
         assert!(read(&report).detail.unwrap().contains("nothing ran: "));
         fleet.finish_operator_act("refused");
 
-        // The first run answered; the tip moved, so a second run is sent.
         let first = cell("att", "att");
         fleet.operator_act_granted(&first, 4);
         let second = cell("att", "att-run2");
@@ -2924,10 +2632,6 @@ mod tests {
         assert!(fleet.operator_act_state("att").is_none());
     }
 
-    /// A landed act reports its commit as the built commit, which is what the
-    /// chained rebuild is for; a run that failed after running reports
-    /// `Failed` with nothing landed, and a left-claimed attempt reports
-    /// nothing.
     #[test]
     fn a_lands_report_carries_the_landed_commit_and_only_then() {
         let landed = LandsOutcome {
@@ -2981,8 +2685,6 @@ mod tests {
         assert_eq!(stored_output("short"), "short");
     }
 
-    /// A batch reports its items as JSON and its own exit code only as
-    /// whether all succeeded; the report carries the item's own.
     #[test]
     fn the_report_reads_the_act_item_not_the_batch_json() {
         let item = json!([{
@@ -2997,7 +2699,6 @@ mod tests {
         assert!(!read.timed_out);
         assert!(read.output.starts_with("stdout line"), "{}", read.output);
         assert_eq!(read.environment.unwrap().names, ["PATH", "SHELL"]);
-        // An executor older than the refusal field reports none.
         assert_eq!(read.profile_refusal, None);
         assert_eq!(
             act_item(Some(0), false, "plain"),

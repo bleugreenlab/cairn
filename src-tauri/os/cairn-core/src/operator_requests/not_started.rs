@@ -1,14 +1,3 @@
-//! A run request whose accepted command has not started tells its filers so,
-//! once, at the bound a check request no machine has taken tells its filer
-//! ([`NOT_PLACED_BOUND_MS`]): queued for a machine, or held by one that is
-//! still preparing it (a command that sets cargo's jobs waits there to run
-//! alone). Nothing about the request changes when the bound passes.
-//!
-//! A filer whose call is parked on the request has that wait answered with
-//! the notice, and the request's outcome handed back to a wake at its home,
-//! exactly as an abandoned wait's is. Any other active filer is sent the
-//! notice as a message, keyed so it arrives at most once.
-
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -20,21 +9,10 @@ use crate::fleet::OperatorActStanding;
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend;
 
-/// How often an act its machine has claimed but not yet reported preparing
-/// or running is looked at again once the bound has passed.
 const RECHECK: Duration = Duration::from_secs(30);
 
-/// Attempts whose filers were told this process; the message key keeps a
-/// non-parked filer's notice once across a restart.
 static TOLD: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Hold while the attempt runs; resolves once it has decided, past the bound,
-/// whether the command has started. Raced against the whole attempt, never
-/// awaited alone. Only the decision races: delivery, once decided, is its own
-/// task ([`spawn_tell`]), so the attempt ending mid-delivery cannot leave an
-/// outcome handed back with its parked call unanswered. `accepted_at` is the
-/// acceptance's own time (seconds), so time spent before submission counts
-/// toward the bound.
 pub(crate) async fn watch(
     orch: &Orchestrator,
     request_id: &str,
@@ -66,7 +44,6 @@ pub(crate) async fn watch(
     }
 }
 
-/// The notice: where the command stands, in the fleet's words.
 pub(crate) fn notice(
     uri: &str,
     machine: &str,
@@ -85,7 +62,6 @@ pub(crate) fn notice(
     ))
 }
 
-/// [`tell`], owned by a task of its own rather than by whoever decided it.
 pub(crate) fn spawn_tell(
     orch: Orchestrator,
     request_id: String,
@@ -107,16 +83,6 @@ pub(crate) fn spawn_tell(
     })
 }
 
-/// Tell every active filer of `request_id` once that attempt `attempt_id`'s
-/// command has not started. Every message and hand-back is written before
-/// any parked call is answered.
-///
-/// A parked call is taken from its ordinary resolver first: its resolver
-/// guard is claimed and the wait re-read as still pending before its
-/// outcome is handed back. One whose outcome is already being delivered is
-/// left to that delivery and sent nothing. One the guard holds defers its
-/// ordinary resolution to this one, so an outcome landing mid-delivery
-/// arrives once, through the wake the hand-back wrote.
 pub(crate) async fn tell(
     orch: &Orchestrator,
     request_id: &str,
@@ -152,8 +118,6 @@ pub(crate) async fn tell(
     let mut answered = Vec::new();
     let mut answered_runs = HashSet::new();
     for record in parked {
-        // Its call is answered, by this notice or by an outcome already on
-        // its way: either way it gets no separate message.
         answered_runs.insert(record.run_id.clone());
         let Some(guard) = durable_suspend::claim_resolver(orch, &record.id) else {
             continue;
@@ -164,7 +128,6 @@ pub(crate) async fn tell(
         )
         .await
         {
-            // The hand-back and the wait's answer are one write.
             Ok(home) => {
                 durable_suspend::resolve_with_hand_back(&orch.db.local, &record, &home, &text).await
             }
@@ -172,7 +135,6 @@ pub(crate) async fn tell(
         };
         match handed {
             Ok(true) => answered.push((record, guard)),
-            // No longer pending: something else answered it.
             Ok(false) => {}
             Err(error) => {
                 log::warn!(

@@ -1,8 +1,3 @@
-//! Closed request-kind policy and runner-owned consumer registration.
-//!
-//! A definition existing is not evidence that its physical consumer exists.
-//! Empty adapter slots refuse work before persistence or authorization.
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -109,8 +104,6 @@ pub fn definition(kind: &str) -> Result<&'static KindDefinition, String> {
         })
 }
 
-/// Trusted source state comes from the registered runner component, never the
-/// filing payload. A source stamp is read by the consumer's canonical reader.
 pub(crate) use cairn_common::requests::ActorFacts;
 
 #[derive(Debug, Clone)]
@@ -120,41 +113,25 @@ pub(crate) struct ExecutorTarget {
     pub drain_key: String,
 }
 
-/// A report is checked by the consumer against decisive physical evidence
-/// before the primitive persists an outcome. It is not an agent JSON patch.
 pub(crate) struct ConsumerReport {
     pub outcome: RequestAttemptOutcome,
     pub document: Value,
     pub settled: bool,
-    /// Decisive artifact/boot evidence, verified by the registered consumer.
     pub built_commit: Option<String>,
 }
 
-/// Consumers provide facts and validate their physical snapshot, but cannot
-/// create an acceptance. Dispatch receives only a checked acting reference,
-/// never a bearer or caller-authored facts.
 #[async_trait]
 pub(crate) trait RequestConsumer: Send + Sync {
     fn kind(&self) -> &'static str;
     fn actor(&self) -> &'static str;
-    /// Held by the primitive from before the DB claim until dispatch (and any
-    /// report it makes) returns, and by the consumer's own reconciliation, so
-    /// recovery can never observe a claim whose effect is still in flight.
+    // WHY: Hold this gate across claim and dispatch so recovery cannot reconcile a claim whose effect is still in flight.
     async fn exclusion(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         None
     }
     async fn availability(&self, orch: &Orchestrator) -> Result<(), String>;
-    /// Where an accepted act stands while it runs, in the operator's words
-    /// (a phase name, never an estimate). Served on each read of an accepted
-    /// or acting request and never persisted; `None` when the consumer has
-    /// nothing live to say.
     fn progress(&self, _orch: &Orchestrator) -> Option<String> {
         None
     }
-    /// `target` is the request target as filed (or stored), so a consumer whose
-    /// facts are per-target (lift_drain's executor) never needs mutable state
-    /// to learn what a filing is about. Consumers with one global fact set
-    /// ignore it.
     async fn facts(
         &self,
         orch: &Orchestrator,
@@ -172,10 +149,6 @@ pub(crate) trait RequestConsumer: Send + Sync {
         candidate: &str,
         required: &[String],
     ) -> Result<(), String>;
-    /// The full commit id `revision` names now in the store requests of this
-    /// kind are judged against, by the resolver `?branch=` and `vcs/*` use: a
-    /// full id, an unambiguous prefix, a branch or a node URI. Only a kind
-    /// that takes commits overrides it.
     async fn resolve_commit(
         &self,
         _orch: &Orchestrator,
@@ -202,9 +175,6 @@ pub(crate) trait RequestConsumer: Send + Sync {
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
     ) -> Result<(), String>;
-    /// A bounded, operator-proven request to stop an acting attempt. Consumers
-    /// without a safe stop point refuse; a cancel never settles the attempt by
-    /// itself, the actor's own outcome does.
     async fn cancel(
         &self,
         _orch: &Orchestrator,
@@ -213,8 +183,6 @@ pub(crate) trait RequestConsumer: Send + Sync {
     ) -> Result<(), String> {
         Err(format!("{} has no bounded cancel", self.kind()))
     }
-    /// An operator-proven request that an acting attempt stop waiting and go
-    /// on. Only a consumer with a wait the operator may end answers it.
     async fn proceed(
         &self,
         _orch: &Orchestrator,
@@ -225,13 +193,9 @@ pub(crate) trait RequestConsumer: Send + Sync {
     }
 }
 
-/// Registration is runner code, never a resource mutation, plugin payload or
-/// agent-selected actor. No production adapter is installed by the primitive.
 #[derive(Default)]
 pub struct RequestRegistry {
     adapters: RwLock<BTreeMap<&'static str, Arc<dyn RequestConsumer>>>,
-    /// Held by every carry evaluation (`carry::evaluate`), so two never
-    /// measure and write for one interrupted acceptance at once.
     carry_gate: tokio::sync::Mutex<()>,
 }
 
@@ -281,12 +245,6 @@ impl RequestRegistry {
     }
 }
 
-/// The digest an acceptance's binding names. A `fenced_command` act binds each
-/// field of its frozen act and executor witness through the canonical encoder,
-/// so the binding names the machine, the measurement and the exact bytes. An
-/// `upstream_contribution` act binds, the same way, the act, the PR, origin,
-/// the ref, the tip it moves from, the head and tree it pushes, the refspec,
-/// and the prior branch head an adoption continues.
 pub(crate) fn act_digest(
     kind: RequestKind,
     target: Option<&str>,
@@ -295,7 +253,6 @@ pub(crate) fn act_digest(
 ) -> cairn_common::authorization::ActDigest {
     cairn_common::authorization::ActDigest::of(kind.as_str(), |encoder| {
         encoder.field("target", target.unwrap_or(""));
-        // Absent for every other kind, whose digest is unchanged.
         if let Some(act) = contribution {
             let UpstreamContributionAct {
                 act,
@@ -346,9 +303,6 @@ pub(crate) fn act_digest(
                 &witness.floor_measured_at_unix_ms.to_string(),
             );
             encoder.field("scratch_head", fenced.scratch_head.as_deref().unwrap_or(""));
-            // Bound beside the target that already encodes it, so the
-            // binding names the declaration's commit and digest by field.
-            // Absent for a raw act, whose digest is unchanged.
             if let Some(declared) = &act.declaration {
                 encoder.field(
                     "declaration",
@@ -378,8 +332,6 @@ mod tests {
         }
     }
 
-    /// Changing any one field of an `upstream_contribution` act changes the
-    /// digest, so an acceptance names exactly one push or adoption.
     #[test]
     fn the_contribution_digest_binds_every_field() {
         let kind = RequestKind::UpstreamContribution;
@@ -397,7 +349,6 @@ mod tests {
             |a| a.refspec = Some("+x:refs/heads/perf/x".into()),
             |a| a.prior_branch_head = None,
         ];
-        // One mutation per field: a new field fails this count until bound.
         let UpstreamContributionAct { .. } = base.clone();
         assert_eq!(mutations.len(), 10);
         for mutate in mutations {

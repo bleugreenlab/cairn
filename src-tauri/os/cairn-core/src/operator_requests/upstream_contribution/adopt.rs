@@ -1,12 +1,3 @@
-//! The `adopt` act: start a round's agent branch at the PR's fork tip.
-//!
-//! It acts only inside Cairn. Its facts fetch the fork tip into the
-//! contribution's observation ref and read the PR on GitHub; the two must
-//! agree. At dispatch the tip is fetched and read again and must equal the
-//! accepted one, and the act is journalled with the tip as `new_head`.
-//! Preparation imports the round's own agent ref from the observation ref and
-//! deletes it; this act leaves it in place for that.
-
 use std::path::PathBuf;
 
 use cairn_common::requests::{ContributionAct, RequestAttemptOutcome, UpstreamContributionAct};
@@ -21,9 +12,6 @@ use crate::operator_requests::registry::{ActorFacts, ConsumerReport};
 use crate::operator_requests::AcceptedRequestContext;
 use crate::orchestrator::Orchestrator;
 
-/// The sentence for a fork branch that moved without Cairn: what moved, from
-/// where to where, and that this round starts at the new tip. It never
-/// suggests forcing anything.
 pub(crate) fn moved_outside(branch: &str, from: &str, to: &str) -> String {
     format!(
         "{branch} moved outside Cairn from {} to {}; this round starts from the new tip",
@@ -32,8 +20,6 @@ pub(crate) fn moved_outside(branch: &str, from: &str, to: &str) -> String {
     )
 }
 
-/// The head of the last `update` Cairn pushed, which is the prior round's
-/// agent branch head, whether or not GitHub has shown it yet.
 fn last_pushed(acts: &[rows::ContributionActRow]) -> Option<String> {
     acts.iter()
         .rev()
@@ -48,12 +34,6 @@ async fn upstream_tip(repo: &Repo) -> Option<String> {
         .ok()
 }
 
-/// Whether the round may adopt now: its execution is live, or, while the card
-/// is shown before that execution is inserted, its filing still holds the
-/// PR's reservation. Acceptance, dispatch and verification require a live
-/// execution, which no other filing can take the PR from; a round still
-/// holding only its reservation can lose it before its execution exists, and
-/// an adoption accepted then would be for a round that never starts.
 async fn round_stands(
     orch: &Orchestrator,
     filing: &Filing,
@@ -172,9 +152,6 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
     })
 }
 
-/// The round's execution is live, the PR still stands as accepted and its
-/// head is still the accepted tip. GitHub is read; the fork is fetched only at
-/// dispatch.
 pub(crate) async fn recheck(
     orch: &Orchestrator,
     filing: &Filing,
@@ -208,10 +185,6 @@ pub(crate) async fn recheck(
     Ok(())
 }
 
-/// Fetch the tip again and verify it is the accepted one and GitHub's.
-/// Nothing else is written: the observation ref is the handover. A round
-/// whose execution is not live fetches nothing and leaves the observation ref
-/// alone, since it may be another round's handover.
 pub(crate) async fn dispatch(
     orch: &Orchestrator,
     filing: &Filing,
@@ -273,10 +246,6 @@ pub(crate) async fn dispatch(
     }
 }
 
-/// Delete the observation ref of a tip nobody will import. The store is found
-/// from the project row alone, so a failure to assemble the full [`Repo`]
-/// still cleans up. A failed delete is logged and never replaces the reason
-/// the act failed.
 async fn discard_observation(orch: &Orchestrator, filing: &Filing) {
     let id = filing.contribution.contribution_id.clone();
     let store = match observation_store(orch, filing).await {
@@ -308,13 +277,6 @@ async fn observation_store(orch: &Orchestrator, filing: &Filing) -> Result<PathB
     ))
 }
 
-/// A `Done` adoption is decisive only while the round's execution is live and
-/// the observation ref still names the accepted tip; it is then journalled
-/// for preparation to read. Deleting the ref on a refusal is safe even when
-/// another round now holds the PR: its own adopt dispatch, serialised after
-/// this one by the consumer's gate, fetches the ref afresh. On success
-/// the ref is left for the mint, which imports and deletes it; every failure
-/// deletes it here.
 pub(crate) async fn verify(
     orch: &Orchestrator,
     context: &AcceptedRequestContext,

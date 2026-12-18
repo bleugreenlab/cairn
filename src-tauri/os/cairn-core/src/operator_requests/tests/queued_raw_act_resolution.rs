@@ -1,20 +1,3 @@
-//! Request 285 of cairn/9344, end to end against real inputs: a raw run
-//! request filed from an issue's builder is accepted while its machine is
-//! busy, outlives the issue's resolution and teardown with its exact commit
-//! and its node scratch intact, and is then supplied exactly; once it settles,
-//! both are released. A held request whose scratch is lost is refused, with
-//! its typed reason, before any command could start.
-//!
-//! The repository is a real Git repository whose accepted commit is reachable
-//! only from the filing branch. The scratch is written and read by two
-//! `cairn_exec` replicas over loopback HTTP against the runner's own `scratch`
-//! router, as `node_scratch::sync_tests` does. The stand-in consumer replaces
-//! placement and the executor cell: the grant is the real consumer's, the
-//! executor's preparation of it is the real one, and the frozen command runs
-//! once in a plain `sh` with the cell's working directory and `$TMPDIR`. The
-//! cell's own refusal before spawn is `cairn-exec`'s
-//! `held_scratch_without_a_channel_refuses_before_shell_spawn`.
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -37,8 +20,6 @@ const NODE: &str = "cairn://p/project/1/1/builder";
 const BRANCH: &str = "agent/project-1-builder-1";
 const INPUT: &str = "query-vectors.json";
 const VECTORS: &str = "[[0.1,0.2],[0.3,0.4]]\n";
-/// The accepted program. It reads its input from `$TMPDIR` before anything
-/// else, and records each run in `$RUNS`, outside the scratch.
 const PROGRAM: &str = "set -eu\nvectors=$(cat \"$TMPDIR/query-vectors.json\")\nprintf 'ran\\n' >> \"$RUNS\"\nprintf 'vectors: %s\\n' \"$vectors\"\n";
 const COMMAND: &str = "sh rank.sh";
 
@@ -49,8 +30,6 @@ struct Machine {
     writer: &'static str,
 }
 
-/// An accepted raw act from issue 1's builder, claimed for placement and not
-/// sent, with everything a test reads afterwards.
 struct Queued {
     temp: tempfile::TempDir,
     orch: Orchestrator,
@@ -63,7 +42,6 @@ struct Queued {
     request: OperatorRequest,
     attempt: RequestAttempt,
     claim: String,
-    /// The act's machine, which has never held this scratch.
     executor: Machine,
 }
 
@@ -71,7 +49,6 @@ async fn queued() -> Queued {
     let orch = fixture().await;
     let temp = tempfile::tempdir().unwrap();
 
-    // The accepted commit is reachable only from the filing branch.
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     init_project(&repo);
@@ -139,7 +116,6 @@ async fn queued() -> Queued {
     let builder = machine("builder-machine", "wa");
     let executor = machine("exec-1", "wb");
 
-    // The builder's batch leaves the input in its `$TMPDIR`.
     let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
     let written = replica::prepare(
         &builder.replicas,
@@ -179,7 +155,6 @@ async fn queued() -> Queued {
     filed.commit = commit.clone();
     filed.command = COMMAND.into();
     let (card, consumer) = filed_with(&orch, filed).await;
-    // The press binds the scratch as it stands then.
     consumer
         .facts
         .lock()
@@ -188,8 +163,6 @@ async fn queued() -> Queued {
         .as_mut()
         .unwrap()
         .scratch_head = Some(head.clone());
-    // The operator sees the real head on the card it accepts. Otherwise
-    // the head changing from empty to populated must ask again.
     refresh_facts(&orch, &card.id).await.unwrap();
     let card = get(&orch, &card.id).await.unwrap().unwrap();
     let request = accept_as(
@@ -223,7 +196,6 @@ async fn queued() -> Queued {
         "acceptance staged a private root for the exact commit"
     );
 
-    // Its machine is busy: claimed for placement, never sent.
     dispatch_accepted(&orch, &attempt.authorization_event_id)
         .await
         .unwrap();
@@ -250,8 +222,6 @@ async fn queued() -> Queued {
 }
 
 impl Queued {
-    /// The resolution a merge or a status write runs, then the teardown its
-    /// caller runs after it.
     async fn resolve(&self, resolution: Resolution, reason: TeardownReason) {
         let db = self.orch.db.local.clone();
         let report = resolve_terminal(&self.orch, &db, "issue", resolution, StopFailure::Escalates)
@@ -270,15 +240,11 @@ impl Queued {
         .unwrap();
     }
 
-    /// The branch goes, as retirement deletes it, and nothing else names the
-    /// commit but the private root.
     fn retire_branch(&self) {
         git(&self.repo, &["branch", "-D", BRANCH]);
         git(&self.repo, &["reflog", "expire", "--expire=now", "--all"]);
     }
 
-    /// Maintenance's root reconciliation, with its own ledger predicate, then
-    /// an object reclamation of everything unreachable. The roots it removed.
     async fn maintain(&self) -> usize {
         let db = &self.orch.db.local;
         let removed = fenced_command::commit_pin::reconcile(&self.repo, |pin| async move {
@@ -340,8 +306,6 @@ impl Queued {
             .unwrap_or(0)
     }
 
-    // Replay without deleting the delivery receipt, as after a crash between
-    // inserting the direct message and acknowledging the outbox item.
     async fn replay_owner_notice(&self, phase: &str, urgency: &str, text: &str) {
         let db = &self.orch.db.local;
         let intent = db
@@ -379,7 +343,6 @@ impl Queued {
         assert!(notices[0].2.contains(text));
     }
 
-    /// What the act's dispatch asks for: the real consumer's scratch grant.
     async fn consumer_grant(
         &self,
     ) -> Result<Option<(owner::NodeScratch, NodeScratchGrant)>, ScratchRefusal> {
@@ -387,7 +350,6 @@ impl Queued {
         fenced_command::consumer::node_scratch(&self.orch, accepted, &self.attempt.id).await
     }
 
-    /// The act is still owed, under the press the operator made.
     async fn assert_still_owed(&self) {
         let current = get(&self.orch, &self.request.id).await.unwrap().unwrap();
         assert!(
@@ -415,14 +377,6 @@ fn holds_file(root: &Path, name: &str) -> bool {
     })
 }
 
-/// Merged while the act waits for its machine: the issue, its jobs and its
-/// branch end; maintenance and periodic cleanup run; the act keeps its press,
-/// its exact commit and its exact scratch, and its owner is told once. Sent
-/// after all of that, it also survives a close before its executor's first
-/// input fetch. The machine checks out the accepted commit from an
-/// independent object database and is supplied the accepted file, and the
-/// frozen command runs once there, reading both. Once it settles, the root
-/// and the scratch go.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_releases_them() {
     let q = queued().await;
@@ -448,8 +402,6 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
         "no job stays alive on account of the queued act"
     );
     q.assert_still_owed().await;
-    // Teardown reached the scratch: retired from its node, so nothing can
-    // write it or rebind it, and kept for the act.
     assert!(q.scratch_retired().await);
     assert!(q.scratch_row().await.unwrap().closed_at.is_none());
     assert!(owner::open_by_uri(db, NODE).await.unwrap().is_none());
@@ -467,14 +419,10 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
     q.replay_owner_notice("run_retained", "queue", "withdraw it before")
         .await;
 
-    // The machine frees up: the send is fenced by the recorded resolution and
-    // passes, because a merge keeps the press.
     crate::operator_requests::resolution::mark_granted(&q.orch, &q.attempt.id, &q.claim, now())
         .await
         .unwrap();
 
-    // No scratch or repository fetch has taken place on this executor yet.
-    // A close at this point must not revoke the marked attempt or its inputs.
     q.resolve(Resolution::Closed, TeardownReason::Discarded)
         .await;
     q.assert_still_owed().await;
@@ -493,7 +441,6 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
     assert_eq!(grant.head_commit.as_deref(), Some(q.head.as_str()));
     assert_eq!(grant.head_seq, q.head_seq);
 
-    // The machine's checkout of the exact commit, from its own object store.
     let checkout = q.temp.path().join("exec-1-checkout");
     std::fs::create_dir_all(&checkout).unwrap();
     git(&checkout, &["init", "-q", "-b", "main"]);
@@ -509,7 +456,6 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
     );
     git(&checkout, &["switch", "-q", "--detach", &q.commit]);
     assert_eq!(git_stdout(&checkout, &["rev-parse", "HEAD"]), q.commit);
-    // Its `$TMPDIR`, materialized at the accepted head from the authority.
     let supplied = replica::prepare(
         &q.executor.replicas,
         Some(&q.executor.transport),
@@ -522,7 +468,6 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
         std::fs::read_to_string(supplied.tree.join(INPUT)).unwrap(),
         VECTORS
     );
-    // The frozen command, once, in that checkout with that `$TMPDIR`.
     let runs = q.temp.path().join("runs");
     let frozen = &q
         .attempt
@@ -587,11 +532,6 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
     assert_eq!(q.retained_notices().await, 1);
 }
 
-/// Done while the act waits, so it is kept; then the authority loses the
-/// scratch it was holding. The consumer refuses the dispatch as a missing
-/// input, and the executor, sent the held grant anyway, refuses it as missing
-/// before its replica holds the file: no fallback to an empty `$TMPDIR`. That
-/// a refused preparation spawns no shell is the cell's, tested in `cairn-exec`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_act_whose_scratch_is_lost_is_refused_as_missing_before_any_command() {
     let q = queued().await;
@@ -639,7 +579,6 @@ async fn a_kept_act_whose_scratch_is_lost_is_refused_as_missing_before_any_comma
     }
     assert!(!holds_file(&q.executor.root, INPUT));
 
-    // Refused is not settled: the root stays until the act's outcome does.
     assert_eq!(q.maintain().await, 0);
     assert!(q.commit_exists());
 }

@@ -16,27 +16,22 @@ fn commit(letter: char) -> String {
     letter.to_string().repeat(40)
 }
 
-/// The commit the harness thread's verbatim filing named by its printed id.
 const PRINTED: &str = "93c7ec699fc2";
 fn printed_commit() -> String {
     format!("{PRINTED}{}", "d".repeat(28))
 }
-/// Two commits off main that share the prefix `abcdef`.
 fn shared(digit: char) -> String {
     format!("abcdef{}", digit.to_string().repeat(34))
 }
-/// Main's linear history, oldest first; main itself is `b`.
 fn history() -> [String; 4] {
     [commit('a'), printed_commit(), commit('b'), commit('c')]
 }
 
-/// Only this cfg(test) module registers simulated physical actors.
 struct TestConsumer {
     kind: RequestKind,
     facts: Mutex<ActorFacts>,
     contexts: Mutex<Vec<AcceptedRequestContext>>,
     dispatch_error: Mutex<Option<String>>,
-    /// Why facts cannot be computed now, as a detached executor answers.
     facts_error: Mutex<Option<String>>,
 }
 impl TestConsumer {
@@ -120,7 +115,6 @@ impl RequestConsumer for TestConsumer {
         candidate: &str,
         required: &[String],
     ) -> Result<(), String> {
-        // A deterministic linear history: a <- printed <- b <- c.
         let history = history();
         let tip = history
             .iter()
@@ -133,8 +127,6 @@ impl RequestConsumer for TestConsumer {
         }
         Ok(())
     }
-    /// Prefix resolution over the history and two off-main commits that share
-    /// a prefix; `main` names main's commit.
     async fn resolve_commit(
         &self,
         _: &Orchestrator,
@@ -208,7 +200,6 @@ async fn sql(orch: &Orchestrator, statement: &str) {
 async fn fixture() -> Orchestrator {
     capturing_fixture().await.0
 }
-/// The fixture, with the events it emits to the desktop.
 async fn capturing_fixture() -> (
     Orchestrator,
     Arc<cairn_core_base::services::testing::CapturingEmitter>,
@@ -301,8 +292,6 @@ fn local_operator() -> (PrincipalRef, AppearanceSnapshot) {
     fenced_command_acceptance::device_owner(chrono::Utc::now().timestamp_millis())
 }
 
-/// The accepted request, or a `changed` answer's summary as the error, so a
-/// test that expects acceptance reads as before.
 fn accepted(outcome: Result<AcceptOutcome, String>) -> Result<OperatorRequest, String> {
     match outcome? {
         AcceptOutcome::Accepted { request } => Ok(request),
@@ -346,9 +335,6 @@ fn report(outcome: RequestAttemptOutcome, verified: bool, settled: bool) -> Cons
         built_commit: Some(commit('b')),
     }
 }
-/// A request carries the newest line its asking thread's project holds about
-/// it, read through the rule notification entries use; a request nothing
-/// points at carries none.
 #[tokio::test]
 async fn a_request_carries_the_headline_written_about_it() {
     let orch = fixture().await;
@@ -451,7 +437,6 @@ async fn production_unavailable_refuses_filing_and_acceptance_without_authorizin
         .await
         .unwrap()
         .is_empty());
-    // Persisted intent does not turn a missing production adapter into authority.
     register(&orch, RequestKind::Rebuild);
     let card = file_rebuild(&orch, "run", "persisted intent").await;
     orch.operator_requests = Arc::new(registry::RequestRegistry::default());
@@ -468,7 +453,6 @@ async fn production_unavailable_refuses_filing_and_acceptance_without_authorizin
         .is_empty());
 }
 
-/// The home of the run's node, task or thread: where its outcome wakes it.
 async fn home(orch: &Orchestrator, run: &str) -> String {
     cairn_core_base::run_context::lookup_home_uri_by_run_id(&orch.db.local, run)
         .await
@@ -518,10 +502,6 @@ async fn origins_are_authenticated_and_the_outcome_wakes_the_filer_while_its_own
     assert!(origin(&orch, &callback("service-run")).await.is_err());
 }
 
-/// A filing that joins an open request says so and names who else waits on
-/// it, and its data is only the request's address, kind, state and join.
-/// A child thread's request is the child's: it is filed from, owned by and
-/// wakes the child's own address, which also counts as a waiting thread.
 #[tokio::test]
 async fn a_child_threads_request_is_owned_by_the_child() {
     let orch = fixture().await;
@@ -619,8 +599,6 @@ async fn a_joined_filing_says_it_joined_and_who_else_is_waiting() {
     );
 }
 
-/// A withdrawal answers with the address and the request's state now: open
-/// while someone else still waits on it, withdrawn once no one does.
 #[tokio::test]
 async fn a_withdrawal_says_whether_the_request_stays_open_or_is_withdrawn() {
     let orch = fixture().await;
@@ -690,9 +668,6 @@ async fn rebuild_requirements_are_fixed_and_unlanded_commits_are_refused() {
     );
 }
 
-/// The harness thread's filing of 2026-12-11, verbatim: a rebuild naming a
-/// merged commit by the 12-character id Cairn prints is filed with the full
-/// id stored, and the reply says what the entry became.
 #[tokio::test]
 async fn a_printed_commit_id_is_stored_as_its_full_id_and_the_reply_says_so() {
     let orch = fixture().await;
@@ -718,8 +693,6 @@ async fn a_printed_commit_id_is_stored_as_its_full_id_and_the_reply_says_so() {
         "{text}"
     );
 
-    // Uppercase hex is an id, lowercased; a branch is any revision vcs/*
-    // reads. A full lowercase id needs no adjustment.
     let orch = fixture().await;
     register(&orch, RequestKind::Rebuild);
     let mut ask = input(RequestKind::Rebuild, None, "other forms");
@@ -745,8 +718,6 @@ async fn a_printed_commit_id_is_stored_as_its_full_id_and_the_reply_says_so() {
     );
 }
 
-/// What a rebuild requirement still cannot be, each refusal naming the entry,
-/// and nothing filed.
 #[tokio::test]
 async fn a_rebuild_requirement_that_is_not_one_commit_on_main_is_refused_by_entry() {
     let orch = fixture().await;
@@ -799,10 +770,6 @@ async fn a_rebuild_requirement_that_is_not_one_commit_on_main_is_refused_by_entr
         .is_empty());
 }
 
-/// Request 64 (2026-12-08): a rebuild card filed overnight kept its 17-hour-old
-/// candidate and the operator restarted onto it. Main advancing now republishes
-/// the card, and a press on the old card answers `changed` instead of building
-/// the commit it showed.
 #[tokio::test]
 async fn main_advancing_republishes_the_candidate_and_an_old_card_answers_changed() {
     let orch = fixture().await;
@@ -814,7 +781,6 @@ async fn main_advancing_republishes_the_candidate_and_an_old_card_answers_change
         f.main_commit = Some(commit('c'));
         f.candidate_commit = Some(commit('c'));
     }
-    // The worker's path on main advancing: no read and no press.
     let concerned =
         republish::concerned(&orch, &republish::FactsInput::ProjectMain("project".into())).await;
     assert_eq!(concerned, vec![shown.id.clone()]);
@@ -865,8 +831,6 @@ async fn main_advancing_republishes_the_candidate_and_an_old_card_answers_change
     );
 }
 
-/// A requester joining an open card with commits the candidate contains is
-/// bound past, and the record names who was asking at the press.
 #[tokio::test]
 async fn a_contained_join_is_rebound_and_the_record_names_the_requesters() {
     let orch = fixture().await;
@@ -916,9 +880,6 @@ async fn a_join_with_contained_commits_is_accepted_and_an_unresolved_build_still
     let joined = file_rebuild(&orch, "run", "another successor ask").await;
     assert_eq!(joined.id, successor.id);
     assert_ne!(joined.revision, successor.revision);
-    // The card shown before the join: the joiner's commits are contained in
-    // the candidate, so nothing the operator authorises changed, and the press
-    // reaches the next rule rather than a 'changed' answer.
     let error = accept_card(&orch, &successor).await.unwrap_err();
     assert!(error.contains("unresolved"), "{error}");
     let current = get(&orch, &joined.id).await.unwrap().unwrap();
@@ -941,8 +902,6 @@ async fn a_join_with_contained_commits_is_accepted_and_an_unresolved_build_still
     assert!(accept_card(&orch, &current).await.is_ok());
 }
 
-/// An acceptance is never answered by telling the operator to refresh: the
-/// card keeps itself current and a press answers `changed` in place.
 #[test]
 fn no_acceptance_path_tells_the_operator_to_refresh_the_card() {
     let phrases = [
@@ -995,7 +954,6 @@ async fn file_machine_lift(orch: &Orchestrator) -> OperatorRequest {
     .request
 }
 
-/// A phone approval: its signature covers the digest of what was shown.
 fn phone_operator() -> (PrincipalRef, AppearanceSnapshot) {
     let principal = PrincipalRef::Human {
         issuer: "approvals.cairn.computer".into(),
@@ -1367,8 +1325,6 @@ async fn parent_withdrawal_uses_current_issue_lineage_and_selects_only_one_origi
         );
     }
 
-    // The old parent must lose standing even though the card recorded it as
-    // owner when both issues filed. The issue child follows the moved edge.
     sql(
         &orch,
         "UPDATE issues SET parent_thread_id='other' WHERE id='issue'",
@@ -2121,8 +2077,6 @@ async fn explicit_refresh_replaces_actor_facts_without_join_and_invalidates_old_
     assert_eq!(still_accepted.attempts, accepted.attempts);
 }
 
-/// The production consumer, installed exactly as the runner installs it, driven
-/// through the real request primitive and a real settings file.
 mod production_lift_drain {
     use super::*;
     use crate::fleet::lift_drain::LiftDrainConsumer;
@@ -2219,13 +2173,10 @@ mod production_lift_drain {
         attempt
     }
 
-    /// The claim and effect a crashed runner would have left: claimed, with the
-    /// config application committed but nothing reported.
     async fn claim(orch: &Orchestrator, accepted: &OperatorRequest) -> LiftApplication {
         claim_at(orch, accepted, now()).await
     }
 
-    /// [`claim`], claimed at second `at`.
     async fn claim_at(orch: &Orchestrator, accepted: &OperatorRequest, at: i64) -> LiftApplication {
         let attempt = &accepted.attempts[0];
         let drain = attempt.acceptance.drain.clone().unwrap();
@@ -2294,8 +2245,6 @@ mod production_lift_drain {
         );
     }
 
-    /// The operator's own direct lift moots the open cards for that machine and
-    /// only that machine.
     #[tokio::test]
     async fn a_direct_own_lift_declines_open_cards_for_that_machine_only() {
         let orch = fixture().await;
@@ -2361,10 +2310,6 @@ mod production_lift_drain {
         assert_eq!(state(&orch, &elsewhere.id).await.state, RequestState::Open);
     }
 
-    /// The cleanup runs after the fleet guard is released. A replacement drain
-    /// imposed in that gap, with the card refreshed onto it, is not moot: the
-    /// cleanup for the lifted generation leaves it open, and a decline whose
-    /// facts read went stale is refused in the store's own transaction.
     #[tokio::test]
     async fn moot_cleanup_spares_a_card_refreshed_onto_a_replacement_drain() {
         let orch = fixture().await;
@@ -2388,8 +2333,6 @@ mod production_lift_drain {
             .drains
             .records(ID)[0]
             .generation;
-        // The direct lift commits, then a replacement drain lands before the
-        // cleanup lists cards, and the card's facts are refreshed onto it.
         crate::fleet::management::mutate_fleet(&orch, |config| {
             config.drains.clear_own_operator(ID, &principal, lifted)?;
             config
@@ -2532,7 +2475,6 @@ mod production_lift_drain {
         let card = file_lift(&orch).await;
         let accepted = accept_card(&orch, &card).await.unwrap();
         let application = claim(&orch, &accepted).await;
-        // Committed to disk, never published to the live projection.
         cairn_config::settings::mutate_fleet(
             &orch.config_dir,
             |config| config.drains.apply_lift(application.clone()),
@@ -2561,7 +2503,6 @@ mod production_lift_drain {
             config.drains.apply_lift(application.clone()).map(|_| ())
         })
         .unwrap();
-        // The operator drains the machine again before the runner recovers.
         crate::fleet::management::mutate_fleet(&orch, |config| {
             config
                 .drains
@@ -2572,7 +2513,6 @@ mod production_lift_drain {
         consumer.recover(&orch).await.unwrap();
         assert_eq!(standing(&orch), vec![DrainOwner::Operator]);
         assert_eq!(state(&orch, &card.id).await.state, RequestState::Done);
-        // Replaying recovery after the report is a no-op.
         consumer.recover(&orch).await.unwrap();
         assert_eq!(standing(&orch), vec![DrainOwner::Operator]);
     }
@@ -2588,8 +2528,6 @@ mod production_lift_drain {
         let bytes = std::fs::read(&path).unwrap();
         let before = cairn_config::settings::read_fleet_strict(&orch.config_dir).unwrap();
 
-        // Exercise the production config/publication boundary after a real claim,
-        // with a valid read and in-memory clear, but a failing atomic replacement.
         let result = crate::fleet::management::mutate_fleet(&orch, |config| {
             let receipt = config.drains.apply_lift(application.clone())?;
             std::fs::rename(&path, &backup).unwrap();
@@ -2666,7 +2604,6 @@ mod production_lift_drain {
         assert_eq!(waiting.state, RequestState::Accepted);
         assert!(waiting.attempts[0].claim_id.is_none());
 
-        // Model an active effect after claim, still holding the same exclusion.
         claim(&orch, &accepted).await;
         assert!(tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -2687,8 +2624,6 @@ mod production_lift_drain {
         let card = file_lift(&orch).await;
         let accepted = accept_card(&orch, &card).await.unwrap();
         let attempt = accepted_attempt(&accepted);
-        // Fail the real success-report transaction, but leave the primitive's
-        // dispatch-error report writable so it cannot hide a terminal downgrade.
         orch.db
             .local
             .execute(
@@ -2851,12 +2786,6 @@ mod production_lift_drain {
         assert_eq!(state(&orch, &card.id).await.state, RequestState::Done);
     }
 
-    /// A runner over the same database and config, booted at second
-    /// `boot_at`, with a fresh lift-drain consumer.
-    ///
-    /// Whether a no-receipt claim is carried (tenet 1512) turns on whether its
-    /// acceptance's second precedes `boot_at`, so callers pin `boot_at`
-    /// against the acceptance's `accepted_at`, never the wall clock.
     fn restart_at(
         orch: Orchestrator,
         consumer: Arc<LiftDrainConsumer>,
@@ -2883,9 +2812,6 @@ mod production_lift_drain {
         (restarted, consumer)
     }
 
-    /// Acceptance, claim and boot share one second: the acceptance was
-    /// written in this boot, so nothing is carried and recovery settles the
-    /// claim on its receipt, or reopens it without one.
     #[tokio::test]
     async fn same_second_reconstructed_runner_recovers_receipt_and_no_receipt_claims() {
         for committed in [false, true] {
@@ -2895,7 +2821,6 @@ mod production_lift_drain {
             let second = accepted.attempts[0].acceptance.accepted_at;
             let application = claim_at(&orch, &accepted, second).await;
             if committed {
-                // Crash boundary: receipt persisted, publication/report absent.
                 cairn_config::settings::mutate_fleet(
                     &orch.config_dir,
                     |config| config.drains.apply_lift(application.clone()),
@@ -2944,11 +2869,6 @@ mod production_lift_drain {
         }
     }
 
-    /// Accepted in the second before the boot, claimed, and interrupted with
-    /// no receipt: the restart interrupted it before any drain was cleared,
-    /// so recovery carries the acceptance (tenet 1512) rather than reopening
-    /// the card, and the carried attempt lifts the drain with no second
-    /// acceptance.
     #[tokio::test]
     async fn an_acceptance_before_the_boot_second_with_no_receipt_is_carried_and_completes() {
         let (orch, consumer) = installed(false).await;
@@ -2980,13 +2900,11 @@ mod production_lift_drain {
         );
         assert_eq!(child.acceptance.appearance, parent.acceptance.appearance);
         assert_eq!(child.acceptance.accepted_at, parent.acceptance.accepted_at);
-        // Nothing was cleared: the operator's drain still stands.
         assert!(restarted.fleet.is_drained(ID));
         assert_eq!(standing(&restarted), vec![DrainOwner::Operator]);
         let config = cairn_config::settings::read_fleet_strict(&restarted.config_dir).unwrap();
         assert!(config.drains.lift_receipts().is_empty());
 
-        // The carry queued the child's dispatch; delivering it lifts the drain.
         delivery::drain_once(&restarted).await.unwrap();
         let done = state(&restarted, &card.id).await;
         assert_eq!(done.state, RequestState::Done);
@@ -3025,9 +2943,6 @@ mod production_lift_drain {
             let path = cairn_config::settings::get_settings_path(&orch.config_dir);
             let bytes = std::fs::read(&path).unwrap();
 
-            // History is append-only, including attempt inputs and membership.
-            // Copy a complete fixture cohort with coherent new identities; the
-            // valid control must dispatch through the very same seeded shape.
             orch.db.local.execute(
                 "INSERT INTO request_cohorts(id,workspace_id,coalescing_key,kind,state,revision,created_at,updated_at) \
                  SELECT ?1,workspace_id,coalescing_key,kind,state,revision,created_at,updated_at FROM request_cohorts WHERE id=?2",
@@ -3322,10 +3237,6 @@ mod production_lift_drain {
     }
 }
 
-/// The kind's assurance is enforced by the runner, not by the desktop's
-/// choice to prompt: a desktop that skipped the ceremony (a dropped or renamed
-/// `verification_floor` reads as the plain operator credential there) still
-/// cannot accept, and a refusal writes nothing.
 mod fenced_command_acceptance {
     use super::*;
     use cairn_common::identity::DEVICE_OWNER_AUTHENTICATION_ISSUER;
@@ -3378,8 +3289,6 @@ mod fenced_command_acceptance {
         (principal, appearance)
     }
 
-    /// Filed through the store the service files through, so no live executor
-    /// is needed to freeze the act; the facts come from the test consumer.
     async fn filed(orch: &Orchestrator) -> OperatorRequest {
         filed_with(orch, act()).await.0
     }
@@ -3389,8 +3298,6 @@ mod fenced_command_acceptance {
         act: FencedCommandAct,
     ) -> (OperatorRequest, Arc<TestConsumer>) {
         let consumer = register(orch, RequestKind::FencedCommand);
-        // Exactly the shape `fenced_command::facts` produces: no commit, drain
-        // or policy fields, which storage refuses on this kind's acceptance.
         *consumer.facts.lock().unwrap() = ActorFacts {
             upstream_contribution: None,
             document: json!({"source":"test-only physical evidence"}),
@@ -3487,8 +3394,6 @@ mod fenced_command_acceptance {
             .await
             .unwrap();
         }
-        // Simulate the restart window: no local request transaction happened
-        // before the owning store was reopened.
         crud::unresolve(db, orch.services.clock.as_ref(), "issue")
             .await
             .unwrap();
@@ -3515,8 +3420,6 @@ mod fenced_command_acceptance {
         );
     }
 
-    /// An act filed by issue 1's builder at a commit a real repository holds,
-    /// with that node's scratch open, so acceptance stages held inputs.
     async fn held_act(orch: &Orchestrator, repo: &std::path::Path) -> FencedCommandAct {
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
@@ -3566,8 +3469,6 @@ mod fenced_command_acceptance {
         act
     }
 
-    /// A raw card whose act differs from `act` only in its command, filed
-    /// without replacing the registered test consumer.
     async fn second_card(
         orch: &Orchestrator,
         first: &OperatorRequest,
@@ -3594,9 +3495,6 @@ mod fenced_command_acceptance {
         .request
     }
 
-    /// Deleting an issue removes the row every guarded path reads, but not the
-    /// requests its nodes filed. Maintenance settles those as not run and
-    /// keeps reclaiming rather than deferring on them forever.
     #[tokio::test]
     async fn a_deleted_filing_issue_settles_its_requests_and_maintenance_reclaims() {
         let orch = fixture().await;
@@ -3639,8 +3537,6 @@ mod fenced_command_acceptance {
         );
     }
 
-    /// A request that cannot be reconciled holds back only its own issue's
-    /// scratch, and reclamation only when its commit might have no pin.
     #[tokio::test]
     async fn an_unreconcilable_request_defers_only_what_it_could_need() {
         let orch = fixture().await;
@@ -3772,8 +3668,6 @@ mod fenced_command_acceptance {
 
         let mut open_act = issue_act;
         open_act.command = "echo unaccepted".into();
-        // The first fixture registers the consumer; file a distinct raw card
-        // directly without replacing it.
         let mut contribution = retained.requesters[0].clone();
         contribution.rationale = "open card at resolution".into();
         let target = fenced_command::encode_act(&open_act).unwrap();
@@ -3915,13 +3809,10 @@ mod fenced_command_acceptance {
         );
     }
 
-    /// A run request filed without waiting answers with its address, state,
-    /// machine and wake in a few hundred bytes, not the stored record.
     #[tokio::test]
     async fn a_non_waiting_filing_answers_with_address_state_and_wake() {
         let orch = fixture().await;
         let (mut request, _) = filed_with(&orch, act()).await;
-        // The production card names the executor; the test consumer's does not.
         request.facts.as_mut().unwrap().document = json!({"executor": {"name": "studio"}});
         let filer = origin(&orch, &callback("run")).await.unwrap();
         let filed = FiledOperatorRequest {
@@ -3949,9 +3840,6 @@ mod fenced_command_acceptance {
         );
     }
 
-    /// A covered command's read is a fact of the stored request, so both
-    /// filing replies name it: the non-waiting reply, and the summary a
-    /// waiting filing returns while its request is still open.
     #[tokio::test]
     async fn a_covered_request_carries_its_read_and_both_replies_name_it() {
         let orch = fixture().await;
@@ -4009,7 +3897,6 @@ mod fenced_command_acceptance {
         )
     }
 
-    /// The card's printed document, as `fenced_command::facts` builds it.
     pub(super) fn card_document(floor: &str) -> serde_json::Value {
         let act = act();
         json!({
@@ -4037,9 +3924,6 @@ mod fenced_command_acceptance {
         concerned
     }
 
-    /// What the worker does on a link event, with no read and no press: a
-    /// detach publishes an unavailable version the desktop hears of, a
-    /// reattach an available one, and a reconnect alone writes nothing.
     #[tokio::test]
     async fn a_detach_and_reattach_republish_with_no_read_or_press() {
         let (orch, emitter) = capturing_fixture().await;
@@ -4083,7 +3967,6 @@ mod fenced_command_acceptance {
         assert!(recompute_for(&orch, "exec-2").await.is_empty());
     }
 
-    /// A scratch burst is not an input: the card does not print the scratch.
     #[tokio::test]
     async fn a_scratch_burst_writes_no_facts_version() {
         let orch = fixture().await;
@@ -4121,8 +4004,6 @@ mod fenced_command_acceptance {
         let fenced = bound.fenced_command.as_ref().unwrap();
         assert_eq!(fenced.witness.connection_generation, 5);
         assert_eq!(fenced.scratch_head.as_deref(), Some("h2"));
-        // No version was published for an immaterial change, yet the record
-        // says the server bound facts other than the ones shown, and which.
         assert_eq!(bound.facts_version, shown);
         assert_eq!(bound.shown_facts_version, Some(shown));
         let rebound: Vec<_> = bound.rebound.iter().map(|change| change.field).collect();
@@ -4133,8 +4014,6 @@ mod fenced_command_acceptance {
         ] {
             assert!(rebound.contains(&field), "{rebound:?}");
         }
-        // The authority journal carries the same record, attributed to the
-        // operator.
         let journal: String = orch
             .db
             .local
@@ -4211,17 +4090,12 @@ mod fenced_command_acceptance {
         let accepted = accept_as(&orch, &card, device_owner(now_ms)).await.unwrap();
         assert_eq!(accepted.attempts.len(), 1);
         assert!(authorization_events(&orch).await > before);
-        // At claim the frozen appearance is held to the same policy, with no
-        // clock: freshness belonged to the acceptance.
         let frozen = &accepted.attempts[0].acceptance;
         assert!(meets_policy(RequestKind::FencedCommand, &frozen.appearance, None).is_ok());
         assert!(meets_policy(RequestKind::FencedCommand, &operator().1, None).is_err());
     }
 }
 
-/// The request-store/transport boundary uses a fresh runner and consumer over
-/// persisted claims. The executor stand-in sends the same ordered frames as a
-/// reconnecting machine, without launching another fleet or a real command.
 mod raw_act_recovery {
     use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
     use super::*;
@@ -4234,12 +4108,10 @@ mod raw_act_recovery {
         started_on("exec-1").await
     }
 
-    /// An accepted act sent to `executor` and not yet settled.
     async fn started_on(executor: &str) -> (Orchestrator, OperatorRequest, String) {
         let orch = fixture().await;
         let mut act = act();
         act.executor_id = executor.into();
-        // The device the test machine for `executor` reports.
         act.device_id = format!("device-{executor}");
         act.timeout_ms = 6 * 60 * 60 * 1_000;
         let (card, _) = filed_with(&orch, act).await;
@@ -4254,8 +4126,6 @@ mod raw_act_recovery {
         dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
             .await
             .unwrap();
-        // The test consumer stands in for the fleet, which records the grant
-        // immediately before sending it.
         let claim = get(&orch, &card.id).await.unwrap().unwrap().attempts[0]
             .claim_id
             .clone()
@@ -4305,8 +4175,6 @@ mod raw_act_recovery {
         post_snapshot(orch, executor, snapshot);
     }
 
-    /// The machine's snapshot holding `attempt` granted and, beside it, the
-    /// preparation or execution `entry` (JSON under `key`).
     fn account_with(
         orch: &Orchestrator,
         executor: &str,
@@ -4403,8 +4271,6 @@ mod raw_act_recovery {
         };
         if finished_while_down {
             complete_cell(&orch, attempt, &cell_attempt);
-            // Resends precede the opening account; a first result alone must
-            // not settle a rerun that the account still lists.
             consumer.recover(&orch).await.unwrap();
             assert!(get(&orch, request_id).await.unwrap().unwrap().attempts[0]
                 .outcome
@@ -4414,13 +4280,11 @@ mod raw_act_recovery {
             account(&orch, Some(attempt));
             consumer.recover(&orch).await.unwrap();
             let execution = orch.fleet.operator_act_state(attempt).unwrap();
-            // A reloaded grant alone is not a start.
             assert_eq!(execution["state"], "claimed");
             assert_eq!(execution["executor_id"], "exec-1");
             assert_eq!(execution["cell_attempt_id"], attempt);
             if !first_evicted {
                 let request_id = format!("fenced_command:{attempt}");
-                // The machine holds it back to run alone: still not started.
                 account_with(
                     &orch,
                     "exec-1",
@@ -4438,7 +4302,6 @@ mod raw_act_recovery {
                     .as_str()
                     .unwrap()
                     .starts_with("not started;"));
-                // Its command spawned: running since the machine's own start.
                 account_running_on(&orch, "exec-1", attempt);
                 let execution = orch.fleet.operator_act_state(attempt).unwrap();
                 assert_eq!(execution["state"], "running", "{execution}");
@@ -4476,12 +4339,6 @@ mod raw_act_recovery {
         assert!(orch.fleet.operator_act_state(attempt).is_none());
     }
 
-    /// cairn/9125, the relaunch's acceptance path on production-shaped rows:
-    /// an accepted act its machine was sent is held, by its request's address
-    /// and its own deadline, read through the store's query of unsettled acts;
-    /// it stays held until its real result settles the request with its exit
-    /// code and output; then nothing is held, which the rebuild answers as
-    /// `clear`. An act for another machine is never held.
     #[tokio::test]
     async fn a_relaunch_holds_a_sent_act_until_its_real_result_settles_it() {
         let (orch, card, attempt) = started().await;
@@ -4512,13 +4369,6 @@ mod raw_act_recovery {
             .is_empty());
     }
 
-    /// cairn/9125, one rebuild's relaunch against a real act on this Mac, in
-    /// one fixture: while the act runs, the reconciler's answer names its
-    /// request and is not clear, and a second act for this Mac is parked
-    /// before placement and is not counted; the first act's real result
-    /// settles its request with its exit code and output, and the answer
-    /// turns clear with the second still parked; the rebuild's outcome
-    /// releases the hold and the second act goes on to placement.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_relaunch_waits_on_a_running_act_and_parks_the_next_until_released() {
@@ -4612,8 +4462,6 @@ mod raw_act_recovery {
         if let Some(claim) = claim {
             command.env(RESTART_CLAIM, claim);
         }
-        // This bounds a hung child, not the recovery verdict; cancelling the
-        // output future drops the kill-on-drop child before failing the test.
         let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
             .await
             .expect("restart subprocess hung")
@@ -4674,8 +4522,6 @@ mod raw_act_recovery {
             Some(other) => panic!("unexpected operator restart phase: {other}"),
             None => {}
         }
-        // The writer exits before the reader opens the database: no runner
-        // memory or live database handle can carry ownership into recovery.
         let written = restart_process("claim", None).await;
         let stdout = String::from_utf8(written.stdout).unwrap();
         let claim = stdout
@@ -4717,10 +4563,6 @@ mod raw_act_recovery {
         );
     }
 
-    /// The executor stops a command whose build volume went away and reports
-    /// that as its outcome. The command started, so the attempt settles
-    /// inconclusive, as a lost act does: the filer is told whether it ran is
-    /// unknown and that it is never retried, never that nothing ran.
     #[tokio::test]
     async fn a_build_volume_lost_under_the_command_is_inconclusive_not_nothing_ran() {
         let (orch, card, attempt) = started().await;
@@ -4773,7 +4615,6 @@ mod raw_act_recovery {
         tokio::time::advance(std::time::Duration::from_secs(3 * 60 * 60)).await;
         consumer.recover(&orch).await.unwrap();
         let _executor = orch.fleet.attach_unreported_machine_for_test("exec-1");
-        // Attachment is not an account either.
         tokio::time::advance(std::time::Duration::from_secs(3 * 60 * 60 - 1)).await;
         consumer.recover(&orch).await.unwrap();
         let request = get(&orch, &card.id).await.unwrap().unwrap();
@@ -4787,17 +4628,11 @@ mod raw_act_recovery {
     }
 }
 
-/// An accepted request a runner restart interrupted before any machine was
-/// sent its act keeps its acceptance (tenet 1512): `carry` re-measures it in
-/// the new boot and carries it, reopens it saying why, or waits for its
-/// machine. A test consumer stands in for the fleet and its facts.
 mod restart_carry {
     use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
     use super::*;
     use cairn_common::requests::{ExecutorFloorWitness, FencedCommandAcceptance};
 
-    /// Accepted with the Mac password, then claimed by dispatch while its
-    /// machine had not yet taken it: acting, with nothing sent.
     async fn interrupted() -> (Orchestrator, OperatorRequest, RequestAttempt) {
         let orch = fixture().await;
         let (card, _) = filed_with(&orch, act()).await;
@@ -4816,8 +4651,6 @@ mod restart_carry {
         (orch, card, request.attempts[0].clone())
     }
 
-    /// A new runner over the same database, booted in a later second than
-    /// everything written above, with a fresh consumer of `kind`.
     pub(super) async fn restart(
         orch: Orchestrator,
         kind: RequestKind,
@@ -4841,8 +4674,6 @@ mod restart_carry {
         (restarted, consumer)
     }
 
-    /// The executor as it measures after its own restart: a new boot and
-    /// build, the floor re-measured, and `scratch` as the node's head.
     pub(super) fn remeasured(consumer: &TestConsumer, scratch: Option<&str>) {
         *consumer.facts.lock().unwrap() = ActorFacts {
             upstream_contribution: None,
@@ -4911,7 +4742,6 @@ mod restart_carry {
         let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
         remeasured(&consumer, None);
 
-        // Nothing measured in this boot yet: the request waits, and says so.
         carry::sweep(&orch).await.unwrap();
         let waiting = get(&orch, &card.id).await.unwrap().unwrap();
         assert_eq!(waiting.attempts.len(), 1);
@@ -4929,7 +4759,6 @@ mod restart_carry {
         assert_eq!(old.state, RequestState::Failed);
         assert_eq!(old.outcome, Some(RequestAttemptOutcome::Cancelled));
         assert_eq!(old.report.as_ref().unwrap()["carriedTo"], json!(new.id));
-        // The superseded attempt is bookkeeping, never the request's outcome.
         assert!(!store::outcome_reached(&carried, &[]));
         let from = new.acceptance.carried_from.as_ref().unwrap();
         assert_eq!(
@@ -4937,8 +4766,6 @@ mod restart_carry {
             parent.authorization_event_id
         );
         assert_eq!(from.parent_binding_digest, parent.acceptance.binding.digest);
-        // Attribution, not new evidence: the operator's one verification, at
-        // the root's moment.
         assert_eq!(new.acceptance.appearance, parent.acceptance.appearance);
         assert_eq!(new.acceptance.accepted_at, parent.acceptance.accepted_at);
         let rebound: Vec<_> = new.acceptance.rebound.iter().map(|c| c.field).collect();
@@ -4964,8 +4791,6 @@ mod restart_carry {
         assert_eq!(reason, "operator_request_carried_acceptance");
         assert!(principal.contains("runner_carry"), "{principal}");
 
-        // The root's journal row is re-verified, not only the acceptance it
-        // froze: a root whose recorded principal was altered refuses the claim.
         let principal_json: String = orch
             .db
             .local
@@ -5001,7 +4826,6 @@ mod restart_carry {
             .await
             .unwrap();
 
-        // Dispatched like any accepted attempt: the claim re-verifies the root.
         dispatch_accepted(&orch, &new.authorization_event_id)
             .await
             .unwrap();
@@ -5046,9 +4870,6 @@ mod restart_carry {
         }
     }
 
-    /// A claimed declared action may already have started its publication
-    /// under its attempt's key; a carry would mint a new attempt, and a new
-    /// key, so the consumer's recovery re-runs it under the same one instead.
     #[tokio::test]
     async fn a_claimed_declared_action_is_never_carried() {
         let orch = fixture().await;
@@ -5102,7 +4923,6 @@ mod restart_carry {
         store::mark_attempt_granted(&orch.db.local, &parent.id, &claim, 7)
             .await
             .unwrap();
-        // A second mark under the same claim is refused: one grant per attempt.
         assert!(
             store::mark_attempt_granted(&orch.db.local, &parent.id, &claim, 8)
                 .await
@@ -5121,7 +4941,6 @@ mod restart_carry {
             .unwrap_err();
         assert!(refused.contains("never carried"), "{refused}");
 
-        // Only the mark written at that moment, under that claim, comes back.
         store::clear_attempt_granted(&orch.db.local, &parent.id, &claim, 8)
             .await
             .unwrap();
@@ -5139,7 +4958,6 @@ mod restart_carry {
     #[tokio::test]
     async fn every_restart_carries_once_per_parent_from_the_same_root() {
         let (orch, card, parent) = interrupted().await;
-        // The machine stays away across the first restart.
         let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
         remeasured(&consumer, None);
         carry::sweep(&orch).await.unwrap();
@@ -5151,8 +4969,6 @@ mod restart_carry {
         carry::sweep(&orch).await.unwrap();
         let first =
             carried_child(&get(&orch, &card.id).await.unwrap().unwrap(), &parent.id).clone();
-        // Within one boot a carried attempt is never carried again: not while
-        // it waits for dispatch, nor once dispatch has claimed it unsent.
         carry::sweep(&orch).await.unwrap();
         assert_eq!(carries(&orch).await, 1);
         dispatch_accepted(&orch, &first.authorization_event_id)
@@ -5168,7 +4984,6 @@ mod restart_carry {
         assert!(carry::evaluate(&orch, &claimed).await.is_err());
         drop(_executor);
 
-        // Restarted again before the carried attempt was dispatched.
         let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
         remeasured(&consumer, None);
         let _executor = machine_back(&orch);
@@ -5186,7 +5001,6 @@ mod restart_carry {
         );
         assert_eq!(carries(&orch).await, 2);
 
-        // A parent already carried cannot be carried again.
         let mut again = second.acceptance.clone();
         again.attempt_id = uuid::Uuid::new_v4().to_string();
         assert!(store::carry_attempt(&orch.db.local, None, &again, now())
@@ -5250,9 +5064,6 @@ mod restart_carry {
         assert!(consumer.contexts.lock().unwrap().is_empty());
     }
 
-    /// A lift-drain claim with no effect is carried on the drain standing
-    /// now when nothing the operator reads moved, and a signed acceptance is
-    /// never re-bound: the restart moved the machine revision it covered.
     #[tokio::test]
     async fn a_device_owner_acceptance_is_carried() {
         let orch = fixture().await;
@@ -5283,9 +5094,6 @@ mod restart_carry {
     }
 }
 
-/// The chain processor over the registered test consumers: a declared bump
-/// that names `then: rebuild`, accepted with a device-owner check and
-/// reported `Done` on commit `b`, the landed commit.
 mod chain_processor {
     use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
     use super::*;
@@ -5318,18 +5126,14 @@ mod chain_processor {
         })
     }
 
-    /// What the publication ledger answers for start keys: a start whose key
-    /// already started a publication returns that one and starts nothing.
     #[derive(Default)]
     struct Ledger {
         keys: Mutex<std::collections::HashMap<String, String>>,
         started: Mutex<Vec<StartRequest>>,
-        /// The start inserts its row, then fails anyway.
         fails_after_insert: Option<String>,
     }
 
     impl Ledger {
-        /// A start that landed before the process stopped short of reporting.
         fn already(key: &str) -> Self {
             let ledger = Self::default();
             ledger
@@ -5381,7 +5185,6 @@ mod chain_processor {
         }
     }
 
-    /// Returns the parent attempt id.
     async fn landed(orch: &Orchestrator) -> String {
         landed_act(orch, bump()).await
     }
@@ -5419,7 +5222,6 @@ mod chain_processor {
 
     const RELEASE_URI: &str = "cairn://p/project/publish/pub-1";
 
-    /// Stands in for the project's store and publication actor.
     #[derive(Default)]
     struct Effects {
         changed: Option<String>,
@@ -5493,13 +5295,10 @@ mod chain_processor {
                 Some(format!("chain:{parent}:1").as_str())
             );
         }
-        // A replayed wake starts nothing more.
         chain::process_with(&orch, &parent, 1, &effects)
             .await
             .unwrap();
         assert_eq!(effects.started().len(), 1);
-        // The rebuild is its own chain: the release neither waits on it nor
-        // decides it.
         assert_eq!(
             chain_of(&orch, &parent).await.state,
             store::ChainState::Pending
@@ -5545,8 +5344,6 @@ mod chain_processor {
         }
     }
 
-    /// A rehearsal element starts the release in shadow mode under its slot's
-    /// key: the start asks for nothing public.
     #[tokio::test]
     async fn a_rehearsal_element_starts_a_shadow_release_under_its_slot_key() {
         let orch = fixture().await;
@@ -5568,10 +5365,6 @@ mod chain_processor {
         );
     }
 
-    /// A crash between the start and its settlement: the replay finds the
-    /// publication its slot started and settles with it, starting nothing,
-    /// even once the window has closed. Before the insertion, the replay
-    /// starts it.
     #[tokio::test]
     async fn a_replayed_publication_chain_reports_the_start_its_slot_made() {
         let orch = fixture().await;
@@ -5589,7 +5382,6 @@ mod chain_processor {
         assert_eq!(chain.child_uri.as_deref(), Some(RELEASE_URI));
         assert!(after.started().is_empty());
 
-        // Nothing was inserted before the crash: the replay starts it once.
         let orch = fixture().await;
         let parent = landed_act(&orch, bump_then(ThenList(vec![release("1.2.4")]))).await;
         let before = Effects::default();
@@ -5604,8 +5396,6 @@ mod chain_processor {
             Some(RELEASE_URI)
         );
 
-        // A start that inserted and then failed still started: the chain
-        // reports it rather than refusing.
         let orch = fixture().await;
         let parent = landed_act(&orch, bump_then(ThenList(vec![release("1.2.4")]))).await;
         let failed = Effects {
@@ -5682,7 +5472,6 @@ mod chain_processor {
             _: &str,
             snapshot: &str,
         ) -> Result<String, String> {
-            // The snapshot the act was approved at: its `defined_by_commit`.
             assert_eq!(snapshot, commit('a'));
             Ok("1.2.3".into())
         }
@@ -5723,7 +5512,6 @@ mod chain_processor {
             channel: Some("dev".into()),
             release_version: Some("1.2.4-dev.7".into()),
         });
-        // The card names the frozen release.
         let card = fenced_command::declared::card_consequence(
             &accepted.act,
             accepted.act.declaration.as_ref().unwrap(),
@@ -5792,7 +5580,6 @@ mod chain_processor {
         assert!(refused.ledger.started.lock().unwrap().is_empty());
     }
 
-    /// A declared rehearsal starts the release in shadow mode: nothing public.
     #[tokio::test]
     async fn a_declared_rehearsal_action_starts_a_shadow_release() {
         let orch = fixture().await;
@@ -5804,8 +5591,6 @@ mod chain_processor {
         assert!(effects.ledger.started.lock().unwrap()[0].rehearsal);
     }
 
-    /// A rehearsal of main starts at the approved snapshot with the version
-    /// that snapshot names, never through the tag or accepted-bump resolver.
     #[tokio::test]
     async fn a_main_rehearsal_starts_at_the_approved_snapshot_with_its_version() {
         let orch = fixture().await;
@@ -5818,7 +5603,6 @@ mod chain_processor {
         {
             action.version = "main".into();
         }
-        // The release resolver would refuse: a rehearsal of main never asks it.
         let effects = Action::at(Err("there is no tag v1.2.4".into()));
         let report =
             fenced_command::consumer::perform_action(&orch, &accepted, "att-1", &effects).await;
@@ -5836,16 +5620,11 @@ mod chain_processor {
         assert_eq!(started[0].start_key.as_deref(), Some("action:att-1"));
     }
 
-    /// A restart re-runs a claimed action under the same attempt. After the
-    /// first pass inserted its publication, the re-run reports that one and
-    /// neither resolves the commit again nor starts anything; before, it
-    /// starts it exactly once however often it replays.
     #[tokio::test]
     async fn a_restarted_action_reports_the_start_its_attempt_made() {
         let orch = fixture().await;
         let accepted = action_act(false);
         let after = Action {
-            // The tag is gone now; the start it made still stands.
             commit: Err("there is no tag v1.2.4".into()),
             ledger: Ledger::already("action:att-1"),
         };
@@ -5863,7 +5642,6 @@ mod chain_processor {
         }
         assert_eq!(before.ledger.started.lock().unwrap().len(), 1);
 
-        // Inserted, then failed: still started, so still `Done`.
         let failed = Action {
             commit: Ok(commit('t')),
             ledger: Ledger {
@@ -5882,7 +5660,6 @@ mod chain_processor {
         let orch = fixture().await;
         let rebuild = register(&orch, RequestKind::Rebuild);
         let parent = landed(&orch).await;
-        // The outbox routes the chain's wake to the processor.
         delivery::drain_once(&orch).await.unwrap();
         let chain = chain_of(&orch, &parent).await;
         assert_eq!(chain.state, store::ChainState::Accepted);
@@ -5904,12 +5681,9 @@ mod chain_processor {
                 .parent_attempt_id,
             parent
         );
-        // A replayed wake writes nothing more.
         chain::process(&orch, &parent, 0).await.unwrap();
         let again = get(&orch, &child.id).await.unwrap().unwrap();
         assert_eq!(again.attempts.len(), 1);
-        // The child takes the ordinary path: claim, then recheck_for in the
-        // consumer's dispatch, both through the chained provenance check.
         dispatch_accepted(&orch, &attempt.authorization_event_id)
             .await
             .unwrap();
@@ -5940,7 +5714,6 @@ mod chain_processor {
                 .count()
         };
         let before = wakes(orch.clone()).await;
-        // The acting rebuild finishes on `b`, which contains the landed commit.
         rebuild
             .context()
             .report(
@@ -5990,8 +5763,6 @@ mod chain_processor {
             "{:?}",
             chain.refusal
         );
-        // The card that is the operator's retry was filed before availability
-        // was read, and it still asks for exactly the landed commit.
         let child = chain
             .child_request_id
             .as_deref()
@@ -6025,20 +5796,17 @@ mod chain_processor {
                 .filter(|o| o.kind == "chain")
                 .count()
         };
-        // The chain's own wake finds the rebuild acting and is acknowledged.
         delivery::drain_once(&orch).await.unwrap();
         assert_eq!(
             chain_of(&orch, &parent).await.state,
             store::ChainState::Pending
         );
         assert_eq!(chain_wakes(orch.clone()).await, 0);
-        // Before the window closes, a sweep wakes nothing.
         delivery::drain_once(&orch).await.unwrap();
         assert_eq!(
             chain_of(&orch, &parent).await.state,
             store::ChainState::Pending
         );
-        // The rebuild never settles; only the window closes.
         sql(&orch, "UPDATE request_chains SET deadline_unix_ms=1").await;
         delivery::drain_once(&orch).await.unwrap();
         let chain = chain_of(&orch, &parent).await;
@@ -6101,8 +5869,6 @@ mod secret_slot_supply {
         file(orch, &callback("run"), parsed.input).await.unwrap()
     }
 
-    /// A slot filing's reply names the slot and says only presence comes back,
-    /// and carries no field a value could ride in.
     #[tokio::test]
     async fn a_slot_filing_reply_names_the_slot_and_carries_no_value_field() {
         let orch = installed().await;
@@ -6187,9 +5953,6 @@ mod secret_slot_supply {
         )
     }
 
-    /// The storage settings page's slot list names a storage-backend slot by
-    /// its label, reference and scope, filters by the audience its grant
-    /// binds, and carries nothing else about the slot.
     #[tokio::test]
     async fn eligible_backend_slots_name_only_label_reference_and_project() {
         use crate::object_storage::{eligible_backend_slots, EligibleSlots};
@@ -6233,9 +5996,6 @@ mod secret_slot_supply {
         );
     }
 
-    // WHY: A check of a destination not yet saved signs only for the origin the
-    // slot's grant binds: a slot granted for one origin, named beside another,
-    // is refused and no connection reaches the other.
     #[tokio::test]
     async fn a_candidate_check_never_sends_a_slot_to_an_origin_it_is_not_granted_for() {
         let orch = installed().await;
@@ -6268,9 +6028,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// While this Mac's key is active a fresh device-owner timestamp supplies
-    /// nothing and stores nothing; once the key is removed the same supply
-    /// stores the values.
     #[tokio::test]
     async fn a_timestamp_supplies_nothing_while_this_macs_key_is_active() {
         use super::security_key_acceptance::scope as key_scope;
@@ -6302,8 +6059,6 @@ mod secret_slot_supply {
             .unwrap()
     }
 
-    /// Write the store as a supply would and stop there, as if the runner died
-    /// before the supply's transaction.
     fn store_only(name: &str, secret: &str) {
         let machine = cairn_common::identity::PrincipalRef::Machine {
             device_id: "test".into(),
@@ -6376,15 +6131,6 @@ mod secret_slot_supply {
         })
     }
 
-    /// A keyed supply through the production path. A tap over a hash the
-    /// runner never issued is refused before the claim, so the store, the
-    /// slot row and the grants are untouched. A tap whose final transaction
-    /// fails after the store write leaves its claim open (outcome unknown),
-    /// the slot unbound and the card open; presented again it writes nothing,
-    /// and a fresh tap still supplies. A valid tap claims, writes and settles
-    /// once: the claim ends `done`, one proof names the attempt, the store's
-    /// provenance and the resume text name the key. Presented again, the
-    /// spent tap writes nothing.
     #[tokio::test]
     async fn a_key_tap_claims_its_slot_supply_before_writing_and_settles_once() {
         use super::security_key_acceptance::{
@@ -6466,7 +6212,6 @@ mod secret_slot_supply {
             .unwrap()
             .is_none());
 
-        // The final transaction fails after the sealed store was written.
         orch.db
             .local
             .exclusive(|c| Box::pin(async move {
@@ -6575,7 +6320,6 @@ mod secret_slot_supply {
         let filed = file_slot(&orch, name, false).await;
         assert!(filed.created);
         assert_eq!(filed.request.target.as_deref(), Some(name));
-        // The generic accept never answers this kind.
         let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
         assert!(accept_card(&orch, &card)
             .await
@@ -6607,14 +6351,12 @@ mod secret_slot_supply {
         assert_eq!(meta.provenance.via, cairn_secret_store::Via::Request);
         assert!(meta.provenance.requester.is_some());
 
-        // The bound consumer at the bound audience reads the value.
         assert_eq!(
             use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
                 .await
                 .unwrap(),
             SECRET
         );
-        // Every other consumer, port and scheme is refused in one sentence.
         let refusal = crate::security::broker::slot::refusal(name);
         let mcp = SlotConsumer::McpServer {
             canonical_name: "linear".into(),
@@ -6634,13 +6376,10 @@ mod secret_slot_supply {
             );
         }
 
-        // A filled slot asked for again, unchanged, answers at once.
         let again = file_slot(&orch, name, false).await;
         assert!(!again.created);
         assert_eq!(again.request.id, done.id);
 
-        // Rotation keeps the reference, bumps the generation, retires the old
-        // grant, and the consumer reads the new value.
         let rotate = file_slot(&orch, name, true).await;
         assert!(rotate.created);
         let replaced = supply(
@@ -6674,8 +6413,6 @@ mod secret_slot_supply {
             "rotated-wJalrXUtnFEMI/K7MDENG+second"
         );
 
-        // A store write that outran its transaction leaves the slot refused,
-        // never served under the old binding.
         store_only(name, "crashed-wJalrXUtnFEMI+third");
         assert_eq!(
             use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
@@ -6683,10 +6420,8 @@ mod secret_slot_supply {
                 .unwrap_err(),
             refusal
         );
-        // And it is not filled: asking again offers a card.
         assert!(file_slot(&orch, name, false).await.created);
 
-        // No record holds a value, raw, base64 or percent-encoded.
         assert_no_value_stored(&orch, &[ACCESS, SECRET]).await;
     }
 
@@ -6719,8 +6454,6 @@ mod secret_slot_supply {
     async fn two_cards_for_one_slot_never_serve_one_cards_value_under_the_others_binding() {
         let orch = installed().await;
         let name = "s3.two-cards";
-        // A workspace card, and a project card the operator edits to the
-        // workspace: both supply the same destination slot.
         let workspace = file_slot(&orch, name, false).await;
         let mut project = payload(name, false);
         project["slot"]["scope"] = json!({"project": "project"});
@@ -6748,8 +6481,6 @@ mod secret_slot_supply {
         .unwrap()
         .unwrap();
         assert_eq!(stored(name).generation, 2);
-        // Whichever supply committed last owns the slot: its audience serves
-        // its own value, and the other audience is refused.
         let (live, value, dead) =
             if bound_audience(&orch, &row).await == Some(HttpOrigin::parse(other).unwrap()) {
                 (other, from_project, AUDIENCE)
@@ -6837,7 +6568,6 @@ mod secret_slot_supply {
             AuthorityAction::Run,
         );
         let bare = AuthorityRequest::new(scope.clone(), AuthorityMutation::Update, "use".into());
-        // Facts identical to the binding the supply minted.
         let witnessed = bare.clone().with_slot_use(SlotUse {
             consumer: SlotConsumer::StorageBackend,
             audience: Some(HttpOrigin::parse(AUDIENCE).unwrap()),
@@ -6858,7 +6588,6 @@ mod secret_slot_supply {
                 },
                 db: orch.db.local.clone(),
             },
-            // Any actor at all: the grant binds none.
             crate::authorization::AuthorityActor {
                 principal: AuthorityPrincipal {
                     actor: Some(device_owner(0).0),
@@ -6898,7 +6627,6 @@ mod secret_slot_supply {
                 forbidden
             );
         }
-        // No approval card can mint one either.
         assert!(crate::authorization::issue_grant(
             &orch.db.local,
             crate::authorization::GrantIssue {
@@ -6916,7 +6644,6 @@ mod secret_slot_supply {
         )
         .await
         .is_err());
-        // Only slot_use reads the slot's grant.
         assert!(crate::authorization::slot_use(
             &orch.db.local,
             &witnessed,
@@ -7007,8 +6734,6 @@ mod secret_slot_supply {
                 .await
             }
         };
-        // An edit between the card and the press stores nothing: the card
-        // showed another configuration, so the answer names the change.
         let edited = "exec ./other.sh";
         crate::config::mcp_servers::upsert_workspace_mcp_server(
             &orch.config_dir,
@@ -7029,8 +6754,6 @@ mod secret_slot_supply {
             &local_server(script),
         )
         .unwrap();
-        // What the republish worker does on the configuration write: the card
-        // shows the restored configuration before the next press.
         refresh_facts(&orch, &card.id).await.unwrap();
         let outcome = supply_token(card).await.unwrap();
         assert!(
@@ -7056,7 +6779,6 @@ mod secret_slot_supply {
             }
         };
         assert_eq!(resolve(local_server(script)).await.unwrap(), token);
-        // The binding covers the configuration, so editing it refuses use.
         assert!(resolve(local_server(edited)).await.is_err());
     }
 
@@ -7096,7 +6818,6 @@ mod secret_slot_supply {
     async fn a_store_write_its_supply_never_recorded_is_not_filled() {
         let orch = installed().await;
         let name = "s3.orphan";
-        // A first supply that wrote the store and died before its transaction.
         store_only(name, "orphan-wJalrXUtnFEMI/K7MDENG+lost");
         assert!(
             use_slot(&orch, name, SlotConsumer::StorageBackend, AUDIENCE)
@@ -7110,9 +6831,7 @@ mod secret_slot_supply {
             serde_json::from_value(card.facts.as_ref().unwrap().document["document"].clone())
                 .unwrap();
         assert!(facts.current.is_none() && !facts.replace);
-        // The card shows the generation this supply will write, not 1.
         assert_eq!(facts.next_generation, 2);
-        // Supplying it adopts the store's slot at its next generation.
         let done = supply(&orch, &filed.request, SECRET).await.unwrap();
         assert!(wait::render_outcome(&done).contains("generation 2"));
         assert_eq!(
@@ -7123,14 +6842,10 @@ mod secret_slot_supply {
         );
     }
 
-    /// The process store, watched: counts unseals, can be locked, and can hold
-    /// its next unseal until released.
     struct Watched {
         inner: Arc<dyn cairn_secret_store::SecretBackend>,
         unseals: std::sync::atomic::AtomicUsize,
         locked: std::sync::atomic::AtomicBool,
-        /// Taken by the next unseal: it signals the first and waits on the
-        /// second before reaching the store.
         pause: std::sync::Mutex<Option<UnsealPause>>,
     }
 
@@ -7258,7 +6973,6 @@ mod secret_slot_supply {
             pause: Default::default(),
         };
         let elsewhere = "http://other.lan:9000";
-        // A use no grant allows is refused without decrypting anything.
         assert_eq!(
             use_through(&store, &orch, name, elsewhere)
                 .await
@@ -7271,7 +6985,6 @@ mod secret_slot_supply {
             SECRET
         );
         assert_eq!(store.unseals.load(Ordering::SeqCst), 1);
-        // A locked store gives its own reason, the same with or without a grant.
         store.locked.store(true, Ordering::SeqCst);
         let granted = use_through(&store, &orch, name, AUDIENCE)
             .await
@@ -7283,8 +6996,6 @@ mod secret_slot_supply {
         assert!(granted.contains("locked"), "{granted}");
         assert_eq!(store.unseals.load(Ordering::SeqCst), 1);
     }
-
-    // ── The storage backend's signer (broker::slot::s3_signer) ──
 
     const AWS_ACCESS: &str = "AKIAIOSFODNN7EXAMPLE";
     const AWS_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
@@ -7307,8 +7018,6 @@ mod secret_slot_supply {
         }
     }
 
-    /// File a storage_backend card for `name` declaring exactly `fields`, and
-    /// supply them bound to [`AUDIENCE`].
     async fn supply_fields(orch: &Orchestrator, name: &str, fields: &[(&str, &str)]) {
         supply_fields_to(
             orch,
@@ -7320,7 +7029,6 @@ mod secret_slot_supply {
         .await
     }
 
-    /// [`supply_fields`] for a card naming `consumer`, supplied as `binding`.
     async fn supply_fields_to(
         orch: &Orchestrator,
         name: &str,
@@ -7383,8 +7091,6 @@ mod secret_slot_supply {
         PresignRecipient, SlotUseEnded, SlotUsePhase, SlotUseRecord, StorageUsePurpose,
     };
 
-    /// The binding for slot `name` (in `project`, else the workspace), aimed
-    /// at [`AUDIENCE`] with bucket `cairn`, resolving through `store`.
     async fn binding_in(
         orch: &Orchestrator,
         store: &Arc<Watched>,
@@ -7420,7 +7126,6 @@ mod secret_slot_supply {
         binding_in(orch, store, name, None, true).await
     }
 
-    /// The verified invoker these tests' invoked acts are attributed to.
     fn invoker() -> cairn_common::identity::PrincipalRef {
         cairn_common::identity::PrincipalRef::Machine {
             device_id: "storage-test-desktop".into(),
@@ -7431,7 +7136,6 @@ mod secret_slot_supply {
         StorageCause::invoked(invoker())
     }
 
-    /// A `check` session: one act per session.
     fn checking(binding: &Arc<SlotS3Binding>) -> Arc<StorageUse> {
         binding.session(StorageUsePurpose::Check, invoked())
     }
@@ -7448,7 +7152,6 @@ mod secret_slot_supply {
         })
     }
 
-    /// A clock the test moves, in milliseconds.
     fn clock_at(start: i64) -> (Arc<std::sync::atomic::AtomicI64>, Clock) {
         let now = Arc::new(std::sync::atomic::AtomicI64::new(start));
         let read = now.clone();
@@ -7471,7 +7174,6 @@ mod secret_slot_supply {
         }
     }
 
-    /// The AWS GET-object example request, sent to `url`.
     fn get_object(url: &str) -> cairn_storage::signing::SignableS3Request {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("range", "bytes=0-9".parse().unwrap());
@@ -7482,12 +7184,10 @@ mod secret_slot_supply {
             headers,
             payload_sha256: EMPTY_SHA256.into(),
             payload_len: 0,
-            // 2013-05-24T00:00:00Z, the AWS example's signing time.
             signing_time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_369_353_600),
         }
     }
 
-    /// A PUT of object `key` in bucket `cairn` carrying `len` payload bytes.
     fn put_object(key: &str, len: u64) -> cairn_storage::signing::SignableS3Request {
         cairn_storage::signing::SignableS3Request {
             method: reqwest::Method::PUT,
@@ -7521,8 +7221,6 @@ mod secret_slot_supply {
         cairn_storage::signing::SigningCredentials::new(access, secret, token).unwrap()
     }
 
-    /// The `Authorization` header signing `request` directly with these keys
-    /// would produce.
     fn authorization_with(
         access: &str,
         secret: &str,
@@ -7548,8 +7246,6 @@ mod secret_slot_supply {
             .unwrap()
     }
 
-    /// Every journal row, every column this change could touch, in order:
-    /// an earlier snapshot must stay a prefix of every later one.
     async fn journal_snapshot(orch: &Orchestrator) -> Vec<String> {
         use cairn_core_base::storage::RowExt;
         orch.db
@@ -7584,7 +7280,6 @@ mod secret_slot_supply {
         assert_eq!(&after[..before.len()], before, "an earlier row changed");
     }
 
-    /// One storage use of a slot as journaled.
     #[derive(Debug)]
     struct UseRow {
         outcome: String,
@@ -7605,7 +7300,6 @@ mod secret_slot_supply {
         }
     }
 
-    /// The journal rows of the storage backend's uses of `name`, in order.
     async fn storage_uses(orch: &Orchestrator, name: &str) -> Vec<UseRow> {
         use cairn_core_base::storage::RowExt;
         orch.db
@@ -7662,7 +7356,6 @@ mod secret_slot_supply {
         .unwrap());
     }
 
-    /// A slot supplied for the storage backend with [`ACCESS`] and `secret`.
     async fn supplied(orch: &Orchestrator, name: &str, secret: &str) {
         let filed = file_slot(orch, name, false).await;
         supply(orch, &filed.request, secret).await.unwrap();
@@ -7673,10 +7366,6 @@ mod secret_slot_supply {
         supply(orch, &filed.request, secret).await.unwrap();
     }
 
-    /// A check signs exactly what the storage helper signs with the same keys
-    /// (whose AWS vector storage's own fixtures pin), unsealing once per
-    /// request, and journals one `check` act naming its verified invoker; a
-    /// presign journals one act naming its recipient.
     #[tokio::test]
     async fn a_check_signs_for_its_bound_origin_as_one_act() {
         use cairn_storage::signing::S3RequestSigner;
@@ -7699,7 +7388,6 @@ mod secret_slot_supply {
         );
         assert!(headers.get("x-amz-security-token").is_none());
         assert_eq!(store.unseal_count(), 1);
-        // The act's one row is there once its first request is signed.
         let uses = storage_uses(&orch, name).await;
         assert_eq!(uses.len(), 1);
         assert_eq!(uses[0].phase(), SlotUsePhase::Act);
@@ -7731,12 +7419,6 @@ mod secret_slot_supply {
         assert_eq!(uses[1].record().recipient, Some(recipient()));
     }
 
-    /// A request to any origin but the bound one (another host, port or
-    /// scheme, or the other bucket style) or to another region is refused
-    /// with the one sentence before anything is read, even inside an open
-    /// window: the store is locked, so a lookup would have answered with its
-    /// reason instead, nothing is unsealed or journaled, and the log names the
-    /// origin, never the key.
     #[tokio::test]
     async fn another_origin_port_or_scheme_is_refused_before_lookup() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -7752,7 +7434,6 @@ mod secret_slot_supply {
         let store = Watched::over_process_store();
         let path_style = binding_in(&orch, &store, name, None, true).await;
         let hosted = binding_in(&orch, &store, name, None, false).await;
-        // A drain whose window is already open.
         let drain = path_style.session(
             StorageUsePurpose::ArchiveDrain,
             StorageCause::orchestrator("origin-test"),
@@ -7825,11 +7506,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// Signing stays in the configured bucket, which on a path-style endpoint
-    /// shares its origin with every other bucket; a presigned URL must name
-    /// one object, with no query, so a bucket listing is never handed out as a
-    /// bearer URL. Each is refused before the slot is touched, and the
-    /// header-signed listing the backend's check uses still signs.
     #[tokio::test]
     async fn signing_is_bound_to_the_bucket_and_presigning_to_one_object() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -7887,8 +7563,6 @@ mod secret_slot_supply {
         assert!(check.sign_request(&listing).await.is_ok());
         assert_eq!(store.unseal_count(), 1);
 
-        // A virtual-hosted binding: the bucket is the host, so its root is
-        // the bucket and is refused for presigning.
         let hosted = binding_in(&orch, &store, name, None, false).await;
         let root = presign_get("http://cairn.s3.bglab.lan:9000/", minute);
         assert_eq!(
@@ -7897,8 +7571,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// A presign whose URL would already be dead cannot be held for
-    /// scrubbing, so it is refused before the slot is used.
     #[tokio::test]
     async fn an_already_expired_presign_is_refused() {
         use cairn_storage::signing::SignerError;
@@ -7927,9 +7599,6 @@ mod secret_slot_supply {
         assert_eq!(store.unseal_count(), 0);
     }
 
-    /// A presign names a valid recipient before anything is read, and the
-    /// signer trait's recipient-less presign is refused outright. Each
-    /// presign is its own act row.
     #[tokio::test]
     async fn a_presign_names_its_recipient_or_is_refused_first() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -7988,9 +7657,6 @@ mod secret_slot_supply {
         assert_ne!(uses[0].record().operation_id, uses[1].record().operation_id);
     }
 
-    /// A bucket upload's presigned PUT names only its lease's staging key,
-    /// never a `blobs/sha256` key, and is one presign act naming the uploading
-    /// run as its recipient, beside the bucket's own `issued` grant row.
     #[tokio::test]
     async fn a_bucket_upload_presigns_only_its_staging_key_for_the_uploading_run() {
         use cairn_common::authorization::AuthorityMutation;
@@ -8112,8 +7778,6 @@ mod secret_slot_supply {
         assert_eq!(delivered["url"], redeemed.as_str());
     }
 
-    /// A slot never supplied, and one granted to an MCP server at this very
-    /// origin, are both refused with the one sentence, before any unseal.
     #[tokio::test]
     async fn no_grant_or_an_mcp_grant_is_the_fixed_sentence() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -8164,10 +7828,6 @@ mod secret_slot_supply {
         assert_eq!(store.unseal_count(), 0);
     }
 
-    /// A rotation that lands between the grant check and the unseal never
-    /// signs with the generation authorized (it is gone): the archive's
-    /// session ends superseded, and the same request signs under a fresh
-    /// session with the new keys.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn rotation_between_grant_and_unseal_reopens_the_archive_session() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8211,9 +7871,6 @@ mod secret_slot_supply {
         assert_eq!(ended, [Some(SlotUseEnded::Superseded)]);
     }
 
-    /// A locked store answers a granted use and an ungranted one (the same
-    /// slot name, in a project scope no grant covers) with the same text, its
-    /// own reason, before any grant is read.
     #[tokio::test]
     async fn a_locked_store_answers_granted_and_ungranted_alike() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -8241,16 +7898,12 @@ mod secret_slot_supply {
         assert!(reason.contains("locked"), "{reason}");
         assert_eq!(journal_rows(&orch).await, before);
         assert_eq!(store.unseal_count(), 0);
-        // A locked store does not end the session: it signs once unlocked.
         store
             .locked
             .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(granted.sign_request(&request).await.is_ok());
     }
 
-    /// Each presigned URL's signature is scrubbed from output while the URL
-    /// lives (two at once under one id), and released once it is dead; a
-    /// lifetime the helper would refuse is refused before the slot is used.
     #[tokio::test]
     async fn a_presigned_url_is_scrubbed_while_it_lives() {
         use crate::security::broker::slot::presigned;
@@ -8313,8 +7966,6 @@ mod secret_slot_supply {
         assert!(scrubbed(&text).contains(&signature(&urls[0])));
     }
 
-    /// A slot that declares `sessionToken` signs with it; one that does not
-    /// signs without; one missing `secretAccessKey` is refused.
     #[tokio::test]
     async fn the_session_token_is_optional_and_the_secret_key_is_not() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -8367,11 +8018,6 @@ mod secret_slot_supply {
         assert_eq!(store.unseal_count(), unseals);
     }
 
-    // ── Windowed journaling (cairn/9099) ──
-
-    /// A windowed operation journals its opening, citing the grant, before
-    /// its first request is signed; a crash (the session forgotten, its drop
-    /// never run) leaves that row, so the operation's having run survives.
     #[tokio::test]
     async fn the_opening_row_precedes_the_first_request_and_survives_a_crash() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8398,10 +8044,6 @@ mod secret_slot_supply {
         assert_eq!(storage_uses(&orch, name).await.len(), 1);
     }
 
-    /// Windows close at the use cap: seq 1 and 2 with three uses each, the
-    /// final one with what remains, each with its first use's time, its last
-    /// use's time, its distinct objects, payload bytes and key digest. No
-    /// earlier row is ever rewritten.
     #[tokio::test]
     async fn windows_close_at_the_use_cap_and_count_what_they_covered() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8514,8 +8156,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// A window closes at its age before the next use is counted, and an
-    /// idle session closes an aged window that has uses, never an empty one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn windows_close_at_their_age_and_while_idle_only_with_uses() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8580,11 +8220,9 @@ mod secret_slot_supply {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(closed, [(1, 1, Some("x".to_string()))]);
-        // Many more idle checks over an empty window write nothing.
         advance(&clock, 60 * MINUTE_MS);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(storage_uses(&orch, idle_name).await.len(), 2);
-        // A session that never signed writes nothing at all.
         let unused = idle_binding.session(
             StorageUsePurpose::ArchiveRead,
             StorageCause::orchestrator("idle-test"),
@@ -8593,8 +8231,6 @@ mod secret_slot_supply {
         assert_eq!(storage_uses(&orch, idle_name).await.len(), 2);
     }
 
-    /// Concurrent workers sharing one session number their windows uniquely
-    /// and lose no use.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_windows_are_numbered_uniquely_and_count_every_use() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8637,9 +8273,6 @@ mod secret_slot_supply {
         assert_eq!(windows.iter().filter(|w| w.is_final).count(), 1);
     }
 
-    /// A per-act operation's one row is written before its first request is
-    /// signed, and it is the only row however many requests follow, even if
-    /// the operation is cut off.
     #[tokio::test]
     async fn a_restore_is_one_act_row_written_first() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8676,8 +8309,6 @@ mod secret_slot_supply {
         assert_eq!(uses[0].principal, principal_of(invoker()));
     }
 
-    /// The orchestrator's own work is attributed to this installation's
-    /// machine; an invoked act to its verified invoker.
     #[tokio::test]
     async fn the_cause_is_the_row_principal() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8716,8 +8347,6 @@ mod secret_slot_supply {
                 principal_of(operator)
             ]
         );
-        // The invoker's own evidence rides on its act row; the machine's own
-        // work carries none.
         let appearances: Vec<_> = uses
             .iter()
             .map(|row| row.record().appearance.clone())
@@ -8729,8 +8358,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// Revoked mid-window, a scoped operation refuses, closes its window as
-    /// refused with the uses it had, journals one refusal, and then nothing.
     #[tokio::test]
     async fn a_revocation_ends_a_scoped_operation_with_one_refusal() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -8782,9 +8409,6 @@ mod secret_slot_supply {
         assert_eq!(storage_uses(&orch, name).await.len(), 3);
     }
 
-    /// Rotated mid-window, a scoped operation refuses and closes its window
-    /// superseded, with no refusal row: nothing was refused, a newer grant
-    /// stands, and the next operation opens under it.
     #[tokio::test]
     async fn a_rotation_supersedes_a_scoped_operation() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -8817,9 +8441,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// The archive's process-lifetime signer survives a rotation: the old
-    /// session's window ends superseded and the same request signs under a
-    /// fresh opening citing the new grant.
     #[tokio::test]
     async fn the_archive_signer_reopens_after_a_rotation() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8864,9 +8485,6 @@ mod secret_slot_supply {
         assert_eq!(uses[0].grant_id, uses[1].grant_id);
     }
 
-    /// Revoked, the archive's signer refuses every request and journals a
-    /// refusal at most once per window, not per request; re-granted, the next
-    /// request signs under a fresh opening.
     #[tokio::test]
     async fn the_archive_signer_refuses_quietly_until_regranted() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8910,10 +8528,6 @@ mod secret_slot_supply {
         rows.iter().filter(|row| row.outcome == "forbidden").count()
     }
 
-    /// A burst of first requests against a revoked slot journals one
-    /// refusal for a scoped operation, and one for the archive's cold signer
-    /// across both its sessions: the opening ends the session where it is
-    /// serialized, and the archive's refusals share one gate.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_burst_of_first_requests_against_a_revoked_slot_journals_one_refusal() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8966,9 +8580,6 @@ mod secret_slot_supply {
         assert_eq!(forbidden(&storage_uses(&orch, archive_name).await), 1);
     }
 
-    /// With both archive sessions open, a revocation refused by a read and
-    /// a write in the same window journals one refusal for the signer, and
-    /// each session's final window.
     #[tokio::test]
     async fn both_archive_directions_refused_journal_one_refusal() {
         use cairn_storage::signing::S3RequestSigner;
@@ -8993,7 +8604,6 @@ mod secret_slot_supply {
             ended,
             [Some(SlotUseEnded::Refused), Some(SlotUseEnded::Refused)]
         );
-        // Recovery opens anew: one allowed opening, no allowed act.
         supplied(&orch, name, SECRET).await;
         signer.sign_request(&read).await.unwrap();
         let after = storage_uses(&orch, name).await;
@@ -9004,9 +8614,6 @@ mod secret_slot_supply {
         assert_eq!(added, [("allowed_by_grant", SlotUsePhase::Open)]);
     }
 
-    /// Requests cancelled at any point (a drain stopping its workers) never
-    /// lose a window they closed: the windows are numbered without gaps and
-    /// count every use the session counted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancelled_requests_never_lose_a_closed_window() {
         use cairn_storage::signing::S3RequestSigner;
@@ -9046,9 +8653,6 @@ mod secret_slot_supply {
         assert_eq!(windows.iter().filter(|w| w.is_final).count(), 1);
     }
 
-    /// A request signed while the session ends is either counted in the final
-    /// window or refused: it never returns headers the journal does not
-    /// count.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_racing_the_end_is_counted_or_refused() {
         use cairn_storage::signing::S3RequestSigner;
@@ -9085,9 +8689,6 @@ mod secret_slot_supply {
         assert_eq!(drain.counted(), 1);
     }
 
-    /// The opening belongs to no request: a request cancelled after the act's
-    /// row is written does not make the next request write another, so a
-    /// restore stays exactly one act.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_opening_is_not_journaled_twice() {
         use cairn_storage::signing::S3RequestSigner;
@@ -9122,9 +8723,6 @@ mod secret_slot_supply {
         assert_eq!(uses[0].phase(), SlotUsePhase::Act);
     }
 
-    /// A session ended while its opening is still being written gets its
-    /// final window once the opening lands, so a committed opening always
-    /// has a final row after a clean end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_end_during_the_opening_still_closes_the_operation() {
         use cairn_storage::signing::S3RequestSigner;
@@ -9144,8 +8742,6 @@ mod secret_slot_supply {
             })
         };
         at_open.await.unwrap();
-        // `finish` waits for the opening under way, so it completes only
-        // once that opening is released and its final row is written.
         let finishing = {
             let drain = drain.clone();
             cairn_common::task::spawn(async move { drain.finish().await })
@@ -9175,8 +8771,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// Once the archive's signer is shut down, a request on its recovery
-    /// path opens nothing: no session replaces the finished ones.
     #[tokio::test]
     async fn a_shut_archive_signer_opens_nothing_new() {
         use cairn_storage::signing::S3RequestSigner;
@@ -9202,9 +8796,6 @@ mod secret_slot_supply {
         assert_eq!(storage_uses(&orch, name).await.len(), before);
     }
 
-    /// Shutdown closes the archive's admission at once: while it waits on a
-    /// read opening still in flight, a write neither opens nor signs, and no
-    /// write row is journaled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn archive_shutdown_admits_nothing_while_it_drains() {
         use cairn_storage::signing::S3RequestSigner;
@@ -9248,9 +8839,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// A backup pass signs through its own session derived from its tick's or
-    /// trigger's context, opening and finishing under `backup_run:<id>` with
-    /// the cause that started it; the context it came from journals nothing.
     #[tokio::test]
     async fn a_backup_pass_signs_under_its_own_run() {
         use cairn_storage::testing::{MockS3, BUCKET, REGION};
@@ -9342,10 +8930,6 @@ mod secret_slot_supply {
         );
     }
 
-    /// A whole drain pass over a real S3 transport, through the broker: about
-    /// forty objects, two of them multipart uploads, journal exactly one
-    /// opening and one final window, whose use count is every request the
-    /// remote saw.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_drain_pass_journals_two_rows_however_many_requests() {
         use crate::startup::SignedArchive;
@@ -9478,8 +9062,6 @@ mod secret_slot_supply {
 
     const LINEAR_TOKEN: &str = "lin_api_wJalrXUtnFEMIK7MDENGbPxRfiCY";
 
-    /// The secret store is one per test process, so each test names its own
-    /// slot.
     fn slot_server(slot: &str, script: &str) -> crate::config::mcp_servers::McpServerConfig {
         serde_json::from_value(json!({
             "command": "sh",
@@ -9498,8 +9080,6 @@ mod secret_slot_supply {
         .unwrap()
     }
 
-    /// Configure `server` as `config`, file a card binding `slot` to it and
-    /// supply the token.
     async fn bind_slot(
         orch: &Orchestrator,
         slot: &str,
@@ -9556,8 +9136,6 @@ mod secret_slot_supply {
         .unwrap();
     }
 
-    /// Readiness of `server` as `config`, against the process store unless
-    /// one is given.
     fn readiness(
         orch: &Orchestrator,
         server: &str,
@@ -9573,7 +9151,6 @@ mod secret_slot_supply {
         )
     }
 
-    /// What the connect asks of `slot` for `server` as `config`.
     async fn connect_in(
         store: &dyn cairn_secret_store::SecretBackend,
         orch: &Orchestrator,
@@ -9615,23 +9192,17 @@ mod secret_slot_supply {
         }
     }
 
-    /// Readiness asks the connect's own question: a slot the store lacks is
-    /// missing; one it holds is ready only for the server and origin its
-    /// grant binds at the current generation, and every other reading is the
-    /// connect's own refusal sentence.
     #[tokio::test]
     async fn mcp_readiness_says_ready_only_when_the_connect_would_be_admitted() {
         let orch = installed().await;
         let slot = "linear.ready";
         let local = slot_server(slot, "exec ./server.sh --stdio");
 
-        // Not held: missing, as any unset variable.
         assert_eq!(
             readiness(&orch, "linear", &local, None),
             Ok(vec![format!("slot:{slot}/token")])
         );
 
-        // Held and granted to this server: ready, and the connect agrees.
         bind_slot(&orch, slot, "linear", &local).await;
         assert_eq!(readiness(&orch, "linear", &local, None), Ok(Vec::new()));
         assert_eq!(
@@ -9639,8 +9210,6 @@ mod secret_slot_supply {
             LINEAR_TOKEN
         );
 
-        // Held, granted to another server, or to this one as configured
-        // otherwise: not ready, with the sentence the connect refuses with.
         let edited = slot_server(slot, "exec ./other.sh");
         for (server, config) in [("linear-two", &local), ("linear", &edited)] {
             assert_eq!(
@@ -9653,7 +9222,6 @@ mod secret_slot_supply {
             );
         }
 
-        // Granted to this server at one origin: not ready at another.
         let remote = remote_server(slot, "https://mcp.linear.app/mcp");
         bind_slot(&orch, slot, "linear-remote", &remote).await;
         assert_eq!(
@@ -9670,15 +9238,12 @@ mod secret_slot_supply {
             .is_err());
     }
 
-    /// Nothing is cached: a ready reading is followed by not-ready as soon as
-    /// the grant is revoked, or the slot is replaced without a grant landing.
     #[tokio::test]
     async fn mcp_readiness_follows_a_revocation_and_a_replacement_at_once() {
         let orch = installed().await;
         let slot = "linear.revoked";
         let local = slot_server(slot, "exec ./server.sh --stdio");
 
-        // Revoked after a ready reading.
         bind_slot(&orch, slot, "linear", &local).await;
         assert_eq!(readiness(&orch, "linear", &local, None), Ok(Vec::new()));
         let grant = cairn_db::storage::secret_slots::get_slot(
@@ -9702,8 +9267,6 @@ mod secret_slot_supply {
         );
         assert!(connect(&orch, slot, "linear", &local).await.is_err());
 
-        // Supplied again, then replaced in the store with no grant for the new
-        // generation (a crash between the store write and the transaction).
         bind_slot(&orch, slot, "linear", &local).await;
         assert_eq!(readiness(&orch, "linear", &local, None), Ok(Vec::new()));
         let machine = cairn_common::identity::PrincipalRef::Machine {
@@ -9736,16 +9299,12 @@ mod secret_slot_supply {
             connect(&orch, slot, "linear", &local).await.unwrap_err(),
             crate::security::broker::slot::refusal(slot)
         );
-        // The card agrees: the slot is not filled.
         assert!(secret_slot::filled(&orch, &SlotScope::Workspace, slot)
             .await
             .unwrap()
             .is_none());
     }
 
-    /// A locked store answers readiness with the use path's own reason, the
-    /// same whether or not a grant would admit the server, and readiness
-    /// never unseals.
     #[tokio::test]
     async fn mcp_readiness_gives_a_locked_stores_reason_alike_and_never_unseals() {
         use std::sync::atomic::Ordering;
@@ -10113,14 +9672,9 @@ mod secret_slot_supply {
     }
 }
 
-/// A request's outcome reaches the run that filed it, once, and only when it
-/// settles; its owning thread is told passively, and is woken only when the
-/// filer is gone by then.
 mod outcome_delivery {
     use super::*;
 
-    /// What each job was sent about requests, oldest first: (recipient job,
-    /// urgency, content).
     async fn notices(orch: &Orchestrator) -> Vec<(String, String, String)> {
         orch.db
             .local
@@ -10136,8 +9690,6 @@ mod outcome_delivery {
             .unwrap()
     }
 
-    /// The outcome intents written so far: (kind, destination), wakes and
-    /// settlement lines only.
     async fn told(orch: &Orchestrator) -> Vec<(String, String)> {
         orch.db
             .local
@@ -10159,8 +9711,6 @@ mod outcome_delivery {
         input(RequestKind::Rebuild, None, rationale)
     }
 
-    /// Accepts the request, then reports `outcome` for its one attempt,
-    /// returning what is told between the two.
     async fn accept_then_report(
         orch: &Orchestrator,
         consumer: &TestConsumer,
@@ -10248,7 +9798,6 @@ mod outcome_delivery {
             [("reference".to_string(), THREAD.to_string())],
             "no wake row is written for a filer its call answers"
         );
-        // What the parked call resumes with.
         let resumed =
             wait::trigger(&orch, &filed.request.id, Some(&filed.contribution_id), &[]).await;
         assert!(resumed.contains("is done"), "{resumed}");
@@ -10311,7 +9860,6 @@ mod outcome_delivery {
 
     use crate::runs::durable_suspend::{self, AbandonCause, Condition};
 
-    /// A parked waiting call of `run` on `request`, as `wait::park` writes it.
     async fn park(orch: &Orchestrator, filed: &FiledOperatorRequest, state: &str) {
         for statement in [
             "INSERT INTO sessions(id,job_id,status,backend_id,created_at,updated_at) VALUES('session','job','open','handle',1,1)",
@@ -10393,9 +9941,6 @@ mod outcome_delivery {
         }
     }
 
-    /// A run request whose command has not started by the bound answers a
-    /// call parked on it with the notice, after handing its outcome back to a
-    /// wake, and sends any other filer the notice once.
     #[tokio::test]
     async fn a_not_started_command_tells_a_parked_call_and_another_filer_once() {
         use crate::fleet::OperatorActStanding;
@@ -10424,8 +9969,6 @@ mod outcome_delivery {
                 0,
             )
         };
-        // Resuming the parked turn is the resolver's own business; the
-        // notice is in the row once it is claimed.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tell()).await;
         let (state, resolution) = orch
             .db
@@ -10465,10 +10008,6 @@ mod outcome_delivery {
         assert_eq!(told_once(notices(&orch).await), ["thread-job".to_string()]);
     }
 
-    /// Delivery outlives whoever decided it, and an outcome that lands after
-    /// it reaches the filer once, through the wake its hand-back wrote, while
-    /// the call keeps the notice. A wait whose resolver is already at work is
-    /// left to it untouched.
     #[tokio::test]
     async fn not_started_delivery_is_owned_and_never_doubles_an_outcome() {
         use crate::fleet::OperatorActStanding;
@@ -10490,7 +10029,6 @@ mod outcome_delivery {
                 .remove(0)
         };
 
-        // A resolver already at work keeps the wait: no hand-back, no notice.
         let orch = fixture().await;
         let _consumer = register(&orch, RequestKind::Rebuild);
         home(&orch, "run").await;
@@ -10513,7 +10051,6 @@ mod outcome_delivery {
         assert!(card.requesters[0].answered_by_call, "nothing handed back");
         drop(held);
 
-        // The decider's future is gone at once; delivery finishes anyway.
         let orch = fixture().await;
         let consumer = register(&orch, RequestKind::Rebuild);
         let builder = home(&orch, "run").await;
@@ -10540,8 +10077,6 @@ mod outcome_delivery {
         let (_, resolution) = row(orch.clone()).await;
         assert!(resolution.unwrap().contains("[Run request not started]"));
 
-        // The outcome lands after: one wake to the filer, and the call keeps
-        // the notice it was answered with.
         accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
         let wakes = told(&orch)
             .await
@@ -10553,11 +10088,6 @@ mod outcome_delivery {
         assert!(resolution.unwrap().contains("[Run request not started]"));
     }
 
-    /// The not-started hand-back and the wait's answer are one write: after
-    /// it the wait is `resolving` with the notice stored and its filer's
-    /// outcome handed back, a second write changes nothing, and the outcome
-    /// is enqueued to the filer exactly once. (Startup's delivery of that
-    /// stored answer is tested beside the resolver, in `durable_suspend`.)
     #[tokio::test]
     async fn a_not_started_hand_back_and_its_answer_are_one_write() {
         let orch = fixture().await;
@@ -10578,7 +10108,6 @@ mod outcome_delivery {
                 .await
                 .unwrap()
         );
-        // A second write finds it no longer pending and changes nothing.
         assert!(!durable_suspend::resolve_with_hand_back(
             &orch.db.local,
             &record,
@@ -10674,9 +10203,7 @@ mod outcome_delivery {
             [("reference".to_string(), THREAD.to_string())]
         );
 
-        // The outcome landed but the call never resumed with it.
         assert_eq!(abandon(&orch, AbandonCause::OperatorCompact).await, 1);
-        // A restart re-finishing the abandonment hands back nothing more.
         wait::hand_back(
             &orch,
             "run",
@@ -10851,8 +10378,6 @@ mod outcome_delivery {
 
             if stopped_mid_append {
                 park(&orch, &filed, "resolving").await;
-                // This fixture sets the state directly rather than going
-                // through the resolver's pending-to-resolving transition.
                 sql(&orch, "UPDATE jobs SET open_cairn_waits=1 WHERE id='job'").await;
                 sql(
                     &orch,
@@ -10869,7 +10394,6 @@ mod outcome_delivery {
                 .unwrap();
                 let before = get(&orch, &filed.request.id).await.unwrap().unwrap();
                 assert!(before.requesters.iter().all(|c| c.answered_by_call));
-                // The previous host died before appending the claimed answer.
                 durable_suspend::reconcile(&orch).await;
                 assert!(orch.db.local.query_opt(
                     "SELECT 1 FROM agent_waits WHERE id='request-wait' AND state='cancelled' AND resolved_at IS NOT NULL",
@@ -10928,7 +10452,6 @@ mod outcome_delivery {
                 .await
                 .contains("is done")
         );
-        // Its wait row is resolved, so nothing later abandons it.
         park(&orch, &filed, "resolved").await;
         assert_eq!(abandon(&orch, AbandonCause::OperatorCompact).await, 0);
         delivery::drain_once(&orch).await.ok();
@@ -11045,9 +10568,6 @@ mod outcome_delivery {
     }
 }
 
-/// A security-key tap accepting an operator request, end to end through the
-/// production prepare, verifier and settlement, with a software authenticator
-/// producing real ES256 and Ed25519 signatures over CTAP2 authenticator data.
 mod security_key_acceptance {
     use super::fenced_command_acceptance::{act, card_document, device_owner, filed_with};
     use super::restart_carry::{machine_back, remeasured, restart};
@@ -11090,8 +10610,6 @@ mod security_key_acceptance {
             ]
         }
 
-        /// The credential id it was registered under; each software key has
-        /// its own, so both can be enrolled at once.
         pub(super) fn credential(&self) -> Vec<u8> {
             match self {
                 Self::Es256(_) => CREDENTIAL.to_vec(),
@@ -11114,7 +10632,6 @@ mod security_key_acceptance {
             }
         }
 
-        /// A CTAP2 assertion with user presence over the issued hash.
         pub(super) fn tap(&self, challenge: &ActChallenge, counter: u32) -> ActAssertion {
             let mut data = Sha256::digest(RP_ID.as_bytes()).to_vec();
             data.push(0x01);
@@ -11152,7 +10669,6 @@ mod security_key_acceptance {
         .unwrap()
     }
 
-    /// The desktop operator's credential-proven appearance a tap raises.
     pub(super) fn desktop() -> (PrincipalRef, AppearanceSnapshot) {
         let principal = PrincipalRef::Machine {
             device_id: "test-device".into(),
@@ -11222,9 +10738,6 @@ mod security_key_acceptance {
             .unwrap();
     }
 
-    /// A fenced-command card whose facts document is the printed card, as
-    /// production builds it: every fact in it has a ruling, so it can be
-    /// projected and signed.
     async fn filed_card(orch: &Orchestrator) -> (OperatorRequest, Arc<TestConsumer>) {
         let (card, consumer) = filed_with(orch, act()).await;
         consumer.facts.lock().unwrap().document = card_document("holds");
@@ -11232,7 +10745,6 @@ mod security_key_acceptance {
         (get(orch, &card.id).await.unwrap().unwrap(), consumer)
     }
 
-    /// The security-key challenge of a prepare that chose the security key.
     pub(super) fn fido(issued: IssuedChallenge) -> ActChallenge {
         match issued {
             IssuedChallenge::SecurityKey(challenge) => challenge,
@@ -11294,8 +10806,6 @@ mod security_key_acceptance {
         submit_proof(orch, card, &PresentedProof::SecurityKey(presented.clone())).await
     }
 
-    /// While this Mac's key is active a fresh device-owner timestamp accepts
-    /// nothing; once the key is removed the same press accepts.
     #[tokio::test]
     async fn a_timestamp_accepts_nothing_while_this_macs_key_is_active() {
         let orch = fixture().await;
@@ -11317,9 +10827,6 @@ mod security_key_acceptance {
         assert_eq!(accepted.state, RequestState::Accepted);
     }
 
-    /// This Mac's key accepts the card it signed through the same ceremony
-    /// and settlement as a security key: the record is the Mac key method,
-    /// its proof is stored beside the acceptance, and a replay accepts nothing.
     #[tokio::test]
     async fn this_macs_key_accepts_its_card_once() {
         let orch = fixture().await;
@@ -11373,12 +10880,6 @@ mod security_key_acceptance {
             .unwrap()
     }
 
-    /// A real tap accepts the card it signed, exactly once. The executor
-    /// witness and the node's scratch moved between issue and touch, which
-    /// the projection leaves out: they carry, the acceptance binds the
-    /// current witness and scratch under a fresh binding and records both
-    /// moves, and the record names the digest the key signed. The consumed
-    /// assertion, presented again, accepts nothing.
     #[tokio::test]
     async fn a_real_tap_accepts_its_card_once_and_carries_a_witness_and_scratch_move() {
         for authenticator in Authenticator::both() {
@@ -11449,10 +10950,6 @@ mod security_key_acceptance {
         }
     }
 
-    /// No key, no ceremony: the press fails rather than asking for Touch ID.
-    /// A ceremony whose card can no longer be accepted as shown answers
-    /// `changed` and ends unconsumed; a tap over another card's challenge or
-    /// a hash the runner never issued accepts nothing.
     #[tokio::test]
     async fn only_the_issued_challenge_for_the_card_as_shown_accepts() {
         let orch = fixture().await;
@@ -11486,10 +10983,6 @@ mod security_key_acceptance {
         );
     }
 
-    /// A confinement fact the projection covers, moved between issue and
-    /// tap, never carries: the tap answers `changed` and ends its ceremony
-    /// unconsumed, the republished card refuses the spent tap, and only a
-    /// fresh ceremony over the new facts accepts.
     #[tokio::test]
     async fn a_moved_floor_or_sandbox_is_asked_again_under_a_fresh_ceremony() {
         let [authenticator, _] = Authenticator::both();
@@ -11566,11 +11059,6 @@ mod security_key_acceptance {
             .sign_count
     }
 
-    /// A key revoked after its ceremony was issued approves nothing, and a
-    /// revocation reaches only the key it names. With two keys enrolled a
-    /// press offers both; once one is revoked its tap is refused, the
-    /// ceremony ends unconsumed and the card stays open, and the next press
-    /// offers only the other, whose tap accepts.
     #[tokio::test]
     async fn a_revoked_key_accepts_nothing_and_another_key_still_does() {
         let [kept, revoked] = Authenticator::both();
@@ -11603,12 +11091,10 @@ mod security_key_acceptance {
         assert_eq!(proof_attempts(&orch).await.len(), 1);
     }
 
-    /// The card a rebuild prints, observed at `observed_at`.
     fn rebuild_document(observed_at: i64) -> serde_json::Value {
         json!({"observedAt": observed_at, "candidate": {"branch": "main", "commit": commit('b')}, "checks": []})
     }
 
-    /// The card a machine lift prints, at machine revision `revision`.
     fn drain_document(revision: u64) -> serde_json::Value {
         json!({
             "executor": {
@@ -11621,8 +11107,6 @@ mod security_key_acceptance {
         })
     }
 
-    /// A card of `kind` whose facts document is the card that kind prints,
-    /// so it can be projected and signed.
     async fn printed_card(
         orch: &Orchestrator,
         kind: RequestKind,
@@ -11658,13 +11142,6 @@ mod security_key_acceptance {
         }
     }
 
-    /// A key-tapped acceptance a runner restart interrupted is never re-bound
-    /// to the facts measured after it, in any kind. The restart moved only
-    /// facts the card does not print, and still the shared carry gate reopens
-    /// the request, because the key signed what was shown. Nothing is carried
-    /// or run, no proof is minted, the root's ceremony and the key's counter
-    /// stay where the tap left them, and accepting again takes a fresh
-    /// ceremony.
     #[tokio::test]
     async fn a_restart_asks_a_key_tapped_acceptance_again_in_every_kind() {
         let [authenticator, _] = Authenticator::both();
@@ -11727,9 +11204,6 @@ mod security_key_acceptance {
     }
 }
 
-/// The secret-store acts a key tap authorizes, through their production paths
-/// on stores of their own: the process store is shared, and a reset needs one
-/// whose key is lost.
 mod keyed_secret_store_acts {
     use super::security_key_acceptance::{desktop, enroll, scope as key_scope, Authenticator};
     use super::*;
@@ -11853,13 +11327,6 @@ mod keyed_secret_store_acts {
             .map(|claim| (claim.outcome, claim.act.to_string()))
     }
 
-    /// For each act: a tap over a hash the runner never issued is refused
-    /// before any claim and leaves the store's file byte for byte. A valid tap
-    /// claims the act and settles the claim from what the store did: `done`
-    /// for an issue, a reset of a lost key and a restore, `refused` for a
-    /// reset the store declines because its key is not lost. The same tap
-    /// presented again changes neither the file nor the claim. Each act done
-    /// is journaled as the key's.
     #[tokio::test]
     async fn a_key_tap_claims_each_store_act_once_and_settles_it_from_the_store() {
         let orch = fixture().await;
@@ -11963,8 +11430,6 @@ async fn ordinary_scratch_grant_waits_for_resolution_and_refuses_a_resolved_issu
     assert!(error.contains("cannot open writable scratch"), "{error}");
 }
 
-/// An appearance as the transport resolves one, varied by who it names, the
-/// transport, the credential it carries and whether it was verified.
 fn invoke_appearance(
     principal: PrincipalRef,
     transport: AppearanceTransport,
@@ -11972,8 +11437,6 @@ fn invoke_appearance(
     credential: Option<&str>,
     status: VerificationStatus,
 ) -> AppearanceSnapshot {
-    // A verified JWT names its issuer and subject; every other method here
-    // names neither.
     let (issuer, subject) = match &principal {
         PrincipalRef::Human {
             issuer, subject, ..
@@ -12008,11 +11471,6 @@ fn invoke_appearance(
     AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap()
 }
 
-/// Only an operator's verified appearance becomes an operator origin: the
-/// desktop operator credential or a signed-in owner's operator transport.
-/// The runner session token, a member's invoke, an unverified local call and
-/// a principal the appearance does not name are refused. An origin files
-/// only the frozen `adopt` of a round; a run's filing still needs its run.
 #[tokio::test]
 async fn only_an_operator_origin_files_and_only_an_adopt() {
     let authority = InvokeAuthority::new();
@@ -12124,7 +11582,6 @@ async fn only_an_operator_origin_files_and_only_an_adopt() {
     .await
     .unwrap_err();
     assert!(refusal.contains("only the adopt act"), "{refusal}");
-    // An agent's filing with no run is refused at its origin, as before.
     register(&orch, RequestKind::Rebuild);
     assert!(file(
         &orch,
