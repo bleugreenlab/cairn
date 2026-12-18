@@ -948,6 +948,10 @@ async fn file_inner(
     }
     let filing_issue =
         resolution::filing_issue(orch, input.kind, normalized.target.as_deref()).await?;
+    if filing_issue.is_some() {
+        let act = fenced_command::decode_act(normalized.target.as_deref())?;
+        fenced_command::check_filing_scratch(orch, &act).await?;
+    }
     let filing_guard = if let Some(issue) = &filing_issue {
         Some(issue.lock().await)
     } else {

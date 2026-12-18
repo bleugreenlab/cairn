@@ -623,6 +623,39 @@ pub(crate) async fn freeze(
     )
 }
 
+pub(super) async fn check_filing_scratch(
+    orch: &Orchestrator,
+    act: &FencedCommandAct,
+) -> Result<(), String> {
+    let Some(scratch) = node_scratch_now(orch, act).await? else {
+        return Ok(());
+    };
+    if scratch.project_id != act.project_id
+        || scratch.owner_uri != crate::node_scratch::owner::node_uri(&act.node)
+    {
+        return Err("the filing node's scratch is outside the command's project scope".into());
+    }
+    let name = crate::fleet::management::public_name(orch, &act.executor_id);
+    let conflicts = orch
+        .fleet
+        .probe_exact_scratch(&act.executor_id, &act.device_id, &scratch.id)
+        .await
+        .map_err(|why| {
+            format!(
+                "Cannot check scratch availability on {}. No approval was filed: {why}",
+                name
+            )
+        })?;
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "The node scratch is in use on {}. No approval was filed. Before filing again: {}.",
+            name,
+            conflicts.join("; ")
+        ));
+    }
+    Ok(())
+}
+
 pub fn encode_act(act: &FencedCommandAct) -> Result<String, String> {
     serde_json::to_string(act)
         .map_err(|error| format!("fenced_command act is unencodable: {error}"))

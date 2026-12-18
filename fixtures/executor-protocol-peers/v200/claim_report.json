@@ -1,7 +1,0 @@
-{
-  "description": "Derived from the v198 fixture: v199 added the object-plane mirror and v200 withheld logins from fenced runs, and neither changes this frame.",
-  "frame": {
-    "type": "claim",
-    "entry_id": "entry-v200"
-  }
-}

@@ -386,3 +386,58 @@ impl Fleet {
         receiver
     }
 }
+
+impl Fleet {
+    #[cfg(test)]
+    pub(crate) fn set_test_filing_floor(
+        &self,
+        id: &str,
+        peer: cairn_common::executor_protocol::PeerProtocol,
+    ) {
+        use cairn_common::executor_protocol::*;
+        let mut links = self.lock_connections();
+        let link = links.get_mut(id).unwrap();
+        link.peer_protocol = peer;
+        let caps = &mut Arc::make_mut(&mut link.advertisement).capabilities;
+        let edge = EdgeId::OperatorCredentialRead;
+        let definition = edge.definition();
+        let fingerprint = Fingerprint {
+            algorithm: FingerprintAlgorithm::Sha256,
+            digest: "f".repeat(64),
+            inputs: definition.invalidation_inputs.to_vec(),
+        };
+        caps.os = "macos".into();
+        caps.containment = Some(ContainmentObservations {
+            signed_in_accounts: vec![],
+            executor_build_id: "test".into(),
+            boot_generation: "test".into(),
+            platform: Some(RemotePlatform::DarwinArm64),
+            current_fingerprints: vec![EdgeFingerprint {
+                edge,
+                fingerprint: Some(fingerprint.clone()),
+            }],
+            observations: vec![EdgeObservation {
+                edge,
+                disposition: EdgeDisposition::Refused {
+                    scope: PositiveScope {
+                        executor_build_id: "test".into(),
+                        boot_generation: "test".into(),
+                        platform: RemotePlatform::DarwinArm64,
+                        process_class: definition.key.process_class,
+                        carrier: definition.key.carrier,
+                        policy_mode: definition.key.policy_mode,
+                        probe_version: ProbeVersion::V1,
+                        claim_revision: definition.claim_revision,
+                        invalidation_fingerprint: fingerprint,
+                    },
+                    observed: ObservedEffect {
+                        effect: EffectClass::Read,
+                        positive_control_passed: true,
+                        detail: "refused".into(),
+                    },
+                },
+                observed_at_unix_ms: unix_time_ms(),
+            }],
+        });
+    }
+}

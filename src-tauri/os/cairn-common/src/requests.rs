@@ -905,6 +905,7 @@ pub struct FencedCommandExecutorReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HeldRunInputFailure {
+    ScratchInUse,
     ScratchMissing,
     ScratchChanged,
     CommitUnavailable,

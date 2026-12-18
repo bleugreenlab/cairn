@@ -2743,7 +2743,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(fenced.required_peer_features.is_empty());
     assert!(place(&connections, &fenced).unwrap().selected.is_some());
 
-    let gate = PeerFeature::OperatorActStop;
+    let gate = PeerFeature::PreviewTemp;
     let mut agent = targeted_request("linux");
     agent.required_peer_features = vec![gate];
     connections.get_mut(&id).unwrap().peer_protocol =
@@ -24378,7 +24378,7 @@ fn idle_memory_fallback_is_a_macos_machine_at_the_current_protocol() {
 /// A peer feature a batch can require of its executor, which these tests hold
 /// a job's home to.
 const BATCH_GATE: cairn_common::executor_protocol::PeerFeature =
-    cairn_common::executor_protocol::PeerFeature::OperatorActStop;
+    cairn_common::executor_protocol::PeerFeature::PreviewTemp;
 
 /// cairn/5423's specimen with fedora attached and undrained, but speaking the
 /// protocol just below what the batch relies on ([`BATCH_GATE`]).

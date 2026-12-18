@@ -582,3 +582,336 @@ async fn a_kept_act_whose_scratch_is_lost_is_refused_as_missing_before_any_comma
     assert_eq!(q.maintain().await, 0);
     assert!(q.commit_exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval() {
+    use cairn_common::executor_protocol::ExecutorMessage;
+    let q = queued().await;
+    let store = cairn_core_base::jj::project_store_dir(&q.orch.config_dir, &q.repo);
+    let jj = cairn_core_base::jj::environment(&q.orch.jj_binary_path, &q.orch.config_dir);
+    cairn_core_base::jj::ensure_store_initialized(&jj, &store, &q.repo).unwrap();
+    let frozen = &q.attempt.acceptance.fenced_command.as_ref().unwrap().act;
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let filing = || {
+        let mut filing = input(
+            RequestKind::FencedCommand,
+            None,
+            "retry after scratch contention",
+        );
+        filing.target = Some(json!({"command":"printf fresh", "executor":frozen.executor_id}));
+        filing
+    };
+    let callback = callback("run");
+    let encoded = fenced_command::encode_act(frozen).unwrap();
+    let (_, mut grant) = q.consumer_grant().await.unwrap().unwrap();
+    grant.require_exact_head = false;
+    let resident = replica::prepare(
+        &q.executor.replicas,
+        Some(&q.executor.transport),
+        &grant,
+        "writer",
+    )
+    .await
+    .unwrap()
+    .held_by_resident("terminal/vectors", "writer");
+    grant.require_exact_head = true;
+
+    let mut messages = q
+        .orch
+        .fleet
+        .attach_reported_machine_for_test(&frozen.executor_id, &[]);
+    let wrong_device = q
+        .orch
+        .fleet
+        .probe_exact_scratch(&frozen.executor_id, "different-device", &q.scratch_id)
+        .await
+        .unwrap_err();
+    assert!(wrong_device.contains("changed devices"), "{wrong_device}");
+    let old_peer = PeerProtocol::accept(PeerFeature::ExactScratchContention.since() - 1).unwrap();
+    q.orch
+        .fleet
+        .set_test_filing_floor(&frozen.executor_id, old_peer);
+    let unsupported = file(&q.orch, &callback, filing()).await.unwrap_err();
+    assert!(unsupported.contains("update the executor"), "{unsupported}");
+    q.orch
+        .fleet
+        .set_test_filing_floor(&frozen.executor_id, PeerProtocol::CURRENT);
+    let mut answer_probe = async || loop {
+        if let ExecutorMessage::ExactScratchProbe {
+            correlation_id,
+            scratch_id,
+            executor_id,
+            generation,
+        } = tokio::time::timeout(Duration::from_secs(10), messages.recv())
+            .await
+            .expect("the filing sends its scratch probe")
+            .unwrap()
+        {
+            assert_eq!(scratch_id, q.scratch_id);
+            q.orch.fleet.handle_executor_message(
+                &executor_id,
+                generation,
+                ExecutorMessage::ExactScratchProbeResult {
+                    correlation_id,
+                    result: q.executor.replicas.exact_conflicts(&scratch_id),
+                    scratch_id,
+                },
+            );
+            break;
+        }
+    };
+    let (probe, ()) = tokio::join!(file(&q.orch, &callback, filing()), answer_probe());
+    let refusal = probe.unwrap_err();
+    assert!(
+        refusal.contains("No approval was filed") && refusal.contains("terminal/vectors"),
+        "{refusal}"
+    );
+    let contention = replica::prepare(
+        &q.executor.replicas,
+        Some(&q.executor.transport),
+        &grant,
+        "exact",
+    )
+    .await
+    .err()
+    .expect("the accepted attempt races the resident");
+    assert_eq!(contention.failure, HeldScratchFailure::InUse);
+
+    for _ in 0..2 {
+        q.consumer
+            .context()
+            .report(
+                &q.orch,
+                "scratch-contention",
+                ConsumerReport {
+                    outcome: RequestAttemptOutcome::Failed,
+                    document: json!({
+                        "verified": true,
+                        "ran": false,
+                        "notRunReason": "scratchInUse",
+                        "output": "",
+                        "cellRequestId": "request",
+                        "cellAttemptId": &q.attempt.id,
+                        "detail": contention.to_string(),
+                    }),
+                    settled: true,
+                    built_commit: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let settled = get(&q.orch, &q.request.id).await.unwrap().unwrap();
+    assert_eq!(settled.state, RequestState::Failed);
+    assert_eq!(settled.attempts.len(), 1);
+    assert!(
+        q.orch
+            .db
+            .local
+            .query_opt(
+                "SELECT settled FROM request_attempts WHERE id=?1",
+                (q.attempt.id.clone(),),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+            == Some(1)
+    );
+    let open = store::list_requests(
+        &q.orch.db.local,
+        crate::authorization::WORKSPACE_ID,
+        &cairn_common::requests::RequestFilter {
+            status: Some(RequestState::Open),
+            kind: Some(RequestKind::FencedCommand),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(open.is_empty());
+    assert!(settled.fulfilled_by_attempt.is_none());
+    assert!(settled.requesters.iter().all(|filer| !filer.active));
+    let text = wait::render_outcome(&settled);
+    assert!(
+        text.contains("Nothing ran") && text.contains("terminal/vectors"),
+        "{text}"
+    );
+    assert!(!text.contains("reopened"), "{text}");
+    let (blocked, ()) = tokio::join!(file(&q.orch, &callback, filing()), answer_probe());
+    assert!(blocked.unwrap_err().contains("terminal/vectors"));
+    let cards = store::list_requests(
+        &q.orch.db.local,
+        crate::authorization::WORKSPACE_ID,
+        &cairn_common::requests::RequestFilter {
+            kind: Some(RequestKind::FencedCommand),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, settled.id);
+    let wakes = q
+        .orch
+        .db
+        .local
+        .query_opt(
+            "SELECT COUNT(*) FROM request_outbox WHERE request_id=?1 AND kind='wake'",
+            (q.request.id.clone(),),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wakes, Some(1));
+
+    replica::finish(
+        &q.executor.replicas,
+        Some(&q.executor.transport),
+        resident,
+        "writer",
+    )
+    .await;
+    let supplied = replica::prepare(
+        &q.executor.replicas,
+        Some(&q.executor.transport),
+        &grant,
+        "exact",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(supplied.tree.join(INPUT)).unwrap(),
+        VECTORS
+    );
+    drop(supplied);
+
+    let (refiled, ()) = tokio::join!(file(&q.orch, &callback, filing()), answer_probe());
+    let publicly_filed = refiled.unwrap();
+    assert!(publicly_filed.created);
+    assert_eq!(publicly_filed.request.state, RequestState::Open);
+    assert!(publicly_filed.request.attempts.is_empty());
+    let mut contribution = settled.requesters[0].clone();
+    contribution.active = true;
+    let fresh = store::file_request_from_issue(
+        &q.orch.db.local,
+        &store::NormalizedRequest {
+            workspace_id: crate::authorization::WORKSPACE_ID.into(),
+            kind: RequestKind::FencedCommand,
+            target: Some(encoded.clone()),
+            target_identity: frozen.executor_id.clone(),
+            coalescing_key: Some(fenced_command::coalescing_key(&encoded)),
+            contribution,
+        },
+        Some(0),
+        now(),
+    )
+    .await
+    .unwrap();
+    assert!(fresh.created);
+    assert_ne!(fresh.request.id, settled.id);
+    assert_eq!(fresh.request.state, RequestState::Open);
+    assert!(fresh.request.attempts.is_empty());
+    refresh_facts(&q.orch, &fresh.request.id).await.unwrap();
+    let card = get(&q.orch, &fresh.request.id).await.unwrap().unwrap();
+    let accepted = accept_as(
+        &q.orch,
+        &card,
+        device_owner(chrono::Utc::now().timestamp_millis()),
+    )
+    .await
+    .unwrap();
+    let attempt = &accepted.attempts[0];
+    assert_ne!(attempt.id, q.attempt.id);
+    dispatch_accepted(&q.orch, &attempt.authorization_event_id)
+        .await
+        .unwrap();
+    let context = q.consumer.context();
+    assert_eq!(context.acceptance().attempt_id, attempt.id);
+    context
+        .report(
+            &q.orch,
+            "temporary-sync",
+            ConsumerReport {
+                outcome: RequestAttemptOutcome::Failed,
+                document: json!({
+                    "verified": true,
+                    "ran": false,
+                    "notRunReason": HeldRunInputFailure::TemporarySyncFailure,
+                    "output": "",
+                    "cellRequestId": "request",
+                    "cellAttemptId": attempt.id,
+                }),
+                settled: true,
+                built_commit: None,
+            },
+        )
+        .await
+        .unwrap();
+    let reopened = get(&q.orch, &fresh.request.id).await.unwrap().unwrap();
+    assert_eq!(reopened.state, RequestState::Open);
+    assert!(reopened.requesters.iter().any(|filer| filer.active));
+
+    let second = accept_as(
+        &q.orch,
+        &reopened,
+        device_owner(chrono::Utc::now().timestamp_millis()),
+    )
+    .await
+    .unwrap();
+    let retry = second
+        .attempts
+        .iter()
+        .find(|candidate| Some(&candidate.id) == second.current_attempt.as_ref())
+        .unwrap();
+    assert_ne!(retry.id, attempt.id);
+    dispatch_accepted(&q.orch, &retry.authorization_event_id)
+        .await
+        .unwrap();
+    let accepted = retry.acceptance.fenced_command.as_ref().unwrap();
+    let (_, fresh_grant) = fenced_command::consumer::node_scratch(&q.orch, accepted, &retry.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let prepared = replica::prepare(
+        &q.executor.replicas,
+        Some(&q.executor.transport),
+        &fresh_grant,
+        "fresh",
+    )
+    .await
+    .unwrap();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(r#"cat "$TMPDIR/query-vectors.json""#)
+        .env("TMPDIR", &prepared.tree)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, VECTORS.as_bytes());
+    replica::finish(
+        &q.executor.replicas,
+        Some(&q.executor.transport),
+        prepared,
+        "fresh",
+    )
+    .await;
+    q.consumer
+        .context()
+        .report(
+            &q.orch,
+            "fresh-executed",
+            report(RequestAttemptOutcome::Done, true, true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&q.orch, &fresh.request.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        RequestState::Done
+    );
+}

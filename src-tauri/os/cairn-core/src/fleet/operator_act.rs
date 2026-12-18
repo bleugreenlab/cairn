@@ -216,7 +216,7 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_common::executor_protocol::{PeerFeature, PolicyMode};
+    use cairn_common::executor_protocol::PolicyMode;
     use cairn_common::requests::{FencedCommandAct, FencedCommandSandbox};
 
     fn act(sandbox: Option<FencedCommandSandbox>) -> FencedCommandAct {
@@ -249,10 +249,7 @@ mod tests {
         assert_eq!(batch.containment, None);
         let selector = request.executor.as_ref().unwrap();
         assert_eq!(selector.containment, Some(credential_floor_envelope()));
-        assert_eq!(
-            request.required_peer_features,
-            vec![PeerFeature::OperatorActStop]
-        );
+        assert!(request.required_peer_features.is_empty());
         assert_eq!(
             request.required_peer_features,
             batch.required_peer_features()
@@ -286,9 +283,6 @@ mod tests {
             .unwrap()
             .matches_policy_mode(PolicyMode::of(batch.sandbox_mode))
             .is_ok());
-        assert_eq!(
-            request.required_peer_features,
-            vec![PeerFeature::OperatorActStop]
-        );
+        assert!(request.required_peer_features.is_empty());
     }
 }

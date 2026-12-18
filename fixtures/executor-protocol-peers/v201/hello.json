@@ -1,8 +1,8 @@
 {
-  "description": "Derived from the v198 fixture: v199 added the object-plane mirror and v200 withheld logins from fenced runs, and neither changes this frame.",
+  "description": "Derived from the v200 frame: v201 adds optional command stop evidence, absent in these frames.",
   "frame": {
     "type": "hello",
-    "protocol_version": 200,
+    "protocol_version": 201,
     "advertisement": {
       "identity": {
         "deviceId": "d",

@@ -1135,6 +1135,23 @@ impl Fleet {
                 self.fail_for_executor(executor_id, &diagnostic);
                 false
             }
+            ExecutorMessage::ExactScratchProbeResult {
+                correlation_id,
+                scratch_id,
+                result,
+            } => {
+                let mut pending = self.pending_exact_scratch.lock().unwrap();
+                if pending.get(&correlation_id).is_some_and(|probe| {
+                    probe.executor_id == executor_id
+                        && probe.generation == generation
+                        && probe.scratch_id == scratch_id
+                }) {
+                    if let Some(probe) = pending.remove(&correlation_id) {
+                        let _ = probe.waiter.send(result);
+                    }
+                }
+                false
+            }
             ExecutorMessage::NodeScratchDeleted { scratch_id } => {
                 self.emit_node_scratch_event(NodeScratchEvent::Deleted {
                     executor_id: executor_id.to_owned(),

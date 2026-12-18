@@ -859,6 +859,9 @@ pub fn render_fenced_command(
     if let Some(detail) = report.detail.as_deref().filter(|detail| !detail.is_empty()) {
         lines.push(format!("Detail: {detail}"));
     }
+    if report.not_run_reason == Some(cairn_common::requests::HeldRunInputFailure::ScratchInUse) {
+        lines.push("Nothing ran. Release the scratch holders listed above before filing again. A new filing requires fresh approval.".into());
+    }
     lines.extend(
         report
             .sandbox_denials

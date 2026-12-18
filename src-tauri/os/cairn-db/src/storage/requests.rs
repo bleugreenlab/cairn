@@ -3776,7 +3776,23 @@ pub async fn report_request_conn(
             record_fulfillment(conn, attempt, m, &open).await?;
         }
     }
-    if settled && outcome != RequestAttemptOutcome::Done {
+    let scratch_contention = settled
+        && outcome == RequestAttemptOutcome::Failed
+        && a.acceptance.kind == RequestKind::FencedCommand
+        && report
+            .get("evidence")
+            .and_then(|evidence| {
+                serde_json::from_value::<cairn_common::requests::FencedCommandReport>(
+                    evidence.clone(),
+                )
+                .ok()
+            })
+            .is_some_and(|evidence| {
+                !evidence.ran
+                    && evidence.not_run_reason
+                        == Some(cairn_common::requests::HeldRunInputFailure::ScratchInUse)
+            });
+    if settled && outcome != RequestAttemptOutcome::Done && !scratch_contention {
         reopen(conn, &a, now).await?;
     } else {
         conn.execute(
@@ -3804,6 +3820,15 @@ pub async fn report_request_conn(
         Told::Settled
     };
     changed_many(conn, &a.acceptance.request_ids, told, now).await?;
+    if scratch_contention {
+        // WHY: Settlement delivery selects active contributors, so retire them after queuing it.
+        for member in &a.acceptance.request_ids {
+            conn.execute(
+                "UPDATE request_requesters SET active=0,filing_key=id WHERE request_id=?1 AND active=1",
+                params![member.clone()],
+            ).await?;
+        }
+    }
     attempt_conn(conn, &event)
         .await?
         .ok_or_else(|| error("missing attempt"))

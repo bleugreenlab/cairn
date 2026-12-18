@@ -310,6 +310,80 @@ struct PendingMaterializationRead {
 
 type PendingMaterializationReads = HashMap<String, PendingMaterializationRead>;
 
+struct PendingExactScratchProbe {
+    executor_id: String,
+    generation: u64,
+    scratch_id: String,
+    waiter: oneshot::Sender<Result<Vec<String>, String>>,
+}
+
+impl Fleet {
+    pub(crate) async fn probe_exact_scratch(
+        &self,
+        executor_id: &str,
+        device_id: &str,
+        scratch_id: &str,
+    ) -> Result<Vec<String>, String> {
+        use cairn_common::executor_protocol::PeerFeature;
+        let (generation, sender) = {
+            let connections = self.lock_connections();
+            let entry = connections
+                .get(executor_id)
+                .ok_or("reconnect the executor and file again")?;
+            if entry.identity.device_id != device_id {
+                return Err(
+                    "the executor changed devices; resolve its identity and file again".into(),
+                );
+            }
+            if !entry
+                .peer_protocol
+                .supports(PeerFeature::ExactScratchContention)
+            {
+                return Err("update the executor before filing again".into());
+            }
+            (entry.generation, entry.sender.clone())
+        };
+        let correlation_id = uuid::Uuid::new_v4().to_string();
+        let (waiter, rx) = oneshot::channel();
+        self.pending_exact_scratch
+            .lock()
+            .unwrap()
+            .retain(|_, probe| !probe.waiter.is_closed());
+        self.pending_exact_scratch.lock().unwrap().insert(
+            correlation_id.clone(),
+            PendingExactScratchProbe {
+                executor_id: executor_id.into(),
+                generation,
+                scratch_id: scratch_id.into(),
+                waiter,
+            },
+        );
+        let sent = sender.send(ExecutorMessage::ExactScratchProbe {
+            correlation_id: correlation_id.clone(),
+            executor_id: executor_id.into(),
+            generation,
+            scratch_id: scratch_id.into(),
+        });
+        let result = if sent.is_ok() {
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    "the executor did not answer; check its connection and file again".to_string()
+                })
+                .and_then(|result| result)
+        } else {
+            Err("the executor disconnected; reconnect it and file again".into())
+        };
+        self.pending_exact_scratch
+            .lock()
+            .unwrap()
+            .remove(&correlation_id);
+        result
+    }
+}
+
 struct PendingPolicyResult {
     executor_id: String,
     generation: u64,
@@ -1525,6 +1599,7 @@ pub struct Fleet {
     pending_residency: Arc<Mutex<PendingResidencyResults>>,
     pending_materialization_reads: Arc<Mutex<PendingMaterializationReads>>,
     pending_policy: Arc<Mutex<HashMap<String, PendingPolicyResult>>>,
+    pending_exact_scratch: Arc<Mutex<HashMap<String, PendingExactScratchProbe>>>,
     pending_memory_diagnostic: Arc<Mutex<HashMap<String, PendingMemoryDiagnosticResult>>>,
     pending_tree_adoption: Arc<Mutex<HashMap<String, PendingTreeAdoptionResult>>>,
     desired_runtime_policies:

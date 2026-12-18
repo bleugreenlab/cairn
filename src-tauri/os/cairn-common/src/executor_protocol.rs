@@ -11910,7 +11910,8 @@ pub struct LearnedResourceEstimate {
 /// `StoppedProcess`, `TeardownSignal` and `CommandTeardown` move to
 /// `wire_vocabulary.rs` with their serde attributes verbatim, so the run
 /// request's record can name them; their methods stay here.
-/// Older executors: gated by [`PeerFeature::OperatorActStop`].
+/// Older executors: raises the minimum to this version, because exact scratch
+/// contention would otherwise exceed [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/9163 does not move the number. Storage-stop evidence adds an optional
 /// write window to the existing attribution. Older runners ignore the window;
@@ -12319,7 +12320,13 @@ pub struct LearnedResourceEstimate {
 /// …") }`, a shape the field always accepted. An older executor never sends
 /// it, and the runner then attributes the failure as it did before: by phase,
 /// or by a path denial. Nothing a runner reads is missing or misread.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 208;
+///
+/// Version 209 (cairn/9983) gives exact scratch contention a typed pre-spawn
+/// outcome and probes the live holder registry before an approval is filed.
+/// Older executors cannot answer the probe and would report contention as a
+/// temporary sync failure, so scratch-bearing exact filings wait for an update.
+/// Older executors: gated by [`PeerFeature::ExactScratchContention`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 209;
 
 #[cfg(test)]
 #[test]
@@ -12434,12 +12441,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// A batch item's own stop grace ([`ProcessBatchItem::stop_grace_ms`]),
-    /// the teardown record a stopped command's outcome carries, and a stopping
-    /// executor's stop of its running commands with their results retained.
-    /// An older peer allows any command 500 ms and loses a command its
-    /// shutdown cuts, so no operator act is placed there.
-    OperatorActStop,
     /// A preview process's own temp directory ([`PreviewSandbox::temp`]),
     /// exported as its `$TMPDIR` and granted in its policy. An older peer
     /// exports the ungranted cell scratch instead, so no preview runs there.
@@ -12467,11 +12468,11 @@ pub enum PeerFeature {
     /// [`EdgeId::KernelTlsAttach`] edge that measures it. An older peer runs
     /// unfenced spawns with no floor and never reports the edge.
     KernelFloor,
+    ExactScratchContention,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::OperatorActStop,
         Self::PreviewTemp,
         Self::StandingGrants,
         Self::HeldScratchInput,
@@ -12479,6 +12480,7 @@ impl PeerFeature {
         Self::IdleMemoryFallback,
         Self::ExecutorPrivateRoots,
         Self::KernelFloor,
+        Self::ExactScratchContention,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12489,7 +12491,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::OperatorActStop => "OperatorActStop",
             Self::PreviewTemp => "PreviewTemp",
             Self::StandingGrants => "StandingGrants",
             Self::HeldScratchInput => "HeldScratchInput",
@@ -12497,15 +12498,13 @@ impl PeerFeature {
             Self::IdleMemoryFallback => "IdleMemoryFallback",
             Self::ExecutorPrivateRoots => "ExecutorPrivateRoots",
             Self::KernelFloor => "KernelFloor",
+            Self::ExactScratchContention => "ExactScratchContention",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::OperatorActStop => {
-                "an operator act's stop grace and the record of a stop Cairn made"
-            }
             Self::PreviewTemp => "a branch preview process's own temp directory",
             Self::StandingGrants => "a cited standing grant's widening",
             Self::HeldScratchInput => {
@@ -12519,6 +12518,7 @@ impl PeerFeature {
             Self::KernelFloor => {
                 "the Linux kernel floor that refuses kernel TLS attach to every non-operator spawn"
             }
+            Self::ExactScratchContention => "exact scratch contention checks",
         }
     }
 }
@@ -12637,11 +12637,6 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v197 executor sends, as v197's serializer writes
-    /// them (its wire shape is v184's recording with v197's number), read by
-    /// today's decoder. A field this build added to a frame
-    /// an executor sends must default, or the oldest accepted executor stops
-    /// decoding; re-recorded from the binding commit whenever the minimum rises.
     #[test]
     fn the_oldest_accepted_executors_frames_decode() {
         fn frame(document: &str) -> String {
@@ -12649,32 +12644,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v200/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v201/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v200/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v201/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v200/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v201/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v200 Hello decodes as a Hello");
+            panic!("a v201 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v200"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v201"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v200 batch Result decodes as a completed outcome");
+            panic!("a v201 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -20255,6 +20250,7 @@ impl ExecutorSubstrateEvidence {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum HeldScratchFailure {
+    InUse,
     /// The authority no longer has an open scratch with this identity.
     Missing,
     /// The open scratch no longer has the accepted head and sequence.
@@ -32162,9 +32158,6 @@ impl ProcessBatch {
     /// serializer that set it cannot drift.
     pub fn required_peer_features(&self) -> Vec<PeerFeature> {
         let mut features = Vec::new();
-        if self.items.iter().any(|item| item.stop_grace_ms.is_some()) {
-            features.push(PeerFeature::OperatorActStop);
-        }
         if self.sandbox_mode == ProcessSandboxMode::Preview {
             features.push(PeerFeature::PreviewTemp);
         }
@@ -32178,7 +32171,7 @@ impl ProcessBatch {
             .as_ref()
             .is_some_and(|grant| grant.require_exact_head)
         {
-            features.push(PeerFeature::HeldScratchInput);
+            features.push(PeerFeature::ExactScratchContention);
         }
         features
     }
@@ -34169,6 +34162,17 @@ pub enum ExecutorMessage {
     },
     CancelJob {
         job_id: String,
+    },
+    ExactScratchProbe {
+        correlation_id: String,
+        executor_id: String,
+        generation: u64,
+        scratch_id: String,
+    },
+    ExactScratchProbeResult {
+        correlation_id: String,
+        scratch_id: String,
+        result: Result<Vec<String>, String>,
     },
     /// Runner → executor. This node scratch is closed: remove its replica.
     ///
@@ -36183,6 +36187,17 @@ mod tests {
                 attempt_id: "a".into(),
                 transfers: Vec::new(),
             },
+            ExecutorMessage::ExactScratchProbe {
+                correlation_id: "probe".into(),
+                executor_id: "executor".into(),
+                generation: 1,
+                scratch_id: "scratch".into(),
+            },
+            ExecutorMessage::ExactScratchProbeResult {
+                correlation_id: "probe".into(),
+                scratch_id: "scratch".into(),
+                result: Ok(vec!["wait for batch batch-id".into()]),
+            },
             ExecutorMessage::DeleteNodeScratch {
                 scratch_id: "scratch".into(),
             },
@@ -36218,7 +36233,7 @@ mod tests {
     /// Every variant, by position. No wildcard arm, so a new variant does not
     /// compile here until it is counted, and `every_message_variant` is held
     /// to it by the tests below.
-    const MESSAGE_VARIANTS: usize = 73;
+    const MESSAGE_VARIANTS: usize = 75;
     fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         use ExecutorMessage::*;
         match message {
@@ -36295,6 +36310,8 @@ mod tests {
             ReplicateCommits { .. } => 70,
             MirrorHoldings { .. } => 71,
             ObjectServeReport { .. } => 72,
+            ExactScratchProbe { .. } => 73,
+            ExactScratchProbeResult { .. } => 74,
         }
     }
 

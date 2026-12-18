@@ -409,6 +409,7 @@ fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
             use cairn_common::executor_protocol::HeldScratchFailure;
             use cairn_common::requests::HeldRunInputFailure as Input;
             let failure = match failure {
+                HeldScratchFailure::InUse => Input::ScratchInUse,
                 HeldScratchFailure::Missing => Input::ScratchMissing,
                 HeldScratchFailure::Changed => Input::ScratchChanged,
                 HeldScratchFailure::Temporary => Input::TemporarySyncFailure,
@@ -581,7 +582,11 @@ fn apply_observed(
         }
         Observed::InputRefused(reason, detail) => {
             report.not_run_reason = Some(reason);
-            notes.push(format!("nothing ran: {detail}"));
+            if reason == cairn_common::requests::HeldRunInputFailure::ScratchInUse {
+                notes.push(format!("scratch contention on {name}: {detail}"));
+            } else {
+                notes.push(format!("nothing ran: {detail}"));
+            }
             RequestAttemptOutcome::Failed
         }
         Observed::NotRun(detail) => {
@@ -2668,6 +2673,40 @@ mod tests {
             ..landed
         };
         assert!(lands_report(&kept, &accepted(), "mac", "att").is_none());
+    }
+
+    #[test]
+    fn scratch_contention_stays_typed_in_raw_and_landing_reports() {
+        use cairn_common::executor_protocol::{CellUnavailableReason, HeldScratchFailure};
+        use cairn_common::requests::HeldRunInputFailure;
+
+        let diagnostic = "stop or close terminal/REPL terminal/vectors";
+        let observed = observe(&CellOutcome::Unavailable {
+            reason: CellUnavailableReason::HeldScratchInput {
+                failure: HeldScratchFailure::InUse,
+            },
+            diagnostic: diagnostic.into(),
+        });
+        let accepted = accepted();
+        let landing = LandsOutcome {
+            end: unclean(&observed, &accepted.act.device_id).unwrap(),
+            observed: Some(observed.clone()),
+            runs: 1,
+            notes: Vec::new(),
+        };
+        for report in [
+            report_for(observed, &accepted, "studio", "att", None),
+            lands_report(&landing, &accepted, "studio", "att").unwrap(),
+        ] {
+            assert_eq!(report.outcome, RequestAttemptOutcome::Failed);
+            assert!(report.settled);
+            assert!(report.built_commit.is_none());
+            let body = read(&report);
+            assert!(!body.ran);
+            assert_eq!(body.not_run_reason, Some(HeldRunInputFailure::ScratchInUse));
+            let detail = body.detail.unwrap();
+            assert!(detail.contains("studio") && detail.contains(diagnostic));
+        }
     }
 
     #[test]

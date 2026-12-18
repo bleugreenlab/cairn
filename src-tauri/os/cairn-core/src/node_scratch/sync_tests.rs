@@ -34,6 +34,40 @@ async fn held_scratch_checks_empty_cold_and_cached_heads_at_the_authority() {
     };
     let mut accepted = world.grant().await;
     accepted.require_exact_head = true;
+    let batch = world.b.prepare(&world.grant().await).await;
+    let error = replica::prepare(
+        &world.b.replicas,
+        Some(&world.b.transport),
+        &accepted,
+        "exact",
+    )
+    .await
+    .err()
+    .expect("ordinary batch holds the tree");
+    assert_eq!(error.failure, HeldScratchFailure::InUse);
+    assert!(error
+        .to_string()
+        .contains(&format!("wait for batch {}", world.b.writer)));
+    let resident = batch.held_by_resident("terminal/vectors", world.b.writer);
+    let error = replica::prepare(
+        &world.b.replicas,
+        Some(&world.b.transport),
+        &accepted,
+        "exact",
+    )
+    .await
+    .err()
+    .expect("resident holds the tree");
+    assert_eq!(error.failure, HeldScratchFailure::InUse);
+    assert!(error
+        .to_string()
+        .contains("stop or close terminal/REPL terminal/vectors"));
+    assert_eq!(
+        std::fs::read_to_string(resident.tree.join("approved")).unwrap(),
+        "original"
+    );
+    world.b.finish(resident).await;
+
     let b = world.b.prepare(&accepted).await;
     assert_eq!(
         std::fs::read_to_string(b.tree.join("approved")).unwrap(),
@@ -45,13 +79,45 @@ async fn held_scratch_checks_empty_cold_and_cached_heads_at_the_authority() {
         assert_eq!(
             refusal(result),
             if grant.head_commit.is_some() {
-                HeldScratchFailure::Temporary
+                HeldScratchFailure::InUse
             } else {
                 HeldScratchFailure::Changed
             }
         );
     }
+    let ordinary = world.grant().await;
+    let error = replica::prepare(
+        &world.b.replicas,
+        Some(&world.b.transport),
+        &ordinary,
+        "would-be-resident",
+    )
+    .await
+    .err()
+    .expect("a resident cannot prepare while exact work holds scratch");
+    assert_eq!(error.failure, HeldScratchFailure::InUse);
     world.b.finish(b).await;
+
+    let path = world
+        .b
+        .replicas
+        .tree(&accepted.scratch_id)
+        .unwrap()
+        .join("approved");
+    std::fs::write(&path, "unapproved local edit").unwrap();
+    let dirty = replica::prepare(
+        &world.b.replicas,
+        Some(&world.b.transport),
+        &accepted,
+        "exact",
+    )
+    .await;
+    assert_eq!(refusal(dirty), HeldScratchFailure::Temporary);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "unapproved local edit"
+    );
+    std::fs::write(&path, "original").unwrap();
 
     let a = world.a.prepare(&accepted).await;
     std::fs::write(a.tree.join("approved"), "changed").unwrap();
