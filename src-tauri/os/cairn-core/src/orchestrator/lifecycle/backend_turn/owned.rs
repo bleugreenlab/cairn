@@ -1,5 +1,3 @@
-//! Lifecycle policy for an owned HTTP turn loop that has stopped producing work.
-
 use crate::agent_process::completion::OwnedTurnOutcome;
 use crate::models::RunStatus;
 use crate::orchestrator::lifecycle::{fail_run, finalize_run, set_exit_reason};
@@ -41,7 +39,5 @@ pub fn apply_owned_turn_outcome(
             fail_run(orch, run_id, "turn_panicked");
         }
     }
-    // Finalization broadcasts and resumes parents before releasing the owned
-    // loop's handle. It has no warm stdin to retain on any of these paths.
     crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
 }

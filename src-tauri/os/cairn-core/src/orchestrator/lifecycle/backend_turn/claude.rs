@@ -1,5 +1,3 @@
-//! Claude Result policy after the reader has persisted the provider event.
-
 use crate::agent_process::completion::ClaudeTurnOutcome;
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::lifecycle::{finalize_run, transition_to_warm_state};
@@ -21,20 +19,14 @@ pub fn apply_claude_turn_completion(
     if context.terminal_tool_completed && super::super::finish_resolution_response(orch, run_id) {
         return;
     }
-    // A committed terminal tool is authoritative even when its cleanup Result
-    // reports an error. This precedes the delayed-ack path, matching the reader.
+    // WHY: A committed terminal tool outranks its cleanup Result, even when it reports an error.
     if !context.terminal_tool_completed {
         match outcome {
             ClaudeTurnOutcome::Failed { message } => {
                 if context.terminal_interrupt_ack_pending {
-                    // A successor (for example a follow-up) may already be
-                    // running on this process. The acknowledgement owns no turn.
                     log::info!("Swallowed terminal-tool interrupt ack for run {} (work turn already warmed)", &run_id[..run_id.len().min(8)]);
                     return;
                 }
-                // The watchdog interrupted this turn after its tool results
-                // and continues the job on this process: the abort cuts the
-                // turn off, it is not a failure of the turn or the provider.
                 if crate::backends::stdin::take_answered_interrupt_cause(
                     &orch.process_state,
                     run_id,
@@ -44,8 +36,6 @@ pub fn apply_claude_turn_completion(
                     settle_watchdog_interrupt(orch, emitter, run_id);
                     return;
                 }
-                // A provider depletion never reaches here: the reader hands it
-                // to the usage-limit hold instead of completing the turn.
                 if was_host_interrupted(orch, run_id) {
                     warm_and_emit(orch, emitter, run_id, None);
                 } else {
@@ -58,14 +48,9 @@ pub fn apply_claude_turn_completion(
         }
     }
 
-    // A delegated task's turn end is a turn end like any other: the run stays
-    // live while its process is held, so a re-prompt or follow-up turn the
-    // warm transition delivers runs on a live run. `finalize_run` is for the
-    // process actually ending (EOF, kill, reap).
     warm_and_emit(orch, emitter, run_id, None);
 }
 
-/// The work boundary precedes the delayed CLI interrupt acknowledgement.
 pub fn apply_claude_artifact_handoff(
     orch: &Orchestrator,
     emitter: &Arc<dyn EventEmitter>,
@@ -77,17 +62,6 @@ pub fn apply_claude_artifact_handoff(
     warm_and_emit(orch, emitter, run_id, Some(TurnEndReason::ArtifactHandoff));
 }
 
-/// A terminal error `Result` ends the provider's turn, not the CLI, which goes
-/// on reading stdin for the next one. The turn ends `interrupted` with
-/// `provider_failure` and the process is parked warm, as a Codex provider
-/// failure is, so the job's next launch reuses it and the work stays
-/// resumable.
-///
-/// A one-shot run (a workflow, an ephemeral call) is never continued, so its
-/// run ends `crashed` and its process is stopped with it. Finalizing a run
-/// does not stop its process by itself: a finalized run whose CLI stayed
-/// registered kept occupying its session, and admission refused every relaunch
-/// of that session until the runner next shut down (cairn/9126).
 fn settle_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
     if !super::super::finalize::run_is_one_shot(orch, run_id) {
         if let Some(identity) = orch.process_state.capture_process_identity(run_id) {
@@ -124,8 +98,6 @@ fn settle_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>,
     crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
 }
 
-/// Settle the turn an acknowledged watchdog interrupt ended as cut off by the
-/// watchdog, and park the process warm for the recovery's successor turn.
 fn settle_watchdog_interrupt(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
     let Some(identity) = orch.process_state.capture_process_identity(run_id) else {
         return;
@@ -162,12 +134,6 @@ fn warm_and_emit(
     );
 }
 
-/// The host parks a process warm after sending an interrupt. The subsequent
-/// error Result or EOF is transport cleanup rather than a new failure.
-///
-/// Warm, not merely `Idle`: a launch whose first turn has not begun yet is
-/// `Idle` as well, and a CLI that dies in that window (a refused start) died on
-/// its own.
 pub fn was_host_interrupted(orch: &Orchestrator, run_id: &str) -> bool {
     orch.process_state.is_warm(run_id)
 }
