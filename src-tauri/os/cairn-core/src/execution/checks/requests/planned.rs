@@ -1,4 +1,3 @@
-//! Immutable cadence input and returned-delta custody on the canonical request row.
 use super::super::{
     CheckConsumer, CheckExecMode, CheckGroupResults, CheckProducer, CheckRunCommit,
     PlannedCheckBatchItem, PlannedCheckBatchOutcome, PlannedCheckRequest,
@@ -39,25 +38,11 @@ struct Snapshot {
     item: PlannedCheckBatchItem,
     #[serde(skip)]
     run_context: Option<cairn_core_base::run_context::RunContext>,
-    // Only the three content transports are data. Launch credentials are
-    // reacquired from the runner's environment, never journaled.
-    //
-    // The row stores `transport_ref`, the digest naming the exact bytes in
-    // `check_transport_payloads`, held by this request's owner edge (cairn-db
-    // `storage::check_transports`), so a row update logs no bundle. `transport`
-    // is the pairs in memory, never written: a row filed before cairn/8783
-    // carries them inline and launches from them as they are. Both are absent
-    // once the request settles ([`SETTLED_CONTEXT`]): a settled request never
-    // launches again, and the cell request it still rebuilds for its fold
-    // publication reads ids, repository and project, never an item's env.
     #[serde(default, skip_serializing)]
     transport: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport_ref: Option<String>,
     phase: WriteLanePhase,
-    /// Filed by paced work ([`crate::execution::pacing`]): the request waits
-    /// at the deferred seat, behind shipping work, through any restart. A
-    /// row filed before this existed is ordinary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     deferred: bool,
 }
@@ -82,7 +67,6 @@ impl Snapshot {
             }
         }
     }
-    /// The snapshot a filing stores, and the payload its reference names.
     fn capture(
         request: &PlannedCheckRequest,
         phase: WriteLanePhase,
@@ -148,19 +132,10 @@ impl Snapshot {
         Ok((snapshot, payload))
     }
 
-    /// Whether the stored snapshot still holds a launch transport, by
-    /// reference or inline. A settled request has released it.
     fn holds_transport(&self) -> bool {
         self.transport_ref.is_some() || !self.transport.is_empty()
     }
 
-    /// The pairs this request launches with: the stored bytes its reference
-    /// names, read back exactly, or a pre-reference row's inline pairs. Never
-    /// recomputed from the checkout or configuration, and never empty in
-    /// place of a reference that cannot be read.
-    ///
-    /// `project_id` is the row's scalar column, the identity the owner edge
-    /// was attached under, never the serialized one.
     async fn launch_transport(
         &self,
         db: &LocalDb,
@@ -216,8 +191,6 @@ impl Snapshot {
         id: &str,
         identity: &(String, String),
     ) -> cairn_common::executor_protocol::CellRequest {
-        // The cell request carries the slot's environment and no item's, so
-        // it needs no transport: a settled request has none to give.
         let request = self.restore(orch, id, Vec::new());
         let selector = request.item.executor.clone();
         let platforms = request.item.verdict_platforms.clone();
@@ -236,8 +209,6 @@ impl Snapshot {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Returned {
-    /// Empty once every wave of the request's job is delivered
-    /// ([`RETIRED_CONTEXT`]): only a wave replay reads the raw results.
     #[serde(default)]
     results: CheckGroupResults,
     identity: Option<(String, String)>,
@@ -297,7 +268,6 @@ struct Context {
     returned: Option<Returned>,
     #[serde(default)]
     recorded: bool,
-    /// The publication of an already recorded lane with no fleet identity.
     #[serde(default)]
     local_observation: Option<crate::execution::cache::RecordedCheckObservation>,
     #[serde(default)]
@@ -306,9 +276,6 @@ struct Context {
     final_recording: Option<super::super::CheckAdoptionRecordingPlan>,
     #[serde(default)]
     terminal: Option<super::super::ManualConfiguredCheckResult>,
-    /// Why the fleet refused this request's consumer delivery. A refusal can
-    /// never succeed on repetition, so once it is kept here the request is
-    /// never delivered again.
     #[serde(default)]
     delivery_refused: Option<String>,
 }
@@ -321,9 +288,6 @@ impl Context {
         id: &str,
     ) -> PlannedCheckBatchOutcome {
         let mut outcome = returned.outcome(orch, id, &self.write_lane);
-        // The wave can cite the request's local observation without recording
-        // it again. If none was recorded, leave recording to the wave so a
-        // refusal does not turn into an unexplained verdict without evidence.
         if let Some(observation) = self
             .local_observation
             .as_ref()
@@ -349,31 +313,13 @@ struct Fold {
     withheld: Vec<String>,
 }
 
-/// A write request's `context_json` as its settling write leaves it, in the
-/// transaction that releases its transport edge ([`check_transports::release`]).
-///
-/// The launch transport is the wave's changed-file list plus, whenever the
-/// wave plans the executor-protocol suite, the executor's base-content bundle
-/// (1.7-2.8 MB on the 11-27 database). A request stores its digest, or on a row
-/// filed before cairn/8783 the pairs themselves; nothing reads either once the
-/// request has settled. Everything else stays, because a wave still in flight
-/// replays its settled phases after a restart and reads their raw results,
-/// delta and fold.
 pub(crate) const SETTLED_CONTEXT: &str = "CASE WHEN consumer='write' \
      THEN json_remove(context_json,'$.write_lane.transport','$.write_lane.transport_ref') \
      ELSE context_json END";
 
-/// What a settled write request keeps once no wave of its job is undelivered:
-/// its phase, item and final recording (what `rearm_deliveries` and a legacy
-/// finish deserialize), `recorded`, and the returned identity its consumer
-/// delivery names. The raw results, delta, fold and terminal answer are read
-/// only by a wave replay, and a delivered wave never replays; the request's
-/// answer itself is `outcome_json`.
 const RETIRED_CONTEXT: &str = "json_remove(context_json,'$.write_lane.transport',\
      '$.write_lane.transport_ref','$.returned.results','$.returned.delta','$.fold','$.terminal','$.local_observation')";
 
-/// Whether a write request's context still holds something [`RETIRED_CONTEXT`]
-/// drops, so a retirement pass rewrites only rows it shrinks.
 const RETIRABLE: &str = "(json_type(context_json,'$.write_lane.transport') IS NOT NULL \
      OR json_type(context_json,'$.write_lane.transport_ref') IS NOT NULL \
      OR json_type(context_json,'$.returned.results') IS NOT NULL \
@@ -383,8 +329,6 @@ const RETIRABLE: &str = "(json_type(context_json,'$.write_lane.transport') IS NO
 
 const SETTLED_STATES: &str = "('recorded','failed','cancelled','lost')";
 
-/// Retire the settled write requests of `job` once it has no undelivered wave,
-/// inside the transaction that delivered its last one.
 pub(crate) async fn retire_settled_requests(
     conn: &cairn_core_base::storage::TrackedConnection,
     job: &str,
@@ -402,17 +346,8 @@ pub(crate) async fn retire_settled_requests(
         .await?)
 }
 
-/// Rows one backlog write rewrites. A pre-compaction row is up to 3 MB, and
-/// Turso reads a whole record to touch any column of it, so a write stays
-/// near the evictor's 4 MB page.
 const BACKLOG_WRITE_ROWS: usize = 2;
 
-/// Strip the launch context from write requests that settled before their
-/// settling write did it, a few rows per transaction, and from delivered
-/// waves the same way ([`super::super::write_wave::compact_delivered_backlog`]).
-///
-/// Runs once per boot over every open database. Rows already compact are
-/// rewritten by no write: the predicate reads them and matches nothing.
 pub(crate) async fn compact_settled_backlog(orch: Orchestrator) {
     for db in orch.db.all_dbs().await {
         let mut rewritten = 0u64;
@@ -454,11 +389,6 @@ pub(crate) async fn compact_settled_backlog(orch: Orchestrator) {
     }
 }
 
-/// One backlog write: each settled write request among `rowids` keeps what
-/// [`RETIRED_CONTEXT`] keeps when its job has no undelivered wave, and what
-/// [`SETTLED_CONTEXT`] keeps while one could still replay it. A settled request
-/// released its transport as it settled; one that reaches this write holding
-/// an edge anyway releases it here, with the reference.
 async fn compact_settled_rows(db: &LocalDb, rowids: &[i64]) -> Result<u64, String> {
     let list = rowids
         .iter()
@@ -537,11 +467,6 @@ fn parse_context(id: &str, value: Option<&str>) -> Result<Option<Context>, Strin
     }
 }
 
-/// A write request's durable context together with its settlement, read in
-/// one statement. The driver checkpoints `recorded` and only then settles the
-/// row, so a waiter that read the two separately could see the settled row
-/// without the checkpoint that answers it, and report a recorded verdict as a
-/// failure its wave then records a second time.
 struct Lane {
     context: Context,
     state: String,
@@ -549,9 +474,6 @@ struct Lane {
 }
 
 impl Lane {
-    /// What the request's filer is owed: its raw result once that is final for
-    /// this phase, the settlement that ended the request without one, or
-    /// `None` while it is still open.
     fn answer(&self) -> Option<Result<&Returned, String>> {
         let c = &self.context;
         if c.recorded || (c.write_lane.phase != WriteLanePhase::Verifier && c.returned.is_some()) {
@@ -669,8 +591,6 @@ pub(crate) async fn record_planned_fold(
     checkpoint(&db, &id, "fold", &fold).await
 }
 
-/// File a preplanned single lane through the same acceptance/driver seam, then
-/// wait for its durable raw answer. The board's final reduction is not a recorder.
 pub(crate) async fn file_planned_check_request(
     orch: &Orchestrator,
     key: &str,
@@ -678,7 +598,6 @@ pub(crate) async fn file_planned_check_request(
     phase: WriteLanePhase,
 ) -> Result<PlannedCheckBatchOutcome, String> {
     let project_id = request.project_id.clone();
-    // Construct admission's state machine outside the write phase's poll frame.
     let filed = cairn_platform::stack::off_frame(|| {
         file_check_request(
             orch,
@@ -729,9 +648,7 @@ pub(super) async fn file(
         retry: false,
         requester_ref: request.producer.consumer_ref.clone(),
         requester_job_id: Some(snapshot.requesting_job_id.clone()),
-        // A planned lane carries its own command; nothing is selected here.
         selection: super::RequestedSelection::Related,
-        // A paced write lane is seated by its snapshot (`deferred`).
         paced_origin: false,
     };
     let serialized = serde_json::to_string(&Context {
@@ -806,9 +723,6 @@ pub(super) async fn file(
     })
 }
 
-/// Point a refiling's live request at the transport its row was filed with,
-/// so the live driver launches what was filed, never its own recomputation.
-/// A row that holds none (settled) leaves the live request as it is.
 async fn launch_as_filed(
     live: &mut PlannedCheckRequest,
     filed: &Snapshot,
@@ -829,7 +743,6 @@ async fn launch_as_filed(
     Ok(())
 }
 
-/// Returns true when this row belongs to the immutable planned driver.
 pub(super) async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: &CheckRequestRow) -> bool {
     match context(db, &row.id).await {
         Ok(Some(_)) => {
@@ -844,7 +757,6 @@ pub(super) async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: &CheckReq
     }
 }
 
-/// Why a row that reads granted can never hear from a lane of its own.
 fn unbacked_grant_evidence(
     row: &CheckRequestRow,
     foreign: Option<&cairn_core_base::storage::check_lane_adoptions::Claim>,
@@ -870,8 +782,6 @@ async fn claim_for(
     orch: &Orchestrator,
     row: &CheckRequestRow,
 ) -> Result<Option<cairn_core_base::storage::check_lane_adoptions::Claim>, String> {
-    // A grant and its waiter are durable together. A progress update is not the
-    // grant boundary and may have been lost with the runner.
     let identity = orch.db.local.query_opt(
         "SELECT request_id,attempt_id FROM check_lane_adoption_waiters WHERE consumer='write' AND consumer_ref=?1 ORDER BY updated_ms DESC LIMIT 1",
         (row.id.clone(),), |r| Ok((r.text(0)?,r.text(1)?))
@@ -900,21 +810,11 @@ async fn claim_for(
 static DRIVE_PASSES: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
     LazyLock::new(Default::default);
 
-/// How many passes [`drive`] has made over request `id` in this process.
 #[cfg(test)]
 pub(crate) fn drive_passes_for_test(id: &str) -> usize {
     DRIVE_PASSES.lock().unwrap().get(id).copied().unwrap_or(0)
 }
 
-/// Drives one write request until a pass finishes. A pass that ends in an
-/// error is retried: every error it returns is one the same pass may outlive
-/// (a store that did not commit, a lane still running). A condition no retry
-/// changes is not such an error: a delivery the fleet refuses is kept on the
-/// request as its terminal delivery outcome ([`deliver_checkpointed`]), and a
-/// row that reads granted with no grant of its own settles lost.
-///
-/// A retained reason is logged and stored once, when it first appears or
-/// changes, not on every pass.
 pub(super) async fn drive(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -966,7 +866,6 @@ async fn drive_inner(
     let mut c = context(&db, id)
         .await?
         .ok_or("write request has no snapshot")?;
-    // Embedded execution payloads are not identity authorities after team rekey.
     c.write_lane.rebind(&row);
     if let Some(recording) = &mut c.final_recording {
         recording.job_id = row
@@ -1004,9 +903,6 @@ async fn drive_inner(
                     Err(TransportReadError::Db { source, .. }) => {
                         return Err(format!("read the write lane's launch transport: {source}"))
                     }
-                    // The sealed bytes are gone or altered: the lane cannot be
-                    // launched or recorded as it was planned, and no retry
-                    // brings them back.
                     Err(error) => {
                         settle(
                             orch,
@@ -1021,7 +917,6 @@ async fn drive_inner(
                     }
                 }
             } else {
-                // Settled: its transport was released with the reference.
                 Vec::new()
             };
             c.write_lane.restore(orch, id, transport)
@@ -1039,8 +934,6 @@ async fn drive_inner(
     recording
         .governing_revision
         .validate_for_project(&row.project_id)?;
-    // Workspace recovery verifies the retained store object. InTree keeps its
-    // existing durable-plan replay semantics and Live preparation policy.
     if matches!(
         &recording.governing_revision,
         cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. }
@@ -1064,8 +957,6 @@ async fn drive_inner(
         return Err("InTree request carries a Workspace preparation seal".into());
     }
     if c.returned.is_none() {
-        // A claim whose lane does not run this suite is a sibling's lane the
-        // row was mistakenly bound to: it is no grant of this request's.
         let (claim, foreign) = match claim_for(orch, &row).await? {
             Some(claim) if !claim.check_names.contains(&row.suite) => (None, Some(claim)),
             claim => (claim, None),
@@ -1156,16 +1047,11 @@ async fn drive_inner(
                 }
             }
             None => {
-                // A grant and its waiter are written together, so a row that
-                // reads granted with neither has nothing left to learn: no lane
-                // of its own will report. It is not replaced either, because a
-                // lane it did start could have returned a delta.
                 if matches!(row.state.as_str(), "running" | "granted") {
                     let evidence = unbacked_grant_evidence(&row, foreign.as_ref());
                     settle(orch, &db, &row, CheckRequestAnswer::Lost { evidence }).await;
                     return Ok(());
                 }
-                // Only absence of any durable grant permits execution again.
                 if let Some(by) = &row.cancel_requested_by {
                     settle(orch, &db, &row, cancelled_answer(&row, by)).await;
                     return Ok(());
@@ -1191,11 +1077,6 @@ async fn drive_inner(
                     .into(),
             );
         }
-        // Ahead of the `returned` checkpoint, which a re-drive replays rather
-        // than relaunching: a lane the fleet cancelled for the stop is
-        // relaunched by the next boot from its stored transport. A returned
-        // delta is custody the relaunch would drop, so a lane that returned
-        // one is recorded as is.
         let stopping = orch.fleet.runner_stopping_since().is_some();
         if outcome.delta.is_none()
             && outcome
@@ -1261,9 +1142,6 @@ async fn drive_inner(
         .into_iter()
         .next()
         .ok_or("write recorder returned no outcome")?;
-    // A refused recording, projection or claim settlement settles the
-    // physical claim `lost`, naming the refusal. The request answers with
-    // that loss, never with a verdict whose recording was refused.
     if let (None, Some(identity)) = (outcome.left_running.as_ref(), returned.identity.as_ref()) {
         let claim = cairn_core_base::storage::check_lane_adoptions::lookup(
             &orch.db.local,
@@ -1291,9 +1169,6 @@ async fn drive_inner(
             return Ok(());
         }
     }
-    // A lane the stop ended in a shape only its recording shows (a result
-    // the stop left without a row) is not settled by the stopping runner. Its
-    // returned result stays in custody, and the next boot records it again.
     if super::super::StopEnding::of(&outcome)
         .ended_by_stop(orch.fleet.runner_stopping_since().is_some())
     {
@@ -1312,8 +1187,8 @@ async fn drive_inner(
         Some(&recording.plan.command),
         outcome,
     );
-    // The raw delta and exact result are already durable. Now both live and
-    // retained deliveries may release custody, but never before this checkpoint.
+    // WHY: Checkpoint the answer before delivery can release custody of the returned result and
+    // delta.
     checkpoint(&db, id, "terminal", &manual).await?;
     checkpoint(&db, id, "recorded", &true).await?;
     settle(
@@ -1333,17 +1208,6 @@ async fn drive_inner(
     Ok(())
 }
 
-/// Hand the request's recorded observation to its consumer of the physical
-/// lane, or withdraw that consumer when nothing was recorded.
-///
-/// A consumer that already holds a terminal disposition (`recorded_undelivered`
-/// once withdrawn or once its lane was lost after recording, `cancelled`,
-/// `lost`) has nothing left to take, and a delivery the fleet refuses can
-/// never succeed. Either ends this request's delivery for good; a refusal is
-/// kept as `delivery_refused`, so no later pass or boot delivers it again.
-/// A refused consumer is withdrawn, because a consumer left `running` keeps
-/// its lane adopted and the machine's result unacknowledged. Only a delivery
-/// or withdrawal that did not commit is returned for retry.
 async fn deliver_checkpointed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1355,11 +1219,8 @@ async fn deliver_checkpointed(
     let Some(identity) = c.returned.as_ref().and_then(|r| r.identity.as_ref()) else {
         return Ok(());
     };
-    // Ahead of the terminal short-circuit: a withdrawal commits its consumer's
-    // terminal state before it settles the physical claim, so a pass whose
-    // settlement failed leaves a terminal consumer and an unsettled claim.
-    // Withdrawal is idempotent, and only repeating it finishes that claim
-    // and lets its machine be acknowledged.
+    // WHY: Withdrawal can commit the terminal consumer before claim settlement fails. Retry it
+    // before the terminal shortcut so the machine can be acknowledged.
     if let Some(reason) = &c.delivery_refused {
         return withdraw_refused(orch, identity, row, reason).await;
     }
@@ -1377,11 +1238,6 @@ async fn deliver_checkpointed(
         return orch.fleet.withdraw_check_consumer(identity,&row.suite,"write",&row.id,
             "durable write result produced no accepted observation; its full result and delta remain on the request row").await;
     };
-    // A result that never reached the lane's recorder with its identity (a
-    // substrate failure such as an interrupted object fetch carries no
-    // publication) is recorded under the request alone, and its consumer is
-    // still `running`. The request's observation is that consumer's, so it
-    // commits it as the recorder would have before delivering.
     if consumer
         .as_deref()
         .is_some_and(|state| matches!(state, "running" | "awaiting_adoption" | "joined"))
@@ -1411,8 +1267,6 @@ async fn deliver_checkpointed(
     }
 }
 
-/// Keep a refusal as the request's final delivery outcome, then withdraw its
-/// consumer so the lane can settle and its machine be acknowledged.
 async fn refuse_delivery(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1453,8 +1307,6 @@ async fn withdraw_refused(
 static FINALIZERS: LazyLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
-/// The wave supplies a proof-carrying recording coordinate only after all folds
-/// and convergence reruns. Execution coordinates in write_lane remain immutable.
 pub(crate) async fn finalize_planned_check_request(
     orch: &Orchestrator,
     key: &str,
@@ -1469,8 +1321,8 @@ pub(crate) async fn finalize_planned_check_request(
         .or_default()
         .clone();
     let _guard = lock.lock().await;
-    // One read: a phase that returned, recorded and settled between a context
-    // read and a row read would look like a loss with nothing to finalize.
+    // WHY: Separate reads can straddle recording and settlement, hiding the checkpoint and causing
+    // duplicate recording.
     let Lane {
         context: c, state, ..
     } = lane_state(&db, &id)
@@ -1478,8 +1330,6 @@ pub(crate) async fn finalize_planned_check_request(
         .ok_or("write phase has not been filed")?;
     if c.returned.is_none() {
         if !is_open_state(&state) {
-            // Loss/cancellation returned no command result. Keep the wave's
-            // existing terminal failure; there is nothing to record or fold.
             return Ok(PlannedCheckBatchOutcome {
                 results: HashMap::new(),
                 request: None,
@@ -1527,8 +1377,6 @@ pub(crate) async fn finalize_planned_check_request(
     Ok(c.outcome_for_wave(c.returned.as_ref().unwrap(), orch, &id))
 }
 
-/// A later fold invalidated this phase, or the wave ended before it could
-/// publish. Its raw result remains evidence, but it cannot fabricate a verdict.
 pub(crate) async fn supersede_planned_check_request(
     orch: &Orchestrator,
     project_id: &str,
@@ -1563,8 +1411,6 @@ pub(crate) async fn supersede_planned_check_request(
     Ok(())
 }
 
-/// Delivery can lag the terminal row across a crash. Terminal write rows are
-/// therefore revisited without placing or recording another execution.
 pub(super) async fn rearm_deliveries(orch: &Orchestrator, db: &Arc<LocalDb>) {
     let rows=db.query_all(format!("SELECT {ROW_COLUMNS} FROM check_requests WHERE consumer='write' AND state IN ('recorded','cancelled') AND COALESCE(driven_by,?1)=?1"),
         (this_runner(),),CheckRequestRow::from_row).await;
@@ -1610,10 +1456,6 @@ async fn submit_with_progress(
     result
 }
 
-/// Route `board`'s snapshots to this request's row as well as to the sink it
-/// already had. The row hears its own lane only: the phase and fleet request
-/// a write wave's sibling lanes report are theirs, and a row that took them
-/// would read `running` with no grant of its own, or name a sibling's lane.
 fn report_progress(
     board: &mut super::super::CheckStatusBoard,
     progress: super::super::manual::ManualCheckProgress,

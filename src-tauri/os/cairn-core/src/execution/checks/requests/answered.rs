@@ -1,45 +1,17 @@
-//! A queued request whose question the ledger may already answer elsewhere.
-//!
-//! A verdict for the request's suite can land somewhere the request's own key
-//! never finds: on the request's tree under another key (a review lane
-//! measured against its own base, a related selection beside a whole-suite
-//! run), or on its filer's own head after it filed. Reuse answers only an
-//! identical key, and a different key can be a genuinely different question (a
-//! base-subtracting lint measured against another base), so such a verdict is
-//! told to the filer with the reason the keys differ, and the filer decides.
-//! An identical key settles the request from the record.
-//!
-//! The filer hears it three ways: a note on the request (its page, its filing
-//! reply, its settle notice), a checks wait parked on it resuming with
-//! `answered_elsewhere`, or, once per request, a notice that wakes an idle node.
-//! A request no machine has taken past [`NOT_PLACED_BOUND_MS`] tells its filer
-//! once too, from the refusal that crosses the bound.
-
 use super::*;
 use crate::execution::checks_status::human_duration;
 
-/// How long a request may go with no machine taking it before its filer is
-/// told: the bound a checks wait answers `not_placed` at, and the one a filer
-/// that ended its turn is notified at. Counted only over time with no lane
-/// running. Nothing about the request changes when it passes: it stays queued.
 pub(crate) const NOT_PLACED_BOUND_MS: i64 = 20 * 60 * 1000;
 
-/// How a recorded verdict relates to the request it might answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Relation {
-    /// Recorded on the request's own tree.
     SameTree,
-    /// Recorded on its filer's own job after the request was filed.
     OwnHeadSince,
 }
 
-/// Why a recorded verdict is not this request's answer, read from the fields
-/// both rows carry, first difference first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KeyDifference {
-    /// None: the input keys are identical, so the verdict is the request's.
     SameKey,
-    /// It judged a later head of the filer's, not the request's commit.
     LaterHead {
         recorded_commit: String,
     },
@@ -54,13 +26,8 @@ pub(crate) enum KeyDifference {
         recorded: &'static str,
         requested: &'static str,
     },
-    /// The same input key, but the ordinary reuse lookup refuses the verdict
-    /// for this request (its verdict environment, runner build, definition,
-    /// platform or machine).
     NotReusable,
-    /// The same input key, but the request asked for a fresh run.
     RetryRequested,
-    /// The keys differ in a part neither row records.
     Unexplained {
         exact: bool,
     },
@@ -97,8 +64,6 @@ impl KeyDifference {
     }
 }
 
-/// A verdict recorded elsewhere for a request's suite, and why it is or is
-/// not the request's answer.
 #[derive(Debug, Clone)]
 pub(crate) struct AnsweredElsewhere {
     pub(crate) observation_uri: String,
@@ -112,7 +77,6 @@ pub(crate) struct AnsweredElsewhere {
 }
 
 impl AnsweredElsewhere {
-    /// The one sentence every surface shows.
     pub(crate) fn sentence(&self) -> String {
         let verdict = if self.passed { "passed" } else { "failed" };
         let selection = self.selection.as_deref().unwrap_or("selection unrecorded");
@@ -137,14 +101,11 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-/// What a request resolved to, beyond its row: its key, and the context its
-/// resolution recorded.
 struct RequestFacts {
     project_key: String,
     tree_hash: Option<String>,
     input_hash: Option<String>,
     context: serde_json::Value,
-    /// An explicit revision that named its filer's head at filing.
     filed_at_own_head: bool,
 }
 
@@ -171,7 +132,6 @@ async fn facts(db: &LocalDb, row: &CheckRequestRow) -> Result<Option<RequestFact
     .map_err(|error| error.to_string())
 }
 
-/// One recorded verdict, as much of it as the comparison reads.
 #[derive(Debug, Clone)]
 struct Recorded {
     number: u64,
@@ -182,11 +142,7 @@ struct Recorded {
     passed: bool,
     cadence: String,
     selection: Option<String>,
-    /// The check-semantics identity the verdict was keyed under, or a row's
-    /// runner build id when it predates the identity: what the comparison
-    /// reads.
     check_semantics: Option<String>,
-    /// The build that recorded it: what the explanation names.
     runner_build: Option<String>,
     config_source: Option<String>,
     job_id: Option<String>,
@@ -195,8 +151,6 @@ struct Recorded {
     executor_id: Option<String>,
 }
 
-/// Only a complete, reusable verdict with no failure kind answers anything:
-/// an infrastructure stop, a timeout or an incomplete run is not a verdict.
 const RECORDED: &str = "SELECT number,check_name,commit_sha,tree_hash,input_hash,verdict,cadence,
         selection,COALESCE(check_semantics_id,runner_build_id),config_source,job_id,ran_at,
         verdict_platform,executor_id,runner_build_id
@@ -223,8 +177,6 @@ fn recorded(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Re
     })
 }
 
-/// Whether the request's placement counts a verdict from where this one ran:
-/// one of its verdict platforms, and the named machine when it named one.
 fn admitted(orch: &Orchestrator, facts: &RequestFacts, recorded: &Recorded) -> bool {
     let placement = &facts.context["placement"];
     let platforms: Vec<&str> = placement["verdict_platforms"]
@@ -329,19 +281,12 @@ fn assess(row: &CheckRequestRow, facts: &RequestFacts, recorded: Recorded) -> An
     }
 }
 
-/// Whether a request was filed for its filer's own head, so a verdict the
-/// filer's later head recorded is news to it: no revision named, or the one
-/// named was that head when it filed. A request about an older commit, named
-/// on purpose, is not.
 fn files_own_head(row: &CheckRequestRow, facts: &RequestFacts) -> bool {
     (row.revision_spec.is_none() || facts.filed_at_own_head)
         && row.requester_job_id.is_some()
         && row.requester_job_id == row.subject_job_id
 }
 
-/// The newest complete, reusable verdict for the request's suite that its
-/// placement admits and that is on its tree, or on its filer's own job since it
-/// filed, with why it is or is not the request's answer.
 pub(crate) async fn answered_elsewhere(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -381,8 +326,6 @@ pub(crate) async fn answered_elsewhere(
     Some(assess(row, &facts, found))
 }
 
-/// The note an open request carries about a verdict recorded elsewhere, and
-/// when it was written.
 pub async fn reuse_note(db: &LocalDb, project_id: &str, id: &str) -> Option<(String, i64)> {
     db.query_opt(
         "SELECT reuse_note, COALESCE(reuse_note_ms,0) FROM check_requests
@@ -395,17 +338,13 @@ pub async fn reuse_note(db: &LocalDb, project_id: &str, id: &str) -> Option<(Str
     .flatten()
 }
 
-/// What writing a note found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Noted {
     Written,
-    /// The open request already carried this note.
     Already,
-    /// The request had settled (or the write failed): it is told nothing.
     NotOpen,
 }
 
-/// Write `note` onto an open request, and tell any checks wait parked on it.
 async fn write_note(db: &LocalDb, id: &str, note: &str) -> Noted {
     let written = db
         .execute(
@@ -434,9 +373,6 @@ async fn write_note(db: &LocalDb, id: &str, note: &str) -> Noted {
     }
 }
 
-/// A same-key verdict is the request's answer only if it asked for no fresh
-/// run and the ordinary reuse lookup admits it: then `Ok(source)` names what
-/// reuse hands it. Otherwise the difference the filer is told.
 async fn same_key_answer(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -451,12 +387,6 @@ async fn same_key_answer(
         .ok_or(KeyDifference::NotReusable)
 }
 
-/// At resolution, before anything is placed (the resolution has already
-/// written the request's key and the verdict environment it reuses under):
-/// note a verdict on its own tree that is not its answer, so its filer is told
-/// why it was not reused. That includes one under its own key that the reuse
-/// lookup refuses, or that a `retry` filing declines; one it admits needs no
-/// note, because the reuse path answers the request with it.
 pub(crate) async fn note_at_resolution(orch: &Orchestrator, db: &Arc<LocalDb>, id: &str) {
     let Ok(Some(row)) = load_request_by_id(db, id).await else {
         return;
@@ -482,7 +412,6 @@ pub(crate) async fn note_at_resolution(orch: &Orchestrator, db: &Arc<LocalDb>, i
     write_note(db, id, &found.sentence()).await;
 }
 
-/// The requests an observation might answer, decided off the recording path.
 pub(crate) fn observation_recorded(orch: &Orchestrator, project_id: &str, observation_id: &str) {
     let (orch, project_id, observation_id) = (
         orch.clone(),
@@ -496,10 +425,6 @@ pub(crate) fn observation_recorded(orch: &Orchestrator, project_id: &str, observ
     });
 }
 
-/// Tell every open, unplaced request of the observation's suite that it
-/// answers, or might: one on the same tree, or filed by the job that recorded
-/// it before it ran. An identical key settles the request from the record;
-/// any other leaves it queued with a note, and its filer is told once.
 pub(crate) async fn on_observation(
     orch: &Orchestrator,
     project_id: &str,
@@ -550,8 +475,6 @@ pub(crate) async fn on_observation(
         }
         let mut found = assess(&row, &facts, observation.clone());
         if found.difference == KeyDifference::SameKey {
-            // Only what the ordinary reuse lookup would hand this request's own
-            // execution settles it; a fresh run asked for is never answered.
             match same_key_answer(orch, &db, &row, &facts).await {
                 Ok(source) => {
                     settle_from_record(orch, &db, &row, &source).await;
@@ -561,10 +484,8 @@ pub(crate) async fn on_observation(
             }
         }
         let note = found.sentence();
-        // A filer parked in a wait on the request is answered by the wait.
-        // Asked on both sides of the write, as settlement does: the note wakes
-        // the wait, which can resolve before a later look finds it. A request
-        // that settled before the write is told nothing more here.
+        // WHY: A note can wake and remove the wait before a post-write lookup sees it, so check on
+        // both sides of the write.
         let parked_before = delivery::requester_parked(orch, &row).await;
         let noted = write_note(&db, &row.id, &note).await;
         if noted == Noted::NotOpen || parked_before || delivery::requester_parked(orch, &row).await
@@ -588,10 +509,6 @@ pub(crate) async fn on_observation(
     Ok(())
 }
 
-/// The observation the ordinary reuse lookup hands this request under its own
-/// input key, with the verdict environment its plan recorded at resolution,
-/// its definition, and the platforms and machine it counts: exactly what its
-/// execution would reuse once claimed. `None` when it would reuse nothing.
 async fn reusable_under_own_key(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -669,9 +586,6 @@ fn answered_elsewhere_notice(uri: &str, row: &CheckRequestRow, note: &str, now: 
     )
 }
 
-/// Settle an open request whose exact key the ledger now holds: withdraw its
-/// queued offer the way a superseding filing does, attach the observation,
-/// and let whoever settles it (its live driver, or this) answer from it.
 async fn settle_from_record(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -698,8 +612,6 @@ async fn settle_from_record(
         .await;
     let attached = match withdrawn {
         Ok(true) => true,
-        // Nothing of it is in the fleet: with no driver either, nothing will
-        // submit it before the settlement below.
         Ok(false) if !driving(&row.id) => {
             attach(db.clone(), row.id.clone(), observation_id.to_string())
                 .await
@@ -720,7 +632,6 @@ async fn settle_from_record(
             false
         }
     };
-    // A live driver concludes with the attached observation itself.
     if !attached || driving(&row.id) {
         return;
     }
@@ -742,15 +653,9 @@ async fn settle_from_record(
     }
 }
 
-/// Requests whose filer was already told, this process, that no machine has
-/// taken them: the refusal path runs at the placement pass rate, and the
-/// notice's receipt is what keeps it once across a restart.
 static TOLD_NOT_PLACED: LazyLock<Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
-/// On a refusal: once a requested check has gone [`NOT_PLACED_BOUND_MS`] with
-/// no machine taking it, tell its filer once, unless a wait it is parked in
-/// answers it. The refusal is the clock, so nothing else needs a timer.
 pub(crate) async fn on_refusal(orch: &Orchestrator, db: &LocalDb, id: &str, now: i64) {
     if TOLD_NOT_PLACED.lock().unwrap().contains(id) {
         return;

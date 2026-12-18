@@ -1,27 +1,7 @@
-//! One escalating incident per main-cadence suite and platform whose passes
-//! the runner's own restarts keep cancelling (cairn/6969).
-//!
-//! A pass a restart cancels is cited once, by the boot that re-arms it
-//! (`main_cadence_interruptions`, see [`super::arm_at_boot`]). That citation
-//! says nothing about the pass before it dying the same way, and on a day the
-//! runner restarts about as often as a colocated pass takes, a lane goes
-//! unobserved for hours while each notice reads like the first. The streak is
-//! that count: one row per lane, grown by each boot that finds the lane
-//! cancelled, naming the restart (build and source) that cancelled each pass
-//! and the machine it ran on, and cleared only by the lane's next complete row.
-//! A death or a non-verdict does not clear it: the lane is still unobserved.
-//!
-//! The runner mirrors the rows in [`super::CadenceSlots`], so the project's
-//! Main cadence section and the executor page render the incident in place
-//! from one renderer without a read. The `notify` thread gets the steps
-//! instead: the count rising past one, and the streak clearing.
-
 use serde::{Deserialize, Serialize};
 
 use super::*;
 
-/// The restart that produced a runner boot: the build it booted and the
-/// commit that build was made from, when it was stamped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RestartStamp {
     pub(crate) build_id: String,
@@ -29,7 +9,6 @@ pub(crate) struct RestartStamp {
 }
 
 impl RestartStamp {
-    /// This process's boot, once the host has recorded it.
     pub(crate) fn current() -> Option<Self> {
         crate::orchestrator::wakes::current_boot().map(|boot| Self {
             build_id: boot.build_id.clone(),
@@ -38,18 +17,13 @@ impl RestartStamp {
     }
 }
 
-/// One pass a restart cancelled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RestartCancel {
     pub(crate) stopped_at_ms: i64,
-    /// The tip the cancelled pass was attesting.
     pub(crate) cancelled_commit: String,
-    /// The build the cancelling restart booted; absent when that boot was not
-    /// recorded.
     pub(crate) build_id: Option<String>,
     pub(crate) source_commit: Option<String>,
-    /// The machine the pass ran on, when it was placed.
     pub(crate) executor_id: Option<String>,
 }
 
@@ -58,13 +32,8 @@ pub(crate) struct RestartStreak {
     pub(crate) project_id: String,
     pub(crate) check: String,
     pub(crate) platform: String,
-    /// Oldest first.
     pub(crate) cancels: Vec<RestartCancel>,
-    /// The lane's newest complete cadence row when the streak began: its
-    /// commit and when it ran. What the lane has gone unobserved since.
     pub(crate) last_complete: Option<(String, i64)>,
-    /// How many cancels the notify thread has been told of: the count's rise
-    /// past it is what [`announce_rise`] posts.
     pub(crate) announced: usize,
 }
 
@@ -76,7 +45,6 @@ impl RestartStreak {
         )
     }
 
-    /// Whether any cancelled pass of the streak ran on `executor_id`.
     pub(crate) fn ran_on(&self, executor_id: &str) -> bool {
         self.cancels
             .iter()
@@ -93,7 +61,6 @@ fn platform_label(platform: &str) -> &str {
     }
 }
 
-/// The incident as one line, the same on every surface that shows it.
 pub(crate) fn render(streak: &RestartStreak, now_ms: i64, names: ExecutorNames<'_>) -> String {
     let unobserved = match &streak.last_complete {
         Some((commit, ran_at_ms)) => format!(
@@ -142,8 +109,6 @@ fn describe_cancel(cancel: &RestartCancel, names: ExecutorNames<'_>) -> String {
     )
 }
 
-/// The message a streak's rise past one cancel posts: the incident, and that
-/// the next complete row clears it.
 pub(crate) fn escalation(streak: &RestartStreak, now_ms: i64, names: ExecutorNames<'_>) -> String {
     let mut text = format!(
         "**MAIN CADENCE RESTART STREAK** — {}",
@@ -159,7 +124,6 @@ pub(crate) fn escalation(streak: &RestartStreak, now_ms: i64, names: ExecutorNam
     text
 }
 
-/// The line a streak's clearing posts.
 pub(crate) fn render_cleared(streak: &RestartStreak, row: &CadenceRow) -> String {
     let count = streak.cancels.len();
     format!(
@@ -184,8 +148,6 @@ fn streak_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<
         project_id: row.text(0)?,
         check: row.text(1)?,
         platform: row.text(2)?,
-        // A row this build cannot read still counts its lane as streaking;
-        // an empty list renders as such rather than hiding the lane.
         cancels: serde_json::from_str(&row.text(3)?).unwrap_or_default(),
         last_complete,
         announced: usize::try_from(row.i64(6)?).unwrap_or(0),
@@ -214,7 +176,6 @@ async fn load(
     .map_err(|error| error.to_string())
 }
 
-/// Every streak this runner holds.
 pub(crate) async fn load_all(db: &LocalDb) -> Result<Vec<RestartStreak>, String> {
     db.query_all(
         format!(
@@ -255,7 +216,6 @@ async fn store(db: &LocalDb, streak: &RestartStreak, now_ms: i64) -> Result<(), 
     .map_err(|error| error.to_string())
 }
 
-/// End `project_id`'s streak on this lane, returning it when there was one.
 pub(crate) async fn clear(
     db: &LocalDb,
     project_id: &str,
@@ -279,9 +239,6 @@ pub(crate) async fn clear(
     Ok(Some(streak))
 }
 
-/// End the lane's streak in its row and in the mirror, returning it when
-/// there was one. A row that could not be deleted stays shown: the incident
-/// is still on record, and the next complete row tries again.
 pub(super) async fn clear_lane(
     orch: &Orchestrator,
     project_id: &str,
@@ -307,8 +264,6 @@ pub(super) async fn clear_lane(
     }
 }
 
-/// Put back a streak whose clearing could not be announced, so the report's
-/// retry clears and announces it.
 pub(super) async fn restore(orch: &Orchestrator, streak: RestartStreak) {
     if let Err(error) = store(&orch.db.local, &streak, now_ms()).await {
         log::warn!(
@@ -321,8 +276,6 @@ pub(super) async fn restore(orch: &Orchestrator, streak: RestartStreak) {
     orch.main_cadence.lock().unwrap().set_restart_streak(streak);
 }
 
-/// The lane's newest complete cadence row, a promoted merge-queue landing
-/// included: its commit and when it ran.
 async fn last_complete(
     project_db: &LocalDb,
     project_id: &str,
@@ -355,11 +308,6 @@ async fn last_complete(
         .max_by_key(|(_, ran_at)| *ran_at))
 }
 
-/// Add one cancelled pass to its lane's streak, starting the streak when the
-/// lane has none. The pass is stamped with the restart that cancelled it: the
-/// one the interruption names when a boot recorded it, else `boot`, the boot
-/// reading it back, since a stop cannot know the build it stops for.
-/// Recording the same pass twice counts it once.
 pub(crate) async fn record(
     db: &LocalDb,
     project_db: Option<&LocalDb>,
@@ -380,8 +328,6 @@ pub(crate) async fn record(
             announced: 0,
         },
     };
-    // A streak started where the project's rows could not be read (a loss the
-    // fleet settled) learns its last complete row from the next caller that can.
     if let (None, Some(project_db)) = (&streak.last_complete, project_db) {
         streak.last_complete = last_complete(
             project_db,
@@ -409,12 +355,6 @@ pub(crate) async fn record(
     Ok(streak)
 }
 
-/// Move one interruption the boot read back into its lane's streak. The
-/// interruption is stamped with `boot` first, if it names no restart yet, so
-/// a transfer that fails here and is retried by a later boot still names the
-/// restart that cancelled it; it is acknowledged (deleted from the queue)
-/// only once its count is durable. Both writes are idempotent, so a crash
-/// between them counts the pass once.
 pub(super) async fn transfer(
     db: &LocalDb,
     project_db: Option<&LocalDb>,
@@ -463,9 +403,6 @@ pub(super) async fn transfer(
     .map_err(|error| error.to_string())
 }
 
-/// The boot's half: move every pass the last restart cancelled into its
-/// lane's streak, then return every streak this runner holds, for the mirror.
-/// An interruption whose transfer fails stays queued for the next boot.
 pub(super) async fn at_boot(
     orch: &Orchestrator,
     interrupted: &[(String, Interruption)],
@@ -511,9 +448,6 @@ pub(super) async fn at_boot(
     }
 }
 
-/// Re-read one lane's streak into the mirror, after a write the mirror did not
-/// see (an adoption loss counted at its settlement edge), filling in its last
-/// complete row from the project's database when the writer could not.
 pub(super) async fn refresh(orch: &Orchestrator, project_id: &str, check: &str, platform: &str) {
     let streak = match load(&orch.db.local, project_id, check, platform).await {
         Ok(Some(streak)) => streak,
@@ -541,11 +475,6 @@ pub(super) async fn refresh(orch: &Orchestrator, project_id: &str, check: &str, 
     orch.main_cadence.lock().unwrap().set_restart_streak(streak);
 }
 
-/// Tell the lane's notify thread its streak has risen past one cancel, once
-/// per rise. Called as the lane's run starts, so the escalation lands within
-/// the boot grace of the restart that raised the count, whatever the run then
-/// does and however long it takes. An undelivered escalation is retried by
-/// the lane's next run.
 pub(super) async fn announce_rise(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -579,8 +508,6 @@ pub(super) async fn announce_rise(
     orch.main_cadence.lock().unwrap().set_restart_streak(streak);
 }
 
-/// Drop the streaks of lanes the tip no longer declares: nothing will clear
-/// them.
 pub(super) async fn forget_undeclared(
     orch: &Orchestrator,
     project_id: &str,

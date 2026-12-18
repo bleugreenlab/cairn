@@ -1,59 +1,31 @@
-//! Promotion of a landed merge-queue batch observation into main's ledger
-//! (docs/checks.md, "Promotion to main's ledger").
-//!
-//! The merge queue runs a batch's checks on the candidate commit and then lands
-//! it. When the landed commit holds the tree the batch observed, the batch's
-//! green whole-scope row is main's verdict for that tree, and running the same
-//! lane again after the merge would only repeat it. [`promote_landed_batch_observation`]
-//! records that, after proving it from nothing but ids: the observation, the
-//! landed commit's tree and ancestry, and the lane contract main would seal at
-//! the landed commit. It never copies the observation. Main's readers resolve
-//! a promotion to the source row with its commit and governing revision
-//! projected to the landed ones ([`super::load_promoted_row`]), so witness ids,
-//! test results, audit findings and compile diagnostics are the source's own.
-//!
-//! A green *filtered* batch row is recorded as a receipt instead. A receipt
-//! never counts as main's result anywhere; it only lets the cadence skip the
-//! immediate per-merge run of that lane ([`merge_deferred_by_receipt`]),
-//! leaving whole-suite coverage to a later trigger.
-
 use super::*;
 use cairn_db::storage::check_promotions::{
     self, LedgerEntry, LedgerKind, LedgerWrite, StoredRevision,
 };
 
-/// The cadence a merge-queue batch observation records.
 pub(crate) const MERGE_QUEUE_CADENCE: &str =
     crate::execution::checks::CheckConsumer::MergeQueue.cadence();
 
-/// Where the batch landed, as the coordinator observed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetReceipt {
-    /// The default branch's commit the batch was built on.
     pub base_oid: String,
-    /// The commit the default branch now holds.
     pub landed_oid: String,
-    /// The landed commit's tree.
     pub tree_oid: String,
     pub publication_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromotionDisposition {
-    /// Main's verdict for the lane at the landed commit is now the source
-    /// observation itself: `authoritative_observation_id` is its id.
     PromotedFull {
         authoritative_observation_id: String,
         already_present: bool,
     },
-    /// A green filtered batch row, recorded only as a scheduling receipt.
     RecordedFilteredBatch {
         observation_id: String,
         already_present: bool,
     },
 }
 
-/// Which part of the lane's sealed contract differed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealField {
     InputHash,
@@ -64,20 +36,13 @@ pub enum SealField {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromotionError {
-    /// No `merge_queue` observation with this id in this project.
     ObservationNotFound,
-    /// Not a strict green: a failed verdict or exit, a failing test, a gating
-    /// audit finding, or a pass that needed a retry.
     NotGreen {
         reason: String,
     },
-    /// Not the whole selection: incomplete, deferred tests, a partial, empty
-    /// or unknown selection where a full one is required, or no tests.
     Incomplete {
         reason: String,
     },
-    /// Not reusable evidence: marked so, or written under an older result
-    /// schema.
     NotReusable {
         reason: String,
     },
@@ -85,8 +50,6 @@ pub enum PromotionError {
         expected: String,
         found: String,
     },
-    /// The landed commit is not one main holds on its first-parent chain, or
-    /// the base is not its ancestor.
     TargetNotLanded {
         reason: String,
     },
@@ -95,14 +58,10 @@ pub enum PromotionError {
         expected: String,
         found: String,
     },
-    /// A read of the database or the store failed. Retry; this is not a
-    /// judgement of the observation.
     Unavailable(String),
 }
 
 impl PromotionError {
-    /// Whether the observation was judged and refused, so retrying the same
-    /// call cannot succeed.
     pub fn is_rejection(&self) -> bool {
         !matches!(self, Self::Unavailable(_))
     }
@@ -137,7 +96,6 @@ fn unavailable(error: impl std::fmt::Display) -> PromotionError {
     PromotionError::Unavailable(error.to_string())
 }
 
-/// The source observation as [`judge`] reads it.
 #[derive(Debug, Clone)]
 pub(super) struct Source {
     pub(super) row: CadenceRow,
@@ -148,11 +106,9 @@ pub(super) struct Source {
     pub(super) result_schema_version: i64,
     pub(super) reusable: bool,
     pub(super) deferred_count: i64,
-    /// Tests that passed only on a retry, or were marked flaky.
     pub(super) retried_tests: i64,
 }
 
-/// What main would seal for the lane at the landed commit, with the trees.
 #[derive(Debug, Clone)]
 pub(super) struct Seal {
     pub(super) verdict: LaneVerdict,
@@ -170,8 +126,6 @@ pub(super) enum Kind {
     Filtered,
 }
 
-/// Whether `source` is main's verdict under `seal` ([`Kind::Full`]), a
-/// scheduling receipt ([`Kind::Filtered`]), or neither, and why.
 pub(super) fn judge(source: &Source, seal: &Seal) -> Result<Kind, PromotionError> {
     let row = &source.row;
     if seal.receipt_tree != seal.landed_tree {
@@ -210,9 +164,7 @@ pub(super) fn judge(source: &Source, seal: &Seal) -> Result<Kind, PromotionError
     if source.deferred_count > 0 {
         return incomplete(format!("{} tests were deferred", source.deferred_count));
     }
-    // The producer's own statement of scope decides, for every lane kind: an
-    // input key names the command that was planned, not the scope the run
-    // attests it covered, so `unknown` or no selection never promotes.
+    // WHY: The input key identifies the planned command, not the scope its execution attested.
     let selection = row.selection.as_deref().unwrap_or("");
     let kind = match selection {
         "filtered" => Kind::Filtered,
@@ -234,9 +186,6 @@ pub(super) fn judge(source: &Source, seal: &Seal) -> Result<Kind, PromotionError
             source.retried_tests
         ));
     }
-    // A promotion must be the lane's whole-command verdict. A receipt is a
-    // selected slice by definition, which the lane's classifier refuses as a
-    // verdict, so it is held only to being a green that ran something.
     if kind == Kind::Full {
         match seal.verdict.classify(row.clone()) {
             CadenceVerdict::Complete(_) => {}
@@ -264,9 +213,6 @@ pub(super) fn judge(source: &Source, seal: &Seal) -> Result<Kind, PromotionError
         (ConfigRevision::WorkspaceCommit { .. }, Some(source)) => {
             source == &seal.governing_revision
         }
-        // The source's defining commit is the batch commit, whose tree is the
-        // landed tree shown above, so its configuration bytes are the landed
-        // commit's.
         (ConfigRevision::InTreeCommit(_), Some(ConfigRevision::InTreeCommit(defined))) => {
             defined == &row.commit
         }
@@ -296,8 +242,6 @@ pub(super) fn judge(source: &Source, seal: &Seal) -> Result<Kind, PromotionError
     Ok(kind)
 }
 
-/// The storage coordinates of a governing revision. Only an immutable
-/// revision of the project governs a promotion.
 fn stored_revision(revision: &ConfigRevision) -> Result<StoredRevision, String> {
     match revision {
         ConfigRevision::InTreeCommit(sha) if !sha.is_empty() => Ok(StoredRevision {
@@ -316,7 +260,6 @@ fn stored_revision(revision: &ConfigRevision) -> Result<StoredRevision, String> 
     }
 }
 
-/// The governing revision stored on a promotion or receipt.
 pub(super) fn landed_revision(stored: &StoredRevision) -> Result<ConfigRevision, String> {
     ConfigRevision::from_storage(
         Some(&stored.source),
@@ -327,13 +270,6 @@ pub(super) fn landed_revision(stored: &StoredRevision) -> Result<ConfigRevision,
     .ok_or_else(|| "a stored promotion has no governing revision".into())
 }
 
-/// Whether a main-cadence attempt of a lane skips its run because the merge
-/// queue's filtered batch run already checked the landing it attests. Only an
-/// observed merge defers, and only on a receipt recorded under the governing
-/// revision the attempt runs under. Every other trigger (the heartbeat, a
-/// launch, a configuration change, the backstop) runs as if there were no
-/// receipt, as does a merge that absorbed the backstop, and a merge without
-/// one (a direct or external push) runs at once.
 pub(super) fn merge_deferred_by_receipt(
     reason: Reason,
     receipt: Option<&LedgerEntry>,
@@ -363,21 +299,6 @@ fn disposition(
     }
 }
 
-/// Records that the merge queue's batch observation `observation_id` answers
-/// for its lane at `receipt.landed_oid`: as main's verdict when it is a strict
-/// green of the whole lane, or as a scheduling receipt when it is a green
-/// filtered run. Nothing the caller supplies is trusted beyond the ids: the
-/// observation, the landed commit's tree and ancestry, and the lane contract
-/// are all reloaded here. Calling it again for the same pair returns the same
-/// disposition with `already_present` set and writes nothing.
-///
-/// The row is committed before this returns. Call it before the base advance
-/// arms the main cadence's merge pass for `landed_oid` (`follow_base_advance`),
-/// so that pass finds the lane covered or deferred instead of starting a
-/// duplicate run.
-///
-/// [`PromotionError::Unavailable`] is a failed read, to be retried; every
-/// other error is a refusal ([`PromotionError::is_rejection`]).
 pub(crate) async fn promote_landed_batch_observation(
     orch: &Orchestrator,
     project_id: &str,
@@ -461,26 +382,15 @@ pub(crate) async fn promote_landed_batch_observation(
     Ok(disposition(ledger, observation_id, already_present))
 }
 
-/// The contract main seals for lane `check` on `platform` at `commit`: what a
-/// row of the lane must carry to stand as main's verdict there.
 #[derive(Debug, Clone)]
 pub(crate) struct MainLaneSeal {
     pub(crate) verdict: LaneVerdict,
-    /// The verdict platforms the lane's environment seal covers.
     pub(crate) platforms: Vec<String>,
-    /// The lane contract's input key: the command and inputs it plans.
     pub(crate) input_hash: String,
-    /// The environment a verdict of the lane is reused under.
     pub(crate) verdict_environment_hash: String,
     pub(crate) governing_revision: ConfigRevision,
 }
 
-/// Resolve [`MainLaneSeal`] for `check` on `platform` at `commit`, as main's
-/// own pass would at that commit: the governing configuration revision, the
-/// check declared there, and the lane contract's input key and verdict
-/// environment. A check or platform the commit does not declare is a
-/// [`PromotionError::ContractSealMismatch`]; a read that failed is
-/// [`PromotionError::Unavailable`].
 pub(crate) async fn main_lane_seal_at(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -648,10 +558,6 @@ async fn load_source(
     })
 }
 
-/// The landed commit's tree, once it is shown to be a landing main holds:
-/// on the default branch's first-parent chain, with `base_oid` among its
-/// ancestors. A default branch that has not yet reached the landed commit is
-/// a state to wait out, not a refusal.
 async fn landed_tree(
     jj: &cairn_core_base::jj::JjEnv,
     repository: &Path,

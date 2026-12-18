@@ -1,24 +1,3 @@
-//! How a check request's outcome reaches whoever is waiting for it.
-//!
-//! An agent that files a request has two ways to learn its outcome, and needs
-//! no call for the second: stay in its turn with a `waitFor` on the request, or
-//! end the turn and be woken with the outcome. Filing arms the requester a
-//! one-shot settle wake on the request's address (the same row a `not_placed`
-//! checks wait hands its waiter, see `orchestrator/wakes/checks.rs`), and the
-//! settlement routes one notice to every subscriber of that address.
-//!
-//! A requester parked in a `waitFor` on the request at the moment it settles is
-//! answered by the wait, so its settle wake is withdrawn then rather than when
-//! the wait armed: a wait abandoned before the settlement leaves the wake in
-//! place, and the outcome still arrives. Anyone else follows a request with
-//! `{subscribe:{kind:"checks", ref:<request URI>}}` on `cairn:~/wakes`, which
-//! fires at once for a request already settled.
-//!
-//! Every notice is keyed by the request's address, so a recipient holds one
-//! delivery receipt for it however many times the settlement is routed: a
-//! replayed settle, the subscribe-time fire, or the boot pass that re-routes a
-//! settlement whose routing a restart cut off.
-
 use std::sync::Arc;
 
 use super::{
@@ -28,16 +7,10 @@ use super::{
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The cadence of a request an agent or the operator filed through
-/// `cairn:~/checks` or `cairn check run`, as opposed to one a cadence filed.
 pub(crate) const REQUESTED_CADENCE: &str = "requested";
 
-/// How many failing tests a notice names before pointing at the observation.
 const FAILING_SHOWN: usize = 10;
 
-/// Arm the requester of a request it filed itself a wake for the request's
-/// settlement. A cadence's own requests (write, handoff, carried) report
-/// through their cadence, and an operator's has no job to wake.
 pub(super) async fn arm_requester_wake(
     orch: &Orchestrator,
     cadence: Option<&str>,
@@ -52,9 +25,6 @@ pub(super) async fn arm_requester_wake(
     }
 }
 
-/// Whether the request's requester is parked in a `waitFor` that includes it:
-/// then the wait's result is the requester's delivery. An unreadable answer
-/// is `false`, preferring a second notice to none.
 pub(super) async fn requester_parked(orch: &Orchestrator, row: &CheckRequestRow) -> bool {
     let Some(job_id) = row.requester_job_id.as_deref() else {
         return false;
@@ -85,7 +55,6 @@ pub(super) async fn requester_parked(orch: &Orchestrator, row: &CheckRequestRow)
     }
 }
 
-/// Whether a stored wait condition is a checks wait that includes `request_id`.
 fn waits_on(condition_json: &str, request_id: &str) -> bool {
     let Ok(condition) = serde_json::from_str::<serde_json::Value>(condition_json) else {
         return false;
@@ -96,9 +65,6 @@ fn waits_on(condition_json: &str, request_id: &str) -> bool {
             .is_some_and(|ids| ids.iter().any(|id| id == request_id))
 }
 
-/// Tell every subscriber of a settled request how it ended. When its requester
-/// is parked on it, the requester's settle wake is withdrawn first: the wait
-/// is its delivery.
 pub(super) async fn announce(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -127,7 +93,6 @@ pub(super) async fn announce(
     if let (true, Some(job_id)) = (requester_parked, row.requester_job_id.as_deref()) {
         crate::orchestrator::wakes::take_settle_wake_back(orch, job_id, &uri).await;
     }
-    // A settled request has nothing more to say while open.
     crate::orchestrator::wakes::retire_check_request_notices(orch, &uri).await;
     if !crate::orchestrator::wakes::check_request_watched(orch, &uri).await {
         return;
@@ -136,10 +101,6 @@ pub(super) async fn announce(
     crate::orchestrator::wakes::route_check_request_settled(orch, &uri, notice).await;
 }
 
-/// Take back the settle wake filing armed for a requester that is ending: its
-/// issue resolved, or the node was stopped. Routing drops a notice to such a
-/// recipient without consuming its one-shot row, so without this the row
-/// would outlive the job, and the boot pass would re-route it at every start.
 pub(super) async fn retire_requester_wake(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -168,9 +129,6 @@ pub(super) async fn retire_requester_wake(
     }
 }
 
-/// Give back the settle wake [`retire_requester_wake`] took when the cancel it
-/// made way for did not happen: the request is still open, and its requester
-/// is still owed its outcome.
 pub(super) async fn restore_requester_wake(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -200,9 +158,6 @@ pub(super) async fn restore_requester_wake(
     }
 }
 
-/// The one-word outcome a notice leads with. Only a recorded run of the check
-/// is `passed`, `failed` or `unverified`; everything else says it has no
-/// verdict.
 fn outcome(answer: &CheckRequestAnswer) -> &'static str {
     use CheckRequestAnswer as A;
     match answer {
@@ -222,8 +177,6 @@ fn outcome(answer: &CheckRequestAnswer) -> &'static str {
     }
 }
 
-/// The outcome and its words; an unverified answer's words already lead with
-/// the outcome.
 fn summary(answer: &CheckRequestAnswer) -> String {
     match outcome(answer) {
         "unverified" => verdict_words(answer),
@@ -231,11 +184,6 @@ fn summary(answer: &CheckRequestAnswer) -> String {
     }
 }
 
-/// The notice a settled request's subscribers receive: suite, revision and
-/// commit, the outcome in the words its read uses, test counts and failing
-/// tests when a test runner recorded them, the machine, and where to read the
-/// rest. A request no machine ever took names its refusals the way a
-/// `not_placed` wait's answer does, from the request's own record.
 pub(crate) async fn settled_notice(
     db: &LocalDb,
     uri: &str,
@@ -302,8 +250,6 @@ pub(crate) async fn settled_notice(
         .or_else(|| row.executor.clone());
     match machine {
         Some(machine) => out.push_str(&format!("\nRan on {machine}.")),
-        // Why no machine took a cancelled request is no longer anything its
-        // reader can act on; the count says it was waiting.
         None if row.held_count > 0 && cancelled => out.push_str(&format!(
             "\nNo machine had taken it: {} refusals.",
             row.held_count
@@ -329,8 +275,6 @@ pub(crate) async fn settled_notice(
     out
 }
 
-/// The carry a request's capture made, when it moved a branch: the judged
-/// commit is not the head the requester named, and the branch now stands there.
 async fn carried_clause(db: &LocalDb, row: &CheckRequestRow) -> Option<String> {
     let capture =
         super::super::manual::recorded_request_capture(db, &row.project_id, &row.id).await?;
@@ -352,8 +296,6 @@ async fn carried_clause(db: &LocalDb, row: &CheckRequestRow) -> Option<String> {
     ))
 }
 
-/// The per-test result a recorded observation holds, when a test runner
-/// produced it: a lint or typecheck parse carries no test counts.
 async fn recorded_tests(
     db: &LocalDb,
     project_id: &str,
@@ -375,9 +317,6 @@ async fn recorded_tests(
     parsed.is_test_runner().then_some(parsed)
 }
 
-/// Where one request no machine has taken stands, in the words of its own
-/// record: what a `not_placed` wait answers with for it, and what the notice
-/// to a filer that ended its turn says.
 pub(crate) struct Unplaced {
     uri: String,
     suite: String,
@@ -428,8 +367,6 @@ impl Unplaced {
         entry
     }
 
-    /// One sentence: the request, how long it has queued, how often it was
-    /// refused and why.
     pub(crate) fn sentence(&self) -> String {
         let pinned = self
             .pinned_to
@@ -447,17 +384,13 @@ impl Unplaced {
     }
 }
 
-/// A check request an address names, with the database its row lives in.
 pub struct AddressedRequest {
-    /// Its canonical address.
     pub uri: String,
     pub project_id: String,
     pub db: Arc<LocalDb>,
     pub row: CheckRequestRow,
 }
 
-/// The check request `uri` names: `None` when `uri` is not a check request's
-/// address, an error naming it when no such request exists.
 pub async fn request_at(
     orch: &Orchestrator,
     uri: &str,
@@ -481,17 +414,12 @@ pub async fn request_at(
     }))
 }
 
-/// What a subscription to one request's settlement did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestWatch {
-    /// Armed; the settlement will fire it.
     Armed,
-    /// The request had already settled; its notice is on its way.
     AlreadySettled,
 }
 
-/// Subscribe `job_id` to `request` reaching a terminal state: one-shot, and
-/// fired at once when it already has.
 pub async fn watch_request(
     orch: &Orchestrator,
     job_id: &str,
@@ -500,8 +428,8 @@ pub async fn watch_request(
 ) -> Result<RequestWatch, String> {
     crate::orchestrator::wakes::subscribe_settle_wake(orch, job_id, &request.uri, created_by)
         .await?;
-    // Read AFTER the row lands, so a settlement between the caller's read and
-    // the subscription is still caught: its routing found no subscriber.
+    // WHY: Read after subscribing so a settlement that raced the subscription cannot go
+    // undelivered.
     let row = load_request(&request.db, &request.project_id, &request.row.id)
         .await?
         .unwrap_or_else(|| request.row.clone());
@@ -513,9 +441,6 @@ pub async fn watch_request(
     Ok(RequestWatch::AlreadySettled)
 }
 
-/// Route each settlement a restart cut off before its routing: a settled
-/// request whose address still holds an armed one-shot settle wake. Receipts
-/// keep a settlement that was routed before from being told twice.
 pub(super) async fn announce_cut_off_settlements(orch: &Orchestrator) {
     let addresses = match orch
         .db
@@ -560,9 +485,6 @@ pub(super) async fn announce_cut_off_settlements(orch: &Orchestrator) {
 mod tests {
     use super::waits_on;
 
-    /// A requested lint run's answer is judged as its observation is: the
-    /// settle notice says what the run declared until its base's set lands,
-    /// then the verdict that set gives, without a rerun.
     #[tokio::test]
     async fn a_requested_lint_answer_settles_as_its_observation_is_judged() {
         use crate::execution::lint_baseline::fixture;
@@ -626,8 +548,6 @@ mod tests {
         );
     }
 
-    /// A green whose run declared it unverified settles as `unverified —
-    /// <reason>`, never `passed` (tenet 1529; cairn/9072's lint request).
     #[test]
     fn a_disowned_green_settles_as_unverified_in_its_own_words() {
         const REASON: &str = "no baseline for main tree e67e1b2a197b (no recorded result carries a finding set for its inputs)";

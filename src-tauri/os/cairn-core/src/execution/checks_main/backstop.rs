@@ -1,35 +1,13 @@
-//! The main cadence's independent backstop (docs/checks.md, "Promotion to
-//! main's ledger").
-//!
-//! Every [`BACKSTOP_INTERVAL`] every project's lanes are armed with
-//! [`Trigger::ScheduledBackstop`], which owes independent coverage: a lane is
-//! answered only by a complete whole-suite run armed on main itself, so a tip
-//! that only merge-queue promotions or filtered receipts vouched for is run
-//! again, while a quiet tip a main run already covers is not.
-//!
-//! The deadline is wall-clock time persisted in this runner's own store
-//! (`main_cadence_backstop`), so a restart neither restarts the interval nor
-//! sweeps on every boot: a future deadline is waited out, and an overdue one
-//! sweeps once, however many intervals the runner was down for. It advances
-//! only after every project was enumerated and handed to its arm; whether the
-//! lanes then find capacity or finish is the cadence's to report, not the
-//! clock's to wait for.
-
 use super::*;
 
-/// How often the backstop arms every project.
 pub(crate) const BACKSTOP_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
-/// How long a failed read, sweep or write waits before it is tried again.
 const RETRY: Duration = Duration::from_secs(60);
-/// The longest one wait sleeps before reading the wall clock again, so a host
-/// that slept through its deadline sweeps soon after it wakes.
 const MAX_WAIT: Duration = Duration::from_secs(5 * 60);
 
 fn interval_ms() -> i64 {
     BACKSTOP_INTERVAL.as_millis() as i64
 }
 
-/// The stored deadline, storing `initial` first when there is none.
 async fn deadline(db: &LocalDb, initial: i64) -> Result<i64, String> {
     let read = || async {
         db.query_opt(
@@ -69,26 +47,13 @@ async fn set_deadline(db: &LocalDb, due: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// What one look at the deadline did.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
-    /// Not due: look again after this long.
     Wait(Duration),
-    /// Due: `sweep` armed every project, and the next deadline is stored.
     Swept,
-    /// Due: `sweep` armed every project, but storing the next deadline,
-    /// `next`, failed. The caller retries that write, never the sweep.
     Unrecorded { next: i64, error: String },
 }
 
-/// Look at the deadline at `now_ms`, and sweep through `sweep` once when it is
-/// due. A failed read or sweep is an error that leaves the deadline where it
-/// was, so the next look sweeps again. Once a sweep succeeded the next
-/// deadline is one interval after `now_ms`; a failure to store it is
-/// [`Step::Unrecorded`], for [`schedule`] to retry without sweeping again.
-///
-/// A deadline more than an interval ahead (the wall clock went back) is
-/// pulled in to one interval from now.
 pub(super) async fn step<F, Fut>(db: &LocalDb, now_ms: i64, sweep: F) -> Result<Step, String>
 where
     F: FnOnce() -> Fut,
@@ -110,13 +75,6 @@ where
     })
 }
 
-/// The backstop's loop: look at the deadline by `clock`, sweep through
-/// `sweep` when it is due, and wait. A failed look or sweep is retried after
-/// `retry`; a sweep whose next deadline could not be stored has that same
-/// deadline written through `record` after `retry` until it sticks, never
-/// another sweep. Every await races `stopped`, so the loop returns as soon as
-/// it resolves, even with a write in flight: a sweep stopped before its
-/// deadline was stored is replayed once by the next start.
 pub(super) async fn schedule<C, S, Fut, R, Written>(
     db: &LocalDb,
     clock: C,
@@ -173,9 +131,6 @@ pub(super) async fn schedule<C, S, Fut, R, Written>(
     }
 }
 
-/// Store the first deadline if there is none, then start the backstop's loop,
-/// unless one is already live. Returns once the loop is registered, or when
-/// the runner stops first.
 pub(crate) async fn start(orch: &Orchestrator) {
     let db = &orch.db.local;
     loop {
@@ -220,10 +175,6 @@ async fn run(orch: Orchestrator) {
     .await;
 }
 
-/// Whether the backstop is scheduling: its deadline is stored and its loop is
-/// live on a runner that is not stopping. What
-/// `MergeQueuePromotion::backstop_wired` reports through
-/// [`Orchestrator::main_cadence_backstop_wired`].
 pub(crate) fn wired(orch: &Orchestrator) -> bool {
     orch.fleet.runner_stopping_since().is_none()
         && orch

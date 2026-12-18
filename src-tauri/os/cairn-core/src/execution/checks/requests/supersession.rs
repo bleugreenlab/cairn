@@ -1,5 +1,3 @@
-//! Own-head replacement is a filing decision, but the fleet decides whether
-//! each exact consumer is still unclaimed.
 use super::*;
 
 pub(super) fn eligible(spec: &CheckRequestSpec) -> bool {
@@ -22,7 +20,6 @@ pub(super) async fn record_candidates(
     open_key: &str,
     filing_sha: Option<&str>,
 ) -> cairn_core_base::storage::DbResult<()> {
-    // An exact own-head join reconstructs the same immutable filing key.
     conn.execute(
         "UPDATE check_requests SET filing_sha=?2 WHERE open_key=?1 AND filing_sha IS NULL
             AND requester_job_id=subject_job_id AND revision_spec IS NULL
@@ -184,8 +181,8 @@ async fn reconcile_inner(
             .await;
         match won {
             Ok(true) => {
-                // The exact consumer was detached; never route this through
-                // withdraw_lane's running-attempt fallback.
+                // WHY: The exact queued consumer is already detached; the fallback can withdraw a
+                // running attempt.
                 if !driving(&row.id) {
                     if let Ok(Some(current)) = load_request_by_id(db, &row.id).await {
                         if current.is_open() {

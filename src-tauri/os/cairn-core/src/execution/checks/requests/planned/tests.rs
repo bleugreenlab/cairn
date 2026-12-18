@@ -106,8 +106,6 @@ async fn accepted(orch: &Orchestrator, key: &str, phase: WriteLanePhase) -> Stri
     accepted_with(orch, key, phase, request()).await
 }
 
-/// The executor's base-content bundle a wave that plans the executor-protocol
-/// suite ships every suite's request: 1.7-2.8 MB on the 11-27 database.
 fn base_content() -> (String, String) {
     (
         "CAIRN_CHECK_BASE_CONTENT_CONTENT".into(),
@@ -137,7 +135,6 @@ async fn context_bytes(orch: &Orchestrator, id: &str) -> i64 {
         .unwrap()
 }
 
-/// A stored settled write request, whatever its launch transport was.
 const SETTLED_ROW_BYTES: i64 = 4 * 1024;
 
 async fn accepted_with(
@@ -149,8 +146,6 @@ async fn accepted_with(
     file_fixture(orch, key, phase, request, false).await
 }
 
-/// A request as a runner before cairn/8783 filed it: its launch transport
-/// inline in `context_json`, with no reference and no owner edge.
 async fn accepted_inline(
     orch: &Orchestrator,
     key: &str,
@@ -281,8 +276,6 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
         .unwrap()
         .unwrap();
     assert!(!serialized.contains("credential-must-not-persist"));
-    // The transport is durable by reference: the row names it, and the stored
-    // payload carries the changed-file entry.
     let digest = context(&orch.db.local, &id)
         .await
         .unwrap()
@@ -300,7 +293,6 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
     checkpoint(&orch.db.local, &id, "returned", &returned())
         .await
         .unwrap();
-    // Crash after durable result, before publication. No fleet exists to rerun it.
     drive_inner(&orch, orch.db.local.clone(), &id, None)
         .await
         .unwrap();
@@ -356,8 +348,6 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
         .await
         .unwrap_err()
         .contains("only the original fixer"));
-    // Crash after fold checkpoint, before successor: replay still returns the
-    // same physical mutation, and the caller consumes the existing fold.
     drive_inner(&orch, orch.db.local.clone(), &id, None)
         .await
         .unwrap();
@@ -388,7 +378,6 @@ async fn a_recorded_checkpoint_finishes_settlement_without_executing_or_recordin
     checkpoint(&orch.db.local, &id, "recorded", &true)
         .await
         .unwrap();
-    // Crash after checkpoint, before row settlement.
     drive_inner(&orch, orch.db.local.clone(), &id, None)
         .await
         .unwrap();
@@ -416,10 +405,6 @@ async fn a_recorded_checkpoint_finishes_settlement_without_executing_or_recordin
     );
 }
 
-/// A verifier's filer reads its context and settlement as one snapshot. The
-/// driver checkpoints `recorded` and then settles the row; a filer whose two
-/// separate reads straddled that pair saw a settled row with no recording,
-/// answered with an error, and its wave recorded a second observation.
 #[tokio::test]
 async fn a_verifier_recorded_and_settled_answers_its_result_not_its_settlement() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -453,12 +438,6 @@ async fn a_verifier_recorded_and_settled_answers_its_result_not_its_settlement()
     assert!(matches!(lost.answer(), Some(Err(e)) if e == "lane died"));
 }
 
-/// While a request is open its launch transport is what a restart relaunches
-/// it with. The write that settles it drops the transport, and the delivery
-/// of its job's last wave drops what only a wave replay reads.
-///
-/// Seeded in the inline form a runner before cairn/8783 wrote, which an
-/// upgraded runner still relaunches and compacts from its own bytes.
 #[tokio::test]
 async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -502,14 +481,12 @@ async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
     assert_eq!(row.state, "recorded");
     let settled = context_bytes(&orch, &id).await;
     assert!(settled < SETTLED_ROW_BYTES, "{settled} bytes");
-    // What a wave replay of the settled phase reads is still there.
     let c = context(&orch.db.local, &id).await.unwrap().unwrap();
     assert!(c.recorded && c.write_lane.transport.is_empty());
     let replay = c.returned.unwrap().outcome(&orch, &id, &c.write_lane);
     assert_eq!(replay.delta.unwrap().delta_commit, "rewrite");
     assert_eq!(replay.request.unwrap().request_id, "physical");
 
-    // The job's last wave is delivered: nothing replays the phase again.
     let retired = orch
         .db
         .local
@@ -527,15 +504,11 @@ async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
         Some(("physical".into(), "attempt".into())),
         "consumer delivery still names the physical lane"
     );
-    // A second settled-row visit (boot delivery, a late finalize) still reads it.
     drive_inner(&orch, orch.db.local.clone(), &id, None)
         .await
         .unwrap();
 }
 
-/// Rows that settled before settling compacted them are stripped by the boot
-/// sweep; an open request keeps its transport, and a settled one whose job
-/// still has a pending wave keeps what that wave's replay reads.
 #[tokio::test]
 async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -554,7 +527,6 @@ async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
         checkpoint(db, &id, "returned", &returned()).await.unwrap();
         ids.push(id);
     }
-    // Settled by a build that kept the transport: raw state writes.
     db.execute(
         "UPDATE check_requests SET state='recorded',subject_job_id='x' WHERE id=?1",
         (ids[0].clone(),),
@@ -592,9 +564,6 @@ async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
     );
 }
 
-/// A row that reads granted with no grant of its own has nothing left to
-/// learn: its driver settles it lost in one pass, naming that, and places no
-/// replacement for a lane that may have returned a delta.
 #[tokio::test]
 async fn granted_write_without_grant_evidence_settles_lost_and_is_not_replaced() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -634,10 +603,6 @@ async fn granted_write_without_grant_evidence_settles_lost_and_is_not_replaced()
     );
 }
 
-/// A row bound to a lane that does not run its suite (a sibling's) holds no
-/// grant of its own. It settles lost naming the lane it was bound to, rather
-/// than answering with that lane's fate or retrying a lookup that cannot
-/// find its suite.
 #[tokio::test]
 async fn a_write_row_bound_to_another_suites_lane_settles_lost() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -678,10 +643,6 @@ async fn a_write_row_bound_to_another_suites_lane_settles_lost() {
     );
 }
 
-/// A write wave's lanes share one status board. A lane still queued must
-/// record its own phase and its own fleet request on its row, never the
-/// `running` phase, machine or request of a sibling lane that a machine has
-/// claimed: that is how a row came to read granted with no grant of its own.
 #[tokio::test]
 async fn a_queued_lane_records_its_own_progress_not_a_running_siblings() {
     use crate::execution::checks::{CheckPhaseStatus, CheckStatusBoard};
@@ -818,7 +779,6 @@ async fn write_request_settles_lost_only_from_its_granted_death_evidence() {
         .is_none());
 }
 
-/// The physical lane `returned()` names, led by another request's consumer.
 fn lane() -> cairn_core_base::storage::check_lane_adoptions::Claim {
     cairn_core_base::storage::check_lane_adoptions::Claim {
         executor_protocol_version: None,
@@ -862,8 +822,6 @@ fn lane_consumer(
     }
 }
 
-/// A verifier whose result recorded as observation `source` on `lane()`,
-/// with only its consumer delivery left to do.
 async fn recorded_verifier(orch: &Orchestrator, key: &str) -> String {
     let id = accepted(orch, key, WriteLanePhase::Verifier).await;
     let db = &orch.db.local;
@@ -888,9 +846,6 @@ async fn drive_to_completion(orch: &Orchestrator, id: &str) {
     .expect("the driver finishes instead of retrying the delivery");
 }
 
-/// A consumer whose lane was lost after its observation recorded holds the
-/// terminal `recorded_undelivered`. Its request settles in one pass and its
-/// driver stops; nothing redelivers to it, and the disposition stands.
 #[tokio::test]
 async fn a_request_whose_lane_consumer_is_already_terminal_is_driven_once() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -921,9 +876,6 @@ async fn a_request_whose_lane_consumer_is_already_terminal_is_driven_once() {
     assert_eq!(row.observation_id.as_deref(), Some("source"));
 }
 
-/// A delivery the fleet refuses can never succeed. The request keeps the
-/// refusal as its delivery outcome, its driver finishes, and a later pass
-/// reads that outcome instead of delivering again.
 #[tokio::test]
 async fn a_refused_delivery_ends_the_request_instead_of_retrying_it() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -949,7 +901,6 @@ async fn a_refused_delivery_ends_the_request_instead_of_retrying_it() {
     assert_eq!(drive_passes_for_test(&id), 2);
 }
 
-/// `lane()` while its machine still holds the result: no consumer has taken it.
 fn running_lane() -> cairn_core_base::storage::check_lane_adoptions::Claim {
     cairn_core_base::storage::check_lane_adoptions::Claim {
         state: "running".into(),
@@ -979,10 +930,6 @@ async fn consumer_of(
         .unwrap()
 }
 
-/// A substrate failure (an interrupted object fetch) records under the request
-/// alone, never reaching the lane's recorder with its identity. The request's
-/// own consumer still takes that observation, so the lane settles and its
-/// machine is acknowledged instead of holding the attempt granted.
 #[tokio::test]
 async fn a_result_recorded_without_its_lane_identity_still_reaches_its_consumer() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -1008,8 +955,6 @@ async fn a_result_recorded_without_its_lane_identity_still_reaches_its_consumer(
     assert_eq!(c.delivery_refused, None);
 }
 
-/// A refused delivery withdraws the request's consumer, so the lane is left
-/// with no adopter and settles rather than holding its machine's result.
 #[tokio::test]
 async fn a_refused_delivery_withdraws_its_lane_consumer() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -1040,10 +985,6 @@ async fn a_refused_delivery_withdraws_its_lane_consumer() {
     assert_eq!(claim_state(&orch).await, "recorded");
 }
 
-/// A withdrawal commits its consumer's terminal state before it settles the
-/// physical claim. When that settlement fails, the driver retries the whole
-/// withdrawal rather than reading the terminal consumer as done, so the claim
-/// still settles and its machine can be acknowledged.
 #[tokio::test]
 async fn a_refused_requests_withdrawal_is_retried_until_its_lane_settles() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -1092,8 +1033,6 @@ async fn a_refused_requests_withdrawal_is_retried_until_its_lane_settles() {
     assert_eq!(claim_state(&orch).await, "recorded");
 }
 
-/// A row already carrying a refusal whose consumer is still `running` (a
-/// refusal kept before refusals withdrew) releases its lane on the next pass.
 #[tokio::test]
 async fn an_already_refused_request_withdraws_its_running_consumer() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -1124,9 +1063,6 @@ async fn an_already_refused_request_withdraws_its_running_consumer() {
     assert!(consumer.evidence.unwrap().contains("delivery was refused"));
 }
 
-/// An error a later pass may outlive (here, a context the store cannot read
-/// yet) is retried, its reason stored once, and the driver finishes on the
-/// pass that succeeds.
 #[tokio::test]
 async fn a_transient_error_is_retried_until_a_pass_succeeds() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -1166,7 +1102,6 @@ async fn a_transient_error_is_retried_until_a_pass_succeeds() {
         .waiting_to_learn
         .unwrap();
     assert!(waiting.contains("invalid durable write lane"), "{waiting}");
-    // The store reads again, and the request was cancelled meanwhile.
     orch.db
         .local
         .execute(
@@ -1207,8 +1142,6 @@ fn coalesced_return_checkpoint_retains_the_physical_publication_not_subscriber_i
     assert_eq!(recovered.identity, captured.identity);
 }
 
-/// What a stored write request may weigh at any step of its life, whatever
-/// its launch transport: the fixture's metadata is a few hundred bytes.
 const IN_FLIGHT_ROW_BYTES: i64 = 8 * 1024;
 
 async fn count(orch: &Orchestrator, table: &str) -> i64 {
@@ -1221,7 +1154,6 @@ async fn count(orch: &Orchestrator, table: &str) -> i64 {
         .unwrap()
 }
 
-/// Every stored context is under the bound, and none carries the bundle.
 async fn assert_rows_small(orch: &Orchestrator, ids: &[String], step: &str) {
     for id in ids {
         let bytes = context_bytes(orch, id).await;
@@ -1243,10 +1175,6 @@ async fn assert_rows_small(orch: &Orchestrator, ids: &[String], step: &str) {
     assert_eq!(inline, 0, "{step}: a request row carries the bundle inline");
 }
 
-/// The suites of one wave that plans executor-protocol each carry the
-/// executor's bundle in their transport. Every request row stays a few
-/// kilobytes through filing, each checkpoint and settlement; the bundle is
-/// stored once for all of them, and goes with the last one to settle.
 #[tokio::test]
 async fn a_waves_requests_store_its_bundle_once_and_stay_small_in_flight() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -1309,10 +1237,6 @@ fn exact_transport() -> Vec<(String, String)> {
     ]
 }
 
-/// A runner that restarts holds nothing in memory: it relaunches an open
-/// request from its row, with exactly the pairs, in order, the request was
-/// filed with; a refiling with other bytes joins and changes nothing; and a
-/// request whose stored bytes are gone is lost, never launched without them.
 #[tokio::test]
 async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -1382,9 +1306,6 @@ async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
     );
 }
 
-/// A refiling whose own planning recomputed different bytes joins the filed
-/// row, and the live request it launches carries the filed transport, not
-/// its recomputation; credentials in the slot environment are kept.
 #[tokio::test]
 async fn a_refiling_launches_the_filed_transport_not_its_recomputation() {
     let (_root, orch) = super::super::tests::row_fixture().await;
@@ -1486,7 +1407,6 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
 async fn write_check_submission_futures_stay_small() {
     use crate::execution::checks::write_check_stack_headroom::assert_state;
 
-    // Concrete Linux debug state: 13,952 filing, 23,200 driver, 12,856 submit.
     const FILE_STATE: usize = 14 * 1024;
     const DRIVE_STATE: usize = 23 * 1024;
     const SUBMIT_STATE: usize = 13 * 1024;

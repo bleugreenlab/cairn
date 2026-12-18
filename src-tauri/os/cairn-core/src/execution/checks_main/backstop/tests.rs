@@ -2,14 +2,12 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HOUR: i64 = 60 * 60 * 1000;
-/// A wall-clock instant the tests start from.
 const T0: i64 = 1_800_000_000_000;
 
 fn ms(millis: i64) -> Duration {
     Duration::from_millis(millis as u64)
 }
 
-/// The runner store at `root`, as a boot opens it.
 async fn boot(root: &std::path::Path) -> LocalDb {
     LocalDb::open_migrated_for_test(root.join("orch.db"))
         .await
@@ -26,9 +24,6 @@ async fn stored(db: &LocalDb) -> Option<i64> {
     .unwrap()
 }
 
-/// The first boot stores a deadline one interval out; later boots wait only
-/// the remainder and never sweep early; the exact deadline sweeps; and a
-/// downtime of many intervals sweeps once and schedules from the sweep.
 #[tokio::test]
 async fn the_deadline_survives_restarts_and_an_overdue_one_sweeps_once() {
     let root = tempfile::tempdir().unwrap();
@@ -70,7 +65,6 @@ async fn the_deadline_survives_restarts_and_an_overdue_one_sweeps_once() {
         );
     }
     assert_eq!(sweeps.load(Ordering::SeqCst), 1);
-    // Down for thirteen intervals: one sweep, then a whole interval's wait.
     let db = boot(root.path()).await;
     let woke = T0 + 30 * HOUR;
     assert_eq!(step(&db, woke, sweep).await.unwrap(), Step::Swept);
@@ -86,8 +80,6 @@ async fn the_deadline_survives_restarts_and_an_overdue_one_sweeps_once() {
     );
 }
 
-/// A sweep that could not enumerate every project leaves the deadline where
-/// it was, so the next look sweeps again.
 #[tokio::test]
 async fn a_failed_enumeration_keeps_the_deadline_due() {
     let root = tempfile::tempdir().unwrap();
@@ -107,7 +99,6 @@ async fn a_failed_enumeration_keeps_the_deadline_due() {
     assert_eq!(stored(&db).await, Some(due + 5 + 2 * HOUR));
 }
 
-/// A wall clock that went back never stretches the interval.
 #[tokio::test]
 async fn a_deadline_beyond_one_interval_is_pulled_in() {
     let root = tempfile::tempdir().unwrap();
@@ -156,9 +147,6 @@ async fn until_finished(orch: &Orchestrator) {
     panic!("the backstop loop did not exit");
 }
 
-/// The getter reads the real loop: false before it starts, true once its
-/// deadline is stored and it is live, false once it has exited or the runner
-/// is stopping, and a second start never runs a second loop.
 #[tokio::test]
 async fn the_getter_follows_the_live_loop() {
     let root = tempfile::tempdir().unwrap();
@@ -208,7 +196,6 @@ const TABLE: &str = "CREATE TABLE main_cadence_backstop (
     next_due_unix_ms INTEGER NOT NULL
 )";
 
-/// How often [`schedule`] retries in these tests.
 const QUICK: Duration = Duration::from_millis(10);
 
 async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
@@ -221,15 +208,12 @@ async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
     panic!("{what}");
 }
 
-/// A sweep whose next deadline cannot be stored has the write retried, never
-/// the sweep, and the write lands once the store accepts it.
 #[tokio::test]
 async fn a_failed_advance_retries_the_write_never_the_sweep() {
     let root = tempfile::tempdir().unwrap();
     let db = &boot(root.path()).await;
     step(db, T0, || async { Ok(()) }).await.unwrap();
     let sweeps = &AtomicUsize::new(0);
-    // The sweep takes the table away, so storing the next deadline fails.
     let sweep = move || async move {
         if sweeps.fetch_add(1, Ordering::SeqCst) == 0 {
             db.execute_batch("DROP TABLE main_cadence_backstop")
@@ -274,7 +258,6 @@ async fn a_failed_advance_retries_the_write_never_the_sweep() {
     .expect("the loop returns once stopped");
 }
 
-/// Shutdown ends the loop while it is retrying a deadline write.
 #[tokio::test]
 async fn shutdown_interrupts_the_advance_retry() {
     let root = tempfile::tempdir().unwrap();
@@ -312,10 +295,6 @@ async fn shutdown_interrupts_the_advance_retry() {
     assert_eq!(sweeps.load(Ordering::SeqCst), 1);
 }
 
-/// A runner that boots past its stored deadline reaches the production
-/// handoff: while the project scan fails the deadline stays due and nothing
-/// is armed, and once the scan succeeds every project is armed and the
-/// deadline advances.
 #[tokio::test]
 async fn an_overdue_runner_arms_every_project_through_the_production_scan() {
     let root = tempfile::tempdir().unwrap();
@@ -378,8 +357,6 @@ async fn an_overdue_runner_arms_every_project_through_the_production_scan() {
     .expect("the loop returns once stopped");
 }
 
-/// Shutdown ends the loop while a retried deadline write is still pending,
-/// not only between attempts.
 #[tokio::test]
 async fn shutdown_interrupts_a_pending_advance_write() {
     let root = tempfile::tempdir().unwrap();
@@ -387,8 +364,6 @@ async fn shutdown_interrupts_a_pending_advance_write() {
     step(db, T0, || async { Ok(()) }).await.unwrap();
     let sweeps = &AtomicUsize::new(0);
     let writes = &AtomicUsize::new(0);
-    // The sweep takes the table away, so the step's own write fails and the
-    // retry goes through `record`, whose write never returns.
     let sweep = move || async move {
         sweeps.fetch_add(1, Ordering::SeqCst);
         db.execute_batch("DROP TABLE IF EXISTS main_cadence_backstop")

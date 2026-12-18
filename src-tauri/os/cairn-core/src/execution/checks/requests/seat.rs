@@ -82,11 +82,8 @@ fn target_job<'a>(row: &'a CheckRequestRow, revision: &'a ManualCheckRevision) -
     }
 }
 
-/// Whether `filed` is the full id of the commit `judged` captured, captured
-/// exactly and never prepared. `main` and unmanaged refs are not.
-/// `ExactRevisionKind::Commit` only labels a hex spelling, and a short one
-/// resolves through bookmarks before commit prefixes, so only a full id, which
-/// the store reads as an object directly, names a commit for certain.
+// WHY: Short hex resolves through bookmarks before commit prefixes; only a full object ID proves
+// exact commit naming.
 fn names_exact_commit(filed: &ManualCheckRevision, judged: &ManualCheckRevision) -> bool {
     let (ManualCheckRevision::Captured(filed), ManualCheckRevision::Captured(judged)) =
         (filed, judged)
@@ -103,9 +100,6 @@ fn names_exact_commit(filed: &ManualCheckRevision, judged: &ManualCheckRevision)
     judged.commit_id.eq_ignore_ascii_case(rev)
 }
 
-/// Whether a paced turn filed this request (`check_requests.paced_origin`,
-/// decided at filing and cleared when ordinary demand joins it). A read that
-/// fails answers paced.
 async fn paced_requester(orch: &Orchestrator, row: &CheckRequestRow) -> bool {
     let Ok(db) = super::request_db(orch, &row.project_id).await else {
         return true;
@@ -118,32 +112,16 @@ async fn paced_requester(orch: &Orchestrator, row: &CheckRequestRow) -> bool {
     .map_or(true, |paced| paced.unwrap_or(0) != 0)
 }
 
-/// A requested check's seat, half decided: what the request's row and
-/// revision settle before capture, waiting for the commit capture fixes.
-///
-/// The seat is judged on the commit the request dispatches, never on the
-/// head before a carry: a verdict, hold or wave on that earlier head says
-/// nothing about the carried one (tenet 1530).
 pub(crate) struct SeatJudge {
     row: CheckRequestRow,
     target: JudgeTarget,
 }
 
 enum JudgeTarget {
-    /// Settled before capture: a paced filer, no node head, or an
-    /// unreadable target.
     Decided(SeatReason),
-    /// The node whose head the request judges.
     Job(String),
 }
 
-/// Only a gap on a reviewable, open PR's head earns the ordinary seat, and
-/// only for a request no paced turn filed: that requester's provenance is
-/// the row's own, persisted at filing, so it holds on every re-drive and
-/// whatever head the request targets. Otherwise this classifies the target
-/// head, not the filing actor.
-///
-/// Runs before capture, which consumes `revision`.
 pub(super) async fn judge_for(
     orch: &Orchestrator,
     row: &CheckRequestRow,
@@ -175,11 +153,6 @@ async fn target(
     let Some(subject) = row.subject_job_id.as_deref() else {
         return JudgeTarget::Decided(SeatReason::NotANodeHead);
     };
-    // A re-drive keeps its captured commit even if the branch moved, and that
-    // capture is always of the recorded commit, so the form the request was
-    // filed in is read back from its spec, only to decide the seat. The
-    // judgment then holds only while that commit is still the target's
-    // logical head.
     let recovered;
     let filed = match (redrive, revision) {
         (true, ManualCheckRevision::Captured(_)) => {
@@ -202,9 +175,6 @@ async fn target(
         }
         _ => revision,
     };
-    // A commit filed on a node's own checks judges that node's head while it
-    // is that head; `decide` refuses any other commit as not a node head. A
-    // node without a branch (a thread) has no head to name.
     if names_exact_commit(filed, revision)
         && super::owns_managed_branch(orch, subject).await == Ok(true)
     {
@@ -214,9 +184,6 @@ async fn target(
 }
 
 impl SeatJudge {
-    /// The seat of the request judging `judged_commit`, the commit its one
-    /// capture fixed. A commit that is no longer the node's logical head
-    /// (a replay, or a head its owner moved after capture) is not one.
     pub(crate) async fn decide(&self, orch: &Orchestrator, judged_commit: &str) -> RequestedSeat {
         let reason = match &self.target {
             JudgeTarget::Decided(reason) => *reason,
@@ -305,8 +272,6 @@ async fn reason_at_head(
 
 pub(super) fn lane_reason(mut status: NodeCheckStatus, own_request: Option<&str>) -> SeatReason {
     use SeatReason::*;
-    // Suppress a request id only if the wave and this row share that fleet
-    // id. Independent review or write board progress still counts.
     if own_request.is_some() && status.request_id.as_deref() == own_request {
         status.request_id = None;
     }

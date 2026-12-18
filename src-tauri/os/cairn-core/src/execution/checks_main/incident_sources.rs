@@ -1,4 +1,3 @@
-//! Replay prospective filing sources on the main cadence's existing repair edges.
 use super::*;
 use crate::execution::main_incidents_store::{self as store, IncidentSource, SourceDraft};
 use cairn_core_base::storage::DbResult;
@@ -56,8 +55,6 @@ pub(super) async fn capture(
     Ok(Some(event))
 }
 
-/// Prepare every source that is due: never prepared, failed before, or held
-/// for corroboration past the end of its wait.
 pub(super) async fn retry(orch: &Orchestrator, db: &LocalDb) {
     let sources = match store::pending_sources(db, 20, now_ms() / 1000).await {
         Ok(sources) => sources,
@@ -85,10 +82,6 @@ pub(super) async fn retry(orch: &Orchestrator, db: &LocalDb) {
     }
 }
 
-/// Re-decide the reds a lane's earlier rows hold for corroboration, now that
-/// a new row (`current`, which is not revisited) has landed on it, and say what
-/// that settled for the new row's notice. A source that stays held says
-/// nothing unless it filed an incident; its row's own notice listed it.
 pub(super) async fn revisit_held(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -124,7 +117,6 @@ pub(super) async fn revisit_held(
     out
 }
 
-/// Record a source's preparation failure for retry, and the notice naming it.
 async fn preparation_failed(db: &LocalDb, source: &IncidentSource, error: &str) -> String {
     let mut message = format!(
         "FAIL-TO-FILE: main incident source {} could not be prepared: {error}; retained for retry. Held observation: {}.",
@@ -157,8 +149,6 @@ async fn preparation_failed(db: &LocalDb, source: &IncidentSource, error: &str) 
     message
 }
 
-// Routing a preparation error is not classifying the observation. In particular,
-// a current checkout may supply a recipient, never a replacement lane verdict.
 async fn failure_notify(orch: &Orchestrator, db: &LocalDb, source: &IncidentSource) -> String {
     if let Some(notify) = &source.draft.notify {
         return notify.clone();
@@ -221,14 +211,9 @@ async fn failure_notify(orch: &Orchestrator, db: &LocalDb, source: &IncidentSour
             }
         }
     }
-    // An unclassifiable source is a testing-side preparation failure, not
-    // evidence of an execution-side death or a new immutable code verdict.
     "testing".into()
 }
 
-/// Rebuild a source's report from its immutable observation and file it:
-/// filing's note, and whether the observation still holds reds for
-/// corroboration.
 async fn prepare(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -243,8 +228,6 @@ async fn prepare(
         )
         .await
         .map_err(|e| e.to_string())?;
-    // Workspace replay proves its named snapshot is retained even when routing
-    // metadata was captured. InTree retains metadata-only replay when available.
     let loaded = if let Some(observation) = draft.observation_id.as_deref() {
         match observation_revision(db, observation).await? {
             Some(revision)
@@ -472,7 +455,6 @@ mod tests {
         )
         .build();
         if suppress_notices {
-            // Filing-only fixtures need not wake provider-backed thread sessions.
             orch.main_cadence
                 .lock()
                 .unwrap()
@@ -491,7 +473,6 @@ mod tests {
         observed_on(db, id, commit, tree, "host", excerpt, at).await;
     }
 
-    /// A row of `binary$test` on `host`: red with `excerpt`, or green.
     async fn observed_on(
         db: &LocalDb,
         id: &str,
@@ -830,7 +811,6 @@ mod tests {
             Some(&governing),
         )
         .await;
-        // Later HEAD removes the check entirely: replay must still use old SHA.
         config_store
             .transaction(
                 old.sha(),
@@ -850,7 +830,6 @@ mod tests {
                 .len(),
             1
         );
-        // A crash has lost all in-memory reporting state; main advances before replay.
         std::fs::write(repo.join("advance"), "new tip").unwrap();
         git(&repo, &["add", "advance"]);
         git(
@@ -940,9 +919,6 @@ mod tests {
         assert_eq!(count(&db, "issues").await, 1);
     }
 
-    /// A held timing red is not a failure to file: its source stays
-    /// unacknowledged (so retention keeps the observation) without reading as
-    /// pending or stuck, and the next row on the lane decides it.
     #[tokio::test]
     async fn a_held_timing_red_keeps_its_observation_until_a_second_host_corroborates_it() {
         const TIMEOUT: &str = "TIMEOUT: nextest terminated this test at its slow-timeout bound (src-tauri/.config/nextest.toml)\nran 663s before termination";
@@ -990,7 +966,6 @@ mod tests {
             1,
             "the held observation is the evidence, so retention keeps it"
         );
-        // The heartbeat takes it back once the wait ends.
         assert_eq!(
             store::pending_sources(&db, 20, now + 7 * 3600)
                 .await
@@ -1021,7 +996,6 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        // The second host's own source files onto the same incident.
         retry(&orch, &db).await;
         assert!(store::pending_sources(&db, 20, now_ms() / 1000)
             .await

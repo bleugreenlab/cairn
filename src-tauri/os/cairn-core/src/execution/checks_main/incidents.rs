@@ -1,6 +1,3 @@
-//! Incident ingestion consumes cadence evidence; it never schedules a test or
-//! invents a verdict. Fingerprints name identities, not similar-looking prose.
-
 use super::corroboration::{self, Decision, HoldReason};
 use super::*;
 use crate::execution::main_incidents_store::{self, IncidentDraft};
@@ -17,32 +14,6 @@ fn digest(parts: &[&str]) -> String {
     format!("v1:{:x}", hash.finalize())
 }
 
-/// A test failure's signature is its assertion as the test states it, so every
-/// run of one failure mechanism must produce the same text. Two kinds of text
-/// are not the assertion and leave it:
-///
-/// - Harness lines, wherever they appear: libtest's slow-test notice, the
-///   `thread '<name>' (<os tid>) panicked at <path>:<line>:<col>:` header (the
-///   thread id is per run and the location drifts with unrelated edits; text
-///   after it on the same line stays), the `RUST_BACKTRACE` notes, and
-///   nextest's status and output-section lines.
-/// - Run nonces in what remains, which become placeholders: temporary-directory
-///   paths, UUIDs and hex runs of 12 or more characters (SHAs minted by a test's
-///   own temporary repository), `0x` addresses of 8 or more hex digits,
-///   Unix-time readings, OS thread and process ids (including the id in a
-///   `thread '<name>' (<tid>)` header that is not a panic, such as a stack
-///   overflow's), and loopback ports.
-///
-/// Every other number stays, because expected/actual counts distinguish
-/// mechanisms. Lines are trimmed and blank lines dropped, since which harness
-/// lines surrounded them decides where blanks fall.
-///
-/// Standard equality/inequality assertions put their header and both value lines
-/// on one line, each bounded to 200 characters after normalization. Other
-/// failures retain their normalized diagnostic; per-test readers take one line.
-/// Main's per-test [`super::failure_signature`] is this text's first line, so
-/// incident fingerprints, row diffs and branch attribution against the base
-/// all see one normalization.
 pub(super) fn assertion_signature(excerpt: &str) -> String {
     static HARNESS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -77,8 +48,7 @@ pub(super) fn assertion_signature(excerpt: &str) -> String {
             ),
             (nonce(r"\b0x[0-9a-fA-F]{8,}\b"), "<addr>"),
             (nonce(r"\b[0-9a-fA-F]{12,}\b"), "<id>"),
-            // Seconds, milliseconds, microseconds or nanoseconds since 2001-09-09;
-            // a ten-digit Windows status code (2147500037) is not one.
+            // WHY: A ten-digit Windows status code such as 2147500037 is not a Unix timestamp.
             (nonce(r"\b1\d{9}(?:\d{3}|\d{6}|\d{9})?\b"), "<unix-time>"),
             (
                 nonce(r"\b(pid|tid|PID|TID)([\s:=#]*)\d+\b"),
@@ -109,12 +79,9 @@ pub(super) fn assertion_signature(excerpt: &str) -> String {
         return signature;
     };
     if comparison_assertion(header) {
-        // Keep values on the first line so every per-test consumer sees them.
-        // Normalize before bounding: a long temporary path must not hide a value.
         let mut parts = vec![truncate(header, 200)];
         for label in ["left:", "right:"] {
-            // A multiline Debug value can itself have a field named right.
-            // Assertion labels are less indented than those nested fields.
+            // WHY: Nested Debug fields can be named `right`; the assertion label is less indented.
             if let Some(value) = excerpt
                 .lines()
                 .filter(|line| line.trim_start().starts_with(label))
@@ -132,8 +99,6 @@ pub(super) fn assertion_signature(excerpt: &str) -> String {
     signature
 }
 
-/// The summary is bounded component-by-component in the normalizer for standard
-/// comparisons, and to one diagnostic line for every other failure.
 pub(super) fn failure_summary(excerpt: &str) -> String {
     let signature = assertion_signature(excerpt);
     match signature.lines().next() {
@@ -192,7 +157,6 @@ async fn observation_context(
     ).await?.ok_or_else(|| DbError::Row(format!("incident observation {observation_id} is unavailable")))
 }
 
-/// Match complete identity tokens, not substrings (foo is not foo_bar).
 fn names_identity(text: &str, identity: &str) -> bool {
     fn identity_char(c: char) -> bool {
         c.is_alphanumeric() || matches!(c, '_' | ':' | '$' | '/' | '.' | '-')
@@ -204,8 +168,6 @@ fn names_identity(text: &str, identity: &str) -> bool {
     })
 }
 
-/// Only issue records are consulted. Messages and free-text thread claims are
-/// not an ownership registry. Ambiguous matches remain unavailable.
 fn meaningful_diagnostic(signature: &str) -> bool {
     signature.len() >= 16
         && [
@@ -221,8 +183,6 @@ fn meaningful_diagnostic(signature: &str) -> bool {
         .any(|word| signature.to_lowercase().contains(word))
 }
 
-/// Incident identity uses the stored failure shape, never its changing blocker
-/// prose. Row-less failures have no measured shape and say so explicitly.
 fn infrastructure_signature(shape: Option<&str>, kind: Option<&str>) -> String {
     format!(
         "infra-shape-v1:substrate:{};kind:{}",
@@ -250,8 +210,6 @@ fn lane_signature(diagnostic: &str) -> String {
             }
         }
     }
-    // Lane output is not a test assertion: without a named compiler error it
-    // keeps its text, so the test signature rule never moves a lane fingerprint.
     if named.is_empty() {
         diagnostic.trim().to_string()
     } else {
@@ -275,26 +233,17 @@ async fn existing_issue(
             |r| r.text(0),
         )
         .await?;
-    // The fingerprint's durable link (historical generation covering the
-    // observation, else the latest open one) is canonical: the store attaches
-    // there first, so it beats labels and prose and bypasses label ambiguity.
     if let Some(uri) =
         main_incidents_store::linked_issue_uri(db, project, fingerprint, observed_at).await?
     {
         return Ok(Some(uri));
     }
-    // Next, an open incident for this test owns its identity whatever the
-    // signature (the store applies the same rule again when it files).
     if let Some(uri) =
         main_incidents_store::open_identity_issue_uri(db, project, class, identity).await?
     {
         return Ok(Some(uri));
     }
     let label = format!("incident:{class}:{identity}");
-    // Test classes are one family; every other class stands alone. A prose
-    // candidate that already owns persisted incidents of other families
-    // (e.g. an infrastructure issue titled "Fix rust-tests:macos placement
-    // failure") never absorbs this class by name.
     let (family_a, family_b) = if matches!(class, "test-failure" | "evidence-gap") {
         ("test-failure", "evidence-gap")
     } else {
@@ -309,9 +258,6 @@ async fn existing_issue(
         (project.to_string(), family_a.to_string(), family_b.to_string()),
         |r|Ok((r.i64(0)?,r.text(1)?,r.text(2)?,r.i64(3)?!=0)),
     ).await?;
-    // An explicit `incident:<class>:<identity>` label is the owner registry: it wins
-    // over every prose heuristic, and two unresolved owners refuse rather than
-    // letting either one (or a new issue) be chosen arbitrarily.
     let labelled = db
         .query_all(
             concat!(
@@ -467,8 +413,6 @@ async fn configuration_attribution(
     let check = report.check.to_string();
     let current_sha = sha.clone();
     let previous_sha = config.clone();
-    // Compare the configuration-only projection, not the full hash (which also
-    // contains code inputs). Snapshot lookup never consults current store HEAD.
     let changed = tokio::task::spawn_blocking(move || {
         use cairn_core_base::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
         fn projection(snapshot: &WorkspaceSnapshot, check: &str) -> Result<Option<String>, String> {
@@ -644,13 +588,9 @@ fn evidence_body(
     body
 }
 
-/// What filing one report came to.
 #[derive(Debug, Default)]
 pub(super) struct Recorded {
-    /// What the cadence notice says about filing.
     pub(super) note: String,
-    /// When the observation's earliest red held for corroboration stops
-    /// waiting (Unix ms); `None` when nothing is held.
     pub(super) held_until_ms: Option<i64>,
 }
 
@@ -703,8 +643,6 @@ pub(super) async fn record(
         .unwrap_or(report.now_ms)
         / 1000;
     let mut drafts = Vec::new();
-    // Do not turn a no-verdict into failures of every selected test. Only
-    // terminal failed rows can name an affected test.
     let failed = if let Some(row) = row {
         db.query_all(
             "SELECT test_id, COALESCE(failure_excerpt,'') FROM check_test_results
@@ -716,9 +654,6 @@ pub(super) async fn record(
     } else {
         Vec::new()
     };
-    // A red whose verdict is a duration, or that the cadence's own diff holds
-    // under a host condition, waits for a second host's row: see
-    // [`corroboration`]. Every other red files now, from one host.
     let on_host: HashSet<&str> = row
         .map(|row| {
             row_diff(row, report.comparison)
@@ -767,8 +702,6 @@ pub(super) async fn record(
             disk_tests.push((test, excerpt));
             continue;
         }
-        // How a red that waited was decided: the line its evidence carries, and
-        // whether it files without a second host.
         let waited = match (row, reasons.get(test.as_str())) {
             (Some(row), Some(&reason)) => {
                 let decision = corroboration::decide(
@@ -902,8 +835,6 @@ pub(super) async fn record(
             observed_at: Some(observed_at),
         });
     }
-    // A positive operating-system disk-full diagnostic establishes the shared
-    // resource failure. A timeout or timing overlap never does.
     if !disk_tests.is_empty() {
         let host = row
             .and_then(|r| r.executor_id.as_deref())
@@ -1097,8 +1028,6 @@ mod tests {
 
     type TimedTest<'a> = (&'a str, &'a str, &'a str, Option<(i64, i64)>);
 
-    /// A row on `commit`, each test optionally dated on the lane's timeline
-    /// as `(started_offset_ms, duration_ms)`.
     async fn observation_at(
         db: &LocalDb,
         id: &str,
@@ -1476,7 +1405,6 @@ mod tests {
         ).await.unwrap();
         assert!(initial_comment.contains("issue description"));
         assert!(!initial_comment.contains("Main-cadence incident evidence"));
-        // Recipe/other-check publications move the store, not this lane.
         let mut unrelated_row = observation_at(
             &db,
             "unrelated-config-flake",
@@ -1589,7 +1517,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(instrument_class, "test-failure");
-        // Both changes are disclosed, never reduced to a unique code cause.
         after.commit = "different-code".into();
         let changed = CadenceVerdict::Complete(after);
         report.verdict = &changed;
@@ -1600,9 +1527,6 @@ mod tests {
         let unknown = Comparison::OtherExecutor { previous: before };
         report.comparison = &unknown;
         assert!(configuration_change(&report).is_none());
-        // A baseline has no previous lane row. Only exact retained snapshots,
-        // not the pass's SHA pair, can prove a new/changed definition.
-        // HEAD is now newer than each coordinate below.
         for (before_sha, after_sha, expected) in [
             (initial.sha(), added.sha(), true),
             (old.sha(), added.sha(), true),
@@ -1703,7 +1627,6 @@ mod tests {
             assert!(body.contains(expected), "missing {expected}: {body}");
         }
         assert!(!body.contains("Actual commit: `requested-tip`"));
-        // The issue is ordinary backlog work, under fallback ownership.
         let (status, parent) = db
             .query_one("SELECT status,parent_thread_id FROM issues", (), |r| {
                 Ok((r.text(0)?, r.text(1)?))
@@ -1759,7 +1682,6 @@ mod tests {
         record_verdict(&db, &b, &Comparison::Baseline, &Bracket::default())
             .await
             .unwrap();
-        // A changed signature is a new incident identity on the known open issue.
         assert_eq!(count(&db, "issues").await, 2);
         assert_eq!(count(&db, "main_incidents").await, 3);
         assert_eq!(count(&db, "main_incident_evidence").await, 3);
@@ -1814,8 +1736,6 @@ mod tests {
         record_verdict(&db, &timed, &Comparison::Baseline, &Bracket::default())
             .await
             .unwrap();
-        // Timeouts are not a disk-full census, and from one host they are not
-        // incidents yet either: they wait for a second host's row.
         assert_eq!(count(&db, "main_incidents").await, 1);
     }
 
@@ -1839,8 +1759,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Specimens cairn/6470-6472, 6676-6678 and 6685: fedora's reds during an
-    /// I/O stall, minted from its row alone while bginf-sp2 passed them.
     #[tokio::test]
     async fn a_single_host_timeout_is_held_then_filed_when_another_host_fails_it_at_the_same_tree()
     {
@@ -1869,7 +1787,6 @@ mod tests {
             Some(fedora.ran_at_ms + corroboration::CORROBORATION_BOUND_MS)
         );
 
-        // The second host's red at the same tree is corroborated by the first.
         let sp2 = observation_at(
             &db,
             "sp2-row",
@@ -1889,7 +1806,6 @@ mod tests {
         assert_eq!(second.held_until_ms, None);
         assert_eq!(count(&db, "issues").await, 1);
 
-        // Re-deciding the held row files it too, onto the same incident.
         let first = record_at(
             &db,
             &CadenceVerdict::Complete(fedora),
@@ -1979,8 +1895,6 @@ mod tests {
             filed.note
         );
 
-        // The same host's next row at a newer tree, red again, ends the wait
-        // before the bound does; it never corroborates.
         let (_temp, db) = fixture().await;
         let first = observation_at(
             &db,
@@ -2054,9 +1968,6 @@ mod tests {
         assert!(recorded.held_until_ms.is_some());
     }
 
-    /// Specimen cairn://p/cairn/check-observations/06cf896c5e1c4eccb855f24e:
-    /// the cadence held 13 fedora reds under two stall windows, and filing
-    /// minted 6723, 6726, 6728 and 6730 from them anyway.
     #[tokio::test]
     async fn reds_inside_a_stall_window_are_never_filed_as_test_failures() {
         let (_temp, db) = fixture().await;
@@ -2079,14 +1990,12 @@ mod tests {
             &[
                 (tests[0], "failed", TIMEOUT, Some((1_000, 600_000))),
                 (tests[1], "failed", TIMEOUT, Some((2_000, 600_000))),
-                // Froze inside the window: no error names the stall.
                 (
                     tests[2],
                     "failed",
                     "assertion failed: froze",
                     Some((5_000, 1_000)),
                 ),
-                // An hour later: the tree's red.
                 (
                     tests[3],
                     "failed",
@@ -2235,8 +2144,6 @@ mod tests {
                 .as_deref(),
             Some("cairn://p/proj/feature")
         );
-        // Store movement does not erase a merge bracket, even when the full
-        // input hash also changes with the evaluated code.
         for changed_inputs in [false, true] {
             let mut prior = previous.clone();
             prior.governing_revision = Some(ConfigRevision::WorkspaceCommit {
@@ -2550,8 +2457,6 @@ mod tests {
             ("execution-thread", "infrastructure", 2)
         );
 
-        // cairn/7725: an exit lane that died at spawn, as the store records
-        // it, files as execution's infrastructure incident, not a lane failure.
         db.execute(
             "INSERT INTO check_result_observations
              (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
@@ -2626,8 +2531,6 @@ mod tests {
         assert!(!names_identity("Fix `binary$test_extra`", "binary$test"));
     }
 
-    /// A placement refusal exactly as `Fleet::unplaceable_reason` and the
-    /// not-placeable recorder word it, as the main cadence's death cause.
     fn unplaceable(wanted: &str, known: &str) -> String {
         format!(
             "infrastructure: No machine enrolled in this fleet, attached or not, satisfies {wanted}. Known machines: {known}. Not attempted: it runs on the first wave after a machine that satisfies it attaches."
@@ -2636,9 +2539,6 @@ mod tests {
 
     const SEATBELT: &str = "os macos with toolchains bun, rust with measured macOS nested Seatbelt write capability on macos";
 
-    /// The machine lists of the live cairn/6461, cairn/6462 and cairn/6465
-    /// specimens: one unchanged refusal while bgsrv-win attached and
-    /// bginf-halo re-enrolled as fedora.
     fn live_inventories() -> [String; 3] {
         let list = |halo: &str, win: &str| {
             format!(
@@ -2711,8 +2611,6 @@ mod tests {
         .map(|recorded| recorded.note)
     }
 
-    /// cairn/6461, cairn/6462 and cairn/6465: one unchanged row-less placement
-    /// refusal filed three issues because each pass's fleet inventory differed.
     #[tokio::test]
     async fn unchanged_placement_cause_with_moved_inventory_attaches_one_incident_across_restart() {
         let (temp, db) = fixture().await;
@@ -2747,7 +2645,6 @@ mod tests {
             (identity.as_str(), class.as_str(), parent.as_str()),
             ("rust-tests:macos", "infrastructure", "execution-thread")
         );
-        // Each attempt's evidence keeps the inventory it was refused under.
         let bodies = db
             .query_all("SELECT body FROM main_incident_evidence", (), |r| r.text(0))
             .await
@@ -2761,7 +2658,6 @@ mod tests {
             assert!(bodies.contains(raw), "missing {raw}: {bodies}");
         }
 
-        // With no stored shape, do not infer a new mechanism from prose.
         record_placement_death(
             &db,
             "the operator deliberately took this host offline; differently worded blocker".into(),
@@ -2949,7 +2845,6 @@ mod tests {
     #[tokio::test]
     async fn labelled_owner_takes_attachment_even_when_failed_and_unrelated_prose() {
         let (_temp, db) = fixture().await;
-        // `failed` is an unresolved status; the issue never names the test.
         labelled_issue(&db, 1, "failed", "incident:test-failure:binary$labelled").await;
         let red = red_on(&db, "red", "binary$labelled").await;
         record_verdict(&db, &red, &Comparison::Baseline, &Bracket::default())
@@ -3033,14 +2928,12 @@ mod tests {
             .unwrap();
         assert_eq!((number, class.as_str()), (1, "infrastructure"));
         labelled_issue(&db, 2, "active", "incident:infrastructure:rust-tests:macos").await;
-        // Different prose is still the same unknown shape; its durable owner wins.
         rowless_macos_death(&db, "a different cause", "attempt-2")
             .await
             .unwrap();
         assert_eq!(count(&db, "issues").await, 2);
         assert_eq!(count(&db, "main_incidents").await, 1);
 
-        // Without a durable fingerprint owner, two explicit labels are ambiguous.
         let (_other_temp, other_db) = fixture().await;
         labelled_issue(
             &other_db,
@@ -3071,7 +2964,6 @@ mod tests {
         record_verdict(&db, &first, &Comparison::Baseline, &Bracket::default())
             .await
             .unwrap();
-        // Labels arrive on other issues afterwards, even making the label ambiguous.
         labelled_issue(&db, 2, "active", "incident:test-failure:binary$labelled").await;
         labelled_issue(&db, 3, "active", "incident:test-failure:binary$labelled").await;
         let second = red_on(&db, "second", "binary$labelled").await;
@@ -3181,11 +3073,8 @@ mod tests {
             .await
             .unwrap();
         }
-        // Two unresolved owners carry the class label; the durable link must
-        // still bypass the ambiguity.
         labelled_issue(&db, 3, "active", "incident:test-failure:binary$hist").await;
         labelled_issue(&db, 4, "active", "incident:test-failure:binary$hist").await;
-        // The delayed observation (1s) predates generation 1's resolution (100s).
         let late = red_on(&db, "late", "binary$hist").await;
         record_verdict(&db, &late, &Comparison::Baseline, &Bracket::default())
             .await
@@ -3217,8 +3106,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count(&db, "issues").await, 1);
-        // Observations are stamped (n+1) seconds; resolve at the first, strictly
-        // before the recurrence, so the historical boundary is untouched.
         db.execute(
             "UPDATE issues SET status='merged',merged_at=1 WHERE id='lab-1'",
             (),
@@ -3243,8 +3130,6 @@ mod tests {
         assert_eq!(new_owner, 2);
     }
 
-    // Retained diagnostics of two carried main reds that filed one issue per
-    // row (11-07..11-09), exactly as their check observations stored them.
     const PUBLICATION_REPLAY: [(i64, &str); 9] = [
         (6505, "test orchestrator::base_branch_sync::tests::a_base_advance_replay_of_a_published_parent_is_published_over_its_old_tip has been running for over 60 seconds\n\nthread 'orchestrator::base_branch_sync::tests::a_base_advance_replay_of_a_published_parent_is_published_over_its_old_tip' (4158988) panicked at os/cairn-core/src/orchestrator/base_branch_sync_tests.rs:1229:13:\nthe replayed parent's publication was never recorded (store at 72d7d213c4e4d6138b0868a8041735a06a91f533, origin at fed7cc02181a1c0678ab6980ad1802e6e3697dcc); publishing now says: Ok(())\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"),
         (6560, "test orchestrator::base_branch_sync::tests::a_base_advance_replay_of_a_published_parent_is_published_over_its_old_tip has been running for over 60 seconds\n\nthread 'orchestrator::base_branch_sync::tests::a_base_advance_replay_of_a_published_parent_is_published_over_its_old_tip' (2645238) panicked at os/cairn-core/src/orchestrator/base_branch_sync_tests.rs:1229:13:\nthe replayed parent's publication was never recorded (store at 589093f7443343aaba7e50f1fdb706d01e049fd3, origin at c253ed2fef2a224c6919f2b13dd187a05d9dfee6); publishing now says: Ok(())\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"),
@@ -3300,7 +3185,6 @@ mod tests {
                 .collect();
             assert_eq!(fingerprints.len(), 1, "{test}: {fingerprints:?}");
         }
-        // A different assertion is a different mechanism.
         let (_, replay) = PUBLICATION_REPLAY[0];
         assert_ne!(
             test_fingerprint("t", replay),
@@ -3317,7 +3201,6 @@ mod tests {
             test_fingerprint("t", stale),
             test_fingerprint("t", &stale.replace("right: None", "right: Some(3)")),
         );
-        // Counts stay, and so do long numbers that are not clock readings.
         assert_ne!(
             assertion_signature("expected 3 rows, got 2"),
             assertion_signature("expected 3 rows, got 4")
@@ -3398,8 +3281,6 @@ mod tests {
             ),
             "assertion `left == right` failed | left: Rect { | right: 12"
         );
-        // A thread that dies without panicking keeps its header line, its OS
-        // thread id masked; an address is a run nonce, a short hex value is not.
         let overflow = |tid: u32, addr: &str| {
             format!(
                 "thread 'served resource read within a 1048576-byte stack' ({tid}) has overflowed its stack\n\
@@ -3419,8 +3300,6 @@ mod tests {
             assertion_signature("flags 0x1f"),
             assertion_signature("flags 0x2f")
         );
-        // A header with nothing after it leaves nothing; an excerpt of only
-        // harness lines is an evidence gap, not an assertion.
         assert_eq!(
             assertion_signature(
                 "test some::test has been running for over 60 seconds\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
@@ -3446,8 +3325,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count(&db, "issues").await, 1);
-        // A second open issue naming the test leaves no unique prose owner, as
-        // the duplicates themselves did on main.
         db.execute_script(format!(
             "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at)
              VALUES('human','p',2,'Fix failing `{test}`','backlog','feature-thread',1,1);

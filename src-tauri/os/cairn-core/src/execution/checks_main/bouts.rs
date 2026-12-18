@@ -1,68 +1,13 @@
-//! Bouts: the unit in which the main cadence tells a thread what changed.
-//!
-//! A **bout** is every lane armed for one main tip whose `notify` thread is the
-//! same, on every platform and host the cadence runs it on. A pass's first lane
-//! offer opens the thread's bout ([`Bouts::armed`]). A newer tip offered while
-//! the bout is open joins it, as a busy lane takes the newer tip as its one
-//! queued successor, so a bout superseded mid-way rolls into the next tip's and
-//! covers both tips' merges. Each lane's report is recorded into the bout as one
-//! [`BoutRow`] instead of being posted on its own, and the thread is told the
-//! whole bout in one message ([`Bouts::due`]) when it settles: no lane of it is
-//! still armed (its slot released after a verdict, a death, a no-verdict, a
-//! cancel, a deferral or coverage) and no arm is resolving a newer tip. A bout
-//! whose lanes never settle is told at [`BOUT_CAP_MS`] after its first row, and
-//! the lanes still running carry into the next bout.
-//!
-//! The message is what changed: per changed lane its moves, deaths and
-//! no-verdicts with their one-line cause, each test identity once with the
-//! hosts that reported it, the merges the bout covers once, and the unchanged
-//! lanes counted rather than listed. A bout that changed nothing is told
-//! passively. Incident filing is not batched: its note posts as the lane
-//! reports, and that lane's row is then listed without waking the thread again.
-//!
-//! The heartbeat is a pass like any other, so it is a bout too. A lane it finds
-//! answered by a row older than [`super::HEARTBEAT`] is recorded as
-//! [`Outcome::Quiet`]: counted on one line with its covering row, never news.
-//! A heartbeat whose every lane is quiet is therefore one passive message, the
-//! cadence saying it is alive. A lane the heartbeat cannot run while main holds
-//! landings no complete row covers is an overdue non-verdict, which is news.
-//!
-//! A fact about the tree alone ([`Fact::of_the_tree`]: a removed test, a newly
-//! green one, a first-observed green) is one fact however many hosts see it. It
-//! is remembered with the merges its row covered, and a later bout's row whose
-//! merges overlap does not report it again. A red is never such a fact: a test
-//! red on one platform says nothing about another.
-//!
-//! Bouts live in memory beside the rest of [`super::CadenceSlots`]. A bout
-//! still open when the runner stops is not told; its rows are recorded, and
-//! every incident they owed was filed as each lane reported.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{render_bracket, short_commit, Bracket, BracketMerge, LaneKey, MAX_IDS_PER_GROUP};
 
-/// How long after its first row a bout that has not settled is told anyway.
-///
-/// The slowest routine lane is a whole-suite Linux `rust-tests` run of about 27
-/// minutes, and a lane may yield up to [`super::MAIN_CADENCE_YIELD_MS`] to
-/// branch work before it starts. Lanes start together after a merge, so the
-/// first row (a typecheck, a minute or two in) leads the slowest by about half
-/// an hour; 45 minutes leaves room for placement without telling a routine
-/// bout early. Under merges landing faster than the slowest lane, a bout never
-/// settles, and the cap bounds the thread at one message per 45 minutes while
-/// keeping a red's report within the hour of its row.
 pub(super) const BOUT_CAP_MS: i64 = 45 * 60 * 1000;
 
-/// How long a told fact about the tree is remembered against later bouts. A
-/// host whose previous row predates a merge by more than a day reports it
-/// again, which is rare and harmless.
 const REMEMBERED_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// The push key prefix of a passive bout. One key per thread, so the attention
-/// queue's same-key supersession keeps at most one unread passive bout for it.
 pub(super) const BOUT_KEY: &str = "main-cadence-bout:";
 
-/// One test identity's move between a row and its predecessor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Fact {
     NewlyRed,
@@ -89,33 +34,22 @@ impl Fact {
         }
     }
 
-    /// Whether one host's report of the fact for a merge speaks for every
-    /// host: the test left the tree, or passes in it. A red does not, nor does
-    /// a skip, which a platform's own configuration can decide.
     pub(super) fn of_the_tree(self) -> bool {
         matches!(self, Fact::Removed | Fact::NewlyGreen | Fact::FirstGreen)
     }
 
-    /// Whether the fact moves its row. A first-observed green only says a test
-    /// is new; a rename's move is the removal it pairs with.
     fn moves(self) -> bool {
         self != Fact::FirstGreen
     }
 }
 
-/// What a complete row moved since its predecessor: see `row_movement`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Movement {
-    /// Moves that are not one test's: a baseline, a first row on its host, an
-    /// exit lane's verdict move, failures its host explains, an audit state.
     pub(super) moves: Vec<String>,
-    /// Each moved test or plan-audit finding, by identity.
     pub(super) tests: Vec<(Fact, String)>,
 }
 
 impl Movement {
-    /// Whether the row moved anything: the one decision both a lane's standing
-    /// and its bout read.
     pub(super) fn moved(&self) -> bool {
         !self.moves.is_empty() || self.tests.iter().any(|(fact, _)| fact.moves())
     }
@@ -137,72 +71,53 @@ impl Movement {
     }
 }
 
-/// What one report contributes to its bout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
-    /// A complete row: its verdict, what it moved, and whether it is the first
-    /// complete row after a non-verdict the lane announced.
     Row {
         green: bool,
         movement: Movement,
         recovered: bool,
     },
-    /// An attempt without a verdict, as one line, and whether it is news
-    /// (`false` when it repeats the non-verdict the lane already announced).
-    Unobserved { line: String, news: bool },
-    /// A heartbeat found the lane answered by its covering row (the report's
-    /// observation), which is older than the heartbeat, and no merge since has
-    /// changed its inputs. Never news.
+    Unobserved {
+        line: String,
+        news: bool,
+    },
     Quiet,
 }
 
-/// One lane report as its bout holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BoutRow {
     pub(super) lane: LaneKey,
     pub(super) host: Option<String>,
     pub(super) commit: Option<String>,
-    /// The row's citation, when the attempt recorded one.
     pub(super) observation: Option<String>,
-    /// The merges the row covers that no complete row covered before it.
     pub(super) merges: Vec<BracketMerge>,
     pub(super) outcome: Outcome,
-    /// One-line notices the report carries besides its verdict (a boot
-    /// re-arm's citation, a restart streak's clearing). Each is news.
     pub(super) notes: Vec<String>,
-    /// Already posted in full as the lane reported, with its incident filing:
-    /// listed, but not a reason to wake the thread again.
     pub(super) announced: bool,
 }
 
 #[derive(Debug, Default)]
 struct Bout {
-    /// The tips the bout was armed for, oldest first.
     tips: Vec<String>,
-    /// Lanes armed into the bout whose slot has not been released.
     pending: BTreeSet<LaneKey>,
     rows: Vec<BoutRow>,
     first_row_ms: Option<i64>,
 }
 
-/// A told fact about the tree: the merges its rows covered.
 #[derive(Debug)]
 struct Told {
     merges: BTreeSet<String>,
     at_ms: i64,
 }
 
-/// A bout ready to tell its thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Telling {
     pub(super) thread: String,
     pub(super) content: String,
-    /// Whether anything in it is news: a waking message, else a passive one.
     pub(super) wakes: bool,
 }
 
-/// Every open bout, per project and thread, and the facts about the tree
-/// already told.
 #[derive(Debug, Default)]
 pub(super) struct Bouts {
     open: BTreeMap<(String, String), Bout>,
@@ -210,7 +125,6 @@ pub(super) struct Bouts {
 }
 
 impl Bouts {
-    /// `lane`, notifying `thread`, was armed for `tip`.
     pub(super) fn armed(&mut self, project: &str, thread: &str, lane: LaneKey, tip: &str) {
         let bout = self
             .open
@@ -222,16 +136,12 @@ impl Bouts {
         bout.pending.insert(lane);
     }
 
-    /// Whether `lane`'s report belongs to an open bout. A report nothing armed
-    /// (a pass that failed before offering its lanes) posts on its own.
     pub(super) fn is_armed(&self, project: &str, thread: &str, lane: &LaneKey) -> bool {
         self.open
             .get(&(project.to_string(), thread.to_string()))
             .is_some_and(|bout| bout.pending.contains(lane))
     }
 
-    /// Record a report into its thread's bout. `true` when it is the bout's
-    /// first row, which starts the bout's cap.
     pub(super) fn record(&mut self, project: &str, thread: &str, row: BoutRow, now: i64) -> bool {
         let bout = self
             .open
@@ -243,7 +153,6 @@ impl Bouts {
         first
     }
 
-    /// `lane`'s slot was released: it is settled in whichever bout armed it.
     pub(super) fn released(&mut self, project: &str, lane: &LaneKey) {
         for ((owner, _), bout) in &mut self.open {
             if owner == project {
@@ -252,9 +161,6 @@ impl Bouts {
         }
     }
 
-    /// Take every bout of `project` that is due: settled (nothing pending and
-    /// no arm resolving a newer tip), or past its cap. A bout with no row (every
-    /// lane was covered or deferred) has nothing to tell and is dropped.
     pub(super) fn due(&mut self, project: &str, arming: bool, now: i64) -> Vec<Telling> {
         let keys: Vec<(String, String)> = self
             .open
@@ -275,8 +181,6 @@ impl Bouts {
             let bout = if settled {
                 self.open.remove(&key).expect("key read from the map")
             } else {
-                // The lanes still running carry into the next bout, on the
-                // newest tip they were armed for.
                 let carried = Bout {
                     tips: bout.tips.last().cloned().into_iter().collect(),
                     pending: bout.pending.clone(),
@@ -309,8 +213,6 @@ impl Bouts {
                         .is_some_and(|told| told.merges.iter().any(|m| merges.contains(m.as_str())))
             });
         }
-        // Remembered only after every row was weighed, so two hosts of this
-        // bout that report one fact are both named beside it.
         for row in &rows {
             let Outcome::Row { movement, .. } = &row.outcome else {
                 continue;
@@ -340,7 +242,6 @@ impl Bouts {
     }
 }
 
-/// Whether `row` is news to its thread.
 fn is_news(row: &BoutRow) -> bool {
     if row.announced {
         return false;
@@ -357,7 +258,6 @@ fn is_news(row: &BoutRow) -> bool {
         }
 }
 
-/// Whether `row` is listed among the bout's changes.
 fn is_listed(row: &BoutRow) -> bool {
     row.announced || is_news(row)
 }
@@ -366,9 +266,6 @@ fn lane_label((check, platform): &LaneKey) -> String {
     format!("{check} · {platform}")
 }
 
-/// The merges of every row, once each, oldest first. Each row's merges are a
-/// contiguous run of main's first-parent chain, so a merge is placed after the
-/// one its own run put before it.
 fn merges_of(rows: &[BoutRow]) -> Vec<BracketMerge> {
     let mut order: Vec<BracketMerge> = Vec::new();
     let mut runs: Vec<&[BracketMerge]> = rows.iter().map(|row| row.merges.as_slice()).collect();
@@ -382,7 +279,6 @@ fn merges_of(rows: &[BoutRow]) -> Vec<BracketMerge> {
             }
             let at = match anchor {
                 Some(at) => at + 1,
-                // Before the first later merge of this run already placed.
                 None => run[index + 1..]
                     .iter()
                     .find_map(|later| order.iter().position(|known| known.commit == later.commit))
@@ -489,7 +385,6 @@ fn render(thread: &str, tips: &[String], rows: &[BoutRow], outstanding: &[LaneKe
         out.push('\n');
     }
 
-    // Each test identity once, with every host that reported it.
     let mut tests: BTreeMap<(Fact, &str), BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
     for row in &listed {
         let Outcome::Row { movement, .. } = &row.outcome else {
@@ -527,8 +422,6 @@ fn render(thread: &str, tips: &[String], rows: &[BoutRow], outstanding: &[LaneKe
         }
     }
 
-    // A lane none of whose rows changed is counted by its newest row, a quiet
-    // one apart from the rest: nothing ran for it.
     let mut newest: BTreeMap<&LaneKey, &BoutRow> = BTreeMap::new();
     for row in rows.iter().filter(|row| !changed.contains(&row.lane)) {
         newest.insert(&row.lane, row);
@@ -652,7 +545,6 @@ mod tests {
         }
     }
 
-    /// Arm `rows`' lanes, record each, release each, and tell what is due.
     fn bout(bouts: &mut Bouts, tip: &str, rows: Vec<BoutRow>, at: i64) -> Vec<Telling> {
         for row in &rows {
             bouts.armed("p", "testing", row.lane.clone(), tip);
@@ -666,7 +558,6 @@ mod tests {
         bouts.due("p", false, at)
     }
 
-    /// A heartbeat's row for a lane its covering row still answers.
     fn quiet(lane: &LaneKey, host: &str) -> BoutRow {
         BoutRow {
             outcome: Outcome::Quiet,
@@ -684,9 +575,6 @@ mod tests {
         ]
     }
 
-    /// Acceptance (cairn/8568): a heartbeat over five lanes, all covered by
-    /// rows older than the heartbeat, is one passive telling that counts the
-    /// five quiet lanes and links their rows.
     #[test]
     fn a_heartbeat_of_quiet_lanes_is_one_passive_telling() {
         let mut bouts = Bouts::default();
@@ -719,8 +607,6 @@ mod tests {
         assert!(!told.content.contains("**Changed**"), "{}", told.content);
     }
 
-    /// Acceptance (cairn/8568): the same heartbeat with one lane newly red is
-    /// one waking telling that lists the red lane and counts the four quiet.
     #[test]
     fn a_heartbeat_with_one_newly_red_lane_wakes_and_counts_the_quiet_rest() {
         let mut bouts = Bouts::default();
@@ -764,9 +650,6 @@ mod tests {
         );
     }
 
-    /// Acceptance (cairn/8568): a lane the heartbeat had to defer while main
-    /// held landings no complete row covers is an overdue line, which wakes
-    /// the heartbeat's bout beside its quiet lanes.
     #[test]
     fn an_overdue_lane_wakes_the_heartbeat_bout() {
         let mut bouts = Bouts::default();
@@ -794,8 +677,6 @@ mod tests {
         assert!(told[0].content.contains("Quiet: 4 lanes"));
     }
 
-    /// Acceptance: three hosts and five lanes for one tip are one wake at
-    /// settle, listing only the changed lanes and counting the rest.
     #[test]
     fn five_lanes_on_three_hosts_are_one_wake_listing_only_what_changed() {
         let mut bouts = Bouts::default();
@@ -870,7 +751,6 @@ mod tests {
         );
     }
 
-    /// Acceptance: a bout where nothing changed is told without a wake.
     #[test]
     fn a_bout_where_nothing_changed_is_passive() {
         let mut bouts = Bouts::default();
@@ -895,9 +775,6 @@ mod tests {
             .contains("Unchanged: 1 lane still green · 1 still red, unchanged."));
     }
 
-    /// Acceptance: a removal seen on four hosts, two per bout, is listed once
-    /// with its first two hosts and does not wake the second bout; a
-    /// first-observed red on the later hosts still does.
     #[test]
     fn a_removal_is_told_once_across_hosts_and_bouts_but_a_red_on_each() {
         let removed = "planRelatedTests — out-of-tree inputs treats an input of the workspace-root crate as workspace-global";
@@ -975,8 +852,6 @@ mod tests {
         }
     }
 
-    /// A removal told for one merge is news again for a host whose rows cover
-    /// none of the merges it was told for.
     #[test]
     fn a_fact_is_only_already_told_for_an_overlapping_merge_range() {
         let mut bouts = Bouts::default();
@@ -999,8 +874,6 @@ mod tests {
             .contains("- removed · rust-tests: `x` — bbs"));
     }
 
-    /// A bout that never settles is told at the cap, naming the lanes still
-    /// running, which carry into the next bout.
     #[test]
     fn an_unsettled_bout_is_told_at_its_cap_with_its_outstanding_lanes() {
         let mut bouts = Bouts::default();
@@ -1037,7 +910,6 @@ mod tests {
         assert!(!next[0].wakes);
     }
 
-    /// An arm resolving a newer tip holds a bout whose lanes all settled.
     #[test]
     fn a_resolving_arm_holds_a_settled_bout() {
         let mut bouts = Bouts::default();
@@ -1049,8 +921,6 @@ mod tests {
         assert_eq!(bouts.due("p", false, MINUTE).len(), 1);
     }
 
-    /// Merges from rows that cover overlapping runs of main read oldest first,
-    /// each once.
     #[test]
     fn the_merges_of_overlapping_rows_are_one_ordered_list() {
         let at = |commits: &[&str]| BoutRow {
@@ -1062,8 +932,6 @@ mod tests {
         assert_eq!(commits, ["m1", "m2", "m3", "m4"]);
     }
 
-    /// A row already posted with its incident filing is listed, but does not
-    /// wake the thread a second time.
     #[test]
     fn an_announced_row_is_listed_without_waking() {
         let mut bouts = Bouts::default();

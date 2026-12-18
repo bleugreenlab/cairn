@@ -1,4 +1,3 @@
-//! Recover the Git-publication / database-intent gap from retained store history.
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -32,8 +31,6 @@ fn projection(snapshot: &WorkspaceSnapshot) -> Result<serde_yaml::Value, String>
     Ok(serde_yaml::Value::Mapping(selected))
 }
 
-/// Call only after a successful, non-no-op publication. Recovery never relies
-/// on this notification: startup and heartbeat independently inspect HEAD.
 pub fn published(orch: &Orchestrator, project: &str, before: &str, after: &str) {
     if before == after {
         return;
@@ -46,8 +43,6 @@ pub fn published(orch: &Orchestrator, project: &str, before: &str, after: &str) 
         let result = async {
             let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project)
                 .await.map_err(|e| e.to_string())?;
-            // The successful publication provides the baseline even when this
-            // is the first edit since the scheduling migration.
             db.execute(
                 "INSERT INTO workspace_config_cadence(project_id,reconciled_sha,pending_sha) VALUES(?1,?2,NULL) ON CONFLICT(project_id) DO NOTHING",
                 (project.as_str(), before.as_str()),
@@ -72,8 +67,6 @@ pub fn published(orch: &Orchestrator, project: &str, before: &str, after: &str) 
     });
 }
 
-/// Atomically move the cursor with its durable scheduling intent. A racing
-/// reconciler retries from current HEAD rather than regressing the cursor.
 pub(super) async fn reconcile(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -133,7 +126,6 @@ pub(super) async fn reconcile(
     Err("Workspace cadence reconciliation raced repeatedly; intent will retry".into())
 }
 
-/// Persist the complete expected lane set before offering any ephemeral work.
 pub(super) async fn prepare_lanes(
     db: &LocalDb,
     project: &str,
@@ -150,8 +142,6 @@ pub(super) async fn prepare_lanes(
     Ok(())
 }
 
-/// A result, or recovery after a result committed, consumes only a fully covered
-/// durable target. An offer, placement grant or queued successor is not coverage.
 struct PendingTarget {
     sha: String,
     code: String,
@@ -267,8 +257,8 @@ pub(super) async fn acknowledge(db: &LocalDb, project: &str, sha: &str) -> Resul
     Ok(())
 }
 
-/// Record before offering lanes so even an immediate red sees its immutable
-/// predecessor. Duplicate offers preserve the original transition evidence.
+// WHY: Persist the predecessor before offering lanes, since an immediate red can resolve before
+// the offer returns.
 pub(super) async fn record_pass(
     db: &LocalDb,
     project: &str,
@@ -299,8 +289,6 @@ pub(super) async fn record_pass(
     }).await.map_err(|e| e.to_string())
 }
 
-/// A trigger can coalesce a merge with publication. Only a same-code transition
-/// with an already complete main answer may relax the detector's fresh-run rule.
 pub(super) async fn config_only_reuse(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -406,9 +394,6 @@ mod tests {
         }
     }
 
-    /// A `setupCommands` edit published through the settings writer must change
-    /// the key the cadence's own contract resolution produces, so the cadence's
-    /// own coverage lookup no longer finds the answer recorded before the edit.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn settings_setup_commands_edit_misses_cadence_coverage_through_production_lookup() {
@@ -446,8 +431,6 @@ mod tests {
         let principal = PrincipalRef::Machine {
             device_id: "settings-cache-test".into(),
         };
-        // No machine knows this platform, so a miss ends in a prompt
-        // not-placeable outcome rather than waiting for capacity or running.
         let platform = if std::env::consts::OS == "linux" {
             "macos"
         } else {
@@ -520,7 +503,6 @@ mod tests {
             (before.clone(), schema, platform, seeded.sha()),
         ).await.unwrap();
         record_pass(db, "p", &code, seeded.sha()).await.unwrap();
-        // Positive control: the production key and lookup do find the answer.
         let (inputs, attempt) = resolve(before_revision.clone()).await;
         assert_eq!(inputs, before);
         let LaneAttempt::Covered(row) = attempt else {
@@ -550,7 +532,6 @@ mod tests {
             projection(&store.snapshot_at(seeded.sha()).unwrap()).unwrap(),
             "setupCommands must arm ConfigChanged"
         );
-        // The publication's own notifier reconciles the cursor to the edit.
         let mut reconciled = None;
         for _ in 0..400 {
             reconciled = db
@@ -568,8 +549,6 @@ mod tests {
         assert_eq!(reconciled.as_deref(), Some(edited.sha()));
         record_pass(db, "p", &code, edited.sha()).await.unwrap();
         let edited_revision = workspace_revision(edited.sha());
-        // The prior answer stays admissible for its own key under the edited
-        // revision: the miss below is the key, not a row the lookup lost.
         assert!(workspace_complete_row(
             orch,
             db,
@@ -594,8 +573,6 @@ mod tests {
             LaneAttempt::Deferred => panic!("no operator drain was configured"),
             LaneAttempt::Verdict(verdict, attempted) => {
                 assert_eq!(attempted.inputs.as_deref(), Some(after.as_str()));
-                // The miss reached placement and was refused there: neither the
-                // earlier answer nor a fabricated fresh row stands for the lane.
                 assert!(!verdict.is_complete() && verdict.row().is_none());
             }
         }
@@ -622,8 +599,6 @@ mod tests {
             "a miss must not alias the earlier answer to the edited configuration"
         );
 
-        // Restoring the setup returns the original key, which hits again: the
-        // key follows effective inputs, not which store commit holds them.
         crate::projects::default_branch::write_project_settings(
             orch,
             db,
@@ -649,10 +624,6 @@ mod tests {
         assert_eq!(row.id, "prior-answer");
     }
 
-    /// Workspace coverage under an independent pass is the ordinary lookup
-    /// narrowed to runs armed on main: a manual answer with the lane's key
-    /// covers an ordinary pass but sends an independent one to placement, and
-    /// a main run under the same key covers both.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn an_independent_pass_reads_only_main_armed_workspace_coverage() {
@@ -688,8 +659,6 @@ mod tests {
         let principal = PrincipalRef::Machine {
             device_id: "backstop-test".into(),
         };
-        // No machine knows this platform, so a miss ends in a prompt
-        // not-placeable outcome rather than waiting for capacity or running.
         let platform = if std::env::consts::OS == "linux" {
             "macos"
         } else {
@@ -795,10 +764,6 @@ mod tests {
         );
     }
 
-    /// A Workspace pass whose pending publication an existing answer settles
-    /// returns before offering a lane, unless it owes independent coverage:
-    /// then the settlement is still recorded and the lane is still evaluated,
-    /// reaching execution as the main cadence's own whole-suite fresh run.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn publication_settlement_never_short_circuits_an_independent_pass() {
@@ -828,7 +793,6 @@ mod tests {
         let principal = PrincipalRef::Machine {
             device_id: "backstop-settlement-test".into(),
         };
-        // No machine knows this platform, so the lane is refused at placement.
         let platform = if std::env::consts::OS == "linux" {
             "macos"
         } else {
@@ -859,8 +823,6 @@ mod tests {
             reconcile(orch, db, "p").await.unwrap().as_deref(),
             Some(seeded.sha())
         );
-        // A manual answer at this code under this configuration finishes the
-        // publication's intent, but is no run armed on main.
         let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
         db.execute(
             format!("INSERT INTO check_result_observations
@@ -998,7 +960,6 @@ mod tests {
             path: path.into(),
             bytes: bytes.to_vec(),
         };
-        // CAS commits, then the process dies before the notifier runs.
         let changed = store
             .transaction(
                 initial.sha(),
@@ -1034,8 +995,6 @@ mod tests {
         prepare_lanes(db, "p", changed.sha(), code.as_str(), &lanes)
             .await
             .unwrap();
-        // Simulated crash after slots.offer: no durable result exists, and all
-        // memory from the offer is gone. Restart still owes ConfigChanged.
         assert!(!settle(orch, db, "p").await.unwrap());
         assert_eq!(
             reconcile(orch, db, "p").await.unwrap().as_deref(),
@@ -1045,7 +1004,6 @@ mod tests {
             .await
             .unwrap();
         assert!(!settle(orch, db, "p").await.unwrap());
-        // An older pass cannot consume a newer intent, even at unchanged code.
         acknowledge(db, "p", initial.sha()).await.unwrap();
         assert_eq!(
             reconcile(orch, db, "p").await.unwrap().as_deref(),
@@ -1071,8 +1029,6 @@ mod tests {
         prepare_lanes(db, "p", recipe.sha(), code.as_str(), &lanes)
             .await
             .unwrap();
-        // A config-change pass must permit reuse so the resulting exact-target
-        // alias below can discharge durable intent without re-executing the lane.
         let revision = ConfigRevision::WorkspaceCommit {
             project_id: "p".into(),
             sha: recipe.sha().into(),
@@ -1138,7 +1094,6 @@ mod tests {
               0,'passed',1,1,'parser',?1,1,1,'main:p','manual','','executor','linux','full',0,'workspace','p',?2)"),
             (schema,changed.sha()),
         ).await.unwrap();
-        // Direct main evidence admits a config-only transition at identical code.
         for (id, cadence) in [
             ("direct-main", "main"),
             ("write-only", "write"),
@@ -1196,8 +1151,6 @@ mod tests {
             .await
             .unwrap());
         }
-        // A shared waiter preserves main authority even when another cadence
-        // produced the physical observation.
         let chain = super::super::MainChain::from_log(code.as_str());
         let names = |executor: &str| executor.to_string();
         for check in ["direct-main", "write-only", "review-only"] {
@@ -1226,8 +1179,6 @@ mod tests {
             .unwrap();
             assert!(row.is_some(), "accepted cadence waiter lost coverage");
         }
-        // Off-chain, non-adopted source rows cannot discharge a main intent,
-        // even when an alias exactly names the pending code and configuration.
         for check in ["write-only", "review-only"] {
             prepare_lanes(
                 db,
@@ -1250,7 +1201,6 @@ mod tests {
         prepare_lanes(db, "p", recipe.sha(), code.as_str(), &lanes)
             .await
             .unwrap();
-        // A source verdict alone has no target provenance.
         assert!(!settle(orch, db, "p").await.unwrap());
         db.execute(
             format!("INSERT INTO check_result_workspace_aliases
@@ -1259,8 +1209,6 @@ mod tests {
              VALUES('p','{code}',?1,'unit','environment',?2,'source','target-tree','inputs','cached',2)"),
             (recipe.sha(),schema),
         ).await.unwrap();
-        // The alias proves MAIN coverage at this exact code under the prior
-        // config, even when the original observation came from another commit.
         let next_revision = ConfigRevision::WorkspaceCommit {
             project_id: "p".into(),
             sha: "next-config".into(),
@@ -1281,7 +1229,6 @@ mod tests {
         )
         .await
         .unwrap());
-        // A coalesced merge has no same-code predecessor, even with cached inputs.
         record_pass(db, "p", "new-code", "merged-config")
             .await
             .unwrap();
@@ -1346,8 +1293,6 @@ mod tests {
         );
         assert_eq!(reconcile(orch, db, "p").await.unwrap(), None);
 
-        // A later ordinary detector must keep the effective-input coverage,
-        // rather than undoing the publication pass's reuse at the next startup.
         let unrelated = store
             .transaction(
                 contribution_only.sha(),
@@ -1453,8 +1398,6 @@ mod tests {
             reconcile(orch, db, "p").await.unwrap().as_deref(),
             Some(setup.sha())
         );
-        // A populate/noncacheable contract still finishes its intent after a
-        // fresh exact-target run, but that result must never become cache evidence.
         prepare_lanes(db, "p", setup.sha(), code.as_str(), &lanes)
             .await
             .unwrap();
@@ -1538,8 +1481,6 @@ mod tests {
             .is_none(),
             "nonreusable alias or wrong fresh target finished intent"
         );
-        // Later baseline findings may change a newly resolved reuse identity,
-        // but cannot change whether the exact pending target was evaluated.
         prepare_lanes(db, "p", setup.sha(), code.as_str(), &lanes)
             .await
             .unwrap();
@@ -1569,8 +1510,6 @@ mod tests {
             )
             .unwrap();
         assert!(reconcile(orch, db, "p").await.is_err());
-        // A failed projection still arms the ordinary strict diagnostic pass,
-        // rather than silently dropping boot/heartbeat work.
         super::super::spawn_all_current(orch, super::super::Trigger::Heartbeat).await;
         let flight = orch.main_cadence.lock().unwrap().in_flight("p").unwrap();
         assert!(flight.resolving.is_some());

@@ -1,39 +1,14 @@
-//! Which per-test reds wait for a second host before they become incidents.
-//!
-//! A red whose verdict is a duration, a time or liveness bound that ended the
-//! test ([`BoundEnding::Timeout`], the reading the cadence dates stall windows
-//! by), says as much about the host it ran on as about the tree. So does a red
-//! the cadence's own diff holds under a host condition ([`row_diff`]: an OS
-//! error many tests share, or a stall window). One host's row alone files
-//! neither. Every other red is an assertion, evidence about the code on any
-//! host, and files at once: holding it would hide a real break whenever no
-//! second host runs that tree.
-//!
-//! A hold is not a stored verdict. The observation's incident source stays
-//! unacknowledged with a `held_until`, which keeps the observation under the
-//! source's retention guard, and every decision is re-read from the lane's rows
-//! when a new row lands or the wait ends: [`decide`] is a pure function of them.
-
 use super::*;
 use cairn_core_base::storage::DbResult;
 
-/// How long a held red waits for a second host before it is decided without
-/// one.
 pub(super) const CORROBORATION_BOUND_MS: i64 = 6 * 60 * 60 * 1000;
 
-/// Why a red waits for a second host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HoldReason {
-    /// A time or liveness bound ended the test.
     Duration,
-    /// The cadence's diff holds the test under a host condition. It is never
-    /// filed as a test failure on this host's word.
     HostCondition,
 }
 
-/// Whether a red waits for a second host, read from the cadence's structured
-/// reading of it, never from its prose: `on_host` is membership in a
-/// [`row_diff`] host-condition group, and a duration is [`Failure::ending`].
 pub(super) fn hold_reason(failure: Option<&Failure>, on_host: bool) -> Option<HoldReason> {
     if on_host {
         Some(HoldReason::HostCondition)
@@ -44,7 +19,6 @@ pub(super) fn hold_reason(failure: Option<&Failure>, on_host: bool) -> Option<Ho
     }
 }
 
-/// Another whole-suite row's outcome for a held test.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Sighting {
     pub(super) reference: String,
@@ -55,51 +29,28 @@ pub(super) struct Sighting {
     pub(super) passed: bool,
 }
 
-/// How a held red's wait ended without a second host at its tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WaitEnded {
-    /// The same host's next row, at a newer tree, failed the test again.
     NextSameHostRow(Sighting),
-    /// [`CORROBORATION_BOUND_MS`] passed.
     Bound,
 }
 
-/// A held red that is decided without filing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Release {
-    /// Another host passed it at the same tree: a difference between hosts.
     GreenElsewhere(Sighting),
-    /// A later row passed it.
     GreenLater(Sighting),
-    /// Another host's row at a newer tree failed it. That row's red is decided
-    /// on its own (filed if an assertion, held if not), so this one is not.
     Superseded(Sighting),
-    /// A host-condition red whose wait ended without a second host: a fact
-    /// about the host, never a test failure.
     HostCondition(WaitEnded),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Decision {
-    /// Still waiting, until this instant at the latest.
-    Held {
-        until_ms: i64,
-    },
-    /// Another host failed it at the same tree: file.
+    Held { until_ms: i64 },
     Corroborated(Sighting),
-    /// A duration red whose wait ended with no second host at its tree: file,
-    /// marked single-host and uncorroborated, rather than drop it.
     Uncorroborated(WaitEnded),
     Released(Release),
 }
 
-/// Decide a held red of `row` from the other rows that observed its test.
-///
-/// The same tree on another host decides first: its red corroborates, else its
-/// green releases. Otherwise the next row after this one decides: a green
-/// releases; another host's red at a newer tree supersedes; this host's red
-/// at a newer tree ends the wait, as [`CORROBORATION_BOUND_MS`] does. A rerun
-/// of the same tree on the same host never corroborates.
 pub(super) fn decide(
     reason: HoldReason,
     row: &CadenceRow,
@@ -143,26 +94,17 @@ pub(super) fn decide(
     }
 }
 
-/// Which rows are sightings, over `o` with `row`'s commit at `?5` and finish at
-/// `?6`: any row at the commit, and main's rows that ran after it. A
-/// merge-queue row promoted to main's ledger is main's row, at its landed
-/// commit.
 const SIGHTED: &str = "(o.commit_sha = ?5
       OR EXISTS (SELECT 1 FROM check_main_promotions pm
                   WHERE pm.source_observation_id = o.id AND pm.landed_commit_sha = ?5)
       OR (o.ran_at > ?6 AND (o.cadence = 'main' OR EXISTS (
             SELECT 1 FROM check_main_promotions pm WHERE pm.source_observation_id = o.id))))";
 
-/// The commit a sighting answers for: `row`'s commit when the row is promoted
-/// onto it, else the commit it ran on.
 const AT_COMMIT: &str = "CASE WHEN o.commit_sha != ?5 AND EXISTS (
       SELECT 1 FROM check_main_promotions pm
        WHERE pm.source_observation_id = o.id AND pm.landed_commit_sha = ?5)
     THEN ?5 ELSE o.commit_sha END";
 
-/// Every other whole-suite row of the lane that observed one of `tests`: any
-/// cadence's row at `row`'s commit, and the cadence's own rows that ran after
-/// it. Keyed by test.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sightings(
     db: &LocalDb,
@@ -241,8 +183,6 @@ pub(super) async fn sightings(
             });
         }
     }
-    // A plain pass is in its observation's pass set, not a row (cairn/7717):
-    // the same rows, asked for the held tests they plainly passed.
     let candidates = db
         .query_all(
             format!(
@@ -295,7 +235,6 @@ pub(super) async fn sightings(
     Ok(found)
 }
 
-/// The line a filed held red's evidence carries about how it was decided.
 pub(super) fn filing_line(reason: HoldReason, decision: &Decision, row: &CadenceRow) -> String {
     let why = match reason {
         HoldReason::Duration => "This red's verdict is a duration (a time or liveness bound ended the test), not an assertion",
@@ -331,11 +270,9 @@ fn wait_ended(ended: &WaitEnded, row: &CadenceRow) -> String {
     }
 }
 
-/// What one row's held reds came to, for its incident note.
 #[derive(Debug, Default)]
 pub(super) struct Ledger {
     held: Vec<(String, HoldReason)>,
-    /// Held reds decided by this pass, each with how.
     decided: Vec<(String, String)>,
     until_ms: Option<i64>,
 }
@@ -388,13 +325,10 @@ impl Ledger {
         self.decided.push((test.to_string(), how));
     }
 
-    /// When the earliest held red's wait ends, in Unix milliseconds.
     pub(super) fn until_ms(&self) -> Option<i64> {
         self.until_ms
     }
 
-    /// The held and decided reds as the cadence notice lists them, so nothing a
-    /// hold keeps from the issue tracker disappears from view.
     pub(super) fn render(&self, row: &CadenceRow) -> String {
         const LISTED: usize = 10;
         let list = |out: &mut String, tests: &[&str]| {
@@ -525,7 +459,6 @@ mod tests {
                 "{failure:?}"
             );
         }
-        // A refusal is the executor's absence, not a duration: alone it files.
         assert_eq!(hold_reason(Some(&refused), false), None);
     }
 
@@ -534,8 +467,6 @@ mod tests {
         let row = held_row();
         let red = seen("sp2", "sp2-id", "c1", 9 * HOUR, false);
         let green = seen("sp1", "sp1-id", "c1", 11 * HOUR, true);
-        // A red elsewhere corroborates even beside a green, and even when it
-        // ran first.
         assert_eq!(
             decide(
                 HoldReason::Duration,
@@ -559,7 +490,6 @@ mod tests {
     #[test]
     fn the_same_host_never_corroborates_and_its_next_red_ends_the_wait() {
         let row = held_row();
-        // A rerun of the same tree on the same host is not a second host.
         let rerun = seen("rerun", "fedora-id", "c1", 11 * HOUR, false);
         assert_eq!(
             decide(

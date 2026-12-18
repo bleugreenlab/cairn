@@ -1,26 +1,10 @@
-//! Merge-queue batch lanes (tenet 1547): the submission seam the merge-queue
-//! coordinator files a batch's lanes through, and the driver each lane runs
-//! under.
-//!
-//! A lane is a `check_requests` row with the `merge_queue` consumer and the
-//! stable id `mq:{batch}:{lane}`, so filing a batch again after a restart
-//! returns the rows it already filed, open or settled. Each lane is driven
-//! on its own, judged as its own base (the candidate is the `main` it would
-//! become, so a lint lane gives the whole-tree verdict), ranked ahead of every
-//! other kind of waiting work, and kept on an execution of its own. Only the
-//! coordinator's [`abort_merge_queue_batch`] cancels one.
-
 use super::*;
 use crate::execution::checks::CheckConsumer;
 use std::collections::BTreeMap;
 
-/// How a batch's lanes share their machines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeQueueIsolation {
-    /// Placed as any check lane is.
     Shared,
-    /// Each lane holds its machine alone except for the batch's other lanes:
-    /// no compile outside the batch shares its memory blast radius.
     Batch,
 }
 
@@ -40,33 +24,25 @@ impl MergeQueueIsolation {
     }
 }
 
-/// One lane the coordinator sealed for a batch.
 #[derive(Debug, Clone)]
 pub struct SealedLane {
-    /// The lane's name within the queue: a suite, or `suite@platform`.
     pub lane_key: String,
     pub suite: String,
     pub selection: RequestedSelection,
     pub executor: Option<cairn_common::executor_protocol::ExecutorSelector>,
 }
 
-/// A batch the coordinator asks to be judged.
 #[derive(Debug, Clone)]
 pub struct MergeQueueBatchSubmission {
     pub batch_id: String,
     pub project_id: String,
-    /// The candidate commit: `main` with the batch applied.
     pub candidate_sha: String,
-    /// The candidate's Git tree id, which the commit must carry.
     pub tree_oid: String,
-    /// The batch restores a red `main`, and stands ahead of a regular one.
     pub recovery: bool,
     pub isolation: MergeQueueIsolation,
     pub sealed_lanes: Vec<SealedLane>,
 }
 
-/// The merge-queue facts a request row carries, so a restart re-drives the
-/// lane with the seat and admission it was filed with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeQueueRowLane {
     pub batch_id: String,
@@ -90,9 +66,6 @@ impl MergeQueueRowLane {
         })
     }
 
-    /// The seat the lane waits in: ahead of every other kind of work, its
-    /// cell pinned under the lane's key, and for a batch-isolated lane, its
-    /// batch as its only company.
     pub(crate) fn seat(&self, project_id: &str) -> crate::fleet::seat::CheckSeat {
         crate::fleet::seat::CheckSeat::MergeQueue {
             recovery: self.recovery,
@@ -106,7 +79,6 @@ impl MergeQueueRowLane {
     }
 }
 
-/// Where one lane of a batch stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeQueueLaneStatus {
     pub request_id: String,
@@ -114,33 +86,22 @@ pub struct MergeQueueLaneStatus {
     pub observation_id: Option<String>,
 }
 
-/// The stable request id of one lane of one batch.
 pub fn lane_request_id(batch_id: &str, lane_key: &str) -> String {
     format!("mq:{batch_id}:{lane_key}")
 }
 
-/// The cell key a lane's executor returns it to, batch after batch.
 pub fn cell_key(project_id: &str, lane_key: &str) -> String {
     format!("merge-queue:{project_id}:{lane_key}")
 }
 
-/// The identity a merge-queue observation records as its job, which names no
-/// job row (as `main:{project}` does for the main cadence).
 pub(crate) fn merge_queue_owner(project_id: &str) -> String {
     format!("merge-queue:{project_id}")
 }
 
-/// The principal a merge-queue row names as its requester.
 const REQUESTER: &str = "merge-queue";
 
-/// The prefix of the batch id an exact-base lane is filed under.
-/// Such a lane is the base's own run, so its observation is recorded as a
-/// requested (`manual`) run, which main's exact-base evidence reads, never
-/// as a `merge_queue` row, which it excludes.
 pub const EXACT_BASE_BATCH_PREFIX: &str = "base:";
 
-/// The batch's companion group: `merge-queue:{project}:{batch}`, hashed to
-/// the identity the executor compares.
 pub(crate) fn companion_group(project_id: &str, batch_id: &str) -> u64 {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(format!("merge-queue:{project_id}:{batch_id}").as_bytes());
@@ -169,7 +130,6 @@ async fn project_facts(db: &LocalDb, project_id: &str) -> Result<ProjectFacts, S
     .ok_or_else(|| format!("project {project_id} does not exist"))
 }
 
-/// A batch's lanes are named, each by a key no other lane of it uses.
 fn validate_lanes(batch_id: &str, lanes: &[SealedLane]) -> Result<(), String> {
     if batch_id.is_empty() {
         return Err("a merge-queue batch needs an id".into());
@@ -194,8 +154,6 @@ fn validate_lanes(batch_id: &str, lanes: &[SealedLane]) -> Result<(), String> {
     Ok(())
 }
 
-/// The placement a lane's explicit selector asks for, as its row stores it
-/// and its driver resolves it.
 fn lane_placement(
     lane: &SealedLane,
 ) -> Result<Option<crate::execution::check_placement::CheckPlacementOverride>, String> {
@@ -212,9 +170,6 @@ fn lane_placement(
         .map_err(|error| format!("lane {}: {error}", lane.lane_key))
 }
 
-/// A lane's suite resolved at its candidate. The candidate is the `main` it
-/// would become, so it is judged as its own base: no change to subtract, the
-/// whole tree, full-strict.
 #[allow(clippy::too_many_arguments)]
 async fn lane_contract(
     orch: &Orchestrator,
@@ -246,8 +201,6 @@ async fn lane_contract(
     .await
 }
 
-/// Who lane `id` runs as: its seat, preferring the machine that holds its
-/// warm cell.
 async fn lane_producer(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -278,12 +231,6 @@ async fn lane_producer(
     }
 }
 
-/// File every lane of a batch, or return the rows an earlier filing of the
-/// same batch already made, by lane key. Nothing is filed unless the whole
-/// batch validates: the candidate resolves in the project's store with the
-/// stated tree, lane keys are unique and non-empty, and each suite is
-/// configured at the candidate. A lane id held by a row filed for a different
-/// candidate, batch or lane is refused, never joined.
 pub async fn submit_merge_queue_batch(
     orch: &Orchestrator,
     submission: MergeQueueBatchSubmission,
@@ -339,8 +286,6 @@ pub async fn submit_merge_queue_batch(
             ));
         }
     }
-    // Every lane is validated before any is filed or driven, so a refused
-    // batch leaves nothing running.
     let filed_as = |existing: &CheckRequestRow, facts: &MergeQueueRowLane| {
         existing.consumer == CheckConsumer::MergeQueue.as_str()
             && existing.merge_queue.as_ref() == Some(facts)
@@ -400,8 +345,6 @@ pub async fn submit_merge_queue_batch(
         if accepted.id != id {
             return Err(format!("merge-queue lane {id} joined a different request"));
         }
-        // A racing filing of the same id inserted first: join it only when it
-        // was filed for this candidate, batch and lane.
         if accepted.joined {
             let existing = load_request_by_id(&db, &id)
                 .await?
@@ -422,36 +365,18 @@ pub async fn submit_merge_queue_batch(
     Ok(filed)
 }
 
-/// How many times the queue files one exact base's run of one lane before
-/// it stops: a run that ends without an observation is filed again, up to
-/// this bound.
 pub const EXACT_BASE_ATTEMPTS: u32 = 3;
 
-/// What filing the exact base's own run came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExactBaseFiling {
-    /// This request is filed or running, or settled with an observation the
-    /// exact-base evidence answers from.
     Filed(String),
-    /// Every attempt ended without an observation; nothing more is filed for
-    /// this base and lane. Its rows are the record.
     Exhausted { attempts: u32, reason: String },
 }
 
-/// The batch an attempt of `project_id`'s exact-base run at `base_sha` is
-/// filed under, so two projects sharing a database never share one.
 fn exact_base_batch(project_id: &str, base_sha: &str, attempt: u32) -> String {
     format!("{EXACT_BASE_BATCH_PREFIX}{project_id}:{base_sha}:{attempt}")
 }
 
-/// File the exact base's own whole-suite run of `lane` at `base_sha` for the
-/// queue, which has no job to file a requested check under. Each attempt is a
-/// merge-queue row under `base:<project>:<sha>:<attempt>` (so it is driven,
-/// re-armed and placed as a queue lane is, judged as its own base) whose
-/// observation is recorded as a requested run. Filing again returns the
-/// current attempt, re-arming it when a restart left it undriven; an attempt
-/// that ended without an observation is followed by the next, until
-/// [`EXACT_BASE_ATTEMPTS`] are spent.
 pub async fn file_merge_queue_exact_base(
     orch: &Orchestrator,
     project_id: &str,
@@ -531,24 +456,8 @@ pub async fn file_merge_queue_exact_base(
     })
 }
 
-/// The batch id readiness builds its lanes under. No row is ever filed with
-/// it, so a lane's warm machine is the one that last ran any batch of it.
 const READINESS_BATCH: &str = "readiness";
 
-/// Whether a batch of `lanes` in `project_id` could start now: no lane key
-/// they name has a batch open, and placement could run every one of them at
-/// once. The coordinator asks with the lanes it would seal, before it
-/// assembles a candidate, so each suite is resolved by the configuration at
-/// `revision`, the tip that candidate would build on.
-///
-/// Each lane is built as its driver builds it: its suite under the lane's
-/// explicit selector, its seat and warm machine, and the request and batch
-/// its run would submit. The fleet then prepares, plans and figures each one
-/// as its execution would, so the project's own rejections and setup
-/// requirements, the merge-queue class and peer gate, learned pricing, and a
-/// batch-isolated lane's exclusive admission within its batch all decide the
-/// answer. Wait on [`crate::fleet::Fleet::merge_queue_room_changes`] to ask
-/// again.
 pub async fn merge_queue_pool_ready(
     orch: &Orchestrator,
     project_id: &str,
@@ -565,8 +474,6 @@ pub async fn merge_queue_pool_ready(
         .await
 }
 
-/// The wire each of `lanes` would submit, in lane order, or `None` when a
-/// lane key they name already has a batch open.
 pub(super) async fn merge_queue_lane_wires(
     orch: &Orchestrator,
     project_id: &str,
@@ -621,8 +528,6 @@ pub(super) async fn merge_queue_lane_wires(
     Ok(Some(wires))
 }
 
-/// The executor id of the machine that most recently ran `lane`, which holds
-/// its pinned warm cell, when it is still enrolled.
 async fn warm_executor(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -643,7 +548,6 @@ async fn warm_executor(
     orch.fleet.executor_ids_named(&machine).into_iter().next()
 }
 
-/// Every row of `batch_id`, with the database it lives in.
 async fn batch_rows(
     orch: &Orchestrator,
     batch_id: &str,
@@ -663,9 +567,6 @@ async fn batch_rows(
     Ok(found)
 }
 
-/// Where each lane of a batch stands, by lane key. A lane this runner drives
-/// that is open with no live driver (its driver died with a restart the boot
-/// re-arm has not reached) is re-armed first.
 pub async fn reconcile_merge_queue_batch(
     orch: &Orchestrator,
     batch_id: &str,
@@ -700,9 +601,6 @@ pub async fn reconcile_merge_queue_batch(
     Ok(lanes)
 }
 
-/// Cancel every open lane of a batch: the one way a merge-queue lane is
-/// interrupted. Idempotent; a settled lane is left as it settled. Returns the
-/// lanes it asked to cancel.
 pub async fn abort_merge_queue_batch(
     orch: &Orchestrator,
     batch_id: &str,
@@ -720,8 +618,6 @@ pub async fn abort_merge_queue_batch(
     Ok(cancelled)
 }
 
-/// Drive one lane: resolve its suite at the candidate as its own base, run it
-/// in its seat, and settle the row with what it produced.
 pub(super) async fn drive(orch: &Orchestrator, db: Arc<LocalDb>, id: &str) {
     let Some(row) = load_for_drive(&db, id).await else {
         return;

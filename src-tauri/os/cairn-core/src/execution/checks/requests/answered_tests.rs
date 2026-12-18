@@ -1,16 +1,12 @@
 use super::*;
 use crate::execution::checks::requests::testing::{insert_request, row, row_fixture};
 
-/// What a resolved request's row carries: its project, placement, and the
-/// exact capture of `commit`, as 153341's row did.
 fn context(commit: &str) -> String {
     format!(
         r#"{{"governing_revision":{{"InTreeCommit":"{commit}"}},"project_key":"proj","placement":{{"selector":null,"verdict_platforms":["linux"],"executor_name":null,"note":null}},"capture":{{"authority":"exact","revision":"{commit}","headBefore":null,"headAfter":"{commit}","gitTree":null,"baseBranch":null,"baseCommit":null,"advanced":false,"attempts":null,"provenance":"exact snapshot of commit `{commit}`; not prepared against any base"}},"runtime_instruments":[]}}"#
     )
 }
 
-/// The requester node `j` of `row_fixture`'s requests, with a run a wake can
-/// reach.
 async fn seed_requester(orch: &Orchestrator) {
     orch.db
         .local
@@ -29,8 +25,6 @@ async fn seed_requester(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// A queued, resolved `suite` request at `tree` under `input`, filed by `j`
-/// with its settle wake armed as filing arms it.
 async fn queued(orch: &Orchestrator, suite: &str, tree: &str, input: &str, set: &str) -> String {
     let id = insert_request(
         orch,
@@ -49,8 +43,6 @@ async fn queued(orch: &Orchestrator, suite: &str, tree: &str, input: &str, set: 
     id
 }
 
-/// A complete, reusable green of `suite` at `tree` under `input`, recorded by
-/// `job` at `ran_at`, numbered `number`.
 async fn observe(
     orch: &Orchestrator,
     number: u64,
@@ -113,7 +105,6 @@ async fn told(orch: &Orchestrator, prefix: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// `j` parked in a checks wait on `id`, as `agent_waits` records one.
 async fn park(orch: &Orchestrator, id: &str, uri: &str) {
     let condition = serde_json::json!({
         "kind": "check_requests", "uri": uri, "project_id": "p", "ids": [id],
@@ -130,9 +121,6 @@ async fn park(orch: &Orchestrator, id: &str, uri: &str) {
         .unwrap();
 }
 
-/// A base-subtracting suite's green on the request's own tree, keyed against
-/// another base, is not reused: the request stays queued and says why, on its
-/// row, its page and its settle notice, naming the observation.
 #[tokio::test]
 async fn a_verdict_on_the_tree_under_another_key_is_noted_not_reused() {
     let (_root, orch) = row_fixture().await;
@@ -177,9 +165,6 @@ async fn a_verdict_on_the_tree_under_another_key_is_noted_not_reused() {
     );
 }
 
-/// [`observe`], recorded the way the ordinary reuse lookup reads it: this
-/// build, verdict environment `environment`, the in-tree definition, and its
-/// verdict-cache row.
 async fn observe_reusable(
     orch: &Orchestrator,
     number: u64,
@@ -205,8 +190,6 @@ async fn observe_reusable(
                 input,
                 schema,
                 number as i64,
-                // Another build with this build's check semantics: its
-                // verdicts answer exactly as this build's own would.
                 "source-v1:another-build",
                 environment,
                 cairn_checkenv::check_semantics_identity()
@@ -235,11 +218,6 @@ async fn observe_reusable(
     id
 }
 
-/// A verdict recorded under the request's own key while it queues answers it
-/// only as the ordinary reuse lookup would: it settles from the record,
-/// `cached`, and its filer's settle wake tells it. The same key in a verdict
-/// environment the request does not reuse under, or on a request that asked
-/// for a fresh run, leaves the request queued with a note saying so.
 #[tokio::test]
 async fn a_verdict_under_the_requests_own_key_settles_it_from_the_record() {
     let (_root, orch) = row_fixture().await;
@@ -298,9 +276,6 @@ async fn a_verdict_under_the_requests_own_key_settles_it_from_the_record() {
     assert_eq!(told(&orch, "[Check request settled]").await.len(), 1);
 }
 
-/// A same-key verdict already on the request's tree when it resolves needs no
-/// note when the reuse lookup admits it (reuse answers the request), and is
-/// named when that lookup refuses it or the request asked for a fresh run.
 #[tokio::test]
 async fn a_same_key_verdict_before_filing_is_named_unless_reuse_takes_it() {
     let (_root, orch) = row_fixture().await;
@@ -332,8 +307,6 @@ async fn a_same_key_verdict_before_filing_is_named_unless_reuse_takes_it() {
     }
 }
 
-/// A note lands only on an open request: one that settled first is told
-/// nothing, and an open one already carrying it is reported as such.
 #[tokio::test]
 async fn a_note_is_written_only_on_an_open_request() {
     let (_root, orch) = row_fixture().await;
@@ -347,10 +320,6 @@ async fn a_note_is_written_only_on_an_open_request() {
     assert_eq!(write_note(&orch.db.local, &open, "n").await, Noted::Already);
 }
 
-/// The wave answering the filer's later head, not the request's commit,
-/// leaves the request queued and tells its filer once, at queue urgency,
-/// without spending the settle wake its verdict still owes. A filer parked in
-/// a wait on its request is answered by the wait instead.
 #[tokio::test]
 async fn a_verdict_on_the_filers_later_head_tells_it_once() {
     let (_root, orch) = row_fixture().await;
@@ -399,8 +368,6 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
         1
     );
 
-    // A request naming the commit that was its filer's head when it filed (as
-    // 153341 did) is about its head: the later head's verdict is news to it.
     let at_head = queued(
         &orch,
         "rust-lint",
@@ -418,8 +385,6 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
         "an explicit revision filed at the filer's head is told of its later head"
     );
 
-    // A request naming an older revision explicitly is about that commit on
-    // purpose: the filer's later head says nothing about it.
     let explicit = queued(
         &orch,
         "rust-lint",
@@ -442,7 +407,6 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
     );
     assert!(reuse_note(&orch.db.local, "p", &explicit).await.is_none());
 
-    // Parked: the wait is the delivery.
     let parked = queued(&orch, "rust-tests", "T5", "K5", "").await;
     let parked_uri = row(&orch, &parked).await.uri("proj");
     park(&orch, &parked, &parked_uri).await;
@@ -487,10 +451,6 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
     );
 }
 
-/// A request no machine takes tells its filer once the not-placed bound has
-/// passed, in the words a `not_placed` wait uses for it, and once only: not
-/// again from a later refusal, nor after a restart forgets it was told. A
-/// filer parked in a wait on it is told by the wait.
 #[tokio::test]
 async fn a_request_no_machine_takes_tells_its_filer_once() {
     let (_root, orch) = row_fixture().await;

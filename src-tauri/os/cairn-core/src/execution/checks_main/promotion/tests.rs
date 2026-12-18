@@ -7,8 +7,6 @@ fn names(executor: &str) -> String {
     executor.to_string()
 }
 
-// --- judge: every refusal, without a store. ---
-
 fn row(selection: &str) -> CadenceRow {
     CadenceRow {
         id: "mq".into(),
@@ -353,8 +351,6 @@ fn rejections_are_told_from_retryable_failures() {
     .is_rejection());
 }
 
-// --- The ledger and main's readers, against a migrated database. ---
-
 async fn ledger_db(temp: &tempfile::TempDir) -> LocalDb {
     let db = LocalDb::open_migrated_for_test(temp.path().join("promotion.db"))
         .await
@@ -369,7 +365,6 @@ async fn ledger_db(temp: &tempfile::TempDir) -> LocalDb {
     db
 }
 
-/// A reusable green row sealed like the lane, on commit `commit`.
 async fn observe(
     db: &LocalDb,
     id: &str,
@@ -447,11 +442,6 @@ async fn main_row(
     .unwrap()
 }
 
-/// The control and the projection for both landing shapes: before promotion
-/// neither landing is covered, not even a fast-forward whose batch row sits on
-/// main's chain; after it, main's readers return the source row at the landed
-/// commit under the landed revision, and a backstop asking for genuine runs
-/// sees neither.
 #[tokio::test]
 async fn a_promoted_landing_answers_mains_readers_at_the_landed_commit() {
     for (shape, batch) in [("different SHA", "batch"), ("fast-forward", "landed")] {
@@ -497,7 +487,6 @@ async fn a_promoted_landing_answers_mains_readers_at_the_landed_commit() {
         );
 
         let base_chain = MainChain::from_log("landed\nbase\n");
-        // A branch based at the landed commit is judged by the promoted row.
         let BaseRowRead::Found(at_base, how) = row_at_base(
             &db,
             "p",
@@ -527,7 +516,6 @@ async fn a_promoted_landing_answers_mains_readers_at_the_landed_commit() {
             "{shape}: counted once"
         );
 
-        // A second call writes nothing.
         assert!(record(
             &db,
             LedgerKind::Promotion,
@@ -544,8 +532,6 @@ async fn a_promoted_landing_answers_mains_readers_at_the_landed_commit() {
     }
 }
 
-/// An exit lane's queue row is never main's by cadence, even on main's own
-/// commit; the promotion is its authority.
 #[tokio::test]
 async fn an_exit_lane_is_covered_only_through_its_promotion() {
     let temp = tempfile::tempdir().unwrap();
@@ -576,9 +562,6 @@ async fn an_exit_lane_is_covered_only_through_its_promotion() {
     assert!(main_row(&db, &typecheck, &chain, false).await.is_none());
 }
 
-/// A filtered batch run is a receipt only: no reader of main's result sees
-/// it, the source keeps its selection, and the database refuses to hold it,
-/// or a red, as a promotion.
 #[tokio::test]
 async fn a_filtered_row_stays_a_receipt_and_the_database_refuses_to_promote_it() {
     let temp = tempfile::tempdir().unwrap();
@@ -751,11 +734,6 @@ async fn only_this_projects_merge_queue_observations_are_found() {
     }
 }
 
-// --- The landing, against a real store. ---
-
-/// A landing main holds is on the default branch's first-parent chain with
-/// the base among its ancestors. A commit main has not reached yet is a wait;
-/// anything else is a refusal.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn only_a_landing_main_holds_yields_its_tree() {
@@ -827,13 +805,6 @@ async fn only_a_landing_main_holds_yields_its_tree() {
     );
 }
 
-// --- The entry point, end to end. ---
-
-/// A real batch row on a real landing, sealed by the lane contract the main
-/// cadence resolves at the landed commit, goes through project routing, the
-/// store, the governing revision and persistence: a full row is promoted once,
-/// a filtered one is recorded once, and a receipt naming another tree is
-/// refused.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn the_entry_point_promotes_a_real_batch_row_and_records_a_filtered_one_once() {
@@ -858,7 +829,6 @@ async fn the_entry_point_promotes_a_real_batch_row_and_records_a_filtered_one_on
         cairn_core_base::jj::coordinate_repository(&jj, &orch.config_dir, &repo).unwrap();
     let db = &orch.db.local;
 
-    // No machine knows this platform, so resolving the lane never places it.
     let platform = if std::env::consts::OS == "linux" {
         "macos"
     } else {
