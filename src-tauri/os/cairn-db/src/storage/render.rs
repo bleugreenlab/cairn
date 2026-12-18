@@ -1,17 +1,3 @@
-//! Shared view/render layer for batch reads, plus the archived-file render seam.
-//!
-//! Moved down from the mcp read handler into `storage` so `storage` carries no
-//! upward edge into the mcp layer (it will later descend into `cairn-db`); the mcp read
-//! layer re-exports it under the original `view` name so its consumers compile
-//! unchanged. This module is the single source of truth for turning a produced
-//! [`ReadSegment`] into its final
-//! text block: budget truncation on line boundaries, the single-huge-line
-//! character-fallback continuation (the dead-end fix), the always-valid continue
-//! footer, and the enriched `=== uri [suffix] ===` header. The per-source line
-//! extraction (numbered file text vs plain web/resource markdown) is thin and
-//! lives with the producers; everything that was previously duplicated in the
-//! cairn-cmd composer lives here.
-
 use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
 use cairn_common::token_meter::{Cut, TokenMeter};
 use std::cell::{Cell, RefCell};
@@ -22,11 +8,6 @@ use cairn_common::read::{
     Affordance, ImageBlock, NaturalUnit, ReadBatchEnvelope, ReadSegment, SegmentKind, SegmentMeta,
 };
 
-/// Build an `Error`-kind segment carrying an inline failure message for one
-/// target. A producer error never aborts a batch — it shows in place. Lives here
-/// beside the view layer (moved down from the mcp read handler) so `storage`
-/// reconstruction can build the same labeled-coordinate stub segments the live
-/// read builds, without an upward edge into the mcp layer.
 pub fn error_segment(uri: impl Into<String>, message: impl Into<String>) -> ReadSegment {
     ReadSegment::text(
         message.into(),
@@ -39,15 +20,7 @@ pub fn error_segment(uri: impl Into<String>, message: impl Into<String>) -> Read
     )
 }
 
-/// The render seam for an archived read's file bytes.
-///
-/// Reproducing a read's rendered [`ReadSegment`] requires the callback host's
-/// byte renderers and in-process symbol tools. The runtime supplies that
-/// implementation to its database handle before reading archived events.
 pub trait ArchivedFileRenderer: Send + Sync {
-    /// `composition` selects which era's read composition the segment is
-    /// produced under; the live read and the archival writer always pass
-    /// [`ReadComposition::Current`].
     fn produce_archived_file_segment(
         &self,
         target: &str,
@@ -55,38 +28,12 @@ pub trait ArchivedFileRenderer: Send + Sync {
         composition: ReadComposition,
     ) -> Result<ReadSegment, String>;
 
-    /// Whether any blob could ever reproduce `target`, decided from the target
-    /// alone: no bytes, no object store. `Err` names the refusing shape (a
-    /// `?branch` read, an `issue_history` request, a multi-file walk), and
-    /// [`Self::produce_archived_file_segment`] refuses exactly these targets,
-    /// so a caller that asks first never resolves a coordinate it cannot use.
     fn archived_target_support(&self, target: &str) -> Result<(), String>;
 }
 
-/// Which era's read composition an archived read is re-rendered under.
-///
-/// The archival rewrite recorded `content_render_sha` over the bytes the agent
-/// saw, and discarded them only after its own reconstruction reproduced them
-/// exactly. A reconstruction that no longer matches therefore means today's
-/// composition differs from the one the archiving build ran, not that the data
-/// is lost: the older composition is still fully determined and can be run
-/// again, with the recorded sha as the oracle.
-///
-/// This is a frozen decoder for old rows, not a second live renderer: nothing
-/// but reconstruction ever asks for an era other than `Current`. Delete
-/// `Summer2026` once every gitcoord row has been packed with verified bytes and
-/// its hot row evicted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadComposition {
-    /// What the live read renders now.
     Current,
-    /// The composition of the June and July 2026 builds that archived the first
-    /// gitcoord reads, as it stood before `fca088e48` (cairn/6792). A content
-    /// grep prints `name:N:text` on every row rather than under a heading,
-    /// `head_limit` caps output lines (context included) rather than matches, and
-    /// the header counts what the capped body shows with no window footer. The
-    /// fair-share estimate is the character formula of that era, with no
-    /// reservation for affordance blocks.
     Summer2026,
 }
 
@@ -105,34 +52,20 @@ fn bounded_uri_label(uri: &str) -> String {
     format!("{}…", &uri[..end])
 }
 
-/// How much of each target a composed read may carry, chosen by whoever the
-/// read is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadBudget {
-    /// The calling backend's declared client delivery limit, shared fairly
-    /// across targets, with a continue footer for whatever did not fit.
-    /// Tokens guide water-filling, not a separate context-saving cap.
-    Context { byte_ceiling: usize },
-    /// [`Self::Context`] for a caller that frames the composed segments with
-    /// up to `frame_bytes` of its own text: a `run` item served as a read,
-    /// whose result carries item headers and labels the read did not. The
-    /// composed text keeps that much under the client byte ceiling, so the
-    /// framed result still lands below it.
+    Context {
+        byte_ceiling: usize,
+    },
     FramedContext {
         byte_ceiling: usize,
         frame_bytes: usize,
     },
-    /// The read lands in code that parses it, with no context window to protect.
-    /// The caller's explicit window is the only content bound.
     Whole,
 }
 
-/// The per-item ceiling for command output returned to code. Reads do not
-/// share this bound: a read names content, rather than a process's output.
 pub const WHOLE_RUN_ITEM_BYTE_CEILING: usize = 8 << 20;
 
-/// Counts bytes as tokens. The whole-read composer's meter, where nothing is
-/// cut and counting only has to be cheap, and the tests' deterministic one.
 pub(crate) struct ByteMeter;
 
 impl TokenMeter for ByteMeter {
@@ -149,28 +82,15 @@ impl TokenMeter for ByteMeter {
     }
 }
 
-/// Bytes a windowed cut reads past the expected cut point, on top of a quarter
-/// of the expected span.
 const CUT_WINDOW_SLACK: u64 = 1024;
 
-/// One composition's meter: the caller's [`TokenMeter`], plus a memo of what it
-/// has measured of the segment bodies the composition borrows.
-///
-/// A composition renders each body many times over: once per probe of the
-/// byte-ceiling search, and once per pass of [`render_with`]'s shrinking loop.
-/// Without the memo every pass recounts the whole body, and without
-/// [`Self::body_cut`]'s window every cut tokenizes the whole body as well, which
-/// on a large read is seconds of metering before anything renders.
-///
-/// Entries are keyed by a text's address and length. That is sound because
-/// every keyed text is borrowed for `'t`, which is invariant, so no other text
-/// can occupy that address while the memo can still be asked about it.
-/// Transient texts such as headers and candidates go through [`Self::count`]
-/// unmemoized.
 struct Metering<'t, 'm> {
     meter: &'m dyn TokenMeter,
     counts: RefCell<HashMap<(usize, usize), u32>>,
     cuts: RefCell<HashMap<(usize, usize, u32), Cut>>,
+    // WHY: the memos are keyed by text address and length, which is sound only
+    // while `'t` is invariant; `PhantomData<&'t str>` would compile but let a
+    // shorter-lived text reuse a memoised address.
     borrowed: PhantomData<Cell<&'t str>>,
 }
 
@@ -188,12 +108,10 @@ impl<'t, 'm> Metering<'t, 'm> {
         }
     }
 
-    /// Count a text that lives only for this call.
     fn count(&self, text: &str) -> u32 {
         self.meter.count(text)
     }
 
-    /// Count a borrowed body text, once per composition.
     fn body_tokens(&self, text: &'t str) -> u32 {
         let key = text_key(text);
         if let Some(tokens) = self.counts.borrow().get(&key) {
@@ -204,16 +122,6 @@ impl<'t, 'm> Metering<'t, 'm> {
         tokens
     }
 
-    /// The meter's cut of a borrowed body text, taken over a prefix window of
-    /// it rather than the whole text.
-    ///
-    /// A meter's `cut` costs time in proportion to the text it is handed, not
-    /// to the budget, so cutting a megabyte body to a few thousand tokens would
-    /// otherwise pay for the megabyte. The window is sized from the text's mean
-    /// density and doubled until the cut lands with an eighth of the window
-    /// still ahead of it, far enough that where the window ends does not decide
-    /// the cut for ordinary text. Either way a prefix of the window is the same
-    /// string as that prefix of the text, so the cut keeps the meter's contract.
     fn body_cut(&self, text: &'t str, budget: u32) -> Cut {
         let tokens = u64::from(self.body_tokens(text).max(1));
         let expected = (u64::from(budget) + 1).saturating_mul(text.len() as u64) / tokens;
@@ -246,7 +154,6 @@ impl<'t, 'm> Metering<'t, 'm> {
     }
 }
 
-/// Resolve a possibly-negative offset against a total count (negative = tail).
 fn resolve_offset(offset: Option<i64>, total: usize) -> usize {
     match offset.unwrap_or(0) {
         raw if raw < 0 => total.saturating_sub(raw.unsigned_abs() as usize),
@@ -254,8 +161,6 @@ fn resolve_offset(offset: Option<i64>, total: usize) -> usize {
     }
 }
 
-/// A plain (un-numbered) line window over `raw`, used by the web and resource
-/// producers. The file producer windows + numbers in [`super`]'s renderer.
 pub struct LineWindow {
     pub body: String,
     pub total: usize,
@@ -263,13 +168,7 @@ pub struct LineWindow {
     pub shown: usize,
 }
 
-/// Window `raw` by lines (offset/limit, negative offset = tail), without
-/// numbering. Shared by web and resource segments.
 pub fn window_text_lines(raw: &str, offset: Option<i64>, limit: Option<usize>) -> LineWindow {
-    // Generated resource and web markdown often ends with one or more formatting
-    // newlines. They should not create a phantom final page after the whole
-    // meaningful body has already been shown; internal blank lines remain real
-    // lines because only the tail is normalized.
     let normalized = raw.trim_end_matches(['\r', '\n']);
     let lines: Vec<&str> = normalized.lines().collect();
     let total = lines.len();
@@ -295,8 +194,6 @@ pub fn window_text_lines(raw: &str, offset: Option<i64>, limit: Option<usize>) -
     }
 }
 
-/// Water-filling fair share of `total_budget` across segment lengths: short
-/// segments take exactly what they need and donate the remainder to longer ones.
 fn fair_share_budgets(lengths: &[u32], total_budget: u32) -> Vec<u32> {
     if lengths.is_empty() {
         return Vec::new();
@@ -329,10 +226,6 @@ fn fair_share_budgets(lengths: &[u32], total_budget: u32) -> Vec<u32> {
     }
     budgets
 }
-
-// ---------------------------------------------------------------------------
-// Continue-URI helpers (ported from the cairn-cmd composer).
-// ---------------------------------------------------------------------------
 
 fn target_with_query_param(uri: &str, key: &str, value: usize) -> String {
     let split = match split_target_query(uri) {
@@ -379,7 +272,6 @@ fn target_query_usize(uri: &str, key: &str) -> Option<usize> {
     })
 }
 
-/// The prefix of `text` holding its first `lines` lines.
 fn through_line(text: &str, lines: usize) -> &str {
     match text.match_indices('\n').nth(lines.saturating_sub(1)) {
         Some((newline, _)) if lines > 0 => &text[..newline],
@@ -388,9 +280,6 @@ fn through_line(text: &str, lines: usize) -> &str {
     }
 }
 
-/// How many whole units a body cut keeps, from the ends its producer declared
-/// (`SegmentMeta::unit_ends`). A character-fallback cut keeps only a prefix
-/// of the first line, which completes no unit.
 fn units_kept(ends: &[usize], cut: &BodyCut<'_>) -> usize {
     if cut.char_offset.is_some() {
         return 0;
@@ -398,9 +287,6 @@ fn units_kept(ends: &[usize], cut: &BodyCut<'_>) -> usize {
     ends.partition_point(|end| *end <= cut.shown_lines)
 }
 
-/// Continue URI for a line/file-unit window. When `char_offset` is set, the
-/// single-huge-line fallback fired: resume at the *same* line and skip the shown
-/// characters, so the continue strictly advances within the line.
 fn line_continue_target(
     uri: &str,
     offset: usize,
@@ -434,29 +320,12 @@ fn line_continue_target(
     }
 }
 
-/// A rendered footer and the URI its `continue:` names, built from one
-/// computed target so [`SegmentMeta::continuation`] and the text a reader sees
-/// can never disagree.
-///
-/// Every footer this module builds keeps one invariant: starting from any
-/// first page and following each `continue:` until a page names none delivers
-/// every unit of the target (a line, a record, a turn, a grep match or file)
-/// exactly once, in order, with nothing skipped. A continuation therefore
-/// names the NEXT page, never a wider window over what was already shown
-/// and never the same start under a smaller limit; a page the budget cuts is
-/// recounted in whole units (`SegmentMeta::unit_ends`,
-/// `record_prelude_lines`) so its continuation resumes at the first unit it
-/// did not deliver. A cut that keeps no whole unit names no continuation and
-/// says how to narrow the read instead, because re-reading it would loop.
-/// The walk tests at the bottom of this file pin the invariant for grep,
-/// records and line windows.
 struct Footer {
     text: String,
     continuation: Option<String>,
 }
 
 impl Footer {
-    /// A footer whose text ends `continue: {target}]`.
     fn continuing(prose: String, target: String) -> Self {
         Self {
             text: format!("{prose}continue: {target}]"),
@@ -487,9 +356,6 @@ fn line_footer(
     )
 }
 
-/// Continue footer for a `Record` page: advance `offset` by the items already
-/// emitted, in the resource's own unit. Only called when a further page exists;
-/// `total` is omitted when the producer cannot count the collection.
 fn record_footer(
     uri: &str,
     offset: usize,
@@ -510,20 +376,10 @@ fn record_footer(
     )
 }
 
-/// The footer of a grep body, when it carries less than the whole result.
-/// Shaped like the line-window footer because it answers the same question:
-/// what did I see, out of what, and how do I get the rest. A grep pages its
-/// results with `head_offset` (results skipped) beside `head_limit` (results
-/// shown), so the continuation advances `head_offset` past the results this
-/// page delivered and keeps `head_limit`: the next page holds the next
-/// results and none of these. A page the budget cut is recounted through the
-/// producer's `unit_ends`.
 fn grep_footer(meta: &SegmentMeta, cut: &BodyCut<'_>) -> Option<Footer> {
     let noun = meta.unit_noun.as_deref().unwrap_or("matches");
     let total = meta.total_units?;
     let skipped = target_query_usize(&meta.uri, "head_offset").unwrap_or(0);
-    // The window's own size: `grep_shown` when it elided anything, otherwise
-    // the body is the whole result.
     let produced = meta.grep_shown.unwrap_or(total);
     let (shown, reason) = if cut.budget_truncated {
         let kept = meta
@@ -566,25 +422,16 @@ fn grep_footer(meta: &SegmentMeta, cut: &BodyCut<'_>) -> Option<Footer> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Enriched header suffix grammar.
-// ---------------------------------------------------------------------------
-
 fn line_unit(meta: &SegmentMeta) -> bool {
     matches!(meta.natural_unit, NaturalUnit::Line | NaturalUnit::File)
 }
 
-/// The offset a line window asked for, when it starts past the end of a
-/// non-empty body and so shows nothing. The window clamps its start to the
-/// body's end, so the offset the reader typed is read back from the target.
 fn offset_past_end(meta: &SegmentMeta, shown: usize) -> Option<usize> {
     let total = meta.total_units.filter(|total| *total > 0)?;
     (line_unit(meta) && shown == 0 && meta.offset >= total)
         .then(|| target_query_usize(&meta.uri, "offset").unwrap_or(meta.offset))
 }
 
-/// The sentence an empty line window carries in place of a body, when its
-/// offset is past the end: how long the body is, and how to read it.
 fn past_end_sentence(meta: &SegmentMeta, shown: usize) -> Option<String> {
     if !matches!(
         meta.kind,
@@ -605,12 +452,7 @@ fn past_end_sentence(meta: &SegmentMeta, shown: usize) -> Option<String> {
     ))
 }
 
-/// The terse suffix projection for a segment, or `None` when no useful count
-/// fits (directory, image, non-content state, or an empty body).
 fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
-    // A pushdown collection reports `N of M issues`/`messages` in its natural
-    // unit. When the total is not cheaply knowable (messages), the suffix is
-    // omitted and the header stays bare.
     if matches!(meta.natural_unit, NaturalUnit::Record | NaturalUnit::Turn) {
         let noun = meta.unit_noun.as_deref()?;
         return match meta.total_units {
@@ -637,21 +479,12 @@ fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
             ))
         }
         SegmentKind::Grep => {
-            // The counts describe the COMPLETE result, so the header answers
-            // "how many are there".
             let counts = match (meta.match_count, meta.file_count) {
                 (Some(matches), Some(files)) => format!("{matches} matches in {files} files"),
                 (Some(matches), None) => format!("{matches} matches"),
-                // A `files_with_matches` grep has no match dimension: its body is
-                // the list of files that matched, so the file count is the honest
-                // count. Without it the header falls silent and a hit reads like a
-                // miss.
                 (None, Some(files)) => format!("{files} files"),
                 (None, None) => return None,
             };
-            // A `head_limit` window makes the body a sample of that result, and
-            // saying so here is the whole difference between a partial
-            // enumeration and a wrong one.
             match (meta.grep_shown, meta.total_units, meta.unit_noun.as_deref()) {
                 (Some(shown), Some(total), Some(noun)) => {
                     Some(format!("{counts}; {shown} of {total} {noun} shown"))
@@ -664,10 +497,6 @@ fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
     }
 }
 
-/// The display label for an image read's durable reference: the target's final
-/// path segment (`file:plots/fig.png` -> `fig.png`, `cairn:~/browser?screenshot`
-/// -> `browser`), falling back to the whole identity when there is nothing
-/// shorter to say.
 fn image_label(uri: &str) -> &str {
     let identity = uri.split('?').next().unwrap_or(uri);
     let tail = identity
@@ -675,30 +504,12 @@ fn image_label(uri: &str) -> &str {
         .next()
         .filter(|segment| !segment.is_empty())
         .unwrap_or(identity);
-    // A legacy hash-addressed image would otherwise be labeled with its own
-    // 64-character content hash, which says nothing. Friendly image URIs need no
-    // substitute: their own tail is a short ordinal.
     if tail.len() == 64 && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
         return "image";
     }
     tail.strip_prefix("file:").unwrap_or(tail)
 }
 
-/// The durable-reference trailer for a segment's promoted images: one markdown
-/// reference per stored image, appended after the body and any continue footer.
-///
-/// This trailer is the *only* part of an image read that survives into the
-/// transcript. The base64 [`ImageBlock`] rides beside the text as a native
-/// content block and reaches the agent alone; a recorded tool result keeps text.
-/// Composing the reference here — in the one composer both the live batch and
-/// archival reconstruction run — keeps the two byte-identical and means no
-/// producer has to know about durable storage. A block with no `uri` (nothing was
-/// promoted, or a legacy archived read reconstructed from bytes alone) renders
-/// nothing, exactly as before.
-///
-/// Each image's place in the segment is just after its own reference line, so
-/// the reference and the bytes arrive together; an un-promoted image sits
-/// where its line would have been.
 fn image_reference_trailer(images: &[ImageBlock], target: &str) -> ImageTrailer {
     let label = image_label(target);
     let mut trailer = ImageTrailer::default();
@@ -711,16 +522,13 @@ fn image_reference_trailer(images: &[ImageBlock], target: &str) -> ImageTrailer 
     trailer
 }
 
-/// A segment's image-reference trailer, and where in it each image sits.
 #[derive(Default)]
 struct ImageTrailer {
     text: String,
-    /// Per image, in order: the offset into `text` just after its reference.
     ends: Vec<usize>,
 }
 
 impl ImageTrailer {
-    /// Append the trailer to `text` and return `images` placed in it.
     fn push_onto(&self, text: &mut String, images: &[ImageBlock]) -> Vec<ImageBlock> {
         let start = text.len();
         text.push_str(&self.text);
@@ -732,10 +540,6 @@ impl ImageTrailer {
     }
 }
 
-/// The segment's `=== uri [suffix] ===` fence, followed by the adjustments
-/// the read made to carry the request out and then the producer's notes, one
-/// per line. They ride the header rather than the body, so line counts and
-/// continuation offsets are the body's own.
 fn header(meta: &SegmentMeta, shown: usize, truncated: bool) -> String {
     let mut fence = header_with_suffix(
         meta,
@@ -748,8 +552,6 @@ fn header(meta: &SegmentMeta, shown: usize, truncated: bool) -> String {
     fence
 }
 
-/// A producer's stated time as the header suffix carries it: milliseconds,
-/// or seconds to one decimal past ten of them.
 fn elapsed_label(ms: u64) -> String {
     if ms < 10_000 {
         format!("{ms} ms")
@@ -758,11 +560,6 @@ fn elapsed_label(ms: u64) -> String {
     }
 }
 
-/// The label a composed read frames a rendered segment with: its URI and
-/// bracketed suffix, without the `=== … ===` fence. `meta` is the rendered
-/// segment's final metadata (an envelope's `segments`), whose `shown_units` and
-/// `truncated` are what the frame was rendered from, so this reproduces that
-/// frame's label exactly. For a caller that frames segments its own way.
 pub fn segment_label(meta: &SegmentMeta) -> String {
     label_with_suffix(
         meta,
@@ -779,8 +576,6 @@ fn label_with_suffix(meta: &SegmentMeta, suffix: Option<String>) -> String {
     if matches!(meta.kind, SegmentKind::Error) {
         return format!("{} [error]", meta.uri);
     }
-    // The revision leads: which tree answered comes before how much of it is
-    // shown, so a stale or mid-sync read cannot pass as a current one.
     let suffix = match (meta.revision.as_deref(), suffix) {
         (Some(revision), Some(suffix)) => Some(format!("{revision}; {suffix}")),
         (Some(revision), None) => Some(revision.to_string()),
@@ -796,15 +591,9 @@ fn label_with_suffix(meta: &SegmentMeta, suffix: Option<String>) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Segment rendering.
-// ---------------------------------------------------------------------------
-
-/// A segment rendered to its final composed text block plus finalized metadata.
 pub struct RenderedSegment {
     pub text: String,
     meta: SegmentMeta,
-    /// The segment's images, each placed in `text` after its reference line.
     images: Vec<ImageBlock>,
 }
 
@@ -828,8 +617,6 @@ fn ceil_char_boundary(text: &str, mut byte: usize) -> usize {
     byte
 }
 
-/// The numbering prefix length of a file-text line (`"{:>6}\t"` and wider), or 0
-/// for un-numbered bodies. Used to derive a text-relative `char_offset`.
 fn numbering_prefix_len(line: &str) -> usize {
     line.find('\t').map(|tab| tab + 1).unwrap_or(0)
 }
@@ -839,16 +626,9 @@ struct BodyCut<'t> {
     shown_lines: usize,
     budget_truncated: bool,
     char_offset: Option<usize>,
-    /// For a cut on a line boundary, the length of the body prefix through the
-    /// newline it stopped before. For a meter whose prefix counts never shrink
-    /// as the prefix grows and whose cut is the longest prefix in budget, every
-    /// smaller budget that still covers this prefix cuts at the same newline.
     through_newline: Option<usize>,
 }
 
-/// Cut `body` to `budget` tokens on a line boundary. When even the first line
-/// alone exceeds the budget, fall back to a token-truncated prefix of that
-/// line and report a text-relative `char_offset` so the continue URI advances.
 fn cut_body<'t>(
     body: &'t str,
     budget: u32,
@@ -865,8 +645,6 @@ fn cut_body<'t>(
             through_newline: None,
         };
     }
-    // Keep only whole lines that fit. When at least one newline precedes the
-    // budget, cut there; the first line then fits and no char fallback is needed.
     let safe_end = safe_char_boundary(body, meter.body_cut(body, budget).byte_offset);
     if let Some(newline) = body[..safe_end].rfind('\n') {
         let cut = &body[..newline];
@@ -878,15 +656,12 @@ fn cut_body<'t>(
             through_newline: Some(newline + 1),
         };
     }
-    // No complete line fits: the first line alone exceeds the budget. Character
-    // fallback — show a prefix and report a text-relative char_offset.
     let first_line = body.lines().next().unwrap_or(body);
     let prefix_len = if numbered {
         numbering_prefix_len(first_line)
     } else {
         0
     };
-    // Keep at least one text character so the continue URI strictly advances.
     let min_end = ceil_char_boundary(first_line, (prefix_len + 1).min(first_line.len()));
     let mut end = safe_char_boundary(first_line, meter.body_cut(first_line, budget).byte_offset);
     if end < min_end {
@@ -906,16 +681,10 @@ fn cut_body<'t>(
     }
 }
 
-/// Render one produced segment to its final text block under `budget` tokens,
-/// emitting the enriched header, body, an always-valid continue footer, and any
-/// issue history. Updates `meta.shown_units`, `truncated`, and `char_continuation`.
 pub fn render_segment(seg: ReadSegment, budget: u32, meter: &dyn TokenMeter) -> RenderedSegment {
     render_with(&seg, seg.history.as_deref(), budget, &Metering::new(meter))
 }
 
-/// [`render_segment`] of a borrowed segment, carrying `history` in place of the
-/// segment's own (a fitting pass sheds it) and metering through one
-/// composition's memo.
 fn render_with<'t>(
     seg: &'t ReadSegment,
     history: Option<&str>,
@@ -940,8 +709,6 @@ fn render_with<'t>(
 
     let logical_full_lines = (meta.shown_units > 0).then_some(meta.shown_units);
     let full_lines = logical_full_lines.unwrap_or_else(|| body.lines().count());
-    // A line/file window that ends before EOF needs a footer even when the
-    // budget was not the limiting factor.
     let window_short = line_unit(&meta)
         && meta
             .total_units
@@ -961,8 +728,6 @@ fn render_with<'t>(
             content_budget.saturating_sub(fixed_tokens)
         };
         let cut = cut_body(body, body_budget, numbered, logical_full_lines, meter);
-        // A grep window that elided matches is a truncated read like any other:
-        // a structured consumer must be able to see that without re-deriving it.
         let truncated = cut.budget_truncated
             || window_short
             || cut.char_offset.is_some()
@@ -980,7 +745,6 @@ fn render_with<'t>(
 
         let footer = match meta.natural_unit {
             NaturalUnit::Match => grep_footer(&meta, &cut),
-            // Record/turn pages are rendered by render_record_segment, never here.
             NaturalUnit::Record | NaturalUnit::Turn => None,
             NaturalUnit::Line | NaturalUnit::File => {
                 let total = meta.total_units.unwrap_or(meta.offset + cut.shown_lines);
@@ -1030,37 +794,18 @@ fn render_with<'t>(
     }
 }
 
-/// The content budget of the shrinking loop's next pass that can cut
-/// differently. Every pass at or above `keeps_lines_from` cuts the same lines
-/// as the pass that just missed, so it rebuilds the same candidate, misses by
-/// the same `step` and shrinks again; the answer is the first budget of that
-/// sequence (`budget`, `budget - step`, ...) below `keeps_lines_from`.
 fn skip_passes_keeping_lines(budget: u32, step: u32, keeps_lines_from: u32) -> u32 {
     if budget < keeps_lines_from {
         return budget;
     }
     let passes = u64::from(budget - keeps_lines_from) / u64::from(step) + 1;
-    // At most `budget`, since the subtraction saturates.
     u64::from(budget).saturating_sub(passes * u64::from(step)) as u32
 }
 
-/// Render one segment's standalone section text (header + body + footer) — the
-/// exact bytes it contributes between separators in a composed batch. The budget
-/// is effectively unbounded, so a section that was not truncated in its original
-/// batch renders byte-identically here. Shared by archival's write side (the
-/// needle it searches for in the stored composed result) and reconstruction (the
-/// fill it splices back into a hybrid-read skeleton placeholder), exactly as
-/// [`assemble`] is shared between the live and reconstructed composition.
 pub(crate) fn render_section_text(seg: ReadSegment, meter: &dyn TokenMeter) -> String {
     render_segment(seg, u32::MAX, meter).text
 }
 
-/// The records a budget-cut body still carries. An uncut body carries the
-/// producer's whole window. A cut body can be counted only when the producer
-/// declared its line framing (`record_prelude_lines` leading lines, then one
-/// line per record); without it the count is unknown, and reporting the
-/// producer's window instead would hand out a continuation that skips every
-/// record the cut dropped.
 fn retained_records(meta: &SegmentMeta, cut: &BodyCut<'_>, produced_shown: usize) -> Option<usize> {
     if !cut.budget_truncated {
         return Some(produced_shown);
@@ -1069,8 +814,6 @@ fn retained_records(meta: &SegmentMeta, cut: &BodyCut<'_>, produced_shown: usize
         return Some(units_kept(ends, cut).min(produced_shown));
     }
     let prelude_lines = meta.record_prelude_lines?;
-    // A character-fallback cut keeps only a prefix of the first line, which
-    // is never a complete record.
     let complete_lines = if cut.char_offset.is_some() {
         0
     } else {
@@ -1083,10 +826,6 @@ fn retained_records(meta: &SegmentMeta, cut: &BodyCut<'_>, produced_shown: usize
     )
 }
 
-/// The `limit` a re-read of an uncounted cut page should ask for: the window
-/// scaled by the fraction of the body that fit, always strictly smaller than
-/// the window so repeated re-reads converge on a page that fits whole. `None`
-/// when the window is already a single record.
 fn smaller_record_limit(
     meta: &SegmentMeta,
     produced_shown: usize,
@@ -1103,13 +842,6 @@ fn smaller_record_limit(
     Some((scaled as usize).clamp(1, window - 1))
 }
 
-/// Footer for a budget-cut page whose records could not be counted (its
-/// producer declared no framing, as with a single JSON document). Such a page
-/// delivers none of its records, so its continuation keeps the page's start
-/// and lowers `limit`: following it delivers each record once, on the first
-/// page small enough to fit whole.
-/// The address a record page continues at: the one its producer named, else
-/// the one that was read.
 fn continuation_target(meta: &SegmentMeta) -> &str {
     meta.continue_at.as_deref().unwrap_or(&meta.uri)
 }
@@ -1131,9 +863,6 @@ fn uncounted_record_footer(uri: &str, noun: &str, smaller_limit: Option<usize>) 
     }
 }
 
-/// A framed page whose first unit alone exceeds the read budget: the part of
-/// that unit that fits, a footer naming it as partial, and a continuation
-/// from the unit after it.
 fn oversized_unit_segment(
     mut meta: SegmentMeta,
     kept: &str,
@@ -1182,14 +911,6 @@ fn oversized_unit_segment(
     RenderedSegment { text, meta, images }
 }
 
-/// Render a `Record` collection page. The body is already item-windowed by the
-/// producer, so the item counts (`shown`/`total`) come from `meta`, never from
-/// body line counts. Budget truncation on line boundaries is only a safety net;
-/// the agent's `limit` is what bounds the page. The header, footer, and the
-/// continuation's `offset` always describe the records actually rendered: a
-/// cut page is recounted through its declared line framing, and a cut page
-/// with no framing claims no count and continues from its own start under a
-/// smaller `limit` (see [`retained_records`]).
 fn render_record_segment<'t>(
     seg: &'t ReadSegment,
     history: Option<&str>,
@@ -1225,14 +946,9 @@ fn render_record_segment<'t>(
             None => "truncated".into(),
         };
         let smaller_limit = smaller_record_limit(&meta, produced_shown, body, cut.body);
-        // Zero is the only count this page can vouch for; `truncated` says
-        // the body holds more than that.
         meta.shown_units = 0;
         meta.truncated = true;
         let mut text = header_with_suffix(&meta, Some(suffix));
-        // A prefix of records that cannot be counted would be delivered again
-        // by the smaller page that follows; only a single record, which has
-        // no smaller page, shows the part of itself that fits.
         if smaller_limit.is_none() && !cut.body.is_empty() {
             text.push('\n');
             text.push_str(cut.body);
@@ -1246,16 +962,10 @@ fn render_record_segment<'t>(
         text.push_str(&history_suffix);
         return RenderedSegment { text, meta, images };
     };
-    // A multi-line record the cut split is left out whole: the page ends at
-    // the last record it delivers entire, which is where its continuation
-    // resumes, so no record is shown in part and then again.
     let kept_body = match meta.unit_ends.as_deref() {
         Some(ends) if cut.budget_truncated && shown > 0 => through_line(cut.body, ends[shown - 1]),
         _ => cut.body,
     };
-    // A page whose first unit alone outgrows the budget shows what of it fits
-    // and says so; its continuation moves past that unit, which no page of
-    // this budget could deliver whole.
     if cut.budget_truncated && shown == 0 && produced_shown > 0 && meta.unit_ends.is_some() {
         return oversized_unit_segment(
             meta,
@@ -1268,15 +978,10 @@ fn render_record_segment<'t>(
     }
     let blocked_oversized_record =
         cut.budget_truncated && shown == 0 && (produced_shown > 0 || cut.char_offset.is_some());
-    // A continuation advances `offset` by the units shown under the same
-    // `limit`, so a page that showed none (a `limit=0` read) would hand a
-    // mechanical follower its own URI back forever.
     let more = !blocked_oversized_record
         && shown > 0
         && match meta.total_units {
             Some(total) => meta.offset + shown < total,
-            // An uncounted collection continues when its producer saw records
-            // past this page, or when the budget cut records the page carried.
             None => meta.more_records || shown < produced_shown,
         };
     let truncated = cut.budget_truncated || more;
@@ -1316,16 +1021,12 @@ fn render_record_segment<'t>(
     RenderedSegment { text, meta, images }
 }
 
-/// One column of a record too large to read: its name, its size in bytes, and
-/// the top-level keys of its value when that value is a JSON object.
 struct RecordColumn {
     name: String,
     bytes: usize,
     keys: Vec<String>,
 }
 
-/// The columns of the first record of a line-framed SQL page, read from its
-/// `columns` line and `row` line (`format=json`) or its TSV header and row.
 fn record_columns(prelude: &[&str], record: &str, json: bool) -> Vec<RecordColumn> {
     let object_keys = |text: &str| match serde_json::from_str::<serde_json::Value>(text) {
         Ok(serde_json::Value::Object(map)) => map.keys().take(6).cloned().collect(),
@@ -1381,8 +1082,6 @@ fn record_columns(prelude: &[&str], record: &str, json: bool) -> Vec<RecordColum
         .collect()
 }
 
-/// A slice length that fits `bytes` with room to spare, rounded down to a
-/// figure a reader can type.
 fn round_slice(bytes: usize) -> usize {
     let spare = bytes * 4 / 5;
     match spare {
@@ -1392,8 +1091,6 @@ fn round_slice(bytes: usize) -> usize {
     }
 }
 
-/// The home `@cairn/sdk`'s `db(home)` opens for the database root `root`:
-/// `cairn://db` itself, or the thread whose `<home>/db` it is.
 fn sdk_db_home(root: &str) -> &str {
     if root == "cairn://db" {
         root
@@ -1402,12 +1099,6 @@ fn sdk_db_home(root: &str) -> &str {
     }
 }
 
-/// The reply for a page whose first record alone outgrows the read budget
-/// (`budget` tokens for the body): how large the record is against that
-/// budget, which columns make it so, and, for a `?sql=` read, the three ways
-/// to get it — from code, which is not budgeted; a `substr` slice sized to
-/// fit; or `json_extract` of the fields wanted. One JSON error object under
-/// `format=json`, one line of text otherwise.
 fn oversized_record_refusal(
     meta: &SegmentMeta,
     body: &str,
@@ -1511,8 +1202,6 @@ fn oversized_record_refusal(
     .to_string()
 }
 
-/// Render a standalone segment under the calling backend's client delivery
-/// limit. This is the single-target counterpart to [`assemble`].
 pub fn render_segment_bounded(
     seg: ReadSegment,
     meter: &dyn TokenMeter,
@@ -1523,8 +1212,6 @@ pub fn render_segment_bounded(
     if let Some(rendered) = render_segment_fitting(&seg, history, &meter, None, byte_ceiling) {
         return rendered;
     }
-    // With no history to shed, a second pass would render the first one's
-    // sections plus a marker, which cannot fit where they did not.
     if history.is_some() {
         if let Some(rendered) = render_segment_fitting(
             &seg,
@@ -1548,12 +1235,6 @@ pub fn render_segment_bounded(
     overflow
 }
 
-/// The least a context read of `segments` can carry: every target's frame and
-/// `continue:` footer around one unit of its body, so a continuation always
-/// moves forward, with the history and affordances a tight read sheds already
-/// shed. Measured from this composer's own rendering, as a client joins its
-/// text around images. What a model-facing read reserves ahead of the
-/// reminders claimed beside it.
 pub fn context_structure_bytes(segments: &[ReadSegment], meter: &dyn TokenMeter) -> usize {
     let meter = Metering::new(meter);
     let share = FairShare::new(segments, Carried::NEITHER, &meter, ReadComposition::Current);
@@ -1561,7 +1242,6 @@ pub fn context_structure_bytes(segments: &[ReadSegment], meter: &dyn TokenMeter)
         .reserved
         .saturating_add(u32::try_from(segments.len()).unwrap_or(u32::MAX));
     let envelope = compose_at_budget(segments, Carried::NEITHER, &share, false, &meter, least);
-    // Shedding metadata leaves a marker in its place; reserve the longest.
     let sheds = segments.iter().any(|segment| {
         segment.affordance.is_some()
             || segment
@@ -1618,13 +1298,6 @@ fn render_segment_fitting<'t>(
     best
 }
 
-// ---------------------------------------------------------------------------
-// Batch assembly.
-// ---------------------------------------------------------------------------
-
-/// Which optional parts of its segments a composition pass carries. The
-/// fitting passes shed affordances, then history, to get under the client byte
-/// ceiling.
 #[derive(Clone, Copy)]
 struct Carried {
     affordances: bool,
@@ -1645,8 +1318,6 @@ impl Carried {
         history: false,
     };
 
-    /// A block the reader asked for whole (`affordance=full`) is carried by
-    /// every pass: it is what the read is for, so it is never shed.
     fn affordance(self, segment: &ReadSegment) -> Option<&Affordance> {
         segment
             .affordance
@@ -1659,8 +1330,6 @@ impl Carried {
     }
 }
 
-/// Estimated untruncated length of a segment's text block, for fair-share
-/// budgeting: header (with suffix slack), body, a footer allowance, and history.
 fn estimate_len(
     segment: &ReadSegment,
     history: Option<&str>,
@@ -1682,10 +1351,6 @@ fn estimate_len(
     meter.count(&estimate)
 }
 
-/// [`estimate_len`] as the [`ReadComposition::Summer2026`] builds computed it,
-/// in characters: a bare `=== uri ===` header plus 28 of suffix slack, the body
-/// and its separating newline, the 220-character footer allowance, and history
-/// with its blank line.
 fn summer2026_estimate_len(segment: &ReadSegment, history: Option<&str>) -> u32 {
     let header = format!("=== {} ===", segment.meta.uri).len() + 28;
     let history = history.map_or(0, |history| history.len() + 2);
@@ -1701,12 +1366,8 @@ fn summer2026_estimate_len(segment: &ReadSegment, history: Option<&str>) -> u32 
     u32::try_from(estimate).unwrap_or(u32::MAX)
 }
 
-/// One pass's fair-share inputs. None depends on the batch budget, so the
-/// byte-ceiling search computes them once per pass rather than once per probe.
 struct FairShare {
     lengths: Vec<u32>,
-    /// Tokens for the separators between sections and for the affordance
-    /// blocks after them, reserved before the remainder is water-filled.
     reserved: u32,
     affordances: Vec<Affordance>,
 }
@@ -1724,8 +1385,6 @@ impl FairShare {
             .collect();
         let separators = meter.count(&"\n".repeat(segments.len().saturating_sub(1)));
         let affordances = distinct_affordances(segments, carried);
-        // The Summer 2026 composer appended affordance blocks after the
-        // budgeted sections without reserving room for them.
         let blocks: u32 = match composition {
             ReadComposition::Current => affordances
                 .iter()
@@ -1740,8 +1399,6 @@ impl FairShare {
         }
     }
 
-    /// The batch budget at which every section gets its whole estimate, so no
-    /// target is cut for the budget's sake.
     fn full_budget(&self) -> u32 {
         self.lengths
             .iter()
@@ -1750,11 +1407,6 @@ impl FairShare {
     }
 }
 
-/// Whether a context read of `segments` delivers every target's content whole
-/// beside every affordance block, within `budget`. When it would not, a caller
-/// that can shorten its affordance blocks does so before any content is cut:
-/// the blocks are the least load-bearing text in a read. A whole read always
-/// composes whole (it refuses an oversized target rather than cutting it).
 pub fn composes_whole(
     segments: &[ReadSegment],
     budget: ReadBudget,
@@ -1781,14 +1433,6 @@ pub fn composes_whole(
     cairn_common::delivery::delivered_text_bytes(&envelope.text, &envelope.images) <= ceiling
 }
 
-/// Compose produced segments into one envelope under a single budget. Affordances
-/// are deduped by `(kind, block)` and appended once after all content, so
-/// truncation can never cut them.
-///
-/// Shared by the live `read_batch` dispatch ([`super::batch`]) and archival
-/// reconstruction ([`crate::storage::events::reconstruct`]): both feed a `Vec<ReadSegment>`
-/// through this one composer so a reconstructed read reproduces the live envelope
-/// byte-for-byte.
 pub fn assemble(
     segments: Vec<ReadSegment>,
     budget: ReadBudget,
@@ -1797,9 +1441,6 @@ pub fn assemble(
     assemble_inner(segments, false, budget, meter)
 }
 
-/// Compose a batch while retaining each final, post-budget segment body in the
-/// envelope. The bodies exclude the generated `=== uri [suffix] ===` header but
-/// include continuation footers and history exactly as rendered in `text`.
 pub fn assemble_with_bodies(
     segments: Vec<ReadSegment>,
     budget: ReadBudget,
@@ -1808,14 +1449,11 @@ pub fn assemble_with_bodies(
     assemble_inner(segments, true, budget, meter)
 }
 
-/// Recompose archived reads written under the former character budget, with
-/// the fair-share estimate of `composition`'s era.
 pub fn assemble_legacy_chars(
     segments: Vec<ReadSegment>,
     meter: &dyn TokenMeter,
     composition: ReadComposition,
 ) -> ReadBatchEnvelope {
-    // Historical character-budget envelopes must reconstruct byte-for-byte.
     assemble_at_budget(segments, false, meter, 45 * 1000, composition)
 }
 
@@ -1845,9 +1483,6 @@ fn assemble_inner(
         return envelope;
     }
 
-    // Each later pass sheds something more. One with nothing to shed would
-    // render the previous pass's sections under a marker no shorter than that
-    // pass's, which cannot fit where they did not, so it is not run.
     if segments.iter().any(|segment| segment.affordance.is_some()) {
         if let Some(envelope) = assemble_fitting(
             &segments,
@@ -1966,9 +1601,6 @@ fn assemble_fitting<'t>(
         return Some(first);
     }
 
-    // Recompose at progressively tighter token budgets rather than slicing the
-    // finished text. That keeps fair-share representation of every target and
-    // lets the canonical renderer regenerate truthful headers and continuations.
     let mut low = 0;
     let mut high = full_budget.saturating_sub(1);
     let mut best = None;
@@ -2025,9 +1657,6 @@ fn compose_at_budget<'t>(
     )
 }
 
-/// Compose code reads through the same segment renderer without a context or
-/// byte bound: this response is parsed by code rather than delivered through
-/// an agent client. Resource producers still honor the caller's explicit windows.
 fn assemble_whole(segments: &[ReadSegment], include_bodies: bool) -> ReadBatchEnvelope {
     let meter = Metering::new(&ByteMeter);
     let affordances = distinct_affordances(segments, Carried::ALL);
@@ -2040,8 +1669,6 @@ fn assemble_whole(segments: &[ReadSegment], include_bodies: bool) -> ReadBatchEn
     )
 }
 
-/// The affordance blocks a pass carries, deduped by `(kind, block)` in
-/// first-seen order: what the composed text appends once after all content.
 fn distinct_affordances(segments: &[ReadSegment], carried: Carried) -> Vec<Affordance> {
     let mut affordances: Vec<Affordance> = Vec::new();
     for affordance in segments
@@ -2058,15 +1685,6 @@ fn distinct_affordances(segments: &[ReadSegment], carried: Carried) -> Vec<Affor
     affordances
 }
 
-/// Join rendered segments into one envelope: sections in input order, then
-/// the deduped affordance blocks. `render` turns the segment at an index into
-/// its final section; how much of it survives is the caller's budget.
-///
-/// Each segment's images are placed in the batch text after their own
-/// segment's references, so an image read between two other targets arrives
-/// between them. The last segment's images arrive after everything — the
-/// affordance blocks, and whatever the transport edge appends — which is
-/// where every read's images arrived before they had places.
 fn compose<'t>(
     segments: &'t [ReadSegment],
     carried: Carried,
@@ -2126,8 +1744,6 @@ mod tests {
     use super::*;
     use cairn_common::token_meter::Cut;
 
-    /// A producer's stated time rides the bracketed suffix after its counts,
-    /// and its notes follow the adjustments under the fence.
     #[test]
     fn a_stated_time_and_notes_ride_the_header() {
         let mut meta = SegmentMeta::new(
@@ -2202,8 +1818,6 @@ mod tests {
         );
     }
 
-    /// An offset past the end of a short body is said in words, never as an
-    /// inverted range like `[lines 2–1 of 1]`.
     #[test]
     fn an_offset_past_the_end_says_how_long_the_body_is() {
         let window = window_text_lines("only line", Some(1470), Some(14));
@@ -2224,8 +1838,6 @@ mod tests {
         assert!(out.meta.continuation.is_none());
     }
 
-    /// The shown-line count a composed batch's `[lines 1–N of M — ...]`
-    /// footer names for `uri`.
     fn footer_lines(text: &str, uri: &str) -> usize {
         let section = &text[text.find(&format!("=== {uri}")).unwrap()..];
         let section = &section[..section[4..]
@@ -2235,29 +1847,19 @@ mod tests {
             section.contains("output truncated to fit budget"),
             "{section}"
         );
-        // The footer, not the header that leads with the same words.
         let footer =
             &section[section.rfind("[lines 1\u{2013}").unwrap() + "[lines 1\u{2013}".len()..];
         footer[..footer.find(' ').unwrap()].parse().unwrap()
     }
 
-    /// The Summer 2026 fair share (cairn/6792): a short target takes exactly
-    /// that era's character estimate and a long one gets what is left, so
-    /// the long one is cut at a different line under each composition. This is
-    /// the shape of the two-file specimen that cut at 537 lines then and 538
-    /// now.
     #[test]
     fn the_summer_2026_estimate_moves_where_a_long_target_is_cut() {
         let small = file_seg("file:small.rs", "1\tfn small() {}", 1, 0);
-        // Lines shorter than the gap between the two estimates, so the gap
-        // moves the cut.
         let long_body = (1..=20_000)
             .map(|line| format!("{line}\tx"))
             .collect::<Vec<_>>()
             .join("\n");
         let long = file_seg("file:bash.rs", &long_body, 20_000, 0);
-        // "=== file:small.rs ===" (21) + 28, the body and its newline (16),
-        // and the 220-character footer allowance.
         assert_eq!(summer2026_estimate_len(&small, None), 21 + 28 + 16 + 220);
 
         let cut = |composition| {
@@ -2271,14 +1873,9 @@ mod tests {
             cut(ReadComposition::Current),
             cut(ReadComposition::Summer2026),
         );
-        // The older estimate is the larger, so the long target kept one line
-        // fewer then, as the specimen did.
         assert_eq!((current, summer), (6_526, 6_525));
     }
 
-    /// Summer 2026 appended affordance blocks after the budgeted sections
-    /// without reserving room for them, so the same lone target keeps more of
-    /// its body under that composition.
     #[test]
     fn the_summer_2026_composer_reserves_nothing_for_affordances() {
         let body = (1..=6_178)
@@ -2322,7 +1919,6 @@ mod tests {
     const STORED_IMAGE: &str =
         "cairn://p/CAIRN/images/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    /// The text blocks of `envelope` joined the way a model client keeps them.
     fn joined_blocks(envelope: &ReadBatchEnvelope) -> String {
         let anchored =
             cairn_common::read::AnchoredText::new(envelope.text.clone(), envelope.images.clone());
@@ -2356,7 +1952,6 @@ mod tests {
             envelope.text
         );
         assert!(envelope.text[at..].starts_with("\n=== file:a.rs"));
-        // The last segment's image arrives after everything, as every read's did.
         assert_eq!(envelope.images[1].at, None);
         let counts: Vec<usize> = envelope
             .segments
@@ -2375,23 +1970,17 @@ mod tests {
             &BYTE_METER,
         );
         assert_eq!(envelope.images[0].at, None);
-        // Serialized exactly as an un-anchored block: no `at` on the wire.
         assert!(!serde_json::to_string(&envelope).unwrap().contains("\"at\""));
     }
 
     #[test]
     fn unpromoted_image_renders_exactly_as_before() {
-        // Archival reconstruction rebuilds blocks from bytes alone and can carry
-        // no durable URI; those reads must still compose byte-for-byte as they
-        // originally did.
         let r = render_segment(image_seg("file:logo.png", None), 10_000);
         assert_eq!(r.text, "=== file:logo.png ===");
     }
 
     #[test]
     fn image_reference_follows_a_body_and_its_continue_footer() {
-        // A browser screenshot carries a status banner; the reference is a
-        // trailer after everything the body and footer say, like issue history.
         let mut seg = image_seg("cairn:~/browser?screenshot", Some(STORED_IMAGE));
         seg.body = "Browser: https://example.com".to_string();
         seg.meta.kind = SegmentKind::Resource;
@@ -2407,8 +1996,6 @@ mod tests {
 
     #[test]
     fn image_reference_survives_a_budget_that_truncates_the_body() {
-        // The reference is budgeted like history: a tight budget cuts body lines,
-        // never the one line that makes the image visible at all.
         let mut seg = image_seg("cairn:~/browser?screenshot", Some(STORED_IMAGE));
         seg.body = (1..=200)
             .map(|i| format!("line {i} {}", "x".repeat(80)))
@@ -2422,11 +2009,6 @@ mod tests {
         assert!(r.text.ends_with(&format!("![browser]({STORED_IMAGE})")));
     }
 
-    /// A `head_limit` window that elided matches must be visible in the
-    /// composed text alone — header and footer — because that text is all an
-    /// agent reading an enumeration ever sees. The counts stay the whole
-    /// result's; the window says how much of it is here; the continue advances
-    /// `head_offset` past it, so the next read holds the next matches only.
     #[test]
     fn a_windowed_grep_says_so_in_its_header_and_footer() {
         let uri = "file:src?grep=needle&head_limit=8";
@@ -2457,8 +2039,6 @@ mod tests {
             "{}",
             r.text
         );
-        // A partial read is a truncated read, for consumers that read metadata
-        // rather than text.
         assert!(r.meta.truncated);
 
         let mut meta = SegmentMeta::new(
@@ -2480,9 +2060,6 @@ mod tests {
         );
     }
 
-    /// The same segment with nothing elided keeps the plain header and grows no
-    /// footer: the marker means something precisely because a complete read does
-    /// not carry it.
     #[test]
     fn a_complete_grep_carries_no_window_marker() {
         let mut meta = SegmentMeta::new(
@@ -2511,10 +2088,6 @@ mod tests {
         assert!(!r.meta.truncated);
     }
 
-    /// `meta.continuation` is the URI the rendered footer names, for every
-    /// footer shape, and absent whenever no footer names one. The record case
-    /// carries a verbatim multi-line `sql=` value, whose footer spans two
-    /// physical lines and so cannot be recovered line by line.
     #[test]
     fn continuation_metadata_is_the_uri_the_footer_names() {
         let sql_uri = "cairn://db?limit=1&format=json&sql=SELECT id -- first\nFROM posts";
@@ -2609,13 +2182,11 @@ mod tests {
         let r = render_segment(file_seg("file:big.rs", &body, 200, 0), 1_500);
         assert!(r.text.len() <= 1_500);
         assert!(r.meta.truncated);
-        // The continue URI advances past the shown lines.
         assert!(r.text.contains("offset="));
     }
 
     #[test]
     fn single_huge_line_uses_char_offset_and_advances() {
-        // One numbered line far larger than the budget: the dead-end case.
         let line = format!("{:>6}\t🦀{}", 1, "y".repeat(5_000));
         let minimum = render_segment(file_seg("file:huge.rs", &line, 1, 0), 0);
         assert!(minimum.text.contains("\t🦀\n"));
@@ -2624,7 +2195,6 @@ mod tests {
         assert!(r.text.len() <= 500);
         assert!(r.meta.char_continuation);
         assert!(r.text.contains("char_offset="));
-        // The reported char_offset is > 0 so re-reading strictly advances.
         let marker = "char_offset=";
         let idx = r.text.find(marker).unwrap() + marker.len();
         let digits: String = r.text[idx..]
@@ -2684,10 +2254,6 @@ mod tests {
         assert_eq!(r.text, "=== file:empty.rs ===");
     }
 
-    /// The label is composed from metadata alone, so a transcript rebuilt from
-    /// the archived envelope renders the same header the live read did; and a
-    /// segment without one serializes exactly as it did before the field
-    /// existed.
     #[test]
     fn revision_round_trips_through_the_archived_envelope() {
         let mut seg = file_seg("file:x.rs?branch=main", "     1\ta", 1, 0);
@@ -2708,8 +2274,6 @@ mod tests {
 
     #[test]
     fn glob_uri_with_brackets_is_not_mistaken_for_suffix() {
-        // A glob URI legitimately contains brackets; the suffix is appended after
-        // a space and the URI's own brackets stay intact.
         let mut meta = SegmentMeta::new(
             "file:src?glob=**/[abc].rs",
             SegmentKind::Glob,
@@ -2758,7 +2322,6 @@ mod tests {
         assert!(out.meta.truncated);
     }
 
-    /// A zero-unit page cannot advance: its continue would be its own URI.
     #[test]
     fn record_segment_with_zero_shown_reports_total_without_continuation() {
         let mut r = record_seg(
@@ -2806,8 +2369,6 @@ mod tests {
         }
     }
 
-    /// The TSV projection's prelude is its column-name row. A cut that keeps it
-    /// and two rows reports two rows and continues at the third.
     #[test]
     fn tsv_record_budget_cut_counts_rendered_rows() {
         let rows: Vec<String> = (1..=40)
@@ -2840,9 +2401,6 @@ mod tests {
         )));
     }
 
-    /// A producer that declares no framing cannot have its cut counted, so the
-    /// page claims no count and its continuation re-reads the same start under a
-    /// smaller limit: it may repeat records but can never skip one.
     #[test]
     fn unframed_record_budget_cut_claims_no_count_and_never_skips() {
         let entries: Vec<String> = (1..=50)
@@ -2883,7 +2441,6 @@ mod tests {
         assert!((1..50).contains(&limit), "{continuation}");
     }
 
-    /// An uncounted cut of a single-record page has no smaller page to offer.
     #[test]
     fn unframed_single_record_budget_cut_offers_no_continuation() {
         let body = format!("## Turn 1\n{}", "word ".repeat(400));
@@ -2906,8 +2463,6 @@ mod tests {
         assert_eq!(out.meta.continuation, None);
     }
 
-    /// A zero-line prelude whose first record alone exceeds the budget keeps
-    /// only a prefix of that record, which is no complete record at all.
     #[test]
     fn line_framed_record_char_fallback_counts_no_rows() {
         let body = format!("{}\nshort", "x".repeat(4_000));
@@ -2980,9 +2535,6 @@ mod tests {
         assert_eq!(error["type"], "error");
     }
 
-    /// A `?sql=` row over the budget is refused with what a reader needs to
-    /// get it anyway: the record's size, the budget, the column that makes it
-    /// large, and each way out (code, a slice, a field) as text to copy.
     #[test]
     fn an_oversized_sql_row_names_its_column_the_budget_and_the_routes() {
         let report = serde_json::json!({ "summary": "s", "rows": "x".repeat(3_000) }).to_string();
@@ -3022,8 +2574,6 @@ mod tests {
             assert!(message.contains(&needle), "{needle} missing: {message}");
         }
 
-        // Without format=json the same account is one line of text, and a
-        // thread database's code route opens the thread, not `<db>/db`.
         let tsv = format!("id\treport_json\n26\t{report}");
         let mut segment = record_seg(
             &format!("cairn://p/proj/notes/db?sql={sql}"),
@@ -3063,8 +2613,6 @@ mod tests {
 
     #[test]
     fn record_segment_without_total_has_bare_header() {
-        // Messages: total is not cheaply knowable, so the suffix and footer are
-        // both omitted and the header stays bare.
         let r = record_seg(
             "cairn://p/CAIRN/1/messages?limit=5",
             "[ts] sender: hello",
@@ -3080,14 +2628,6 @@ mod tests {
         );
     }
 
-    /// A collection of `total` records behind a two-line prelude, paged the way
-    /// a self-paging renderer pages it: `offset` skips records and `limit` caps
-    /// the page. `counted` reports the total or only whether more remain.
-    /// `framing` is what the page declares: [`Framing::OneLine`] renders one
-    /// line per record behind a declared prelude, [`Framing::Ends`] renders
-    /// two lines per record and declares where each ends, and
-    /// [`Framing::Undeclared`] renders two lines per record and declares
-    /// nothing, like one JSON document.
     fn paged_records(uri: &str, total: usize, counted: bool, framing: Framing) -> ReadSegment {
         let framed = framing == Framing::OneLine;
         let offset = target_query_usize(uri, "offset").unwrap_or(0);
@@ -3133,9 +2673,6 @@ mod tests {
         Undeclared,
     }
 
-    /// A grep over `total` matches, each under one context line with `--`
-    /// between groups, windowed the way the grep finalizer windows:
-    /// `head_offset` skips matches and `head_limit` caps the ones shown.
     fn paged_grep(uri: &str, total: usize) -> ReadSegment {
         let skipped = target_query_usize(uri, "head_offset")
             .unwrap_or(0)
@@ -3170,8 +2707,6 @@ mod tests {
         ReadSegment::text(rows.join("\n"), meta)
     }
 
-    /// A log of `total` lines, line-windowed by `offset`/`limit` the way the
-    /// read view windows a resource body.
     fn paged_lines(uri: &str, total: usize) -> ReadSegment {
         let raw: Vec<String> = (0..total)
             .map(|n| format!("unit-{n:04} {}", "z".repeat(60)))
@@ -3201,10 +2736,6 @@ mod tests {
         Some(text[start..end].to_string())
     }
 
-    /// Follows every `continue:` from `first` until a page names none,
-    /// producing each page from the URI it was asked for, and returns the
-    /// units delivered (read off each body line's `unit-NNNN`) and the reads
-    /// it took.
     fn walk(
         first: &str,
         budget: usize,
@@ -3238,15 +2769,6 @@ mod tests {
         (seen, reads)
     }
 
-    /// The invariant every footer keeps (see [`Footer`]): following every
-    /// `continue:` from a first page the budget or a window cuts delivers
-    /// each unit exactly once, in order, with nothing missing. Records with
-    /// and without a countable total and with one-line or multi-line framing,
-    /// a grep paged by its `head_limit` window and one cut by the budget, and
-    /// a line-windowed log. A continuation that advanced `offset` by rendered
-    /// lines instead of records skips most of a collection here; one that
-    /// widened a grep's `head_limit`, or re-read a cut page from its own
-    /// start under a smaller limit, delivers units twice.
     #[test]
     fn following_every_continuation_delivers_every_unit_exactly_once() {
         const TOTAL: usize = 100;
@@ -3287,10 +2809,6 @@ mod tests {
         }
     }
 
-    /// A final page whose producer names a continuation address (a search
-    /// continuing in its kept record) continues there when the budget cuts
-    /// it, from the first record it did not deliver, never at the read
-    /// address.
     #[test]
     fn a_budget_cut_final_page_continues_at_the_address_its_producer_names() {
         let mut segment = paged_records(
@@ -3313,9 +2831,6 @@ mod tests {
         );
     }
 
-    /// A unit larger than the whole budget is shown in part, named as
-    /// partial, and the page continues from the unit after it instead of
-    /// offering itself again.
     #[test]
     fn a_unit_larger_than_the_budget_is_shown_in_part_and_passed() {
         let body = format!(
@@ -3513,8 +3028,6 @@ mod tests {
                 segment("file:b.txt", "Asked contract", true),
             ]
         };
-        // Room for one block beside the headers, not for both: the first pass
-        // fails, and the pass that sheds affordances keeps the asked-for one.
         let ceiling = block("Asked contract").len() + 600;
         assert!(2 * block("Asked contract").len() > ceiling);
         let envelope = assemble(
@@ -3536,7 +3049,6 @@ mod tests {
             envelope.text
         );
 
-        // Too tight to carry the asked-for block at all: refused, naming why.
         let refused = assemble(
             batch(),
             ReadBudget::Context {
@@ -3652,8 +3164,6 @@ mod tests {
         assert!(rendered.meta.truncated);
     }
 
-    /// A caller that frames segments itself labels each one exactly as the
-    /// composed read framed it, truncation suffix and all.
     #[test]
     fn segment_label_reproduces_each_composed_frame() {
         let long = (1..=4_000)
@@ -3682,8 +3192,6 @@ mod tests {
         assert!(envelope.segments[1].truncated);
     }
 
-    /// A framed composition leaves its caller's framing room under the client
-    /// ceiling, where an unframed one fills to the ceiling itself.
     #[test]
     fn framed_context_reserves_the_callers_framing_bytes() {
         let body = (1..=20_000)
@@ -3733,8 +3241,6 @@ mod tests {
         assert!(envelope.segments.iter().all(|meta| meta.truncated));
     }
 
-    /// A pretty-printed JSON resource body well past both the context budget
-    /// and the client byte ceiling, as a resource producer hands it over.
     fn large_json_segment(uri: &str) -> (ReadSegment, String) {
         let commits: Vec<serde_json::Value> = (0..400)
             .map(|index| {
@@ -3764,7 +3270,6 @@ mod tests {
         let (segment, json) = large_json_segment("cairn://p/X/vcs/log?format=json");
         assert!(json.len() > 3 * TEST_DELIVERY_BYTES);
 
-        // Read for a model, the same body is cut mid-document.
         let context = assemble_with_bodies(vec![segment.clone()], CONTEXT, &BYTE_METER);
         assert!(context.segments[0].truncated);
         assert!(serde_json::from_str::<serde_json::Value>(
@@ -3809,7 +3314,6 @@ mod tests {
         assert!(!envelope.text.contains("continue:"));
     }
 
-    /// Records the length of every text its inner meter is asked about.
     struct Recording<'a> {
         inner: &'a dyn TokenMeter,
         counts: std::sync::Mutex<Vec<usize>>,
@@ -3856,7 +3360,6 @@ mod tests {
             TEST_DELIVERY_BYTES,
         );
 
-        // Token density guides the search but the declared byte limit binds.
         assert!(DensityMeter.count(&body[..TEST_DELIVERY_BYTES]) < TEST_DELIVERY_BYTES as u32);
         assert!(rendered.text.len() <= TEST_DELIVERY_BYTES);
         assert!(rendered.text.contains("continue: file:big.rs?offset="));
@@ -3882,9 +3385,6 @@ mod tests {
         }
     }
 
-    /// The premise of [`skip_passes_keeping_lines`]: for these meters, every
-    /// smaller budget that still covers the prefix through the cut's newline
-    /// keeps exactly the same lines.
     #[test]
     fn a_smaller_budget_that_covers_the_kept_lines_cuts_the_same_lines() {
         let body = "short\na somewhat longer line\n\n!!!!\nx\n".repeat(30);

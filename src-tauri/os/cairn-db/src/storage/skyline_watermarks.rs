@@ -1,11 +1,5 @@
-//! Session-local skyline cache invalidation metadata.
 use super::{DbResult, RowExt, TrackedConnection};
 
-/// Record an actual event mutation in its owning write transaction.
-/// Exact under one writer per session, including team replicas: these counters
-/// are cache-invalidation hints, never the source of truth for transcript data.
-/// Ordering/session rewrites must use `record_event_rewrite` to raise the edge;
-/// this lower-level delta is for removals and rewrites that leave ordering alone.
 pub async fn record_event_change(
     conn: &TrackedConnection,
     session_id: &str,
@@ -29,8 +23,6 @@ pub async fn record_event_change(
     Ok(())
 }
 
-/// Call after a successful insert, not an ignored duplicate, in the same transaction.
-/// Ordering metadata is fetched by event/run primary keys, never by history scans.
 pub async fn record_event_insert(conn: &TrackedConnection, event_id: &str) -> DbResult<()> {
     let mut rows = conn.query(
         "SELECT e.session_id, r.session_id, CASE WHEN r.session_id = e.session_id THEN 0 ELSE 1 END,
@@ -78,8 +70,6 @@ pub async fn record_event_insert(conn: &TrackedConnection, event_id: &str) -> Db
         .is_some_and(|run_session| run_session != session_id);
     let reset = cross_session || previous.is_some_and(|previous| edge <= previous);
     record_event_change(conn, &session_id, 1, reset).await?;
-    // Never lower the edge after a rewrite/delete: a false reset is safe,
-    // whereas classifying an earlier insert as a tail append loses prefix bars.
     if previous.is_none_or(|previous| edge > previous) {
         conn.execute(
             "UPDATE session_skyline_watermarks SET edge_present = 1,
@@ -92,9 +82,6 @@ pub async fn record_event_insert(conn: &TrackedConnection, event_id: &str) -> Db
     Ok(())
 }
 
-/// Record one actual vibe insert (+1), rewrite (0), or removal (-1).
-/// For ownership/id moves record both old and new keys. Keep journal tombstones
-/// after removal so readers can clear colors that no longer have a live vibe.
 pub async fn record_vibe_change(
     conn: &TrackedConnection,
     session_id: &str,
@@ -124,8 +111,6 @@ pub async fn record_vibe_change(
     Ok(())
 }
 
-/// Capture ownership before an actual deletion or an ordering/session rewrite.
-/// The event and optional vibe are both primary-key lookups.
 #[derive(Debug, Clone)]
 pub struct EventMutationSnapshot {
     pub event_id: String,
@@ -156,8 +141,6 @@ pub async fn snapshot_event(
         .transpose()
 }
 
-/// Call only after the captured event was actually deleted, in the same transaction.
-/// The snapshot retains vibe ownership even when an event FK cascaded its removal.
 pub async fn record_event_delete(
     conn: &TrackedConnection,
     previous: &EventMutationSnapshot,
@@ -171,9 +154,6 @@ pub async fn record_event_delete(
     Ok(())
 }
 
-/// Record an actual rewrite after capturing the previous event session.
-/// Balancing old/new ownership also raises the new ordering edge. A vibe's
-/// independent ownership is unchanged unless its own row was also rewritten.
 pub async fn record_event_rewrite(
     conn: &TrackedConnection,
     event_id: &str,
@@ -185,9 +165,6 @@ pub async fn record_event_rewrite(
     record_event_insert(conn, event_id).await
 }
 
-/// Remove one vibe and its invalidation metadata atomically by event primary key.
-/// Missing rows do not advance revisions. The stored vibe owns the mutation,
-/// even when its parent event belongs to another session.
 pub async fn delete_vibe(conn: &TrackedConnection, event_id: &str) -> DbResult<u64> {
     let mut rows = conn
         .query(
