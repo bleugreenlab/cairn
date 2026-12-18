@@ -32,9 +32,6 @@ async fn change_default(
     )
     .await
 }
-/// A default change that cannot get the store guard refuses before anything
-/// is written: not the row, not the config file, not the settings that rode
-/// along with it.
 #[tokio::test]
 async fn busy_store_refuses_a_default_change_before_any_write() {
     let fixture = unversioned_fixture().await;
@@ -59,9 +56,6 @@ async fn busy_store_refuses_a_default_change_before_any_write() {
     assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
     assert!(!live_config_path(&fixture.repo).exists());
 }
-/// A base preparation that holds the guard reads one default for its whole
-/// critical section: a concurrent default change waits for the guard and lands
-/// only after the preparation releases it.
 #[tokio::test]
 async fn default_change_waits_for_a_base_preparation_holding_the_guard() {
     let fixture = Arc::new(unversioned_fixture().await);
@@ -81,7 +75,6 @@ async fn default_change_waits_for_a_base_preparation_holding_the_guard() {
             change_default(&fixture, declare("develop"), None, Duration::from_secs(30)).await
         })
     };
-    // Give the writer every chance to run ahead of the preparation.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!writer.is_finished(), "the writer must wait for the guard");
     let installed = fixture.stored_default().await;
@@ -98,8 +91,6 @@ async fn default_change_waits_for_a_base_preparation_holding_the_guard() {
     assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
     assert_eq!(fixture.declared_default().as_deref(), Some("develop"));
 }
-/// The guard is not reentrant: a caller that already holds it (a write batch
-/// with file targets) lends it, and the change completes inside that hold.
 #[tokio::test]
 async fn held_guard_is_lent_rather_than_reacquired() {
     let fixture = Arc::new(unversioned_fixture().await);
@@ -130,7 +121,6 @@ async fn held_guard_is_lent_rather_than_reacquired() {
         .unwrap();
     assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
 }
-/// A versioned checkout cannot be changed through the direct settings writer.
 #[tokio::test]
 async fn versioned_default_change_preserves_declaration_and_row() {
     let fixture = fixture().await;
@@ -152,7 +142,6 @@ async fn versioned_default_change_preserves_declaration_and_row() {
         before
     );
 }
-/// A stored default may follow a reviewed declaration without rewriting it.
 #[tokio::test]
 async fn versioned_noop_config_allows_database_default_transition() {
     let fixture = fixture().await;
@@ -186,7 +175,6 @@ async fn versioned_noop_config_allows_database_default_transition() {
         assert_eq!(std::fs::read(&config).ok(), before);
     }
 }
-/// A held guard on another store does not stand in for this project's guard.
 #[tokio::test]
 async fn guard_on_another_store_does_not_cover_the_project() {
     let fixture = unversioned_fixture().await;
@@ -217,8 +205,6 @@ async fn guard_on_another_store_does_not_cover_the_project() {
     .unwrap_err();
     assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
 }
-/// The desktop settings path changes the stored default and rewrites a
-/// declaration only where one exists, since a declared value wins.
 #[tokio::test]
 async fn follow_if_declared_rewrites_only_an_existing_declaration() {
     let fixture = unversioned_fixture().await;
@@ -280,9 +266,6 @@ async fn declared_checks_reads_default_tip_without_committing_local_edits() {
     );
 }
 
-/// Two Workspace settings edits planned on the same store commit, as two
-/// writers that read it at once: edits to different keys both land as their
-/// own commits; edits to one key leave the first and refuse the second.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_workspace_settings_edits_land_unless_they_change_the_same_key() {
     use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
@@ -312,9 +295,6 @@ async fn concurrent_workspace_settings_edits_land_unless_they_change_the_same_ke
         .await
         .unwrap();
     let context = || ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, "p");
-    // Two writers whose edits are planned on the same commit, then released
-    // together on real threads: one wins the compare-and-swap and the other
-    // re-plans onto its commit.
     type Edit = fn(&mut ProjectSettingsFile);
     let race = |contexts: [ProjectSourceContext; 2], edits: [Edit; 2]| {
         let runtime = tokio::runtime::Handle::current();

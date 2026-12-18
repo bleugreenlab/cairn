@@ -1,15 +1,3 @@
-//! Turning a repository URL into a folder: forking a repository under the
-//! operator's GitHub account, and cloning one into a chosen directory.
-//!
-//! These are the only network writes made on a project's behalf before it
-//! exists, and both run under the operator's own `gh` login: the fork through
-//! `gh api`, the clone through `git` with `gh` as its credential helper. Neither
-//! creates a project: the folder they produce is added exactly as a folder the
-//! operator picked would be. Neither runs anything the repository ships:
-//! hooks are never cloned, submodules are not fetched, and Cairn reads no
-//! checkout configuration here. The clone is a plain `git clone`, not
-//! `gh repo clone`, so it adds no `upstream` remote and fetches no parent:
-//! the upstream remote is added at creation, and fetching it is not this step's.
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,17 +5,12 @@ use std::time::Duration;
 use super::inspection::{self, GhRequest};
 use super::subprocess::{self, classify_gh, first_line, GhError, Outcome};
 
-/// The bound on the ownership re-check and each readiness probe.
 const VIEW_DEADLINE: Duration = Duration::from_secs(10);
-/// The bound on the fork request itself.
 const FORK_DEADLINE: Duration = Duration::from_secs(30);
-/// GitHub creates forks asynchronously; how long to wait for one to answer.
 const READY_WITHIN: Duration = Duration::from_secs(60);
 const READY_POLL: Duration = Duration::from_secs(2);
-/// The bound on a clone. The invoke paths that carry it allow longer.
 pub const CLONE_DEADLINE: Duration = Duration::from_secs(20 * 60);
 
-/// The fork GitHub created, or the existing one it returned.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForkResult {
@@ -36,28 +19,17 @@ pub struct ForkResult {
     pub parent_full_name: String,
 }
 
-/// What a clone into a target directory did.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "status")]
 pub enum CloneOutcome {
-    Cloned {
-        path: PathBuf,
-    },
-    /// The target already holds a clone of this repository, most often one an
-    /// earlier attempt finished after its reply was lost. Nothing was written;
-    /// the folder can be added as it is.
-    AlreadyCloned {
-        path: PathBuf,
-    },
+    Cloned { path: PathBuf },
+    AlreadyCloned { path: PathBuf },
 }
 
 fn host_gh(args: Vec<String>, deadline: Duration) -> impl Future<Output = Outcome> {
     subprocess::run_within(subprocess::gh(args), deadline)
 }
 
-/// `git` authenticated by the operator's `gh` login and nothing else: every
-/// other credential helper is cleared, prompts are disabled, and the clone owns
-/// its process group so a deadline ends its transport helpers too.
 fn host_git(args: Vec<String>, deadline: Duration) -> impl Future<Output = Outcome> {
     let gh = subprocess::gh(Vec::<String>::new());
     let gh = gh.get_program().to_string_lossy().replace('\'', "'\\''");
@@ -85,23 +57,11 @@ fn validated(full_name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("`{full_name}` is not a GitHub repository name (owner/repo)"))
 }
 
-/// Fork `full_name` under `login`, the account the operator confirmed.
-///
-/// `gh` must still be signed in as `login` when the fork is requested, checked
-/// under the same credentials the request uses, and every call names
-/// github.com rather than `gh`'s configured default host.
-///
-/// Forks only on a definite "cannot push": a repository the operator can
-/// already push to needs no fork, and an ownership check that cannot be
-/// answered refuses with its reason rather than guessing.
 pub async fn fork_repository(full_name: &str, login: &str) -> Result<ForkResult, String> {
-    // The fork itself is a `gh` call, but it exists only to be cloned; making
-    // one on GitHub that this machine then cannot clone helps nobody.
     require_git().await?;
     fork_with(full_name, login, host_gh, READY_POLL).await
 }
 
-/// Refuse with an installable reason when this machine has no Git that runs.
 async fn require_git() -> Result<(), String> {
     let missing = tokio::task::spawn_blocking(|| {
         missing_git(
@@ -114,10 +74,6 @@ async fn require_git() -> Result<(), String> {
     missing.map_or(Ok(()), Err)
 }
 
-/// Why cloning cannot start, given where `git` resolved: `None` when it can.
-/// On macOS `/usr/bin/git` is always present, but until the developer tools
-/// are installed it is a shim that only offers to install them, so it counts
-/// as Git only when `developer_tools_installed` says so.
 fn missing_git(
     resolved: Option<&str>,
     developer_tools_installed: impl FnOnce() -> bool,
@@ -136,9 +92,7 @@ fn missing_git(
     })
 }
 
-/// Whether the macOS developer tools that back `/usr/bin/git` are installed.
-/// `xcode-select -p` answers without the install prompt that running the shim
-/// would raise.
+// WHY: Probing the macOS Git shim directly can open a developer-tools installation prompt.
 fn macos_developer_tools_installed() -> bool {
     std::process::Command::new("/usr/bin/xcode-select")
         .arg("-p")
@@ -149,7 +103,6 @@ fn macos_developer_tools_installed() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// `run` performs one `gh` invocation with explicit arguments within a deadline.
 async fn fork_with<R, Fut>(
     full_name: &str,
     login: &str,
@@ -223,7 +176,6 @@ where
         ));
     }
 
-    // Forks are created asynchronously; wait until the new one answers.
     let started = tokio::time::Instant::now();
     loop {
         let probe = run(
@@ -251,9 +203,6 @@ where
     }
 }
 
-/// Whether a failed fork request certainly created nothing: `gh` never ran or
-/// could not authenticate, or GitHub answered with a client error. A timeout or
-/// any other failure may have reached GitHub after the request was accepted.
 fn refused_before_forking(error: &GhError) -> bool {
     match error {
         GhError::Unavailable | GhError::SignedOut | GhError::NotFound => true,
@@ -283,12 +232,6 @@ fn fork_from_response(bytes: &[u8]) -> Option<ForkResult> {
     })
 }
 
-/// Clone `full_name` into `target`, which must not exist or must be an empty
-/// directory whose parent exists.
-///
-/// The clone is made in a hidden sibling and renamed into place, so a partial
-/// clone never appears at `target`. On any failure, a timeout included, only
-/// that sibling is removed; nothing that existed before is ever deleted.
 pub async fn clone_repository(full_name: &str, target: &Path) -> Result<CloneOutcome, String> {
     require_git().await?;
     clone_with(full_name, target, host_git, CLONE_DEADLINE).await
@@ -349,8 +292,6 @@ where
         )),
         Outcome::Unavailable => Some("git could not be started".to_string()),
         Outcome::Unsettled { .. } => {
-            // Something the clone started may still be writing there, so the
-            // staging folder is neither removed nor claimed to be gone.
             return Err(format!(
                 "cloning {name} was stopped, but Cairn could not confirm that every process it started has exited. Nothing was written to {}; the partial clone at {} can be deleted once nothing is using it",
                 target.display(),
@@ -389,8 +330,6 @@ where
                     )
                 })
                 .unwrap_or_default();
-            // A concurrent attempt (a retry after a lost reply) may have won.
-            // Its answer stands; a leftover staging folder is named in any other.
             if let Some(refusal) = occupied(&name, target).await {
                 return refusal;
             }
@@ -402,8 +341,6 @@ where
     }
 }
 
-/// The answer for a target that already holds something, or `None` when it is
-/// absent or an empty directory.
 async fn occupied(name: &str, target: &Path) -> Option<Result<CloneOutcome, String>> {
     let probe = target.to_path_buf();
     let empty_or_absent = tokio::task::spawn_blocking(move || match std::fs::read_dir(&probe) {
@@ -446,11 +383,8 @@ async fn origin_names(checkout: &Path, name: &str) -> bool {
         .is_some_and(|url| inspection::remote_names(&url, name))
 }
 
-/// Move the finished clone into place. Renaming onto an existing directory
-/// succeeds on Unix but not on Windows, so an empty target is removed first;
-/// `remove_dir` refuses a directory that is not empty, so this can never
-/// delete anything that appeared meanwhile.
 fn place(staging: &Path, target: &Path) -> Result<(), String> {
+    // WHY: Windows cannot rename over an existing directory; remove_dir still refuses a nonempty target.
     match std::fs::remove_dir(target) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -459,7 +393,6 @@ fn place(staging: &Path, target: &Path) -> Result<(), String> {
     std::fs::rename(staging, target).map_err(|error| error.to_string())
 }
 
-/// Remove the staging folder this clone created, and only that.
 async fn discard(staging: &Path) -> Result<(), String> {
     let staging = staging.to_path_buf();
     tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&staging) {
@@ -492,7 +425,6 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
-    /// The viewer-login lookup, exactly as the fork asks it.
     const LOGIN: [&str; 6] = ["api", "--hostname", "github.com", "user", "--jq", ".login"];
 
     fn is_login(args: &[String]) -> bool {
@@ -511,7 +443,6 @@ mod tests {
 
     const FORKED: &str = r#"{"full_name":"me/repo-1","default_branch":"main","parent":{"full_name":"them/repo"},"owner":{"login":"me"}}"#;
 
-    /// A runner answering by the first two arguments, recording every call.
     fn scripted<'a>(
         calls: &'a Mutex<Vec<Vec<String>>>,
         answer: impl Fn(&[String]) -> Outcome + 'a,
@@ -548,7 +479,6 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.contains(expected), "{error}");
-            // Only the read happened: nothing was asked to fork.
             assert_eq!(calls.lock().unwrap().len(), 1);
         }
         let calls = Mutex::new(Vec::new());
@@ -614,7 +544,6 @@ mod tests {
             );
         }
 
-        // A response naming an invalid fork is refused.
         let calls = Mutex::new(Vec::new());
         let run = scripted(&calls, |args| match args[0].as_str() {
             "repo" => succeeded(&view("READ")),
@@ -649,7 +578,6 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             assert!(error.contains("Nothing was forked"), "{error}");
         }
-        // A fork that GitHub placed under another owner is reported, not used.
         let calls = Mutex::new(Vec::new());
         let run = scripted(&calls, |args| match args[0].as_str() {
             "repo" => succeeded(&view("READ")),
@@ -664,7 +592,6 @@ mod tests {
         assert!(error.contains("org/repo"), "{error}");
     }
 
-    /// A bare repository standing in for GitHub, with one commit.
     fn bare_remote(root: &Path) -> PathBuf {
         let work = root.join("work");
         std::fs::create_dir_all(&work).unwrap();
@@ -686,8 +613,6 @@ mod tests {
         bare
     }
 
-    /// What `gh repo clone` of the fork does: clone, then name the GitHub
-    /// origin (and, for a fork, the parent as `upstream`).
     fn cloning<'a>(
         calls: &'a Mutex<Vec<Vec<String>>>,
         bare: &'a Path,
@@ -734,7 +659,6 @@ mod tests {
 
         assert_eq!(missing_git(Some("/opt/homebrew/bin/git"), || false), None);
         assert_eq!(missing_git(Some("/usr/bin/git"), || true), None);
-        // The macOS shim is Git only once the developer tools are installed.
         assert_eq!(
             missing_git(Some("/usr/bin/git"), || false).is_some(),
             cfg!(target_os = "macos")
@@ -751,7 +675,6 @@ mod tests {
         let calls = Mutex::new(Vec::new());
         let run = cloning(&calls, &bare, "https://github.com/me/repo");
 
-        // An absent target and an empty directory behave the same everywhere.
         let target = parent.join("absent");
         let outcome = clone_with("me/repo", &target, &run, CLONE_DEADLINE)
             .await
@@ -778,7 +701,6 @@ mod tests {
             "no staging folder remains"
         );
 
-        // A retry after a lost reply finds its own clone and says so.
         let again = clone_with("me/repo", &target, &run, CLONE_DEADLINE)
             .await
             .unwrap();
@@ -788,7 +710,6 @@ mod tests {
                 path: target.clone()
             }
         );
-        // Anything else that is not empty is refused and left alone.
         let other = clone_with("them/other", &target, &run, CLONE_DEADLINE)
             .await
             .unwrap_err();
@@ -805,7 +726,6 @@ mod tests {
         );
         assert_eq!(calls.lock().unwrap().len(), 2, "refusals clone nothing");
 
-        // A clone that fails or times out partway leaves neither target nor staging.
         for outcome in [
             Outcome::TimedOut,
             Outcome::Failed {
@@ -836,8 +756,6 @@ mod tests {
     async fn a_hung_clone_is_killed_and_its_staging_removed() {
         let temp = tempfile::tempdir().unwrap();
         let parent = std::fs::canonicalize(temp.path()).unwrap();
-        // Like git and its transport helper: a descendant keeps writing into
-        // the staging folder while the direct child hangs.
         let hang = |args: Vec<String>, deadline: Duration| {
             let mut command = std::process::Command::new("sh");
             command.args([
@@ -857,12 +775,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(error.contains("did not finish"), "{error}");
         assert!(entries(&parent).is_empty(), "{:?}", entries(&parent));
-        // Nothing the clone started recreates the staging folder afterwards.
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(entries(&parent).is_empty(), "{:?}", entries(&parent));
     }
 
-    /// The UI matches these tags exactly (`CloneOutcome` in packages/ui types).
     #[test]
     fn clone_outcomes_cross_the_wire_as_the_ui_names_them() {
         assert_eq!(
@@ -925,8 +841,6 @@ mod tests {
         }
     }
 
-    /// A foreign repository becomes the operator's fork, cloned, with the
-    /// parent recorded as upstream and configured as the `upstream` remote.
     #[tokio::test]
     async fn a_foreign_url_becomes_a_tracked_fork() {
         let temp = tempfile::tempdir().unwrap();
@@ -950,7 +864,6 @@ mod tests {
         clone_with(&fork.full_name, &target, run, CLONE_DEADLINE)
             .await
             .unwrap();
-        // Default-branch detection must stay on this machine.
         let offline = format!("url.{}/offline/.insteadOf", root.display());
         git(&target, &["config", &offline, "git@github.com:"]);
 

@@ -11,30 +11,16 @@ use std::path::Path;
 pub enum PushRemoteSyncOutcome {
     IgnoredNonDefaultRef,
     NoMatchingProject,
-    /// A matching default-branch push was processed: the project resolved and its
-    /// default branch is known. The main-checkout pull is attempted as a
-    /// best-effort side effect (a failure is logged, not surfaced here), so this
-    /// variant signals "reconcile in-flight siblings for `default_branch`"
-    /// regardless of whether the user's checkout could be fast-forwarded.
     Pulled {
         project_id: String,
         default_branch: String,
-        /// What the reconcile found of the operator's checkout, for the caller
-        /// that holds the orchestrator to report
-        /// (`crate::orchestrator::stranded_checkout::observe`).
         checkout: CheckoutAfterPush,
     },
 }
 
-/// What a default-branch push's reconcile found of the operator's checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckoutAfterPush {
-    /// Not examined: tracked edits kept the reconcile from running, or it
-    /// failed. Says nothing about whether the checkout is on the branch, so
-    /// nothing is reported or released on it.
     NotExamined,
-    /// The reconcile ran: `None` means the checkout is on the branch, `Some`
-    /// why it was left behind.
     Examined(Option<crate::merge_requests::helpers::LeftBehind>),
 }
 
@@ -72,12 +58,7 @@ pub async fn pull_project_on_default_branch_push(
         Some(stored_default),
     );
 
-    // The main-checkout update is best-effort: webhook processing cannot refuse an
-    // external push that already happened. Still run the same dirty-checkout gate
-    // used by in-app merges before any checkout mutation. Non-allowlisted tracked
-    // dirt skips only the user's main-checkout update; the caller still receives
-    // `Pulled` so it can fetch origin into the shared jj store and reconcile
-    // in-flight agent workspaces independently of the user's checkout state.
+    // WHY: Checkout repair is best-effort; sibling reconciliation must still observe the external advance.
     let mut checkout = CheckoutAfterPush::NotExamined;
     match assert_main_checkout_clean_for_default_merge(git, &project.repo_path, &default_branch) {
         Ok(()) => {
@@ -228,7 +209,6 @@ mod tests {
         assert_eq!(outcome, PushRemoteSyncOutcome::IgnoredNonDefaultRef);
     }
 
-    /// The checkout repair probes HEAD with `git symbolic-ref --quiet HEAD`.
     fn expect_head_attached(git: &mut MockGitClient, branch: &'static str) {
         git.expect_run()
             .withf(|repo, args| {
@@ -285,9 +265,6 @@ mod tests {
         );
     }
 
-    /// A pushed commit that adds a file where the operator holds one git does
-    /// not: the checkout is left behind, and the outcome says why for the
-    /// caller to report.
     #[tokio::test]
     async fn push_sync_carries_why_the_checkout_was_left_behind() {
         let db = migrated_db().await;
@@ -299,7 +276,6 @@ mod tests {
         git.expect_status().returning(|_| Ok(String::new()));
         git.expect_run().returning(|_, args| {
             let (success, stdout) = match args.first().map(String::as_str) {
-                // HEAD detached by the export.
                 Some("symbolic-ref") => (false, ""),
                 Some("diff") => (true, "added.rs"),
                 Some("ls-files") => (true, "added.rs\0"),
@@ -340,10 +316,6 @@ mod tests {
 
     #[tokio::test]
     async fn push_sync_returns_pulled_even_when_checkout_pull_fails() {
-        // A clean-but-diverged main checkout can fail the best-effort pull, but
-        // the externally-advanced tip is still on origin and the sibling
-        // reconcile fetches it into the shared store itself. The outcome must
-        // still be `Pulled` so the caller reconciles in-flight workspaces.
         let db = migrated_db().await;
         insert_project(&db, "local", "/repos/local").await;
 
@@ -412,8 +384,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Tracked edits skip the reconcile: the checkout was not examined, so
-        // an open stranded-checkout hold is not released on it.
         assert_eq!(
             outcome,
             PushRemoteSyncOutcome::Pulled {

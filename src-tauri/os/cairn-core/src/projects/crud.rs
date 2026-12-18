@@ -9,26 +9,12 @@ use cairn_core_base::services::Clock;
 use cairn_core_base::storage::LocalDb;
 use std::path::Path;
 
-/// Runtime paths required to establish the Cairn-managed jj store while a
-/// project is created.
 #[derive(Clone, Copy)]
 pub struct StoreInit<'a> {
     pub jj_binary_path: &'a str,
     pub config_dir: &'a Path,
 }
 
-/// Full project creation: DB insert + filesystem setup.
-///
-/// Project keys cross their canonicalization boundary here and are stored in
-/// lowercase. Callers and downstream persistence therefore receive one identity.
-///
-/// - If `repo_path` is empty and `projects_dir` is provided, creates a directory
-///   and initializes a git repo there.
-/// - Creates `.cairn/config.yaml`.
-/// - Skips filesystem setup for remote project bookmarks.
-///
-/// `device_id` is the installation identity a rollback's deletion records as
-/// the actor of the endorsements it releases.
 pub async fn create(
     db: &LocalDb,
     clock: &dyn Clock,
@@ -52,10 +38,6 @@ pub async fn create(
     .await
 }
 
-/// The effective default branch an in-tree project created at `checkout` is
-/// born with: the checkout's declared `defaultBranch`, else `fallback`, else
-/// `main`. Creation and the create mutation's pre-flight both answer it here,
-/// so a requested default is refused against the value the row would store.
 pub fn in_tree_creation_default(checkout: &Path, fallback: Option<&str>) -> String {
     crate::config::project_settings::effective_default_branch(
         Some(&crate::config::project_source::ProjectConfigSource::InTree { checkout }),
@@ -63,7 +45,6 @@ pub fn in_tree_creation_default(checkout: &Path, fallback: Option<&str>) -> Stri
     )
 }
 
-/// Where a new project's configuration will live.
 #[derive(Clone, Copy)]
 enum NewConfigSource<'a> {
     InTree,
@@ -73,16 +54,6 @@ enum NewConfigSource<'a> {
     },
 }
 
-/// [`create`] for a project whose configuration lives in the workspace store
-/// at `<home>/project-config/<project-id>/` instead of its checkout's `.cairn/`.
-///
-/// The store and its default template are committed by `creator`, the
-/// authenticated principal creating the project. No `.cairn/config.yaml` is
-/// written into the checkout, and none there is ever read, including for the
-/// initial default branch. A failure after the row is inserted rolls it back
-/// and removes the store this call began, so the same project ID can be
-/// retried; a store that already existed under the ID is refused, never
-/// reused or removed.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_with_workspace_config(
     db: &LocalDb,
@@ -175,12 +146,6 @@ async fn create_with_source(
         }
     };
 
-    // Establish that the row can be inserted before mutating a user-selected
-    // folder. The default is part of that same insert, so creation cannot fail
-    // later with a durable row left behind; it is the effective default, so a
-    // repository that declares one is mirrored from the first write. A
-    // Workspace project's store is born empty, so it declares none, and its
-    // checkout's `.cairn/` is never consulted.
     let initial_default = if source_kind == ConfigSourceKind::InTree && !input.repo_path.is_empty()
     {
         in_tree_creation_default(Path::new(&input.repo_path), detected_branch.as_deref())
@@ -254,7 +219,6 @@ async fn create_with_source(
         }
     }
 
-    // A store that already existed is never this call's, and is never touched.
     if let NewConfigSource::Workspace { home, creator } = source {
         let home = home.to_path_buf();
         let creator = creator.clone();
@@ -305,8 +269,6 @@ async fn create_with_source(
     Ok(db_project)
 }
 
-/// Discard the workspace config store a failed creation began, reporting the
-/// outcome as a suffix for the creation's error.
 fn discarded_note(created: cairn_core_base::project_config_store::CreatedStore) -> String {
     match created.discard() {
         Ok(()) => "; the workspace config store it began was removed".to_string(),
@@ -314,7 +276,6 @@ fn discarded_note(created: cairn_core_base::project_config_store::CreatedStore) 
     }
 }
 
-/// Repair project rows created before repository bootstrapping was enforced.
 pub(crate) async fn reconcile_project_repositories(db: &LocalDb) {
     let projects = match list_db(db).await {
         Ok(projects) => projects,
@@ -354,12 +315,6 @@ pub(crate) async fn reconcile_project_repositories(db: &LocalDb) {
     }
 }
 
-/// Make the selected folder a self-contained project repository with a usable
-/// HEAD, in process, so a machine without the Git CLI can still create one.
-/// Only an in-tree project gets a default `.cairn/config.yaml`, written before
-/// the first commit so the commit carries it; a Workspace project's
-/// configuration lives in its store. A folder nested in a parent repository is
-/// still its own project boundary.
 fn ensure_project_repository(repo_path: &Path, source: ConfigSourceKind) -> Result<(), CairnError> {
     let not_a_repository = |cause: String| {
         CairnError::Internal(format!(
@@ -375,11 +330,6 @@ fn ensure_project_repository(repo_path: &Path, source: ConfigSourceKind) -> Resu
     cairn_vcs::init::ensure_initial_commit(repo_path).map_err(not_a_repository)
 }
 
-/// Give a forked checkout the `upstream` remote its recorded upstream names,
-/// in the protocol its origin uses. An `upstream` that already names the
-/// repository is left as it is; one naming anything else is the operator's
-/// own and is refused, never rewritten, which also closes the window between
-/// inspection and creation. `git remote add` (never `set-url`) is the only write.
 fn ensure_upstream_remote(
     repo_path: &Path,
     upstream: &crate::models::ProjectUpstream,
@@ -411,44 +361,16 @@ fn ensure_upstream_remote(
     run_git(&["remote", "add", "upstream", &url], repo_path)
 }
 
-/// Detect a repository's default branch.
-///
-/// Prefers the remote's *real* default — `git ls-remote --symref origin HEAD`
-/// reports `ref: refs/heads/<branch>\tHEAD`, which is authoritative even when the
-/// local `refs/remotes/origin/HEAD` symref was never set. That unset-symref case
-/// is exactly what left a repo whose trunk is e.g. "staging" stuck on the stored
-/// "main". Falls back to the local symbolic-ref, then the currently checked-out
-/// branch. Returns `None` when none resolve, in which case callers keep the
-/// stored default.
 fn detect_default_branch(repo_path: &Path) -> Option<String> {
     detect_default_branch_with_source(repo_path).map(|(branch, _)| branch)
 }
 
-/// Where a detected default branch came from. An *authoritative* detection (the
-/// remote's real HEAD, or the local record of it) names the actual trunk; the
-/// *checked-out-branch* fallback is a last resort that names whatever branch the
-/// working tree happens to be on. The checked-out branch is acceptable as a
-/// default only at create time / for a local-only repo with no remote signal —
-/// the startup backfill must NOT persist it, because the user may be on any
-/// feature or integration branch when the app starts, and persisting that would
-/// corrupt the stored default exactly as the stale `main` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DefaultBranchSource {
-    /// `git ls-remote --symref origin HEAD`, or local `refs/remotes/origin/HEAD`.
     Authoritative,
-    /// `git rev-parse --abbrev-ref HEAD` — the transient checked-out branch.
     CheckedOut,
 }
 
-/// Detect a repository's default branch, tagging the result with its source so
-/// callers can decide whether it is trustworthy enough to persist.
-///
-/// Prefers the remote's *real* default — `git ls-remote --symref origin HEAD`
-/// reports `ref: refs/heads/<branch>\tHEAD`, authoritative even when the local
-/// `refs/remotes/origin/HEAD` symref was never set. Falls back to that local
-/// symbolic-ref (also authoritative — a deliberate record of the remote default),
-/// then to the currently checked-out branch (NOT authoritative). Returns `None`
-/// when none resolve, in which case callers keep the stored default.
 fn detect_default_branch_with_source(repo_path: &Path) -> Option<(String, DefaultBranchSource)> {
     let git_line = |args: &[&str]| -> Option<String> {
         let output = cairn_platform::env::git()
@@ -467,16 +389,12 @@ fn detect_default_branch_with_source(repo_path: &Path) -> Option<(String, Defaul
         }
     };
 
-    // Authoritative: ask the remote for its HEAD symref. Resolves even when the
-    // local origin/HEAD was never set (the common cause of the stale "main").
     if let Some(stdout) = git_output(repo_path, &["ls-remote", "--symref", "origin", "HEAD"]) {
         if let Some(branch) = parse_ls_remote_symref(&stdout) {
             return Some((branch, DefaultBranchSource::Authoritative));
         }
     }
 
-    // Authoritative: the local record of the remote default (origin/HEAD set
-    // locally by clone or `git remote set-head`).
     if let Some(head) = git_line(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
         if let Some(branch) = head.strip_prefix("origin/") {
             if !branch.is_empty() {
@@ -485,16 +403,11 @@ fn detect_default_branch_with_source(repo_path: &Path) -> Option<(String, Defaul
         }
     }
 
-    // Last resort: the currently checked-out branch. NOT authoritative — a
-    // transient signal the backfill must never persist.
     git_line(&["rev-parse", "--abbrev-ref", "HEAD"])
         .filter(|branch| branch != "HEAD")
         .map(|branch| (branch, DefaultBranchSource::CheckedOut))
 }
 
-/// Run a git command and return its stdout (untrimmed) when it succeeds. Unlike
-/// the single-line helper inside `detect_default_branch`, this preserves the full
-/// multi-line output that `ls-remote --symref` produces.
 fn git_output(repo_path: &Path, args: &[&str]) -> Option<String> {
     let output = cairn_platform::env::git()
         .args(args)
@@ -507,10 +420,6 @@ fn git_output(repo_path: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Parse the branch name out of `git ls-remote --symref origin HEAD` output. The
-/// relevant line is `ref: refs/heads/<branch>\tHEAD`; the SHA line that follows is
-/// ignored. Returns `None` when no symref line is present (e.g. a detached remote
-/// HEAD).
 fn parse_ls_remote_symref(stdout: &str) -> Option<String> {
     stdout.lines().find_map(|line| {
         let rest = line.strip_prefix("ref: refs/heads/")?;
@@ -519,7 +428,6 @@ fn parse_ls_remote_symref(stdout: &str) -> Option<String> {
     })
 }
 
-/// Run a git command in a directory, returning an error with stderr if it fails.
 fn run_git(args: &[&str], dir: &Path) -> Result<(), CairnError> {
     let output = cairn_platform::env::git()
         .args(args)
@@ -538,15 +446,6 @@ fn run_git(args: &[&str], dir: &Path) -> Result<(), CairnError> {
     Ok(())
 }
 
-/// Persist a project's default branch while holding its store writer guard.
-///
-/// The default is the effective base of every job that records no base of its
-/// own, so it is a declared-base relationship: base preparation and publication
-/// read it under the same guard, and this write cannot land between their
-/// validation and their install. The stored column mirrors the effective default
-/// (see [`crate::config::project_settings::effective_default_branch`]), so
-/// callers write the value that resolution yields; the canonical caller is
-/// [`crate::projects::default_branch::write_project_settings`].
 pub async fn set_default_branch_db(
     db: &LocalDb,
     _store: &crate::orchestrator::JjStoreGuard,
@@ -556,28 +455,6 @@ pub async fn set_default_branch_db(
     seed_default_branch_db(db, id, branch).await
 }
 
-/// Re-detect and persist the default branch for every project with a reachable
-/// local checkout, correcting rows left on the unverified `'main'` schema default
-/// (or any other stale value — e.g. a repo whose real trunk is `staging`).
-///
-/// Detection only runs at project-create time, and no SQL migration can shell out
-/// to git, so a project created before detection became authoritative — or one
-/// whose origin/HEAD was unset when it was created — keeps a wrong stored value
-/// forever. That wrong value is the shared root cause of merges dragging the
-/// checkout onto `main` and skipping the squash, so this one-time startup
-/// reconciliation is what repairs an already-broken project.
-///
-/// Best-effort and idempotent: a no-op when the stored value already matches the
-/// detected one, and a per-project detection or persist failure is logged and
-/// never aborts the sweep (the same discipline as the local default-advance
-/// sweep).
-///
-/// A checkout whose config declares `defaultBranch` has that as its effective
-/// default, so the column is brought to the declared value rather than to a
-/// detection the config overrides. Detection may ask the remote, so it runs
-/// before the store guard is taken; under the guard the sweep only re-reads the
-/// row and writes it, and skips a project whose default another writer changed
-/// since the sweep first read it.
 pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orchestrator) {
     let db: &LocalDb = &orch.db.local;
     let projects = match list_db(db).await {
@@ -621,12 +498,7 @@ pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orche
                 let Some((detected, source)) = detect_default_branch_with_source(repo_path) else {
                     continue;
                 };
-                // Persist ONLY an authoritative detection. The checked-out-branch
-                // fallback names whatever branch the working tree happens to be on
-                // at startup (a feature or integration branch, or a stale checkout
-                // when the remote is unreachable) — overwriting the stored default
-                // with that would corrupt it the same way the unverified 'main'
-                // did, just in the other direction.
+                // WHY: Startup may find the checkout on a feature branch; only remote-default evidence may replace the stored default.
                 if source != DefaultBranchSource::Authoritative {
                     continue;
                 }
@@ -674,7 +546,6 @@ pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orche
     }
 }
 
-/// Returns whether endorsements were released; the caller settles after commit.
 pub async fn delete_db(db: &LocalDb, id: &str, device_id: &str) -> Result<bool, CairnError> {
     cairn_core_base::projects::migrate::sweep_project_by_id(db, id, device_id)
         .await?
@@ -726,9 +597,6 @@ mod tests {
         .build()
     }
 
-    /// A committed checkout whose origin is `origin` on GitHub. Network
-    /// operations on any `github.com` URL are rewritten to a missing local
-    /// path, so default-branch detection never leaves the machine.
     fn github_checkout(root: &Path, origin: &str) {
         std::fs::create_dir_all(root).unwrap();
         run_git(&["init", "-q", "-b", "main"], root).unwrap();
@@ -771,7 +639,6 @@ mod tests {
 
     type ProjectUpstreamFixture = (&'static str, &'static str);
 
-    /// A lookup that answers `me/repo` as a fork of `up/repo` (default `trunk`).
     fn fork_lookup(
         request: super::super::inspection::GhRequest,
     ) -> std::future::Ready<Result<Vec<u8>, super::super::subprocess::GhError>> {
@@ -825,7 +692,6 @@ mod tests {
                 git_stdout(&repo, &["config", "--get", "remote.upstream.url"]),
                 expected_remote
             );
-            // The read path decodes what the INSERT wrote.
             let reread = get_db(&db, &project.id).await.unwrap().unwrap();
             assert_eq!(reread.upstream_full_name.as_deref(), Some("up/repo"));
         }
@@ -884,12 +750,10 @@ mod tests {
         .unwrap();
         let before = std::fs::read(repo.join(".git/config")).unwrap();
 
-        // Seen at inspection: nothing is resolved, so nothing is recorded.
         let upstream =
             super::super::inspection::resolve_upstream_with(repo.clone(), fork_lookup).await;
         assert_eq!(upstream, None);
 
-        // Appearing after inspection: creation refuses and rolls the row back.
         let input = in_tree_input("conflict", &repo, Some(("up/repo", "trunk")));
         let error = create(&db, &FixedClock, input, None, None, "test-device")
             .await
@@ -907,7 +771,6 @@ mod tests {
         let temp = tempdir().unwrap();
         let repo = temp.path().join("locked");
         github_checkout(&repo, "https://github.com/me/repo");
-        // Git cannot take the config lock, so `git remote add` fails.
         std::fs::write(repo.join(".git/config.lock"), "").unwrap();
         let input = in_tree_input("locked", &repo, Some(("up/repo", "trunk")));
         let error = create(&db, &FixedClock, input, None, None, "test-device")
@@ -1004,8 +867,6 @@ mod tests {
         run_git(&["init", "-q", "-b", "main"], repo.path()).unwrap();
         cairn_vcs::init::ensure_initial_commit(repo.path()).unwrap();
         let head = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
-        // Initialization can commit its empty tree, but default publication
-        // cannot prepare a snapshot under a non-directory view root.
         std::fs::write(home.path().join("project-config-views"), "blocked").unwrap();
         let principal = cairn_common::identity::PrincipalRef::Machine {
             device_id: "rollback-test".into(),
@@ -1030,8 +891,6 @@ mod tests {
         assert_eq!(git_stdout(repo.path(), &["rev-parse", "HEAD"]), head);
         assert!(!repo.path().join(".cairn").exists());
 
-        // The failure left the supplied ID free: the same request succeeds once
-        // publication can.
         std::fs::remove_file(home.path().join("project-config-views")).unwrap();
         let retried = create_with_workspace_config(
             &db,
@@ -1059,8 +918,6 @@ mod tests {
             "2"
         );
 
-        // A store that predates the request is not this creation's: it is
-        // refused, and kept with its history intact.
         let other = cairn_common::identity::PrincipalRef::Machine {
             device_id: "earlier-owner".into(),
         };
@@ -1132,7 +989,6 @@ mod tests {
         assert_eq!(before.len(), 2);
         assert!(before.iter().all(|share| share.share == Support::share(2)));
 
-        // Invalid audit identity refuses the whole deletion, not just its history.
         assert!(delete_db(&db, "gone", "").await.is_err());
         assert!(get_db(&db, "gone").await.unwrap().is_some());
         assert_eq!(
@@ -1242,14 +1098,6 @@ mod tests {
         assert!(cairn_core_base::jj::is_jj_dir(&store_dir));
     }
 
-    /// Creating a project from a plain folder runs no `git`. The test re-runs
-    /// itself in a child process with no `git` anywhere it could be found:
-    /// its PATH is an empty directory, so a bare `git` spawn fails, and every
-    /// `git` the production resolver spawns names a missing program, since
-    /// that resolver also searches the system directories. jj is handed over
-    /// by absolute path. The child creates the project, store included where
-    /// jj resolves, and this process checks the result with real Git and the
-    /// store.
     #[tokio::test]
     async fn create_from_a_plain_folder_needs_no_git_cli() {
         const REPO: &str = "CAIRN_TEST_NO_GIT_REPO";
@@ -1549,8 +1397,6 @@ mod tests {
         assert_eq!(project.default_branch.as_deref(), Some("trunk"));
     }
 
-    /// A repository that declares its default is mirrored into the row by the
-    /// create itself, not left to the startup reconcile.
     #[tokio::test]
     async fn create_mirrors_a_declared_default_over_the_detected_branch() {
         let db = migrated_db().await;
@@ -1796,9 +1642,6 @@ mod tests {
         assert!(!workspace.path().join(".git").exists());
     }
 
-    /// Production seeds the workspace project from the resolved Cairn home, so
-    /// any test that seeds it the same way must get a repository inside the
-    /// test seal, never the operator's live home.
     #[tokio::test]
     async fn the_workspace_project_seeded_from_the_resolved_home_lies_inside_the_seal() {
         let db = migrated_db().await;
@@ -1891,11 +1734,9 @@ mod tests {
 
     #[test]
     fn parse_ls_remote_symref_extracts_branch_and_ignores_sha_line() {
-        // A detached remote HEAD (no symref line) yields nothing.
         let detached = "abc123def456\tHEAD\n";
         assert_eq!(parse_ls_remote_symref(detached), None);
 
-        // A branch name with slashes survives.
         let slashed = "ref: refs/heads/release/2.0\tHEAD\n";
         assert_eq!(
             parse_ls_remote_symref(slashed).as_deref(),
@@ -1903,8 +1744,6 @@ mod tests {
         );
     }
 
-    /// Build a "remote" repo whose trunk is `branch`, plus a local repo with an
-    /// `origin` pointing at it but `refs/remotes/origin/HEAD` deliberately unset.
     fn remote_and_local_repos(branch: &str) -> (tempfile::TempDir, tempfile::TempDir) {
         let remote = tempdir().unwrap();
         run_git(&["init", "-q", "-b", branch], remote.path()).unwrap();
@@ -1922,8 +1761,6 @@ mod tests {
             local.path(),
         )
         .unwrap();
-        // Deliberately do NOT set refs/remotes/origin/HEAD: ls-remote --symref
-        // must still resolve the remote's real default.
         (remote, local)
     }
 
@@ -1933,8 +1770,6 @@ mod tests {
         let (_remote, local) = remote_and_local_repos("staging");
         let local_path = local.path().to_string_lossy().to_string();
 
-        // `create_db` hardcodes the schema default 'main' (no detection), so this
-        // reproduces a project left on the wrong stored default.
         let project = create_db(
             &db,
             &FixedClock,
@@ -1956,15 +1791,11 @@ mod tests {
         let corrected = get_db(&orch.db.local, "p").await.unwrap().unwrap();
         assert_eq!(corrected.default_branch.as_deref(), Some("staging"));
 
-        // Idempotent: a second run leaves the corrected value in place.
         reconcile_default_branches(&orch).await;
         let again = get_db(&orch.db.local, "p").await.unwrap().unwrap();
         assert_eq!(again.default_branch.as_deref(), Some("staging"));
     }
 
-    /// A checkout whose config declares `defaultBranch` has that as its
-    /// effective default, so the backfill mirrors the declaration into the
-    /// column rather than the remote's detected head.
     #[tokio::test]
     async fn reconcile_default_branches_mirrors_a_declared_default() {
         let db = migrated_db().await;
@@ -1996,17 +1827,9 @@ mod tests {
         assert_eq!(after.default_branch.as_deref(), Some("develop"));
     }
 
-    /// The backfill must NOT persist the checked-out-branch fallback: when the
-    /// remote default is unreachable/unset and the user's checkout is on a feature
-    /// branch, the stored default stays put rather than being overwritten with the
-    /// transient branch. (The detection's last-resort fallback is authoritative
-    /// only at create time, not for startup backfill.)
     #[tokio::test]
     async fn reconcile_default_branches_ignores_checked_out_branch_fallback() {
         let db = migrated_db().await;
-        // A local repo on `feature` with NO origin remote: ls-remote and
-        // origin/HEAD both fail, so detection falls back to the checked-out
-        // branch.
         let repo = tempdir().unwrap();
         run_git(&["init", "-q", "-b", "feature"], repo.path()).unwrap();
         run_git(&["config", "user.email", "t@e.com"], repo.path()).unwrap();
@@ -2016,8 +1839,6 @@ mod tests {
         run_git(&["commit", "-q", "-m", "init"], repo.path()).unwrap();
         let repo_path = repo.path().to_string_lossy().to_string();
 
-        // Sanity: detection returns `feature`, tagged as the non-authoritative
-        // checked-out fallback.
         assert_eq!(
             detect_default_branch_with_source(repo.path()),
             Some(("feature".to_string(), DefaultBranchSource::CheckedOut))

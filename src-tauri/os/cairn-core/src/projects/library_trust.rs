@@ -1,36 +1,3 @@
-//! The operator's trust in a project's in-repo `.cairn/`.
-//!
-//! A project's `.cairn/` can define agents, recipes, skills, responses, routes
-//! and workflows that shadow the workspace's and the packs', and its
-//! `config.yaml` and `services/` declare commands Cairn runs: setup commands,
-//! checks, terminal shortcuts, approved commands, MCP servers, regeneration
-//! rules and services. Those files arrive with a clone or a merge, so the
-//! resolver skips the definitions and none of the commands run until the
-//! operator trusts the project (`cairn_config::library::trust`). Trust is the
-//! only gate: once the project is trusted, everything in its `.cairn/` takes
-//! effect as it stands, and later changes to it, tool grants, hooks, skill
-//! scripts, model selection and commands included, take effect without asking.
-//!
-//! A project the operator creates from a checkout with no `.cairn/` is trusted
-//! as it is created, since everything that will ever be there is Cairn's or the
-//! operator's own writing; one that arrives with a `.cairn/` waits for the
-//! operator. Every project registered before trust covered configuration was
-//! recorded as trusted by migration, because its commands were already running.
-//!
-//! Trust is recorded here, in the private database, for one checkout: the path
-//! the project had when it was trusted. When the project's checkout moves, the
-//! trust is cleared and the clear is journaled with both paths. Every act is
-//! the operator's (the runner commands check the caller's credentials) and is
-//! journaled in `authorization_events`.
-//!
-//! The resolver reads trust synchronously from the in-memory registry in
-//! `cairn_config::library::trust`; [`refresh`] rebuilds that registry from the
-//! database and runs after every change here and at startup. Refreshes are
-//! serialized from their first read to their registry write, so the registry
-//! always reflects the rows the last refresh read: one that read before a
-//! trust or revocation cannot land its stale view after the refresh that
-//! follows the change.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -45,44 +12,33 @@ use cairn_config::project_source::ConfigSourceKind;
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// One trusted project as stored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrustRecord {
     pub project_id: String,
     pub project_key: String,
-    /// The checkout that was trusted.
     pub project_path: String,
     pub trusted_at_ms: i64,
 }
 
-/// What the trust panel shows for one project.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectLibraryStatus {
     pub project_id: String,
     pub project_key: String,
-    /// The project's checkout on this machine, when it has one.
     pub path: Option<String>,
     pub trusted: bool,
     pub trusted_at_ms: Option<i64>,
     pub definitions: Vec<ProjectDefinition>,
-    /// What the checkout's configuration runs once the project is trusted.
     pub configuration: Vec<DeclaredCommands>,
 }
 
-/// One kind of command a project's `.cairn/` declares, as the trust panel
-/// lists it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeclaredCommands {
-    /// Where it is declared: a `config.yaml` key, or `.cairn/services`.
     pub source: String,
-    /// Each command, as `name: command` where the entry is named.
     pub entries: Vec<String>,
 }
 
-/// Every command the project's selected source declares, read whole whatever
-/// its trust: this is what trusting would put in force.
 fn declared_commands(context: &ProjectSourceContext) -> Vec<DeclaredCommands> {
     let config =
         crate::config::project_settings::load_project_settings_read_only(&context.source());
@@ -158,8 +114,6 @@ fn declared_commands(context: &ProjectSourceContext) -> Vec<DeclaredCommands> {
         .collect()
 }
 
-/// The service ids the checkout's `.cairn/services` declares (a directory
-/// holding a manifest), sorted.
 fn declared_services(path: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(crate::config::project_source::library_kind_dir(
         path, "services",
@@ -194,7 +148,6 @@ fn same_path(a: &str, b: &str) -> bool {
     }
 }
 
-/// Every stored trust record.
 pub async fn load_all(db: &LocalDb) -> Result<Vec<TrustRecord>, String> {
     db.query_all(
         "SELECT project_id, project_key, project_path, trusted_at_ms
@@ -230,7 +183,6 @@ async fn delete_rows(db: &LocalDb, project_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Every project this install knows a checkout for, read from `projects.repo_path`.
 async fn checkouts(db: &LocalDb) -> Result<BTreeMap<String, (String, String)>, String> {
     let local = db
         .query_all("SELECT id, key, repo_path FROM projects", (), |row| {
@@ -245,22 +197,16 @@ async fn checkouts(db: &LocalDb) -> Result<BTreeMap<String, (String, String)>, S
     Ok(local)
 }
 
-/// The checkout `project_id` has now, from the same reads [`refresh`] uses.
 fn current_path(project_id: &str, local: &BTreeMap<String, (String, String)>) -> Option<String> {
     local.get(project_id).map(|(_, path)| path.clone())
 }
 
-/// Held across a whole refresh, reads through registry write. The registry is
-/// process-global, so the lock is too.
 static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The registry source a refresh of `db` records its entries under.
 fn registry_source(db: &LocalDb) -> String {
     format!("{:p}", db as *const LocalDb)
 }
 
-/// Rebuild the resolver's trust registry from the database, first clearing the
-/// trust of every project whose checkout moved or that no longer exists.
 pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), String> {
     refresh_local(&dbs.local, cause).await
 }
@@ -269,6 +215,7 @@ async fn refresh_local(db: &LocalDb, cause: Option<&PrincipalRef>) -> Result<(),
     let source = registry_source(db);
     #[cfg(test)]
     refresh_pause::arrive(&source);
+    // WHY: Serialize from the first read through registry replacement so a stale refresh cannot overwrite a revocation.
     let _serialized = REFRESH.lock().await;
     let local = checkouts(db).await?;
     let mut trusted = Vec::new();
@@ -324,7 +271,6 @@ async fn refresh_local(db: &LocalDb, cause: Option<&PrincipalRef>) -> Result<(),
     Ok(())
 }
 
-/// The project's key and its checkout on this machine.
 async fn project_checkout(
     dbs: &DbState,
     project_id: &str,
@@ -355,9 +301,6 @@ fn roots_for(
     })
 }
 
-/// Workspace trust is inherent to the selected source, not a checkout grant.
-/// Check the stored selector separately so an InTree project without a local
-/// checkout retains its existing empty status instead of failing context loading.
 async fn workspace_context(
     dbs: &DbState,
     config_dir: &Path,
@@ -386,8 +329,6 @@ fn workspace_trust_refusal() -> String {
     "Workspace-held project definitions are trusted by construction. Checkout trust cannot be granted or revoked through this source; no checkout trust record was changed.".into()
 }
 
-/// The project's trust and every definition it holds, for the operator to
-/// review.
 pub async fn status(
     dbs: &DbState,
     config_dir: &Path,
@@ -402,7 +343,6 @@ pub async fn status(
             trusted: true,
             trusted_at_ms: None,
             definitions: project_definitions(&roots),
-            // Its commands are in force by construction: trusting adds none.
             configuration: Vec::new(),
         });
     }
@@ -438,10 +378,6 @@ pub async fn status(
     })
 }
 
-/// The operator trusts the project's checkout. Every definition in its
-/// `.cairn/` and every command its configuration declares takes effect at
-/// once, and so does every later change to them. Trusting an already-trusted
-/// project changes nothing.
 pub async fn trust(
     dbs: &DbState,
     config_dir: &Path,
@@ -492,8 +428,6 @@ pub async fn trust(
     status(dbs, config_dir, project_id).await
 }
 
-/// The operator withdraws trust from the project. Takes effect at the next
-/// resolution.
 pub async fn revoke(
     dbs: &DbState,
     config_dir: &Path,
@@ -524,11 +458,6 @@ pub async fn revoke(
     status(dbs, config_dir, project_id).await
 }
 
-/// Record `project_id` as trusted at the checkout its row names now, for
-/// fixtures that exercise what a project's `.cairn/` declares rather than trust
-/// itself. Safe beside the orchestrator's startup [`refresh`], which runs on its
-/// own task: both go through the serialized refresh, so the last one to run
-/// read this row.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn trust_for_test(db: &LocalDb, project_id: &str) {
     let (key, path) = checkouts(db)
@@ -553,14 +482,10 @@ pub async fn trust_for_test(db: &LocalDb, project_id: &str) {
     )
     .await
     .unwrap();
-    // Boxed so the refresh's state stays out of fixtures that bound their own
-    // future size.
+    // WHY: Some fixtures bound their future size; keep the refresh state off their stack.
     Box::pin(refresh_local(db, None)).await.unwrap();
 }
 
-/// A pause between a refresh's reads and its registry write, so a test can
-/// hold one refresh at the point where its view of the rows may go stale, and
-/// a signal when a refresh arrives at the serialization lock.
 #[cfg(test)]
 mod refresh_pause {
     use std::collections::HashMap;
@@ -577,8 +502,6 @@ mod refresh_pause {
         PAUSES.get_or_init(Default::default)
     }
 
-    /// Pause the next refresh of `source` after its reads. The first receiver
-    /// resolves once it has read; it writes the registry once the sender fires.
     pub(super) fn install(source: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (read_tx, read_rx) = oneshot::channel();
         let (go_tx, go_rx) = oneshot::channel();
@@ -597,7 +520,6 @@ mod refresh_pause {
         ARRIVALS.get_or_init(Default::default)
     }
 
-    /// Resolves when the next refresh of `source` arrives at the lock.
     pub(super) fn arrival(source: &str) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         arrivals().lock().unwrap().insert(source.to_string(), tx);

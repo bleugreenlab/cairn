@@ -1,13 +1,3 @@
-//! The operator act that enables, disables, or re-points a project's
-//! provably-human base-merge policy.
-//!
-//! Enabling the policy and choosing the phone are one act: the stored policy
-//! names exactly one approval enrollment, which must be live when chosen. Each
-//! act writes the new policy and one append-only `human_base_merge_policy_events`
-//! row, attributed to the operator who acted, in one transaction on the
-//! project's own database. There is no other writer: project updates and agent
-//! mutations refuse the policy field.
-
 use cairn_common::identity::{AppearanceSnapshot, PrincipalPosition, PrincipalRef};
 use cairn_db::models::{HumanBaseMergePolicy, HumanBaseMergePolicyReadState};
 use cairn_db::turso::params;
@@ -16,24 +6,17 @@ use serde::Serialize;
 use crate::approvals_client::{ApprovalsClient, EnrollmentState};
 use cairn_core_base::storage::LocalDb;
 
-/// What the operator asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyRequest {
     Disable,
     Enable { approval_enrollment_id: String },
 }
 
-/// A policy as the settings surface shows it, with the selected phone's live
-/// standing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyView {
-    /// `enabled`, `disabled`, or `unavailable` (stored but unreadable).
     pub state: &'static str,
     pub approval_enrollment_id: Option<String>,
-    /// The selected phone's standing: `live`, `revoked`, `reset`, `missing`
-    /// (the organization has no such enrollment), or `unknown` (the service
-    /// could not be asked). `None` when no phone is selected.
     pub enrollment_state: Option<&'static str>,
 }
 
@@ -62,7 +45,6 @@ async fn enrollment_state(client: Option<&ApprovalsClient<'_>>, id: &str) -> &'s
     }
 }
 
-/// The project's policy and its selected phone's standing.
 pub async fn read_policy(
     db: &LocalDb,
     client: Option<&ApprovalsClient<'_>>,
@@ -93,9 +75,6 @@ pub async fn read_policy(
     })
 }
 
-/// Apply one operator act. `client` is the runner's approvals client, needed to
-/// confirm a phone is live; `repository` is the project's GitHub `owner/name`
-/// when it has one, because an approval intent must name a repository.
 pub async fn set_policy(
     db: &LocalDb,
     client: Option<&ApprovalsClient<'_>>,
@@ -115,7 +94,7 @@ pub async fn set_policy(
         return Err("the operator's appearance names someone else".to_string());
     }
     stored_policy(db, project_id).await?;
-    // Every network check finishes before the transaction opens.
+    // WHY: Verify live enrollment before opening the policy transaction; never wait on the service inside it.
     let (policy, installation_id) = match request {
         PolicyRequest::Disable => (HumanBaseMergePolicy::DISABLED_V1, None),
         PolicyRequest::Enable {
@@ -356,7 +335,6 @@ mod tests {
         assert_eq!(rows[0].2.as_deref(), Some("inst-1"));
         assert_eq!(rows[0].3, serde_json::to_string(&actor).unwrap());
 
-        // Disabling is its own journaled act, and the journal is immutable.
         set_policy(
             &db,
             None,
@@ -413,7 +391,6 @@ mod tests {
         )
         .await
         .is_err());
-        // No credential, and no GitHub repository, refuse too.
         assert!(set_policy(
             &db,
             None,

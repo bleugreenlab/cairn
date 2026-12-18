@@ -1,9 +1,3 @@
-//! Read-only facts used to suggest, never authorize, repository configuration.
-//!
-//! One module answers what a repository is, for a selected folder and for a
-//! typed repository URL alike: whether it is a GitHub fork, of what, and
-//! whether the operator can push to it. Every unknown answer stays unknown,
-//! and unknown always behaves as "not a fork".
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -21,19 +15,13 @@ pub struct RepoInspection {
     pub has_tracked_cairn_dir: bool,
     pub is_fork: Option<bool>,
     pub has_write_permission: Option<bool>,
-    /// `owner/repo` of the checkout's GitHub origin.
     pub github_repository: Option<String>,
     pub default_branch: Option<String>,
-    /// `owner/repo` the origin was forked from, whenever it is a known fork.
     pub fork_parent: Option<String>,
-    /// The repository the origin was forked from, set only when it is a fork
-    /// whose parent and parent default branch are both known.
     pub upstream: Option<ProjectUpstream>,
-    /// How the checkout's own `upstream` remote relates to the fork's parent.
     pub upstream_remote: Option<UpstreamRemote>,
 }
 
-/// The state of a checkout's `upstream` remote against a fork's parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpstreamRemote {
@@ -42,13 +30,9 @@ pub enum UpstreamRemote {
     Conflicts,
 }
 
-/// The bound on every local Git call, and on the whole of a folder's GitHub
-/// lookup: adding a folder waits on it, so it is one deadline, not one per call.
 const DEADLINE: Duration = Duration::from_secs(3);
-/// Allowance for a production lookup to kill and reap its own child at the
-/// deadline before the outer guard drops it.
+// WHY: The outer deadline leaves time for the inner lookup to kill and reap its child.
 const GRACE: Duration = Duration::from_millis(250);
-/// The bound on a typed URL's lookups, which run while the form is filled in.
 const URL_DEADLINE: Duration = Duration::from_secs(8);
 
 async fn output(command: Command) -> Option<Vec<u8>> {
@@ -61,7 +45,7 @@ async fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .args(["--no-optional-locks"])
         .args(args)
         .current_dir(root)
-        // Discovery must start from the selected folder, never an inherited repository.
+        // WHY: An inherited repository can otherwise answer for the selected folder.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
@@ -69,8 +53,6 @@ async fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     output(command).await
 }
 
-/// Administration entries whose sharing would make another repository's HEAD,
-/// refs, objects or origin answer for this one.
 const ADMIN_ENTRIES: [&str; 7] = [
     "HEAD",
     "config",
@@ -100,22 +82,12 @@ fn admin_is_self_contained(dir: &Path) -> bool {
     })
 }
 
-/// Location facts Git reports for the selected folder, canonicalized.
 struct GitLocation {
     top: PathBuf,
     git_dir: PathBuf,
     common_dir: PathBuf,
 }
 
-/// Whether the selected folder owns the Git administration state that HEAD and
-/// origin queries will read. `--show-toplevel` alone is not proof: Git derives it
-/// from the marker's location, so a symlinked `.git` or a forged gitfile naming
-/// another repository's git dir reports the selected folder as its top level.
-///
-/// Accepted relationships are the ones Git itself creates: an own `.git`
-/// directory, a linked worktree whose admin dir lives under the common dir's
-/// `worktrees/` and links back to this folder's `.git`, and a submodule whose git
-/// dir's `core.worktree` names this folder. Anything else fails closed.
 fn owns_git_admin(root: &Path, location: &GitLocation, core_worktree: Option<&str>) -> bool {
     let marker = root.join(".git");
     let Ok(meta) = std::fs::symlink_metadata(&marker) else {
@@ -151,7 +123,6 @@ fn owns_git_admin(root: &Path, location: &GitLocation, core_worktree: Option<&st
         .is_some_and(|worktree| worktree == root)
 }
 
-/// Accept only an explicit GitHub identity, never a shell fragment or gh shorthand.
 fn github_identity(origin: &str) -> Option<String> {
     let origin = origin.trim();
     let path = if let Some(path) = origin.strip_prefix("git@github.com:") {
@@ -189,20 +160,16 @@ fn github_identity(origin: &str) -> Option<String> {
     Some(format!("github.com/{owner}/{repo}"))
 }
 
-/// `owner/repo` of a validated `github.com/owner/repo` identity.
 fn full_name(identity: &str) -> Option<String> {
     identity.strip_prefix("github.com/").map(str::to_owned)
 }
 
-/// `owner/repo` from a name GitHub returned, under the same grammar as an origin.
 fn valid_full_name(owner: &str, repo: &str) -> Option<String> {
     github_identity(&format!("https://github.com/{owner}/{repo}"))
         .and_then(|identity| full_name(&identity))
         .filter(|name| name == &format!("{owner}/{repo}"))
 }
 
-/// `owner/repo` for a repository the operator typed: a bare `owner/repo`, or
-/// any origin form [`github_identity`] accepts, with one trailing slash.
 pub fn repository_full_name(input: &str) -> Option<String> {
     let input = input.trim();
     let input = input.strip_suffix('/').unwrap_or(input);
@@ -214,7 +181,6 @@ pub fn repository_full_name(input: &str) -> Option<String> {
     full_name(&identity)
 }
 
-/// A branch name GitHub reported, accepted only if Git could name it.
 pub(crate) fn valid_branch(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
@@ -229,14 +195,10 @@ pub(crate) fn valid_branch(name: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
 }
 
-/// One read-only question asked of the host `gh` under the operator's login.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GhRequest {
-    /// `gh repo view github.com/<owner/repo> --json owner,isFork,parent,viewerPermission,defaultBranchRef`
     Repository(String),
-    /// `gh api --hostname github.com user --jq .login`
     ViewerLogin,
-    /// `gh api --hostname github.com repos/<owner/repo>/contents/.cairn`
     CairnContents(String),
 }
 
@@ -250,7 +212,6 @@ impl GhRequest {
                 "--json".into(),
                 "owner,isFork,parent,viewerPermission,defaultBranchRef".into(),
             ],
-            // `gh api` targets its configured default host unless told otherwise.
             GhRequest::ViewerLogin => vec![
                 "api".into(),
                 "--hostname".into(),
@@ -269,7 +230,6 @@ impl GhRequest {
     }
 }
 
-/// Answer `request` with the host `gh`, killed and reaped at `deadline`.
 pub async fn gh_lookup(request: GhRequest, deadline: Instant) -> Result<Vec<u8>, GhError> {
     #[cfg(any(test, feature = "test-utils"))]
     if let Some(stubbed) = github_stub::answer(&request) {
@@ -285,10 +245,6 @@ pub async fn gh_lookup(request: GhRequest, deadline: Instant) -> Result<Vec<u8>,
     subprocess::classify_gh(subprocess::run_within(subprocess::gh(request.args()), budget).await)
 }
 
-/// Canned `gh` answers for tests in other crates, which create projects
-/// through the production path and must never reach live GitHub. Requests are
-/// keyed by repository, so tests that use distinct fixture owners never see
-/// each other's answers.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod github_stub {
     use super::{GhError, GhRequest};
@@ -299,12 +255,10 @@ pub mod github_stub {
     static STUBS: LazyLock<Mutex<HashMap<GhRequest, (Answer, usize)>>> =
         LazyLock::new(Default::default);
 
-    /// Answer `request` with `answer` from now on; `None` never answers.
     pub fn stub(request: GhRequest, answer: Answer) {
         STUBS.lock().unwrap().insert(request, (answer, 0));
     }
 
-    /// How many times a stubbed `request` has been asked.
     pub fn calls(request: &GhRequest) -> usize {
         STUBS
             .lock()
@@ -348,13 +302,11 @@ struct GithubMetadata {
     default_branch_ref: Option<BranchRef>,
 }
 
-/// What one repository view established, every identity validated.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct RepositoryFacts {
     pub(crate) is_fork: Option<bool>,
     pub(crate) has_write_permission: Option<bool>,
     pub(crate) default_branch: Option<String>,
-    /// `owner/repo` of the parent, set exactly when `is_fork` is `Some(true)`.
     pub(crate) parent: Option<String>,
 }
 
@@ -366,14 +318,12 @@ pub(crate) fn repository_facts(bytes: &[u8]) -> RepositoryFacts {
         .parent
         .and_then(|parent| valid_full_name(&parent.owner.login, &parent.name));
     RepositoryFacts {
-        // A fork whose parent cannot be named is unknown, never a fork.
         is_fork: match (metadata.is_fork, &parent) {
             (false, _) => Some(false),
             (true, Some(_)) => Some(true),
             (true, None) => None,
         },
         has_write_permission: match metadata.viewer_permission.as_str() {
-            // GitHub's Maintain role can push; Triage and Read cannot.
             "ADMIN" | "MAINTAIN" | "WRITE" => Some(true),
             "READ" | "TRIAGE" => Some(false),
             _ => None,
@@ -394,7 +344,6 @@ fn apply_metadata(facts: &mut RepoInspection, bytes: Option<Vec<u8>>) -> Option<
     repository.parent
 }
 
-/// How the checkout's `upstream` remote relates to `parent` (`owner/repo`).
 async fn upstream_remote(root: &Path, parent: &str) -> UpstreamRemote {
     match git(root, &["config", "--get", "remote.upstream.url"]).await {
         None => UpstreamRemote::Absent,
@@ -403,7 +352,6 @@ async fn upstream_remote(root: &Path, parent: &str) -> UpstreamRemote {
     }
 }
 
-/// Whether a remote URL names `full_name` on GitHub (names are case-insensitive).
 pub(crate) fn remote_names(url: &[u8], full_name: &str) -> bool {
     std::str::from_utf8(url)
         .ok()
@@ -417,15 +365,10 @@ pub async fn inspect(path: PathBuf) -> RepoInspection {
     inspect_with_lookup(path, move |request| gh_lookup(request, deadline)).await
 }
 
-/// The upstream a project created from `path` records: the parent of a fork
-/// whose ownership, origin, parent and parent default branch are all proven,
-/// and whose own `upstream` remote does not name something else. Every
-/// unknown, failed or late answer is `None`, exactly as for a non-fork.
 pub async fn resolve_upstream(path: PathBuf) -> Option<ProjectUpstream> {
     upstream_of(inspect(path).await)
 }
 
-/// [`resolve_upstream`] with an injected lookup, for tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn resolve_upstream_with<L, Fut>(path: PathBuf, lookup: L) -> Option<ProjectUpstream>
 where
@@ -442,7 +385,6 @@ fn upstream_of(facts: RepoInspection) -> Option<ProjectUpstream> {
     facts.upstream
 }
 
-/// The GitHub half of a folder's inspection; runs under one overall deadline.
 async fn github_facts<L, Fut>(facts: &mut RepoInspection, root: &Path, name: &str, lookup: &L)
 where
     L: Fn(GhRequest) -> Fut,
@@ -482,7 +424,6 @@ where
     .await
     .unwrap_or_default();
     let mut facts = RepoInspection {
-        // Match creation's predicate even when Git cannot inspect the checkout.
         is_git_repo: has_git,
         has_cairn_dir: has_cairn,
         ..Default::default()
@@ -491,11 +432,10 @@ where
         return facts;
     }
     let Some(root) = root else { return facts };
-    // Every eligibility fact stays unset unless ownership is proven first.
     if !owned(&root).await {
         return facts;
     }
-    // HEAD, not the index: staged, ignored, untracked and unborn config never defaults on.
+    // WHY: Only committed configuration counts for the default, not index or working-tree content.
     let Some(tree) = git(&root, &["ls-tree", "-d", "HEAD", "--", ".cairn"]).await else {
         return facts;
     };
@@ -512,7 +452,6 @@ where
         return facts;
     };
     facts.github_repository = Some(name.clone());
-    // A late answer is dropped; whatever was established before it stands.
     let _ = tokio::time::timeout_at(
         started + DEADLINE + GRACE,
         github_facts(&mut facts, &root, &name, &lookup),
@@ -521,11 +460,9 @@ where
     facts
 }
 
-/// Why a typed repository could not be inspected.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "detail")]
 pub enum UrlProblem {
-    /// Not a GitHub repository URL or `owner/repo`.
     InvalidUrl,
     Unavailable,
     SignedOut,
@@ -546,23 +483,16 @@ impl From<GhError> for UrlProblem {
     }
 }
 
-/// What adding a project from a typed repository URL would do, read-only.
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UrlInspection {
-    /// `owner/repo`, once the input parses.
     pub full_name: Option<String>,
     pub is_fork: Option<bool>,
-    /// `owner/repo` of the parent when `is_fork` is true.
     pub parent: Option<String>,
     pub default_branch: Option<String>,
     pub has_write_permission: Option<bool>,
-    /// Whether the default branch tracks a `.cairn/` directory.
     pub has_tracked_cairn_dir: Option<bool>,
-    /// The account a fork would be created under, looked up only when the
-    /// operator cannot push.
     pub viewer_login: Option<String>,
-    /// Why the facts above are missing, when the repository view failed.
     pub problem: Option<UrlProblem>,
 }
 
@@ -609,7 +539,6 @@ where
                 }
             });
         facts.has_tracked_cairn_dir = match contents {
-            // The contents API lists a directory as an array, a file as an object.
             Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
                 .map(|value| value.is_array()),
@@ -660,7 +589,6 @@ async fn owned(root: &Path) -> bool {
         Some(GitLocation {
             top: canonical_against(&root_owned, &top)?,
             git_dir: canonical_against(&root_owned, &git_dir)?,
-            // Older Git prints the common dir relative to the working directory.
             common_dir: canonical_against(&root_owned, &common_dir)?,
         })
     })
@@ -669,7 +597,6 @@ async fn owned(root: &Path) -> bool {
     .flatten() else {
         return false;
     };
-    // Only a submodule-shaped gitfile (own git dir, no common dir) needs the back-link.
     let core_worktree = if location.git_dir == location.common_dir {
         let config = location.git_dir.join("config");
         let config = config.to_string_lossy();
@@ -768,7 +695,6 @@ mod tests {
                     Some(true),
                     Some(true),
                 ),
-                // A fork whose parent cannot be named is unknown, never a fork.
                 (
                     Some(r#"{"isFork":true,"viewerPermission":"WRITE"}"#),
                     None,
@@ -909,7 +835,6 @@ mod tests {
         assert!(facts.has_tracked_cairn_dir && !eligible(&facts));
     }
 
-    /// A parent repository with tracked `.cairn`, a GitHub origin and a commit.
     fn eligible_parent(root: &Path) {
         std::fs::create_dir_all(root.join(".cairn")).unwrap();
         std::fs::write(root.join(".cairn/config.yaml"), "# parent\n").unwrap();
@@ -954,7 +879,6 @@ mod tests {
             std::fs::create_dir(&folder).unwrap();
             folder
         };
-        // Each forgery makes Git report the nested folder as its own top level.
         #[cfg(unix)]
         {
             let folder = forged("symlink");
@@ -1022,7 +946,6 @@ mod tests {
             assert_unowned(folder, "admin entries symlinked into the parent").await;
         }
 
-        // The genuine relationships still inspect as independent roots.
         let facts = inspect_with_lookup(linked, |_| async {
             Ok(br#"{"isFork":false,"viewerPermission":"WRITE"}"#.to_vec())
         })
@@ -1057,13 +980,11 @@ mod tests {
         let submodule = superproject.join("sub");
         assert!(submodule.join(".git").is_file());
         let facts = inspect_with_lookup(submodule, |request| async move {
-            // The clone's origin is the local upstream path, not a GitHub identity.
             panic!("unexpected lookup {request:?}")
         })
         .await;
         assert!(facts.is_git_repo && facts.has_tracked_cairn_dir);
 
-        // A submodule-shaped gitfile whose git dir points its worktree elsewhere.
         let forged = superproject.join("forged");
         std::fs::create_dir(&forged).unwrap();
         let modules = std::fs::canonicalize(superproject.join(".git/modules/sub")).unwrap();
@@ -1096,7 +1017,6 @@ mod tests {
         assert!(!facts.is_git_repo && !facts.has_tracked_cairn_dir && !eligible(&facts));
     }
 
-    /// A `gh repo view` answer.
     fn view(fork: bool, permission: &str, parent: Option<&str>, branch: &str) -> Vec<u8> {
         let parent = parent.map_or("null".to_owned(), |parent| {
             let (owner, name) = parent.split_once('/').unwrap();
@@ -1108,7 +1028,6 @@ mod tests {
         .into_bytes()
     }
 
-    /// An owned checkout with one commit and a GitHub origin.
     fn checkout(root: &Path, origin: &str) {
         std::fs::create_dir_all(root).unwrap();
         git_fixture(root, &["init", "-b", "main"]);
@@ -1116,7 +1035,6 @@ mod tests {
         git_fixture(root, &["commit", "--allow-empty", "-m", "initial"]);
     }
 
-    /// A lookup answering from `answers`, counting the calls it receives.
     fn answering(
         answers: Vec<(GhRequest, Result<Vec<u8>, GhError>)>,
         calls: &std::sync::atomic::AtomicUsize,
@@ -1152,7 +1070,6 @@ mod tests {
         });
         let calls = AtomicUsize::new(0);
 
-        // Owned fork, no upstream remote yet.
         let fork = (
             repository("me/repo"),
             Ok(view(true, "ADMIN", Some("up/repo"), "main")),
@@ -1164,7 +1081,6 @@ mod tests {
         assert_eq!(facts.upstream_remote, Some(UpstreamRemote::Absent));
         assert_eq!(upstream_of(facts), expected);
 
-        // A foreign fork is still a fork of its parent.
         let foreign = (
             repository("me/repo"),
             Ok(view(true, "READ", Some("up/repo"), "main")),
@@ -1172,7 +1088,6 @@ mod tests {
         let lookup = answering(vec![foreign, parent_view.clone()], &calls);
         assert_eq!(resolve_upstream_with(root.clone(), &lookup).await, expected);
 
-        // An upstream remote naming the parent (any case, either protocol) matches.
         git_fixture(
             &root,
             &[
@@ -1187,7 +1102,6 @@ mod tests {
         assert_eq!(facts.upstream_remote, Some(UpstreamRemote::Matches));
         assert_eq!(upstream_of(facts), expected);
 
-        // One naming anything else is the operator's, and nothing is resolved.
         git_fixture(
             &root,
             &[
@@ -1202,7 +1116,6 @@ mod tests {
         assert_eq!(upstream_of(facts), None);
         git_fixture(&root, &["remote", "remove", "upstream"]);
 
-        // Non-forks, owned or not, resolve nothing and never view a parent.
         for permission in ["WRITE", "READ"] {
             calls.store(0, Ordering::SeqCst);
             let plain = (
@@ -1214,7 +1127,6 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
 
-        // An invalid parent identity is unknown, never a fork.
         calls.store(0, Ordering::SeqCst);
         let forged = (
             repository("me/repo"),
@@ -1226,7 +1138,6 @@ mod tests {
         assert_eq!(upstream_of(facts), None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // A parent that cannot be viewed leaves the fork without an upstream.
         for failure in [GhError::TimedOut, GhError::SignedOut, GhError::NotFound] {
             let lookup = answering(
                 vec![fork.clone(), (repository("up/repo"), Err(failure))],
@@ -1236,7 +1147,6 @@ mod tests {
             assert_eq!(facts.is_fork, Some(true));
             assert_eq!(upstream_of(facts), None);
         }
-        // So does a repository view that fails outright.
         let lookup = answering(
             vec![(repository("me/repo"), Err(GhError::Unavailable))],
             &calls,
@@ -1257,7 +1167,6 @@ mod tests {
         assert!(started.elapsed() < DEADLINE + Duration::from_secs(1));
     }
 
-    /// The UI reads these names (`RepoPathInspection`, `UrlInspection`, `UrlProblem`).
     #[test]
     fn inspections_cross_the_wire_as_the_ui_names_them() {
         use serde_json::json;
@@ -1340,7 +1249,6 @@ mod tests {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let contents = |name: &str| GhRequest::CairnContents(name.into());
 
-        // Owned, with tracked configuration: no login is needed.
         let lookup = answering(
             vec![
                 (
@@ -1362,7 +1270,6 @@ mod tests {
         assert_eq!(facts.default_branch.as_deref(), Some("main"));
         assert_eq!((facts.viewer_login, facts.problem), (None, None));
 
-        // A foreign fork: forking it is the outcome, so the login is looked up.
         let lookup = answering(
             vec![
                 (
@@ -1381,7 +1288,6 @@ mod tests {
         assert_eq!(facts.has_tracked_cairn_dir, Some(false));
         assert_eq!(facts.viewer_login.as_deref(), Some("me"));
 
-        // A contents probe that fails some other way is unknown.
         let lookup = answering(
             vec![
                 (
@@ -1399,7 +1305,6 @@ mod tests {
             (None, None)
         );
 
-        // gh's own failure is reported as such, with nothing else claimed.
         for (failure, problem) in [
             (GhError::SignedOut, UrlProblem::SignedOut),
             (GhError::Unavailable, UrlProblem::Unavailable),

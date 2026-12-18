@@ -65,7 +65,6 @@ impl Fixture {
         );
     }
 
-    /// What the runner's resolver sees now, through the registry.
     fn resolve(&self) -> Result<library::Resolved<crate::config::agents::FileAgent>, ResolveError> {
         resolve_agent(
             &LibraryRoots::at(&self.workspace, Some(&self.repo)),
@@ -97,13 +96,11 @@ async fn trusting_a_project_puts_every_definition_in_force_and_later_changes_too
     fx.write_agent("md", "Help.");
     refresh(&fx.dbs, None).await.unwrap();
 
-    // An agent-created or freshly cloned project is untrusted.
     assert!(matches!(fx.resolve(), Err(ResolveError::Untrusted { .. })));
     let untrusted = fx.status().await;
     assert!(!untrusted.trusted);
     assert_eq!(untrusted.definitions[0].status, "untrusted");
 
-    // One act: the definition, allotment and all, is in force.
     let trusted = trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
         .await
         .unwrap();
@@ -115,13 +112,11 @@ async fn trusting_a_project_puts_every_definition_in_force_and_later_changes_too
         .is_some_and(|authority| authority.contains_key("models")));
     assert!(fx.resolve().unwrap().origin.is_project());
 
-    // A widened allotment takes effect without asking.
     fx.write_agent("md, lg", "Help, more kindly.");
     let resolved = fx.resolve().unwrap();
     assert!(resolved.origin.is_project());
     assert!(resolved.item.prompt.contains("more kindly"));
 
-    // Revocation takes effect at the next resolution.
     revoke(&fx.dbs, &fx.workspace, PROJECT, &operator())
         .await
         .unwrap();
@@ -135,8 +130,6 @@ async fn trusting_a_project_puts_every_definition_in_force_and_later_changes_too
         .all(|(_, _, actor)| actor.as_deref().is_some_and(|a| a.contains("desk-1"))));
 }
 
-/// The shape rs/autoresearch hit: a project recipe that pins `models` on its
-/// agent node, written while the project was untrusted.
 #[tokio::test]
 async fn a_recipe_pinning_models_resolves_once_its_project_is_trusted() {
     let fx = fixture().await;
@@ -189,8 +182,6 @@ async fn repointing_a_project_clears_its_trust_and_journals_both_paths() {
         .unwrap();
     assert!(fx.resolve().is_ok());
 
-    // The same definitions at a new checkout are not the checkout the
-    // operator trusted.
     let moved = fx.repo.with_file_name("moved");
     std::fs::rename(&fx.repo, &moved).unwrap();
     fx.dbs
@@ -287,11 +278,6 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
-/// The same trust covers the project's configuration: a cloned checkout's
-/// setup command and check run only once the operator trusts it. Dispatch
-/// stamps every cell's setup from the execution policy, and every check
-/// cadence, manual run and gate plans from the commit's contract, so these two
-/// reads are what would run.
 #[tokio::test]
 async fn an_untrusted_checkouts_setup_command_and_check_run_only_once_it_is_trusted() {
     let fx = fixture().await;
@@ -354,10 +340,6 @@ async fn an_untrusted_checkouts_setup_command_and_check_run_only_once_it_is_trus
     );
 }
 
-/// Run `change` beside a refresh of `db` that is paused after its reads, and
-/// release that stale refresh only once `change`'s own refresh is held back
-/// behind it or `change` has finished. Without serialization the change
-/// finishes first and the stale refresh then writes last: the race under test.
 async fn race_a_stale_refresh<F: std::future::Future>(
     dbs: &DbState,
     change: impl FnOnce() -> F,
@@ -377,8 +359,6 @@ async fn race_a_stale_refresh<F: std::future::Future>(
             }
             _ = arrived => {}
         }
-        // The change's refresh reached the lock. While the stale refresh holds
-        // it, the change waits there; otherwise nothing holds it back.
         if REFRESH.try_lock().is_err() {
             go.send(()).unwrap();
             change.await
@@ -393,9 +373,6 @@ async fn race_a_stale_refresh<F: std::future::Future>(
     output
 }
 
-/// A refresh that read the trust row before a revocation must not write its
-/// view after the revocation's own refresh: that would put the revoked
-/// `.cairn/` back in force.
 #[tokio::test]
 async fn a_refresh_that_read_before_a_revoke_cannot_reinstate_the_trust() {
     let fx = fixture().await;
@@ -415,8 +392,6 @@ async fn a_refresh_that_read_before_a_revoke_cannot_reinstate_the_trust() {
     assert!(!fx.status().await.trusted);
 }
 
-/// The fixture guarantee the check tests lean on: a startup refresh that read
-/// no trust row cannot overwrite what `trust_for_test` records.
 #[tokio::test]
 async fn trust_for_test_holds_against_a_refresh_that_read_before_it() {
     let fx = fixture().await;

@@ -1,17 +1,9 @@
-//! Bounded child processes for inspecting and acquiring repositories.
-//!
-//! Every `gh` and `git` call made on a project's behalf before it exists runs
-//! here: explicit arguments, a deadline, and a child that is killed *and
-//! reaped* when the deadline passes rather than left to Tokio's background
-//! reaper.
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// How one bounded child process ended.
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Succeeded(Vec<u8>),
-    /// The program could not be started (most often: not installed).
     Unavailable,
     TimedOut,
     Failed {
@@ -19,9 +11,6 @@ pub(crate) enum Outcome {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     },
-    /// A command that owned its process tree was stopped, but not every
-    /// process it started could be confirmed gone, so whatever it was writing
-    /// may still be in use.
     Unsettled {
         timed_out: bool,
     },
@@ -36,24 +25,15 @@ impl Outcome {
     }
 }
 
-/// Run `command` to completion or `deadline`, whichever is first. A child still
-/// running at the deadline is killed and reaped before this returns.
 pub(crate) async fn run_within(command: Command, deadline: Duration) -> Outcome {
     run(command, deadline, false).await
 }
 
-/// [`run_within`] for a command that starts children of its own (`git` and its
-/// transport and credential helpers). It owns its whole process tree: a process
-/// group on Unix, a lifetime job object on Windows. On any outcome but success
-/// the tree is ended and confirmed empty before this returns, so nothing it
-/// started can still write while the caller cleans up; when emptiness cannot
-/// be confirmed the answer is [`Outcome::Unsettled`].
 pub(crate) async fn run_group_within(command: Command, deadline: Duration) -> Outcome {
     #[cfg(unix)]
     {
         let mut command = command;
-        // `process_group`, never `pre_exec(setpgid)`: a `pre_exec` closure forces
-        // `fork()`, which on macOS holds every malloc zone lock while it copies.
+        // WHY: A pre_exec hook forces fork, which holds every malloc zone lock on macOS.
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         run(command, deadline, true).await
     }
@@ -67,8 +47,6 @@ pub(crate) async fn run_group_within(command: Command, deadline: Duration) -> Ou
     }
 }
 
-/// Kill every member of the group `leader` led and wait, bounded, until none
-/// remains. `false` when that could not be confirmed.
 #[cfg(unix)]
 async fn end_group(leader: u32) -> bool {
     let _ = nix::sys::signal::killpg(
@@ -113,9 +91,6 @@ fn outcome_of(finished: Finished) -> Outcome {
     }
 }
 
-/// The Windows half of [`run_group_within`]: the command runs in a lifetime job
-/// that contains every process it starts. Terminating the job ends them all,
-/// and the job's wait returns only once it is empty.
 #[cfg(windows)]
 async fn run_in_job(command: Command, deadline: Duration) -> Outcome {
     use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
@@ -191,7 +166,7 @@ async fn run(command: Command, deadline: Duration, owns_group: bool) -> Outcome 
     })
     .await;
     if finished.is_err() {
-        // `kill` sends SIGKILL (TerminateProcess on Windows) and then waits.
+        // WHY: Await the reap before callers can clean up the child's files.
         let _ = child.kill().await;
     }
     #[cfg(unix)]
@@ -205,13 +180,10 @@ async fn run(command: Command, deadline: Duration, owns_group: bool) -> Outcome 
     outcome_of(finished)
 }
 
-/// Stdout of a successful run within `deadline`, or `None`.
 pub(crate) async fn output_within(command: Command, deadline: Duration) -> Option<Vec<u8>> {
     run_within(command, deadline).await.succeeded()
 }
 
-/// The host `gh`, under the operator's own login, that can neither prompt nor
-/// infer context or discover extensions from a selected checkout.
 pub(crate) fn gh<I, S>(args: I) -> Command
 where
     I: IntoIterator<Item = S>,
@@ -227,20 +199,13 @@ where
     command
 }
 
-/// Why a `gh` call produced no answer, in terms the add-project form can
-/// explain to the operator.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "detail")]
 pub enum GhError {
-    /// `gh` is not installed or could not be started.
     Unavailable,
-    /// `gh` needs `gh auth login` first.
     SignedOut,
     TimedOut,
-    /// GitHub answered that the repository or path does not exist (or is not
-    /// visible to the signed-in account).
     NotFound,
-    /// Any other failure, with `gh`'s first line of explanation.
     Failed(String),
 }
 
@@ -256,7 +221,6 @@ impl std::fmt::Display for GhError {
     }
 }
 
-/// Classify a finished `gh` call. `gh` exits 4 when authentication is required.
 pub(crate) fn classify_gh(outcome: Outcome) -> Result<Vec<u8>, GhError> {
     match outcome {
         Outcome::Succeeded(bytes) => Ok(bytes),
@@ -286,7 +250,6 @@ pub(crate) fn classify_gh(outcome: Outcome) -> Result<Vec<u8>, GhError> {
     }
 }
 
-/// The first non-empty line of a child's explanation, bounded for display.
 pub(crate) fn first_line(text: &str) -> String {
     let line = text
         .lines()
@@ -348,7 +311,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let pid_file = temp.path().join("pid");
         let mut command = Command::new("sh");
-        // `exec` keeps the direct child's pid as the one recorded.
         command.args([
             "-c",
             &format!("echo $$ > '{}'; exec sleep 60", pid_file.display()),
@@ -357,7 +319,6 @@ mod tests {
         assert_eq!(output_within(command, Duration::from_secs(2)).await, None);
         assert!(started.elapsed() < Duration::from_secs(10));
         let pid = std::fs::read_to_string(&pid_file).unwrap();
-        // `kill -0` still succeeds on a zombie, so failure here proves the reap.
         let alive = Command::new("kill")
             .args(["-0", pid.trim()])
             .stderr(Stdio::null())
@@ -367,7 +328,6 @@ mod tests {
         assert!(!alive, "child {} survived or was left unreaped", pid.trim());
     }
 
-    /// On Windows a detached descendant (`start /B`) must die with the job.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_job_deadline_ends_every_descendant() {
@@ -401,7 +361,6 @@ mod tests {
         );
     }
 
-    /// A grandchild that keeps writing must be gone before the caller cleans up.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_group_deadline_ends_every_descendant() {

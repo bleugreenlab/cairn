@@ -16,20 +16,14 @@ use cairn_config::project_source::ConfigRevision;
 use crate::config::project_settings::{CheckCommand, UnsupportedCheck};
 use crate::orchestrator::Orchestrator;
 
-/// Why a Workspace project's declarations are never compared with a checkout.
 const WORKSPACE_HAS_NO_CHECKOUT_DECLARATIONS: &str =
     "this project's checks are stored in its Workspace configuration, not in a checkout file";
 
-/// The declarations in force at one resolved default-branch tip, never a checkout edit.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeclaredProjectChecks {
     pub branch: String,
-    /// The code commit the branch resolved to.
     pub commit: String,
-    /// The configuration revision that declared these checks for that commit:
-    /// the commit itself for InTree, a store revision for Workspace. `None`
-    /// when nothing is declared.
     pub governing_revision: Option<ConfigRevision>,
     pub checks: HashMap<String, CheckCommand>,
     pub unsupported_checks: BTreeMap<String, UnsupportedCheck>,
@@ -39,8 +33,6 @@ pub struct DeclaredProjectChecks {
     pub local_error: Option<String>,
 }
 
-/// The checks a run at `branch`'s tip would execute, acquired exactly as every
-/// check run acquires its contract, from whichever source the project selects.
 pub async fn declared_checks_at_branch(
     orch: &Orchestrator,
     project_id: &str,

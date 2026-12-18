@@ -1,22 +1,3 @@
-//! A project's default branch is a declared-base relationship.
-//!
-//! A job that records no base of its own advances against the project default,
-//! so changing the default changes that job's effective base. Every writer of
-//! the default therefore holds the project's jj store guard, the same guard that
-//! base preparation and publication hold while they read the relationship and
-//! install against it. A default change can then land only before an installer
-//! reads the relationship or after it publishes, never between the two.
-//!
-//! The default lives in two places: the checkout's `.cairn/config.yaml`
-//! `defaultBranch`, which wins, and `projects.default_branch`. Writers keep the
-//! column equal to the effective default
-//! ([`crate::config::project_settings::effective_default_branch`]), so readers of
-//! the bare column agree with readers that consult the config.
-//!
-//! Lock order: store guard, then the settings-file lock taken inside
-//! [`mutate_project_settings`], then a short SQL-only transaction. A busy store
-//! refuses the whole change before the file or the row is touched.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -35,25 +16,18 @@ use crate::orchestrator::{JjStoreGuard, Orchestrator, StoreLockClass};
 use cairn_common::identity::PrincipalRef;
 use cairn_core_base::storage::LocalDb;
 
-/// How the config file's `defaultBranch` follows a default change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigDefault {
-    /// Declare the new default in the config file.
     Declare,
-    /// Rewrite `defaultBranch` only where the file already declares one. The
-    /// column alone would otherwise change while the declaration still won.
     FollowIfDeclared,
 }
 
-/// A requested change of a project's default branch.
 #[derive(Clone, Copy, Debug)]
 pub struct DefaultBranchChange<'a> {
     pub branch: &'a str,
     pub config: ConfigDefault,
 }
 
-/// The store guard a default change runs under: lent by a caller that already
-/// holds this project's guard, or acquired for the change.
 enum StoreWitness<'a> {
     Lent(&'a JjStoreGuard),
     Owned(JjStoreGuard),
@@ -68,10 +42,6 @@ impl StoreWitness<'_> {
     }
 }
 
-/// Reuse `held` when it guards this project's store: the lock is not
-/// reentrant, so a write batch that already holds it must lend it. A guard on
-/// another store does not cover this one, and the bounded acquisition keeps a
-/// cross-store wait a refusal rather than a deadlock.
 async fn store_witness<'a>(
     orch: &Orchestrator,
     repo_path: &Path,
@@ -79,6 +49,7 @@ async fn store_witness<'a>(
     timeout: Duration,
 ) -> Result<StoreWitness<'a>, String> {
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
+    // WHY: The store lock is not reentrant; a caller already holding this store must lend its guard.
     if let Some(guard) = held.filter(|guard| guard.covers(&store)) {
         return Ok(StoreWitness::Lent(guard));
     }
@@ -95,12 +66,6 @@ async fn store_witness<'a>(
     ))
 }
 
-/// Mutate a project's settings file and, when `default_branch` is set, change
-/// its default under the store guard: the file first, then the row.
-///
-/// `held` is the guard the caller already holds, if any; a write batch passes
-/// the guard it holds for its own store. Settings changes that leave the
-/// default alone take no guard.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_project_settings<T>(
     orch: &Orchestrator,
@@ -139,9 +104,8 @@ async fn write_project_settings_within<T>(
     mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
 ) -> Result<T, String> {
     let context = ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await?;
-    // The operator's save of a checkout project records a new default only
-    // once the save stands, so a refused save leaves the column as it was.
     let operator_save = context.workspace.is_none() && crate::config::operator_save::in_scope();
+    // WHY: Take the code-store guard before the settings-file lock; base installers hold the same guard across resolution and publication.
     let witness = match default_branch {
         Some(_) if !operator_save => Some(store_witness(orch, repo_path, held, timeout).await?),
         _ => None,
@@ -194,8 +158,7 @@ async fn write_project_settings_within<T>(
         }
     }
     if let (Some(change), Some(witness)) = (default_branch, witness.as_ref()) {
-        // The edit may have been carried onto a store where a concurrent edit
-        // declared the default; the column follows what was published.
+        // WHY: A concurrent Workspace publication can declare a default during replan; synchronize the row to the published value.
         crate::projects::crud::set_default_branch_db(
             db,
             witness.guard(),
@@ -208,11 +171,6 @@ async fn write_project_settings_within<T>(
     Ok(output)
 }
 
-/// Publish already-validated settings bytes prepared from the context's
-/// pinned snapshot. When another publication moved the store first, the edit
-/// is carried onto the new HEAD key by key, so a concurrent edit to other keys
-/// is kept; a key both edits changed differently is refused, naming it, and
-/// nothing is published.
 pub fn publish_workspace_settings<T>(
     orch: &Orchestrator,
     context: &ProjectSourceContext,
@@ -222,9 +180,6 @@ pub fn publish_workspace_settings<T>(
     publish_settings(orch, context, principal, prepared).map(|(output, _)| output)
 }
 
-/// [`publish_workspace_settings`], also returning the snapshot it published
-/// (or confirmed, for an edit that changed nothing), which dependent side
-/// effects such as default-branch synchronization read.
 fn publish_settings<T>(
     orch: &Orchestrator,
     context: &ProjectSourceContext,
@@ -250,7 +205,6 @@ fn publish_settings<T>(
             "Update project settings",
             effects,
             |planned, head| {
-                // An edit that changed nothing stays a no-op on any HEAD.
                 let Some(ours) = ours.as_deref() else {
                     return Ok(Vec::new());
                 };
@@ -280,7 +234,6 @@ fn publish_settings<T>(
             &publication.before,
             publication.after.sha(),
         );
-        // A secret-slot card binds the MCP server configuration it shows.
         crate::operator_requests::republish::signal(
             crate::operator_requests::republish::FactsInput::SecretSlots,
         );
@@ -292,7 +245,6 @@ fn publish_settings<T>(
     Ok((prepared.output, publication.after))
 }
 
-/// The settings `snapshot` holds; an absent file declares nothing.
 fn published_settings(snapshot: &WorkspaceSnapshot) -> Result<ProjectSettingsFile, String> {
     match load_project_settings_strict(&ProjectConfigSource::Workspace { snapshot }) {
         Ok((settings, _)) => Ok(settings),
@@ -301,8 +253,6 @@ fn published_settings(snapshot: &WorkspaceSnapshot) -> Result<ProjectSettingsFil
     }
 }
 
-/// A Workspace document patch and its effective default are synchronized under
-/// the same code-store guard used by ordinary default changes.
 pub async fn write_workspace_settings_document<T>(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -312,6 +262,7 @@ pub async fn write_workspace_settings_document<T>(
     changes_default: bool,
     prepare: impl FnOnce() -> Result<PreparedProjectSettings<T>, String>,
 ) -> Result<T, String> {
+    // WHY: Hold the code-store guard from before preparation through row synchronization, so base installation cannot straddle the change.
     let witness = if changes_default {
         Some(
             store_witness(
@@ -347,7 +298,6 @@ pub async fn write_workspace_settings_document<T>(
 #[path = "default_branch_tests.rs"]
 mod tests;
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -397,13 +347,10 @@ pub mod testing {
         assert!(status.success(), "git {args:?} failed");
     }
 
-    /// A project `p` (key `demo`) whose checkout is a fresh git repository and
-    /// whose stored default is `main`.
     pub async fn fixture() -> Fixture {
         fixture_with_versioning(true).await
     }
 
-    /// An unversioned project for exercising direct settings transitions.
     pub async fn unversioned_fixture() -> Fixture {
         fixture_with_versioning(false).await
     }
