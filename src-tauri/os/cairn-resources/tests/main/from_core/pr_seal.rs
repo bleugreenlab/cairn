@@ -225,11 +225,17 @@ async fn a_deferred_sync_refuses_when_the_pr_merged_meanwhile() {
     let deferral: DeferredPrSync = deferral.expect("its sync is deferred");
     assert_eq!(github.request_count(), 0, "no network call under the lock");
 
-    let error = cairn_pr::actions::complete_deferred_pr_sync(&orch, &deferral, None)
+    let outcome = cairn_pr::actions::complete_deferred_pr_sync(&orch, &deferral, None)
         .await
-        .expect_err("a merged pull request is not edited");
-
-    assert!(edits.probes().is_empty(), "{error}");
+        .unwrap();
+    let cairn_pr::actions::DeferredPrSyncOutcome::Moot { reply } = outcome else {
+        panic!("expected moot settlement, got {outcome:?}");
+    };
+    assert!(
+        reply.contains("PR #43 merged") && reply.contains("Nothing was reopened"),
+        "{reply}"
+    );
+    assert!(edits.probes().is_empty(), "{reply}");
     assert_eq!(fixture.row("status").await.as_deref(), Some("merged"));
     let chain = fixture.chain("create-pr").await;
     assert_eq!(
@@ -556,4 +562,230 @@ async fn a_reclaimed_claimant_is_fenced_out_of_every_write() {
     );
     assert_eq!(fixture.row("prose_hold_artifact_id").await, newer);
     assert_eq!(fixture.row("prose_hold_claim").await, None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_managed_publish_hold_keeps_the_applied_patch_owed_until_origin_is_ready() {
+    let fixture = fixture("forge-managed-hold.db").await;
+    fixture.version(1, "Title", "Anchor", 1).await;
+    let origin = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(origin.path(), &["init", "--bare", "-b", "main"]);
+    let repo = fixture.repo.path();
+    git(repo, &["init", "-b", "main"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    git(
+        repo,
+        &["remote", "add", "origin", origin.path().to_str().unwrap()],
+    );
+
+    let github = github(vec![Pull::open()], &[]);
+    let orch = fixture.orch(&github);
+    let layout = crate::common::provision_jj_workspace(
+        &orch.config_dir,
+        repo,
+        &workspace.path().join("feature"),
+        "feature",
+    );
+    fixture
+        .db
+        .execute(
+            "INSERT INTO branch_regenerations
+            (project_id, store_path, bookmark, install_group, rule_json, stale_json,
+             installed_head, base_commit, state, created_ms, updated_ms)
+         VALUES ('proj-seal', ?1, 'feature', 'group-1', ?2, '[]', 'head', 'base', 'pending', 1, 1)",
+            params![
+                layout.store_dir.to_string_lossy().as_ref(),
+                r#"{"paths":["gen.rs"],"regenerate":"gen","check":"check"}"#,
+            ],
+        )
+        .await
+        .unwrap();
+
+    let published = origin.path().to_owned();
+    let edits = prose_edit_seam::install(repo, move |_| {
+        let output = std::process::Command::new("git")
+            .current_dir(&published)
+            .args(["show-ref", "--verify", "refs/heads/feature"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "origin did not have the managed head before prose sync: {output:?}"
+        );
+        Ok(())
+    });
+    let report = write_create_pr(
+        &orch,
+        "patch",
+        serde_json::json!({
+            "old_string": "Anchor", "new_string": "New text. Anchor",
+        }),
+    )
+    .await;
+    let parsed: serde_json::Value = serde_json::Deserializer::from_str(&report)
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    let summary = parsed["applied"][0]["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("version 2") && summary.contains("sync is pending"),
+        "{report}"
+    );
+    assert!(
+        summary.contains("retries automatically") && !report.contains("again"),
+        "{report}"
+    );
+    assert!(parsed["failures"].is_null(), "{report}");
+    let saved = fixture.chain("create-pr").await;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[1].2, "New text. Anchor");
+    assert!(edits.probes().is_empty());
+
+    let mut resumed = fixture.orch(&github);
+    resumed.config_dir = orch.config_dir.clone();
+    drop(orch);
+    assert_eq!(
+        forge_wait::settle_held_prose(&resumed, &fixture.db).await,
+        vec![("mr-seal".to_string(), forge_wait::HeldOutcome::StillHeld)]
+    );
+    assert!(edits.probes().is_empty());
+    assert_eq!(fixture.chain("create-pr").await, saved);
+
+    fixture
+        .db
+        .execute(
+            "UPDATE branch_regenerations SET state = 'failed' WHERE install_group = 'group-1'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        forge_wait::settle_held_prose(&resumed, &fixture.db).await,
+        vec![("mr-seal".to_string(), forge_wait::HeldOutcome::Published)]
+    );
+    assert!(forge_wait::settle_held_prose(&resumed, &fixture.db)
+        .await
+        .is_empty());
+    assert_eq!(edits.probes().len(), 1);
+    assert_eq!(edits.probes()[0].body.as_deref(), Some("New text. Anchor"));
+    assert_eq!(
+        fixture.row("body").await.as_deref(),
+        Some("New text. Anchor")
+    );
+    assert_eq!(fixture.chain("create-pr").await, saved);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_version_committed_during_the_forge_edit_stays_owed() {
+    let fixture = fixture("forge-new-prose-during-settlement.db").await;
+    fixture.version(1, "Title", "Original", 1).await;
+    let writer = fixture.orch(&unreachable());
+    write_body(&writer, "First saved").await.unwrap();
+
+    let orch = fixture.orch(&github(vec![Pull::open()], &[]));
+    std::fs::create_dir_all(cairn_core_base::jj::project_store_dir(
+        &orch.config_dir,
+        fixture.repo.path(),
+    ))
+    .unwrap();
+    let edits = prose_edit_seam::install(fixture.repo.path(), move |probe| {
+        if probe.body.as_deref() == Some("First saved") {
+            cairn_platform::runtime_regions::hand_off_and_block(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    write_body(&writer, "Second saved").await.unwrap();
+                })
+            });
+        }
+        Ok(())
+    });
+
+    let published = vec![("mr-seal".to_string(), forge_wait::HeldOutcome::Published)];
+    assert_eq!(
+        forge_wait::settle_held_prose(&orch, &fixture.db).await,
+        published
+    );
+    assert_eq!(fixture.row("body").await.as_deref(), Some("First saved"));
+    assert_eq!(
+        fixture.row("prose_hold_state").await.as_deref(),
+        Some("held")
+    );
+    assert_eq!(fixture.chain("create-pr").await.len(), 3);
+    assert_eq!(
+        forge_wait::settle_held_prose(&orch, &fixture.db).await,
+        published
+    );
+    assert_eq!(fixture.row("body").await.as_deref(), Some("Second saved"));
+    assert!(forge_wait::settle_held_prose(&orch, &fixture.db)
+        .await
+        .is_empty());
+    assert_eq!(edits.probes().len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn refusing_the_prose_hold_rolls_back_the_artifact_version() {
+    let fixture = fixture("forge-hold-rollback.db").await;
+    fixture
+        .version(1, "Merged title", "Keep this anchor", 1)
+        .await;
+    fixture.db.execute_script(
+        "CREATE TRIGGER refuse_prose_hold BEFORE UPDATE OF prose_hold_artifact_id ON merge_requests
+           WHEN NEW.prose_hold_artifact_id IS NOT NULL
+           BEGIN SELECT RAISE(ABORT, 'scripted prose hold failure'); END;"
+    ).await.unwrap();
+    let orch = fixture.orch(&github(vec![Pull::open()], &[]));
+    let edits = prose_edit_seam::install(fixture.repo.path(), |_| Ok(()));
+    let report = write_create_pr(
+        &orch,
+        "patch",
+        serde_json::json!({
+            "old_string": "Keep this anchor",
+            "new_string": "Added text. Keep this anchor",
+        }),
+    )
+    .await;
+    let report: serde_json::Value = serde_json::Deserializer::from_str(&report)
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report["applied"], serde_json::json!([]), "{report}");
+    assert!(
+        report["failures"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("scripted prose hold failure"),
+        "{report}"
+    );
+    assert_eq!(
+        fixture.chain("create-pr").await,
+        vec![(
+            1,
+            "Merged title".to_string(),
+            "Keep this anchor".to_string()
+        )]
+    );
+    assert_eq!(fixture.row("prose_hold_state").await, None);
+    assert!(edits.probes().is_empty());
 }

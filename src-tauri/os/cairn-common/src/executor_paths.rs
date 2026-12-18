@@ -397,7 +397,11 @@ pub const CACHE_HOME_WRITABLE_DIR: &str = ".cache";
 /// `SCCACHE_DIR` `scripts/cache-wrapper.sh` derives) and the immutable asset
 /// cache. They outlive every node, so their bytes are accounted as shared
 /// caches and never reclaimed at a node's end.
-pub const SHARED_CACHE_LEAVES: [&str; 2] = ["sccache", "cairn-assets"];
+pub const SHARED_CACHE_LEAVES: [&str; 2] = ["sccache", ASSET_CACHE_LEAF];
+/// The content-addressed cache of pinned release assets, keyed
+/// `<sha256>-<asset>` (`scripts/lib/pinned-download.ts`, and the build scripts
+/// `src-tauri/build-assets.json` registers).
+pub const ASSET_CACHE_LEAF: &str = "cairn-assets";
 
 /// Each of [`SHARED_CACHE_LEAVES`] under `cache_home`.
 pub fn shared_cache_dirs(cache_home: &Path) -> Vec<PathBuf> {

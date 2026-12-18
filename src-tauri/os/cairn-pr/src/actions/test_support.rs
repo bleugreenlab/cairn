@@ -94,36 +94,6 @@ pub(super) async fn seed_merge_request(
         .unwrap();
 }
 
-pub(super) async fn seed_local_open_merge_request(db: &LocalDb, owner_id: &str) {
-    let owner_id = owner_id.to_string();
-    db.write(|conn| {
-            let owner_id = owner_id.clone();
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
-                     VALUES ('proj-local', 'default', 'Project', 'proj', '/repo', 'main', 1, 1)",
-                    (),
-                )
-                .await?;
-                conn.execute(
-                    "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-                     VALUES ('issue-local', 'proj-local', 2, 'Issue', 'active', 1, 1)",
-                    (),
-                )
-                .await?;
-                conn.execute(
-                    "INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, body, source_branch, target_branch, status, opened_at, updated_at)
-                     VALUES ('mr-local', ?1, 'proj-local', 'issue-local', 'Old title', 'Old body', 'agent/proj-2-builder', 'main', 'open', 1, 1)",
-                    params![owner_id.as_str()],
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-}
-
 pub(super) async fn seed_remote_open_merge_request(db: &LocalDb, owner_id: &str, repo_path: &str) {
     let owner_id = owner_id.to_string();
     let repo_path = repo_path.to_string();

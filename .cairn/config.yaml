@@ -392,7 +392,8 @@ checks:
     - scripts/third-party-notices.ts
     - package.json
     - scripts/third-party-texts/**
-    - src-tauri/os/cairn-toks/build.rs
+    - src-tauri/build-assets.json
+    - scripts/lib/build-assets.ts
     - src-tauri/os/cairn-models-types/data/benchmarks/**
     # The license texts read from vendored crates and from workspace members
     # under a license other than the workspace's.

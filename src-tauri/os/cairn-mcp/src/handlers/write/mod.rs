@@ -3312,21 +3312,11 @@ async fn handle_write_attempt(
                     kind: "publication".to_string(),
                     error: error.clone(),
                 });
-                for (index, target, mode, deferral) in &deferred_pr_syncs {
-                    settle_deferred_pr_sync(&mut applied, *index, "pull request not synced");
-                    failures.push(ChangeFailure {
-                        index: *index,
-                        target: target.clone(),
-                        mode: mode.clone(),
-                        kind: "resource".to_string(),
-                        error: format!(
-                            "The create-pr artifact (version {}) was stored, but its pull request \
-                         was not synced: this write's branch push failed first (see the \
-                         publication failure). Patch the artifact with action:\"publish\" once \
-                         the push can succeed.",
-                            deferral.version
-                        ),
-                    });
+                for (index, ..) in &deferred_pr_syncs {
+                    settle_deferred_pr_sync(
+                        &mut applied, *index,
+                        "pull request sync is pending: the branch push failed (see the publication failure). Resolve the push failure; the saved version remains owed",
+                    );
                 }
                 commit = Some(CommitReport {
                     branch: commit.as_ref().and_then(|report| report.branch.clone()),
@@ -3351,53 +3341,30 @@ async fn handle_write_attempt(
                         branch,
                         head: pushed_head.as_deref(),
                     });
-            for (index, target, mode, deferral) in &deferred_pr_syncs {
+            for (index, _, _, deferral) in &deferred_pr_syncs {
                 use cairn_pr::actions::DeferredPrSyncOutcome;
                 match cairn_pr::actions::complete_deferred_pr_sync(orch, deferral, pushed).await {
-                    Ok(DeferredPrSyncOutcome::Synced {
-                        submission,
-                        unfollowed,
-                    }) => {
+                    Ok(DeferredPrSyncOutcome::Synced { submission }) => {
                         let line = submission.as_ref().and_then(
                             cairn_core::merge_requests::submission::SubmitOutcome::reply_line,
                         );
-                        let unfollowed = unfollowed.map(|why| format!("A newer create-pr {why}"));
                         let summary = std::iter::once(
                             "pull request synced after this write released its store lock"
                                 .to_string(),
                         )
                         .chain(line)
-                        .chain(unfollowed)
                         .collect::<Vec<_>>()
                         .join(". ");
                         settle_deferred_pr_sync(&mut applied, *index, &summary)
                     }
-                    Ok(DeferredPrSyncOutcome::NoPullRequest) => {
-                        settle_deferred_pr_sync(&mut applied, *index, "no pull request to sync yet")
-                    }
-                    Ok(DeferredPrSyncOutcome::Superseded { by_version }) => {
-                        settle_deferred_pr_sync(
-                            &mut applied,
-                            *index,
-                            &format!("pull request sync left to the newer version {by_version}"),
-                        )
-                    }
-                    Ok(DeferredPrSyncOutcome::Held { reply }) => {
-                        settle_deferred_pr_sync(&mut applied, *index, &reply)
-                    }
+                    Ok(
+                        DeferredPrSyncOutcome::Held { reply }
+                        | DeferredPrSyncOutcome::Moot { reply },
+                    ) => settle_deferred_pr_sync(&mut applied, *index, &reply),
                     Err(error) => {
-                        settle_deferred_pr_sync(&mut applied, *index, "pull request not synced");
-                        failures.push(ChangeFailure {
-                            index: *index,
-                            target: target.clone(),
-                            mode: mode.clone(),
-                            kind: "resource".to_string(),
-                            error: format!(
-                                "The create-pr artifact (version {}) was stored, but its pull \
-                             request was not synced: {error}",
-                                deferral.version
-                            ),
-                        });
+                        settle_deferred_pr_sync(&mut applied, *index, &format!(
+                            "pull request sync is blocked: {error}. The saved version remains owed. Fix the reported cause so settlement can sync it"
+                        ));
                     }
                 }
             }

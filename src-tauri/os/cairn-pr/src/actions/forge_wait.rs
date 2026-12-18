@@ -1,11 +1,13 @@
 use cairn_core::github::reachability::{self, ForgeUnreachable};
+use cairn_core::internal::orchestrator::base_advance::ManagedPublicationError;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::messages::queued::DeliveryUrgency;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_workflow::pr_publish_attempts::{list_publish_attempts, PublishAttemptRow};
 
-use super::create_pr::{GatedAct, PrGate};
+use super::create_pr::{DeferredPrSync, DeferredPrSyncOutcome, GatedAct, PrGate, PublishedBranch};
+use cairn_core::merge_requests::submission::SubmitOutcome;
 
 pub const FORGE_RETRY_BACKOFF_SECS: [i64; 4] = [60, 120, 300, 600];
 
@@ -69,11 +71,7 @@ pub fn arm() {
     ARMED.notify_one();
 }
 
-pub(crate) fn held_reply(
-    unreachable: &ForgeUnreachable,
-    version: i32,
-    pr_number: Option<i32>,
-) -> String {
+pub fn held_reply(unreachable: &ForgeUnreachable, version: i32, pr_number: Option<i32>) -> String {
     let pr = pr_label(pr_number);
     format!(
         "{} Version {version} was saved here and its publication is held: {pr} on GitHub still \
@@ -107,59 +105,19 @@ async fn merge_request_for_job(
     Ok((db, mr))
 }
 
-pub async fn hold_prose_for_job(
-    orch: &Orchestrator,
-    job_id: &str,
-    artifact_id: &str,
-    version: i32,
-    unreachable: &ForgeUnreachable,
-) -> Result<String, String> {
-    reachability::note_unreachable(unreachable);
-    let (db, mr) = merge_request_for_job(orch, job_id).await?;
-    db.execute(
-        "UPDATE merge_requests
-            SET prose_hold_state = CASE WHEN prose_hold_state = 'publishing'
-                                        THEN 'publishing' ELSE 'held' END,
-                prose_hold_artifact_id = ?2, prose_hold_since = ?3, prose_hold_reason = ?4
-          WHERE id = ?1",
-        params![
-            mr.mr_id.as_str(),
-            artifact_id,
-            now(),
-            unreachable.sentence()
-        ],
-    )
-    .await
-    .map_err(|error| format!("Failed to record the held publication: {error}"))?;
-    arm();
-    Ok(held_reply(unreachable, version, mr.github_pr_number))
-}
-
-pub async fn clear_prose_hold_through(orch: &Orchestrator, job_id: &str, version: i32) {
-    let cleared = async {
-        let (db, mr) = merge_request_for_job(orch, job_id).await?;
-        clear_through(&db, &mr.mr_id, version, None).await
-    }
-    .await;
-    if let Err(error) = cleared {
-        log::warn!("held publication of job {job_id} not cleared: {error}");
-    }
-}
-
-async fn clear_through(
+async fn clear_settled(
     db: &LocalDb,
     mr_id: &str,
-    version: i32,
-    token: Option<&str>,
+    artifact_id: &str,
+    token: &str,
 ) -> Result<(), String> {
     db.execute(
         "UPDATE merge_requests
             SET prose_hold_state = NULL, prose_hold_artifact_id = NULL, prose_hold_since = NULL,
                 prose_hold_reason = NULL, prose_hold_claimed_at = NULL, prose_hold_claim = NULL
-          WHERE id = ?1 AND prose_hold_state IN ('held', 'publishing')
-            AND COALESCE((SELECT version FROM artifacts WHERE id = prose_hold_artifact_id), 0) <= ?2
-            AND (?3 IS NULL OR prose_hold_claim = ?3)",
-        params![mr_id, version, token],
+          WHERE id = ?1 AND prose_hold_state = 'publishing'
+            AND prose_hold_artifact_id = ?2 AND prose_hold_claim = ?3",
+        params![mr_id, artifact_id, token],
     )
     .await
     .map(|_| ())
@@ -195,11 +153,11 @@ pub async fn prose_hold_line(orch: &Orchestrator, job_id: &str) -> Option<String
     Some(match state.as_str() {
         "held" | "publishing" => format!(
             "Publication pending since {since}: this version is saved but {pr} on GitHub still \
-             shows the previous one. {} Cairn publishes it when GitHub answers.",
+             shows the previous one. {}",
             reason.unwrap_or_default()
         ),
         _ => format!(
-            "A version saved at {since}, while GitHub could not be reached, was never published: \
+            "A version saved at {since} was never published: \
              {}. It stays in this artifact's history.",
             reason.unwrap_or_else(|| format!("{pr} resolved first"))
         ),
@@ -236,17 +194,6 @@ async fn rows_in_state(db: &LocalDb, states: &str) -> Vec<HeldRow> {
         log::warn!("forge settlement: could not read held publications: {error}");
         Vec::new()
     })
-}
-
-async fn held_chain(db: &LocalDb, artifact_id: &str) -> String {
-    db.query_opt_text(
-        "SELECT COALESCE(output_name, artifact_type) FROM artifacts WHERE id = ?1",
-        (artifact_id.to_string(),),
-    )
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| "create-pr".to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,24 +251,72 @@ pub(crate) async fn settle_as_claimant(
         .into_iter()
         .find(|row| row.mr_id == mr_id);
     match row {
-        Some(row) => settle_claimed(orch, db, &row, token).await,
+        Some(row) => settle_claimed(orch, db, &row.mr_id, &row.job_id, token, None, true)
+            .await
+            .map_or_else(|outcome| outcome, |_| HeldOutcome::Published),
         None => HeldOutcome::Claimed,
+    }
+}
+
+pub(super) async fn settle_for_write(
+    orch: &Orchestrator,
+    deferral: &DeferredPrSync,
+    published: Option<PublishedBranch<'_>>,
+    live: bool,
+) -> Result<DeferredPrSyncOutcome, String> {
+    let (db, mr) = merge_request_for_job(orch, &deferral.job_id).await?;
+    let outcome = match claim(&db, &mr.mr_id).await {
+        Some(token) => {
+            settle_claimed(
+                orch,
+                &db,
+                &mr.mr_id,
+                &deferral.job_id,
+                &token,
+                published.map(|head| (deferral.artifact_id.as_str(), head)),
+                live,
+            )
+            .await
+        }
+        None => Err(HeldOutcome::Claimed),
+    };
+    match outcome {
+        Ok(submission) => Ok(DeferredPrSyncOutcome::Synced {
+            submission,
+        }),
+        Err(HeldOutcome::StillHeld | HeldOutcome::Claimed) => Ok(DeferredPrSyncOutcome::Held {
+            reply: "Pull request sync is pending. Cairn retries automatically if it is still owed."
+                .to_string(),
+        }),
+        Err(HeldOutcome::Blocked(reason)) => Err(reason),
+        Err(HeldOutcome::Moot(reason)) => Ok(DeferredPrSyncOutcome::Moot {
+            reply: format!("Pull request sync is moot: {reason} The saved version remains in artifact history. Nothing was reopened."),
+        }),
+        Err(HeldOutcome::Published) => unreachable!(),
     }
 }
 
 async fn settle_claimed(
     orch: &Orchestrator,
     db: &LocalDb,
-    row: &HeldRow,
+    mr_id: &str,
+    job_id: &str,
     token: &str,
-) -> HeldOutcome {
+    published: Option<(&str, PublishedBranch<'_>)>,
+    live: bool,
+) -> Result<Option<SubmitOutcome>, HeldOutcome> {
     let deadline = std::time::Duration::from_secs(ATTEMPT_DEADLINE_SECS as u64);
-    match tokio::time::timeout(deadline, attempt_claimed(orch, db, row, token)).await {
+    match tokio::time::timeout(
+        deadline,
+        attempt_claimed(orch, db, mr_id, job_id, token, published, live),
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         Err(_) => {
             let reason = "the settlement attempt ran past its deadline; the next pass retries it";
-            release(db, &row.mr_id, token, Some(reason)).await;
-            HeldOutcome::StillHeld
+            release(db, mr_id, token, Some(reason)).await;
+            Err(HeldOutcome::StillHeld)
         }
     }
 }
@@ -329,86 +324,95 @@ async fn settle_claimed(
 async fn attempt_claimed(
     orch: &Orchestrator,
     db: &LocalDb,
-    row: &HeldRow,
+    mr_id: &str,
+    job_id: &str,
     token: &str,
-) -> HeldOutcome {
-    let fence = ClaimFence {
-        db,
-        mr_id: &row.mr_id,
-        token,
-    };
+    published: Option<(&str, PublishedBranch<'_>)>,
+    live: bool,
+) -> Result<Option<SubmitOutcome>, HeldOutcome> {
+    let fence = ClaimFence { db, mr_id, token };
     if fence.check().await.is_err() {
-        return HeldOutcome::Claimed;
+        return Err(HeldOutcome::Claimed);
     }
-    // WHY: a GitHub-side merge between this read and the edit cannot be excluded;
-    // the late-merge restore repairs it.
-    match super::create_pr::ensure_pr_artifact_writable(
-        orch,
-        &row.job_id,
-        true,
-        GatedAct::ProseSync,
-    )
-    .await
+    match super::create_pr::ensure_pr_artifact_writable(orch, job_id, live, GatedAct::ProseSync)
+        .await
     {
-        Ok(PrGate::Unreachable(_)) => {
-            release(db, &row.mr_id, token, None).await;
-            HeldOutcome::StillHeld
+        Ok(PrGate::Unreachable(unreachable)) => {
+            release(db, mr_id, token, Some(&unreachable.sentence())).await;
+            return Err(HeldOutcome::StillHeld);
         }
-        Ok(PrGate::Writable) => {
-            let chain = held_chain(db, &row.artifact_id).await;
-            let published = async {
-                let (id, version, data) =
-                    super::create_pr::latest_artifact_version(orch, &row.job_id, &chain).await?;
-                let title = data
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| format!("create-pr artifact version {version} has no title"))?;
-                let body = data.get("body").and_then(serde_json::Value::as_str);
-                super::create_pr::sync_pr_prose(
-                    orch,
-                    &row.job_id,
-                    &id,
-                    title,
-                    body,
-                    None,
-                    Some(&fence),
-                )
-                .await?;
-                Ok::<_, String>(version)
+        Ok(PrGate::Writable) => {}
+        Err(reason) => {
+            if super::create_pr::recorded_seal(db, mr_id)
+                .await
+                .is_ok_and(|seal| seal.is_some())
+            {
+                return Err(HeldOutcome::Moot(reason));
             }
-            .await;
-            match published {
-                Err(error) if error == CLAIM_LOST => HeldOutcome::Claimed,
-                Ok(version) => {
-                    if let Err(error) = clear_through(db, &row.mr_id, version, Some(token)).await {
-                        log::warn!(
-                            "forge settlement: hold on {} not cleared: {error}",
-                            row.mr_id
-                        );
-                    }
-                    release(db, &row.mr_id, token, None).await;
-                    HeldOutcome::Published
-                }
-                Err(error) => match ForgeUnreachable::from_command_failure(&error) {
-                    Some(unreachable) => {
-                        reachability::note_unreachable(&unreachable);
-                        release(db, &row.mr_id, token, Some(&unreachable.sentence())).await;
-                        HeldOutcome::StillHeld
-                    }
-                    None => {
-                        release(db, &row.mr_id, token, Some(&error)).await;
-                        HeldOutcome::Blocked(error)
-                    }
-                },
+            release(db, mr_id, token, Some(&reason)).await;
+            return Err(HeldOutcome::Blocked(reason));
+        }
+    }
+    let result = async {
+        let (id, owner, version, data) = db
+            .query_opt(
+                "SELECT a.id, a.job_id, a.version, a.data FROM merge_requests mr
+               JOIN artifacts a ON a.id = mr.prose_hold_artifact_id
+              WHERE mr.id = ?1 AND mr.prose_hold_claim = ?2",
+                params![mr_id, token],
+                |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)? as i32, row.text(3)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| CLAIM_LOST.to_string())?;
+        let data: serde_json::Value =
+            serde_json::from_str(&data).map_err(|error| error.to_string())?;
+        let title = data
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("create-pr artifact version {version} has no title"))?;
+        let body = data.get("body").and_then(serde_json::Value::as_str);
+        let submission = super::create_pr::sync_pr_prose(
+            orch,
+            &owner,
+            &id,
+            title,
+            body,
+            published
+                .filter(|(artifact_id, _)| *artifact_id == id)
+                .map(|(_, head)| head),
+            &fence,
+        )
+        .await?
+        .ok_or_else(|| "The saved version has no pull request to sync".to_string())?;
+        Ok::<_, ManagedPublicationError>((id, Some(submission)))
+    }
+    .await;
+    match result {
+        Ok((id, submission)) => {
+            if let Err(error) = clear_settled(db, mr_id, &id, token).await {
+                log::warn!("forge settlement: hold on {mr_id} not cleared: {error}");
+            }
+            release(db, mr_id, token, None).await;
+            Ok(submission)
+        }
+        Err(ManagedPublicationError::Waiting(reason)) => {
+            release(db, mr_id, token, Some(&reason)).await;
+            Err(HeldOutcome::StillHeld)
+        }
+        Err(ManagedPublicationError::Failed(error)) if error == CLAIM_LOST => {
+            Err(HeldOutcome::Claimed)
+        }
+        Err(ManagedPublicationError::Failed(error)) => {
+            if let Some(unreachable) = ForgeUnreachable::from_command_failure(&error) {
+                reachability::note_unreachable(&unreachable);
+                release(db, mr_id, token, Some(&unreachable.sentence())).await;
+                Err(HeldOutcome::StillHeld)
+            } else {
+                release(db, mr_id, token, Some(&error)).await;
+                Err(HeldOutcome::Blocked(error))
             }
         }
-        Err(refusal) => match super::create_pr::recorded_seal(db, &row.mr_id).await {
-            Ok(Some(_)) => HeldOutcome::Claimed,
-            _ => {
-                release(db, &row.mr_id, token, Some(&refusal)).await;
-                HeldOutcome::Blocked(refusal)
-            }
-        },
     }
 }
 
@@ -495,10 +499,12 @@ pub async fn settle_held_prose(orch: &Orchestrator, db: &LocalDb) -> Vec<(String
     let mut outcomes = Vec::new();
     for row in rows_in_state(db, "'held', 'publishing'").await {
         let outcome = match claim(db, &row.mr_id).await {
-            Some(token) => settle_claimed(orch, db, &row, &token).await,
+            Some(token) => settle_claimed(orch, db, &row.mr_id, &row.job_id, &token, None, true)
+                .await
+                .map_or_else(|outcome| outcome, |_| HeldOutcome::Published),
             None => HeldOutcome::Claimed,
         };
-        if outcome != HeldOutcome::Claimed {
+        if !matches!(outcome, HeldOutcome::Claimed | HeldOutcome::Moot(_)) {
             outcomes.push((row.mr_id, outcome));
         }
     }

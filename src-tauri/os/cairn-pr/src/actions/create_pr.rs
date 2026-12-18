@@ -1,3 +1,6 @@
+use cairn_core::internal::orchestrator::base_advance::{
+    publish_managed_branch_head_typed, ManagedPublicationError,
+};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -79,22 +82,6 @@ async fn publish_merge_request_branch(
     .await
     .map_err(|error| format!("could not publish `{branch}`: {error}"))?;
     Ok((branch, head))
-}
-
-async fn publish_branch_for_artifact_sync(
-    orch: &Orchestrator,
-    repo_path: &str,
-    mr_id: &str,
-) -> Result<Option<String>, String> {
-    publish_merge_request_branch(orch, repo_path, mr_id)
-        .await
-        .map(|(_, head)| head)
-        .map_err(|error| {
-            format!(
-                "Failed to publish before syncing the create-pr artifact: {error}. The pull \
-                 request still presents its previous head, so the artifact was not synced."
-            )
-        })
 }
 
 fn publish_failure_remedy(error: &str) -> &'static str {
@@ -436,59 +423,10 @@ async fn publish_pr_branch_past_barrier(
     ))
 }
 
-pub async fn sync_create_pr_artifact_for_job(
-    orch: &Orchestrator,
-    job_id: &str,
-    artifact_id: &str,
-    title: &str,
-    body: Option<&str>,
-) -> Result<Option<cairn_core::merge_requests::submission::SubmitOutcome>, String> {
-    sync_pr_prose(orch, job_id, artifact_id, title, body, None, None)
-        .await
-        .map(Option::flatten)
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct PublishedBranch<'a> {
     pub branch: &'a str,
     pub head: Option<&'a str>,
-}
-
-const DEFERRED_PR_SYNC_ATTEMPTS: usize = 3;
-
-pub(super) async fn latest_artifact_version(
-    orch: &Orchestrator,
-    job_id: &str,
-    output_name: &str,
-) -> Result<(String, i32, serde_json::Value), String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let (job_id, output_name) = (job_id.to_string(), output_name.to_string());
-    let row = db
-        .read(|conn| {
-            let (job_id, output_name) = (job_id.clone(), output_name.clone());
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT id, version, data FROM artifacts
-                          WHERE job_id = ?1 AND output_name = ?2
-                          ORDER BY version DESC LIMIT 1",
-                        params![job_id.as_str(), output_name.as_str()],
-                    )
-                    .await?;
-                match rows.next().await? {
-                    Some(row) => Ok(Some((row.text(0)?, row.i64(1)? as i32, row.text(2)?))),
-                    None => Ok(None),
-                }
-            })
-        })
-        .await
-        .map_err(|e| db_error("Failed to load the create-pr artifact", e))?
-        .ok_or_else(|| format!("job {job_id} has no `{output_name}` artifact to sync"))?;
-    let data = serde_json::from_str(&row.2)
-        .map_err(|error| format!("the stored create-pr artifact does not parse: {error}"))?;
-    Ok((row.0, row.1, data))
 }
 
 pub async fn complete_deferred_pr_sync(
@@ -496,123 +434,14 @@ pub async fn complete_deferred_pr_sync(
     deferral: &DeferredPrSync,
     published: Option<PublishedBranch<'_>>,
 ) -> Result<DeferredPrSyncOutcome, String> {
-    let (id, version, data) =
-        latest_artifact_version(orch, &deferral.job_id, &deferral.output_name).await?;
-    if id != deferral.artifact_id {
-        return Ok(DeferredPrSyncOutcome::Superseded {
-            by_version: version,
-        });
-    }
-    if let PrGate::Unreachable(unreachable) =
-        ensure_pr_artifact_writable(orch, &deferral.job_id, true, GatedAct::ProseSync).await?
-    {
-        return hold_deferred(orch, &deferral.job_id, &id, version, &unreachable).await;
-    }
-    let (title, body) = artifact_prose(&data, version)?;
-    let submission = match sync_pr_prose(orch, &deferral.job_id, &id, title, body, published, None)
-        .await
-    {
-        Ok(Some(submission)) => {
-            super::forge_wait::clear_prose_hold_through(orch, &deferral.job_id, version).await;
-            submission
-        }
-        Ok(None) => return Ok(DeferredPrSyncOutcome::NoPullRequest),
-        Err(error) => {
-            return match cairn_core::github::reachability::ForgeUnreachable::from_command_failure(
-                &error,
-            ) {
-                Some(unreachable) => {
-                    hold_deferred(orch, &deferral.job_id, &id, version, &unreachable).await
-                }
-                None => Err(error),
-            };
-        }
-    };
-    let unfollowed = follow_newer_versions(orch, deferral, id).await.err();
-    Ok(DeferredPrSyncOutcome::Synced {
-        submission,
-        unfollowed,
-    })
+    super::forge_wait::settle_for_write(orch, deferral, published, true).await
 }
 
-async fn follow_newer_versions(
+pub async fn sync_saved_create_pr(
     orch: &Orchestrator,
-    deferral: &DeferredPrSync,
-    mut synced_id: String,
-) -> Result<(), String> {
-    for _ in 1..DEFERRED_PR_SYNC_ATTEMPTS {
-        let (id, version, data) =
-            latest_artifact_version(orch, &deferral.job_id, &deferral.output_name).await?;
-        if id == synced_id {
-            return Ok(());
-        }
-        let (title, body) = artifact_prose(&data, version)?;
-        match edit_pr_prose(orch, &deferral.job_id, title, body, BranchPush::Leave, None).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return Err(format!(
-                    "version {version} did not reach the pull request: it is no longer open"
-                ))
-            }
-            Err(error) => {
-                let Some(unreachable) =
-                    cairn_core::github::reachability::ForgeUnreachable::from_command_failure(
-                        &error,
-                    )
-                else {
-                    return Err(format!(
-                        "version {version} did not reach the pull request: {error}; save it again \
-                         to sync it"
-                    ));
-                };
-                return super::forge_wait::hold_prose_for_job(
-                    orch,
-                    &deferral.job_id,
-                    &id,
-                    version,
-                    &unreachable,
-                )
-                .await
-                .map(|_| ())
-                .map_err(|hold| {
-                    format!(
-                        "version {version} did not reach the pull request and was not held: {hold}"
-                    )
-                });
-            }
-        }
-        synced_id = id;
-    }
-    let (id, version, _) =
-        latest_artifact_version(orch, &deferral.job_id, &deferral.output_name).await?;
-    if id == synced_id {
-        Ok(())
-    } else {
-        Err(format!(
-            "versions kept landing while the pull request was synced, and version {version} did \
-             not reach it; save the artifact again to sync it"
-        ))
-    }
-}
-
-fn artifact_prose(data: &serde_json::Value, version: i32) -> Result<(&str, Option<&str>), String> {
-    let title = data
-        .get("title")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| format!("create-pr artifact version {version} has no title"))?;
-    Ok((title, data.get("body").and_then(serde_json::Value::as_str)))
-}
-
-async fn hold_deferred(
-    orch: &Orchestrator,
-    job_id: &str,
-    artifact_id: &str,
-    version: i32,
-    unreachable: &cairn_core::github::reachability::ForgeUnreachable,
+    saved: &DeferredPrSync,
 ) -> Result<DeferredPrSyncOutcome, String> {
-    super::forge_wait::hold_prose_for_job(orch, job_id, artifact_id, version, unreachable)
-        .await
-        .map(|reply| DeferredPrSyncOutcome::Held { reply })
+    super::forge_wait::settle_for_write(orch, saved, None, false).await
 }
 
 pub(super) async fn sync_pr_prose(
@@ -622,59 +451,46 @@ pub(super) async fn sync_pr_prose(
     title: &str,
     body: Option<&str>,
     published: Option<PublishedBranch<'_>>,
-    fence: Option<&super::forge_wait::ClaimFence<'_>>,
-) -> Result<Option<Option<cairn_core::merge_requests::submission::SubmitOutcome>>, String> {
-    let Some(edited) = edit_pr_prose(
-        orch,
-        job_id,
-        title,
-        body,
-        BranchPush::Publish(published),
-        fence,
-    )
-    .await?
+    fence: &super::forge_wait::ClaimFence<'_>,
+) -> Result<Option<cairn_core::merge_requests::submission::SubmitOutcome>, ManagedPublicationError>
+{
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(edited) = edit_pr_prose(orch, &db, job_id, title, body, published, fence).await?
     else {
         return Ok(None);
     };
-    let Some(published_head) = edited.published_head else {
-        return Ok(Some(None));
-    };
+    let published_head = edited.published_head;
     // WHY: the head this push answered, not a later read of origin, which a concurrent
     // write may have moved.
     let outcome = cairn_core::merge_requests::submission::submit_after_publish(
         orch,
-        &orch.db.local,
+        &db,
         &edited.owner_job_id,
         artifact_id,
         published_head,
     )
     .await;
-    Ok(Some(Some(outcome)))
-}
-
-#[derive(Clone, Copy)]
-enum BranchPush<'a> {
-    Publish(Option<PublishedBranch<'a>>),
-    Leave,
+    Ok(Some(outcome))
 }
 
 struct EditedProse {
     owner_job_id: String,
-    published_head: Option<cairn_core::merge_requests::submission::PublishedHead>,
+    published_head: cairn_core::merge_requests::submission::PublishedHead,
 }
 
 async fn edit_pr_prose(
     orch: &Orchestrator,
+    db: &LocalDb,
     job_id: &str,
     title: &str,
     body: Option<&str>,
-    push: BranchPush<'_>,
-    fence: Option<&super::forge_wait::ClaimFence<'_>>,
-) -> Result<Option<EditedProse>, String> {
+    published: Option<PublishedBranch<'_>>,
+    fence: &super::forge_wait::ClaimFence<'_>,
+) -> Result<Option<EditedProse>, ManagedPublicationError> {
     let job_id = job_id.to_string();
-    let Some(mr_context) = orch
-        .db
-        .local
+    let Some(mr_context) = db
         .read(|conn| {
             let job_id = job_id.clone();
             Box::pin(
@@ -687,43 +503,41 @@ async fn edit_pr_prose(
         return Ok(None);
     };
     // WHY: a merge can be recorded between the gate and this edit.
-    if let Some(sealed) = recorded_seal(&orch.db.local, &mr_context.mr_id).await? {
+    if let Some(sealed) = recorded_seal(db, &mr_context.mr_id).await? {
         return Err(refusal_for_job(
-            &orch.db.local,
+            db,
             &job_id,
             mr_context.github_pr_number,
             sealed,
             GatedAct::ProseSync,
         )
-        .await);
+        .await
+        .into());
     }
 
-    let mut published_head = match push {
-        BranchPush::Publish(_) => {
-            Some(cairn_core::merge_requests::submission::PublishedHead::Local)
-        }
-        BranchPush::Leave => None,
-    };
+    let mut published_head = cairn_core::merge_requests::submission::PublishedHead::Local;
     if let Some(pr_number) = mr_context.github_pr_number {
-        if let BranchPush::Publish(published) = push {
-            let source = source_branch_for_merge_request(&orch.db.local, &mr_context.mr_id).await?;
-            let already_published = published.filter(|published| published.branch == source);
-            if let Some(fence) = fence {
-                fence.check().await?;
+        let source = source_branch_for_merge_request(db, &mr_context.mr_id).await?;
+        let already_published = published.filter(|published| published.branch == source);
+        fence.check().await?;
+        let head = match already_published {
+            Some(published) => published.head.map(str::to_string),
+            None => {
+                let store = cairn_core_base::jj::project_store_dir(
+                    &orch.config_dir,
+                    std::path::Path::new(&mr_context.repo_path),
+                );
+                publish_managed_branch_head_typed(
+                    orch,
+                    &store,
+                    &source,
+                    cairn_core::internal::orchestrator::BatchAdmission::None,
+                )
+                .await?
             }
-            let head = match already_published {
-                Some(published) => published.head.map(str::to_string),
-                None => {
-                    publish_branch_for_artifact_sync(orch, &mr_context.repo_path, &mr_context.mr_id)
-                        .await?
-                }
-            };
-            published_head =
-                Some(cairn_core::merge_requests::submission::PublishedHead::Origin(head));
-        }
-        if let Some(fence) = fence {
-            fence.check().await?;
-        }
+        };
+        published_head = cairn_core::merge_requests::submission::PublishedHead::Origin(head);
+        fence.check().await?;
         edit_pull_request_prose(
             orch,
             &mr_context.repo_path,
@@ -736,7 +550,7 @@ async fn edit_pr_prose(
     }
 
     let now = chrono::Utc::now().timestamp();
-    update_merge_request_title_body(&orch.db.local, &mr_context.mr_id, title, body, now).await?;
+    update_merge_request_title_body(db, &mr_context.mr_id, title, body, now).await?;
     orch.invalidate_pr_refresh(&mr_context.job_id, "pull-request-title-or-body");
     let _ = orch.services.emitter.emit(
         "db-change",
@@ -871,61 +685,9 @@ pub mod prose_edit_seam {
 mod tests {
     use super::*;
     use crate::actions::test_support::{
-        migrated_db, seed_local_open_merge_request, seed_remote_open_merge_request,
-        test_orchestrator,
+        migrated_db, seed_remote_open_merge_request, test_orchestrator,
     };
     use cairn_core_base::services::testing::MockGitClient;
-    use cairn_core_base::storage::RowExt;
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sync_create_pr_artifact_updates_local_merge_request_cache() {
-        let db = migrated_db().await;
-        seed_local_open_merge_request(&db, "owner-job").await;
-        let orch = test_orchestrator(db, MockGitClient::new());
-
-        let synced = sync_create_pr_artifact_for_job(
-            &orch,
-            "owner-job",
-            "artifact",
-            "New archive semantics",
-            Some("Updated PR body"),
-        )
-        .await
-        .unwrap();
-
-        assert!(synced.is_some());
-        let row: (String, String) = orch
-            .db
-            .local
-            .read(|conn| {
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT title, body FROM merge_requests WHERE id = 'mr-local'",
-                            (),
-                        )
-                        .await?;
-                    let row = rows.next().await?.unwrap();
-                    Ok((row.text(0)?, row.text(1)?))
-                })
-            })
-            .await
-            .unwrap();
-        assert_eq!(row.0, "New archive semantics");
-        assert_eq!(row.1, "Updated PR body");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sync_create_pr_artifact_fails_closed_when_the_branch_cannot_be_published() {
-        let db = migrated_db().await;
-        let repo = tempfile::tempdir().unwrap();
-        seed_remote_open_merge_request(&db, "owner-job", &repo.path().to_string_lossy()).await;
-        let orch = test_orchestrator(db, MockGitClient::new());
-
-        sync_create_pr_artifact_for_job(&orch, "owner-job", "artifact", "Title", Some("Body"))
-            .await
-            .expect_err("an unpublishable branch must not report a completed sync");
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn publish_refuses_a_merged_or_closed_pull_request_without_pushing() {
@@ -976,23 +738,5 @@ mod tests {
         publish_pr_branch_for_job(&orch, "owner-job")
             .await
             .expect_err("an unbound change has no pull request head to advance");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sync_create_pr_artifact_noops_without_merge_request() {
-        let db = migrated_db().await;
-        let orch = test_orchestrator(db, MockGitClient::new());
-
-        let synced = sync_create_pr_artifact_for_job(
-            &orch,
-            "missing-job",
-            "artifact",
-            "Title",
-            Some("Body"),
-        )
-        .await
-        .unwrap();
-
-        assert!(synced.is_none());
     }
 }

@@ -149,6 +149,7 @@ pub struct StoredArtifact {
     pub artifact_id: String,
     pub artifact_type: String,
     pub version: i32,
+    pub pr_prose_debt: Option<crate::merge_requests::context::MrContext>,
     pub parent_version_id: Option<String>,
     pub output_name: Option<String>,
     pub created_at: i32,
@@ -267,8 +268,10 @@ pub async fn store_artifact(
     report_handoff: bool,
     written_by_job_id: Option<&str>,
 ) -> Result<StoredArtifact, String> {
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await?;
     store_artifact_version(
         orch,
+        &db,
         job_id,
         artifact_type,
         output_name,
@@ -278,6 +281,8 @@ pub async fn store_artifact(
         written_by_job_id,
         false,
         false,
+        false,
+        None,
     )
     .await
 }
@@ -285,6 +290,7 @@ pub async fn store_artifact(
 #[allow(clippy::too_many_arguments)]
 pub async fn store_artifact_version(
     orch: &Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     artifact_type: &str,
     output_name: &str,
@@ -294,16 +300,18 @@ pub async fn store_artifact_version(
     written_by_job_id: Option<&str>,
     resumes_producer: bool,
     holds_store_lock: bool,
+    create_pr: bool,
+    prose_hold_reason: Option<&str>,
 ) -> Result<StoredArtifact, String> {
     let job_id = job_id.to_string();
     let artifact_type = artifact_type.to_string();
     let output_name = output_name.to_string();
     let written_by_job_id = written_by_job_id.map(str::to_string);
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await?;
+    let prose_hold_reason = prose_hold_reason.map(str::to_string);
     let is_verdict = artifact_type == REVIEW_VERDICT_TYPE;
     // WHY: Bookmark writers take the store lock before journaling to the database. Hold that order and keep the head stable through insert.
     let _store_guard = if is_verdict && !holds_store_lock {
-        verdict_store_lock(orch, &db, &job_id).await?
+        verdict_store_lock(orch, db, &job_id).await?
     } else {
         None
     };
@@ -313,7 +321,7 @@ pub async fn store_artifact_version(
         validate_against_schema(&schema, &value)?;
         let write = crate::artifacts::review_anchor::prepare_write(
             orch,
-            &db,
+            db,
             &job_id,
             &output_name,
             written_by_job_id.as_deref(),
@@ -327,10 +335,11 @@ pub async fn store_artifact_version(
     };
     let written_at_commit = match &review {
         Some(review) => Some(review.head.clone()),
-        None => crate::artifacts::written_at_commit(orch, &db, &job_id).await,
+        None => crate::artifacts::written_at_commit(orch, db, &job_id).await,
     };
     let (stored, delivery) = db
         .write(|conn| {
+            let prose_hold_reason = prose_hold_reason.clone();
             let review = review.clone();
             let written_at_commit = written_at_commit.clone();
             let written_by_job_id = written_by_job_id.clone();
@@ -342,7 +351,7 @@ pub async fn store_artifact_version(
                 if let Some(review) = &review {
                     review.advance_conn(conn, &job_id).await?;
                 }
-                let stored = insert_next_artifact_version(
+                let mut stored = insert_next_artifact_version(
                     conn,
                     &job_id,
                     &artifact_type,
@@ -353,6 +362,15 @@ pub async fn store_artifact_version(
                     written_by_job_id.as_deref(),
                 )
                 .await?;
+                if create_pr {
+                    stored.pr_prose_debt = record_pr_prose_debt(
+                        conn,
+                        &job_id,
+                        &stored.artifact_id,
+                        prose_hold_reason.as_deref(),
+                    )
+                    .await?;
+                }
                 // WHY: Mark a resume gate in the insert transaction so a census cannot mistake it for a terminal gate.
                 if resumes_producer {
                     conn.execute(
@@ -389,6 +407,47 @@ pub async fn store_artifact_version(
         delivery.notify(orch).await;
     }
     Ok(stored)
+}
+
+async fn record_pr_prose_debt(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    artifact_id: &str,
+    reason: Option<&str>,
+) -> Result<Option<crate::merge_requests::context::MrContext>, DbError> {
+    let Some(mr) =
+        crate::merge_requests::context::query_mr_context_for_create_pr_artifact_job(conn, job_id)
+            .await?
+    else {
+        return Ok(None);
+    };
+    if !mr.is_local && mr.github_pr_number.is_none() {
+        return Ok(None);
+    }
+    let changed = conn
+        .execute(
+            "UPDATE merge_requests
+                SET prose_hold_state = CASE WHEN prose_hold_state = 'publishing'
+                                            THEN 'publishing' ELSE 'held' END,
+                    prose_hold_artifact_id = ?2, prose_hold_since = ?3, prose_hold_reason = ?4
+              WHERE id = ?1
+                AND COALESCE(status, '') NOT IN ('merged', 'closed')
+                AND LOWER(COALESCE(github_state, '')) NOT IN ('merged', 'closed')
+                AND COALESCE(prose_hold_state, '') NOT IN ('mooting', 'moot')",
+            params![
+                mr.mr_id.as_str(),
+                artifact_id,
+                chrono::Utc::now().timestamp(),
+                reason
+            ],
+        )
+        .await?;
+    if changed == 0 {
+        return Err(DbError::internal(
+            "The pull request resolved before the create-pr version could be saved",
+        ));
+    }
+    Ok(Some(mr))
 }
 
 pub async fn append_restored_artifact_versions(
@@ -544,6 +603,7 @@ pub(crate) async fn insert_next_artifact_version(
     }
 
     Ok(StoredArtifact {
+        pr_prose_debt: None,
         artifact_id,
         artifact_type: artifact_type.to_string(),
         version,

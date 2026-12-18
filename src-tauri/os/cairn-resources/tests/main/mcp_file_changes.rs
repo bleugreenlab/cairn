@@ -3030,28 +3030,38 @@ async fn a_mixed_batch_syncs_its_create_pr_artifact_after_releasing_its_locks() 
         probes[0].branch_reservation_holder, None,
         "and with the branch reservation free"
     );
-    let error = failure_error(&first, 1);
-    assert!(
-        error.contains("was not synced") && error.contains("scripted: GitHub refused the edit"),
-        "{first:?}"
-    );
-    first["applied"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|change| change["index"] == 1)
-        .map(|change| change["summary"].as_str().unwrap().to_string())
-        .expect("the artifact was stored");
+    let summary = assert_applied_pr_sync(&first, "scripted: GitHub refused the edit");
+    assert!(summary.contains("sync is blocked"), "{first:?}");
 
     let replay = repo
         .change_report_as_tool_use("toolu_deferred_sync", file_and_create_pr_payload())
         .await;
     assert_eq!(replay["commit"]["sha"], first["commit"]["sha"]);
-    assert!(
-        failure_error(&replay, 1).contains("was not synced"),
-        "the redelivery is answered with the failed sync: {replay:?}"
-    );
+    assert_applied_pr_sync(&replay, "scripted: GitHub refused the edit");
     assert_eq!(edits.probes().len(), 1, "a redelivery edits nothing again");
+}
+
+fn assert_applied_pr_sync<'a>(report: &'a serde_json::Value, message: &str) -> &'a str {
+    assert!(
+        !report["failures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|failure| failure["index"] == 1),
+        "a saved artifact was not refused: {report:?}"
+    );
+    let summary = report["applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["index"] == 1)
+        .and_then(|change| change["summary"].as_str())
+        .expect("the artifact was stored");
+    assert!(
+        summary.contains("version 1") && summary.contains(message),
+        "{report:?}"
+    );
+    summary
 }
 
 #[tokio::test]
@@ -3073,10 +3083,26 @@ async fn a_failed_branch_push_leaves_the_deferred_create_pr_sync_unsynced() {
         first["commit"]["status"], "sealed locally; unpublished",
         "{first:?}"
     );
+    assert_applied_pr_sync(&first, "branch push failed");
     assert!(
-        failure_error(&first, 1).contains("branch push failed first"),
+        first["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|failure| failure["kind"] == "publication"),
         "{first:?}"
     );
+    let held = repo
+        .orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT prose_hold_artifact_id FROM merge_requests WHERE id = 'mr-deferred'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(held.is_some(), "the saved version still owes publication");
     assert!(
         edits.probes().is_empty(),
         "no pull-request edit after a failed push"
@@ -3084,10 +3110,7 @@ async fn a_failed_branch_push_leaves_the_deferred_create_pr_sync_unsynced() {
     let replay = repo
         .change_report_as_tool_use("toolu_deferred_unpublished", file_and_create_pr_payload())
         .await;
-    assert!(
-        failure_error(&replay, 1).contains("branch push failed first"),
-        "{replay:?}"
-    );
+    assert_applied_pr_sync(&replay, "branch push failed");
 }
 
 #[tokio::test]
@@ -3318,15 +3341,6 @@ fn unsettled_note(report: &serde_json::Value, index: u64) -> String {
             )
         })
         .unwrap_or_default()
-}
-
-fn failure_error(report: &serde_json::Value, index: u64) -> String {
-    report["failures"]
-        .as_array()
-        .and_then(|failures| failures.iter().find(|failure| failure["index"] == index))
-        .and_then(|failure| failure["error"].as_str())
-        .unwrap_or_default()
-        .to_string()
 }
 
 async fn replay_within(repo: &ChangeTestRepo, request: &McpCallbackRequest) -> serde_json::Value {

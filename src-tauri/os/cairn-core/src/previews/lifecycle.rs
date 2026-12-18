@@ -2336,9 +2336,9 @@ impl BuildContext<'_> {
 fn runner_build_steps(repo: &Path, target: &Path, tmp: &Path) -> [BuildStep; 2] {
     [
         BuildStep {
-            header: "preview crate fetch",
+            header: "preview crate and asset fetch",
             script: format!(
-                "manifest=\"$PWD/src-tauri/Cargo.toml\" && cd {} && cargo fetch --locked --manifest-path \"$manifest\"",
+                "manifest=\"$PWD/src-tauri/Cargo.toml\" && cd {} && bun scripts/fetch-build-assets.ts && cargo fetch --locked --manifest-path \"$manifest\"",
                 sh_quote(&repo.to_string_lossy())
             ),
             env: Vec::new(),
@@ -2623,6 +2623,11 @@ enum BatchOutcome {
         denial: (String, String),
         output: String,
     },
+    NetworkRefused {
+        header: String,
+        operation: String,
+        output: String,
+    },
     Unavailable {
         header: String,
         diagnostic: String,
@@ -2660,7 +2665,7 @@ enum Phase {
 impl Phase {
     fn failed(self) -> &'static str {
         match self {
-            Self::CrateFetch => "Couldn't fetch the preview runner's crates",
+            Self::CrateFetch => "Couldn't fetch the preview runner's crates and build assets",
             Self::RunnerBuild => "Couldn't build the preview runner",
             Self::DependencyCache => "Couldn't fill the dependency cache",
             Self::DependencyInstall => "Couldn't install the branch's dependencies",
@@ -2704,6 +2709,18 @@ fn process_result(
                 output,
             )
         }
+        BatchOutcome::NetworkRefused {
+            header,
+            operation,
+            output,
+        } => (
+            Attribution::Cairn,
+            format!(
+                "{failed}: the preview sandbox refused it network access ({operation}), and confined preview steps run offline."
+            ),
+            header,
+            output,
+        ),
         BatchOutcome::Unavailable { header, diagnostic } => (
             Attribution::Cairn,
             format!("{failed}: the executor could not run it."),
@@ -2949,6 +2966,15 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
             timed_out,
             ..
         } => {
+            // WHY: a network refusal is the likelier cause of a failure than a path denial
+            // beside it, which tools such as Cargo often tolerate.
+            let network = sandbox_denials.iter().find_map(|evidence| {
+                evidence
+                    .operation
+                    .as_deref()
+                    .filter(|operation| cairn_sandbox::is_network_denial(operation))
+                    .map(str::to_owned)
+            });
             let denial = sandbox_denials.iter().find_map(|evidence| {
                 match (&evidence.denial, evidence.operation.as_deref()) {
                     (SandboxDenial::Path(path), Some(operation)) if !operation.is_empty() => {
@@ -2970,10 +2996,16 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
             let Some(item) = item else {
                 return BatchOutcome::Undecodable {
                     output,
-                    has_sandbox_denial: denial.is_some(),
+                    has_sandbox_denial: denial.is_some() || network.is_some(),
                 };
             };
-            if let Some((path, operation)) = denial {
+            if let Some(operation) = network {
+                BatchOutcome::NetworkRefused {
+                    header: item.header,
+                    operation,
+                    output: item.body,
+                }
+            } else if let Some((path, operation)) = denial {
                 let note = cairn_sandbox::sandbox_denial_note(Path::new(&path), Some(&operation));
                 let output = item.body.replace(&format!("\n\n{note}"), "");
                 BatchOutcome::SandboxDenied {

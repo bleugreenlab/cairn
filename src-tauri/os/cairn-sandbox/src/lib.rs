@@ -763,6 +763,35 @@ pub(crate) fn recovered_denials(tag: &ViolationTag, since: SystemTime) -> Vec<Sa
     }
 }
 
+pub fn recovered_network_denials(tag: &ViolationTag, since: SystemTime) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::network_denials_since(tag, since, std::time::Duration::from_millis(1500))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (tag, since);
+        Vec::new()
+    }
+}
+
+pub fn is_network_denial(summary: &str) -> bool {
+    summary.starts_with("network")
+}
+
+pub fn asset_cache_dir() -> Option<PathBuf> {
+    asset_cache_dir_in(shared_cache_dirs())
+}
+
+fn asset_cache_dir_in(dirs: Vec<PathBuf>) -> Option<PathBuf> {
+    dirs.into_iter().find(|dir| {
+        dir.file_name()
+            == Some(std::ffi::OsStr::new(
+                cairn_common::executor_paths::ASSET_CACHE_LEAF,
+            ))
+    })
+}
+
 pub fn reported_denial_line(output: &str) -> Option<String> {
     const MAX_CHARS: usize = 240;
     let line = output

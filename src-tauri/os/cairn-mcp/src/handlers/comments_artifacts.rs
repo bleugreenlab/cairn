@@ -140,6 +140,8 @@ pub async fn write_artifact_change(
     )
     .await?;
 
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await?;
+
     let contract = resolve_artifact_contract(orch, &job_id, task_name, artifact_name).await;
     let policy = contract.confirm_policy;
 
@@ -277,6 +279,7 @@ pub async fn write_artifact_change(
     };
     let stored = match store_artifact_version(
         orch,
+        &db,
         &job_id,
         &artifact_type,
         &output_name,
@@ -286,6 +289,11 @@ pub async fn write_artifact_change(
         written_by_job_id.as_deref(),
         resume_gate,
         defer_pr_sync,
+        is_create_pr_write,
+        forge_unreachable
+            .as_ref()
+            .map(|unreachable| unreachable.sentence())
+            .as_deref(),
     )
     .await
     {
@@ -308,18 +316,19 @@ pub async fn write_artifact_change(
         admitted.start(orch);
     }
     if let Some((_, binding)) = &profile_render {
-        inference_profile::bind(orch, binding, &stored.artifact_id).await?;
+        if let Err(error) = inference_profile::bind(orch, binding, &stored.artifact_id).await {
+            log::warn!(
+                "Could not bind stored artifact {}: {error}",
+                stored.artifact_id
+            );
+        }
     }
 
     // WHY: arming is spawned off the write path, so the write never waits on head
     // resolution or filing.
-    let submission_gated =
-        match cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await {
-            Ok(db) => cairn_db::storage::pr_submissions::job_is_gated(&db, &job_id)
-                .await
-                .unwrap_or(false),
-            Err(_) => false,
-        };
+    let submission_gated = cairn_db::storage::pr_submissions::job_is_gated(&db, &job_id)
+        .await
+        .unwrap_or(false);
     if is_create_pr_write && !submission_gated {
         let (orch, job_id) = (orch.clone(), job_id.clone());
         cairn_common::task::spawn(async move {
@@ -337,83 +346,39 @@ pub async fn write_artifact_change(
     let mut deferred_pr_sync = None;
     let mut held_publication = None;
     let mut submission_outcome = None;
-    let synced_pr_metadata = if let Some((title, body)) = create_pr_artifact_details(
-        &effective_payload,
-        artifact_name,
-        stored.output_name.as_deref(),
-        &stored.artifact_type,
-    ) {
+    let mut synced_pr_metadata = false;
+    if let Some(mr) = &stored.pr_prose_debt {
+        use cairn_pr::actions::{forge_wait, DeferredPrSync, DeferredPrSyncOutcome};
+        let deferral = DeferredPrSync {
+            job_id: job_id.clone(),
+            output_name: output_name.clone(),
+            artifact_id: stored.artifact_id.clone(),
+            version: stored.version,
+        };
         if let Some(unreachable) = &forge_unreachable {
-            held_publication = Some(
-                cairn_pr::actions::forge_wait::hold_prose_for_job(
-                    orch,
-                    &job_id,
-                    &stored.artifact_id,
-                    stored.version,
-                    unreachable,
-                )
-                .await?,
-            );
-            false
+            held_publication = Some(forge_wait::held_reply(
+                unreachable,
+                stored.version,
+                mr.github_pr_number,
+            ));
         } else if defer_pr_sync {
-            deferred_pr_sync = Some(cairn_pr::actions::DeferredPrSync {
-                job_id: job_id.clone(),
-                output_name: stored
-                    .output_name
-                    .clone()
-                    .unwrap_or_else(|| output_name.clone()),
-                artifact_id: stored.artifact_id.clone(),
-                version: stored.version,
-            });
-            false
+            deferred_pr_sync = Some(deferral);
         } else {
-            match cairn_pr::actions::sync_create_pr_artifact_for_job(
-                orch,
-                &job_id,
-                &stored.artifact_id,
-                &title,
-                body.as_deref(),
-            )
-            .await
-            {
-                Ok(outcome) => {
-                    let synced = outcome.is_some();
-                    if synced {
-                        cairn_pr::actions::forge_wait::clear_prose_hold_through(
-                            orch,
-                            &job_id,
-                            stored.version,
-                        )
-                        .await;
-                    }
-                    submission_outcome = outcome;
-                    synced
+            match cairn_pr::actions::create_pr::sync_saved_create_pr(orch, &deferral).await {
+                Ok(DeferredPrSyncOutcome::Synced { submission, .. }) => {
+                    synced_pr_metadata = true;
+                    submission_outcome = submission;
                 }
-                Err(error) => {
-                    match cairn_core::github::reachability::ForgeUnreachable::from_command_failure(
-                        &error,
-                    ) {
-                        Some(unreachable) => {
-                            held_publication = Some(
-                                cairn_pr::actions::forge_wait::hold_prose_for_job(
-                                    orch,
-                                    &job_id,
-                                    &stored.artifact_id,
-                                    stored.version,
-                                    &unreachable,
-                                )
-                                .await?,
-                            );
-                            false
-                        }
-                        None => return Err(error),
-                    }
+                Ok(DeferredPrSyncOutcome::Held { reply } | DeferredPrSyncOutcome::Moot { reply }) => {
+                    held_publication = Some(reply);
                 }
+                Err(error) => held_publication = Some(format!(
+                    "Pull request sync is blocked: {error}. The saved version remains owed. Fix the reported cause so settlement can sync it."
+                )),
             }
         }
-    } else {
-        false
-    };
+        forge_wait::arm();
+    }
 
     log::info!(
         "Artifact written via change: id={}, job_id={}, type={}, version={}, confirmed={}, synced_pr_metadata={}",
@@ -439,10 +404,7 @@ pub async fn write_artifact_change(
         seen_at: None,
         confirmed,
     };
-    let artifact_db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    orch.notifier.artifact(&artifact_db, &artifact).await;
+    orch.notifier.artifact(&db, &artifact).await;
 
     let _ = services.emitter.emit(
         "artifact-submitted",
@@ -534,15 +496,22 @@ pub async fn write_artifact_change(
     // WHY: a revised terminal handoff can unblock a failed PR publication on a Complete
     // job, so only living docs skip the advance.
     if !contract.is_ctx_self() {
-        let job = cairn_core_base::jobs::queries::get_job(&db, &job_id)
-            .await
-            .map_err(|error| format!("Failed to load artifact producer: {error}"))?;
-        if let (Some(execution_id), Some(_)) =
-            (job.execution_id.as_deref(), job.recipe_node_id.as_deref())
-        {
-            cairn_core::internal::workflow_host::runtime(orch)
-                .enqueue_advance(execution_id)
-                .await?;
+        let advance = async {
+            let job = cairn_core_base::jobs::queries::get_job(&db, &job_id)
+                .await
+                .map_err(|error| format!("Failed to load artifact producer: {error}"))?;
+            if let (Some(execution_id), Some(_)) =
+                (job.execution_id.as_deref(), job.recipe_node_id.as_deref())
+            {
+                cairn_core::internal::workflow_host::runtime(orch)
+                    .enqueue_advance(execution_id)
+                    .await?;
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        if let Err(error) = advance {
+            log::warn!("Could not advance artifact producer {job_id}: {error}");
         }
     }
 
@@ -730,29 +699,6 @@ fn is_create_pr_identity(
     artifact_type: &str,
 ) -> bool {
     artifact_name == Some("create-pr") || output_name == "create-pr" || artifact_type == "create-pr"
-}
-
-fn create_pr_artifact_details(
-    payload: &serde_json::Value,
-    artifact_name: Option<&str>,
-    stored_output_name: Option<&str>,
-    stored_artifact_type: &str,
-) -> Option<(String, Option<String>)> {
-    // WHY: keyed on the written artifact's own name, so a ctx-self write under a
-    // create-pr terminal does not sync the PR.
-    let is_create_pr = artifact_name == Some("create-pr")
-        || stored_output_name == Some("create-pr")
-        || stored_artifact_type == "create-pr";
-    if !is_create_pr {
-        return None;
-    }
-
-    let title = payload.get("title")?.as_str()?.to_string();
-    let body = payload
-        .get("body")
-        .and_then(|value| value.as_str())
-        .map(str::to_string);
-    Some((title, body))
 }
 
 fn active_run_id_for_job(orch: &Orchestrator, job_id: &str) -> Option<String> {
@@ -1047,29 +993,6 @@ mod tests {
             ConfirmPolicy::Auto,
             false
         ));
-    }
-
-    #[test]
-    fn create_pr_artifact_details_detects_stored_create_pr_name() {
-        let payload = json!({"title":"Updated PR", "body":"Fresh description"});
-        let details =
-            super::create_pr_artifact_details(&payload, None, Some("create-pr"), "create-pr");
-        assert_eq!(
-            details,
-            Some((
-                "Updated PR".to_string(),
-                Some("Fresh description".to_string())
-            ))
-        );
-    }
-
-    #[test]
-    fn create_pr_artifact_details_ignores_non_pr_artifacts() {
-        let payload = json!({"title":"Plan", "body":"Not a PR"});
-        assert!(
-            super::create_pr_artifact_details(&payload, Some("plan"), Some("plan"), "plan")
-                .is_none()
-        );
     }
 
     #[test]

@@ -5,25 +5,21 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-const VERSION: &str = "0.3.2";
-
-struct Bundle {
-    platform: &'static str,
-    sha256: &'static str,
+#[derive(serde::Deserialize)]
+struct Registry {
+    assets: Vec<Bundle>,
 }
 
-const MACOS_ARM64: Bundle = Bundle {
-    platform: "macos-arm64",
-    sha256: "410f4981ba76a1b473640d0fcd9bb63b457b841abf4c0f2027826badc61fe82b",
-};
-const LINUX_X86_64: Bundle = Bundle {
-    platform: "linux-x86_64",
-    sha256: "e0780282bd8caabcee355e12404d2d3ead3ed5a52442fb73eb88ee2ba4b23b76",
-};
-const LINUX_ARM64: Bundle = Bundle {
-    platform: "linux-arm64",
-    sha256: "d273392667d6d80f66cf61a61e3129a7dfca16176b0be990752a0d08e4fd2fb8",
-};
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Bundle {
+    #[serde(rename = "crate")]
+    krate: String,
+    target: String,
+    asset_name: String,
+    url: String,
+    sha256: String,
+}
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(toks_native)");
@@ -32,12 +28,29 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CAIRN_ASSET_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=CAIRN_CACHE_HOME");
 
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    let registry_path = manifest_dir.join("../../build-assets.json");
+    println!("cargo:rerun-if-changed={}", registry_path.display());
+    let registry: Registry =
+        serde_json::from_slice(&fs::read(&registry_path).unwrap_or_else(|error| {
+            panic!(
+                "cairn-toks: could not read {}: {error}",
+                registry_path.display()
+            )
+        }))
+        .unwrap_or_else(|error| {
+            panic!(
+                "cairn-toks: {} is not a build-asset registry: {error}",
+                registry_path.display()
+            )
+        });
+    let target = env::var("TARGET").expect("cargo sets TARGET");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let Some(bundle) = bundle_for(
-        &target_os,
-        &env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default(),
-        &env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default(),
-    ) else {
+    let Some(bundle) = registry
+        .assets
+        .into_iter()
+        .find(|asset| asset.krate == env!("CARGO_PKG_NAME") && asset.target == target)
+    else {
         return;
     };
 
@@ -57,37 +70,22 @@ fn main() {
     println!("cargo:rustc-cfg=toks_native");
 }
 
-fn bundle_for(os: &str, arch: &str, target_env: &str) -> Option<Bundle> {
-    match (os, arch, target_env) {
-        ("macos", "aarch64", _) => Some(MACOS_ARM64),
-        ("linux", "x86_64", "gnu") => Some(LINUX_X86_64),
-        ("linux", "aarch64", "gnu") => Some(LINUX_ARM64),
-        _ => None,
-    }
-}
-
-fn asset_name(bundle: &Bundle) -> String {
-    format!("toks-{VERSION}-{}.tar.gz", bundle.platform)
-}
-
-fn url(bundle: &Bundle) -> String {
-    format!(
-        "https://github.com/actual-computer/toks/releases/download/v{VERSION}/{}",
-        asset_name(bundle)
-    )
-}
-
 fn prepare(bundle: &Bundle, out_dir: &Path) -> PathBuf {
-    let root = out_dir.join(format!("toks-{VERSION}-{}", bundle.platform));
+    let root = out_dir.join(
+        bundle
+            .asset_name
+            .strip_suffix(".tar.gz")
+            .unwrap_or(&bundle.asset_name),
+    );
     let stamp = out_dir.join("bundle.verified");
-    if fs::read_to_string(&stamp).ok().as_deref() == Some(bundle.sha256)
+    if fs::read_to_string(&stamp).ok().as_deref() == Some(bundle.sha256.as_str())
         && root.join("lib/libtoks.a").is_file()
     {
         return root;
     }
 
     let bytes = obtain(bundle, out_dir);
-    let archive = out_dir.join(asset_name(bundle));
+    let archive = out_dir.join(&bundle.asset_name);
     fs::write(&archive, &bytes).expect("stage the toks bundle");
     let _ = fs::remove_dir_all(&root);
     let status = Command::new("tar")
@@ -106,7 +104,7 @@ fn prepare(bundle: &Bundle, out_dir: &Path) -> PathBuf {
     );
 
     verify_extraction(&root);
-    fs::write(&stamp, bundle.sha256).expect("stamp the verified toks bundle");
+    fs::write(&stamp, &bundle.sha256).expect("stamp the verified toks bundle");
     root
 }
 
@@ -131,9 +129,9 @@ fn verify_extraction(root: &Path) {
 }
 
 fn obtain(bundle: &Bundle, out_dir: &Path) -> Vec<u8> {
-    let asset = asset_name(bundle);
+    let asset = &bundle.asset_name;
     if let Some(dir) = env::var_os("TOKS_BUNDLE_DIR") {
-        let path = PathBuf::from(dir).join(&asset);
+        let path = PathBuf::from(dir).join(asset);
         let bytes = fs::read(&path).unwrap_or_else(|error| {
             panic!(
                 "cairn-toks: TOKS_BUNDLE_DIR is set but {} is unreadable: {error}",
@@ -145,12 +143,19 @@ fn obtain(bundle: &Bundle, out_dir: &Path) -> Vec<u8> {
     }
 
     let cache_path = cache_dir().map(|dir| dir.join(format!("{}-{asset}", bundle.sha256)));
+    let mut cache_error = None;
     if let Some(path) = &cache_path {
-        if let Ok(bytes) = fs::read(path) {
-            if sha256_hex(&bytes) == bundle.sha256 {
-                return bytes;
+        match fs::read(path) {
+            Ok(bytes) => {
+                if sha256_hex(&bytes) == bundle.sha256 {
+                    return bytes;
+                }
+                let _ = fs::remove_file(path);
             }
-            let _ = fs::remove_file(path);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // WHY: an unreadable entry still falls back to the download, but is named if that
+            // fails too, so a sandbox that withholds the cache never reads as a network outage.
+            Err(error) => cache_error = Some(format!("{}: {error}", path.display())),
         }
     }
 
@@ -158,15 +163,15 @@ fn obtain(bundle: &Bundle, out_dir: &Path) -> Vec<u8> {
     let downloaded = Command::new("curl")
         .args(["-fsSL", "--retry", "3", "-o"])
         .arg(&partial)
-        .arg(url(bundle))
+        .arg(&bundle.url)
         .status();
     let bytes = match downloaded {
         Ok(status) if status.success() => fs::read(&partial).ok(),
         _ => None,
     }
-    .unwrap_or_else(|| fail_offline(bundle, cache_path.as_deref()));
+    .unwrap_or_else(|| fail_offline(bundle, cache_path.as_deref(), cache_error.as_deref()));
     let _ = fs::remove_file(&partial);
-    verify(bundle, &bytes, &url(bundle));
+    verify(bundle, &bytes, &bundle.url);
 
     if let Some(path) = &cache_path {
         if let Some(parent) = path.parent() {
@@ -210,23 +215,26 @@ fn verify(bundle: &Bundle, bytes: &[u8], source: &str) {
     let actual = sha256_hex(bytes);
     assert!(
         actual == bundle.sha256,
-        "cairn-toks: the toks {VERSION} bundle from {source} has sha256 {actual}, but the pinned \
+        "cairn-toks: the toks bundle {} from {source} has sha256 {actual}, but the pinned \
          digest is {}. Refusing to link it.",
+        bundle.asset_name,
         bundle.sha256
     );
 }
 
-fn fail_offline(bundle: &Bundle, cache_path: Option<&Path>) -> ! {
+fn fail_offline(bundle: &Bundle, cache_path: Option<&Path>, cache_error: Option<&str>) -> ! {
     let cache = cache_path
         .map(|path| format!(" or place it in the asset cache as {}", path.display()))
         .unwrap_or_default();
+    let unreadable = cache_error
+        .map(|error| format!(" The asset cache entry exists but could not be read ({error})."))
+        .unwrap_or_default();
     panic!(
-        "cairn-toks: could not download the pinned toks {VERSION} bundle from {} \
-         (offline, or curl is missing). Download it by hand (sha256 {}) and set \
-         TOKS_BUNDLE_DIR to the directory holding {}{cache}.",
-        url(bundle),
-        bundle.sha256,
-        asset_name(bundle),
+        "cairn-toks: could not download the pinned toks bundle from {} \
+         (offline, or curl is missing).{unreadable} Run `bun scripts/fetch-build-assets.ts` \
+         where the network is reachable, or download it by hand (sha256 {}) and \
+         set TOKS_BUNDLE_DIR to the directory holding {}{cache}.",
+        bundle.url, bundle.sha256, bundle.asset_name,
     )
 }
 

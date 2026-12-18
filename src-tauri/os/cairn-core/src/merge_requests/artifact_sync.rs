@@ -16,8 +16,7 @@ impl GatedAct {
 }
 
 pub const DEFERRED_PR_SYNC_PENDING: &str =
-    "pull request sync pending until this write releases its store lock (if this write is \
-     interrupted, patch the artifact with action:\"publish\" or save it again to sync)";
+    "pull request sync pending until this write releases its store lock; Cairn can resume sync from the saved artifact version";
 
 // WHY: Run deferred sync after releasing both the store lock and branch reservation; its network
 // I/O may not run under the lock.
@@ -33,13 +32,11 @@ pub struct DeferredPrSync {
 pub enum DeferredPrSyncOutcome {
     Synced {
         submission: Option<super::submission::SubmitOutcome>,
-        unfollowed: Option<String>,
-    },
-    NoPullRequest,
-    Superseded {
-        by_version: i32,
     },
     Held {
+        reply: String,
+    },
+    Moot {
         reply: String,
     },
 }

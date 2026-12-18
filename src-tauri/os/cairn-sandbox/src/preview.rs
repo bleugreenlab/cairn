@@ -161,6 +161,7 @@ pub fn preview_toolchain_reads() -> Vec<PathBuf> {
         std::env::var_os("CARGO_HOME").map(PathBuf::from),
         std::env::var_os("RUSTUP_HOME").map(PathBuf::from),
         std::env::var_os("PATH").as_deref(),
+        crate::asset_cache_dir(),
     )
 }
 
@@ -190,6 +191,7 @@ fn toolchain_reads_in(
     cargo_home: Option<PathBuf>,
     rustup_home: Option<PathBuf>,
     search_path: Option<&std::ffi::OsStr>,
+    asset_cache: Option<PathBuf>,
 ) -> Vec<PathBuf> {
     let cargo_home = cargo_home.unwrap_or_else(|| home.join(".cargo"));
     let rustup_home = rustup_home.unwrap_or_else(|| home.join(".rustup"));
@@ -198,6 +200,7 @@ fn toolchain_reads_in(
         .map(|leaf| cargo_home.join(leaf))
         .collect();
     reads.push(rustup_home);
+    reads.extend(asset_cache);
     for program in PREVIEW_PROGRAMS {
         let Some(found) = search_path
             .into_iter()
@@ -344,6 +347,22 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_reads_the_asset_cache_beneath_the_build_root_and_never_writes_it() {
+        let assets = PathBuf::from("/b/cache-home/.cache/cairn-assets");
+        let mut scope = scope();
+        scope.toolchain.push(assets.clone());
+        let policy =
+            SandboxPolicy::for_preview_on(&scope, &floor_at(Path::new("/Users/op"))).unwrap();
+        let ReadScope::Withholding { carved, .. } = &policy.reach.reads else {
+            panic!("{:?}", policy.reach.reads);
+        };
+        assert!(carved.contains(&assets), "{carved:?}");
+        assert!(!carved.contains(&PathBuf::from("/b/cache-home")));
+        assert!(!policy.writable_paths().contains(&assets));
+    }
+
+    #[test]
+
     fn quiet_probes_name_cargos_locks_and_the_toolchains_directory_only() {
         let home = Path::new("/Users/op");
         let probes = quiet_probes_in(home, None);
@@ -440,7 +459,9 @@ mod tests {
         std::fs::write(cargo_bin.join("cargo"), "").unwrap();
         std::fs::write(home.join("node"), "").unwrap();
         let search = std::env::join_paths([&cairn_bin, &cargo_bin, &home]).unwrap();
-        let reads = toolchain_reads_in(&home, None, None, Some(&search));
+        let assets = home.join("cache-home/.cache/cairn-assets");
+        let reads = toolchain_reads_in(&home, None, None, Some(&search), Some(assets.clone()));
+        assert!(reads.contains(&assets), "{reads:?}");
         assert!(reads.contains(&cargo_bin));
         assert!(reads.contains(&home.join(".cargo/registry")));
         assert!(reads.contains(&home.join(".rustup")));

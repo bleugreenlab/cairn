@@ -12312,6 +12312,13 @@ pub struct LearnedResourceEstimate {
 /// executor runs credential-floor and unconfined spawns with no floor and
 /// never reports the edge, so its evidence about it is unmeasured.
 /// Older executors: gated by [`PeerFeature::KernelFloor`].
+///
+/// cairn/9583 does not move the number. A failed preview item's
+/// `sandbox_denials` may now carry the kernel's network refusals as
+/// `SandboxDenialEvidence { denial: Command, operation: Some("network-outbound
+/// …") }`, a shape the field always accepted. An older executor never sends
+/// it, and the runner then attributes the failure as it did before: by phase,
+/// or by a path denial. Nothing a runner reads is missing or misread.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 208;
 
 #[cfg(test)]

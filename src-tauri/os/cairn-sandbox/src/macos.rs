@@ -1050,7 +1050,13 @@ impl ViolationStream {
         }
     }
 
-    fn tagged_denials(&self, tag: &str, since: SystemTime, wait: Duration) -> Vec<String> {
+    fn tagged_denials(
+        &self,
+        tag: &str,
+        since: SystemTime,
+        wait: Duration,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
         let deadline = Instant::now() + wait;
         let Ok(mut seen) = self.seen.lock() else {
             return Vec::new();
@@ -1058,7 +1064,7 @@ impl ViolationStream {
         loop {
             let mut found: Vec<String> = Vec::new();
             for (at, seen_tag, summary) in &seen.denials {
-                if seen_tag == tag && *at >= since && !found.contains(summary) {
+                if seen_tag == tag && *at >= since && keep(summary) && !found.contains(summary) {
                     found.push(summary.clone());
                 }
             }
@@ -1258,7 +1264,18 @@ pub(crate) fn denials_since(
 ) -> Vec<String> {
     watchers()
         .current()
-        .map(|stream| stream.tagged_denials(tag.as_str(), since, wait))
+        .map(|stream| stream.tagged_denials(tag.as_str(), since, wait, |_| true))
+        .unwrap_or_default()
+}
+
+pub(crate) fn network_denials_since(
+    tag: &crate::ViolationTag,
+    since: SystemTime,
+    wait: Duration,
+) -> Vec<String> {
+    watchers()
+        .current()
+        .map(|stream| stream.tagged_denials(tag.as_str(), since, wait, crate::is_network_denial))
         .unwrap_or_default()
 }
 
@@ -2271,6 +2288,44 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             ))
         );
         assert_eq!(super::parse_violation_entry(ndjson.trim()), None);
+    }
+
+    #[test]
+    fn a_network_refusal_is_told_apart_from_routine_mach_lookups() {
+        let entries = [
+            (
+                "deny(1) network-outbound \\/private\\/var\\/run\\/mDNSResponder",
+                Some("network-outbound /private/var/run/mDNSResponder"),
+            ),
+            (
+                "deny(1) network-outbound remote:*:443",
+                Some("network-outbound remote:*:443"),
+            ),
+            (
+                "deny(1) mach-lookup com.apple.system.opendirectoryd.libinfo",
+                None,
+            ),
+            ("deny(1) mach-lookup com.apple.diagnosticd", None),
+        ];
+        for (denial, expected) in entries {
+            for prefix in ["", "4 duplicate reports for "] {
+                let ndjson = format!(
+                    r#"{{{KERNEL},"eventMessage":"{prefix}Sandbox: curl(42709) {denial}\n{TAG}"}}"#
+                );
+                let (tag, summary) = super::parse_denial_summary(&ndjson)
+                    .unwrap_or_else(|| panic!("{ndjson} did not parse"));
+                assert_eq!(tag, TAG);
+                assert_eq!(
+                    crate::is_network_denial(&summary).then_some(summary.as_str()),
+                    expected,
+                    "{ndjson}"
+                );
+            }
+        }
+        let untagged = format!(
+            r#"{{{KERNEL},"eventMessage":"Sandbox: curl(1) deny(1) network-outbound remote:*:443"}}"#
+        );
+        assert_eq!(super::parse_denial_summary(&untagged), None);
     }
 
     #[test]

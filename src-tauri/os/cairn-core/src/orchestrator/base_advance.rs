@@ -221,6 +221,30 @@ pub(crate) async fn managed_publication_claims(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ManagedPublicationError {
+    #[error("{0}")]
+    Waiting(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for ManagedPublicationError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<super::store_lock::BranchAdmissionRefusal> for ManagedPublicationError {
+    fn from(error: super::store_lock::BranchAdmissionRefusal) -> Self {
+        use super::store_lock::BranchAdmissionRefusal::*;
+        match error {
+            InFlightBatch { .. } | Regenerating { .. } => Self::Waiting(error.to_string()),
+            _ => Self::Failed(error.to_string()),
+        }
+    }
+}
+
 /// Publish a managed branch on behalf of an ordinary host operation.
 /// Answers the head origin now holds, as [`publish_managed_branch_head`] does.
 pub async fn publish_managed_branch_from_host(
@@ -295,6 +319,17 @@ pub async fn publish_managed_branch_head(
     branch: &str,
     admission: crate::orchestrator::BatchAdmission<'_>,
 ) -> Result<Option<String>, String> {
+    publish_managed_branch_head_typed(orch, store, branch, admission)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub async fn publish_managed_branch_head_typed(
+    orch: &Orchestrator,
+    store: &Path,
+    branch: &str,
+    admission: crate::orchestrator::BatchAdmission<'_>,
+) -> Result<Option<String>, ManagedPublicationError> {
     crate::orchestrator::base_branch_sync::refuse_if_behind_origin(orch, store, branch).await?;
     let reservation = orch
         .reserve_branches(
@@ -303,7 +338,8 @@ pub async fn publish_managed_branch_head(
             "publish managed branch",
             crate::orchestrator::STORE_LOCK_TIMEOUT,
         )
-        .await?;
+        .await
+        .map_err(|error| error.to_string())?;
     let owner = branch_owner(orch, store, branch).await?.ok_or_else(|| {
         format!(
             "`{branch}` was not published: no project owns the store {}, so there is no \
@@ -438,7 +474,7 @@ struct Publisher<'a> {
 impl Publisher<'_> {
     /// Push the head, recovering once when origin's copy is not the one the
     /// store recorded. Answers the commit origin holds for the branch.
-    async fn publish(&self) -> Result<String, String> {
+    async fn publish(&self) -> Result<String, ManagedPublicationError> {
         let branch = self.branch;
         let mut point = self.read_point().await?;
         if point.origin.as_deref() == Some(point.head.as_str()) {
@@ -483,9 +519,10 @@ impl Publisher<'_> {
                          recorded nothing; its next publication re-sends the same head under the \
                          same lease, and origin already holding it counts as accepted",
                         point.head
-                    ));
+                    )
+                    .into());
                 }
-                Err(error) => return Err(format!("`{branch}` was not published: {error}")),
+                Err(error) => return Err(format!("`{branch}` was not published: {error}").into()),
             }
         }
     }
@@ -495,7 +532,7 @@ impl Publisher<'_> {
     async fn admitted_guard(
         &self,
         purpose: String,
-    ) -> Result<crate::orchestrator::JjStoreGuard, String> {
+    ) -> Result<crate::orchestrator::JjStoreGuard, ManagedPublicationError> {
         let guard = self
             .orch
             .acquire_jj_store_lock(
@@ -519,7 +556,7 @@ impl Publisher<'_> {
 
     /// The head and origin's recorded copy, from one settled operation read
     /// under an admitted lock.
-    async fn read_point(&self) -> Result<PublicationPoint, String> {
+    async fn read_point(&self) -> Result<PublicationPoint, ManagedPublicationError> {
         let branch = self.branch;
         let guard = self
             .admitted_guard(format!("read the publication point of {branch}"))
@@ -663,7 +700,7 @@ impl Publisher<'_> {
             }
             Err(refusal) => {
                 unconfirmed.extend(readback.err());
-                unconfirmed.push(refusal);
+                unconfirmed.push(refusal.to_string());
             }
         }
         if !unconfirmed.is_empty() {
@@ -686,7 +723,7 @@ impl Publisher<'_> {
     /// branch's reservation never holds them up, and both run in place, with
     /// no await while they write. Anything else is refused, and origin's copy
     /// is left alone.
-    async fn absorb_origin_move(&self, head: &str) -> Result<OriginMove, String> {
+    async fn absorb_origin_move(&self, head: &str) -> Result<OriginMove, ManagedPublicationError> {
         let branch = self.branch;
         let (fetch_store, fetch_branch) = (self.store.to_path_buf(), branch.to_string());
         let observed =
@@ -771,7 +808,8 @@ impl Publisher<'_> {
                 other => Err(format!(
                     "`{branch}` was not published: origin's copy {observed} descends from its \
                      head {head}, but taking it answered {other:?}"
-                )),
+                )
+                .into()),
             },
             Judged::Unmanaged => {
                 forget_origin_observation(self.store, branch);
@@ -779,7 +817,8 @@ impl Publisher<'_> {
                     "`{branch}` was not published: origin's copy is {observed}, which its head \
                      {head} does not contain, and origin's copy is rewritten only for a branch a \
                      project manages"
-                ))
+                )
+                .into())
             }
             Judged::Recorded(recorded) => {
                 forget_origin_observation(self.store, branch);

@@ -1158,7 +1158,12 @@ fn newer_version_lands_during_as_edit(
                             BUILDER
                         ],
                     )
-                    .await
+                    .await?;
+                    db.execute(
+                        "UPDATE merge_requests SET prose_hold_artifact_id = 'artifact-b'
+                          WHERE id = ?1 AND prose_hold_state = 'publishing'",
+                        params![MR],
+                    ).await
                 })
             })
             .map(|_| ())
@@ -1211,14 +1216,13 @@ async fn a_newer_versions_refused_edit_leaves_the_rewrite_its_own_outcome() {
         "the reply is the rewrite's own: {reply}"
     );
     assert!(
-        reply.contains(&format!(
-            "A newer create-pr version {newer_version} did not reach the pull request: {refusal}"
-        )),
-        "the newer version's refusal is named beside it: {reply}"
+        reply.contains("pull request synced") && !reply.contains(refusal),
+        "{reply}"
     );
-    assert!(
-        !reply.contains("was not synced"),
-        "the newer version's refusal is not the rewrite's failure: {reply}"
+    assert_eq!(edits.probes().len(), 1);
+    assert_eq!(
+        forge_wait::settle_held_prose(&orch, &f.db).await,
+        vec![(MR.to_string(), HeldOutcome::Blocked(refusal.to_string()))],
     );
     assert_eq!(
         edits.probes().last().and_then(|probe| probe.body.clone()),
@@ -1255,11 +1259,7 @@ async fn a_rewrite_reports_its_own_outcome_when_a_newer_version_lands_during_its
         "the reply is the rewrite's own: {reply}"
     );
     assert!(!reply.contains("Submitted `"), "{reply}");
-    assert_eq!(
-        edits.probes().last().and_then(|probe| probe.body.clone()),
-        Some("Written by B".to_string()),
-        "the older edit does not have the last word"
-    );
+    assert_eq!(edits.probes().len(), 1);
     let still = current(&f.db).await.unwrap();
     assert_eq!(
         (still.head.head_oid.as_str(), still.head.generation),
@@ -1268,16 +1268,15 @@ async fn a_rewrite_reports_its_own_outcome_when_a_newer_version_lands_during_its
     );
     assert_eq!(count(&f.db, "SELECT COUNT(*) FROM pr_submissions").await, 1);
 
-    let own = cairn_pr::actions::sync_create_pr_artifact_for_job(
-        &orch,
-        BUILDER,
-        "artifact-b",
-        "Feature",
-        Some("Written by B"),
-    )
-    .await
-    .unwrap()
-    .and_then(|outcome| outcome.reply_line());
+    assert_eq!(
+        forge_wait::settle_held_prose(&orch, &f.db).await,
+        vec![(MR.to_string(), HeldOutcome::Published)],
+    );
+    assert_eq!(
+        edits.probes().last().and_then(|probe| probe.body.clone()),
+        Some("Written by B".to_string()),
+        "the older edit does not have the last word"
+    );
     let submitted = current(&f.db).await.unwrap();
     assert_eq!(
         (
@@ -1286,7 +1285,7 @@ async fn a_rewrite_reports_its_own_outcome_when_a_newer_version_lands_during_its
             submitted.artifact_version
         ),
         (h2.as_str(), 2, newer_version),
-        "the newer version's own sync submits its head: {own:?}"
+        "the newer version's settlement submits its head"
     );
 }
 

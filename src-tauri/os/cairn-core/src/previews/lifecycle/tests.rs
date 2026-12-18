@@ -654,12 +654,11 @@ fn the_runner_build_fetches_crates_with_network_then_builds_with_none() {
     let tmp = previews.join("tmp/p1");
     let [fetch, compile] = runner_build_steps(repo, &target, &tmp);
 
-    assert!(fetch
-        .script
-        .contains("cargo fetch --locked --manifest-path"));
     assert!(
-        fetch.script.contains("cd '/Users/op/projects/cairn' &&"),
-        "the fetch runs from main's root, away from the branch's cargo config: {}",
+        fetch.script.contains(
+            "cd '/Users/op/projects/cairn' && bun scripts/fetch-build-assets.ts && cargo fetch --locked --manifest-path"
+        ),
+        "the asset fill and the crate fetch run from main's root, away from the branch's code and cargo config: {}",
         fetch.script
     );
     assert_eq!(fetch.sandbox_mode, ProcessSandboxMode::BranchCode);
@@ -711,6 +710,7 @@ fn only_a_locked_refusal_makes_a_crate_fetch_failure_the_branch_s() {
         Attribution::Cairn
     );
     for output in [
+        "Fetching toks 0.3.2 for aarch64-apple-darwin (toks-0.3.2-macos-arm64.tar.gz)...\nerror: could not fill the asset cache with toks-0.3.2-macos-arm64.tar.gz: Unable to connect",
         "error: failed to download from `https://index.crates.io/config.json`\n\nCaused by:\n  [6] Could not resolve hostname",
         "error: failed to get `serde` as a dependency of package `cairn-core`",
         "warning: unused manifest key: package.--locked was passed to prevent this\nerror: spurious network error",
@@ -816,6 +816,66 @@ fn kernel_denials_override_phase_ownership_and_keep_success_successful() {
         Phase::RunnerBuild
     )
     .is_ok());
+}
+
+fn network_denial(operation: &str) -> cairn_common::executor_protocol::SandboxDenialEvidence {
+    cairn_common::executor_protocol::SandboxDenialEvidence {
+        denial: SandboxDenial::Command,
+        operation: Some(operation.into()),
+        command: "preview command".into(),
+        stream_id: "item".into(),
+    }
+}
+
+#[test]
+fn a_kernel_network_refusal_makes_a_confined_failure_cairn_s() {
+    const DNS: &str = "network-outbound /private/var/run/mDNSResponder";
+    let output = "curl: (6) Could not resolve host: github.com\nthread 'main' panicked at build.rs:254:5:\ncairn-toks: could not download the pinned toks 0.3.2 bundle";
+    let run = |denials: Vec<cairn_common::executor_protocol::SandboxDenialEvidence>| {
+        let outcome = batch_outcome(CellOutcome::Completed {
+            request_id: "request".into(),
+            attempt_id: "attempt".into(),
+            exit_code: Some(101),
+            output: serde_json::json!([{
+                "header": "preview runner build",
+                "body": output,
+                "succeeded": false,
+                "suspended": false,
+                "startedAtUnixMs": 1,
+                "finishedAtUnixMs": 2,
+                "durationMs": 1
+            }])
+            .to_string(),
+            timed_out: false,
+            metadata: serde_json::from_value(serde_json::json!({
+                "slotId": "slot", "cellEpoch": 1, "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+            }))
+            .unwrap(),
+            mutation_delta: None,
+            sandbox_denials: denials,
+            tracked_modifications: None,
+            node_scratch: None,
+        });
+        process_result(outcome, Attribution::Branch, Phase::RunnerBuild).unwrap_err()
+    };
+
+    let refused = run(vec![network_denial(DNS)]);
+    assert_eq!(refused.attribution, Attribution::Cairn);
+    assert_eq!(
+        refused.summary,
+        format!("Couldn't build the preview runner: the preview sandbox refused it network access ({DNS}), and confined preview steps run offline.")
+    );
+    assert!(refused.sections[0].body.ends_with("toks 0.3.2 bundle"));
+
+    let unproven = run(Vec::new());
+    assert_eq!(unproven.attribution, Attribution::Branch);
+    let routine = run(vec![network_denial("mach-lookup com.apple.diagnosticd")]);
+    assert_eq!(routine.attribution, Attribution::Branch);
+
+    let both = run(vec![read_denial(), network_denial(DNS)]);
+    assert_eq!(both.attribution, Attribution::Cairn);
+    assert!(both.summary.contains(DNS), "{}", both.summary);
+    assert!(!both.summary.contains(CACHE_WRAPPER), "{}", both.summary);
 }
 
 #[test]
