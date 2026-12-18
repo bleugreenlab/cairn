@@ -1,8 +1,3 @@
-//! Terminal resource and PTY-session machinery for MCP handlers.
-//!
-//! Long-lived terminal resources are managed separately from synchronous `run`
-//! batches, but share the same process/sandbox primitives where behavior overlaps.
-
 use cairn_common::executor_protocol::{
     CellOwnerRef, ExecutorSelector, ResidencyAcquireRequest, ResidencyFence, ResidencyHolder,
     ResidencyOperation, ResidencyResult, ResidentProcessEvent, ResidentProcessEventKind,
@@ -29,14 +24,9 @@ use cairn_core::internal::orchestrator::Orchestrator;
 
 use cairn_core_base::execution_outputs::{announce_in_terminal, emit_terminal_data};
 
-/// Why a subscribed terminal with no row at all ended. Rendered as the exit
-/// message's reason clause, so it is a lowercase clause with no full stop.
 const UNRECOVERED_TERMINAL_REASON: &str =
     "Cairn did not recover this terminal after its runner or executor was lost";
 
-/// The reason a reconciled exit wake states. A row carries its own reason (or
-/// none, for an ordinary exit whose code says it); a terminal with no row is one
-/// Cairn lost, and the wake must say so rather than report an unknown exit code.
 fn reconciled_terminal_reason(row: Option<&TerminalWakeRow>) -> Option<&str> {
     match row {
         Some(row) => row.exit_reason.as_deref(),
@@ -44,15 +34,8 @@ fn reconciled_terminal_reason(row: Option<&TerminalWakeRow>) -> Option<&str> {
     }
 }
 
-/// How old a terminal's exit may be when Cairn finally settles its wake and still
-/// wake the subscriber. An exit older than this is news nobody can act on: it is
-/// delivered passively, recorded where the recipient reads and consuming the
-/// one-shot, so settling a backlog of long-lost terminals spends no turns.
 const STALE_TERMINAL_EXIT_SECS: i64 = 24 * 60 * 60;
 
-/// The level a reconciled exit wake is delivered at. Staleness is measured from
-/// the row's own exit; a terminal with no row is lost as of the moment the
-/// reconciler finds it, so it is fresh.
 fn reconciled_exit_urgency(
     row: Option<&TerminalWakeRow>,
     now: i64,
@@ -66,10 +49,6 @@ fn reconciled_exit_urgency(
     }
 }
 
-/// The terminal a canonical terminal URI names, as the node-family resource the
-/// terminal stack answers for, with its slug. A thread's terminal parses as a
-/// `Thread` path and names a terminal only once delegated, so a bare parse would
-/// see no terminal there at all.
 fn terminal_resource_from_uri(uri: &str) -> Option<(CairnResource, String)> {
     let resource = cairn_core::execution::terminal_refs::terminal_resource(uri)?;
     let slug = match &resource {
@@ -81,14 +60,6 @@ fn terminal_resource_from_uri(uri: &str) -> Option<(CairnResource, String)> {
     Some((resource, slug))
 }
 
-/// Route the exit wake owed to the terminal at canonical `uri` if it has settled
-/// or disappeared. Returns whether a wake was routed; a live terminal (running,
-/// recovering, closing) owes nothing yet.
-///
-/// Resolution is by canonical resource identity: project terminals belong to a
-/// project row but are subscribed by the creating job. Delivery is exactly once
-/// because the router consumes a one-shot subscription on delivery, so a later
-/// reconcile of the same URI finds nothing to match.
 pub(crate) async fn reconcile_terminal_exit_wake(
     orch: &Orchestrator,
     uri: &str,
@@ -100,7 +71,6 @@ pub(crate) async fn reconcile_terminal_exit_wake(
         Ok(target) => lookup_terminal_for_wake_target(&orch.db.local, &target)
             .await
             .map_err(|error| error.to_string())?,
-        // A deleted job/project is also a definitively absent terminal.
         Err(_) => None,
     };
     if row.as_ref().is_some_and(|row| row.status != "exited") {
@@ -130,10 +100,6 @@ pub(crate) async fn reconcile_terminal_exit_wake(
     Ok(true)
 }
 
-/// The retained record an exit notification names: the one the terminal row
-/// `terminal_id` captures into, or, for a terminal whose row is already gone,
-/// the newest record created under its `terminal_uri`. `None` for a terminal
-/// from before retained capture.
 async fn retained_notice(
     orch: &Orchestrator,
     terminal_id: Option<&str>,
@@ -158,17 +124,6 @@ async fn retained_notice(
     }
 }
 
-/// Re-drive durable terminal-exit subscriptions whose terminal has already
-/// settled or disappeared. Normal PTY finalization routes immediately, but a
-/// runner restart can lose that edge while both the terminal row and subscription
-/// survive independently.
-///
-/// `skip_uri` is a terminal whose row reads `exited` only because recovery is
-/// replacing it this moment: its wake belongs to the replacement process, so
-/// retiring it here would leave the restarted terminal with no subscriber.
-///
-/// One terminal that cannot be reconciled is logged and passed over rather than
-/// aborting the sweep, because terminal creation fails when this call does.
 pub(crate) async fn reconcile_exited_terminal_wakes(
     orch: &Orchestrator,
     skip_uri: Option<&str>,
@@ -215,17 +170,10 @@ pub(crate) async fn reconcile_exited_terminal_wakes(
     Ok(routed)
 }
 
-/// Whether recovery may run a terminal's command again after an involuntary
-/// stop. Chosen at creation, written on the row, and carried to the row a
-/// recovery restart re-mints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RestartPolicy {
-    /// Recovery starts the command again (the #2802 rule).
     #[default]
     Auto,
-    /// Recovery never runs the command again: for a command that drives
-    /// external state a replay would spoil. A process that is still running is
-    /// re-adopted, never stopped; one that is gone settles with its output kept.
     Never,
 }
 
@@ -237,8 +185,6 @@ impl RestartPolicy {
         }
     }
 
-    /// The policy a create payload names, refusing anything else with both
-    /// accepted values.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "auto" => Ok(Self::Auto),
@@ -249,8 +195,6 @@ impl RestartPolicy {
         }
     }
 
-    /// The policy a row states. An unrecognised value reads as the default,
-    /// which is what every row older than the column already is.
     pub(crate) fn from_row(value: Option<&str>) -> Self {
         match value {
             Some("never") => Self::Never,
@@ -259,14 +203,10 @@ impl RestartPolicy {
     }
 }
 
-/// The one predicate every restart entry asks: does recovery run this
-/// terminal's command again when it was lost?
 pub(crate) fn terminal_restarts_on_loss(policy: RestartPolicy) -> bool {
     matches!(policy, RestartPolicy::Auto)
 }
 
-/// Why a `restart: never` terminal ended, as its exit reason, banner, exit wake
-/// and `waitFor` all state it.
 fn not_restarted_by_policy_reason(cause: &str) -> String {
     format!("not restarted by its own policy (restart: never): {cause}")
 }
@@ -283,38 +223,13 @@ fn terminal_storage_reason(evidence: &StorageStopEvidence, exit_verified: bool) 
     )
 }
 
-/// How a terminal's PTY runs the command it was created with.
-///
-/// This is the terminal's *lifetime* decision, and therefore what an exit wake
-/// or a `waitFor … on:"exit"` observes: both fire on the death of the keyed
-/// lifetime process, so which process that is decides what "exit" means for the
-/// terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TerminalCommandMode {
-    /// The command **is** the lifetime process (`shell -c <command>`), so the
-    /// process exits exactly when the command finishes and carries its real
-    /// status. Every agent/resource terminal: its identity is the command it was
-    /// asked to run, and an agent asking when that command finished must not be
-    /// answered about a shell that outlives it.
     LifetimeProcess,
-    /// The command is submitted as a line to a live interactive shell that
-    /// outlives it and returns to a prompt. Operator-facing terminals (and bare
-    /// shells, which have no command at all), where the shell is the thing the
-    /// human owns and "exit" honestly means the terminal closed.
     ShellInput,
 }
 
 impl TerminalCommandMode {
-    /// The mode a terminal row states about itself. `title` is written by — and
-    /// only by — the interactive creation path, so it is the durable record of
-    /// which entry point minted the row.
-    ///
-    /// Creation and recovery both read the mode through here, off the same
-    /// column, and `insert_terminal_resource` commits that column in the row it
-    /// mints *before* any process exists. That ordering is the whole contract: a
-    /// host that dies mid-spawn leaves behind exactly what recovery needs, and a
-    /// restart cannot silently reclassify an operator's terminal as a one-shot
-    /// and replay their command under `shell -c`.
     fn for_persisted_row(title: Option<&str>) -> Self {
         match title {
             Some(_) => Self::ShellInput,
@@ -323,22 +238,12 @@ impl TerminalCommandMode {
     }
 }
 
-/// What a failed terminal start does with the row it may already have inserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreationRollback {
-    /// A fresh create. Its caller hears the error synchronously and no exit wake
-    /// is owed, so the row goes with the attempt.
     DeleteRow,
-    /// A recovery restart. The row is the terminal's durable identity and the
-    /// subscriber of its exit wake is still waiting, so the row stays for the
-    /// caller to settle with the failure as its reason. Deleting it here is what
-    /// left a lost terminal with no row and its wake armed forever.
     KeepRow,
 }
 
-/// Undo every runner- and executor-side artifact created while starting a
-/// terminal. Creation owns the lease until it returns success, so no failure
-/// path may leave retained admission or a half-bound terminal row behind.
 async fn rollback_terminal_creation(
     orch: &Orchestrator,
     session_id: &str,
@@ -352,8 +257,6 @@ async fn rollback_terminal_creation(
 
     let session_id_owned = session_id.to_string();
     if rollback == CreationRollback::DeleteRow {
-        // The capture record goes with the row: nothing ran that anyone was
-        // told to read.
         match orch
             .db
             .local
@@ -414,7 +317,6 @@ async fn rollback_terminal_creation(
             let residency_holder = residency_holder.clone();
             let session_id = session_id_owned.clone();
             Box::pin(async move {
-                // A kept row is this failed start's own, not a sibling.
                 let mut rows = conn
                     .query(
                         "SELECT 1 FROM job_terminals
@@ -429,9 +331,6 @@ async fn rollback_terminal_creation(
         .await
         .unwrap_or(true);
     if terminal_owns_residency_lifetime(&fence.holder) && !has_siblings {
-        // No connected cell means there cannot be a visible sibling process to
-        // preserve. Release is fenced and therefore harmless if the lease already
-        // disappeared or was replaced concurrently.
         let release = orch
             .fleet
             .operate_residency(
@@ -445,11 +344,6 @@ async fn rollback_terminal_creation(
     }
 }
 
-/// What a terminal says in its own transcript when the executor running it goes
-/// away, and what it says when Cairn brings it back. A terminal that vanished
-/// and reappeared with an empty screen and no explanation reads as lost work, so
-/// every involuntary stop and every restart is stated where it happened. The
-/// wording names what an operator sees rather than the machinery underneath.
 fn executor_lost_notice(machine: Option<&str>) -> String {
     let running = match machine {
         Some(machine) => format!("The executor running this terminal ({machine})"),
@@ -477,14 +371,6 @@ fn terminal_restarted_notice(machine: Option<&str>, rehomed_from: Option<&str>) 
 const RESTART_DID_NOT_HOLD_NOTICE: &str = "\r\nThis terminal stopped again right after \
 Cairn started it, so it has been left stopped.\r\n";
 
-/// Whether an exited terminal is one to start again rather than finalize.
-///
-/// Only an involuntary death qualifies: a terminal that ran its command and
-/// exited is finished, and starting it again would be Cairn inventing work
-/// nobody asked for. The single exception among involuntary deaths is a restart
-/// that did not hold — a terminal that died again before its restart settled has
-/// shown it cannot stay up, and starting it a third time would only loop, so it
-/// stays stopped and says so where it stopped.
 fn terminal_should_recover(
     pty_state: &cairn_core_base::services::PtyState,
     executor_lost: bool,
@@ -493,36 +379,18 @@ fn terminal_should_recover(
     executor_lost && !pty_state.terminal_restart_unsettled(terminal_uri)
 }
 
-/// What this delivery of a terminal's exit does with the terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExitDisposition {
-    /// Hand it to recovery and say so. The environment stays held, because the
-    /// restart recovery is about to make starts a terminal inside it.
     Recover,
-    /// Do nothing at all. Another delivery of this same death already answered
-    /// it, or the answer could not be written down — either way this delivery
-    /// must not speak and must not release.
     LeaveAlone,
-    /// Finish it. This is the only disposition that releases the environment.
     Finalize,
 }
 
-/// What a delivery of a terminal's exit does, from whether this terminal is one
-/// recovery answers and what fencing it into recovery found.
-///
-/// Split out from the handler because the cases that matter most are the ones
-/// hardest to reach from a test: a death delivered twice, and a database that
-/// would not take the fence. Both must resolve to doing nothing. Treating
-/// either as "recovery declined" would finalize the terminal and release the
-/// environment a pending restart still needs — and an environment given back to
-/// the pool cannot be reclaimed by a restart that was already in flight.
 fn exit_disposition(
     should_recover: bool,
     fence: Option<DbResult<crate::terminal_host::TerminalRecovery>>,
 ) -> ExitDisposition {
     use crate::terminal_host::TerminalRecovery;
-    // Not a death recovery answers: an ordinary exit, or a restart that did not
-    // hold. Either way this terminal is over.
     let Some(fence) = fence else {
         return ExitDisposition::Finalize;
     };
@@ -533,16 +401,12 @@ fn exit_disposition(
         Ok(TerminalRecovery::Fenced) => ExitDisposition::Recover,
         Ok(TerminalRecovery::AlreadyRecovering) => ExitDisposition::LeaveAlone,
         Ok(TerminalRecovery::NotRecoverable) => ExitDisposition::Finalize,
-        // Fail closed. A terminal left holding its environment can still be
-        // recovered later; one whose environment was released on a transient
-        // error cannot be given it back.
+        // WHY: a transient fence error keeps the environment held; only Finalize releases,
+        // and a released environment cannot go back to a restart already in flight.
         Err(_) => ExitDisposition::LeaveAlone,
     }
 }
 
-/// Record that this terminal was started again, and say so where it happened.
-/// The record is what bounds the next recovery: a terminal that dies again
-/// before this restart settles is left stopped rather than started once more.
 fn note_terminal_restart(
     orch: &Orchestrator,
     terminal_uri: &str,
@@ -562,8 +426,6 @@ fn note_terminal_restart(
     );
 }
 
-/// The `job_terminals` predicate (binding `?1`) that selects an owner's rows,
-/// with the value it binds.
 fn owner_row_scope(owner: &TerminalOwner) -> (&'static str, &str) {
     match owner {
         TerminalOwner::Job { job_id } => ("job_id = ?1", job_id.as_str()),
@@ -573,27 +435,6 @@ fn owner_row_scope(owner: &TerminalOwner) -> (&'static str, &str) {
     }
 }
 
-/// The one writer that settles a terminal Cairn lost: a refused recovery
-/// restart, a recovery window that elapsed, a fence that can never match again,
-/// and a `restart: never` terminal whose process is gone all end here, and the
-/// exit wake its subscriber is owed is delivered.
-///
-/// The reason goes on the row, so a read of the terminal, its exit wake, and a
-/// `waitFor` on its exit all carry it. The run clock stays where the loss
-/// stopped it (`exited_at` keeps an earlier exit, then takes `lost_at` before
-/// now), and the row's residency binding is cleared, since no restart will
-/// start anything into it. Nothing is released here: whatever environment the
-/// terminal was bound to belongs to its owner.
-///
-/// The write is confined to `expected_row`, the row the caller read, so a pass
-/// cannot settle the replacement a concurrent restart minted under the same
-/// slug. That row is settled while recovery still owns it: live, or exited by
-/// the ordinary finalizer (which leaves the binding) and still bound to its
-/// fence. Settling clears the binding, so a settled row is never selected or
-/// rewritten again, and an exited row nobody binds keeps the reason it ended
-/// with. `output_tail` keeps a live transcript's last output on the row.
-///
-/// Returns whether this call settled the row.
 async fn settle_terminal_as_lost(
     orch: &Orchestrator,
     owner: &TerminalOwner,
@@ -657,10 +498,6 @@ async fn settle_terminal_as_lost(
     Ok(settled)
 }
 
-/// Finalize the capture of a terminal Cairn settled as lost. No exit arrived
-/// through its live stream, so the capture is recorded as incomplete; what was
-/// delivered before the loss stays readable. A capture the ordinary finalizer
-/// already ended is left as it is.
 async fn finalize_lost_capture(orch: &Orchestrator, terminal_id: &str, reason: &str) {
     let end = cairn_core_base::execution_outputs::CaptureEnd {
         exit_code: None,
@@ -681,9 +518,6 @@ async fn finalize_lost_capture(orch: &Orchestrator, terminal_id: &str, reason: &
     }
 }
 
-/// Settle the recovering terminal row `terminal_id` as lost, for `reason`.
-/// The lifecycle reconciler knows a row, not an owner, so this resolves the
-/// owner, slug and URI the settlement writer is keyed on.
 pub(crate) async fn settle_recovering_terminal(
     orch: &Orchestrator,
     terminal_id: &str,
@@ -718,22 +552,12 @@ pub(crate) async fn settle_recovering_terminal(
         ),
         (None, None) => return Err("terminal row names neither a job nor a project".into()),
     };
-    // An owner that no longer resolves still has a row that must stop claiming
-    // to recover; it settles with no URI to route a wake to.
     let uri = resource
         .map(|resource| resource.to_uri())
         .unwrap_or_default();
     settle_terminal_as_lost(orch, &owner, &slug, &uri, reason, terminal_id, None).await
 }
 
-/// Restart every terminal an execution environment still owes a shell, which is
-/// what durable recovery asks for after an executor generation is lost.
-///
-/// One terminal that cannot be answered never stops its siblings: each is
-/// restarted, re-adopted or settled on its own, and the first failure is
-/// reported once all have been tried. `window_elapsed` says whether the
-/// owner-recovery window has closed, which is when a terminal whose environment
-/// no executor holds may be given a fresh one.
 pub async fn restart_residency_terminals(
     orch: &Orchestrator,
     fence: ResidencyFence,
@@ -827,7 +651,6 @@ async fn terminal_slugs_for_lease(
     .map_err(|error| error.to_string())
 }
 
-/// The terminal row a recovery restart reads.
 struct RecoveryRow {
     id: String,
     job_id: Option<String>,
@@ -843,9 +666,6 @@ struct RecoveryRow {
     process_generation: Option<u64>,
 }
 
-/// Start a lost terminal again, or, for a `restart: never` terminal, answer
-/// its loss without running its command. Returns the session now running the
-/// terminal when this call started or re-adopted one.
 async fn restart_terminal_process(
     orch: &Orchestrator,
     fence: ResidencyFence,
@@ -907,11 +727,7 @@ async fn restart_terminal_process(
         &row.slug,
     )
     .await?;
-    // The terminal's own URI is what a restart is recorded against: it outlives
-    // the session id a restart replaces, and it is the key its exit wake holds.
     let terminal_uri = resource.to_uri();
-    // The executor the terminal was created with is part of it for as long as
-    // it lives: a restart places with it, and the row it re-mints keeps it.
     let selector = match cairn_core::internal::fleet::residency::resident_selector_from_row(
         row.executor_selector.as_deref(),
     ) {
@@ -940,16 +756,7 @@ async fn restart_terminal_process(
     target.created_by_run_id = row.created_by_run_id.clone();
     target.replaces = Some(terminal_id.clone());
     target.restart_policy = row.restart_policy;
-    // This is the fenced recovery of the row that already owns the slug, not a
-    // competing create. New terminal creation performs the live-slug admission
-    // check before it reaches this path.
-    // Carrying the title forward is what keeps a restart honest: the re-inserted
-    // row must make the same statement about itself as the one it replaces, or
-    // the next recovery reclassifies an operator's terminal as a one-shot.
     let title = row.title.clone();
-    // A shell-input terminal's command was typed into a shell the operator owns,
-    // so a restart hands them a fresh prompt instead of replaying it; a
-    // lifetime-process terminal *is* its command and restarts as that command.
     let command = match TerminalCommandMode::for_persisted_row(title.as_deref()) {
         TerminalCommandMode::ShellInput => String::new(),
         TerminalCommandMode::LifetimeProcess => row.command.clone(),
@@ -966,8 +773,6 @@ async fn restart_terminal_process(
                 "terminal lease fence is stale while its executor may still reclaim it".into(),
             );
         }
-        // Acquiring a fresh environment would run the command again, which a
-        // `restart: never` terminal forbids; nothing is left running to adopt.
         if !terminal_restarts_on_loss(row.restart_policy) {
             let reason = not_restarted_by_policy_reason(
                 "no executor took its environment back up within the owner-recovery window",
@@ -984,15 +789,6 @@ async fn restart_terminal_process(
             .await?;
             return Ok(None);
         }
-        // The row keeps its binding until the replacement's insert removes it
-        // by id (`target.replaces`), so a terminal whose re-materialisation
-        // fails before that is still recovery's on the next pass, and a
-        // sibling on the same fence is still found by it.
-        // The environment is acquired again, by the rule the create used: on a
-        // machine its selector accepts, or not at all. A terminal that cannot
-        // come back where it was created to run ends here with the refusal as
-        // its reason, rather than starting somewhere else or ending without
-        // saying why.
         let (target, landing) = match materialize_terminal_lease(orch, target).await {
             Ok(placed) => placed,
             Err(refusal) => {
@@ -1093,11 +889,6 @@ async fn restart_terminal_process(
     if !terminal_restarts_on_loss(row.restart_policy) {
         return recover_without_restart(orch, &row, &owner, &terminal_uri, observed_here).await;
     }
-    // Reconnecting to (or reclaiming) an existing lease can find a checkout the
-    // bookmark advanced past while the executor was disconnected. Refresh to the
-    // current tip before spawning so the terminal never reports running against
-    // stale source. Project/user terminals (no branch) run in the live checkout and
-    // skip the gate.
     if let Some(tip) = resolve_job_terminal_tip(orch, &target).await? {
         ensure_terminal_checkout_current(orch, &fence, &tip).await?;
     }
@@ -1130,15 +921,10 @@ async fn restart_terminal_process(
     Ok(Some(session_id))
 }
 
-/// What the executor holding a terminal's environment says,
-/// asked under the terminal's own fence, about the terminal's process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SurvivingProcess {
-    /// Still running, at this generation: re-adopt it.
     Alive { generation: u64 },
-    /// Gone: the cell no longer runs it, or the fence can never match again.
     Gone,
-    /// The executor did not answer in a way that says either.
     Unknown,
 }
 
@@ -1162,8 +948,8 @@ fn judge_surviving_process(
             Some(process)
                 if process_generation.is_some_and(|bound| bound != process.generation) =>
             {
-                // A different generation is not permission to start beside a
-                // process still occupying this terminal's key.
+                // WHY: another generation may still hold this key; starting beside it would
+                // run two processes under one terminal, so the answer is Unknown.
                 SurvivingProcess::Unknown
             }
             _ => SurvivingProcess::Gone,
@@ -1178,8 +964,6 @@ fn judge_surviving_process(
     }
 }
 
-/// Settle a `restart: never` terminal after the fenced probe proved it gone.
-/// Keep its last output through the one settlement writer.
 async fn recover_without_restart(
     orch: &Orchestrator,
     row: &RecoveryRow,
@@ -1194,8 +978,6 @@ async fn recover_without_restart(
     };
     let reason = not_restarted_by_policy_reason(cause);
     if observed_here && row.status == "running" {
-        // A live transcript: the ordinary finalizer keeps its tail and
-        // says in it where and why the terminal stopped.
         settle_lost_terminal(orch, &row.session_id, None, &reason).await?;
     } else {
         settle_terminal_as_lost(orch, owner, &row.slug, terminal_uri, &reason, &row.id, None)
@@ -1204,22 +986,12 @@ async fn recover_without_restart(
     Ok(None)
 }
 
-/// Re-adoption restores everything the runner holds for the process except its
-/// callback relay. Every resident is relayed, colocated ones included, and
-/// relay contexts are not persisted, so a re-adopted process keeps running but
-/// its Cairn calls are refused until it is started again (cairn/5689 persists
-/// them).
 const READOPTED_NOTICE: &str =
     "\r\nCairn lost sight of this terminal and found its process still running, \
 so it took it back up as it was. It was not started again. Cairn commands \
 run inside it are refused until it is started again, because its callback relay did not \
 survive the runner restart (cairn/5689).\r\n";
 
-/// Take back a terminal whose process its executor kept
-/// running while this runner could not observe it: the row returns to
-/// `running` under the same session, and the runner-side session, heartbeat
-/// and event handler a spawn would install are installed for the process that
-/// is already there. Nothing is started and nothing is stopped.
 async fn readopt_terminal_process(
     orch: &Orchestrator,
     resource: CairnResource,
@@ -1243,8 +1015,6 @@ async fn readopt_terminal_process(
     if readopted == 0 {
         return Ok(None);
     }
-    // The same terminal continues, so its capture does too, with the gap the
-    // runner's absence may have left stated on the record.
     let output_id = match cairn_core_base::execution_outputs::load_for_terminal(
         &orch.db.local,
         &row.id,
@@ -1337,18 +1107,6 @@ async fn readopt_terminal_process(
     Ok(Some(session_id))
 }
 
-/// A recovery restart's spawn either started the terminal again or ended it.
-///
-/// A failed spawn is not retried. Its environment is reachable, so what failed
-/// was the start itself, and starting it again every reconcile tick would only
-/// loop; it is settled instead, which is what delivers the exit wake its
-/// subscriber is still waiting on. Failures before the spawn that recovery may
-/// still outlast (a stale fence, a reclaim, a checkout refresh) never reach here
-/// and leave the row `recovering` for the next tick.
-///
-/// The spawn may have failed before or after its insert replaced
-/// `replaced_row`, so the row to settle is `replaced_row` while it still holds
-/// the slug, and otherwise the replacement the failed spawn left behind.
 async fn restart_spawn_or_settle(
     orch: &Orchestrator,
     owner: &TerminalOwner,
@@ -1383,14 +1141,6 @@ async fn restart_spawn_or_settle(
     Err(error)
 }
 
-/// The replacement row a failed recovery restart of `replaced_row` left holding
-/// `slug`, if it left one.
-///
-/// The unique `(scope, slug)` index leaves one row to look at. It is the failed
-/// restart's own when it is not the row the restart replaced and its session is
-/// not live: the spawn's rollback removed that session, while any other restart
-/// registers its session before inserting its row, so a replacement still
-/// starting or running is never taken for it.
 async fn failed_replacement_row(
     orch: &Orchestrator,
     owner: &TerminalOwner,
@@ -1430,6 +1180,8 @@ async fn failed_replacement_row(
     let Some((id, session_id)) = holder else {
         return Ok(None);
     };
+    // WHY: another restart registers its session before inserting its row, so a live
+    // session here is a replacement still starting, not this failure's leftover.
     let live = orch
         .pty_state
         .sessions
@@ -1457,7 +1209,6 @@ pub(crate) async fn release_terminal_by_session(
     Ok(())
 }
 
-// Job teardown owns the shared home used by terminals, batches, and REPLs.
 fn terminal_owns_residency_lifetime(holder: &ResidencyHolder) -> bool {
     matches!(holder, ResidencyHolder::ProjectTerminals { .. })
 }
@@ -1497,8 +1248,6 @@ async fn release_terminal_process(
             })
             .ok_or_else(|| format!("Failed to stop terminal before release: {other:?}"))?,
     };
-    // The stop may certify death before its exit record is persisted.
-    // Keep the close pending until that record permits releasing the home.
     if cell
         .occupancy
         .live_processes()
@@ -1506,7 +1255,6 @@ async fn release_terminal_process(
     {
         return Err("Terminal exit is still being recorded; close will be retried".into());
     }
-    // Only terminal-owned homes return to the pool when their last process stops.
     let release_group = terminal_owns_residency_lifetime(&binding.fence.holder)
         && cell.residency.is_some()
         && cell.occupancy.live_processes().next().is_none();
@@ -1608,10 +1356,6 @@ fn terminal_binding_from_cells(
         {
             return None;
         }
-        // A resident process says which terminal it is, so a slug resolves
-        // against the terminals in this cell rather than against every process
-        // in it. The unique-match fallback below is for a row recorded before
-        // its slug was known, and it now only ever considers terminals.
         let terminals = || {
             cell.occupancy
                 .processes
@@ -1651,23 +1395,15 @@ fn terminal_binding_from_cells(
     })
 }
 
-/// Why a terminal session has no executor process to act on. Each variant's
-/// text tells the caller what to do next; none of them is a storage failure.
 #[derive(Debug)]
 pub(crate) enum TerminalBindingError {
-    /// The terminal has ended: its row has exited, is being removed, or is gone.
-    /// The agent's move is to create it again, not to reason about what it lost.
     Ended {
         session_id: String,
         exited_at: Option<i64>,
     },
-    /// The terminal still owes a process, but no advertised environment holds
-    /// it right now (its executor is away, or recovery has not reclaimed it).
     Unreachable {
         session_id: String,
     },
-    /// The terminal is being removed. Its slug stays taken until the removal
-    /// completes, so creating it again would be refused until then.
     Closing {
         session_id: String,
     },
@@ -1709,14 +1445,9 @@ impl From<TerminalBindingError> for String {
     }
 }
 
-/// What a binding lookup is for, which decides the durable states that still
-/// count as owning a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindingPurpose {
-    /// Acting on the process (input, resize, stop): only a `running` terminal.
     Operate,
-    /// Releasing it: a `closing` row keeps its process and fence until the
-    /// release succeeds, and the release is exactly what it is waiting for.
     Release,
 }
 
@@ -1779,7 +1510,6 @@ async fn persisted_terminal_binding_by_session(
         }
         _ => return Err(ended(exited_at)),
     }
-    // A terminal whose binding is gone reads as an ordinary ended session.
     let (Some(residency_holder), Some(incarnation_id), Some(cell_epoch)) =
         (residency_holder, incarnation_id, cell_epoch)
     else {
@@ -1825,8 +1555,6 @@ async fn terminal_binding_by_session(
     persisted_terminal_binding_by_session(orch, session_id, purpose).await
 }
 
-/// Record the typed resolution before asking the executor to stop. Keep the
-/// row running until the exit event or liveness reconciliation finalizes it.
 pub async fn stop_terminal_for_resolution(
     orch: &Orchestrator,
     session_id: &str,
@@ -1850,8 +1578,6 @@ pub async fn stop_terminal_for_resolution(
     stop_terminal_by_session(orch, session_id).await
 }
 
-/// Stop a terminal's process. Stopping one that has already ended is not an
-/// error: the caller wanted it not running, and it is not.
 pub async fn stop_terminal_by_session(
     orch: &Orchestrator,
     session_id: &str,
@@ -1881,23 +1607,6 @@ pub async fn stop_terminal_by_session(
     }
 }
 
-/// The terminal resource that a slug names beneath a job, for the UI's create
-/// path and for restart recovery.
-///
-/// Resolution is job → canonical home URI → the `terminal/<slug>` beneath it,
-/// which is literally the address an agent writes as `cairn:~/terminal/<slug>`.
-/// Both owners come out of [`cairn_core_base::jobs::queries::home_uri_for_job`] — an issue
-/// node, a sub-agent task, and a thread session alike — so the UI path and the
-/// agent path converge on one resource for one terminal instead of two ways of
-/// naming it.
-///
-/// The issue-shaped query this replaced was one more copy of the job-coordinate
-/// lookup that `home_uri_for_job` exists to be, and it inner-joined `issues` and
-/// `executions`. A thread session job
-/// is NULL on both, so it was dropped by the join and reported as "Job not
-/// found": the + menu's Terminal (and any restart of an agent-made thread
-/// terminal) died there, while the agent's own create — which never ran this
-/// query — worked (CAIRN-3841).
 pub(crate) async fn terminal_resource_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -1910,16 +1619,9 @@ pub(crate) async fn terminal_resource_for_job(
     let uri = format!("{home}/terminal/{slug}");
     let resource = cairn_uri::parse_uri(&uri)
         .ok_or_else(|| format!("Job {job_id} has no addressable terminal at {uri}"))?;
-    // A thread's home URI parses as a `Thread` with a `terminal/<slug>` path;
-    // delegation turns it into the node-family resource the rest of the terminal
-    // stack answers for. Every other owner is already node-family and passes
-    // through untouched.
     cairn_uri::delegate_thread_descendant(resource)
 }
 
-/// A terminal row's owner and canonical resource, from the row's own job,
-/// project, and slug columns. A job row is owned by its job; a row with no job
-/// is its project's.
 async fn terminal_owner_and_resource(
     db: &LocalDb,
     job_id: Option<&str>,
@@ -1992,11 +1694,8 @@ pub(crate) async fn create_interactive_terminal_from_resource(
     let (target, _) = materialize_terminal_lease(orch, target).await?;
     let lease_ms = lease_started_at.elapsed().as_millis();
     let spawn_started_at = std::time::Instant::now();
-    // The title rides into the row's own insert rather than a follow-up update:
-    // it is this terminal's durable statement that an operator owns its shell,
-    // and recovery reads the command mode back off it. Set afterwards, a host
-    // that died mid-spawn would leave a titleless row that recovery re-spawns as
-    // a one-shot, replaying the operator's command under `shell -c`.
+    // WHY: the row's insert must carry the title: a host dying mid-spawn would leave
+    // a titleless row that recovery re-runs as a one-shot.
     let session_id = spawn_terminal_session(
         orch,
         resource,
@@ -2022,11 +1721,6 @@ pub(crate) async fn create_interactive_terminal_from_resource(
     Ok(session_id)
 }
 
-/// Acquire the environment a terminal runs in, on a machine that satisfies the
-/// target's selector when it has one (see
-/// `fleet::residency::place_for_resident_process` for the rule), and say where
-/// it came up. Create and recovery both come through here, so a terminal that
-/// comes back is placed exactly as it was first placed.
 async fn materialize_terminal_lease(
     orch: &Orchestrator,
     mut target: TerminalResourceTarget,
@@ -2052,14 +1746,9 @@ async fn materialize_terminal_lease(
     )
     .await?;
     request.executor = selector.cloned();
-    // The freshly resolved bookmark tip lives in the request before the fleet's
-    // idempotent route resolution can overwrite initial_base_commit with an
-    // existing residency's pinned commit. Capture it now so the gate below
-    // refreshes to the true current head, not the pinned identity commit.
+    // WHY: acquiring a reused lease overwrites initial_base_commit with its pinned
+    // commit, so the live tip is captured first for the refresh gate.
     let resolved_tip = request.initial_base_commit.clone();
-    // Job terminals run in a managed cell (a resolved job branch); project/user
-    // terminals run in the externally owned live checkout (ExistingCheckout), which
-    // is at HEAD by definition and needs no residency gate.
     let job_terminal = target.branch.is_some();
     let result = orch
         .fleet
@@ -2072,8 +1761,6 @@ async fn materialize_terminal_lease(
         .await;
     let ResidencyResult::State { cell } = result else {
         log::warn!("terminal lease acquisition refused: {result:?}");
-        // A placement refusal names the machines and what each answered, which
-        // is what a create that named a machine needs to act on.
         return Err(
             match cairn_core::internal::fleet::residency::acquisition_refusal_text(&result) {
                 Some(reason) => {
@@ -2097,10 +1784,8 @@ async fn materialize_terminal_lease(
             cell_epoch: cell.cell_epoch,
         }
     };
-    // Acquisition rejoins an environment wherever it already is, so the
-    // selector is judged once more against the machine it actually came up on.
-    // Nothing is released on a mismatch: the environment is the job's, and
-    // whatever re-created it there may be using it.
+    // WHY: acquisition can rejoin an environment on another machine; a mismatch
+    // releases nothing, because the job's environment may be in use.
     let machine = cairn_core::internal::fleet::residency::verify_resident_landing(
         orch,
         &fence.holder,
@@ -2109,11 +1794,6 @@ async fn materialize_terminal_lease(
     )?;
     let cwd = cell.path;
     if job_terminal {
-        // Force the managed checkout to the current bookmark tip before the shell
-        // spawns. The executor judges currency against the actual checkout HEAD and
-        // is the residency authority, so send unconditionally and let it self-heal a
-        // lease whose recorded base lies. Fail closed without spawning a stale
-        // terminal, but preserve the shared home for the rest of the job.
         ensure_terminal_checkout_current(orch, &fence, &resolved_tip).await?;
     }
     target.cwd = cwd;
@@ -2127,13 +1807,6 @@ async fn materialize_terminal_lease(
     ))
 }
 
-/// Force a job terminal's managed checkout to `tip` before its shell spawns. The
-/// fleet pins a reused lease route to its originally declared commit for lease
-/// identity, and the executor never re-materializes an idle cell beyond the acquire
-/// binding, so without this gate a reconnected or reacquired terminal can run
-/// against stale source. The executor is the residency authority (it judges the
-/// request against the actual checkout HEAD); any failure propagates so terminal
-/// creation aborts before the shell spawns and before a running row is inserted.
 async fn ensure_terminal_checkout_current(
     orch: &Orchestrator,
     fence: &ResidencyFence,
@@ -2159,9 +1832,6 @@ async fn ensure_terminal_checkout_current(
     }
 }
 
-/// Resolve the current committed tip of a job terminal's managed branch. Returns
-/// `None` for project/user terminals (no branch), which run in the live checkout
-/// and skip the residency gate.
 async fn resolve_job_terminal_tip(
     orch: &Orchestrator,
     target: &TerminalResourceTarget,
@@ -2174,9 +1844,6 @@ async fn resolve_job_terminal_tip(
         .map(Some)
 }
 
-/// Resolve the current committed tip of a terminal's managed branch. One
-/// resolution serves the spawn gate and the delivery gate, so the two cannot come
-/// to disagree about what "current" means.
 async fn resolve_terminal_branch_tip(
     orch: &Orchestrator,
     repo_path: &str,
@@ -2199,22 +1866,11 @@ async fn resolve_terminal_branch_tip(
     Ok(tip)
 }
 
-/// What a live terminal session needs to be aligned: which terminal it is, and
-/// which managed branch (if any) its checkout must follow.
 struct TerminalDeliveryTarget {
     slug: String,
-    /// `(branch, repo_path)`, absent for a project or user terminal. Such a
-    /// terminal runs in the operator's own live checkout, which is not a
-    /// Cairn-managed residence and has no logical head to align to — its row
-    /// carries no job, so the absence IS the answer rather than a lookup failure.
     managed_branch: Option<(String, String)>,
 }
 
-/// Resolve a live session's alignment coordinates from its session id alone.
-///
-/// Every delivery surface has a session id; only the MCP path also has a resolved
-/// resource target. Keying the lookup on the session id is what lets both surfaces
-/// share one alignment gate.
 async fn terminal_delivery_target(
     db: &LocalDb,
     session_id: &str,
@@ -2253,38 +1909,10 @@ async fn terminal_delivery_target(
     .await
 }
 
-/// Which residency a terminal joins.
-///
-/// A terminal on a job's managed branch is not a separate execution surface: it
-/// is another process in that job's one execution environment, sharing the cell
-/// with the job's run batches and REPLs. A branchless owner — a project terminal,
-/// which has no job at all, or a thread session, which has a job but no branch —
-/// holds a residency over the project's live checkout instead, shared with that
-/// owner's REPLs the same way.
 async fn terminal_residency_acquisition(
     orch: &Orchestrator,
     target: &TerminalResourceTarget,
 ) -> Result<ResidencyAcquireRequest, String> {
-    // A terminal on a job's managed branch is not a separate execution surface:
-    // it is another process in that job's one execution home, sharing the cell
-    // with the job's run batches and REPLs. It therefore presents the same
-    // declaration they do, built from the job row so every caller converges.
-    //
-    // A THREAD session takes the branchless path below instead,
-    // and that is deliberate rather than incidental: a thread is commit-fenced by
-    // construction and owns no branch, so there is no managed checkout to
-    // materialize. Its terminal therefore runs in the project's live checkout
-    // under a `ProjectTerminals` holder, like a project terminal — with two
-    // consequences worth knowing. What such a shell writes is not fenced to a
-    // worktree, and slug uniqueness is keyed per job
-    // (`ensure_terminal_slug_available`), so two threads can each hold a running
-    // `terminal/dev` in that one shared directory where two project terminals
-    // could not.
-    //
-    // Opening a terminal has no wait bound of its own beyond the machine-wide
-    // default: a cold cell legitimately takes minutes to provision, and a caller
-    // that gives up before then is reported by the liveness frame rather than
-    // inferred from a thirty-second clock.
     let fleet_config = cairn_core::config::settings::load_fleet(&orch.config_dir);
     let wait_horizon_unix_ms =
         cairn_core::internal::fleet::default_wait_horizon_unix_ms(&fleet_config);
@@ -2313,7 +1941,6 @@ async fn terminal_residency_acquisition(
     .await
 }
 
-/// PTY exit event payload (mirrors Tauri-side PtyExitPayload)
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PtyExitPayload {
@@ -2321,7 +1948,6 @@ pub struct PtyExitPayload {
     pub exit_code: Option<i32>,
 }
 
-/// Event payload when agent spawns a background terminal.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentTerminalCreatedPayload {
@@ -2331,14 +1957,6 @@ pub struct AgentTerminalCreatedPayload {
     pub description: Option<String>,
 }
 
-/// The issue coordinate a terminal's owner ref carries, or `None` for an owner
-/// that has no issue.
-///
-/// A thread session owns terminals exactly as an execution node does, but it
-/// hangs off no issue and no execution — its coordinate is the reserved
-/// `(0, 0, thread-name)` sentinel. `CellOwnerRef` makes both fields optional, so
-/// the honest answer is to omit them rather than let a `0` placeholder travel
-/// out to the executor and the UI as if it named issue zero.
 fn owner_issue_coordinate(number: i32, exec_seq: i32, node_id: &str) -> (Option<i32>, Option<i32>) {
     match cairn_uri::NodeAddress::new(number, exec_seq, node_id) {
         cairn_uri::NodeAddress::Thread { .. } => (None, None),
@@ -2357,19 +1975,9 @@ struct TerminalResourceTarget {
     repo_path: String,
     owner_ref: Option<CellOwnerRef>,
     lease: Option<ResidencyFence>,
-    /// The `executor` the terminal was created with. Written on its row and
-    /// read back by recovery, so it holds for the terminal's whole life.
     selector: Option<ExecutorSelector>,
-    /// The run that created the terminal, written on its row and read back by
-    /// recovery. A project terminal speaks for no run, so this is what says who
-    /// is answerable for it.
     created_by_run_id: Option<String>,
-    /// The row a recovery restart supersedes, which may still read `running`
-    /// because its process died with the runner. A create replaces only exited
-    /// rows of its slug and leaves this `None`.
     replaces: Option<String>,
-    /// Whether recovery may run the command again, written on the row and
-    /// carried by a restart to the row it re-mints.
     restart_policy: RestartPolicy,
 }
 
@@ -2564,9 +2172,6 @@ async fn ensure_terminal_slug_available(
         let project_id = project_id.clone();
         let slug = slug.clone();
         Box::pin(async move {
-            // Only a *running* terminal blocks the slug. Exited rows linger (for
-            // post-exit reads and already-exited wake subscribes) and are
-            // reclaimed on insert, so they must not block re-creating the slug.
             let exists = match job_id.as_deref() {
                 Some(job_id) => terminal_slug_live_for_job(conn, job_id, &slug).await?,
                 None => terminal_slug_live_for_project(conn, &project_id, &slug).await?,
@@ -2582,7 +2187,6 @@ async fn ensure_terminal_slug_available(
     .await
 }
 
-/// What a terminal created under `resource` captures into.
 fn new_capture(
     resource: &CairnResource,
     target: &TerminalResourceTarget,
@@ -2597,8 +2201,6 @@ fn new_capture(
     }
 }
 
-/// Insert the terminal's row and attach its capture record in one write,
-/// returning the record's id.
 async fn insert_terminal_resource(
     db: &LocalDb,
     target: &TerminalResourceTarget,
@@ -2646,12 +2248,8 @@ async fn insert_terminal_resource(
         Box::pin(async move {
             let now = chrono::Utc::now().timestamp() as i32;
             let id = Uuid::new_v4().to_string();
-            // Free the slug in the unique (scope, slug) index: reclaim its
-            // lingering exited rows and the row a restart supersedes, never
-            // another live row. Creation's availability read runs before this
-            // transaction, so two creates can both pass it; the recheck here
-            // refuses the later one instead of deleting the earlier one's live
-            // terminal, and the index makes a concurrent pair collide into it.
+            // WHY: the availability read in ensure_terminal_slug_available runs before
+            // this transaction; this recheck refuses the later of two racing creates.
             let (scope, scope_id) = match job_id.as_deref() {
                 Some(job_id) => ("job_id = ?1", job_id),
                 None => ("project_id = ?1 AND job_id IS NULL", project_id.as_str()),
@@ -2729,14 +2327,12 @@ async fn insert_terminal_resource(
     .await
 }
 
-/// A running terminal that speaks for no run: its URI, and the run that created it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunLessTerminal {
     pub uri: String,
     pub created_by_run_id: Option<String>,
 }
 
-/// The running, run-less terminal whose process is `session_id`, if there is one.
 pub async fn run_less_terminal_for_session(
     db: &LocalDb,
     session_id: &str,
@@ -2784,9 +2380,6 @@ pub async fn run_less_terminal_for_session(
     }))
 }
 
-/// Whether a live terminal with this slug exists in the job scope. Only a
-/// definitively exited row is reclaimable; recovering and closing rows still own
-/// their process or teardown fence.
 async fn terminal_slug_live_for_job(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -2847,9 +2440,6 @@ pub async fn subscribe_terminal_exit_wake_once(
     session_id: Option<&str>,
     created_by: &str,
 ) -> Result<TerminalWakeSubscriptionOutcome, String> {
-    // Store the canonical terminal URI as the source ref, not the bare slug:
-    // slugs are unique only per job, so a slug ref would cross-match other jobs'
-    // same-slug terminals. The route side keys on the same canonical URI.
     let fact_kinds =
         vec![cairn_core::internal::orchestrator::wakes::FACT_KIND_TERMINAL_EXIT.to_string()];
     cairn_core::internal::orchestrator::wakes::subscribe_one_shot(
@@ -2862,18 +2452,8 @@ pub async fn subscribe_terminal_exit_wake_once(
     )
     .await?;
 
-    // Re-read status AFTER persisting the subscription to close the spawn/persist
-    // race: a process that exits before this persist routes its exit wake with no
-    // subscriber (dropped), and the pre-persist `row` still reads `running`. Since
-    // finalize commits `status='exited'` before routing the exit wake, a fresh
-    // read here observes that exit and re-routes it, so the agent is never
-    // stranded when the process dies before the subscription exists.
-    //
-    // Propagate a read failure rather than swallowing it: when the exit already
-    // fired and was dropped before the subscription persisted, this read is the
-    // only recovery path, so treating an error as "still running" would report
-    // an active wake that no future exit event will ever satisfy. Surfacing the
-    // error lets the caller tell the agent to subscribe manually instead.
+    // WHY: propagate the re-read's error; treating it as still running would leave
+    // a wait that never resolves.
     let fresh = match session_id {
         Some(session_id) => lookup_terminal_for_wake_by_session_id(&orch.db.local, session_id)
             .await
@@ -2917,9 +2497,6 @@ pub async fn subscribe_terminal_output_wake_once(
     session_id: Option<&str>,
     created_by: &str,
 ) -> Result<TerminalWakeSubscriptionOutcome, String> {
-    // Persist first: the subscription is a durable, terminal-scoped property,
-    // not bound to whichever PTY session is live right now. A (re)starting
-    // session hydrates it, so it survives the worktree-fence approval respawn.
     let sub = cairn_core::internal::orchestrator::wakes::subscribe_terminal_output_one_shot(
         &orch.db.local,
         job_id,
@@ -2929,18 +2506,6 @@ pub async fn subscribe_terminal_output_wake_once(
     )
     .await?;
 
-    // Re-read the terminal's status AFTER persisting the subscription to close a
-    // spawn/persist race: a process that exits between the PTY start and this
-    // persist routes its exit wake before any subscriber exists (dropped), and
-    // the pre-persist `row` snapshot still reads `running`. Because finalize
-    // commits `status='exited'` before routing the exit wake, a fresh read here
-    // is guaranteed to observe that exit, so we re-route it and the agent waiting
-    // on a phrase is never stranded when the build dies before the phrase prints.
-    //
-    // Propagate a read failure rather than swallowing it: this read is the sole
-    // recovery path when the exit fired and was dropped before the subscription
-    // persisted, so treating an error as "still running" would falsely report an
-    // active output wake that no future exit event will satisfy.
     let fresh = match session_id {
         Some(session_id) => lookup_terminal_for_wake_by_session_id(&orch.db.local, session_id)
             .await
@@ -3001,9 +2566,8 @@ where
     T: Send,
     F: std::future::Future<Output = DbResult<T>> + Send,
 {
-    // Lifetime events are delivered from the runner's Tokio transport, where a
-    // nested runtime would panic, so the finalizer crosses a real thread
-    // boundary while keeping its synchronous exactly-once contract.
+    // WHY: lifetime events arrive on the runner's Tokio transport, where a nested
+    // runtime panics, so the database work runs on a separate thread.
     cairn_core_base::storage::run_db_blocking(move || async move { Ok(fut.await) }).unwrap_or_else(
         |error| {
             Err(cairn_core_base::storage::DbError::internal(format!(
@@ -3013,26 +2577,12 @@ where
     )
 }
 
-/// Context loaded while marking a terminal exited: the row's `created_at` (for
-/// runtime) and, for a nonzero exit on a job-owned terminal, the injection
-/// target (the owning job's current session + the exit code).
 struct TerminalExitContext {
     exit_reason: Option<String>,
     created_at: Option<i64>,
     injection: Option<(String, i32)>,
 }
 
-/// Mark a terminal row exited and retain its output tail (always), and load the
-/// context the exit path needs. Supersedes the old delete-on-exit: the row now
-/// lingers as `status='exited'` so post-exit reads and already-exited wake
-/// subscribes can still see it. Mark-exited is decoupled from the nonzero-only
-/// injection-target lookup so the two concerns are independent.
-///
-/// The UPDATE is gated on `status='running'`: it is the single idempotency guard
-/// for finalize. Returns `Ok(None)` when no running row matched (already exited
-/// or gone), so every caller — the reader EOF, the promoted watcher, and the
-/// external kill entry point — converges here without ever finalizing twice with
-/// different codes.
 async fn mark_terminal_exited_and_load_context(
     db: Arc<LocalDb>,
     terminal_session_id: String,
@@ -3078,7 +2628,6 @@ async fn mark_terminal_exited_and_load_context(
             let exit_reason = row.as_ref().map(|row| row.opt_text(1)).transpose()?.flatten();
             drop(rows);
 
-            // Nonzero-exit injection target: the owning job's current session.
             let injection = match (job_id, exit_code.filter(|code| *code != 0)) {
                 (Some(job_id), Some(code)) => {
                     let mut rows = conn
@@ -3107,8 +2656,6 @@ async fn mark_terminal_exited_and_load_context(
     .await
 }
 
-/// Capture the last ~2000 chars of a terminal's buffer for the retained
-/// `output_tail` and the wake message.
 fn capture_output_tail(buffer: &Arc<Mutex<OutputRing>>) -> Option<String> {
     let bytes: Vec<u8> = buffer
         .lock()
@@ -3128,21 +2675,12 @@ fn capture_output_tail(buffer: &Arc<Mutex<OutputRing>>) -> Option<String> {
     }
 }
 
-/// Outcome of registering an output-phrase watcher on a live terminal session.
 pub(crate) enum OutputWatchRegistration {
-    /// The phrase is already present in the terminal's current buffer; the
-    /// caller should fire the wake immediately rather than register a watcher.
     AlreadyPresent { excerpt: Option<String> },
-    /// A live watcher was registered; it fires when the phrase next appears.
     Registered,
-    /// No live agent PTY session backs this terminal, so its output cannot be
-    /// watched (e.g. a promoted-run or already-finalized session).
     NotLive,
 }
 
-/// Register a phrase watcher on a live terminal session, after first scanning
-/// the session's current output buffer so an already-printed phrase fires
-/// immediately instead of waiting for new output.
 pub(crate) fn register_terminal_output_watcher(
     orch: &Orchestrator,
     session_id: &str,
@@ -3182,12 +2720,8 @@ pub(crate) fn register_terminal_output_watcher(
             };
         }
     }
-    // Bind to a local so the lock-guard temporary drops here, before the
-    // function's `watchers`/`buffer` locals (a tail-position match would keep
-    // the guard's borrow alive past their drop — E0597).
     let outcome = match watchers.lock() {
         Ok(mut guard) => {
-            // Keep the partial match when hydration or a repeated subscribe already attached it.
             if guard.iter().any(|w| w.subscription_id == subscription_id) {
                 return OutputWatchRegistration::Registered;
             }
@@ -3205,7 +2739,6 @@ pub(crate) fn register_terminal_output_watcher(
     outcome
 }
 
-/// The durable row a terminal resource names within its own scope.
 struct TerminalTargetRow {
     id: String,
     session_id: String,
@@ -3263,19 +2796,6 @@ async fn lookup_terminal_row_for_target(
     .await
 }
 
-/// Remove an exited terminal's row, freeing its slug.
-///
-/// An exited terminal holds nothing live: when its process ended, the lifetime
-/// handler dropped the session and released the environment if nothing else ran
-/// in it, and the fence columns the row keeps are cleared by the owner-recovery
-/// sweep. Removal is therefore only the row. The slug-keyed transcript log in the
-/// owner's scratch stays, because a re-created terminal of the same slug appends
-/// to it. A waiter still subscribed to this terminal's exit is settled first,
-/// while the row still records how the terminal ended: after the delete, the
-/// only answer left for it would be that the terminal was lost.
-///
-/// The delete is conditional on `exited` so it cannot remove a row that a
-/// concurrent create has already replaced. Returns whether a row was removed.
 pub(crate) async fn remove_exited_terminal(
     orch: &Orchestrator,
     terminal_id: &str,
@@ -3324,25 +2844,12 @@ pub(crate) async fn remove_exited_terminal(
     Ok(removed)
 }
 
-/// Remove a dead terminal session from the live PTY map without killing (the
-/// child has already exited). Idempotent: removing an absent session no-ops.
 fn remove_pty_session(pty_state: &cairn_core_base::services::PtyState, session_id: &str) {
     if let Ok(mut sessions) = pty_state.sessions.lock() {
         sessions.remove(session_id);
     }
 }
 
-/// The single terminal end-of-life sink. Attempts the conditional mark-exited
-/// first; on a real `running`→`exited` transition it emits `pty-exit` +
-/// `db-change`, routes the rich `terminal_exit` wake, runs nonzero-exit
-/// injection, and finally drops the dead session from the live map. When no row
-/// transitioned (already exited, or gone) it is a pure no-op beyond dropping the
-/// session — no second `pty-exit`, wake, or injection. This makes finalize
-/// idempotent across every caller (reader EOF, promoted watcher, external kill,
-/// fence-deny, reader-error, proven process loss) at the DB boundary.
-///
-/// `exit_reason` is recorded only when the exit code cannot explain the end on
-/// its own. Returns whether this call performed the transition.
 #[allow(clippy::too_many_arguments)]
 fn finalize_terminal_session(
     orch: &Orchestrator,
@@ -3357,11 +2864,6 @@ fn finalize_terminal_session(
 ) -> bool {
     let output_tail = capture_output_tail(buffer);
 
-    // Persist the capture before recording the exit. The handler that calls
-    // this tees each delivered chunk before it handles the process's next
-    // event, so every chunk delivered ahead of the exit is already on disk;
-    // what the record states about the capture must be settled before anyone
-    // is told to read it.
     let record = match block_on_background_db(finalize_session_capture(
         orch.db.local.clone(),
         cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
@@ -3391,11 +2893,6 @@ fn finalize_terminal_session(
             None
         }
     };
-    // Neither the row nor the capture transitioned: another path already
-    // finalized. Stay idempotent — drop the dead session and return without a
-    // second pty-exit/wake/injection. A capture that transitioned while its row
-    // was already gone (released by teardown before the exit arrived) is still
-    // an exit its subscriber is owed.
     if context.is_none() && record.is_none() {
         remove_pty_session(&orch.pty_state, session_id);
         return false;
@@ -3452,8 +2949,6 @@ fn finalize_terminal_session(
         );
     }
 
-    // The process is dead and finalize has captured everything it needs from the
-    // session (buffer/exit were passed in). Drop it from the live map.
     remove_pty_session(&orch.pty_state, session_id);
     true
 }
@@ -3464,8 +2959,6 @@ struct LiveCapture {
     summary: cairn_core_base::execution_outputs::CaptureSummary,
 }
 
-/// Use the ownership recorded when the writer opened, even after the
-/// terminal row has been removed or a successor has taken over the capture.
 fn live_capture(orch: &Orchestrator, session_id: &str) -> Option<LiveCapture> {
     let session = orch
         .pty_state
@@ -3485,11 +2978,6 @@ fn live_capture(orch: &Orchestrator, session_id: &str) -> Option<LiveCapture> {
     })
 }
 
-/// Finalize the record `session_id` captures into: from its live capture when
-/// attached, otherwise found through its row and marked incomplete.
-/// Retry metadata finalization after the terminal's exit was recorded but its
-/// capture write failed. Reuse the capture finalizer; no exit code or complete
-/// output claim is inferred from a stop acknowledgement.
 pub async fn finalize_exited_terminal_capture(
     orch: &Orchestrator,
     session_id: &str,
@@ -3600,19 +3088,6 @@ async fn finalize_session_capture(
     .await
 }
 
-/// Settle a running terminal whose process Cairn has proven gone although its
-/// exit never arrived, recording `reason` as why it ended.
-///
-/// This is the ordinary end of a terminal reached by another route, so it runs
-/// through the one finalizer: the row becomes `exited`, `pty-exit` and the
-/// `terminal_exit` wake fire, and a `waitFor` on the exit resolves — each
-/// carrying the reason. The reason is also written into the transcript, so a
-/// later read of the terminal shows where it stopped and why. Nothing is
-/// released: the process is already gone, and the environment it ran in belongs
-/// to its owner, not to this terminal.
-///
-/// Returns whether this call settled the terminal; `false` means another path
-/// already ended it.
 pub(crate) async fn settle_lost_terminal(
     orch: &Orchestrator,
     session_id: &str,
@@ -3648,8 +3123,6 @@ pub(crate) async fn settle_lost_terminal(
         }
         (None, None) => Err("terminal row names neither a job nor a project".into()),
     };
-    // An owner that no longer resolves still has a running row that must stop
-    // claiming to run; it settles with nothing to route the wake to.
     let (process_ref, detail_uri) = match resource {
         Ok(resource) => (resource_slug(&resource), resource.to_uri()),
         Err(error) => {
@@ -3731,8 +3204,6 @@ pub enum TerminalWakeSubscriptionOutcome {
     OutputPersisted,
 }
 
-/// Who asked for a terminal and where and how it runs: what creation records
-/// on the target beyond the resource it names.
 pub struct TerminalPlacement<'a> {
     pub caller_run_id: Option<&'a str>,
     pub selector: Option<&'a ExecutorSelector>,
@@ -3771,9 +3242,6 @@ pub async fn create_terminal_from_resource(
     ensure_terminal_slug_available(&orch.db.local, &target)
         .await
         .map_err(|e| e.to_string())?;
-    // A job terminal lives in the job's home, whose acquisition waits for a
-    // batch running there; an accepted create answers with a row or a refusal,
-    // never a wait nobody sees (cairn/6426).
     if let Some(occupant) = target
         .job_id
         .as_deref()
@@ -3792,7 +3260,6 @@ pub async fn create_terminal_from_resource(
         target,
         command.to_string(),
         description.map(ToOwned::to_owned),
-        // No title: an agent terminal is its command, and the row says so.
         None,
         None,
         ResidentPtySize {
@@ -3806,7 +3273,6 @@ pub async fn create_terminal_from_resource(
 
     let slug = resource_slug(resource);
     let uri = resource.to_uri();
-    // Where it runs, said at the moment it starts, in every shape of reply.
     let started = format!("{slug}{}", landing.describe());
     let Some(wake) = wake else {
         return Ok(format!("Started terminal {started}"));
@@ -3906,8 +3372,6 @@ fn resource_slug(resource: &CairnResource) -> String {
     }
 }
 
-/// Route every resident process event to the lifetime handler registered for
-/// its process, installed once per runner.
 fn ensure_lifetime_subscription(orch: &Orchestrator) {
     if orch
         .pty_state
@@ -3934,10 +3398,6 @@ fn ensure_lifetime_subscription(orch: &Orchestrator) {
         .detach();
 }
 
-/// The runner-side half of a terminal: the session a read or a write reaches,
-/// and the transcript its output streams into. A spawn builds it for a process
-/// it is about to start; a re-adoption builds it for one an executor kept
-/// running while this runner was away.
 struct TerminalSessionParts {
     session: Arc<Mutex<PtySession>>,
     output_buffer: Arc<Mutex<OutputRing>>,
@@ -3947,8 +3407,6 @@ struct TerminalSessionParts {
 }
 
 impl TerminalSessionParts {
-    /// `output_id` is the retained record the session captures into. A new
-    /// terminal passes `None` and opens its capture once the record exists.
     fn new(
         _target: &TerminalResourceTarget,
         fence: &ResidencyFence,
@@ -4000,9 +3458,6 @@ fn insert_terminal_session(
         .map_err(|error| error.to_string())
 }
 
-/// Renew the terminal's residency for as long as this runner holds its
-/// session under the same fence. Without it the executor reaps the residency,
-/// and the process with it, once the heartbeat timeout runs out.
 fn spawn_terminal_heartbeat(orch: &Orchestrator, session_id: &str, fence: &ResidencyFence) {
     let heartbeat_orch = orch.clone();
     let heartbeat_session = session_id.to_string();
@@ -4044,9 +3499,6 @@ fn spawn_terminal_heartbeat(orch: &Orchestrator, session_id: &str, fence: &Resid
     });
 }
 
-/// Register the handler that turns the terminal process's events into its
-/// transcript, its output wakes, and its end: recovery for an involuntary
-/// death its restart policy allows, finalization for every other.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 async fn install_terminal_event_handler(
@@ -4092,9 +3544,6 @@ async fn install_terminal_event_handler(
     let event_uri = detail_uri.clone();
     let event_policy = target.restart_policy;
     let event_stream = Mutex::new(stream);
-    // Read while the executor holding the terminal is attached: whether a
-    // missing end at the exit means lost output or only that this executor
-    // never reports one.
     let reports_end = orch.fleet.reports_resident_output_end(&fence.holder);
     let handler = Arc::new(move |event: ResidentProcessEvent| {
         if event.incarnation_id != event_fence.incarnation_id
@@ -4112,7 +3561,8 @@ async fn install_terminal_event_handler(
         }
         match event.event {
             ResidentProcessEventKind::StorageStopped { evidence } => {
-                // Failed settlement must not release ownership or claim exit.
+                // WHY: the stop is unverified and the process may still run, so this arm
+                // neither finalizes nor releases.
                 let reason = terminal_storage_reason(&evidence, false);
                 let text = format!("\r\nCairn: {reason}.\r\n");
                 emit_terminal_data(
@@ -4129,8 +3579,6 @@ async fn install_terminal_event_handler(
                 );
             }
             ResidentProcessEventKind::Output { sequence, data, .. } => {
-                // A tail the runner's scrubber released at exit is numbered
-                // apart from the executor's chunks and is never a repeat.
                 let fresh = cairn_core::internal::fleet::output_guard::is_released_tail(sequence)
                     || event_stream
                         .lock()
@@ -4164,20 +3612,7 @@ async fn install_terminal_event_handler(
                         ..
                     },
             } => {
-                // A protective storage stop is infrastructure failure, not an
-                // executor loss that should restart into the same pressure.
                 let executor_lost = executor_lost && evidence.is_none();
-                // A terminal someone asked to keep running has not finished
-                // just because the executor under it went away, so an
-                // involuntary death is handed back to recovery rather than
-                // finalized: `reconcile_terminal_lifecycle` starts it again as
-                // soon as an executor advertises the environment holding it.
-                // Two involuntary deaths are not recovery's: a terminal whose
-                // own policy says never to run it again, and a restart that did
-                // not hold — a terminal that dies inside the settle window
-                // after Cairn started it has shown it cannot stay up, and
-                // starting it again would only loop. Both settle as an exit and
-                // stay stopped, saying so where they stopped.
                 let declined_by_policy = executor_lost && !terminal_restarts_on_loss(event_policy);
                 let should_recover = !declined_by_policy
                     && terminal_should_recover(&event_orch.pty_state, executor_lost, &event_uri);
@@ -4196,9 +3631,6 @@ async fn install_terminal_event_handler(
                 }
                 let restart_did_not_hold = executor_lost && !should_recover && !declined_by_policy;
                 match exit_disposition(should_recover, fence) {
-                    // Another delivery of this same death already answered it,
-                    // or the answer could not be recorded. Say nothing, finalize
-                    // nothing, release nothing.
                     ExitDisposition::LeaveAlone => return,
                     ExitDisposition::Recover => {
                         let notice = executor_lost_notice(
@@ -4218,10 +3650,6 @@ async fn install_terminal_event_handler(
                         if let Ok(mut handlers) = event_orch.pty_state.lifetime_handlers.lock() {
                             handlers.remove(&(event_fence.holder.storage_key(), event_sid.clone()));
                         }
-                        // The environment stays held. Releasing it here would
-                        // take the cell away from the restart about to start a
-                        // terminal inside it, and the executor's own reaper is
-                        // what gives the environment up if no executor returns.
                         remove_pty_session(&event_orch.pty_state, &event_sid);
                         let _ = event_orch.services.emitter.emit(
                             "db-change",
@@ -4327,10 +3755,6 @@ async fn install_terminal_event_handler(
         .map_err(|error| error.to_string())
 }
 
-/// `title` is the operator-facing title, present iff this is an interactive
-/// terminal. It is persisted with the row this spawn inserts, and read back by
-/// [`TerminalCommandMode::for_persisted_row`] here and in recovery, so the
-/// spawn's shape and the row's account of itself are one decision.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn spawn_terminal_session(
     orch: &Orchestrator,
@@ -4347,8 +3771,6 @@ async fn spawn_terminal_session(
         .lease
         .clone()
         .ok_or("terminal directory has no residency")?;
-    // A job terminal uses its node's scratch. Resolve it before creating a
-    // terminal row; a refusal must not leave a process or relay to roll back.
     let node_scratch = match target.job_id.as_deref() {
         Some(job_id) => {
             cairn_core::internal::node_scratch::grant_for_run(
@@ -4360,8 +3782,6 @@ async fn spawn_terminal_session(
         }
         None => None,
     };
-    // A recovery restart's replacement row is the terminal itself: when its start
-    // fails, the row stays for recovery to settle, so its exit wake is delivered.
     let rollback = if target.replaces.is_some() {
         CreationRollback::KeepRow
     } else {
@@ -4377,11 +3797,6 @@ async fn spawn_terminal_session(
         return Err(error);
     }
 
-    // Retire any durable exit subscription belonging to a previous incarnation
-    // before replacing its exited row. Otherwise slug reuse would attach the old
-    // one-shot wake to this new process. A recovery restart is the exception:
-    // the row it replaces may already read `exited`, but it is this same
-    // terminal, and its wake must survive onto the process started for it.
     let own_wake = target.replaces.is_some().then(|| resource.to_uri());
     if let Err(error) = reconcile_exited_terminal_wakes(orch, own_wake.as_deref()).await {
         rollback_terminal_creation(orch, &session_id, &fence, rollback).await;
@@ -4390,9 +3805,8 @@ async fn spawn_terminal_session(
         ));
     }
 
-    // The durable binding must predate handler registration and StartProcess.
-    // An executor may emit Exited before StartProcess returns; the finalizer
-    // therefore needs a running row to transition before any event can arrive.
+    // WHY: an executor may report Exited before StartProcess returns, so the row
+    // and the event handler exist before the process starts.
     let capture = new_capture(&resource, &target);
     let output_id = match insert_terminal_resource(
         &orch.db.local,
@@ -4414,8 +3828,6 @@ async fn spawn_terminal_session(
     if let Some(job_id) = target.job_id.as_deref() {
         cairn_core::execution::resolution_cleanups::note_job_acquisition(&orch.db, job_id).await;
     }
-    // A recovery restart of a terminal from before retained capture takes its
-    // scratch log along, since it is the same terminal continuing.
     if let (Some(_), Some(job_id)) = (target.replaces.as_ref(), target.job_id.as_deref()) {
         cairn_core_base::execution_outputs::adopt_legacy_capture(
             &orch.db.local,
@@ -4425,9 +3837,6 @@ async fn spawn_terminal_session(
         )
         .await;
     }
-    // The capture opens only once its record exists, so a start refused before
-    // this point leaves no file behind. No event reaches the session before the
-    // handler below is installed, so nothing delivered goes uncaptured.
     let output_log = cairn_core_base::execution_outputs::TerminalLog::open_registered(
         orch.output_access(),
         &output_id,
@@ -4466,8 +3875,6 @@ async fn spawn_terminal_session(
         target.branch.as_deref(),
         &session_id,
     );
-    // A PTY reaches this runner through its executor's resident relay, with a
-    // capability for this one process.
     let (env, relay) = match cairn_core::internal::fleet::residency::route_resident_callbacks(
         orch,
         &fence.holder,
@@ -4482,22 +3889,12 @@ async fn spawn_terminal_session(
             return Err(error);
         }
     };
-    // A job terminal is a process in its job's execution home — the agent's own
-    // writable checkout, however little a detached cell looks like one on disk.
-    // A project terminal runs in the project's live checkout, read-only.
     let checkout_kind = if target.branch.is_some() {
         cairn_core::runs::batches::sandbox_policy::RunCheckout::AgentOwned
     } else {
         cairn_core::runs::batches::sandbox_policy::RunCheckout::ProjectLive
     };
-    // An omitted shell is an intent, not a runner-local path. The executor may
-    // live on another platform, so only the machine that owns the PTY can turn
-    // this marker into its user's shell. Explicit shell configuration remains a
-    // concrete program and is validated by that same spawn site.
     let program = shell.unwrap_or_else(|| RESIDENT_PROCESS_DEFAULT_SHELL.to_string());
-    // A terminal is an agent's process whoever owns its row: a project terminal
-    // an agent created has no run identity to resolve a fence from, and it still
-    // carries the operator credential boundary.
     let confinement = cairn_core::runs::batches::sandbox_policy::resolve_resident_run_confinement(
         orch,
         &target.cwd,
@@ -4508,17 +3905,9 @@ async fn spawn_terminal_session(
     )
     .await;
     let sandbox_mode = confinement.sandbox_mode(checkout_kind);
-    // Shell-state and default grants are resolved from the executor's account.
     let sandbox_policy = confinement.fenced().map(|(policy, _)| {
         cairn_core::runs::batches::sandbox_policy::resident_sandbox_policy(policy)
     });
-    // The mode decides which process the terminal's lifetime IS. A
-    // lifetime-process terminal hands its command to the shell as the shell's
-    // own argument, so the PTY dies exactly when the command finishes and the
-    // executor reports the command's real status as the process exit. A
-    // shell-input terminal spawns a bare shell and submits the command below as a
-    // typed line, which the shell survives. With no command there is nothing to
-    // bind either way, and both modes are the same bare shell.
     let args = match command_mode {
         TerminalCommandMode::LifetimeProcess if !command.is_empty() => vec![
             RESIDENT_PROCESS_SHELL_COMMAND_FLAG.to_string(),
@@ -4536,9 +3925,6 @@ async fn spawn_terminal_session(
                 kind: ResidentProcessKind::Terminal {
                     slug: target.slug.clone(),
                 },
-                // A terminal shell declares nothing: a prompt sitting idle and a
-                // `cargo test` compiling are the same live PTY, so a declared
-                // charge would tax the idle prompt at a compile's rate.
                 reservation: None,
                 process: Box::new(ResidentProcessSpec {
                     preview: None,
@@ -4558,8 +3944,6 @@ async fn spawn_terminal_session(
                     relay,
                 }),
             },
-            // The job that asked, from its authenticated run, never the
-            // residency's holder: a lease admits the start by this.
             target.job_id.clone(),
         )
         .await;
@@ -4616,36 +4000,12 @@ async fn spawn_terminal_session(
     Ok(session_id)
 }
 
-/// The environment a terminal hands to whichever machine runs its PTY.
-///
-/// A terminal can be placed on any executor, so like a placed batch it states
-/// only what stays true wherever it lands: the run identity both share
-/// ([`cairn_core::runs::batches::process_env::placed_process_env`]) and what is the terminal's own. The
-/// machine half — `HOME`, `USER`, `SHELL`, `PATH`, `CAIRN_HOME`, the XDG and
-/// toolchain variables — belongs to the executor, which layers this vector over
-/// its own process environment exactly as it does for a batch item. Seeding the
-/// vector from this runner's environment instead put the operator's home paths
-/// and shell state on every remote terminal, where anything keyed on them wrote
-/// outside that machine's home.
-///
-/// Two runner-local values are deliberately absent. `CAIRN_WORKTREE` would be
-/// the directory this runner resolved for the terminal, but the executor roots
-/// the PTY in its own checkout, so it named somewhere the shell is not.
-/// `UV_CACHE_DIR` is `<cairn_home>/uv-cache` on this machine, a directory an
-/// executor elsewhere does not have.
-///
-/// Transport is added afterwards. A batch reaches the runner through a
-/// per-batch relay capability its executor injects; a terminal, on any
-/// machine, through its executor's resident relay with a capability for this
-/// one process ([`cairn_core::internal::fleet::residency::route_resident_callbacks`]).
 fn terminal_process_env(
     run_id: Option<&str>,
     home_uri: Option<&str>,
     managed_branch: Option<&str>,
     session_id: &str,
 ) -> Vec<(String, String)> {
-    // A terminal carries no batch pin: it was placed for its job, not asked to
-    // run anywhere in particular.
     let mut env = cairn_core::runs::batches::process_env::placed_process_env(
         run_id,
         home_uri,
@@ -4653,13 +4013,7 @@ fn terminal_process_env(
         managed_branch,
         None,
     );
-    // Child tooling can carry the exact tracked-terminal relationship across a
-    // launcher handoff. This is provenance only; it grants no terminal control.
     env.push(("CAIRN_TERMINAL_SESSION_ID".into(), session_id.to_string()));
-    // A PTY needs a terminal type, and the only true one is the type the
-    // frontend emulates. Whatever TERM the executor process happens to carry
-    // describes no terminal this PTY is attached to; without one at all, every
-    // shell opens by complaining it could not set up the terminal.
     env.push(("TERM".into(), "xterm-256color".into()));
     env
 }
@@ -4698,11 +4052,6 @@ async fn persist_terminal_process_generation(
     }).await
 }
 
-/// The executor process binding a live terminal session writes through.
-///
-/// Hoisted out of [`write_terminal_input_by_session`] because the delivery path
-/// needs the same fence BEFORE it writes: aligning the checkout a command is
-/// about to run against is a residency operation on that fence.
 pub(crate) fn terminal_session_binding(
     orch: &Orchestrator,
     session_id: &str,
@@ -4749,41 +4098,10 @@ pub(crate) async fn write_terminal_input_by_session(
     }
 }
 
-/// Whether this input completes a command line, and so delivers a command the
-/// shell is about to execute.
-///
-/// A submitted append always does. Raw input does whenever it carries a line
-/// delimiter ANYWHERE (`\n`, or the `\r` an Enter key sends) — not merely at the
-/// end. A pasted `"cargo check\npartial"` runs `cargo check` the moment the shell
-/// reads it and leaves `partial` buffered, so judging only the tail would let a
-/// real command through unaligned. Multi-line pastes are the ordinary user-reachable
-/// form of this.
-///
-/// Content with no delimiter at all is a fragment — an agent building a line up in
-/// pieces, or a keystroke — and resolving the logical head per fragment would cost
-/// a branch resolution per character while telling nobody anything, because no
-/// command runs until a line is closed.
 fn delivery_completes_a_command(content: &str, submit: bool) -> bool {
     submit || content.contains(['\n', '\r'])
 }
 
-/// Align a job terminal's checkout to the logical head before its shell executes
-/// a newly delivered command.
-///
-/// A terminal on a job branch is not a separate residence: it shares one cell with
-/// the job's run batches and REPLs. Alignment used to happen only at spawn and
-/// restart, so a write could advance the logical head, an agent could type
-/// `cargo check` into a long-lived shell, and it would compile the pre-write tree
-/// with nothing reporting the disagreement. Delivery time is where the invariant
-/// actually bites, which is also what keeps the non-materializing write intact: a
-/// write still does not touch the checkout.
-///
-/// A process already mid-execution keeps whatever it saw when it started — that is
-/// inherent to processes, not a divergence Cairn can close.
-///
-/// Project and user terminals resolve no branch and are skipped: they run in the
-/// operator's own live checkout, which is not a Cairn-managed residence and has no
-/// logical head to align to.
 async fn align_terminal_before_delivery(
     orch: &Orchestrator,
     session_id: &str,
@@ -4808,25 +4126,12 @@ async fn align_terminal_before_delivery(
         })
 }
 
-/// The one way a newly delivered command line reaches a terminal's shell.
-///
-/// Both delivery surfaces route through here — an agent's `write` append and an
-/// operator's keystrokes from the terminal pane — because a second surface that
-/// wrote to the PTY directly is exactly how the alignment gate came to be
-/// bypassable. The raw [`write_terminal_input_by_session`] stays for writes that
-/// are not command delivery: the initial command a spawn types into its own shell,
-/// which spawn has already aligned.
-///
-/// Returns the byte count actually written, so a caller can report it without
-/// re-deriving the submitted form.
 pub(crate) async fn deliver_terminal_input(
     orch: &Orchestrator,
     session_id: &str,
     content: &str,
     submit: bool,
 ) -> Result<usize, String> {
-    // Fail closed: input that would execute against a checkout nobody could align
-    // is not delivered at all.
     if delivery_completes_a_command(content, submit) {
         align_terminal_before_delivery(orch, session_id).await?;
     }
@@ -4862,14 +4167,6 @@ pub async fn append_terminal_input(
     ))
 }
 
-/// A terminal resource's `delete`, which is two-stage like a REPL's.
-///
-/// On a running terminal it stops the process and keeps the row: the executor's
-/// exit event finalizes it as `exited`, so the final output and exit status stay
-/// readable and an exit wake fires as for any other end. On an exited terminal it
-/// removes the row. Removal is not what makes a slug reusable (creating a slug
-/// again already replaces its exited row); it is for clearing a terminal away,
-/// such as one that shadows a same-slug terminal in another scope.
 pub async fn delete_terminal_by_resource(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -4888,7 +4185,6 @@ pub async fn delete_terminal_by_resource(
             StopOutcome::Stopped => Ok(format!(
                 "Stopped terminal {slug}; its output stays readable. Delete again to remove it."
             )),
-            // The process ended on its own between the lookup and the stop.
             StopOutcome::AlreadyEnded => Ok(format!(
                 "Terminal {slug} had already exited; delete again to remove it."
             )),
@@ -4906,9 +4202,6 @@ pub async fn delete_terminal_by_resource(
             }
         }
         "closing" => Ok(format!("Terminal {slug} is already being removed.")),
-        // No process is bound yet, so there is nothing to stop and keep: the
-        // close path fences the row as `closing`, and its stop, release and
-        // delete finish now if the environment is advertised, or once it is.
         "recovering" => {
             crate::terminal_host::close_job_terminal(orch, row.id).await?;
             let remaining = lookup_terminal_row_for_target(&orch.db.local, &target)
@@ -4925,7 +4218,6 @@ pub async fn delete_terminal_by_resource(
     }
 }
 
-/// ` (exited 3 at 2026-11-12 14:03 PST)` for a removal reply.
 fn exit_summary(exit_code: Option<i32>, exited_at: Option<i64>) -> String {
     let code = exit_code.map(|code| format!(" {code}")).unwrap_or_default();
     let at = exited_at
@@ -4935,8 +4227,6 @@ fn exit_summary(exit_code: Option<i32>, exited_at: Option<i64>) -> String {
     format!(" (exited{code}{at})")
 }
 
-/// Get exit code from PTY session using non-blocking try_wait.
-/// Send terminal context to Claude via stdin when a background process exits with error.
 fn send_terminal_exit_context(
     orch: &Orchestrator,
     session_id: &str,
@@ -4945,14 +4235,12 @@ fn send_terminal_exit_context(
     buffer: &Arc<Mutex<OutputRing>>,
     command: &str,
 ) {
-    // Get recent output from buffer
     let output = {
         let buf_guard = buffer.lock().unwrap();
         let bytes: Vec<u8> = buf_guard.iter().copied().collect();
         String::from_utf8_lossy(&bytes).to_string()
     };
 
-    // Truncate for display
     let cmd_display: String = command.chars().take(100).collect();
     let truncated_output: String = output.chars().take(2000).collect();
 
@@ -4961,7 +4249,6 @@ fn send_terminal_exit_context(
         cmd_display, exit_code, truncated_output
     );
 
-    // Find the process and send via stdin
     let process_state = orch.process_state.clone();
 
     let run_id = match process_state.find_process_by_session(session_id) {
@@ -4975,8 +4262,6 @@ fn send_terminal_exit_context(
         }
     };
 
-    // Written mid-turn, this would run as a turn of its own that Cairn never
-    // opened; such an agent reads the terminal itself instead.
     if cairn_core::internal::backends::run_takes_input_only_between_turns(&process_state, &run_id) {
         log::info!(
             "Run {run_id} takes input only between turns; not writing the terminal update to it"
@@ -5046,14 +4331,9 @@ mod delivery_predicate_tests {
     #[test]
     fn raw_input_that_closes_the_line_itself_delivers_a_command() {
         assert!(delivery_completes_a_command("cargo check\n", false));
-        // The byte an Enter key sends through a PTY.
         assert!(delivery_completes_a_command("cargo check\r", false));
     }
 
-    /// A paste is the user-reachable form of this: the shell runs every complete
-    /// line it reads and buffers the remainder, so a delimiter anywhere in the
-    /// content means a command is about to execute. Judging only the tail let a
-    /// real command through unaligned.
     #[test]
     fn a_paste_whose_last_line_is_partial_still_delivers_its_complete_lines() {
         assert!(delivery_completes_a_command("cargo check\npartial", false));
@@ -5065,10 +4345,6 @@ mod delivery_predicate_tests {
     }
 }
 
-/// Start `resource`'s terminal for job `job_id` inside the residency `fence`
-/// through the real spawn path, so it holds a live session, a lease, and the
-/// exit handler that settles its row. Returns its session id, which is also its
-/// process key on the executor.
 #[cfg(test)]
 pub(crate) async fn spawn_job_terminal_for_test(
     orch: &Orchestrator,
