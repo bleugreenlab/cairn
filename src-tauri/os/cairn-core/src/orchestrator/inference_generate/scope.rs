@@ -1,28 +1,3 @@
-//! What a generating agent's session may do.
-//!
-//! A generation's agent is an ordinary issue agent, and its tool list is
-//! configuration, not enforcement: a model can name any tool and any target.
-//! This is the enforcement, asked at the one dispatch door every tool call
-//! passes (cairn-mcp's `dispatch::dispatch_tool`), after a pooled call is resolved
-//! to its run and before any handler can produce an effect.
-//!
-//! Whether a run is scoped is decided only from what this host recorded: the
-//! authenticated run, its job and execution, and the private
-//! `inference_generations` row its launch wrote. Every job on an issue a
-//! generation names is scoped, in every state the generation can be in, so a
-//! generation that has not bound its job yet, one that has ended, a resumed
-//! conversation, a sub-agent and a second agent on the issue are all held to
-//! reads and their own bookkeeping. Only the one job a running generation is
-//! bound to (its exact job, node and execution) also reaches that
-//! generation's own doors: its draft, verification of its current draft on
-//! its pool, the request for its profile (`cairn:~/profile {}`, which Cairn
-//! renders from the passing trial) and its outcome. A binding proven only by a
-//! team replica's synced rows binds nothing, and a lookup that cannot answer
-//! refuses.
-//!
-//! A batch is judged whole: one item outside the scope refuses the call, so a
-//! mixed batch has no effects at all.
-
 use std::sync::Arc;
 
 use cairn_uri::CairnResource;
@@ -33,19 +8,12 @@ use crate::callback::types::{ChangeItem, ChangeMode, ChangePayload, McpCallbackR
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{LocalDb, RowExt};
-/// The mode of a generation run by an ordinary issue agent. Older rows ran
-/// the retired workflow; they still scope their issue, and open no door.
 const AGENT_MODE: &str = "agent";
 
-/// The node artifacts a scoped session may write to finish its work. The
-/// profile is the bound session's alone, and only asked for with `{}`.
 pub(crate) const COMPLETION_ARTIFACTS: &[&str] = &["return", super::profile::PROFILE_ARTIFACT];
 
-/// The operations a bound session may patch onto its own generation, one per
-/// patch.
 pub(crate) const GENERATION_OPERATIONS: &[&str] = &["outcome"];
 
-/// Tools that only read.
 const READ_TOOLS: &[&str] = &[
     "read",
     "read_batch",
@@ -55,26 +23,17 @@ const READ_TOOLS: &[&str] = &[
     "watch",
 ];
 
-/// Keys of a completion artifact patch that act on more than the artifact's
-/// own content: confirming a gate, merging or closing a PR, deferring.
 const ARTIFACT_ACTIONS: &[&str] = &["confirmed", "action", "defer", "precondition", "method"];
 
-/// The authenticated run, as the scope needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Caller {
     job_id: Option<String>,
     execution_id: Option<String>,
-    /// The run's issue and its job's issue, when they have one.
     issue_ids: Vec<String>,
-    /// The job's canonical home.
     home: Option<String>,
-    /// Whether the run lives in the private database, where this host's own
-    /// launch recorded it, rather than in a team replica.
     local: bool,
 }
 
-/// A scoped session: the generation that scopes it, and whether it is that
-/// generation's bound session.
 #[derive(Debug, Clone)]
 pub(crate) struct Scope {
     generation: GenerationRow,
@@ -120,7 +79,6 @@ impl Scope {
         }
     }
 
-    /// One of the generation's own doors: open only to its bound session.
     fn door(&self, what: &str) -> Result<(), String> {
         if self.bound {
             Ok(())
@@ -130,8 +88,6 @@ impl Scope {
     }
 }
 
-/// The refusal for a tool call from a generating session, or `None` when it
-/// may proceed, including every call from a run no generation scopes.
 pub async fn refuse(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
     refuse_in(&orch.db, request).await
 }
@@ -172,7 +128,6 @@ async fn refuse_in(dbs: &DbState, request: &McpCallbackRequest) -> Option<String
     Some(refusal)
 }
 
-/// What a run reads when Cairn could not read whether it is a generation's.
 fn marker_refusal(run_id: &str, error: &str) -> String {
     format!(
         "This call was not served: Cairn could not read whether run {run_id} belongs to an \
@@ -181,7 +136,6 @@ fn marker_refusal(run_id: &str, error: &str) -> String {
     )
 }
 
-/// What a generation's run reads when its own record could not be read.
 fn lookup_refusal(run_id: &str, generation_id: &str, error: &str) -> String {
     format!(
         "This call was not served: run {run_id} belongs to inference profile generation \
@@ -191,7 +145,6 @@ fn lookup_refusal(run_id: &str, generation_id: &str, error: &str) -> String {
     )
 }
 
-/// A run a generation holds to its scope, as its launch recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Marker {
     generation_id: String,
@@ -199,7 +152,6 @@ struct Marker {
     issue_id: Option<String>,
 }
 
-/// The one read every call pays: whether a generation marked this run.
 async fn marker_for_run(private: &LocalDb, run_id: &str) -> Result<Option<Marker>, String> {
     let run_id = run_id.to_string();
     private
@@ -227,10 +179,6 @@ async fn marker_for_run(private: &LocalDb, run_id: &str) -> Result<Option<Marker
         .map_err(|error| error.to_string())
 }
 
-/// The scope of a run its generation marked. The marker alone decides that
-/// the run is scoped; the run's own rows decide only whether it is the
-/// generation's bound session, and a run whose rows are gone is held to the
-/// scope by its marker, bound to nothing.
 async fn scope_for_marked_run(
     dbs: &DbState,
     run_id: &str,
@@ -308,20 +256,11 @@ async fn caller(db: &LocalDb, run_id: &str, local: bool) -> Result<Option<Caller
         job_id: job_id.filter(|job_id| !job_id.is_empty()),
         execution_id: execution_id.filter(|execution| !execution.is_empty()),
         issue_ids,
-        // Read only for a marked run that still has its rows.
         home: None,
         local,
     }))
 }
 
-/// Mark a local run for the generation that names its job or one of its
-/// issues, if any does, and say which. Called for every run as it is
-/// created (first launch, relaunch, resume, sub-agent), before the run can
-/// authenticate: an error must fail that launch, since an unmarked run is
-/// ordinary. Every generation counts, whatever its state, so a run resumed
-/// after its generation ended is held to the scope too. Among several, the
-/// generation bound to the run's own job comes first, then the newest. A run
-/// already marked keeps its marker.
 pub(crate) async fn mark_run(
     private: &LocalDb,
     run_id: &str,
@@ -387,9 +326,6 @@ pub(crate) async fn mark_run(
         .map_err(|error| error.to_string())
 }
 
-/// Mark every local run already on a generation's issue, through the run's
-/// own issue or its job's, for runs that existed before the generation's
-/// row. A run already marked keeps its marker. Returns how many it marked.
 pub(crate) async fn mark_issue_runs(
     private: &LocalDb,
     generation_id: &str,
@@ -405,9 +341,6 @@ pub(crate) async fn mark_issue_runs(
         .map_err(|error| error.to_string())
 }
 
-/// [`mark_issue_runs`] inside a caller's transaction, so a write that grants
-/// a generation authority (its binding) commits with the markers of the runs
-/// that authority reaches, or not at all.
 pub(crate) async fn mark_issue_runs_conn(
     conn: &cairn_db::storage::TrackedConnection,
     generation_id: &str,
@@ -425,8 +358,6 @@ pub(crate) async fn mark_issue_runs_conn(
         .await?)
 }
 
-/// Whether `caller` is the session `generation`'s launch bound, while the
-/// generation runs.
 fn binds(generation: &GenerationRow, caller: &Caller) -> bool {
     caller.local
         && generation.mode == AGENT_MODE
@@ -449,7 +380,6 @@ fn canonical(uri: &str) -> String {
         .unwrap_or_else(|| uri.to_string())
 }
 
-/// Whether a scoped session may make the tool call `tool` with `payload`.
 pub(crate) fn classify(scope: &Scope, tool: &str, payload: &Value) -> Result<(), String> {
     match tool {
         tool if READ_TOOLS.contains(&tool) => Ok(()),
@@ -459,7 +389,6 @@ pub(crate) fn classify(scope: &Scope, tool: &str, payload: &Value) -> Result<(),
     }
 }
 
-/// A `run` batch may only wait: one `waitFor:{duration}` item, nothing else.
 fn classify_run(payload: &Value) -> Result<(), String> {
     const ONLY: &str = "run anything but a sole `waitFor:{duration}` item";
     let Some(batch) = payload.as_object() else {
@@ -500,8 +429,6 @@ fn classify_run(payload: &Value) -> Result<(), String> {
     }
 }
 
-/// A `write` batch is read exactly as the write handler reads it, and every
-/// item must be in scope.
 fn classify_write(scope: &Scope, payload: &Value) -> Result<(), String> {
     let batch: ChangePayload = serde_json::from_value(payload.clone())
         .map_err(|error| format!("write a batch Cairn cannot read ({error})"))?;
@@ -640,7 +567,6 @@ fn classify_change(scope: &Scope, item: &ChangeItem) -> Result<(), String> {
     }
 }
 
-/// A completion artifact's own content, never an action on what it gates.
 fn completion(item: &ChangeItem) -> Result<(), String> {
     if !matches!(item.mode, ChangeMode::Create | ChangeMode::Patch) {
         return Err("a completion result is created or patched".to_string());
@@ -660,8 +586,6 @@ fn completion(item: &ChangeItem) -> Result<(), String> {
     }
 }
 
-/// An item's payload when it is an object of exactly one key. A second key,
-/// even a null one, is refused: the door reads keys by presence.
 fn sole_key(item: &ChangeItem) -> Option<(&str, &Value)> {
     let payload = item.payload.as_ref()?.as_object()?;
     if payload.len() != 1 {
@@ -673,8 +597,6 @@ fn sole_key(item: &ChangeItem) -> Option<(&str, &Value)> {
         .map(|(key, value)| (key.as_str(), value))
 }
 
-/// Whether a change submits a generation's draft, which is a new revision of
-/// it.
 pub fn submits_draft(item: &ChangeItem) -> bool {
     let target = item.target.split(['?', '#']).next().unwrap_or(&item.target);
     item.mode == ChangeMode::Append
@@ -688,16 +610,12 @@ pub fn submits_draft(item: &ChangeItem) -> bool {
             .is_some_and(|payload| payload.get("generated").is_some())
 }
 
-/// Why a draft is refused when the write replay ledger cannot hold its call.
 pub const UNGUARDED_DRAFT: &str = "A generated draft is a new revision of its generation, \
      so it is applied only when this write can be tied to its own `write` call and recorded against a \
      second delivery, which would otherwise land as a second revision. This delivery could not be, so \
      nothing was applied. Send the `generated` item alone, in a write of its own, and send it again if \
      this persists.";
 
-/// A generating issue's databases and orchestrator, shared with the callback
-/// dispatcher's tests in cairn-mcp, which check that the dispatcher answers
-/// with the scope's own refusal.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -774,8 +692,6 @@ pub mod testing {
         .unwrap()
     }
 
-    /// Record a generation the way its launch does: its row, then a marker on
-    /// every run already on its issue.
     pub async fn with_generation(dbs: &DbState, row: GenerationRow) {
         super::super::insert_generation(&dbs.local, &row)
             .await
@@ -797,8 +713,6 @@ pub mod testing {
         json!({"changes": [{"target": "file:src/lib.rs", "mode": "create", "payload": {"content": "x"}}], "commit_msg": "x"})
     }
 
-    /// A real orchestrator over [`dbs`] with a running generation on issue 9,
-    /// its runs stamped after boot so the ownership fence serves them.
     pub async fn scoped_orchestrator() -> crate::orchestrator::Orchestrator {
         use cairn_core_base::services::testing::TestServicesBuilder;
 
@@ -846,8 +760,6 @@ mod tests {
         classify(scope, tool, &payload).is_ok()
     }
 
-    /// Reads and the sole duration wait run for every scoped session; no other
-    /// tool and no other kind of run item does.
     #[test]
     fn a_scoped_session_reads_and_waits_but_runs_nothing() {
         let scope = scope(false);
@@ -887,8 +799,6 @@ mod tests {
         }
     }
 
-    /// Its own questions, todos and completion result are reachable under
-    /// every spelling of its home, and no one else's are.
     #[test]
     fn a_scoped_session_keeps_only_its_own_bookkeeping_under_every_alias() {
         let scope = scope(false);
@@ -971,7 +881,6 @@ mod tests {
         }
     }
 
-    /// No file target is reachable in any mode, nor a commit, nor apply.
     #[test]
     fn a_scoped_session_edits_no_file_commits_nothing_and_applies_no_preview() {
         let scope = scope(true);
@@ -1012,8 +921,6 @@ mod tests {
             json!({"changes": [{"target": "cairn:~/todos", "mode": "patch", "payload": {}}], "commit_msg": "x"})
         ));
         assert!(!admits(&scope, "write", write(json!([]))));
-        // A preview of an admitted item writes nothing and is admitted; a
-        // preview of a refused one is refused all the same.
         assert!(admits(
             &scope,
             "write",
@@ -1026,7 +933,6 @@ mod tests {
         ));
     }
 
-    /// One refused item refuses the whole batch, before any item applies.
     #[test]
     fn a_mixed_batch_is_refused_whole() {
         let scope = scope(true);
@@ -1050,7 +956,6 @@ mod tests {
                 assert!(!admits(&scope, "write", write(order.clone())), "{order}");
             }
         }
-        // Two operations in one payload are refused as well.
         assert!(!admits(
             &scope,
             "write",
@@ -1080,8 +985,6 @@ mod tests {
         ));
     }
 
-    /// The generation's doors open to its bound session alone, and only for
-    /// this generation, its current draft and its pool.
     #[test]
     fn the_generations_own_doors_open_only_to_its_bound_session() {
         let bound = scope(true);
@@ -1117,10 +1020,8 @@ mod tests {
             let refusal = classify(&other, "write", door).unwrap_err();
             assert!(refusal.contains("exact job, node"), "{refusal}");
         }
-        // There is no approval to ask for: confirming the profile saves it.
         assert!(classify(&bound, "write", &approve).is_err());
         assert!(classify(&other, "write", &approve).is_err());
-        // The profile is Cairn's to write: the agent only asks for it.
         for written in [
             one(
                 &format!("{HOME}/profile"),
@@ -1225,7 +1126,6 @@ mod tests {
         ] {
             assert!(!admits(&bound, "write", refused.clone()), "{refused}");
         }
-        // A generation with no current draft verifies nothing.
         let mut drafted = scope(true);
         drafted.generation.draft_profile = None;
         assert!(!admits(&drafted, "write", verify));
@@ -1241,8 +1141,6 @@ mod tests {
         }
     }
 
-    /// The binding is exact: job, node, execution, issue, a running agent
-    /// generation, and a run this host's private database holds.
     #[test]
     fn only_the_exact_local_job_node_and_execution_bind() {
         assert!(binds(&generation(RUNNING), &caller()));
@@ -1252,7 +1150,6 @@ mod tests {
             binds(&uppercase, &caller()),
             "a node is matched canonically"
         );
-        /// One way a generation or its caller can differ from the binding.
         type Unbind = Box<dyn Fn(&mut GenerationRow, &mut Caller)>;
         let unbinding: Vec<(&str, Unbind)> = vec![
             (
@@ -1343,8 +1240,6 @@ mod tests {
         )));
     }
 
-    // ---- resolution from the databases -------------------------------------
-
     async fn marker(dbs: &DbState, run_id: &str) -> Option<Marker> {
         marker_for_run(&dbs.local, run_id).await.unwrap()
     }
@@ -1359,7 +1254,6 @@ mod tests {
                 .as_deref(),
             Some(HOME)
         );
-        // Before any generation exists, nothing is scoped.
         assert!(refuse_in(&dbs, &request("r-agent", "write", file_edit()))
             .await
             .is_none());
@@ -1368,7 +1262,6 @@ mod tests {
         assert!(refuse_in(&dbs, &request("r-agent", "write", draft()))
             .await
             .is_none());
-        // A resumed session of the same bound job is the same session.
         assert!(refuse_in(&dbs, &request("r-resumed", "write", draft()))
             .await
             .is_none());
@@ -1386,7 +1279,6 @@ mod tests {
         .await
         .is_some());
 
-        // Another job on the generation's issue reads, and reaches no door.
         let second = refuse_in(&dbs, &request("r-second", "write", draft()))
             .await
             .unwrap();
@@ -1398,16 +1290,12 @@ mod tests {
         .await
         .is_none());
 
-        // An unrelated issue's builder is untouched.
         assert!(refuse_in(&dbs, &request("r-builder", "write", file_edit()))
             .await
             .is_none());
-        // A run no generation marked is ordinary, record or not: this check
-        // leaves a missing run to the fences that own that question.
         assert!(refuse_in(&dbs, &request("r-missing", "write", file_edit()))
             .await
             .is_none());
-        // Nor is a request with no run.
         assert!(refuse_in(&dbs, &request("", "write", file_edit()))
             .await
             .is_none());
@@ -1483,7 +1371,6 @@ mod tests {
                     .is_some(),
                 "{run}"
             );
-            // It can still talk: ask, and keep its own todos.
             assert!(refuse_in(
                 &dbs,
                 &request(
@@ -1515,8 +1402,6 @@ mod tests {
         }
     }
 
-    /// An unmarked run is answered from its absent marker alone without reading
-    /// its run row, so missing or ordinary runs are never refused.
     #[tokio::test]
     async fn an_unmarked_run_is_ordinary_without_reading_its_run_or_route() {
         let dbs = dbs().await;
@@ -1532,9 +1417,6 @@ mod tests {
         }
     }
 
-    /// Erasing a bound job erases its runs and its home with it, but not its
-    /// runs' markers: the still-live process stays scoped, bound to nothing,
-    /// so it reads and every mutation and door is refused.
     #[tokio::test]
     async fn an_erased_bound_job_leaves_its_runs_scoped_by_their_markers() {
         let dbs = dbs().await;
@@ -1577,7 +1459,6 @@ mod tests {
         }
     }
 
-    /// A marker whose generation has no row refuses, never releases.
     #[tokio::test]
     async fn a_marker_naming_a_missing_generation_refuses() {
         let dbs = dbs().await;
@@ -1596,9 +1477,6 @@ mod tests {
         assert!(refusal.contains("failed lookup"), "{refusal}");
     }
 
-    /// An unreadable marker refuses the call it hit, as its own diagnostic,
-    /// and holds nothing over: once it reads again, each run is answered as
-    /// it was.
     #[tokio::test]
     async fn an_unreadable_marker_refuses_only_the_calls_it_hit() {
         let dbs = dbs().await;
@@ -1639,9 +1517,6 @@ mod tests {
         assert!(scoped.contains("This session generates"), "{scoped}");
     }
 
-    /// A relaunch is a new run, held to the scope from the marker its launch
-    /// writes before the run can call; the bound job's relaunch is still its
-    /// bound session.
     #[tokio::test]
     async fn a_relaunched_run_is_scoped_from_its_marker() {
         let dbs = dbs().await;
@@ -1677,7 +1552,6 @@ mod tests {
         assert!(refuse_in(&dbs, &request("r-task", "write", draft()))
             .await
             .is_some());
-        // A run on no generation's issue is not marked.
         assert_eq!(
             mark_run(&dbs.local, "r-builder", Some("j-builder"), &["i8"])
                 .await
@@ -1687,8 +1561,6 @@ mod tests {
         assert_eq!(marker(&dbs, "r-builder").await, None);
     }
 
-    /// A run's own job's generation is chosen over a newer one on its issue,
-    /// and a marker, once written, is never rewritten.
     #[tokio::test]
     async fn a_run_is_marked_for_its_own_jobs_generation_once() {
         let dbs = dbs().await;
@@ -1712,7 +1584,6 @@ mod tests {
         assert_eq!(marked("r-agent", "j-agent").await.as_deref(), Some("g-1"));
         assert_eq!(marked("r-second", "j-second").await.as_deref(), Some("g-2"));
         assert_eq!(marked("r-resumed", "j-other").await.as_deref(), Some("g-2"));
-        // Marking again, by either path, keeps the first marker.
         assert_eq!(marked("r-agent", "j-second").await.as_deref(), Some("g-1"));
         assert_eq!(mark_issue_runs(&dbs.local, "g-2", "i9").await.unwrap(), 0);
         assert_eq!(

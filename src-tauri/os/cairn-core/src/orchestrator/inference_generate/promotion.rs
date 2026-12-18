@@ -1,34 +1,3 @@
-//! Positive promotion of generation-origin profiles.
-//!
-//! A profile a generation wrote never starts on the fleet on the strength of
-//! who wrote it or of what it says about itself. Its row in
-//! `inference_generated_profiles`, written by the generated-draft door in the
-//! same transaction as the draft and keyed by profile id so that neither a
-//! rewrite nor an edited `origin` erases it, carries the draft's revision, its
-//! full-profile digest and its runnable-surface digest. A generation's own
-//! agent claims one verification of each revision on the generation's pool;
-//! only that claim's pass promotes it ([`settle`]), and only once the
-//! operator has confirmed the profile Cairn rendered from exactly that pass
-//! of exactly that surface. A pass alone saves nothing.
-//!
-//! A container start of a governed profile is refused unless the profile is
-//! promoted as it stands now, or the deployment is the running verification
-//! claim of its generation's current draft. [`Gate`] is the single reading of that rule: the
-//! final start (`inference_control::launch`), verification's start
-//! (`inference_verify::begin`), placement's catalog and the Settings offers
-//! all consult it, so an early filter and the final refusal never disagree.
-//! Only the final start is the guarantee; the others keep drafts out of
-//! choices early.
-//!
-//! Profiles generated before ownership was recorded have no row. They stay
-//! startable only while a stored pass of exactly what they are now vouches
-//! for them, and [`reconcile`] records that once at boot. Profiles the retired
-//! template matcher wrote (generated, with no run) were never written by an
-//! agent and are not governed.
-//!
-//! A re-verify's candidate (`inference_reverify`) is governed too, and never
-//! promoted: the one verification its re-verify admits is all that starts it.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_db::turso::params;
@@ -43,22 +12,16 @@ use crate::orchestrator::inference_reverify::{self, PinMove};
 use crate::orchestrator::inference_verify::{digest, load_verifications, VerificationRow};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// The state a generation that ended with its draft verified is left in.
 const VERIFIED: &str = "verified";
 
-/// What a generation wrote under one profile id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owned {
     pub profile: String,
     pub generation: String,
     pub revision: i64,
-    /// [`digest`] of the whole profile as the generation wrote it.
     pub profile_digest: String,
-    /// [`surface_digest`] of its runnable surface as written.
     pub surface_digest: String,
-    /// The verification whose pass promoted exactly this revision.
     pub promoted: Option<String>,
-    /// Whether it is still its generation's current draft.
     pub active: bool,
 }
 
@@ -77,7 +40,6 @@ fn owned_of(row: &cairn_db::turso::Row) -> DbResult<Owned> {
     })
 }
 
-/// Every ownership row, by profile id.
 pub async fn load_owned(db: &LocalDb) -> Result<BTreeMap<String, Owned>, String> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM inference_generated_profiles"),
@@ -93,30 +55,18 @@ pub async fn load_owned(db: &LocalDb) -> Result<BTreeMap<String, Owned>, String>
     .map_err(|error| format!("read inference_generated_profiles: {error}"))
 }
 
-/// The digest of what `profile` runs, as the draft door and the profile
-/// binding compute it. The draft door records an ownership row with this and
-/// [`digest`] of the profile it stores, in the same transaction; a later
-/// change to the stored profile clears the row's promotion as it is written.
 pub fn surface_of(profile: &InferenceProfile) -> String {
     surface_digest(&runnable_surface(profile).unwrap_or(Value::Null))
 }
 
-/// How a verification of a profile may start.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Admission {
-    /// The profile is not a generation's, or is promoted as it stands.
     Ordinary,
-    /// The claim of a generation's current draft revision: claiming it must
-    /// still find the generation's draft exactly so.
     Draft(Binding),
-    /// That revision's one claim already runs; a repeated start returns it.
     Replay(Box<VerificationRow>),
-    /// A re-verify's candidate: claiming it must still find the re-verify
-    /// under way, and (for a governed profile's) not yet claimed.
     Reverify(String),
 }
 
-/// The generation state a draft's verification claim is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub generation: String,
@@ -126,20 +76,15 @@ pub struct Binding {
     pub surface_digest: String,
 }
 
-/// Everything the promotion rule reads, loaded together.
 #[derive(Debug, Clone, Default)]
 pub struct Gate {
     owned: BTreeMap<String, Owned>,
     generations: BTreeMap<String, GenerationRow>,
-    /// Profiles any generation row names as its draft.
     drafted: BTreeSet<String>,
     verifications: Vec<VerificationRow>,
-    /// Every re-verify, newest first.
     moves: Vec<PinMove>,
 }
 
-/// Whether `owned` is `generation`'s current draft exactly: the same draft,
-/// revision and full digest.
 fn drafted(generation: &GenerationRow, owned: &Owned) -> bool {
     generation.id == owned.generation
         && generation.draft_profile.as_deref() == Some(owned.profile.as_str())
@@ -147,9 +92,6 @@ fn drafted(generation: &GenerationRow, owned: &Owned) -> bool {
         && generation.draft_digest.as_deref() == Some(owned.profile_digest.as_str())
 }
 
-/// Whether the operator confirmed the profile of `generation`'s current
-/// draft `owned`: the profile Cairn rendered names this revision, its
-/// surface and the generation's claimed verification, and was confirmed.
 fn bound(generation: &GenerationRow, owned: &Owned) -> bool {
     drafted(generation, owned)
         && generation.profile_confirmed_at.is_some()
@@ -195,25 +137,18 @@ impl Gate {
         self.verifications.iter().find(|row| row.id == id)
     }
 
-    /// The ownership row of profile `id`.
     pub fn owned(&self, id: &str) -> Option<&Owned> {
         self.owned.get(id)
     }
 
-    /// The re-verify whose candidate is profile `id`, whatever its state.
     fn reverify_of_candidate(&self, id: &str) -> Option<&PinMove> {
         self.moves.iter().find(|m| m.candidate == id)
     }
 
-    /// The re-verifies of profile `id`, newest first.
     pub fn moves_of<'s>(&'s self, id: &'s str) -> impl Iterator<Item = &'s PinMove> + 's {
         self.moves.iter().filter(move |m| m.profile == id)
     }
 
-    /// What is working on profile `id` now, so neither a regeneration nor a
-    /// re-verify may start on it: an open generation naming it (as its draft,
-    /// or as the owner `owner`), a pending cleanup, a running verification,
-    /// or a re-verify under way.
     fn busy(&self, id: &str, owner: Option<&str>) -> Option<String> {
         let naming = |generation: &&GenerationRow| {
             Some(generation.id.as_str()) == owner || generation.draft_profile.as_deref() == Some(id)
@@ -262,10 +197,6 @@ impl Gate {
         None
     }
 
-    /// Why `profile` may not be re-verified onto its template's current pin
-    /// now; `None` when it may. A generated profile moves only while it is
-    /// promoted as it stands (one that is not is regenerated instead), and
-    /// nothing may be working on the profile.
     pub fn reverify_refusal(&self, profile: &InferenceProfile) -> Option<String> {
         let id = profile.id.as_str();
         if let Some(m) = self.reverify_of_candidate(id) {
@@ -292,9 +223,6 @@ impl Gate {
         )
     }
 
-    /// Whether the promotion rule applies to `profile`: a generation owns or
-    /// owned its id, a generation row names it, or it says an agent session
-    /// generated it.
     pub fn governs(&self, profile: &InferenceProfile) -> bool {
         let id = profile.id.as_str();
         self.owned.contains_key(id)
@@ -306,7 +234,6 @@ impl Gate {
             )
     }
 
-    /// Why `profile`, as it stands, is not promoted; `None` when it is.
     fn unpromoted(&self, profile: &InferenceProfile) -> Option<String> {
         let id = profile.id.as_str();
         if let Some(m) = self.reverify_of_candidate(id) {
@@ -340,9 +267,6 @@ impl Gate {
         })
     }
 
-    /// The running verification `deployment` belongs to, when it is the one
-    /// claim of `profile`'s current revision as its open generation wrote it,
-    /// on that generation's pool.
     pub fn admitted_claim(
         &self,
         profile: &InferenceProfile,
@@ -370,13 +294,6 @@ impl Gate {
         .then_some(claim)
     }
 
-    /// The passed verification `deployment` was kept loaded from, when it is
-    /// the one claim of `profile`'s current revision as its open generation
-    /// wrote it, on that generation's pool: the trial engine the profile card
-    /// awaiting the operator's confirmation runs on. It holds whether or not
-    /// the agent has written that profile yet, since the engine is handed over
-    /// at the pass, before the agent writes it. A new revision, an edit to the
-    /// profile or the generation's ending each end it.
     pub fn trial_of(
         &self,
         profile: &InferenceProfile,
@@ -401,8 +318,6 @@ impl Gate {
         .then_some(pass)
     }
 
-    /// The open generation whose trial `deployment` is ([`Self::trial_of`]),
-    /// while its profile is not promoted as it stands.
     pub fn trial_generation(&self, inventory: &Inventory, deployment: &Deployment) -> Option<&str> {
         let profile = inventory.profiles.get(&deployment.profile)?;
         self.unpromoted(profile)?;
@@ -413,10 +328,6 @@ impl Gate {
             .map(|generation| generation.id.as_str())
     }
 
-    /// The generation that owns the unpromoted draft `deployment` runs, if
-    /// any. Placement reserves such a deployment for that generation's trial
-    /// even once the gate refuses it, so an engine a trial left loaded is
-    /// never chosen by anyone else in the time before it is stopped.
     pub fn draft_owner(&self, inventory: &Inventory, deployment: &Deployment) -> Option<&str> {
         let profile = inventory.profiles.get(&deployment.profile)?;
         if !self.governs(profile) {
@@ -428,10 +339,6 @@ impl Gate {
             .map(|owned| owned.generation.as_str())
     }
 
-    /// The running verification `deployment` belongs to, when it is the claim
-    /// re-verify `m` admitted of its candidate `profile` as it stands, on the
-    /// re-verify's pool. A governed profile's candidate must still be exactly
-    /// what the re-verify recorded.
     fn reverify_claim(
         &self,
         m: &PinMove,
@@ -455,8 +362,6 @@ impl Gate {
         .then_some(claim)
     }
 
-    /// Why `deployment` may not start a container; `None` when it may. A
-    /// deployment whose profile is missing is refused by its plan, not here.
     pub fn start_refusal(&self, inventory: &Inventory, deployment: &Deployment) -> Option<String> {
         let profile = inventory.profiles.get(&deployment.profile)?;
         if !self.governs(profile) {
@@ -475,8 +380,6 @@ impl Gate {
         ))
     }
 
-    /// The governed profiles of `inventory` that are not promoted as they
-    /// stand: what loads, offers and placement leave out.
     pub fn unpromoted_profiles(&self, inventory: &Inventory) -> BTreeSet<String> {
         inventory
             .profiles
@@ -486,18 +389,6 @@ impl Gate {
             .collect()
     }
 
-    /// Why a fresh generation may not regenerate `profile` in place; `None`
-    /// when it may. Regeneration recovers a profile a generation owns that is
-    /// not promoted as it stands (an operator edit cleared its promotion, or
-    /// no pass ever came) and that nothing works on now. Ownership is the
-    /// recorded row, and the owner is a recorded generation that has ended:
-    /// a missing owner refuses. The profile must still say it was generated
-    /// by exactly that owner's agent, so an authored or imported profile
-    /// written over a generated id is never a target even though the
-    /// ownership row outlives it. The Settings offer and the replacement
-    /// capture both read this, so the action is shown exactly where the
-    /// capture would admit it; the capture adds what only its transaction can
-    /// see.
     pub fn replacement_refusal(&self, profile: &InferenceProfile) -> Option<String> {
         let id = profile.id.as_str();
         let Some(owned) = self.owned.get(id) else {
@@ -520,7 +411,6 @@ impl Gate {
         self.busy(id, Some(owned.generation.as_str()))
     }
 
-    /// The profiles of `inventory` a fresh generation may regenerate in place.
     pub fn regenerable_profiles(&self, inventory: &Inventory) -> BTreeSet<String> {
         inventory
             .profiles
@@ -530,8 +420,6 @@ impl Gate {
             .collect()
     }
 
-    /// How a verification of `profile` (as the snapshot being claimed holds
-    /// it) may start on `pool`, or why it may not.
     pub fn verification_admission(
         &self,
         profile: &InferenceProfile,
@@ -615,9 +503,6 @@ impl Gate {
                 generation.id, generation.pool
             ));
         }
-        // A revision gets one verification. One that failed for the
-        // infrastructure said nothing about it, so it is verified again
-        // unchanged; the claim's own compare-and-set holds the same rule.
         if let Some(claimed) = generation.verification_id.as_deref() {
             match self.verification(claimed) {
                 Some(row) if row.outcome == "running" => {
@@ -647,9 +532,6 @@ impl Gate {
         }))
     }
 
-    /// The ownership row `verification`'s pass promotes: a pass of the
-    /// current draft revision as it stands, on its generation's pool, that is
-    /// the revision's one claim and whose profile the operator confirmed.
     fn promotion(&self, inventory: &Inventory, verification: &str) -> Option<&Owned> {
         let row = self
             .verification(verification)
@@ -675,11 +557,6 @@ impl Gate {
     }
 }
 
-/// Why `owner`, the generation the ownership ledger names for profile `id`,
-/// does not vouch for regenerating it: it has not ended, or the profile as it
-/// stands (`origin`, serving `model`) is not that owner's agent's own draft.
-/// The replacement capture's transaction applies the same rule to the row it
-/// reads.
 pub(crate) fn owner_refusal(
     owner: &GenerationRow,
     origin: &ProfileOrigin,
@@ -712,14 +589,6 @@ pub(crate) fn owner_refusal(
     None
 }
 
-/// Why writing `next` over `current` is refused for what generations own,
-/// given the ownership rows and the verifications running now:
-///
-/// - a generated draft, or the deployment its verification claimed, is not
-///   changed or removed while that verification runs;
-/// - no write but the generated-draft door's (`generation`) introduces a
-///   profile that says it was generated, or changes what a profile says about
-///   being generated.
 pub(crate) fn refusals(
     owned: &BTreeMap<String, Owned>,
     running: &[VerificationRow],
@@ -763,9 +632,6 @@ pub(crate) fn refusals(
     refusals
 }
 
-/// [`refusals`] for a write of `next` over `current`, reading the ownership
-/// rows and running verifications. The inventory writer calls it under the
-/// inventory lock, so what it reads cannot move before the write lands.
 pub(crate) async fn inventory_refusals(
     db: &LocalDb,
     current: &Inventory,
@@ -784,11 +650,6 @@ pub(crate) async fn inventory_refusals(
     Ok(refusals(&owned, &running, current, next, generation))
 }
 
-/// Promote what `verification` passed, when it is the claim of its
-/// generation's current draft revision as it stands and the operator
-/// confirmed the profile rendered from it. Answers the profile it promoted.
-/// Confirming that profile calls this; it is idempotent, so verification
-/// settlement and the boot backstop may repeat it.
 pub async fn settle(db: &LocalDb, verification: &str) -> Result<Option<String>, String> {
     let _held = INVENTORY.lock().await;
     let inventory = load_inventory(db).await?;
@@ -828,17 +689,10 @@ pub async fn settle(db: &LocalDb, verification: &str) -> Result<Option<String>, 
     Ok(promoted)
 }
 
-/// Verification settlement: what follows once a verification's outcome is
-/// stored, whatever it was. A failure to settle is logged, never raised into
-/// the verification, whose outcome stands; the boot backstop settles again.
 pub async fn settled(db: &LocalDb, verification: &str) {
     super::verification_settled(db, verification).await;
 }
 
-/// The boot backstop: record ownership of generated profiles written before
-/// it was recorded (promoted only by a stored pass of exactly what they are
-/// now), then settle every pass a generation claimed that a stopped orch did
-/// not get to promote. Repeating it changes nothing.
 pub async fn reconcile(db: &LocalDb) -> Result<(), String> {
     {
         let _held = INVENTORY.lock().await;
@@ -888,17 +742,12 @@ pub async fn reconcile(db: &LocalDb) -> Result<(), String> {
     Ok(())
 }
 
-/// The ownership rows the governed profiles of `inventory` with none are
-/// recorded with: their newest generation, if a row names them, and a stored
-/// pass of exactly what they are now, if one exists.
 fn backfill_rows(gate: &Gate, inventory: &Inventory) -> Vec<Owned> {
     inventory
         .profiles
         .values()
         .filter(|profile| {
             let id = profile.id.as_str();
-            // A re-verify's candidate is governed by its re-verify, and is
-            // nobody's to own.
             !gate.owned.contains_key(id)
                 && gate.reverify_of_candidate(id).is_none()
                 && gate.governs(profile)
@@ -1001,8 +850,6 @@ requirements: {{machines: 1}}
         }
     }
 
-    /// Generation `g`, open, drafting `owned`, with `claim` as its revision's
-    /// verification and the profile rendered from that claim confirmed.
     pub(crate) fn generation(owned: &Owned, claim: Option<&str>) -> GenerationRow {
         GenerationRow {
             id: "g".into(),
@@ -1143,13 +990,10 @@ requirements: {{machines: 1}}
         let settled = gate(std::slice::from_ref(&row), vec![ended.clone()], Vec::new());
         assert_eq!(settled.replacement_refusal(&edited), None);
 
-        // An owner the ledger names but no generation row records fails closed.
         let orphaned = gate(std::slice::from_ref(&row), Vec::new(), Vec::new());
         let why = orphaned.replacement_refusal(&edited).unwrap();
         assert!(why.contains("not recorded"), "{why}");
 
-        // The operator's own profile, or an imported one, written over the
-        // generated id keeps the ownership row but is not a target.
         let authored = profile("d", "two", None);
         let why = settled.replacement_refusal(&authored).unwrap();
         assert!(why.contains("operator's own"), "{why}");
@@ -1171,7 +1015,6 @@ requirements: {{machines: 1}}
         };
         assert!(settled.replacement_refusal(&matched).is_some());
 
-        // A run stamp naming any other agent, or another model, is refused.
         let elsewhere = profile("d", "two", Some("cairn://p/x/2/1/agent"));
         let why = settled.replacement_refusal(&elsewhere).unwrap();
         assert!(why.contains("not generation g's agent"), "{why}");
@@ -1180,7 +1023,6 @@ requirements: {{machines: 1}}
         let why = settled.replacement_refusal(&remodelled).unwrap();
         assert!(why.contains("generated for chat/Model"), "{why}");
 
-        // An owner still starting is not ended.
         let mut starting = ended;
         starting.state = super::super::launch::STARTING.into();
         let launching = gate(std::slice::from_ref(&row), vec![starting], Vec::new());
@@ -1209,10 +1051,8 @@ requirements: {{machines: 1}}
             vec![verification("v", &draft, "running")],
         );
         assert_eq!(claimed.start_refusal(&records, &claim), None);
-        // The claim admits its own deployment, not another of the draft.
         assert!(claimed.start_refusal(&records, &stale).is_some());
 
-        // Nor does an unconfirmed one: the trial runs before any confirmation.
         let mut unconfirmed = generation(&row, Some("v"));
         unconfirmed.profile_confirmed_at = None;
         unconfirmed.profile_verification_id = None;
@@ -1223,7 +1063,6 @@ requirements: {{machines: 1}}
         );
         assert_eq!(trial.start_refusal(&records, &claim), None);
 
-        // A claim of a revision the generation no longer drafts admits nothing.
         let mut moved = generation(&row, Some("v"));
         moved.draft_revision = 0;
         let refused = gate(
@@ -1233,7 +1072,6 @@ requirements: {{machines: 1}}
         );
         assert!(refused.start_refusal(&records, &claim).is_some());
 
-        // Nor does an ended generation's, or a finished claim.
         let mut ended = generation(&row, Some("v"));
         ended.state = "cancelled".into();
         assert!(gate(
@@ -1274,11 +1112,9 @@ requirements: {{machines: 1}}
         );
         assert_eq!(passed.start_refusal(&records, &trial), None);
         assert_eq!(passed.trial_generation(&records, &trial), Some("g"));
-        // Another deployment of the same draft is not its trial.
         assert!(passed.trial_of(&draft, &other).is_none());
         assert!(passed.start_refusal(&records, &other).is_some());
 
-        // A failed pass keeps nothing.
         let failed = gate(
             std::slice::from_ref(&row),
             vec![awaiting.clone()],
@@ -1287,7 +1123,6 @@ requirements: {{machines: 1}}
         assert!(failed.trial_of(&draft, &trial).is_none());
         assert!(failed.start_refusal(&records, &trial).is_some());
 
-        // A new draft revision ends it.
         let mut revised = awaiting.clone();
         revised.draft_revision = 2;
         assert!(gate(
@@ -1298,14 +1133,12 @@ requirements: {{machines: 1}}
         .trial_of(&draft, &trial)
         .is_none());
 
-        // So does an edit to the profile's surface.
         let edited = profile("d", "two", Some("run"));
         assert!(passed.trial_of(&edited, &trial).is_none());
         assert!(passed
             .start_refusal(&inventory(&[&edited], std::slice::from_ref(&trial)), &trial)
             .is_some());
 
-        // And the generation's ending.
         let mut ended = awaiting;
         ended.state = "cancelled".into();
         assert!(gate(
@@ -1328,8 +1161,6 @@ requirements: {{machines: 1}}
             vec![generation(&row, Some("v"))],
             Vec::new(),
         );
-        // The promoting verification may since have been pruned: the row is
-        // what vouches.
         assert_eq!(
             promoted.start_refusal(&inventory(&[&draft], std::slice::from_ref(&stale)), &stale),
             None
@@ -1347,14 +1178,11 @@ requirements: {{machines: 1}}
             "{why}"
         );
 
-        // Saying it was authored does not take it out of the generation's
-        // ownership.
         let mut erased = rewritten.clone();
         erased.origin = ProfileOrigin::Authored;
         assert!(promoted
             .start_refusal(&inventory(&[&erased], std::slice::from_ref(&stale)), &stale)
             .is_some());
-        // Nor does a generation row that names it as a draft.
         let named = gate(&[], vec![generation(&owned(&erased, 1), None)], Vec::new());
         assert!(named
             .start_refusal(&inventory(&[&erased], std::slice::from_ref(&stale)), &stale)
@@ -1376,8 +1204,6 @@ requirements: {{machines: 1}}
         assert!(passed
             .start_refusal(&inventory(&[&edited], std::slice::from_ref(&run)), &run)
             .is_some());
-        // The retired template matcher's output was never an agent's and is
-        // not governed.
         let mut template = profile("t", "one", None);
         template.origin = ProfileOrigin::Generated {
             run: None,
@@ -1428,7 +1254,6 @@ requirements: {{machines: 1}}
             .unwrap_err();
         assert!(why.contains("on pool box, not other"), "{why}");
 
-        // The snapshot claimed must be the revision written.
         let changed = profile("d", "two", Some("run"));
         let why = admitted
             .verification_admission(&changed, "box")
@@ -1460,10 +1285,8 @@ requirements: {{machines: 1}}
         assert!(gate(std::slice::from_ref(&row), vec![ended], Vec::new())
             .verification_admission(&draft, "box")
             .is_err());
-        // A forged generated profile no generation owns is never verified.
         let forged = profile("f", "one", Some("run"));
         assert!(admitted.verification_admission(&forged, "box").is_err());
-        // An ordinary profile is not this rule's.
         let ordinary = profile("o", "one", None);
         assert_eq!(
             admitted.verification_admission(&ordinary, "box"),
@@ -1482,7 +1305,6 @@ requirements: {{machines: 1}}
             vec![verification("v", &draft, "passed")],
         );
         assert_eq!(bound_pass.promotion(&records, "v"), Some(&row));
-        // A pass whose profile the operator has not confirmed saves nothing.
         let mut shown = generation(&row, Some("v"));
         shown.profile_confirmed_at = None;
         let unconfirmed = gate(
@@ -1491,7 +1313,6 @@ requirements: {{machines: 1}}
             vec![verification("v", &draft, "passed")],
         );
         assert_eq!(unconfirmed.promotion(&records, "v"), None);
-        // Nor one whose confirmed profile showed another surface.
         let mut elsewhere = generation(&row, Some("v"));
         elsewhere.profile_surface_digest = Some("another-surface".into());
         let other_surface = gate(
@@ -1500,20 +1321,17 @@ requirements: {{machines: 1}}
             vec![verification("v", &draft, "passed")],
         );
         assert_eq!(other_surface.promotion(&records, "v"), None);
-        // A pass the generation did not claim for this revision does not.
         let other = gate(
             std::slice::from_ref(&row),
             vec![generation(&row, Some("w"))],
             vec![verification("v", &draft, "passed")],
         );
         assert_eq!(other.promotion(&records, "v"), None);
-        // Nor a pass of content the draft no longer has.
         let rewritten = profile("d", "two", Some("run"));
         assert_eq!(
             bound_pass.promotion(&inventory(&[&rewritten], &[]), "v"),
             None
         );
-        // Nor once the generation was stopped.
         let mut cancelled = generation(&row, Some("v"));
         cancelled.state = "cancelled".into();
         assert_eq!(
@@ -1557,12 +1375,8 @@ requirements: {{machines: 1}}
             refusals(&owned, &running, &current, &removed, None).len(),
             2
         );
-        // Once it ends, the generation may replace it.
         assert!(refusals(&owned, &[], &current, &rewritten, Some("g")).is_empty());
 
-        // Writing a generated profile anywhere but the draft door is refused,
-        // whether a new id or a profile made to say it was generated; an edit
-        // that keeps what it says is not.
         let plain = profile("p", "one", None);
         let base = inventory(&[&plain, &draft], &[]);
         let forged = inventory(&[&profile("p", "one", Some("run")), &draft], &[]);

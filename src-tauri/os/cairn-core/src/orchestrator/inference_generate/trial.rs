@@ -1,36 +1,3 @@
-//! The trial engine behind an unconfirmed profile card.
-//!
-//! A generation's draft is verified in a trial. When the trial passes, its
-//! engine is not unloaded: verification hands it to placement as a request
-//! from [`requester`] (`trial:<generation>`), the way a run's engine is
-//! kept, so the operator can try the model from the profile card before
-//! confirming it. From then on it is an ordinary resident with no pin. The
-//! promotion gate admits it only while its generation's current draft is
-//! exactly what passed ([`Gate::trial_of`]), and placement reserves it for
-//! that requester alone, so nothing else chooses an unconfirmed draft by its
-//! model's name.
-//!
-//! It stops when the card stops waiting for it, decided in one place
-//! ([`verdict`]) and applied by [`settle`]:
-//!
-//! - a revised draft, an edit to the profile, or the generation ending
-//!   without a confirmation each end the gate's admission, and it stops;
-//! - a confirmation with a run waiting on the generation adopts it: the
-//!   trial ran under the ordinary id the run asks for, so the run's request
-//!   finds it resident and nothing reloads, and ordinary residency governs it
-//!   from then on (tenet 1321). A confirmation with no run stops it;
-//! - with no prompt for the pool's idle window it stops, even when nothing
-//!   else wants its machines. That is the window placement already gives a
-//!   resident with no requests, which the operator can set per pool and which
-//!   otherwise scales with what a reload costs; an unconfirmed profile is held
-//!   to it unconditionally, where an ordinary resident only gives way when
-//!   other work waits for its room.
-//!
-//! [`settle`] runs whenever one of those things happens and every
-//! [`SWEEP_EVERY`] otherwise. A prompt after a stop reloads the engine like
-//! any request ([`prompt`]), through placement and the deployment's own
-//! route, which carries its key; the UI never reaches the engine's port.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -55,14 +22,10 @@ use crate::orchestrator::inference_verify::{load_verifications, VerificationRow}
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// How often [`settle`] runs when nothing prompts it.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
-/// How long after a confirmation with no run waiting its engine is still
-/// stopped by a sweep that missed the confirmation itself (a restart).
 const CONFIRMED_GRACE_MS: Ms = 10 * 60_000;
 
-/// Who a generation's trial engine is requested and reserved for.
 pub fn requester(generation: &str) -> String {
     format!("trial:{generation}")
 }
@@ -71,22 +34,14 @@ fn now_ms() -> Ms {
     crate::fleet::unix_time_ms() as Ms
 }
 
-/// What the playground tries a profile with: what it serves, as the
-/// verifier benchmarks it ([`benchmark`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PlaygroundKind {
-    /// One streamed chat reply: a profile that serves conversation, or
-    /// decides over chat logprobs.
     Chat,
-    /// One System One decision.
     Decide,
-    /// Two embeddings and how alike they are.
     Embed,
 }
 
-/// The playground `profile` is tried with; `None` when it declares nothing
-/// the playground can exercise.
 pub fn kind(profile: &InferenceProfile) -> Option<PlaygroundKind> {
     let verbs = cairn_inference::resolve_capabilities(profile, None).verbs;
     let exercised = [
@@ -105,7 +60,6 @@ pub fn kind(profile: &InferenceProfile) -> Option<PlaygroundKind> {
     })
 }
 
-/// Whether `profile` declares image input.
 pub fn accepts_image(profile: &InferenceProfile) -> bool {
     cairn_inference::resolve_capabilities(profile, None)
         .modalities
@@ -113,12 +67,9 @@ pub fn accepts_image(profile: &InferenceProfile) -> bool {
         .contains(&Modality::Image)
 }
 
-/// The largest image a chat prompt carries, as its data URL.
 const IMAGE_LIMIT: usize = 10 << 20;
-/// The most options a choice offers.
 const MOST_OPTIONS: usize = 6;
 
-/// One playground prompt, of the profile's [`PlaygroundKind`].
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(
     tag = "kind",
@@ -126,23 +77,21 @@ const MOST_OPTIONS: usize = 6;
     rename_all_fields = "camelCase"
 )]
 pub enum PlaygroundInput {
-    /// One user message, with an image as a `data:image/...` URL when the
-    /// profile takes images.
     Chat {
         prompt: String,
         #[serde(default)]
         image: Option<String>,
     },
-    /// A question about `text`: yes or no with no options, else one of two
-    /// to six options.
     Decide {
         text: String,
         question: String,
         #[serde(default)]
         options: Vec<String>,
     },
-    /// Two texts to embed and compare.
-    Embed { a: String, b: String },
+    Embed {
+        a: String,
+        b: String,
+    },
 }
 
 impl PlaygroundInput {
@@ -154,8 +103,6 @@ impl PlaygroundInput {
         }
     }
 
-    /// Why it cannot be sent to a profile tried as `kind`, which takes
-    /// images when `images`; `None` when it can.
     pub fn refusal(&self, kind: Option<PlaygroundKind>, images: bool) -> Option<String> {
         let Some(kind) = kind else {
             return Some("this profile serves nothing the playground can try".into());
@@ -221,7 +168,6 @@ impl PlaygroundKind {
     }
 }
 
-/// What one playground call came back with, beside the streamed text.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaygroundReply {
@@ -234,8 +180,6 @@ pub struct PlaygroundReply {
     pub embed: Option<EmbedShown>,
 }
 
-/// A decision as `cairn://models/decide` reports one: each option's
-/// probability.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionShown {
@@ -250,7 +194,6 @@ pub struct OptionShown {
     pub p: f64,
 }
 
-/// Two embeddings, by their width and how alike they are, never the vectors.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbedShown {
@@ -258,28 +201,23 @@ pub struct EmbedShown {
     pub cosine: f64,
 }
 
-/// Where the card's engine stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrialState {
     Loaded,
     Loading,
     Stopped,
-    /// The card no longer awaits confirmation of what its engine runs.
     Unavailable,
 }
 
-/// The card's playground, as its status line shows it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrialStatus {
     pub state: TrialState,
     pub kind: Option<PlaygroundKind>,
     pub accepts_image: bool,
-    /// When it stops if no prompt comes, while it is loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_stop_at: Option<Ms>,
-    /// The idle bound, in words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_window: Option<String>,
     pub detail: String,
@@ -287,9 +225,6 @@ pub struct TrialStatus {
     pub pool: String,
 }
 
-/// When each generation's playground last streamed, and how many of its
-/// calls are in flight. In memory: a restart forgets it, which only makes
-/// an engine stop sooner.
 #[derive(Debug, Clone, Copy, Default)]
 struct Activity {
     streaming: u32,
@@ -302,10 +237,6 @@ fn activity() -> MutexGuard<'static, BTreeMap<String, Activity>> {
     ACTIVITY.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Count a playground call to `generation`'s engine as in flight. One card
-/// runs one call at a time, and a call counts until it has truly ended (a
-/// Stop closes its connection first), so Send and Stop cannot pile requests
-/// up on the engine.
 fn began(generation: &str) -> Result<(), String> {
     let mut table = activity();
     let entry = table.entry(generation.to_string()).or_default();
@@ -327,22 +258,16 @@ fn activity_of(generation: &str) -> Activity {
     activity().get(generation).copied().unwrap_or_default()
 }
 
-/// The cancel flag of each playground call in flight, by stream id.
 static STREAMS: Mutex<BTreeMap<String, Arc<AtomicBool>>> = Mutex::new(BTreeMap::new());
 
 fn streams() -> MutexGuard<'static, BTreeMap<String, Arc<AtomicBool>>> {
     STREAMS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Whether a trial idle since `idle_since` has run past `window` at `now`.
-/// One that is streaming is never idle.
 pub fn due(now: Ms, idle_since: Ms, window: Ms, streaming: bool) -> bool {
     !streaming && now >= idle_since.saturating_add(window)
 }
 
-/// When a trial last saw use: its pass, its own latest request for its
-/// deployment (`requested`, [`models::store::last_asked_by`]), or the end of
-/// its latest playground call.
 fn idle_since(pass: &VerificationRow, requested: Option<Ms>, last_end: Option<Ms>) -> Ms {
     [
         Some(pass.finished_at.unwrap_or(pass.started_at)),
@@ -355,17 +280,13 @@ fn idle_since(pass: &VerificationRow, requested: Option<Ms>, last_end: Option<Ms
     .unwrap_or_default()
 }
 
-/// What becomes of one generation's trial engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Keep,
-    /// Nothing about it is this rule's to decide: it is ordinary now, or a
-    /// later verification holds its deployment.
     Leave,
     Stop(String),
 }
 
-/// The clock one verdict is read against.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clock {
     pub now: Ms,
@@ -374,11 +295,6 @@ pub(crate) struct Clock {
     pub streaming: bool,
 }
 
-/// What becomes of `generation`'s trial engine on `deployment`, kept from
-/// its pass `pass`. `run_waits` says a run was waiting on the generation
-/// when the trial was claimed (its engine runs under the run's ordinary id),
-/// and `others_asked` that someone besides the trial requested the
-/// deployment since the pass.
 pub(crate) fn verdict(
     gate: &Gate,
     inventory: &Inventory,
@@ -409,8 +325,6 @@ pub(crate) fn verdict(
             format!("its generation ended {}", generation.state)
         });
     }
-    // Something admits it ordinarily now: its profile was confirmed, or a
-    // later verification claimed the deployment.
     let confirmed_lately = generation.state == VERIFIED
         && generation
             .finished_at
@@ -424,11 +338,8 @@ pub(crate) fn verdict(
     Verdict::Leave
 }
 
-/// Serialises [`settle`]'s passes.
 static SWEEP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Stop every trial engine [`verdict`] says to stop. Logs rather than
-/// raises: a stop that fails is tried again on the next sweep.
 pub async fn settle(orch: &Orchestrator) {
     match sweep(orch).await {
         Ok(stopped) => {
@@ -466,8 +377,6 @@ async fn sweep(orch: &Orchestrator) -> Result<Vec<String>, String> {
         };
         let id = DeploymentId::from(pass.deployment.as_str());
         let Some(deployment) = inventory.deployments.get(&id) else {
-            // Its deployment left the inventory, and placement releases a
-            // resident whose deployment is gone.
             continue;
         };
         let mine = requester(&generation.id);
@@ -523,8 +432,6 @@ async fn sweep(orch: &Orchestrator) -> Result<Vec<String>, String> {
     Ok(stopped)
 }
 
-/// Run [`settle`] every [`SWEEP_EVERY`] for the life of the process, the
-/// first at once, so a trial a restart left loaded is judged on startup.
 pub fn spawn_sweep(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let mut ticks = tokio::time::interval(SWEEP_EVERY);
@@ -536,8 +443,6 @@ pub fn spawn_sweep(orch: Orchestrator) {
     });
 }
 
-/// What an unconfirmed profile card's engine runs, while the card still
-/// awaits confirmation of exactly that.
 struct Card {
     generation: GenerationRow,
     pass: VerificationRow,
@@ -545,8 +450,6 @@ struct Card {
     deployment: Deployment,
 }
 
-/// The card behind profile artifact `artifact_id`, or why it no longer
-/// awaits confirmation of what its trial engine runs.
 async fn card(db: &LocalDb, artifact_id: &str) -> Result<Card, String> {
     let generation = list_generations(db)
         .await?
@@ -595,7 +498,6 @@ async fn card(db: &LocalDb, artifact_id: &str) -> Result<Card, String> {
     })
 }
 
-/// Where profile artifact `artifact_id`'s playground stands.
 pub async fn status(orch: &Orchestrator, artifact_id: &str) -> Result<TrialStatus, String> {
     let db = &orch.db.local;
     let card = match card(db, artifact_id).await {
@@ -655,15 +557,9 @@ pub async fn status(orch: &Orchestrator, artifact_id: &str) -> Result<TrialStatu
     })
 }
 
-/// The event each streamed piece of a playground reply, and each change in
-/// what its load waits on, is emitted as.
 pub const OUTPUT_EVENT: &str = "inference-trial-output";
-/// The event a playground call's end is emitted as.
 pub const COMPLETE_EVENT: &str = "inference-trial-complete";
 
-/// Send `input` to profile artifact `artifact_id`'s trial engine, loading it
-/// again if it was stopped. Answers the stream id at once; the reply arrives
-/// as [`OUTPUT_EVENT`]s and ends with one [`COMPLETE_EVENT`].
 pub async fn prompt(
     orch: &Orchestrator,
     artifact_id: &str,
@@ -692,7 +588,6 @@ pub async fn prompt(
     Ok(stream_id)
 }
 
-/// Stop playground call `stream_id`, if it is still in flight.
 pub fn cancel(stream_id: &str) -> bool {
     match streams().get(stream_id) {
         Some(flag) => {
@@ -703,8 +598,6 @@ pub fn cancel(stream_id: &str) -> bool {
     }
 }
 
-/// One playground call, on a thread that may block: ask placement for the
-/// trial engine as any request does, then send `input` over its route.
 fn answer(
     orch: &Orchestrator,
     stream_id: &str,
@@ -737,7 +630,6 @@ fn answer(
         input,
         cancel,
         &mut |text| {
-            // Nothing streams onto a card after its Stop.
             if !cancel.load(Ordering::SeqCst) {
                 emit(json!({ "streamId": stream_id, "text": text }));
             }
@@ -828,8 +720,6 @@ requirements: {{machines: 1}}
         }
     }
 
-    /// Generation `g` awaiting confirmation of the profile rendered from
-    /// pass `v` of `draft` on `verify-d-box`.
     fn awaiting(draft: &InferenceProfile) -> (Owned, GenerationRow, VerificationRow) {
         let row = owned(draft, 1);
         let mut generation = generation(&row, Some("v"));
@@ -912,7 +802,6 @@ requirements: {{machines: 1}}
             Verdict::Keep
         );
 
-        // A revised draft: the generation now drafts revision 2, unverified.
         let mut revised = awaiting.clone();
         revised.draft_revision = 2;
         revised.verification_id = None;
@@ -922,7 +811,6 @@ requirements: {{machines: 1}}
             Verdict::Stop(why) if why.contains("no longer what that trial passed")
         ));
 
-        // An edit to the profile.
         let mut edited = profile("");
         edited.served_name = "chat/Other".into();
         let gate = gate_of(&row, &awaiting, &pass);
@@ -939,8 +827,6 @@ requirements: {{machines: 1}}
             Verdict::Stop(_)
         ));
 
-        // Any ending but a confirmation: rejected, cancelled, given up,
-        // exhausted.
         for state in ["cancelled", "gaveUp", "cannotRun", "failed"] {
             let mut ended = awaiting.clone();
             ended.state = state.into();
@@ -973,12 +859,10 @@ requirements: {{machines: 1}}
             verdict(&gate, &records, &confirmed, &pass, &trial, at(2_000), false),
             Verdict::Stop(why) if why.contains("confirmed")
         ));
-        // Once someone else asked for it, it is ordinary demand.
         assert_eq!(
             verdict(&gate, &records, &confirmed, &pass, &trial, at(2_000), true),
             Verdict::Leave
         );
-        // Long after, it is ordinary residency's.
         assert_eq!(
             verdict(
                 &gate,
@@ -992,8 +876,6 @@ requirements: {{machines: 1}}
             Verdict::Leave
         );
 
-        // A run waiting on the generation adopts its engine, which ran under
-        // the run's ordinary id.
         pass.run_id = Some(7);
         pass.deployment = "d-box".into();
         let ordinary = deployment("d-box");

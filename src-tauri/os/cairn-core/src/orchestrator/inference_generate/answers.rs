@@ -1,11 +1,3 @@
-//! The operator's own answers to a generation's questions.
-//!
-//! A generated draft's origin records the preferences the operator gave while
-//! its agent researched it. Only an answer the private answer ledger records
-//! as arriving through an authenticated operator transport (the shared
-//! [`is_operator_transport`] predicate) counts, so an agent's answer, an
-//! ancestor's, or one the agent quotes in its draft never does.
-
 use cairn_common::identity::AppearanceTransport;
 use cairn_inference::OperatorAnswer;
 use serde_json::Value;
@@ -17,12 +9,9 @@ use crate::models::question::{PromptAnswers, Question};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
-/// Who gave the answer the ledger recorded first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answerer {
-    /// An authenticated operator transport: the only answer that counts.
     Operator(AppearanceTransport),
-    /// Anyone else, in words that name them.
     Other(String),
 }
 
@@ -48,9 +37,6 @@ impl Answerer {
     }
 }
 
-/// A `generated` payload as the door passes it on: its `answers` replaced
-/// by the operator's own answers to the caller's open generation
-/// ([`operator_answers`]), whatever the agent submitted.
 pub async fn stamp_operator_answers(
     orch: &Orchestrator,
     caller_job: &str,
@@ -61,7 +47,6 @@ pub async fn stamp_operator_answers(
         return Ok(stamped);
     };
     let Some(generation) = super::open_generation_for_job(&orch.db.local, caller_job).await? else {
-        // The door refuses a caller with no open generation by name.
         return Ok(stamped);
     };
     let answers = operator_answers(orch, &generation).await?;
@@ -72,9 +57,6 @@ pub async fn stamp_operator_answers(
     Ok(stamped)
 }
 
-/// The operator's answers to the questions `generation`'s agent asked, in
-/// the order it asked them: what a generated draft's origin stamps as its
-/// answers.
 pub(crate) async fn operator_answers(
     orch: &Orchestrator,
     generation: &GenerationRow,
@@ -184,9 +166,6 @@ mod tests {
         }
     }
 
-    /// An orchestrator whose issue 7 has the generation's agent `generator`
-    /// (job `j-gen`, run `r-gen`) and its ancestor `builder`, and open
-    /// generation `g1`.
     async fn seeded() -> Orchestrator {
         let orch = crate::authorization::permission::tests::test_orchestrator().await;
         let db = &orch.db.local;
@@ -212,8 +191,6 @@ mod tests {
         }
     }
 
-    /// Ask `text` on the generation's run and answer it with `choice` the way
-    /// the answer surface `surface` does, `actor` being who it authenticated.
     async fn asked_and_answered(
         orch: &Orchestrator,
         text: &str,

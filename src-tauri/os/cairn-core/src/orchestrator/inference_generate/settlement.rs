@@ -1,27 +1,3 @@
-//! The orchestrator's settlement of a verification: the one place a stored
-//! verification outcome becomes observable.
-//!
-//! [`lifecycle::settle_verification`] is the database's half: it promotes a
-//! pass whose profile the operator already confirmed and retries pending
-//! draft removals, and it is idempotent. Settling ends no generation, pass or
-//! fail: a pass's notice tells the agent to write the profile the operator
-//! confirms, a failure the profile caused tells it to write a revised draft,
-//! and a failure the infrastructure caused tells it to verify the same draft
-//! again. [`settle`] runs it and then does what only the orchestrator can:
-//! tells Settings and refreshes what the model catalog offers, delivers the
-//! result to the generation's bound agent, and moves runs on. Normal completion,
-//! an early failure, boot recovery and startup replay all come through here,
-//! so none of them can promote a profile the catalog never hears about, or
-//! end a verification its agent is never told of.
-//!
-//! The agent's result is a notice in its own words, Cairn's sentence about the
-//! verification, never a message from anyone: a `suppressed_wakes` row keyed
-//! by the verification (`inference-verification:<id>`), written once however
-//! often settlement repeats, then a nudge. A crash between the two leaves the
-//! row undelivered, and [`replay`] nudges it again at startup; a crash before
-//! the row leaves it missing, and [`replay`] writes it. Every settled
-//! verification of a generation's draft is reported, pass or fail.
-
 use cairn_db::turso::params;
 
 use super::{get_generation, lifecycle, GenerationRow};
@@ -35,19 +11,14 @@ use crate::orchestrator::wakes::{
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// What a pass of an open generation's draft tells its agent to do next.
 pub(crate) const WRITE_PROFILE: &str = "Passed. Write `cairn:~/profile {}` as the only item of its write; Cairn renders it from this verification for the operator to confirm. Then end your turn.";
 
-/// What a failure the profile caused tells its agent to do next.
 pub(crate) const REDRAFT: &str = "The profile caused this failure. Change what caused it and submit a revised draft; this revision cannot be verified again. If further drafts would only be guesses, end the generation `gaveUp`.";
 
-/// The notice row verification `id`'s result is queued under.
 pub(crate) fn notice_id(verification: &str) -> String {
     format!("inference-verification:{verification}")
 }
 
-/// Settle verification `verification` once its outcome is stored. Logs rather
-/// than raises: the outcome stands either way, and startup settles again.
 pub(crate) async fn settle(orch: &Orchestrator, verification: &str) {
     settle_one(orch, verification).await;
     orch.notifier.emit_change("inference_runs");
@@ -72,10 +43,6 @@ async fn settle_one(orch: &Orchestrator, verification: &str) {
     }
 }
 
-/// Deliver every settlement still owed: each verification of a generation's
-/// draft that ended within the notice horizon is settled again (settling
-/// repeats nothing) and its result queued if it never was, and every result
-/// still undelivered is nudged.
 pub(crate) async fn replay(orch: &Orchestrator) {
     let rows = match load_verifications(&orch.db.local).await {
         Ok(rows) => rows,
@@ -98,8 +65,6 @@ fn owed(row: &VerificationRow, horizon_ms: i64) -> bool {
         && row.finished_at.is_some_and(|at| at > horizon_ms)
 }
 
-/// Queue verification `verification`'s result for its generation's bound
-/// agent unless it already is, and wake the agent while it is undelivered.
 async fn deliver(orch: &Orchestrator, verification: &str) -> Result<(), String> {
     let Some(row) = load_verification(&orch.db.local, verification).await? else {
         return Ok(());
@@ -116,8 +81,6 @@ async fn deliver(orch: &Orchestrator, verification: &str) -> Result<(), String> 
     if generation.job_id.is_empty() {
         return Ok(());
     }
-    // Cancelled because its generation ended: the agent was stopped or gave
-    // up, and has nothing to do with the news but be woken by it.
     if row.outcome == crate::orchestrator::inference_verify::CANCELLED && !generation.is_open() {
         return Ok(());
     }
@@ -136,7 +99,6 @@ async fn deliver(orch: &Orchestrator, verification: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Write the result's notice row once; whether it is still undelivered.
 pub(crate) async fn queue(
     owning: &LocalDb,
     job_id: &str,
@@ -194,8 +156,6 @@ pub(crate) async fn queue(
         .map_err(|error| error.to_string())
 }
 
-/// Wake `job_id` for its owed result, if it is idle; a job busy with a turn
-/// takes it at its next tool boundary.
 async fn wake(orch: &Orchestrator, job_id: &str) {
     let (owned, job) = (orch.clone(), job_id.to_string());
     let nudged = tokio::task::spawn_blocking(move || {
@@ -221,10 +181,6 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// Cairn's sentence about how verification `row` of `generation`'s draft
-/// ended, what it recorded, and where the generation and its run now stand.
-/// Measurements are named for what they are: the engine load is the load time,
-/// and a first start's weight download is a separate, one-time figure.
 pub(crate) fn notice(
     row: &VerificationRow,
     generation: &GenerationRow,
@@ -313,8 +269,6 @@ pub(crate) fn notice(
     out
 }
 
-/// What a failure the infrastructure caused tells its agent to do next: the
-/// draft was not judged, so the same draft is verified again as it stands.
 pub(crate) fn reverify(profile: &str, pool: &str) -> String {
     format!(
         "Cairn's side caused this failure, not your profile: the draft was not judged. Do not edit it. Verify the same draft again: patch cairn://inference/profiles/{profile} {{verify:{{pool:\"{pool}\"}}}}, then end your turn."

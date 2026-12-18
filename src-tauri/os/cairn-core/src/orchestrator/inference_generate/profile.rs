@@ -1,21 +1,3 @@
-//! The profile a generation ends in, which the operator confirms.
-//!
-//! A generation's agent drafts a profile and verifies it; the draft runs on
-//! the pool's machines only through that verification, which is the trial.
-//! Once the trial passes, the agent writes `cairn:~/profile {}` and Cairn
-//! renders the artifact itself ([`render_for_write`]): Cairn's reading of the
-//! draft as written and a table of what the trial measured, in plain
-//! markdown with no hashes, digests, JSON or `cairn://inference` addresses
-//! (tenet 1479). The agent supplies nothing but the request.
-//!
-//! The stored artifact is bound to exactly what it shows: the generation's
-//! draft revision, its runnable surface and the passing verification
-//! ([`bind`]). Any new draft clears that binding. Confirming the artifact
-//! ([`before_confirm`]) checks the binding still holds, records the
-//! confirmation, promotes the draft and ends the generation verified; a
-//! binding the draft has moved past is refused, and its agent writes a fresh
-//! profile.
-
 use std::collections::BTreeMap;
 
 use cairn_db::turso::params;
@@ -32,31 +14,19 @@ use crate::orchestrator::inference_wording::{bytes, duration};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The artifact a generation's agent writes once its trial passes.
 pub const PROFILE_ARTIFACT: &str = super::launch::PROFILE_ARTIFACT;
 
-/// The refusal of a profile write that carries anything.
 pub const SEND_EMPTY: &str = "Cairn writes the profile from your verified draft; send {}";
 
-/// The refusal of a confirmation the draft has moved past.
 pub const STALE: &str =
     "The draft changed after this profile was shown; its agent writes a fresh one";
 
-/// Every profile write (render, store, bind) and every confirmation (check,
-/// save, artifact flip) takes this in turn. Without it a write rendered while
-/// the generation was open could store a newer version after a confirmation
-/// saved the profile, leaving the saved profile's gate naming a version that
-/// can never be confirmed. With it, a write that waits behind a confirmation
-/// finds the generation ended and stores nothing, and a confirmation that
-/// waits behind a write sees it bound.
 static PROFILE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Take the profile turn; hold it across the whole write or confirmation.
 pub async fn profile_turn() -> tokio::sync::MutexGuard<'static, ()> {
     PROFILE_TURN.lock().await
 }
 
-/// The newest version of `job_id`'s profile artifact, in its owning database.
 async fn latest_profile_artifact(owning: &LocalDb, job_id: &str) -> Result<Option<String>, String> {
     owning
         .query_opt(
@@ -69,7 +39,6 @@ async fn latest_profile_artifact(owning: &LocalDb, job_id: &str) -> Result<Optio
         .map_err(|error| error.to_string())
 }
 
-/// A generation's current draft and the runnable surface it would run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
     pub profile: String,
@@ -77,12 +46,9 @@ pub struct Draft {
     pub revision: i64,
     pub surface: Value,
     pub digest: String,
-    /// Cairn's reading of the draft, snapshotted for this revision;
-    /// explanation only, never part of what is verified or saved.
     pub summary: Option<DraftSummary>,
 }
 
-/// `generation`'s draft as the inventory holds it now.
 pub fn current_draft(generation: &GenerationRow, inventory: &Inventory) -> Result<Draft, String> {
     let profile = generation
         .draft_profile
@@ -108,8 +74,6 @@ pub fn current_draft(generation: &GenerationRow, inventory: &Inventory) -> Resul
     })
 }
 
-/// The open generation whose current draft `profile` is, if any. Only that
-/// generation's own agent verifies it.
 pub async fn open_draft_owner(
     db: &LocalDb,
     profile: &str,
@@ -124,7 +88,6 @@ pub async fn open_draft_owner(
     .next())
 }
 
-/// The newest generation `job_id`'s agent runs, open or ended.
 async fn generation_of_job(db: &LocalDb, job_id: &str) -> Result<Option<GenerationRow>, String> {
     Ok(select_generations(
         db,
@@ -136,20 +99,15 @@ async fn generation_of_job(db: &LocalDb, job_id: &str) -> Result<Option<Generati
     .next())
 }
 
-/// What a rendered profile shows, to bind once it is stored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingBinding {
     pub generation: String,
     pub revision: i64,
-    /// The whole draft's digest, as its verification ran it.
     pub draft_digest: String,
     pub verification: String,
     pub surface_digest: String,
 }
 
-/// The profile artifact `job_id`'s agent asked for with `payload`, rendered
-/// by Cairn from its generation's passing trial, and what to bind it to. `None`
-/// when `job_id` runs no generation, so the write is an ordinary one.
 pub async fn render_for_write(
     orch: &Orchestrator,
     job_id: &str,
@@ -226,7 +184,6 @@ pub async fn render_for_write(
     )))
 }
 
-/// The profile artifact: `{title, summary, content}`.
 pub fn render(
     generation: &GenerationRow,
     verification: &VerificationRow,
@@ -259,8 +216,6 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// Words of `text` that read as a commit or digest (seven or more hex
-/// digits) dropped: an engine reports its version with its build's commit.
 fn plain(text: &str) -> String {
     text.split_whitespace()
         .filter(|word| {
@@ -274,7 +229,6 @@ fn plain(text: &str) -> String {
         .join(" ")
 }
 
-/// Per-machine memory against what the pool's machines have.
 fn memory_cell(per_machine: &BTreeMap<String, u64>, summary: Option<&DraftSummary>) -> String {
     per_machine
         .iter()
@@ -297,8 +251,6 @@ fn memory_cell(per_machine: &BTreeMap<String, u64>, summary: Option<&DraftSummar
         .join("; ")
 }
 
-/// What the profile shows: Cairn's reading of the draft, what the trial
-/// measured and what it checked.
 pub fn render_content(
     verification: &VerificationRow,
     measured: Option<&LoadRow>,
@@ -433,8 +385,6 @@ pub fn render_content(
     out
 }
 
-/// Bind generation `binding.generation` to the profile artifact `artifact_id`
-/// just stored from `binding`, if the draft and its pass still stand.
 pub async fn bind(
     orch: &Orchestrator,
     binding: &PendingBinding,
@@ -470,24 +420,12 @@ pub async fn bind(
     Ok(())
 }
 
-/// What confirming a generation's profile did.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SavedProfile {
-    /// The artifact version confirmed: exactly the one the binding names.
     pub artifact_id: String,
-    /// The generation this confirmation ended, to announce once the
-    /// artifact is confirmed.
     pub ended: Option<GenerationRow>,
 }
 
-/// Before `job_id`'s gated artifact is confirmed: when its agent runs a
-/// generation, save the profile it shows. The binding must still name the
-/// latest profile artifact, the current draft revision and surface, and its
-/// passing verification; otherwise the confirmation is refused with
-/// [`STALE`]. Then the confirmation is recorded, the draft promoted and the
-/// generation ended verified. Repeating it once saved changes nothing.
-/// `None` when `job_id` runs no generation. Runs inside the profile turn
-/// (`checkpoints::confirm_artifact`), so no profile write lands beside it.
 pub(crate) async fn before_confirm(
     orch: &Orchestrator,
     owning: &LocalDb,
@@ -515,8 +453,6 @@ pub(crate) async fn before_confirm(
         return Err(stale());
     }
     if generation.state == VERIFIED && generation.profile_confirmed_at.is_some() {
-        // A confirmation that saved the profile but stopped before its
-        // artifact was flipped: finish it, announcing the ending again.
         return Ok(Some(SavedProfile {
             artifact_id,
             ended: Some(generation),
@@ -571,7 +507,6 @@ pub(crate) async fn before_confirm(
             ended: ended.then_some(row),
         })),
         Err(error) => {
-            // Nothing was saved, so the confirmation does not stand either.
             let _ = db
                 .execute(
                     "UPDATE inference_generations SET profile_confirmed_at = NULL
@@ -584,7 +519,6 @@ pub(crate) async fn before_confirm(
     }
 }
 
-/// After the confirmed artifact is stored: announce the generation it ended.
 pub(crate) async fn after_confirm(orch: &Orchestrator, saved: &SavedProfile) {
     if let Some(row) = &saved.ended {
         super::lifecycle::ended_here(orch, row).await;
@@ -682,8 +616,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The profile the operator confirms shows the trial's numbers in plain
-    /// markdown, and never a hash, digest, JSON or an inference address.
     #[test]
     fn the_profile_shows_what_the_trial_measured_and_nothing_machine_shaped() {
         let summary = draft_summary();
@@ -719,8 +651,6 @@ mod tests {
         }
     }
 
-    /// A trial that measured little says what it did not measure rather
-    /// than leaving a row out or inventing it.
     #[test]
     fn an_unmeasured_figure_says_so() {
         let mut bare = verification();
@@ -749,9 +679,6 @@ mod tests {
         assert!(!content.contains("Decode"), "{content}");
     }
 
-    /// The profile write and its confirmation end to end: the write
-    /// handler's own steps in its order, and the operator's confirmation
-    /// through the confirmation door.
     mod saving {
         use std::collections::BTreeMap;
         use std::sync::Arc;
@@ -799,7 +726,6 @@ requirements:
                 .unwrap();
         }
 
-        /// Job j1 on issue 7 runs generation g1, its draft `a` written once.
         async fn seeded(name: &str) -> Orchestrator {
             let root = tempfile::tempdir().unwrap().keep();
             let state = Arc::new(DbState::new(
@@ -872,7 +798,6 @@ requirements:
             orch
         }
 
-        /// Verification `id` of g1's draft as it stands now passes.
         async fn pass(db: &LocalDb, id: &str) {
             let generation = g1(db).await;
             db.execute(
@@ -901,12 +826,10 @@ requirements:
             get_generation(db, "g1").await.unwrap().unwrap()
         }
 
-        /// The verification that promoted the draft, if one did.
         async fn promoted(db: &LocalDb) -> Option<String> {
             load_owned(db).await.unwrap().remove("a").unwrap().promoted
         }
 
-        /// j1's profile versions, oldest first: `(id, confirmed)`.
         async fn versions(db: &LocalDb) -> Vec<(String, bool)> {
             db.query_all(
                 "SELECT id, confirmed FROM artifacts WHERE job_id = 'j1' AND output_name = 'profile'
@@ -918,8 +841,6 @@ requirements:
             .unwrap()
         }
 
-        /// What `write cairn:~/profile {}` does after its write turn is
-        /// taken: render from the pass, store the version, bind it.
         async fn write_in_turn(orch: &Orchestrator) -> Result<String, String> {
             let (rendered, binding) = render_for_write(orch, "j1", &json!({}))
                 .await?
@@ -956,10 +877,6 @@ requirements:
             confirm_gated_artifact(orch, "j1", &operator(), None).await
         }
 
-        /// The operator's confirmation saves exactly the version the pass
-        /// rendered: that artifact confirmed, the draft promoted by that
-        /// pass and the generation verified. Nothing is written before the
-        /// pass, twice for one pass, or after the save.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn confirming_saves_exactly_the_profile_the_pass_rendered() {
             let orch = seeded("profile-confirm-saves").await;
@@ -1004,9 +921,6 @@ requirements:
             assert_eq!(versions(&db).await, vec![(v1, true)]);
         }
 
-        /// A profile the draft has moved past is refused with its artifact
-        /// unconfirmed and nothing saved; the revised draft's pass renders a
-        /// second version, and confirming that one saves it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_stale_profile_is_refused_and_the_revision_s_profile_saves() {
             let orch = seeded("profile-confirm-stale").await;
@@ -1014,7 +928,6 @@ requirements:
             pass(&db, "v1").await;
             let v1 = write(&orch).await.unwrap();
 
-            // The binding no longer matches the runnable surface.
             db.execute(
                 "UPDATE inference_generations SET profile_surface_digest = 'elsewhere' WHERE id = 'g1'",
                 (),
@@ -1029,7 +942,6 @@ requirements:
             assert!(g1(&db).await.is_open());
             assert_eq!(promoted(&db).await, None);
 
-            // A new draft revision clears the binding.
             draft(&db, ARGS_2).await;
             assert!(confirm(&orch).await.is_err());
             assert_eq!(versions(&db).await, vec![(v1.clone(), false)]);
@@ -1052,10 +964,6 @@ requirements:
             assert_eq!(promoted(&db).await.as_deref(), Some("v2"));
         }
 
-        /// A write that stops after storing its version but before binding
-        /// it leaves nothing confirmable; its agent's rewrite renders afresh.
-        /// A confirmation that arrives while that rewrite holds the write
-        /// turn waits for it, then saves the rewritten version.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_confirmation_waits_for_the_write_in_progress_and_saves_what_it_bound() {
             let orch = seeded("profile-confirm-race").await;
@@ -1128,8 +1036,6 @@ requirements:
             assert_eq!(promoted(&db).await.as_deref(), Some("v1"));
         }
 
-        /// A write that queues behind a confirmation finds the generation
-        /// ended and stores nothing.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_write_queued_behind_a_confirmation_stores_nothing() {
             let orch = seeded("profile-write-queued").await;
@@ -1137,7 +1043,6 @@ requirements:
             pass(&db, "v1").await;
             let v1 = write(&orch).await.unwrap();
 
-            // Both wait on the turn, the confirmation first; the turn is fair.
             let turn = profile_turn().await;
             let confirming = cairn_common::task::spawn({
                 let orch = orch.clone();
@@ -1162,8 +1067,6 @@ requirements:
             assert_eq!(g1(&db).await.state, VERIFIED);
         }
 
-        /// A confirmation that saved the profile but stopped before flipping
-        /// its artifact completes when retried.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_retried_confirmation_finishes_what_a_crash_left() {
             let orch = seeded("profile-confirm-retry").await;
@@ -1186,7 +1089,6 @@ requirements:
             assert_eq!(versions(&db).await, vec![(v1.clone(), true)]);
             assert_eq!(promoted(&db).await.as_deref(), Some("v1"));
 
-            // Confirming again changes nothing.
             confirm(&orch).await.unwrap();
             assert_eq!(versions(&db).await, vec![(v1, true)]);
             assert_eq!(g1(&db).await.state, VERIFIED);

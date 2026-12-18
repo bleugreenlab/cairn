@@ -1,30 +1,3 @@
-//! Starting a generation: an ordinary issue whose one agent the operator can
-//! watch and message (tenet 1364).
-//!
-//! [`launch`] files `Run <model> on <pool>` in the project
-//! Settings has open, records the generation `starting` in the private ledger
-//! under the id its execution will take, and only then starts the
-//! `inference-generate` recipe on the issue through the ordinary start, so the
-//! agent's model is chosen by ordinary selection and its execution can be held
-//! or queued like any other.
-//!
-//! [`admit_launch`] runs at the ordinary launch handoff
-//! (`jobs::start_prepared_job_session`) for every job of an execution, before
-//! admission can queue or spawn it. A generation's execution admits exactly
-//! one job, the job of its one agent node: the first launch of that job binds
-//! the generation to it (job and node), and every launch of another job in the
-//! execution is refused. The binding exists before any process does, so the
-//! generation's doors never see an agent they cannot place.
-//!
-//! The generation's scope is enforced at Cairn's resource gate, which sees
-//! only Cairn's verbs, so both refuse a backend that keeps provider-native
-//! shell or file-edit tools ([`AgentBackend::native_tools_removed`]): before
-//! anything is filed when the selection it would make is known, and at every
-//! launch of the bound job, whose model a selection patch can move. Neither
-//! substitutes another model.
-//!
-//! [`AgentBackend::native_tools_removed`]: crate::backends::AgentBackend::native_tools_removed
-
 use std::collections::BTreeMap;
 
 use cairn_db::turso::params;
@@ -37,30 +10,16 @@ use crate::models::{ConfirmPolicy, ExecutionSnapshot, RecipeNode, RecipeNodeType
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The shipped recipe a generation's issue runs.
 pub const RECIPE: &str = "inference-generate";
 
-/// Filed, with its execution named, and its agent not yet launched.
 pub const STARTING: &str = "starting";
 
-/// Ended before its agent ran: the start failed, the launch was refused, or
-/// the execution ended first. Its outcome says why.
 pub const LAUNCH_FAILED: &str = "launchFailed";
 
-/// The mode of a generation run by an ordinary issue's agent.
 pub const AGENT_MODE: &str = "agent";
 
-/// The artifact a generation ends in: the profile Cairn renders from its
-/// passing verification, which the operator confirms to save.
 pub const PROFILE_ARTIFACT: &str = "profile";
 
-/// The one agent node a generation's snapshot runs, or why the topology is
-/// not one Cairn can bind: anything that would run a second agent, open a pull
-/// request or act on its own is refused, whichever recipe file or override
-/// produced it. The agent's one output contract is the profile artifact the
-/// operator confirms ([`profile_node`]), so a turn end without it leaves the
-/// agent waiting rather than complete, and the generation ends only through
-/// its own outcome, the operator, or that confirmation.
 pub(crate) fn sole_agent(snapshot: &ExecutionSnapshot) -> Result<&RecipeNode, String> {
     let agent = only_agent(&snapshot.recipe.nodes)?;
     if snapshot.recipe.edges.iter().any(|edge| {
@@ -75,8 +34,6 @@ pub(crate) fn sole_agent(snapshot: &ExecutionSnapshot) -> Result<&RecipeNode, St
     Ok(agent)
 }
 
-/// The recipe's one artifact node: `profile`, confirmed by the operator, fed
-/// by the agent's context output and ending the graph.
 fn profile_node<'s>(
     snapshot: &'s ExecutionSnapshot,
     agent: &RecipeNode,
@@ -127,9 +84,6 @@ fn profile_node<'s>(
     Ok(profile)
 }
 
-/// Whether an execution's stored snapshot runs a generation that ends in the
-/// confirmed profile; `None` when the execution or its snapshot cannot be
-/// read, which proves nothing either way.
 pub(crate) async fn ends_in_profile(owning: &LocalDb, execution_id: &str) -> Option<bool> {
     let snapshot = stored_snapshot(owning, execution_id).await.ok()?;
     let agent = only_agent(&snapshot.recipe.nodes).ok()?;
@@ -175,7 +129,6 @@ fn only_agent(nodes: &[RecipeNode]) -> Result<&RecipeNode, String> {
     }
 }
 
-/// Why `model` on `backend` cannot run a generation's agent.
 fn native_tools_refusal(model: &str, backend: &str) -> Option<String> {
     crate::backends::backend_for_name(Some(backend))
         .native_tools_removed()
@@ -191,9 +144,6 @@ fn native_tools_refusal(model: &str, backend: &str) -> Option<String> {
         })
 }
 
-/// The refusal the selection `snapshot`'s agent would make now earns, when
-/// that selection can be predicted. A prediction that cannot be made is left
-/// to the launch, which decides again with the model it actually chose.
 fn predicted_refusal(
     orch: &Orchestrator,
     project_id: &str,
@@ -222,7 +172,6 @@ fn predicted_refusal(
     native_tools_refusal(&model, &backend)
 }
 
-/// The operator's landing page, without internal ids or agent instructions.
 fn filing(model: &str, pool: &str) -> (String, String) {
     (
         format!("Run {model} on {pool}"),
@@ -230,13 +179,10 @@ fn filing(model: &str, pool: &str) -> (String, String) {
     )
 }
 
-/// Tenet 1480: on Apple silicon Cairn runs local models on oMLX unless oMLX
-/// cannot serve the model.
 const APPLE_ENGINE_RULE: &str = "On Apple silicon, draft on oMLX (omlx-metal); choose another \
      engine only when oMLX cannot serve the model, and say why with a citation. oMLX serves \
      image input, embeddings, reranking and decisions as well as chat.";
 
-/// Private launch context; regeneration also preserves this on the issue.
 fn launch_prompt(
     id: &str,
     model: &str,
@@ -301,14 +247,10 @@ fn launch_prompt(
     description
 }
 
-/// The longest run of backticks in `text`, so a fence around it is longer.
 fn longest_backtick_run(text: &str) -> usize {
     text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
 }
 
-/// Whether the issue `issue_id` holds `target`'s literal saved body, read back
-/// from the database that owns it. A regeneration is not recorded, so never
-/// dispatched, unless its snapshot is readable from its issue.
 async fn snapshot_on_issue(
     owning: &LocalDb,
     issue_id: &str,
@@ -347,10 +289,6 @@ async fn snapshot_on_issue(
     }
 }
 
-/// Write the generation's row and, for a regeneration, its capture in one
-/// private transaction: a regeneration never starts without the capture its
-/// first accepted draft is checked against, and a capture that no longer
-/// holds leaves no generation behind.
 async fn record(
     db: &LocalDb,
     row: &GenerationRow,
@@ -365,8 +303,6 @@ async fn record(
             if let Some(target) = &target {
                 super::replacement::record_in(conn, &row.id, target).await?;
             }
-            // A run's generation is bound to it before its agent can start,
-            // so the wish to keep what verifies loaded survives any crash.
             if let Some(run) = run {
                 let bound = conn
                     .execute(
@@ -388,32 +324,12 @@ async fn record(
     .map_err(|error| error.to_string())
 }
 
-/// A started generation and the ordinary issue it runs on.
 #[derive(Debug, Clone)]
 pub struct LaunchedGeneration {
-    /// Still `starting`: its agent binds when it launches.
     pub generation: GenerationRow,
     pub issue_uri: String,
 }
 
-/// Start generating a profile for `model` on `pool` as an ordinary issue in
-/// `project_id`, and answer its generation with the issue's URI.
-/// `run` is an operator's run that wants what it verifies kept loaded: the
-/// generation is bound to it in the transaction that records it.
-/// `replacement` names an existing profile to regenerate in place; only the
-/// operator's start reaches this with one. `build` is a build's repository
-/// the operator chose, which the agent is asked to run.
-///
-/// Everything that can be refused is refused before the issue exists: a team
-/// project, a replacement target that cannot be regenerated as it stands, the
-/// preflight, a recipe that is not one agent, and a backend the selection
-/// would choose that keeps native tools. A start that fails after the issue
-/// exists ends the generation `launchFailed` on that issue, or records no
-/// generation at all, and the error names the issue. Nothing reaches dispatch
-/// until a regeneration's saved snapshot reads back from its issue and its
-/// capture is recorded with its generation. Launch never writes the inventory
-/// or the ownership ledger. Every machine's hardware is its executor's report:
-/// a pool with a machine that reports none is refused by the preflight.
 pub async fn launch(
     orch: &Orchestrator,
     project_id: &str,
@@ -470,14 +386,13 @@ pub async fn launch(
         .get_mut(agent_id)
         .ok_or("generation agent has no snapshot")?;
     agent_snapshot.prompt.push_str(&format!("\n\n{prompt}"));
-    // Tracking refreshes must not discard this generation-specific launch context.
+    // WHY: Snapshot refresh would otherwise overwrite the generation-specific prompt.
     agent_snapshot.edited_keys.insert("prompt".to_string());
     let customization =
         crate::models::LaunchCustomization::Snapshot(crate::models::SnapshotOverrides {
             recipe: Some(snapshot.recipe.clone()),
             agents: Some(agents),
         });
-    // Filed without work: the execution starts only once the ledger names it.
     let issue = crate::issues::mutations::create_issue_in_project(
         orch,
         &project_key,
@@ -555,8 +470,6 @@ pub async fn launch(
         ));
     }
     orch.notifier.emit_change("inference_generations");
-    // The issue is new, so this finds no run; it is the same rule every
-    // later binding applies, and a run that started in between is caught.
     if let Err(error) = super::scope::mark_issue_runs(&orch.db.local, &id, &issue.issue_id).await {
         let _ = end_starting(&orch.db.local, &owning, clock, &row, &error).await;
         orch.notifier.emit_change("comments");
@@ -601,7 +514,6 @@ pub async fn launch(
     })
 }
 
-/// The ordinary issue a generation runs on, by its canonical URI.
 pub async fn issue_uri(orch: &Orchestrator, generation: &GenerationRow) -> Option<String> {
     let issue_id = generation.issue_id.clone()?;
     let owning = cairn_core_base::routing::owning_db_for_project(&orch.db, &generation.project_id)
@@ -629,8 +541,6 @@ pub async fn issue_uri(orch: &Orchestrator, generation: &GenerationRow) -> Optio
         .flatten()
 }
 
-/// End a generation that is still `starting`. Answers whether this call
-/// ended it.
 async fn fail_starting(db: &LocalDb, id: &str, reason: &str) -> Result<bool, String> {
     let (id, outcome) = (
         id.to_string(),
@@ -654,8 +564,6 @@ async fn fail_starting(db: &LocalDb, id: &str, reason: &str) -> Result<bool, Str
     .map_err(|error| error.to_string())
 }
 
-/// Tell an issue whose generation failed before it was recorded: there is no
-/// row to end, so the issue alone says the launch failed.
 async fn tell_unrecorded(
     orch: &Orchestrator,
     owning: &LocalDb,
@@ -682,11 +590,6 @@ async fn tell_unrecorded(
     orch.notifier.emit_change("comments");
 }
 
-/// End `generation`, still `starting`, and say so on its ordinary issue,
-/// where the operator watches it: the private row alone would leave the issue
-/// looking as if work were under way. Answers whether this call ended it, and
-/// only that call writes the note, so it is written once. A note that cannot
-/// be written is logged; the generation has ended either way.
 async fn end_starting(
     private: &LocalDb,
     owning: &LocalDb,
@@ -723,8 +626,6 @@ async fn end_starting(
     Ok(true)
 }
 
-/// The comment that tells a generation's issue its launch failed. `recorded`
-/// says whether the generation's row exists to carry `launchFailed`.
 async fn note_failed_launch(
     owning: &LocalDb,
     clock: &dyn cairn_core_base::services::Clock,
@@ -778,7 +679,6 @@ async fn generation_for_execution(
     .pop())
 }
 
-/// A job as its launch admission reads it.
 struct JobFacts {
     issue_id: Option<String>,
     execution_id: Option<String>,
@@ -838,18 +738,11 @@ async fn stored_snapshot(db: &LocalDb, execution_id: &str) -> Result<ExecutionSn
         .map_err(|error| format!("its execution's snapshot does not parse: {error}"))
 }
 
-/// How a launch in a generation's execution was refused.
 enum Refusal {
-    /// The generation cannot go on: nothing else will bind it.
     Ends(String),
-    /// This job may not launch; the generation is untouched.
     Job(String),
 }
 
-/// Admit the launch of `job_id` in `execution_id` on `backend`, binding the
-/// generation the execution hosts to it when it is that generation's agent.
-/// An execution that hosts no generation admits every launch. A lookup that
-/// fails refuses: a generation's job is never let through on a missing row.
 pub(crate) async fn admit_launch(
     orch: &Orchestrator,
     execution_id: &str,
@@ -923,9 +816,6 @@ async fn bind(
                 generation.job_id
             )));
         }
-        // The bound agent launching again (a cold resume, a restart): a
-        // selection patch moves its model from its next turn, so its backend
-        // is asked again.
         return match native_tools_refusal(&model, backend) {
             Some(why) => Err(Refusal::Job(why)),
             None => Ok(()),
@@ -972,7 +862,6 @@ async fn bind(
     if claimed {
         return Ok(());
     }
-    // Another launch bound it first: only the same job is let through.
     match generation_for_execution(private, execution_id).await {
         Ok(Some(current)) if current.job_id == job_id => Ok(()),
         Ok(_) => Err(Refusal::Job(format!(
@@ -982,7 +871,6 @@ async fn bind(
     }
 }
 
-/// The model a job runs, as its launch stored it.
 async fn owning_job_model(db: &LocalDb, job_id: &str) -> Result<String, String> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -1005,10 +893,6 @@ async fn owning_job_model(db: &LocalDb, job_id: &str) -> Result<String, String> 
     .map(Option::unwrap_or_default)
 }
 
-/// Bind a `starting` generation to its agent's job and node, once, and in
-/// the same transaction mark every run already on its issue (the bound job's
-/// prepared run among them). A binding never commits without those markers:
-/// if they cannot be written, the binding rolls back with them.
 async fn claim(
     db: &LocalDb,
     id: &str,
@@ -1045,11 +929,9 @@ async fn claim(
     .map_err(|error| error.to_string())
 }
 
-/// Where a `starting` generation's execution stands.
 #[derive(Debug, PartialEq, Eq)]
 enum ExecutionState {
     Missing,
-    /// Held, queued, or with a job yet to end: its agent may still launch.
     Live,
     Ended(String),
 }
@@ -1089,13 +971,6 @@ async fn execution_state(db: &LocalDb, execution_id: &str) -> Result<ExecutionSt
     .map_err(|error| error.to_string())
 }
 
-/// End every generation left `starting` that can no longer bind: its
-/// execution was never created (a start interrupted between the ledger row and
-/// the execution insert) or ended before its agent launched. A held or queued
-/// execution keeps its generation `starting`, however long it waits. Run at
-/// startup only, when no launch is between those two writes. A generation that
-/// cannot be settled is logged and stays `starting`; it never keeps the rest
-/// from settling. Answers how many it ended.
 pub async fn reconcile_starting(orch: &Orchestrator) -> Result<usize, String> {
     let starting = select_generations(
         &orch.db.local,
@@ -1110,8 +985,6 @@ pub async fn reconcile_starting(orch: &Orchestrator) -> Result<usize, String> {
     Ok(ended)
 }
 
-/// Settle each generation in turn with `settle`, answering how many it ended.
-/// One whose settling fails is logged and skipped.
 async fn settle_each<'a, F, Fut>(starting: &'a [GenerationRow], mut settle: F) -> usize
 where
     F: FnMut(&'a GenerationRow) -> Fut,
@@ -1131,10 +1004,6 @@ where
     ended
 }
 
-/// End `generation`, still `starting`, if it can no longer bind: it names no
-/// execution, or its execution was never created or ended before its agent
-/// launched. A held or queued execution keeps it waiting. Its issue is told
-/// when this ends it. Answers whether this call ended it.
 pub(super) async fn settle_starting(
     orch: &Orchestrator,
     generation: &GenerationRow,
@@ -1175,8 +1044,6 @@ mod tests {
 
     const SHIPPED: &str = include_str!("../../../../../packs/core/recipes/inference-generate.yaml");
 
-    /// The shipped recipe as one snapshot. Parsing mints fresh node ids, so
-    /// everything a test compares comes from this one parse.
     fn shipped_snapshot() -> ExecutionSnapshot {
         let recipe = crate::models::RecipeFile::from_yaml(SHIPPED)
             .expect("the shipped recipe parses")
@@ -1225,15 +1092,11 @@ mod tests {
         let config = profile.artifact_config.as_ref().unwrap();
         assert_eq!(config.name, PROFILE_ARTIFACT);
         assert_eq!(config.confirm_policy, ConfirmPolicy::User);
-        // Its output contract keeps it from completing at a turn end that
-        // has not written the profile.
         assert!(!crate::execution::jobs::is_long_running_node(
             &snapshot, &agent.id, true
         ));
     }
 
-    /// Both the launch prompt and the profiler's own instructions put an
-    /// Apple pool on oMLX unless oMLX cannot serve the model (tenet 1480).
     #[test]
     fn the_profiler_is_told_to_draft_on_omlx_on_apple_silicon() {
         let prompt = launch_prompt("g1", "org/M", "studio", None, None);
@@ -1274,8 +1137,6 @@ mod tests {
             .retain(|node| node.node_type != RecipeNodeType::Agent);
         assert!(sole_agent(&none).unwrap_err().contains("runs 0"));
 
-        // An override that hangs anything off the agent's control port (even
-        // an instruction) would make it complete at turn end.
         let mut completing = snapshot.clone();
         let mut onward = completing
             .recipe
@@ -1290,8 +1151,6 @@ mod tests {
             .unwrap_err()
             .contains("control edge leaves it"));
 
-        // The profile artifact is required, confirmed by the operator, and
-        // written by the agent.
         let mut unended = snapshot.clone();
         unended
             .recipe
@@ -1319,11 +1178,6 @@ mod tests {
             .contains("must write the profile artifact"));
     }
 
-    /// One test per backend that can serve an agent session: Claude's launch
-    /// removes its built-ins (`--tools ""`) and Codex opens a gate-held run's
-    /// thread Cairn-only, so both run the agent; agy keeps helpers of its
-    /// own, so it is refused by name, without another model put in its
-    /// place; a backend that has not shown the removal is refused too.
     #[test]
     fn only_a_backend_that_removes_native_tools_runs_the_generations_agent() {
         assert_eq!(native_tools_refusal("opus", "claude"), None);
@@ -1361,9 +1215,6 @@ mod tests {
         }
     }
 
-    /// A regeneration keeps a concise issue description. Its launch prompt adds
-    /// the disclosure and ends with the profile exactly as saved, secret
-    /// references unexpanded, in a fence its own backticks cannot close.
     #[test]
     fn a_regeneration_keeps_the_ordinary_title_and_carries_its_saved_profile_literally() {
         let id = "8f899588-262a-43e7-95eb-36c4698298ae";
@@ -1408,9 +1259,6 @@ mod tests {
         assert_eq!(longest_backtick_run("none"), 0);
     }
 
-    /// A run's generation is bound to the run in the transaction that records
-    /// it, so no crash can leave it unbound; a run that already ended records
-    /// no generation at all.
     #[tokio::test]
     async fn a_runs_generation_is_bound_as_it_is_recorded_or_not_recorded() {
         let db = seeded("generation-record-run").await;
@@ -1452,8 +1300,6 @@ mod tests {
             .is_none());
     }
 
-    /// A capture that no longer holds rolls back the generation row it was
-    /// to be recorded with, so nothing is left to dispatch.
     #[tokio::test]
     async fn a_capture_that_does_not_hold_records_no_generation() {
         let db = seeded("generation-record-capture").await;
@@ -1471,8 +1317,6 @@ mod tests {
         assert_eq!(current(&db).await.state, STARTING);
     }
 
-    /// A regeneration goes on only once its issue reads back the literal
-    /// saved body.
     #[tokio::test]
     async fn a_regeneration_starts_only_once_its_snapshot_reads_back_from_its_issue() {
         let db = seeded("generation-snapshot-readback").await;
@@ -1596,8 +1440,6 @@ mod tests {
             .collect()
     }
 
-    /// A launch that ends its generation says so on the ordinary issue, once,
-    /// beside the private row's `launchFailed`.
     #[tokio::test]
     async fn a_failed_launch_is_told_on_its_issue_once() {
         let db = seeded("generation-launch-failed-note").await;
@@ -1617,14 +1459,10 @@ mod tests {
         assert!(notes[0].contains("agy"), "{}", notes[0]);
         assert!(!notes[0].contains("regenerated"), "{}", notes[0]);
 
-        // Ended already: a later refusal ends nothing and notes nothing.
         assert!(admit_as(&db, "j-agent", "agy").await.is_err());
         assert_eq!(issue_comments(&db).await.len(), 1);
     }
 
-    /// A regeneration that failed before its generation was recorded tells
-    /// its issue, in the database that owns the issue rather than the private
-    /// one, that nothing was recorded and the saved profile is untouched.
     #[tokio::test]
     async fn an_unrecorded_regeneration_tells_its_issue_in_the_owning_database() {
         let private = cairn_core_base::storage::migrated_test_db("generation-note-private").await;
@@ -1663,8 +1501,6 @@ mod tests {
         let db = seeded("generation-bind").await;
         insert_generation(&db, &starting("exec-1")).await.unwrap();
 
-        // Before the binding: a delegated task and a job of another node are
-        // refused, and the generation still waits for its agent.
         assert!(admit_as(&db, "j-task", "claude").await.is_err());
         assert!(admit_as(&db, "j-other", "claude").await.is_err());
         assert_eq!(current(&db).await.state, STARTING);
@@ -1676,7 +1512,6 @@ mod tests {
         assert_eq!(bound.node_uri, "cairn://p/cairn/42/1/j-agent");
         assert_eq!(bound.execution_id.as_deref(), Some("exec-1"));
 
-        // The bound agent launches again; nothing else ever does.
         admit_as(&db, "j-agent", "claude").await.unwrap();
         let refusal = admit_as(&db, "j-task", "claude").await.unwrap_err();
         assert!(refusal.contains("as job j-agent"), "{refusal}");
@@ -1697,7 +1532,6 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("agy"));
-        // Ended, it binds nothing afterwards either.
         assert!(admit_as(&db, "j-agent", "claude").await.is_err());
     }
 
@@ -1708,7 +1542,6 @@ mod tests {
         admit_as(&db, "j-agent", "claude").await.unwrap();
 
         assert!(admit_as(&db, "j-agent", "agy").await.is_err());
-        // Refused, not rebound or ended: its lifecycle is the generation's own.
         let generation = current(&db).await;
         assert_eq!(
             (generation.state.as_str(), generation.job_id.as_str()),
@@ -1716,9 +1549,6 @@ mod tests {
         );
     }
 
-    /// The binding and the markers of the issue's runs commit together: a run
-    /// already on the issue is marked in the same commit that binds, and a
-    /// marker that cannot be written leaves the generation unbound.
     #[tokio::test]
     async fn a_binding_never_commits_without_the_markers_of_its_issues_runs() {
         let db = seeded("generation-bind-markers").await;
@@ -1741,7 +1571,6 @@ mod tests {
             .unwrap_or(0)
         }
 
-        // The marker table refuses every insert: the claim fails whole.
         db.execute_script(
             "CREATE TRIGGER refuse_markers BEFORE INSERT ON inference_generation_runs
              BEGIN SELECT RAISE(ABORT, 'marker refused'); END;",
@@ -1761,8 +1590,6 @@ mod tests {
             .unwrap();
         admit_as(&db, "j-agent", "claude").await.unwrap();
         assert_eq!(current(&db).await.job_id, "j-agent");
-        // Both the bound job's prepared run and the run of another job on
-        // the issue carry the generation's scope.
         assert_eq!(marked(&db).await, 2);
     }
 
@@ -1784,7 +1611,6 @@ mod tests {
             ExecutionState::Missing
         );
 
-        // On an issue of its own: an issue holds one canonical execution.
         db.execute(
             "INSERT INTO issues (id, project_id, number, title, created_at, updated_at)
              VALUES ('issue-2', 'proj-1', 43, 'Generate profile: m on bbs', 1, 1)",
@@ -1799,7 +1625,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Held by the queue's caps: no jobs yet, and nothing has ended.
         assert_eq!(
             execution_state(&db, "exec-held").await.unwrap(),
             ExecutionState::Live
@@ -1820,13 +1645,10 @@ mod tests {
         assert!(fail_starting(&db, "g1", "its execution ended")
             .await
             .unwrap());
-        // Idempotent: an ended generation is not ended again.
         assert!(!fail_starting(&db, "g1", "again").await.unwrap());
         assert_eq!(current(&db).await.state, LAUNCH_FAILED);
     }
 
-    /// A generation whose settling fails is skipped, not fatal: every later
-    /// one is still settled and counted.
     #[tokio::test]
     async fn one_generation_that_cannot_settle_does_not_stop_the_rest() {
         let rows: Vec<GenerationRow> = ["g-bad", "g2", "g3"]

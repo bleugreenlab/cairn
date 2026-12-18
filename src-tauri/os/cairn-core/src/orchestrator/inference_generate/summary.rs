@@ -1,25 +1,3 @@
-//! The plain summary of a generated draft, which its profile opens with.
-//!
-//! The summary says, in a few lines, what the draft's runnable surface
-//! amounts to: the engine and its pinned version, the weights' repositories and
-//! quantization, how much a first start downloads, the memory it needs
-//! against what each of the pool's machines has, the context the profile
-//! declares, and the generating agent's own one-line reason with the sources
-//! it cited.
-//!
-//! Every fact is derived by Cairn from the draft as written, its provenance
-//! and the pool's hardware, and says what kind of fact it is: the download is
-//! the pinned files' recorded sizes (a plan, not transfer progress), the
-//! memory is the profile's declared estimate, the context is what its
-//! arguments declare (the trial's measurements beside it say what it served),
-//! and the agent's reason is its words, not a checked fact. What is not known
-//! is named as unknown, never guessed.
-//!
-//! A summary is snapshotted once per draft revision
-//! (`inference_draft_summaries`), when the draft is written, so a later
-//! change to the pool or the registry cannot change what that revision's
-//! profile shows.
-
 use cairn_db::turso::params;
 use cairn_inference::{
     CitedSource, Engine, InferenceProfile, InferenceProfileId, Inventory, MemoryPerMachine,
@@ -31,24 +9,18 @@ use super::{GenerationRow, PoolFacts};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The longest one-line reason a draft carries.
 pub const RATIONALE_MAX: usize = 300;
 
-/// The engine a draft runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineFacts {
-    /// `container` or `native`.
     pub kind: String,
     pub server: String,
-    /// A native artifact's pinned release; a container is pinned by digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The digest-pinned image, or the native artifact's URL.
     pub pinned: String,
 }
 
-/// One weight repository at the revision it is pinned to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeightRepo {
@@ -56,36 +28,28 @@ pub struct WeightRepo {
     pub revision: String,
 }
 
-/// One machine's memory as the pool's hardware reported it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineMemory {
     pub name: String,
     pub total_bytes: u64,
-    /// What an engine may take of it, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usable_bytes: Option<u64>,
 }
 
-/// The memory a draft needs against the pool's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryFacts {
-    /// `unified` or `discrete`, as the profile declares it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// What each machine of its gang needs: the profile's declared estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_machine_bytes: Option<u64>,
-    /// How many machines one deployment occupies.
     pub machines_needed: u32,
-    /// The pool's machines, each with its own total.
     pub machines: Vec<MachineMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_total_bytes: Option<u64>,
 }
 
-/// What Cairn reads a draft's runnable surface to amount to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftSummary {
@@ -93,24 +57,17 @@ pub struct DraftSummary {
     pub weights: Vec<WeightRepo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantization: Option<String>,
-    /// What a first start downloads, planned from the pinned files' recorded
-    /// sizes; not observed transfer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_bytes: Option<u64>,
     pub memory: MemoryFacts,
-    /// The context the profile's arguments declare, as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_context: Option<u64>,
-    /// The generating agent's one-line reason, in its own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
     pub sources: Vec<CitedSource>,
-    /// The facts that could not be known, each saying why.
     pub unknown: Vec<String>,
 }
 
-/// A generating agent's one-line reason, as a draft carries it: one line, at
-/// most [`RATIONALE_MAX`] characters; empty is none.
 pub fn rationale(said: Option<&str>) -> Result<Option<String>, String> {
     let Some(said) = said.map(str::trim).filter(|said| !said.is_empty()) else {
         return Ok(None);
@@ -133,9 +90,6 @@ fn server_name(server: impl Serialize) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// The summary of `profile`, with the generating agent's `rationale`, on the
-/// pool `pool` describes, or with its hardware unknown because of
-/// `pool_unknown`.
 pub fn derive(
     profile: &InferenceProfile,
     rationale: Option<String>,
@@ -246,7 +200,6 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// The plain summary as a profile shows it, without execution pins.
 pub fn render(summary: &DraftSummary) -> String {
     let mut lines = vec!["In brief (Cairn's reading of the profile as written):".to_string()];
     let engine = &summary.engine;
@@ -337,8 +290,6 @@ pub fn render(summary: &DraftSummary) -> String {
     lines.join("\n")
 }
 
-/// Record the agent's reason for `generation`'s draft `revision`, inside the
-/// transaction that writes the draft.
 pub(crate) async fn record_rationale_in(
     conn: &cairn_core_base::storage::TrackedConnection,
     generation: &str,
@@ -356,8 +307,6 @@ pub(crate) async fn record_rationale_in(
     Ok(())
 }
 
-/// The stored row of `generation`'s draft `revision`: its reason and its
-/// snapshotted summary, if any.
 async fn stored_row(
     db: &LocalDb,
     generation: &str,
@@ -379,8 +328,6 @@ async fn stored_row(
     .map_err(|error| format!("inference_draft_summaries: {error}"))
 }
 
-/// The summary snapshotted for `generation`'s current draft revision, if one
-/// has been.
 pub async fn stored(db: &LocalDb, generation: &GenerationRow) -> Option<DraftSummary> {
     stored_row(db, &generation.id, generation.draft_revision)
         .await
@@ -389,9 +336,6 @@ pub async fn stored(db: &LocalDb, generation: &GenerationRow) -> Option<DraftSum
         .and_then(|(_, summary)| summary)
 }
 
-/// The summary of `generation`'s current draft revision: the snapshot, or
-/// derived now from the draft in `inventory` and the pool's hardware and
-/// snapshotted, so every later read shows the same.
 pub async fn snapshot(
     orch: &Orchestrator,
     generation: &GenerationRow,
@@ -443,7 +387,6 @@ pub async fn snapshot(
     )
     .await
     .map_err(|error| format!("inference_draft_summaries: {error}"))?;
-    // Whichever snapshot landed first is the one every read shows.
     Ok(stored_row(db, &generation.id, revision)
         .await?
         .and_then(|(_, summary)| summary)
@@ -646,8 +589,6 @@ requirements:
             .unwrap();
         assert_eq!(first.rationale.as_deref(), Some("the agent's line"));
         assert_eq!(first.download_bytes, Some(2 << 30));
-        // The same profile id rewritten with other weights: revision 1's
-        // summary still shows what it showed.
         let mut inventory = Inventory::from_yaml("models:\n  - {name: org/Model}\n").unwrap();
         inventory.insert_profile(profile(", size: 5", ""));
         write_inventory(db, &Authoring::Replace(inventory.to_yaml()))

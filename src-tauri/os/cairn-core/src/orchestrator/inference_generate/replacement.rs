@@ -1,25 +1,3 @@
-//! Regenerating a generated profile in place (cairn/6093).
-//!
-//! An operator edit clears a generated profile's promotion, and the ended
-//! generation that wrote it never regains authority over it. The operator
-//! recovers it by starting one fresh generation aimed at that exact profile.
-//! Launch captures the profile as saved ([`capture`]) and records the capture
-//! against the new generation before its agent runs ([`record_in`]); nothing
-//! in the inventory or the ownership ledger moves then. The generation's first
-//! accepted draft is the one write that may take the profile from its old
-//! owner, and only while the profile is still exactly what was captured
-//! ([`validate_in`]). A generation's capture is never taken again: a profile
-//! that changed after launch needs a new regeneration.
-//!
-//! [`Gate::replacement_refusal`] is the policy of which profiles may be
-//! regenerated, read by the Settings offer and by [`capture`]. The checks
-//! here repeat it in SQL inside the transaction that relies on it, beside
-//! what only that transaction can see: the literal saved body, the inventory
-//! revision, and other generations' captures.
-//!
-//! The capture keeps the literal stored body. The ordinary issue carries the
-//! same snapshot for the operator; this row is what the door checks against.
-
 use cairn_db::turso::params;
 use cairn_inference::{InferenceProfile, InferenceProfileId};
 
@@ -30,23 +8,15 @@ use crate::orchestrator::inference::{load_inventory, now_ms, INVENTORY};
 use crate::orchestrator::inference_verify::digest;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 
-/// A generated profile exactly as a regenerating generation captured it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub profile_id: String,
-    /// The model the generation was started for, which the profile serves.
     pub model: String,
-    /// The generation the ownership ledger names as the profile's owner.
     pub prior_generation: String,
-    /// That owner's draft revision of it.
     pub prior_revision: i64,
-    /// How many times the profile's inventory row had been written.
     pub inventory_revision: i64,
-    /// [`digest`] of the profile as saved.
     pub profile_digest: String,
-    /// [`surface_of`] the profile as saved.
     pub surface_digest: String,
-    /// The literal stored `body_json`, with no secret reference expanded.
     pub body: String,
     pub updated_at: i64,
     pub captured_at: i64,
@@ -75,8 +45,6 @@ fn refused(why: String) -> DbError {
     DbError::Row(why)
 }
 
-/// Capture `profile_id` for a generation regenerating it for `model`, or say
-/// why it may not be regenerated. Takes the inventory lock itself.
 pub async fn capture(db: &LocalDb, model: &str, profile_id: &str) -> Result<Target, String> {
     let _held = INVENTORY.lock().await;
     let inventory = load_inventory(db).await?;
@@ -108,7 +76,6 @@ pub async fn capture(db: &LocalDb, model: &str, profile_id: &str) -> Result<Targ
     .map_err(|error| format!("profile {profile_id} cannot be regenerated: {error}"))
 }
 
-/// The profile as its inventory and ownership rows hold it now.
 async fn saved_in(conn: &TrackedConnection, model: &str, id: &str) -> DbResult<Target> {
     let mut rows = conn
         .query(
@@ -152,8 +119,6 @@ async fn saved_in(conn: &TrackedConnection, model: &str, id: &str) -> DbResult<T
     })
 }
 
-/// Why `target` no longer holds as captured, for `holder` (the generation
-/// relying on the capture, if it exists yet); `None` while it holds.
 async fn holds_in(
     conn: &TrackedConnection,
     target: &Target,
@@ -214,8 +179,6 @@ async fn holds_in(
             "profile {id} was promoted by verification {verification} and needs no regeneration"
         )));
     }
-    // The owner must be a recorded generation that has ended and whose agent
-    // the saved profile (the captured body, which matched above) names.
     let mut rows = conn
         .query(
             &format!(
@@ -317,10 +280,6 @@ async fn load_in(conn: &TrackedConnection, generation_id: &str) -> DbResult<Opti
     rows.next().await?.map(|row| target_of(&row)).transpose()
 }
 
-/// Record `target` as what `generation_id` regenerates, in the caller's
-/// transaction, after the generation's row is written and before its agent
-/// runs. Refuses when the profile no longer holds as captured, or the
-/// generation already has a capture: it is never taken again.
 pub async fn record_in(
     conn: &TrackedConnection,
     generation_id: &str,
@@ -389,7 +348,6 @@ fn refusal_of_model(generation_id: &str, model: &str, target: &Target) -> DbErro
     ))
 }
 
-/// What `generation_id` regenerates, as it was captured at launch.
 pub async fn load(db: &LocalDb, generation_id: &str) -> Result<Option<Target>, String> {
     let generation_id = generation_id.to_string();
     db.read(move |conn| {
@@ -400,12 +358,6 @@ pub async fn load(db: &LocalDb, generation_id: &str) -> Result<Option<Target>, S
     .map_err(|error| format!("read inference_generation_replacements: {error}"))
 }
 
-/// Whether `generation_id`'s accepted draft of `profile_id` may take that
-/// profile from its old owner, checked in the transaction that accepts the
-/// draft, before anything is written. `Ok(true)` is the generation's first
-/// accepted draft of the profile it captured, while that profile is still
-/// exactly as captured. `Ok(false)` is an ordinary write: the generation
-/// regenerates nothing, or already owns its target. Anything else refuses.
 pub async fn validate_in(
     conn: &TrackedConnection,
     generation_id: &str,
@@ -477,8 +429,6 @@ mod tests {
     const MODEL: &str = "Qwen/Qwen3-Embedding-4B";
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    /// A generated container profile whose environment names a secret by
-    /// reference, which a capture keeps literally.
     fn profile(id: &str, ctx: &str) -> InferenceProfile {
         serde_yaml::from_str(&format!(
             r#"
@@ -529,8 +479,6 @@ requirements:
         }
     }
 
-    /// Profile `a`, written by generation `old` (ended) and then edited by the
-    /// operator, so nothing promotes it and nothing works on it.
     async fn edited(name: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         let mut old = generation("old", "verified");
@@ -551,7 +499,6 @@ requirements:
         db
     }
 
-    /// Store `profile`'s row as an inventory write does.
     async fn save(db: &LocalDb, profile: &InferenceProfile, at: i64) {
         db.execute(
             "INSERT INTO inference_profiles (id, source, body_json, created_at, updated_at)
@@ -588,7 +535,6 @@ requirements:
         .map_err(|error| error.to_string())
     }
 
-    /// `db` with generation `id` started and its capture of `a` recorded.
     async fn recorded(db: &LocalDb, id: &str, state: &str) -> Target {
         let target = capture(db, MODEL, "a").await.unwrap();
         insert_generation(db, &generation(id, state)).await.unwrap();
@@ -638,7 +584,6 @@ requirements:
         let missing = capture(&db, MODEL, "b").await.unwrap_err();
         assert!(missing.contains("not in the inventory"), "{missing}");
 
-        // A profile that only says it was generated, with no ownership row.
         save(&db, &profile("b", "4096"), 20).await;
         let unowned = capture(&db, MODEL, "b").await.unwrap_err();
         assert!(unowned.contains("no generation owns"), "{unowned}");
@@ -679,7 +624,6 @@ requirements:
         let verifying = capture(&db, MODEL, "a").await.unwrap_err();
         assert!(verifying.contains("still running"), "{verifying}");
 
-        // A pass of the profile as it stands promotes it: nothing to recover.
         db.execute(
             "UPDATE inference_verifications SET outcome = 'passed' WHERE id = 'v'",
             (),
@@ -709,7 +653,6 @@ requirements:
         let edited = record(&db, "new", &target).await.unwrap_err();
         assert!(edited.contains("saved again"), "{edited}");
 
-        // Edit and undo inside one millisecond: only the revision moved.
         save(&db, &profile("a", "4096"), 20).await;
         db.execute(
             "UPDATE inference_generated_profiles SET inventory_revision = inventory_revision + 2
@@ -741,7 +684,6 @@ requirements:
         let accept = validate(&db, "two", "a").await.unwrap();
         assert!(!accept, "a generation with no capture regenerates nothing");
 
-        // Once the first ends without accepting a draft, the profile is free.
         db.execute(
             "UPDATE inference_generations SET state = 'failed' WHERE id = 'one'",
             (),
@@ -759,8 +701,6 @@ requirements:
             .await
             .unwrap();
 
-        // The transaction fails closed when the owner's row is gone, even
-        // though nothing else about the profile moved.
         db.execute("DELETE FROM inference_generations WHERE id = 'old'", ())
             .await
             .unwrap();
@@ -773,8 +713,6 @@ requirements:
         old.draft_revision = 1;
         insert_generation(&db, &old).await.unwrap();
 
-        // The ownership row outlives a profile the operator writes under the
-        // same id with its own origin, or imports there; neither is a target.
         let mut authored = profile("a", "4096");
         authored.origin = cairn_inference::ProfileOrigin::Authored;
         save(&db, &authored, 30).await;
@@ -790,7 +728,6 @@ requirements:
         save(&db, &imported, 31).await;
         assert!(capture(&db, MODEL, "a").await.is_err());
 
-        // A generated stamp naming another agent is not the owner's.
         let mut stamped = profile("a", "4096");
         if let cairn_inference::ProfileOrigin::Generated { run, .. } = &mut stamped.origin {
             *run = Some("cairn://p/prj/9/1/elsewhere".into());
@@ -849,7 +786,6 @@ requirements:
         assert!(other.contains("keeps that id"), "{other}");
         assert!(validate(&db, "new", "a").await.unwrap());
 
-        // Another open generation drafting the target stops the transfer.
         db.execute(
             "UPDATE inference_generations SET draft_profile = 'a' WHERE id = 'plain'",
             (),
@@ -865,15 +801,12 @@ requirements:
         .await
         .unwrap();
 
-        // An operator edit after launch is never silently recaptured.
         save(&db, &profile("a", "8192"), 30).await;
         let stale = validate(&db, "new", "a").await.unwrap_err();
         assert!(stale.contains("saved again"), "{stale}");
         save(&db, &profile("a", "4096"), 20).await;
         assert!(validate(&db, "new", "a").await.unwrap());
 
-        // After the parent's accepted write transfers ownership, later
-        // revisions are the generation's own writes.
         db.execute(
             "UPDATE inference_generations SET draft_profile = 'a', draft_revision = 1 WHERE id = 'new'",
             (),

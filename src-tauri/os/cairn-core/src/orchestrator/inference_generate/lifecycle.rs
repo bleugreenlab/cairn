@@ -1,34 +1,3 @@
-//! How a generation ends, and what an ending leaves behind.
-//!
-//! [`finalize_generation`] is the one terminal transition. Every way a
-//! generation can end comes through it: the agent's own outcome
-//! ([`record_outcome`]), its job actually ending ([`job_ended`]), the
-//! operator stopping its agent or cancelling it ([`operator_stopped`],
-//! [`cancel`]), its issue being resolved ([`issue_resolved`]), the operator
-//! confirming its profile (`super::profile::before_confirm`), and startup
-//! ([`reconcile_on_startup`]). A verification settling never ends one, pass or
-//! fail, and neither does any number of submissions: the agent decides when
-//! further drafts are guesses and ends it `gaveUp`.
-//!
-//! A verification pass is a trial: it ends nothing and saves nothing. Its
-//! agent writes the profile artifact, Cairn renders it from the pass, and the
-//! operator's confirmation of it is what promotes the draft. A generation
-//! whose current draft revision was promoted that way ends `verified` with the
-//! profile kept, whatever ended it, so a confirmed pass is not lost to a crash
-//! that follows it. Every other ending revokes the generation's authority in
-//! one transaction (its profile binding is discarded and its ownership rows
-//! stop being current drafts) and then removes the draft under the inventory
-//! lock. A draft a running verification still holds cannot be
-//! removed yet: the row says so (`cleanup_pending`) rather than claiming it is
-//! gone, and the removal is retried whenever a verification settles and at
-//! startup. Ownership rows are receipts and are never deleted.
-//!
-//! Waiting is not ending. A question the agent asked, a queued launch, a turn
-//! that ended normally and a session that resumes cold leave the generation
-//! open; nothing here runs on a timer. An ended generation's agent stays a
-//! conversation the operator can message, and resuming it neither restores
-//! the draft. Its issue stays open.
-
 use cairn_db::turso::params;
 use cairn_inference::{DeploymentId, InferenceProfileId};
 use serde_json::{json, Value};
@@ -43,19 +12,12 @@ use crate::orchestrator::inference_verify::{digest, load_verifications};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Ended with its draft verified and kept.
 pub const VERIFIED: &str = "verified";
-/// Ended without a pass and without saying why: its agent's job ended, or the
-/// upgrade retired its workflow.
 pub const FAILED: &str = "failed";
-/// Ended by the operator: a stop, a cancel, or its issue resolved.
 pub const CANCELLED: &str = "cancelled";
 
-/// The outcomes a generation's agent reports for itself. It never reports
-/// `verified`: the operator's confirmation of its profile is what saves it.
 const OUTCOMES: &[&str] = &["cannotRun", "gaveUp"];
 
-/// Every state a generation ends in.
 const TERMINAL: &[&str] = &[
     VERIFIED,
     "cannotRun",
@@ -65,11 +27,8 @@ const TERMINAL: &[&str] = &[
     LAUNCH_FAILED,
 ];
 
-/// The workflow that ran generations before they became ordinary issues. It
-/// is never respawned, whatever startup managed to retire.
 pub const RETIRED_WORKFLOW: &str = "inference-generate";
 
-/// Why the upgrade ended a generation its retired workflow was running.
 pub(crate) const UPGRADE_REASON: &str =
     "Cairn was upgraded, and profile generation no longer runs \
      as a workflow, so the workflow running this generation was stopped and not restarted";
@@ -78,14 +37,6 @@ fn is_open(state: &str) -> bool {
     state == RUNNING || state == STARTING
 }
 
-/// The verification whose pass promoted `generation`'s draft as it stands
-/// now, read from the database rather than from anything a caller supplies:
-/// its ownership row promoted by exactly that verification, at the
-/// generation's current revision and full digest, a stored pass of that
-/// digest on the generation's pool, and the inventory's profile still exactly
-/// what passed. A generation that claims its verification must have been
-/// promoted by that claim; one from before claims were recorded only by a
-/// pass of the profile as it stands.
 async fn proven(db: &LocalDb, generation: &GenerationRow) -> Result<Option<String>, String> {
     let Some(draft) = generation.draft_profile.as_deref() else {
         return Ok(None);
@@ -135,19 +86,6 @@ async fn proven(db: &LocalDb, generation: &GenerationRow) -> Result<Option<Strin
     )
 }
 
-/// End generation `id` as `requested`, with `outcome` as its record. The one
-/// terminal transition, and idempotent: on a generation that already ended it
-/// changes nothing but retrying a pending draft removal, and answers the row
-/// as it stands.
-///
-/// A current, confirmed verification pass of the draft (see [`proven`]) ends
-/// it `verified` and keeps the profile, whatever was requested. Without one,
-/// `verified` is refused and the generation stays open; anything else ends it
-/// as requested, revokes its profile binding and draft ownership, and removes
-/// the draft, or leaves `cleanup_pending` while a verification holds it.
-///
-/// It takes the inventory lock, as [`promotion::settle`] does, so it is never
-/// called with that lock held.
 pub async fn finalize_generation(
     db: &LocalDb,
     id: &str,
@@ -159,7 +97,6 @@ pub async fn finalize_generation(
         .map(|(row, _)| row)
 }
 
-/// [`finalize_generation`], also answering whether this call ended it.
 pub(crate) async fn finalize(
     db: &LocalDb,
     id: &str,
@@ -175,8 +112,7 @@ pub(crate) async fn finalize(
     let missing = || format!("there is no generation {id}");
     let before = get_generation(db, id).await?.ok_or_else(missing)?;
     if is_open(&before.state) {
-        // Promote a pass its claim earned before deciding what to keep: a
-        // settlement interrupted by a crash is completed here.
+        // WHY: Promotion acquires INVENTORY itself; retry it before taking the lock.
         if let Some(verification) = before.verification_id.as_deref() {
             promotion::settle(db, verification).await?;
         }
@@ -215,9 +151,6 @@ pub(crate) async fn finalize(
             };
             recorded["outcome"] = json!(VERIFIED);
             recorded["verification"] = json!(verification);
-            // Cairn's own split of the passing start, so the record carries
-            // the engine load and the one-time weight download as separate
-            // figures rather than leaving either to be inferred.
             if let Some(startup) = startup {
                 recorded["startup"] =
                     serde_json::to_value(startup).expect("start timings serialize");
@@ -280,18 +213,6 @@ pub(crate) async fn finalize(
     Ok((row, ended))
 }
 
-/// Remove the draft an ended, unverified generation left in the inventory,
-/// with the deployments that name it, and forget it. A draft verification
-/// proved is kept. A removal the inventory refuses (a verification still
-/// holds the draft) leaves `cleanup_pending` set for the next retry.
-///
-/// Only the generation its ownership row names may remove a profile. Once an
-/// ended generation's draft is gone, the draft door lets a later generation
-/// write the same profile id, so a stale pointer on the old row names the new
-/// owner's draft: that pointer is forgotten and the profile and its
-/// deployments are left alone. A draft present in the inventory with no
-/// ownership row is not removed either; it stays pending until the startup
-/// backfill records whose it is.
 async fn remove_left_draft(
     db: &LocalDb,
     generation: GenerationRow,
@@ -357,7 +278,6 @@ async fn remove_left_draft(
     forget_draft(db, &generation.id, &draft).await
 }
 
-/// Leave generation `id`'s removal of `draft` pending for the next retry.
 async fn mark_pending(db: &LocalDb, id: &str, draft: &str) -> Result<GenerationRow, String> {
     db.execute(
         "UPDATE inference_generations SET cleanup_pending = 1 WHERE id = ?1 AND draft_profile = ?2",
@@ -370,7 +290,6 @@ async fn mark_pending(db: &LocalDb, id: &str, draft: &str) -> Result<GenerationR
         .ok_or_else(|| format!("there is no generation {id}"))
 }
 
-/// Clear generation `id`'s pointer to `draft`, and any removal pending on it.
 async fn forget_draft(db: &LocalDb, id: &str, draft: &str) -> Result<GenerationRow, String> {
     db.execute(
         "UPDATE inference_generations SET draft_profile = NULL, cleanup_pending = 0
@@ -384,9 +303,6 @@ async fn forget_draft(db: &LocalDb, id: &str, draft: &str) -> Result<GenerationR
         .ok_or_else(|| format!("there is no generation {id}"))
 }
 
-/// Retry removing every draft an ended, unverified generation still leaves in
-/// the inventory: a removal a verification held, or a draft an earlier Cairn
-/// left behind. Answers how many generations still wait on one.
 pub(crate) async fn retry_cleanup(db: &LocalDb) -> Result<usize, String> {
     let left = select_generations(
         db,
@@ -401,7 +317,6 @@ pub(crate) async fn retry_cleanup(db: &LocalDb) -> Result<usize, String> {
         match remove_left_draft(db, generation, &held).await {
             Ok(row) if !row.cleanup_pending => {}
             Ok(_) => pending += 1,
-            // One removal that fails stays pending; the others still run.
             Err(error) => {
                 log::warn!("inference: generation {id}'s draft could not be removed: {error}");
                 pending += 1;
@@ -411,28 +326,17 @@ pub(crate) async fn retry_cleanup(db: &LocalDb) -> Result<usize, String> {
     Ok(pending)
 }
 
-/// What follows once verification `verification`'s outcome is stored: a pass
-/// leaves its generation open for its agent to write the profile the operator
-/// confirms (and promotes only a profile already confirmed, as after a crash),
-/// and a failure leaves it open for its agent to verify again or redraft. Then
-/// every pending draft removal is retried, since the verification no longer
-/// holds what it loaded.
-/// Logs rather than raises: the verification's outcome stands either way, and
-/// startup settles again.
 pub async fn verification_settled(db: &LocalDb, verification: &str) {
     if let Err(error) = settle_verification(db, verification).await {
         log::warn!("inference: verification {verification} could not be settled: {error}");
     }
 }
 
-/// What settling one verification changed: the profile its pass promoted.
 #[derive(Debug, Default)]
 pub(crate) struct Settlement {
     pub promoted: Option<String>,
 }
 
-/// The database's half of settling `verification`; the orchestrator's half
-/// (`super::settlement`) acts on what it answers.
 pub(crate) async fn settle_verification(
     db: &LocalDb,
     verification: &str,
@@ -444,8 +348,6 @@ pub(crate) async fn settle_verification(
     Ok(settled)
 }
 
-/// End generation `id` as `requested`, then withdraw any question its agent's
-/// job still waits on and tell Settings and the offers.
 pub(crate) async fn end(
     orch: &Orchestrator,
     id: &str,
@@ -459,12 +361,6 @@ pub(crate) async fn end(
     Ok(row)
 }
 
-/// What follows a generation's ending, whatever ended it: a verification of
-/// its draft still running is cancelled (a draft that ended unverified can no
-/// longer be saved, so it would only hold the pool), its agent's questions are
-/// withdrawn, its trial engine is stopped unless a run waits to adopt it
-/// ([`super::trial`]), Settings and the catalog are told, and a run waiting on
-/// it moves on (loads what it verified, or fails with its why).
 pub async fn ended_here(orch: &Orchestrator, row: &GenerationRow) {
     if row.state != VERIFIED {
         if let Some(verification) = row.verification_id.as_deref() {
@@ -496,10 +392,6 @@ pub(crate) fn announce(orch: &Orchestrator) {
     crate::orchestrator::inference_catalog::invalidate(orch);
 }
 
-/// End a generation with the outcome its own agent (`caller_job`) reports:
-/// `cannotRun` or `gaveUp`, either of which removes the draft. `verified` is
-/// refused, since only the operator's confirmation of its profile saves a
-/// draft. Answers the summary and the ended row.
 pub async fn record_outcome(
     db: &LocalDb,
     caller_job: &str,
@@ -556,9 +448,6 @@ fn summary(before: &GenerationRow, ended: &GenerationRow) -> String {
     said
 }
 
-/// Cancel a generation from Settings: its agent is stopped, as the operator's
-/// Stop would (its conversation stays open to messages), and it ends
-/// `cancelled`.
 pub async fn cancel(orch: &Orchestrator, id: &str) -> Result<String, String> {
     let generation = get_generation(&orch.db.local, id)
         .await?
@@ -598,8 +487,6 @@ pub async fn cancel(orch: &Orchestrator, id: &str) -> Result<String, String> {
     ))
 }
 
-/// A job's status, read from the database its rows live in: `Ok(None)` when
-/// it has no row, an error when that database cannot be read.
 async fn job_status(orch: &Orchestrator, job_id: &str) -> Result<Option<String>, String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -617,7 +504,6 @@ fn is_terminal_job(status: &str) -> bool {
     matches!(status, "complete" | "failed" | "cancelled")
 }
 
-/// The generation whose agent runs `job_id`, while it is open.
 async fn open_for_job(orch: &Orchestrator, job_id: &str) -> Result<Option<GenerationRow>, String> {
     if job_id.is_empty() {
         return Ok(None);
@@ -625,9 +511,6 @@ async fn open_for_job(orch: &Orchestrator, job_id: &str) -> Result<Option<Genera
     super::open_generation_for_job(&orch.db.local, job_id).await
 }
 
-/// The generation still `starting` in job `job_id`'s execution. An agent
-/// that has not bound yet is not the job of any generation, so it is found
-/// through the execution it was queued in.
 async fn starting_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -656,10 +539,6 @@ async fn starting_for_job(
     .pop())
 }
 
-/// A job of a generation's execution ended or was stopped before the
-/// generation's agent bound: settle the generation by where its execution
-/// actually stands. One that can no longer launch its agent ends
-/// `launchFailed`; a held or queued one keeps waiting.
 async fn settle_unbound(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
     if job_id.is_empty() {
         return Ok(());
@@ -673,9 +552,6 @@ async fn settle_unbound(orch: &Orchestrator, job_id: &str) -> Result<(), String>
     Ok(())
 }
 
-/// A job ended: a generation its agent ran that has not reported an outcome
-/// ends `failed`, keeping its draft only if verification already passed it.
-/// A job that has resumed since is left alone.
 pub(crate) async fn job_ended(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
     let Some(generation) = open_for_job(orch, job_id).await? else {
         return settle_unbound(orch, job_id).await;
@@ -694,8 +570,6 @@ pub(crate) async fn job_ended(orch: &Orchestrator, job_id: &str) -> Result<(), S
     Ok(())
 }
 
-/// The operator stopped job `job_id`'s agent: a generation it runs is
-/// cancelled, and its draft authority with it. The conversation stays open.
 pub(crate) async fn operator_stopped(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
     let Some(generation) = open_for_job(orch, job_id).await? else {
         return settle_unbound(orch, job_id).await;
@@ -708,8 +582,6 @@ pub(crate) async fn operator_stopped(orch: &Orchestrator, job_id: &str) -> Resul
     Ok(())
 }
 
-/// Issue `issue_id` was merged or closed: every generation still open on it
-/// is cancelled.
 pub async fn issue_resolved(orch: &Orchestrator, issue_id: &str) -> Result<(), String> {
     let open = select_generations(
         &orch.db.local,
@@ -724,8 +596,6 @@ pub async fn issue_resolved(orch: &Orchestrator, issue_id: &str) -> Result<(), S
     Ok(())
 }
 
-/// Run `hook` for `job_id` on the current runtime, from the synchronous stop
-/// and trigger paths, logging what fails.
 fn spawn_hook<F, Fut>(orch: &Orchestrator, job_id: &str, what: &'static str, hook: F)
 where
     F: FnOnce(Orchestrator, String) -> Fut + Send + 'static,
@@ -744,14 +614,12 @@ where
     });
 }
 
-/// [`job_ended`], from the job-ended trigger.
 pub fn after_job_ended(orch: &Orchestrator, job_id: &str) {
     spawn_hook(orch, job_id, "its job ended", |orch, job_id| async move {
         job_ended(&orch, &job_id).await
     });
 }
 
-/// [`operator_stopped`], from the operator's Stop.
 pub fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
     spawn_hook(
         orch,
@@ -761,8 +629,6 @@ pub fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
     );
 }
 
-/// Withdraw every question job `job_id` still waits on. A generation's
-/// prompts can outlive its turn, so ending it withdraws them explicitly.
 pub async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
     let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return;
@@ -817,25 +683,6 @@ pub async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
     }
 }
 
-/// Startup's backstop, run before crashed workflows are redispatched:
-///
-/// 1. complete every pass a stopped Cairn did not get to promote;
-/// 2. retire each generation a retired workflow still runs (see
-///    [`retire_legacy`]);
-/// 3. end every `starting` generation whose execution can no longer bind;
-/// 4. end every bound generation whose agent's job ended while Cairn was down,
-///    and cancel every one whose recipe predates the confirmed profile (see
-///    [`retire_profileless`]);
-/// 5. retry every pending draft removal.
-///
-/// Every step runs, and every generation within one, whatever an earlier one
-/// hit: one generation's failure is that generation's to retry next startup,
-/// never a reason to leave the others unsettled. The failures are answered
-/// together. A step skipped by an earlier failure loses nothing it guards:
-/// [`finalize_generation`] completes its own generation's pending promotion,
-/// and a draft without an ownership record is never removed.
-///
-/// Repeating it changes nothing.
 pub async fn reconcile_on_startup(orch: &Orchestrator) -> Result<(), String> {
     let db = &orch.db.local;
     let mut failures = Vec::new();
@@ -893,8 +740,6 @@ pub async fn reconcile_on_startup(orch: &Orchestrator) -> Result<(), String> {
     }
 }
 
-/// End bound generation `generation` `failed` if its agent's job ended, or
-/// vanished, while Cairn was down.
 async fn end_if_job_gone(orch: &Orchestrator, generation: &GenerationRow) -> Result<(), String> {
     let why = match job_status(orch, &generation.job_id).await?.as_deref() {
         None => "its agent's job no longer exists".to_string(),
@@ -908,16 +753,9 @@ async fn end_if_job_gone(orch: &Orchestrator, generation: &GenerationRow) -> Res
     Ok(())
 }
 
-/// Why a generation whose recipe predates the confirmed profile was ended.
 pub(crate) const PROFILELESS_REASON: &str =
     "profile generation now ends in a profile you confirm; regenerate to continue";
 
-/// Cancel open bound generation `generation` when its execution's snapshot
-/// does not end in the profile the operator confirms: it was launched before
-/// that, and its agent would wait for an approval Cairn no longer asks for.
-/// Its agent is stopped, it ends `cancelled`, and its issue is told why and
-/// how to continue. A snapshot that cannot be read proves nothing and leaves
-/// it alone. There is no path that carries such a generation on.
 async fn retire_profileless(orch: &Orchestrator, generation: &GenerationRow) -> Result<(), String> {
     let Some(execution_id) = generation.execution_id.as_deref() else {
         return Ok(());
@@ -935,8 +773,6 @@ async fn retire_profileless(orch: &Orchestrator, generation: &GenerationRow) -> 
     if super::launch::ends_in_profile(&owning, execution_id).await != Some(false) {
         return Ok(());
     }
-    // Ended before its agent is stopped, so the stop's own hook finds nothing
-    // open and this reason is the one recorded.
     let outcome = json!({ "outcome": CANCELLED, "why": PROFILELESS_REASON });
     let (row, ended) = finalize(&orch.db.local, &generation.id, CANCELLED, Some(&outcome)).await?;
     if !ended {
@@ -988,19 +824,12 @@ async fn retire_profileless(orch: &Orchestrator, generation: &GenerationRow) -> 
     Ok(())
 }
 
-/// [`reconcile_on_startup`] as a startup step, logging what fails.
 pub async fn reconcile_generations_on_startup(orch: &Orchestrator) {
     if let Err(error) = reconcile_on_startup(orch).await {
         log::warn!("inference: reconciling generations at startup failed: {error}");
     }
 }
 
-/// Retire a generation the retired `inference-generate` workflow was running:
-/// fence its workflow so the crash sweep does not respawn it, withdraw its
-/// questions, and end it `failed` with the upgrade's reason, keeping its
-/// draft only when verification proved it as it stands. Its issue stays open
-/// and is told why and how to generate anew. The workflow is never converted
-/// into an ordinary agent.
 async fn retire_legacy(orch: &Orchestrator, generation: &GenerationRow) -> Result<(), String> {
     if !generation.job_id.is_empty() {
         fence_workflow(orch, &generation.job_id).await?;
@@ -1011,8 +840,6 @@ async fn retire_legacy(orch: &Orchestrator, generation: &GenerationRow) -> Resul
     annotate_retired(orch, &ended).await
 }
 
-/// Make a retired workflow job's runs terminal and drop its respawn record,
-/// so the startup crash sweep finds nothing to redispatch.
 async fn fence_workflow(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
     orch.db
         .local
@@ -1077,7 +904,6 @@ async fn fence_workflow(orch: &Orchestrator, job_id: &str) -> Result<(), String>
                     )
                     .await?;
                 }
-                // Its running and pending turns ended above.
                 let _ = cairn_db::stored_status::jobs::set_no_turn_running(conn, &job_id, now)
                     .await?;
                 Ok(())
@@ -1087,12 +913,6 @@ async fn fence_workflow(orch: &Orchestrator, job_id: &str) -> Result<(), String>
         .map_err(|error| error.to_string())
 }
 
-/// Tell a retired generation's issue why it stopped and how to generate
-/// anew, once: the generation's outcome records that the note was written,
-/// or that its issue's database answered that the issue is gone
-/// (`issueMissing`). A database that cannot be reached, such as a team
-/// replica that is not attached, proves nothing, so the note stays owed and
-/// is retried at the next startup.
 async fn annotate_retired(orch: &Orchestrator, generation: &GenerationRow) -> Result<(), String> {
     let Some(outcome) = generation.outcome.as_ref() else {
         return Ok(());
@@ -1136,7 +956,6 @@ async fn annotate_retired(orch: &Orchestrator, generation: &GenerationRow) -> Re
     Ok(())
 }
 
-/// The note on retired generation `generation`'s issue `issue_id`.
 async fn post_retirement_note(
     orch: &Orchestrator,
     owning: &LocalDb,
@@ -1244,8 +1063,6 @@ requirements:
         json!({ "profile": profile_yaml(id, args) })
     }
 
-    /// A generation bound to job `job` on issue `issue`, as its agent's
-    /// launch leaves it.
     fn generation(id: &str, job: &str, issue: &str) -> GenerationRow {
         GenerationRow {
             id: id.into(),
@@ -1289,15 +1106,11 @@ requirements:
             .contains_key(&InferenceProfileId::from(profile))
     }
 
-    /// The ownership receipt of `profile`: whether it is a current draft, and
-    /// what promoted it.
     async fn receipt(db: &LocalDb, profile: &str) -> (bool, Option<String>) {
         let owned = load_owned(db).await.unwrap().remove(profile).unwrap();
         (owned.active, owned.promoted)
     }
 
-    /// Generation `id`'s verification `verification` claims its current
-    /// revision, running.
     async fn claim(db: &LocalDb, id: &str, verification: &str) {
         let generation = row(db, id).await;
         let draft = generation.draft_profile.clone().unwrap();
@@ -1324,8 +1137,6 @@ requirements:
         .unwrap();
     }
 
-    /// The operator confirms the profile Cairn rendered from generation `id`'s
-    /// claimed verification of its current revision.
     async fn confirm(db: &LocalDb, id: &str) {
         db.execute(
             "UPDATE inference_generations SET profile_artifact_id = 'artifact',
@@ -1340,7 +1151,6 @@ requirements:
         .unwrap();
     }
 
-    /// Verification `verification` ends `outcome`, its settlement not yet run.
     async fn conclude(db: &LocalDb, verification: &str, outcome: &str) {
         db.execute(
             "UPDATE inference_verifications SET outcome = ?2, finished_at = 2 WHERE id = ?1",
@@ -1350,8 +1160,6 @@ requirements:
         .unwrap();
     }
 
-    /// A first start's split: 2m 20s of weight download, 9s of other
-    /// preparation, a 13s engine load.
     const FIRST_START: &str = r#"{"totalMs":162000,"downloadMs":140000,"prepareMs":9000,"engineLoadMs":13000,"weights":{"transferred":5136696107,"cached":0,"filesFetched":2,"filesCached":0}}"#;
 
     #[tokio::test]
@@ -1382,7 +1190,6 @@ requirements:
             "a refused outcome ends nothing"
         );
 
-        // A pass alone verifies nothing.
         claim(&db, "g1", "v1").await;
         conclude(&db, "v1", "passed").await;
         promotion::settle(&db, "v1").await.unwrap();
@@ -1392,8 +1199,6 @@ requirements:
             .unwrap_err();
         assert!(refusal.contains("verification decides"), "{refusal}");
 
-        // A confirmed pass of revision 1 does not verify the revision written
-        // after it.
         confirm(&db, "g1").await;
         promotion::settle(&db, "v1").await.unwrap();
         assert_eq!(receipt(&db, "a").await.1.as_deref(), Some("v1"));
@@ -1437,7 +1242,6 @@ requirements:
         assert!(in_inventory(&db, "a").await);
         assert_eq!(receipt(&db, "a").await, (true, Some("v2".into())));
 
-        // Idempotent: a later ending changes nothing.
         let again = finalize_generation(&db, "g1", FAILED, None).await.unwrap();
         assert_eq!(again, ended);
         assert!(in_inventory(&db, "a").await);
@@ -1510,8 +1314,6 @@ requirements:
         assert_eq!(receipt(&db, "a").await, (false, None));
         assert_eq!(retry_cleanup(&db).await.unwrap(), 1, "still held");
 
-        // The verification passes after its generation ended: the pass
-        // promotes nothing, and the draft goes.
         conclude(&db, "v1", "passed").await;
         verification_settled(&db, "v1").await;
         let settled = row(&db, "g1").await;
@@ -1546,7 +1348,6 @@ requirements:
         }
         confirm(&db, "g1").await;
 
-        // The pass the operator never confirmed saved nothing.
         let unconfirmed = finalize_generation(&db, "g2", FAILED, None).await.unwrap();
         assert_eq!(unconfirmed.state, FAILED);
         assert!(!in_inventory(&db, "b").await);
@@ -1641,8 +1442,6 @@ requirements:
             "its running verification holds the draft"
         );
 
-        // The verification ends unsettled and the operator deletes the draft
-        // by hand, so its id is free while the old row still points at it.
         conclude(&db, "v1", "failed").await;
         crate::orchestrator::inference::delete_profile(&db, "a")
             .await
@@ -1690,15 +1489,12 @@ requirements:
         );
         assert!(in_inventory(&db, "z").await);
 
-        // Once startup's backfill records it as this generation's, it goes.
         promotion::reconcile(&db).await.unwrap();
         assert_eq!(retry_cleanup(&db).await.unwrap(), 0);
         assert!(!in_inventory(&db, "z").await);
         assert_eq!(row(&db, "g1").await.draft_profile, None);
     }
 
-    /// Profile `a`, verified for generation `old` and then edited by the
-    /// operator, captured by running generation `new` regenerating it.
     async fn regenerating(name: &str) -> LocalDb {
         let db = migrated_test_db(name).await;
         registered(&db).await;
@@ -1716,7 +1512,6 @@ requirements:
             .await
             .unwrap();
         assert_eq!(row(&db, "old").await.state, VERIFIED);
-        // The operator edits the stored profile, which stays generated.
         let mut edited =
             load_inventory(&db).await.unwrap().profiles[&InferenceProfileId::from("a")].clone();
         edited.notes = Some("edited by the operator".into());
@@ -1748,7 +1543,6 @@ requirements:
         db
     }
 
-    /// The literal saved body of profile `id`.
     async fn saved_body(db: &LocalDb, id: &str) -> String {
         db.query_one(
             "SELECT body_json FROM inference_profiles WHERE id = ?1",
@@ -1784,7 +1578,6 @@ requirements:
         assert_eq!(row(&db, "old").await.state, VERIFIED);
         assert!(replacement::load(&db, "new").await.unwrap().is_some());
 
-        // Nothing holds the profile any more, so it can be regenerated anew.
         replacement::capture(&db, "Qwen/Qwen3-Embedding-4B", "a")
             .await
             .unwrap();
@@ -1830,10 +1623,6 @@ requirements:
         );
     }
 
-    /// An orchestrator whose issue `i` (7) holds jobs `j1` and `j4` and issue
-    /// `i2` (8) holds `j3`, each with a live run, and generations `g1`, `g4`
-    /// and `g3` bound to them with drafts `a`, `d` and `c`. `j1`'s run waits
-    /// on a question.
     async fn seeded(name: &str) -> Orchestrator {
         let orch = orchestrator(migrated_test_db(name).await);
         let db = &orch.db.local;
@@ -1886,7 +1675,6 @@ requirements:
         let orch = seeded("generation-lifecycle-hooks").await;
         let db = orch.db.local.clone();
 
-        // A question waiting on the operator, and startup, end nothing.
         job_ended(&orch, "j1").await.unwrap();
         reconcile_on_startup(&orch).await.unwrap();
         for id in ["g1", "g3", "g4"] {
@@ -1895,8 +1683,6 @@ requirements:
         assert!(!withdrawn(&db, "q1").await);
         assert!(in_inventory(&db, "a").await);
 
-        // The operator's stop cancels the generation and withdraws its
-        // question; its issue stays open.
         operator_stopped(&orch, "j1").await.unwrap();
         let stopped = row(&db, "g1").await;
         assert_eq!(stopped.state, CANCELLED);
@@ -1909,13 +1695,11 @@ requirements:
             "a resumed conversation does not resurrect the draft"
         );
 
-        // Resolving issue i2 cancels only its generation.
         issue_resolved(&orch, "i2").await.unwrap();
         assert_eq!(row(&db, "g3").await.state, CANCELLED);
         assert!(!in_inventory(&db, "c").await);
         assert!(row(&db, "g4").await.is_open());
 
-        // A job that actually ended without an outcome fails its generation.
         db.execute("UPDATE jobs SET status = 'complete' WHERE id = 'j4'", ())
             .await
             .unwrap();
@@ -1940,8 +1724,6 @@ requirements:
         );
     }
 
-    /// `seeded`, plus generation `gq` still `starting` in execution `exec-q`
-    /// on issue `i`, whose agent job `jq` is queued and has not bound.
     async fn queued(name: &str) -> Orchestrator {
         let orch = seeded(name).await;
         orch.db
@@ -1976,7 +1758,6 @@ requirements:
         let orch = queued("generation-unbound-cancelled").await;
         let db = orch.db.local.clone();
 
-        // Still queued: its execution can launch the agent, so it waits.
         job_ended(&orch, "jq").await.unwrap();
         assert_eq!(row(&db, "gq").await.state, STARTING);
         assert_eq!(launch_failures(&db).await, 0);
@@ -1993,7 +1774,6 @@ requirements:
             assert!(row(&db, id).await.is_open(), "{id} is not this execution's");
         }
 
-        // Settling again changes nothing and says nothing twice.
         job_ended(&orch, "jq").await.unwrap();
         assert_eq!(row(&db, "gq").await, failed);
         assert_eq!(launch_failures(&db).await, 1);
@@ -2014,8 +1794,6 @@ requirements:
         assert_eq!(launch_failures(&db).await, 1);
     }
 
-    /// Write `profile` as the operator's own record, as an earlier Cairn's
-    /// workflow draft stands once its origin is no longer trusted.
     async fn put_profile(db: &LocalDb, id: &str) {
         let profile = serde_yaml::from_str(&profile_yaml(id, ARGS)).unwrap();
         let mut records = Inventory::default();
@@ -2045,8 +1823,6 @@ requirements:
             "the ownership migration is in the lineage"
         );
         MigrationRunner::new(before).run(&db).await.unwrap();
-        // Two generations the retired workflow was running when Cairn stopped,
-        // as that schema held them.
         db.execute_script(
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1);
              INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -2083,7 +1859,6 @@ requirements:
         registered(&db).await;
         put_profile(&db, "a").await;
         put_profile(&db, "b").await;
-        // `b` passed verification as it stands before the upgrade.
         let b =
             digest(&load_inventory(&db).await.unwrap().profiles[&InferenceProfileId::from("b")]);
         db.execute(
@@ -2150,7 +1925,6 @@ requirements:
         let on_i = notes("i").await;
         assert_eq!(on_i.len(), 1);
 
-        // Repeating startup, and the migrations, changes nothing.
         MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
             .run(&db)
             .await
@@ -2161,10 +1935,6 @@ requirements:
         assert_eq!((notes("i").await.len(), notes("i2").await.len()), (1, 1));
     }
 
-    /// Retired workflow generations, already ended by the upgrade but whose
-    /// issue notes are still owed, one per `(id, issue, started_at)` in
-    /// `retired`; beside them generation `g1`, cancelled while verification
-    /// `v1` held its draft `a`, whose removal is pending until startup.
     async fn retired_beside_held(name: &str, retired: &[(&str, &str, i64)]) -> Orchestrator {
         let orch = orchestrator(migrated_test_db(name).await);
         let db = orch.db.local.clone();
@@ -2180,7 +1950,6 @@ requirements:
             .await
             .unwrap();
         assert!(held.cleanup_pending);
-        // The verification ends while Cairn is down: only startup retries.
         conclude(&db, "v1", "failed").await;
         for (id, issue, started_at) in retired {
             let mut row = generation(id, &format!("j-{id}"), issue);
@@ -2225,7 +1994,6 @@ requirements:
         );
         assert_eq!(comment_count(&db).await, 0);
 
-        // Repeating startup changes nothing and fails nothing.
         reconcile_on_startup(&orch).await.unwrap();
         assert_eq!(row(&db, "legacy").await, settled);
         assert_eq!(comment_count(&db).await, 0);
