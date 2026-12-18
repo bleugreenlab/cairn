@@ -1,34 +1,3 @@
-//! The gate sweep's own loop, and how it shows it is alive.
-//!
-//! ## One sweeper
-//!
-//! [`run_gate_sweep_loop`] is the only production caller of
-//! [`super::sweep::sweep`], so passes never overlap. It sweeps once at boot,
-//! then sleeps until a nudge arrives ([`super::sweep::notify_gate_evidence_changed`])
-//! or the next `clock` gate falls due, whichever is first, and at most
-//! [`SweepLoopConfig::max_sleep`]. Nudges that arrive during a pass wait in
-//! the channel and, after the debounce, become exactly one follow-up pass.
-//! Nothing else waits on a pass: the recipe scheduler fires on its own clock.
-//!
-//! A pass waits on nothing that is not gate evaluation either. Resolving a
-//! confirmed report's issue `done` runs that issue's whole settlement
-//! cascade, which can take minutes on an issue with many sessions to stop; a
-//! pass starts that drain beside the loop ([`spawn_report_drain`]) and goes on
-//! to the gates, and the resolution nudges the loop when its row records.
-//!
-//! ## The pulse
-//!
-//! Each pass stamps [`SweepPulse`] and logs one INFO line ([`pass_line`]). A
-//! dedicated OS thread ([`spawn_sweep_watchdog`]) reads the pulse's atomics and
-//! the admission lock's holder slot, neither of which needs the runtime, so a
-//! runtime too wedged to sweep can still be reported: an ERROR when no pass has
-//! completed for [`STALL_AFTER_S`], repeated as long as it lasts, and an INFO
-//! when passes resume. The queue view reads the same verdict as
-//! `stalled_since`.
-//!
-//! The pulse also keeps when each held execution was last evaluated, in
-//! process memory only: the operator's surfaces show it as `checked 2m ago`.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,16 +10,12 @@ use crate::models::{Execution, ExecutionGateCensus, Issue};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::services::Clock;
 
-/// How long the sweep may go without completing a pass before it is stalled.
 pub const STALL_AFTER_S: i64 = 300;
 
-/// How often a stall that goes on is reported again.
 const STALL_REPEAT_S: i64 = 300;
 
-/// How often the watchdog reads the pulse.
 const WATCHDOG_TICK: Duration = Duration::from_secs(30);
 
-/// What started a pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     Boot,
@@ -68,14 +33,9 @@ impl Trigger {
     }
 }
 
-/// The loop's timings: injectable so a test can drive the loop quickly.
 #[derive(Debug, Clone, Copy)]
 pub struct SweepLoopConfig {
-    /// Coalescing window after a nudge: a burst of satisfying writes (a merge
-    /// resolves the issue, its PR and a check in quick succession) becomes one
-    /// pass.
     pub debounce: Duration,
-    /// The longest the loop sleeps with no nudge and no clock gate due.
     pub max_sleep: Duration,
 }
 
@@ -88,33 +48,24 @@ impl Default for SweepLoopConfig {
     }
 }
 
-/// The last completed pass, as the pulse's `watch` channel publishes it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PassSummary {
     pub passes_completed: u64,
     pub trigger: Option<Trigger>,
-    /// The pass's liveness line, or its error.
     pub line: String,
     pub failed: bool,
 }
 
-/// The gate sweep's liveness, readable without the runtime.
 pub struct SweepPulse {
-    /// Set when the sweep loop starts: a host that runs no loop is never
-    /// stalled.
     installed: AtomicBool,
-    /// Unix seconds; 0 means none.
     boot_at: AtomicI64,
     last_started_at: AtomicI64,
     last_completed_at: AtomicI64,
     last_duration_ms: AtomicU64,
     passes_started: AtomicU64,
     passes_completed: AtomicU64,
-    /// When each held execution was last evaluated, in unix seconds. Kept to
-    /// the executions the last pass found held.
     evaluated: Mutex<HashMap<String, i64>>,
     passes: watch::Sender<PassSummary>,
-    /// A report drain started by a pass is still running.
     report_drain_running: AtomicBool,
 }
 
@@ -169,13 +120,10 @@ impl SweepPulse {
         self.passes_completed.load(Ordering::Acquire)
     }
 
-    /// Every completed pass, as it completes.
     pub fn subscribe(&self) -> watch::Receiver<PassSummary> {
         self.passes.subscribe()
     }
 
-    /// The last sign of progress: the last completed pass, or the loop's start
-    /// when none has completed. `None` when no loop runs here.
     fn progress_at(&self) -> Option<i64> {
         if !self.installed.load(Ordering::Acquire) {
             return None;
@@ -186,8 +134,6 @@ impl SweepPulse {
         }
     }
 
-    /// Since when the sweep has made no progress, once that is longer than
-    /// [`STALL_AFTER_S`].
     pub fn stalled_since(&self, now: i64) -> Option<i64> {
         stalled_since_at(now, self.progress_at())
     }
@@ -209,7 +155,6 @@ impl SweepPulse {
         self.evaluated().insert(execution_id.to_string(), now);
     }
 
-    /// Forget every execution a pass no longer found held.
     pub(crate) fn retain_evaluated(&self, held: &HashSet<String>) {
         self.evaluated().retain(|id, _| held.contains(id));
     }
@@ -218,21 +163,18 @@ impl SweepPulse {
         self.evaluated().get(execution_id).copied()
     }
 
-    /// Stamp a held execution's census with when the sweep last evaluated it.
     pub fn stamp(&self, execution_id: &str, census: &mut ExecutionGateCensus) {
         if census.held {
             census.evaluated_at = self.evaluated_at(execution_id);
         }
     }
 
-    /// [`Self::stamp`] every held execution an issue carries.
     pub fn stamp_issue(&self, issue: &mut Issue) {
         for held in &mut issue.held_executions {
             self.stamp(&held.execution_id, &mut held.census);
         }
     }
 
-    /// [`Self::stamp`] every gated execution in `executions`.
     pub fn stamp_executions<'a>(&self, executions: impl IntoIterator<Item = &'a mut Execution>) {
         for execution in executions {
             if let Some(census) = execution.gate_census.as_mut() {
@@ -246,17 +188,10 @@ fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// `progress_at`, once it is more than [`STALL_AFTER_S`] before `now`.
 fn stalled_since_at(now: i64, progress_at: Option<i64>) -> Option<i64> {
     progress_at.filter(|at| now - at > STALL_AFTER_S)
 }
 
-// ---------------------------------------------------------------------------
-// The loop
-// ---------------------------------------------------------------------------
-
-/// The single-flight gate sweep loop. Never returns: a closed nudge channel
-/// leaves the timer, which is enough to release everything, only later.
 pub(crate) async fn run_gate_sweep_loop(
     orch: Orchestrator,
     mut nudges: mpsc::UnboundedReceiver<()>,
@@ -295,8 +230,6 @@ pub(crate) async fn run_gate_sweep_loop(
     }
 }
 
-/// `min(max_sleep, next clock gate due - now)`. A due instant already past is
-/// excluded by [`super::sweep::next_gate_due_after`], so this never spins.
 async fn sleep_bound(orch: &Orchestrator, max_sleep: Duration) -> Duration {
     let now = orch.services.clock.now();
     match super::sweep::next_gate_due_after(orch, now).await {
@@ -305,8 +238,6 @@ async fn sleep_bound(orch: &Orchestrator, max_sleep: Duration) -> Duration {
     }
 }
 
-/// One pass, stamped on the pulse and logged. A failed pass still completes:
-/// the loop is alive, and the next pass retries.
 async fn pass(orch: &Orchestrator, trigger: Trigger) {
     let pulse = &orch.sweep_pulse;
     pulse.pass_started(orch.services.clock.now());
@@ -342,11 +273,6 @@ async fn pass(orch: &Orchestrator, trigger: Trigger) {
     pulse.pass_completed(orch.services.clock.now(), duration, summary);
 }
 
-/// Resolve, beside the loop, every confirmed report whose execution finished on
-/// a path no sweep hook saw, or whose drain failed. Awaited here it would hold
-/// every gate for as long as the issue's settlement takes. One drain runs at a
-/// time; a pass that finds one running leaves the intents to it or to the next
-/// pass, since an intent stays recorded until it resolves.
 fn spawn_report_drain(orch: &Orchestrator) {
     struct Running(Arc<SweepPulse>);
     impl Drop for Running {
@@ -369,7 +295,6 @@ fn spawn_report_drain(orch: &Orchestrator) {
     });
 }
 
-/// The one INFO line a pass logs.
 pub fn pass_line(trigger: Trigger, report: &SweepReport, duration: Duration) -> String {
     format!(
         "execution gate sweep pass trigger={} duration_ms={} evaluated={} candidates={} \
@@ -393,7 +318,6 @@ pub fn pass_line(trigger: Trigger, report: &SweepReport, duration: Duration) -> 
     )
 }
 
-/// `issue_resolution:no_evidence=3,satisfied=1;pr_state:refuted=1`, or `-`.
 fn clause_tally(clauses: &BTreeMap<(String, &'static str), usize>) -> String {
     if clauses.is_empty() {
         return "-".to_string();
@@ -413,14 +337,8 @@ fn clause_tally(clauses: &BTreeMap<(String, &'static str), usize>) -> String {
         .join(";")
 }
 
-// ---------------------------------------------------------------------------
-// The watchdog
-// ---------------------------------------------------------------------------
-
-/// What the watchdog reads off the pulse, without the runtime.
 #[derive(Debug, Clone)]
 pub struct StallReadings {
-    /// The last completed pass, or the loop's start; `None` with no loop.
     pub progress_at: Option<i64>,
     pub last_pass_ms: u64,
 }
@@ -432,12 +350,8 @@ pub enum StallEvent {
     Recovered { lasted_s: i64 },
 }
 
-/// Decides when a stall is reported: once at onset, again every
-/// [`STALL_REPEAT_S`] while it lasts, and once on recovery. Pure: it has no
-/// clock and no thread of its own.
 #[derive(Debug, Default)]
 pub struct StallMonitor {
-    /// The stall being reported: since when, and when it was last reported.
     stall: Option<(i64, i64)>,
 }
 
@@ -467,7 +381,6 @@ impl StallMonitor {
     }
 }
 
-/// The log line for a stall event.
 fn stall_line(event: StallEvent, readings: &StallReadings) -> String {
     match event {
         StallEvent::Onset { since } | StallEvent::Repeat { since } => {
@@ -483,8 +396,6 @@ fn stall_line(event: StallEvent, readings: &StallReadings) -> String {
     }
 }
 
-/// Watch the pulse from a thread of its own. It takes no tokio lock and awaits
-/// nothing, so it reports a sweep the runtime can no longer run.
 pub(crate) fn spawn_sweep_watchdog(pulse: Arc<SweepPulse>, clock: Arc<dyn Clock>) {
     let spawned = std::thread::Builder::new()
         .name("gate-sweep-watchdog".to_string())
@@ -525,14 +436,12 @@ mod tests {
         json!([{"fact": "issue_resolution", "issue": format!("cairn://p/prj/{number}"), "resolution": "merged"}])
     }
 
-    /// Run the loop on a channel of the test's own.
     fn start_loop(env: &Env, config: SweepLoopConfig) -> mpsc::UnboundedSender<()> {
         let (tx, rx) = mpsc::unbounded_channel();
         cairn_common::task::spawn(run_gate_sweep_loop(env.orch.clone(), rx, config));
         tx
     }
 
-    /// Wait, at most five seconds, for the pulse to report `passes` completed.
     async fn passes(env: &Env, passes: u64) -> PassSummary {
         let mut rx = env.orch.sweep_pulse.subscribe();
         let summary = tokio::time::timeout(
@@ -569,7 +478,6 @@ mod tests {
             monitor.observe(1_000 + 360 + 301, &readings(progress)),
             None
         );
-        // A pass completes.
         assert_eq!(
             monitor.observe(1_000 + 700, &readings(Some(1_000 + 699))),
             Some(StallEvent::Recovered { lasted_s: 700 })
@@ -578,7 +486,6 @@ mod tests {
             monitor.observe(1_000 + 701, &readings(Some(1_000 + 699))),
             None
         );
-        // No loop at all is never a stall.
         let mut idle = StallMonitor::default();
         assert_eq!(idle.observe(1_000_000, &readings(None)), None);
     }
@@ -630,8 +537,6 @@ mod tests {
         );
     }
 
-    /// cairn/5844 V7: a merge while holds are pending releases both within one
-    /// pass, and that pass's line names it.
     #[tokio::test]
     async fn a_merge_while_holds_are_pending_releases_them_within_one_pass() {
         let env = env("pulse-merge.db").await;
@@ -659,9 +564,6 @@ mod tests {
         assert_eq!(execution(&env, 3).await.1, "running");
     }
 
-    /// Give issue `number` the state a report-ending recipe leaves just before
-    /// its gate owner confirms: a canonical execution of the report recipe, and
-    /// its reporter's unconfirmed terminal report. Returns the reporter's job.
     async fn report_awaiting_confirmation(env: &Env, number: i32) -> String {
         use crate::models::{
             ExecutionSnapshot, RecipeFile, RecipeSnapshot, TriggerContext, TriggerType,
@@ -724,14 +626,6 @@ mod tests {
         job_id
     }
 
-    /// cairn/9047, the route cairn/9026 took: a report-ending issue whose
-    /// report the filing thread confirms resolves `done` through the report
-    /// drain, and an execution held on `done` starts. Resolving runs the
-    /// issue's whole settlement cascade, which on 9026 spent nine minutes
-    /// stopping finished sessions; the issue's resolution guard stands in for
-    /// that here. No sweep pass may wait on it: the held gates of every other
-    /// issue release meanwhile, and this one releases once the resolution
-    /// records.
     #[tokio::test]
     async fn a_confirmed_report_releases_its_waiter_without_holding_the_sweep_through_its_resolution(
     ) {
@@ -744,7 +638,6 @@ mod tests {
         assert_eq!(execution(&env, 2).await.1, "held");
         assert_eq!(execution(&env, 3).await.1, "held");
 
-        // The filing thread confirms the report, and the recipe finishes.
         crate::execution::checkpoints::confirm_artifact(&env.orch, &env.db, &reporter, None)
             .await
             .unwrap();
@@ -792,7 +685,6 @@ mod tests {
         })
         .await
         .expect("the confirmed report resolves its issue done");
-        // Its latency counts from the confirmation, not from the drain.
         let settled =
             crate::issues::resolution_tests::settled_event(&env.orch, "i1", Duration::from_secs(5))
                 .await
@@ -806,8 +698,6 @@ mod tests {
         );
     }
 
-    /// A loop that has started but never completed a pass counts from its
-    /// start.
     #[test]
     fn a_loop_with_no_completed_pass_counts_from_its_start() {
         let pulse = SweepPulse::new();

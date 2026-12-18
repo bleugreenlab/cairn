@@ -1,18 +1,14 @@
-//! Withdrawal is a held-only transition, never a provider stop.
 use crate::orchestrator::Orchestrator;
 use cairn_common::protocol::CallbackRequest;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
-/// Stable authenticated identity. Runs are deliberately not authorization keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor {
     pub kind: String,
     pub id: Option<String>,
 }
 
-/// Resolve authority only from the authenticated route; lookup failure is never
-/// converted into machine or operator standing.
 pub(crate) async fn request_actor(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -26,8 +22,6 @@ pub(crate) async fn request_actor(
     let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await.map_err(|error| format!("Cannot authorize execution withdrawal: {error}. Use the verified operator or the execution's filing node/actual parent thread."))?;
     let (context, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
-    // The thread's own session, top-level or a child; a task it spawned acts
-    // as the node it is.
     let direct_thread = cairn_uri::parse_uri(&agent.home)
         .as_ref()
         .and_then(cairn_uri::thread_root)
@@ -50,10 +44,6 @@ fn authorized(actor: &Actor, kind: Option<&str>, id: Option<&str>, parent: Optio
         || (actor.kind == "thread" && actor.id.is_some() && actor.id.as_deref() == parent)
 }
 
-/// Refuse `actor` unless it is the execution's authenticated filing node or
-/// thread, its issue's actual parent thread, or the verified operator: the
-/// authority to withdraw a held execution, and to hold a queued one that has
-/// not started. `act` names what is refused (`withdraw`, `hold`).
 fn require_authorized(
     actor: &Actor,
     kind: Option<&str>,
@@ -75,8 +65,6 @@ fn require_authorized(
     )))
 }
 
-/// [`require_authorized`] against the execution's filing provenance and its
-/// issue's parent as they stand in the caller's transaction.
 pub(crate) async fn authorize_conn(
     conn: &TrackedConnection,
     execution: &str,
@@ -107,8 +95,6 @@ pub(crate) async fn authorize_conn(
     )
 }
 
-/// Validate against the same facts for preview and commit. Parent and filing
-/// provenance are read inside the write transaction, not cached by the handler.
 async fn validate_conn(
     conn: &TrackedConnection,
     execution: &str,
@@ -263,7 +249,6 @@ async fn withdraw_conn(
         params![execution],
     )
     .await?;
-    // Its gates are gone, so it leaves the census altogether.
     let project_id = cairn_core_base::issues::queries::issue_project_conn(conn, &issue).await?;
     let _ =
         cairn_db::stored_status::executions::set_ungated(conn, execution, project_id.as_deref())
@@ -279,8 +264,6 @@ async fn withdraw_conn(
     Ok(())
 }
 
-/// Filing accepts run-less automation without granting it operator standing.
-/// A request claiming an agent run must resolve or the filing fails closed.
 pub async fn filing_actor(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -559,7 +542,6 @@ mod transition_order_tests {
         let gate = json!([{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]);
         file(&env, 1, gate.clone()).await.unwrap();
         let withdrawn = execution(&env, 1).await.0;
-        // A sweeper has observed this held candidate before cancellation commits.
         assert!(
             super::super::authoring::hold_state(&env.db, &withdrawn)
                 .await

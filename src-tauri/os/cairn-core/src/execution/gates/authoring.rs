@@ -1,18 +1,3 @@
-//! Authoring `after:` gates: turning a caller's clause objects into stored
-//! predicates, and refusing what cannot be honoured.
-//!
-//! Three refusals live here, all at write time and before any row exists:
-//!
-//! - **Shape.** `after` is an array of clause OBJECTS. Prose (`"after cairn/4724
-//!   merges"`) is the census rendering, never a grammar, so a string is refused.
-//! - **Vocabulary.** Every clause is normalized and validated through the shared
-//!   [`crate::routes::FactRegistry`]'s gate vocabulary. Refusals do not offer
-//!   guessed replacements for values that cannot be carried through.
-//! - **Cycles.** A held execution on issue X gated on issue Y waits on Y; if Y's
-//!   own held executions wait, transitively, on X, nothing in the cycle can ever
-//!   start. Every unsatisfied clause that names an issue is an edge; a clause
-//!   whose evidence is already in waits on nothing and is not.
-
 use std::collections::{HashMap, HashSet};
 
 use cairn_common::adjustment::{self, Adjustment};
@@ -24,16 +9,8 @@ use crate::routes::{FactRegistry, TriggerClause};
 use cairn_core_base::storage::{DbError, DbResult};
 use cairn_workflow::gates::store::waited_edge;
 
-/// The edge facts (of [`cairn_workflow::gates::store::ISSUE_EDGE_FACTS`]) another execution of the SAME issue can satisfy ("build held
-/// until this issue's plan is confirmed"). A self-edge on one of these is a
-/// wait rather than a cycle while such a producer is live; a self-edge on any
-/// other edge fact is always a cycle, since an issue cannot wait on its own
-/// resolution or pull request.
 const SELF_PRODUCIBLE_FACTS: &[&str] = &["artifact_confirmed", "check_verdict"];
 
-/// Another execution on `?1` (other than `?2`) that can still produce evidence:
-/// live, not finished, and not itself held, since a held execution produces
-/// nothing.
 const LIVE_PRODUCER_SQL: &str = concat!(
     "SELECT e.id FROM executions e WHERE e.issue_id = ?1 AND e.id != ?2 \
        AND e.status NOT IN ('complete', 'failed', 'cancelled', 'superseded') AND ",
@@ -43,16 +20,10 @@ const LIVE_PRODUCER_SQL: &str = concat!(
     ") LIMIT 1"
 );
 
-/// The vocabulary `after:` clauses are validated and resolved through: the
-/// shared registry's, so an author is offered exactly what a sweep can resolve.
 pub fn gate_vocabulary() -> GateVocabulary {
     FactRegistry::default().gates().clone()
 }
 
-/// Parse an `after` payload value into clause objects.
-///
-/// `key` names the payload path in refusals (`payload.after`,
-/// `payload.execution.after`). `null` is the same as absent.
 pub fn parse_after(value: Option<&Value>, key: &str) -> Result<Vec<TriggerClause>, String> {
     let items = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -82,18 +53,9 @@ pub fn parse_after(value: Option<&Value>, key: &str) -> Result<Vec<TriggerClause
         .collect()
 }
 
-/// Why a `merged` clause on a report-ending issue is filed as `done`.
 const REPORT_RESOLUTION_REASON: &str =
     "that issue's recipe ends in a report, so it resolves done and can never merge";
 
-/// Map each `issue_resolution` clause naming `merged` on an issue whose
-/// canonical execution runs a report-ending recipe to `done`, returning one
-/// adjustment per clause changed.
-///
-/// Agents name `merged` out of habit when they mean "once that work lands";
-/// filed as written, such a clause could only ever be foreclosed. An issue
-/// with no canonical execution, or one that cannot be read, is left as
-/// written: it could still be given a recipe that merges.
 pub async fn adjust_report_resolutions(
     orch: &crate::orchestrator::Orchestrator,
     clauses: &mut [TriggerClause],
@@ -150,7 +112,6 @@ async fn issue_ends_in_report(ctx: &super::vocabulary::GateContext<'_>, uri: &st
         .unwrap_or(false)
 }
 
-/// Parse and validate authored gates before contextual adjustments or storage.
 pub fn parse_authored_after(
     value: Option<&Value>,
     key: &str,
@@ -175,14 +136,6 @@ pub fn parse_authored_after(
     Ok(clauses)
 }
 
-/// Validate every clause and return each one's canonical stored form, in
-/// authored order with exact duplicates dropped.
-///
-/// Canonical means: the `issue` and `tenet` URIs canonicalized (so
-/// `cairn://p/CAIRN/12` and `cairn://p/cairn/12` are one predicate, and cycle
-/// detection, gate patching, and a tenet's lookup of the gates naming it
-/// compare like with like) and keys in sorted order, which a `BTreeMap`
-/// serializes to by construction.
 pub fn canonical_predicates(clauses: &[TriggerClause], key: &str) -> Result<Vec<String>, String> {
     let vocabulary = gate_vocabulary();
     let mut seen = HashSet::new();
@@ -211,19 +164,10 @@ pub fn canonical_predicates(clauses: &[TriggerClause], key: &str) -> Result<Vec<
     Ok(predicates)
 }
 
-/// The issue a stored predicate makes its execution wait on, when its fact is
-/// one that names an issue.
 fn waited_issue(predicate_json: &str) -> Option<String> {
     waited_edge(predicate_json).map(|(_, issue)| issue)
 }
 
-/// The wait-edge predicates among `predicates` whose evidence already says yes.
-///
-/// A satisfied predicate waits on nothing: the creation-time sweep releases it
-/// at once, so it cannot close a cycle and needs no producer. Resolved outside
-/// the filing transaction, because evidence reads route to other databases; the
-/// caller latches each satisfied gate in that transaction, so evidence that goes
-/// away in between cannot strand the edge this observation let it skip.
 pub async fn already_satisfied(
     orch: &crate::orchestrator::Orchestrator,
     predicates: &[String],
@@ -258,10 +202,6 @@ fn self_wait_refusal(origin: &str) -> String {
     )
 }
 
-/// A path from `origin` back to itself through `edges`, entering through one of
-/// `targets`, or `None` when the proposed edges close no cycle.
-///
-/// The returned path starts and ends at `origin`.
 fn find_cycle(
     origin: &str,
     targets: &[String],
@@ -289,7 +229,6 @@ fn find_cycle(
     None
 }
 
-/// `cairn://p/cairn/4736` as `cairn/4736`: the form a person writes and reads.
 fn short_issue(uri: &str) -> &str {
     uri.strip_prefix("cairn://p/").unwrap_or(uri)
 }
@@ -302,25 +241,6 @@ fn cycle_refusal(path: &[String]) -> String {
     )
 }
 
-/// Refuse `predicates` for a held execution on `issue_id` when they would close
-/// a wait cycle, inside the caller's write transaction on `own_db`.
-///
-/// The edge set is every unsatisfied gate of every OTHER held execution
-/// (`excluding` is the execution being patched, whose current gates the new
-/// ones replace), across every database the walk reaches. A gate may name an
-/// issue in any project, and a team project's held executions live only in its
-/// replica, so each hop reads the database that owns the issue it lands on —
-/// the same routing gate evidence uses. A cycle missed here would never
-/// foreclose: it would hold every execution in it, silently, forever.
-///
-/// The filing's own database is read through `conn`, inside the transaction,
-/// so two concurrent filings on ONE database cannot each pass and together
-/// close a cycle. Other databases are read outside it (they are separate
-/// stores; there is no transaction spanning them). RESIDUAL RACE: two filings
-/// committing concurrently on DIFFERENT databases can still close a cycle
-/// between them. That window is two writes on two replicas landing within one
-/// check of each other, and it is accepted rather than locked against. A
-/// project this host cannot see is a dead end for the walk, not an error.
 pub async fn refuse_cycles_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     dbs: &cairn_core_base::db::DbState,
@@ -330,8 +250,6 @@ pub async fn refuse_cycles_conn(
     predicates: &[String],
     satisfied: &HashSet<String>,
 ) -> DbResult<()> {
-    // Satisfied evidence is no wait edge: the caller's fresh resolution, plus
-    // whatever the execution being patched has already latched.
     let mut satisfied = satisfied.clone();
     if let Some(execution_id) = excluding {
         use cairn_core_base::storage::RowExt;
@@ -413,8 +331,6 @@ pub async fn refuse_cycles_conn(
     }
 }
 
-/// "Issue X waits on issue Y" for every unsatisfied gate of every held
-/// execution in one database, keyed by X's canonical URI.
 async fn waiting_edges_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     excluding: Option<&str>,
@@ -445,18 +361,13 @@ async fn waiting_edges_conn(
     Ok(edges)
 }
 
-/// Where an execution stands with respect to its gates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldState {
     pub has_gates: bool,
     pub released_at: Option<i64>,
     pub superseded: bool,
     pub withdrawn: bool,
-    /// The execution's issue has been merged or closed.
     pub issue_resolved: bool,
-    /// A node of the execution has launched: one of its jobs has left `pending`
-    /// or has a run. A job the run queue held at launch is back in `pending`
-    /// with no run, so a queued execution has not launched.
     pub launched: bool,
 }
 
@@ -511,7 +422,6 @@ pub async fn hold_state(
     .map_err(|error| error.to_string())
 }
 
-/// Refuse any gate edit on an execution that can never start, saying why.
 fn require_startable(state: &HoldState, label: &str) -> Result<(), String> {
     if state.withdrawn {
         return Err(format!("{label} was withdrawn and cannot accept gate edits or release. File a new execution instead."));
@@ -532,8 +442,6 @@ fn require_startable(state: &HoldState, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse an early release on an execution that is not held, saying why.
-/// `label` names the execution (`execution 2 on cairn://p/x/7`).
 pub fn require_held(state: &HoldState, label: &str) -> Result<(), String> {
     require_startable(state, label)?;
     if let Some(released_at) = state.released_at {
@@ -552,24 +460,12 @@ pub fn require_held(state: &HoldState, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What a gate replacement does to an execution that accepts one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateEdit {
-    /// Replace a held execution's gates; an empty list starts it.
     Held,
-    /// Hold a queued execution, none of whose nodes has launched, on the new
-    /// gates: its unlaunched jobs are removed and it leaves the run queue,
-    /// keeping its execution number.
     Rehold,
 }
 
-/// Decide what replacing an execution's gates with `gates` would do, or refuse
-/// it, saying why and what to do instead.
-///
-/// A held execution takes any replacement. A queued one (filed without gates,
-/// or released) can still be held while nothing of it has started, because
-/// holding it then undoes nothing. Once a node has launched, a gate would be a
-/// second, weaker hold on running work with no defined meaning.
 pub fn gate_edit(state: &HoldState, label: &str, gates: &[String]) -> Result<GateEdit, String> {
     require_startable(state, label)?;
     if state.has_gates && state.released_at.is_none() {
@@ -595,14 +491,6 @@ pub fn gate_edit(state: &HoldState, label: &str, gates: &[String]) -> Result<Gat
     Ok(GateEdit::Rehold)
 }
 
-/// Replace a held execution's gates with `gates` (canonical predicate JSON).
-///
-/// A predicate kept from the old list keeps its row — and so its latched
-/// satisfaction, evidence, and foreclosure — rather than starting over.
-/// Removing the last gate leaves nothing to wait on, so the execution is
-/// released in the same transaction: a held execution must never be left
-/// without the gates that hold it, because with no gates and no jobs the
-/// projection derives `complete`.
 pub async fn replace_gates(
     orch: &crate::orchestrator::Orchestrator,
     execution_id: &str,
@@ -613,9 +501,6 @@ pub async fn replace_gates(
     replace_gates_observed(orch, execution_id, gates, label, satisfied).await
 }
 
-/// [`replace_gates`] with the satisfaction preflight already taken. Every gate
-/// in `satisfied` is latched in the same transaction, because that observation
-/// is what let its edge skip the cycle refusal.
 pub(crate) async fn replace_gates_observed(
     orch: &crate::orchestrator::Orchestrator,
     execution_id: &str,
@@ -626,9 +511,6 @@ pub(crate) async fn replace_gates_observed(
     write_gates(orch, execution_id, gates, label, satisfied, None).await
 }
 
-/// Hold a queued execution that has not launched on `gates` (canonical
-/// predicate JSON), as [`GateEdit::Rehold`] describes. `actor` must hold the
-/// authority to withdraw it, and is recorded as the override's principal.
 pub(crate) async fn rehold(
     orch: &crate::orchestrator::Orchestrator,
     execution_id: &str,
@@ -640,10 +522,6 @@ pub(crate) async fn rehold(
     write_gates(orch, execution_id, gates, label, satisfied, Some(actor)).await
 }
 
-/// The one gate-writing transaction behind [`replace_gates`] and [`rehold`].
-/// The edit is re-decided inside it, against the rows as they stand, so a
-/// launch or release that lands between the caller's check and this write
-/// refuses the patch instead of being undone by it.
 async fn write_gates(
     orch: &crate::orchestrator::Orchestrator,
     execution_id: &str,
@@ -694,10 +572,7 @@ async fn write_gates(
                         .await?;
                     }
                 }
-                // Write the execution row, which a release also writes, so a
-                // release racing this patch conflicts with it instead of
-                // committing against the gate list this patch is replacing.
-                // A re-hold also undoes the release that queued it.
+                // WHY: Release writes this same row so a racing gate replacement and release conflict.
                 conn.execute(
                     if rehold.is_some() {
                         "UPDATE executions
@@ -712,10 +587,6 @@ async fn write_gates(
                 )
                 .await?;
                 if rehold.is_some() {
-                    // Nothing of it launched (checked above, in this
-                    // transaction), so its jobs are unclaimed rows and the
-                    // queue holds that kept them waiting for a seat. A held
-                    // execution has no jobs; its release mints them afresh.
                     cairn_core_base::jobs::cleanup::delete_owned_jobs(
                         conn,
                         cairn_core_base::jobs::cleanup::JobOwner::Execution,
@@ -774,9 +645,6 @@ async fn write_gates(
                         store::record_outcome_conn(conn, &gate_id, "satisfied", Some(now)).await?;
                     }
                 }
-                // Held is checked above, so the patch leaves it waiting on
-                // its new gates, or, with none left, not gated at all —
-                // whether or not the release below may start it.
                 let _ = if gates.is_empty() {
                     cairn_db::stored_status::executions::set_ungated(
                         conn,
@@ -806,8 +674,6 @@ async fn write_gates(
                 let Some(actor) = rehold else {
                     return Ok((super::sweep::ConnRelease::NotHeld, None));
                 };
-                // Recorded beside withdrawals: who decided this queued
-                // execution should wait after all, and when.
                 if let Some(issue_id) = issue_id.as_deref() {
                     conn.execute(
                         "INSERT INTO execution_supersessions
@@ -839,8 +705,6 @@ async fn write_gates(
 
     let reheld = match reheld_issue {
         Some((issue_id, actor)) => {
-            // Held now, so the queue's next pass drops its row and the seat
-            // or place it had goes to the entries behind it.
             if let Err(error) = crate::execution::queue::settle(orch).await {
                 log::warn!("run queue could not settle after holding {execution_id}: {error}");
             }
@@ -875,8 +739,6 @@ async fn write_gates(
     }
     let evaluation = super::sweep::evaluate_execution(orch, execution_id).await?;
     if reheld.is_none() && !evaluation.released {
-        // The replaced gates may add or drop demand on another issue's entry;
-        // settle so the queue records it now rather than at the next sweep.
         if let Err(error) = crate::execution::queue::settle(orch).await {
             log::warn!("run queue could not settle after gating {execution_id}: {error}");
         }

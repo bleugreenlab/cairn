@@ -1,53 +1,3 @@
-//! The gate sweep: the authoritative evaluation of every held execution, and
-//! `release`, the one door from held to running.
-//!
-//! ## The sweep is authoritative; events are hints
-//!
-//! Every predicate is level-resolvable, so the sweep can answer "may this
-//! execution start?" from the database alone. It runs in a loop of its own,
-//! [`super::pulse::run_gate_sweep_loop`], the only production sweeper, so two
-//! passes never overlap and nothing else waits on one. The satisfying
-//! transitions — an issue resolving, a PR merging, an artifact confirming, a
-//! check observation landing or a request acceptance/completion — call [`notify_gate_evidence_changed`], which
-//! only shortens the wait: a dropped notification costs one tick of latency,
-//! never a stranded execution.
-//!
-//! ## Release is exactly once, and it is the launch's second half
-//!
-//! [`release`] does, in ONE write transaction, the guarded `released_at`
-//! update, job creation, and the status recompute. The window between the
-//! first two is the trap: an execution with `released_at` set and no jobs is
-//! what the projection reads as `complete`. A caller that loses the guard
-//! returns having done nothing, so concurrent sweeps, a notifier batch racing
-//! the tick, and a manual release cannot start one execution twice. After the
-//! commit it emits and enqueues `AdvanceDag` for the SAME execution row,
-//! through the durable outbox so a restart cannot lose it. A release never
-//! creates an execution.
-//!
-//! The advance's claim (`pending -> running`) and the job's first run are two
-//! more commits with branch preparation between them. A host that stops in
-//! that gap leaves a claim with no turn and no run; boot reconciliation
-//! (`runs::queries::reconcile_stale_runs`) returns it to pending and advances
-//! the execution again.
-//!
-//! Authored gates only decide when jobs are created. The run queue decides
-//! which released executions may run.
-//!
-//! ## Foreclosure holds and wakes
-//!
-//! A predicate that can never become true does not cancel or release its
-//! execution: judgment belongs to whoever filed it. The gate latches
-//! `foreclosed_at`, and the filing thread (resolved as a child issue's
-//! coordinator) gets one message keyed `gate:{gate_id}` naming the two exits.
-//!
-//! The latch and the delivery are separate facts. A filer can be unaddressable
-//! at the moment the gate forecloses (a thread session established but not yet
-//! run), so delivery is pending until the foreclosure message exists: every
-//! sweep retries a foreclosed gate whose message is missing. The message row,
-//! whose id is derived from the gate, is the exactly-once record. The push that
-//! wakes the filer is not: dismissing a pending notification deletes the push,
-//! and must not re-arm the wake.
-
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -73,11 +23,6 @@ fn notifier() -> &'static Mutex<Option<mpsc::UnboundedSender<()>>> {
     NOTIFY.get_or_init(|| Mutex::new(None))
 }
 
-/// Say that evidence a gate might read has changed.
-///
-/// A hint, not a delivery: it carries nothing, routes nowhere, and a host with
-/// no sweep installed drops it. Whatever it would have released, the sweep
-/// loop's next tick releases anyway.
 pub fn notify_gate_evidence_changed() {
     if let Ok(sender) = notifier().lock() {
         if let Some(sender) = sender.as_ref() {
@@ -86,16 +31,11 @@ pub fn notify_gate_evidence_changed() {
     }
 }
 
-/// Install the nudge channel and start the sweep loop that drains it.
-/// Installed beside the scheduler, so only a host that can run executions can
-/// release one.
 pub(crate) fn install_sweep_notifier(orch: Orchestrator) {
     let (tx, rx) = mpsc::unbounded_channel();
     if let Ok(mut sender) = notifier().lock() {
         *sender = Some(tx);
     }
-    // Workflow, session recovery and merge-status writers share one
-    // post-commit hint channel when admission evidence changes.
     cairn_db::admission_hint::install(notify_gate_evidence_changed);
     cairn_common::task::spawn(super::pulse::run_gate_sweep_loop(
         orch,
@@ -104,26 +44,16 @@ pub(crate) fn install_sweep_notifier(orch: Orchestrator) {
     ));
 }
 
-/// Why a held execution was released.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseCause {
-    /// Every authored gate resolved true.
     Satisfied,
-    /// Someone decided not to wait. Carries the acting principal, serialized,
-    /// which is recorded on the row and renders the release as an override.
     Override { principal: serde_json::Value },
-    /// The last authored gate was patched off, so nothing it wrote is left to
-    /// wait on.
     GatesRemoved,
 }
 
-/// What a release attempt did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseOutcome {
-    /// This caller released it; its jobs exist.
     Released,
-    /// Nothing to release: already released, superseded, its issue resolved,
-    /// or its authored gates do not license the cause.
     NotHeld,
 }
 
@@ -133,27 +63,17 @@ impl ReleaseOutcome {
     }
 }
 
-/// What one sweep did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SweepReport {
-    /// Released executions, in release order.
     pub released: Vec<String>,
-    /// Gates this sweep latched as foreclosed.
     pub foreclosed: Vec<String>,
-    /// Held executions the pass evaluated.
     pub evaluated: usize,
-    /// Those whose authored gates all allowed them to start.
     pub candidates: usize,
-    /// Authored gates resolved this pass, by fact and outcome (`satisfied`,
-    /// `refuted`, `no_evidence`, `foreclosed`).
     pub clauses: BTreeMap<(String, &'static str), usize>,
-    /// What the pass did with conditions on pending asks.
     pub asks: super::ask_conditions::AskSweepReport,
-    /// Where the pass's run queue settle spent its time.
     pub queue: crate::execution::queue::SettleTimings,
 }
 
-/// Evaluate every held execution in every open database, as of now.
 pub async fn sweep(orch: &Orchestrator) -> Result<SweepReport, String> {
     sweep_at(orch, orch.services.clock.now()).await
 }
@@ -162,18 +82,13 @@ pub async fn sweep_at(orch: &Orchestrator, now: i64) -> Result<SweepReport, Stri
     sweep_with(orch, &gate_vocabulary(), now).await
 }
 
-/// [`sweep_at`] through an explicit vocabulary, so a test can pin one fact's
-/// coordinate while every other part of the sweep runs for real.
 pub(crate) async fn sweep_with(
     orch: &Orchestrator,
     vocabulary: &GateVocabulary,
     now: i64,
 ) -> Result<SweepReport, String> {
-    // An owed recovery's deadline rides this timer. First, so a part of the
-    // pass that fails below cannot keep a lapsed failure from opening.
     crate::notifications::open_lapsed_recoveries(orch, now).await;
     crate::notifications::parent_wakes::deliver_due(orch, now).await;
-    // A move's notices a restart cut off after it committed.
     crate::threads::moves::deliver_pending_move_notices(orch).await;
     crate::orchestrator::wakes::recover_held_work(orch, now).await?;
     let mut report = SweepReport::default();
@@ -214,8 +129,6 @@ pub(crate) async fn sweep_with(
         .collect();
     let mut candidates = Vec::new();
     for (_, db, execution, gates) in held {
-        // One execution whose evidence cannot be read must not hold up the
-        // rest of the burst behind it.
         match resolve_gates(orch, &db, vocabulary, &execution, &gates, now).await {
             Ok(resolved) => {
                 orch.sweep_pulse
@@ -246,22 +159,15 @@ pub(crate) async fn sweep_with(
     if let Err(error) = crate::execution::placement::jobs::sweep(orch).await {
         log::warn!("queue placement sweep: {error}");
     }
-    // A released or superseded execution is no longer listed held, so its
-    // stamp goes with this pass.
     orch.sweep_pulse.retain_evaluated(&held_ids);
-    // Conditions on pending asks (deferred approvals) resolve through the same
-    // vocabulary in the same pass; there is no second sweeper.
     report.asks = super::ask_conditions::sweep_ask_conditions(orch, vocabulary, now).await;
-    // A headline's authored expiry rides the same timer.
     crate::threads::headlines::announce_expired(now).await;
     Ok(report)
 }
 
-/// A held execution whose authored gates all allow it to start this pass.
 struct Candidate {
     db: Arc<LocalDb>,
     execution: HeldExecution,
-    /// Evaluating it recorded a new outcome or foreclosure.
     gates_moved: bool,
 }
 
@@ -285,22 +191,13 @@ async fn release_candidates(
     }
 }
 
-/// What evaluating one held execution found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Evaluation {
-    /// This evaluation released the execution.
     pub released: bool,
-    /// Gates this evaluation latched as foreclosed.
     pub foreclosed: Vec<String>,
-    /// The census phrase of each gate still unmet, with its evidence state.
     pub waiting: Vec<String>,
 }
 
-/// Evaluate one execution now, releasing it if every gate is already true.
-///
-/// Creation-time evaluation: a gate filed after something that has already
-/// happened releases at once rather than waiting for an event long past. Also
-/// what a gate patch calls. An execution that is not held evaluates to nothing.
 pub async fn evaluate_execution(
     orch: &Orchestrator,
     execution_id: &str,
@@ -350,10 +247,6 @@ async fn evaluate_held(
     evaluate_gates(orch, db, vocabulary, execution, &gates, now).await
 }
 
-/// Every held execution in one database, each with its gates in authored
-/// order: one listing and one gate read (per `IN_LIST_CHUNK` executions) for
-/// the pass, however many are held. A gate patched after this read is decided
-/// against the gates as stored by `release_conn`, as for any stale list.
 async fn held_with_gates_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
 ) -> DbResult<Vec<(HeldExecution, Vec<ExecutionGate>)>> {
@@ -372,10 +265,6 @@ async fn held_with_gates_conn(
         .collect())
 }
 
-/// Resolve `gates` — the list as this evaluation READ it, which a concurrent
-/// gate patch may already have replaced — and release when every one of them
-/// is satisfied. A stale list can only propose a release; [`release_conn`]
-/// decides it against the gates as stored.
 async fn evaluate_gates(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -404,37 +293,25 @@ async fn evaluate_gates(
             ReleaseOutcome::NotHeld => {}
         }
     }
-    // A release announces itself through `announce_release`.
     if gates_moved && !evaluation.released {
         announce_gates_moved(orch, db, &execution.execution_id).await;
     }
     Ok(evaluation)
 }
 
-/// What resolving one held execution's authored gates found, before anyone
-/// decides whether it starts.
 struct Resolved {
     evaluation: Evaluation,
-    /// Every authored gate allows it: a candidate for release.
     all_satisfied: bool,
-    /// A new outcome or foreclosure was recorded.
     gates_moved: bool,
-    /// Each authored gate resolved, as `(fact, outcome)`: a gate counts as
-    /// satisfied only once its tenet decision, if any, is delivered.
     outcomes: Vec<(String, &'static str)>,
 }
 
-/// A newly recorded outcome or foreclosure changes what the gate census on
-/// this issue's row says, and nothing else would tell the issue list.
 async fn announce_gates_moved(orch: &Orchestrator, db: &LocalDb, execution_id: &str) {
     let change =
         crate::notify::execution_gates_db_change_for_execution(db, execution_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
 }
 
-/// Resolve `gates` and record what each says, latching satisfactions and
-/// foreclosures. Releases nothing: that is [`evaluate_gates`]' step for one
-/// execution and [`release_candidates`]' for a sweep pass.
 async fn resolve_gates(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -468,9 +345,6 @@ async fn resolve_gates(
                 continue;
             }
         };
-        // An approved tenet's decision reaches the issue before the work it
-        // releases starts, and before the gate latches: a latched gate is not
-        // resolved again, so a failed delivery here must leave it unlatched.
         if outcome == GateOutcome::Satisfied {
             if let Err(error) = deliver_tenet_decision(orch, db, execution, &clause, now).await {
                 all_satisfied = false;
@@ -549,8 +423,6 @@ async fn resolve_gates(
     })
 }
 
-/// For a satisfied `tenet_verdict` gate, the approved choice as a comment on
-/// the held issue, written once per tenet and issue.
 async fn deliver_tenet_decision(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -569,9 +441,6 @@ async fn deliver_tenet_decision(
     Ok(())
 }
 
-/// Record a gate's newest resolution, latching satisfaction, and report whether
-/// it wrote. Skips the write when nothing would change, so a quiet gate costs a
-/// read per tick, not a write.
 async fn record_outcome(
     db: &LocalDb,
     gate: &ExecutionGate,
@@ -594,9 +463,6 @@ async fn record_outcome(
     .map_err(|error| format!("failed to record gate outcome: {error}"))
 }
 
-/// Release a held execution: the second half of a launch, applied to the row
-/// that already exists. The execution queue's caps are decided here too,
-/// Authored-gate release does not bypass the run queue.
 pub async fn release(
     orch: &Orchestrator,
     execution_id: &str,
@@ -638,18 +504,12 @@ async fn release_in(
     }
 }
 
-/// What a committed release did, for the post-commit tail.
 #[derive(Debug, Clone)]
 pub(crate) struct Released {
     issue_id: Option<String>,
-    /// Executions a `pending` release took the attempt from, each owing the
-    /// phase-2 agent stop a normal launch performs after its fence commits.
     supersessions: Vec<crate::execution::canonical::Supersession>,
 }
 
-/// The post-commit tail of a release — the same tail a fresh launch has: stop
-/// the agents its fence froze, emit, then enqueue `AdvanceDag` for the
-/// released row.
 pub(crate) async fn announce_release(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -670,9 +530,6 @@ pub(crate) async fn announce_release(
     for change in crate::notify::job_db_changes_for_execution(db, execution_id, "insert").await {
         let _ = orch.services.emitter.emit("db-change", change);
     }
-    // Durable, because the release has already committed jobs that nothing
-    // else will claim: a host that stops before this advance runs replays it
-    // from the outbox at its next start.
     if let Err(error) = crate::workflow_host::runtime(orch)
         .enqueue_advance(execution_id)
         .await
@@ -691,41 +548,12 @@ pub(crate) async fn announce_release(
     }
 }
 
-/// What the transactional half of a release did.
 #[derive(Debug)]
 pub(crate) enum ConnRelease {
-    /// This caller released it and must run [`announce_release`] after the
-    /// commit.
     Released(Released),
-    /// This caller may not release it, and owns nothing.
     NotHeld,
 }
 
-/// The transactional half of a release, inside the caller's write.
-/// [`ConnRelease::NotHeld`] means this caller may not release it — already
-/// released, superseded, its issue resolved, or its CURRENT authored gates do
-/// not license `cause` — so it owns nothing and mints nothing.
-///
-/// A `pending` execution — a held next attempt — takes the attempt HERE: the
-/// same supersede a normal launch performs at insert, run against whatever
-/// owns the attempt now, then promotion into the canonical slot, both before
-/// its jobs exist. If the attempt it was filed to follow has finished
-/// meanwhile, that is a supersession of a finished execution and fences
-/// nothing live.
-///
-/// Winning the guarded update is ownership, not authorization. The sweep
-/// decides "every gate is satisfied" from a gate list it read before resolving
-/// them, and a gate patch can land in between (adding an unmet gate, or
-/// swapping a satisfied one for an unmet one). So each cause re-checks its
-/// authority against the gates as stored NOW, in this transaction:
-///
-/// - `Satisfied` needs at least one gate and no unsatisfied one;
-/// - `GatesRemoved` needs no gates at all;
-/// - `Override` needs nothing: deciding not to wait is the point.
-///
-/// The guarded update writes the execution row, and a gate patch writes it
-/// too, so a patch and a release that overlap conflict and one retries
-/// against the other's committed result.
 pub(crate) async fn release_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     defaults: &dyn cairn_workflow::advancement::ProjectDefaultBranches,
@@ -776,7 +604,6 @@ pub(crate) async fn release_conn(
     };
     drop(rows);
     let project_id = project_id.as_deref();
-    // Released, it has started: it is no longer gated and unreleased.
     let _ =
         cairn_db::stored_status::executions::set_ungated(conn, execution_id, project_id).await?;
     let mut supersessions = Vec::new();
@@ -795,8 +622,6 @@ pub(crate) async fn release_conn(
                 }
             }
         };
-        // The fence is published BEFORE this row takes the slot, so there is
-        // never an instant at which two rows read canonical.
         supersessions = crate::execution::canonical::supersede_canonical_conn(
             conn,
             issue_id,
@@ -833,8 +658,6 @@ pub(crate) async fn release_conn(
     }))
 }
 
-/// Latch a gate's foreclosure. Returns whether this call latched it; the guarded
-/// latch admits exactly one caller.
 async fn latch_foreclosure(
     db: &LocalDb,
     gate: &ExecutionGate,
@@ -852,20 +675,10 @@ async fn latch_foreclosure(
     .map_err(|error| format!("failed to latch gate foreclosure: {error}"))
 }
 
-/// The id of a gate's foreclosure message: a UUID derived from the gate, so the
-/// message row itself records that the wake was delivered.
 fn foreclosure_message_id(gate_id: &str) -> String {
     wake_message_id("gate-foreclosure", gate_id)
 }
 
-// ---------------------------------------------------------------------------
-// Exactly-once wakes, shared by gate foreclosure and ask conditions
-// ---------------------------------------------------------------------------
-
-/// A wake's message id: a UUID derived from `{domain}:{id}`, so the message
-/// row itself is the record that the wake was delivered. The push that
-/// carries it is not: dismissing a pending notification deletes the push and
-/// must not re-arm the wake.
 pub(crate) fn wake_message_id(domain: &str, id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{domain}:{id}").as_bytes());
@@ -876,8 +689,6 @@ pub(crate) fn wake_message_id(domain: &str, id: &str) -> String {
         .to_string()
 }
 
-/// Whether the wake with this message id was already delivered. Check it in
-/// the same transaction as [`send_wake_conn`].
 pub(crate) async fn wake_already_sent_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     message_id: &str,
@@ -891,8 +702,6 @@ pub(crate) async fn wake_already_sent_conn(
     .is_some())
 }
 
-/// The run a wake to `recipient` addresses: its newest. `None` while the
-/// recipient has never run, which leaves the wake owed.
 pub(crate) async fn recipient_run_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     recipient: &str,
@@ -905,7 +714,6 @@ pub(crate) async fn recipient_run_conn(
     .await
 }
 
-/// Insert the wake's message and its steering push.
 pub(crate) async fn send_wake_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     recipient: &str,
@@ -927,7 +735,6 @@ pub(crate) async fn send_wake_conn(
     .map(|_| ())
 }
 
-/// After the wake's transaction commits: nudge its recipient to take it.
 pub(crate) fn nudge_woken(orch: &Orchestrator, recipient: &str, what: &str) {
     if let Err(error) =
         crate::messages::delivery::nudge_job_for_urgency(orch, recipient, DeliveryUrgency::Steer)
@@ -936,20 +743,6 @@ pub(crate) fn nudge_woken(orch: &Orchestrator, recipient: &str, what: &str) {
     }
 }
 
-/// Wake whoever owns a foreclosed gate's judgment, unless that wake was
-/// already delivered.
-///
-/// That is the thread that filed the execution (resolved as the held issue's
-/// coordinator), except for a `tenet_verdict` gate: its judgment belongs to
-/// the thread that PROPOSED the tenet, which is woken through its own session
-/// rather than through the held issue's parent edge. A tenet whose row is gone
-/// falls back to the filing thread, so the wake still lands somewhere.
-///
-/// The foreclosure message is the delivery record: its absence means the wake
-/// is still owed, so a filer that could not be addressed when the gate
-/// foreclosed is woken on the first sweep after it can be, and never twice,
-/// even if the pending notification is dismissed. The check and the insert
-/// share one transaction.
 #[allow(clippy::too_many_arguments)]
 async fn deliver_foreclosure(
     orch: &Orchestrator,
@@ -1052,17 +845,11 @@ async fn deliver_foreclosure(
     Ok(())
 }
 
-/// Who a tenet gate's foreclosure wakes.
 enum TenetRecipient {
-    /// The proposing thread's live session.
     Session(String),
-    /// The proposing thread is closed: the wake stays owed until it reopens.
     Dormant,
 }
 
-/// The proposing thread of the tenet `clause` names, through its own session.
-/// `None` when the tenet row is gone (its unanswered proposal was deleted with
-/// its thread), so the caller falls back to the filing thread.
 async fn tenet_proposer_session_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     clause: &TriggerClause,
@@ -1079,8 +866,6 @@ async fn tenet_proposer_session_conn(
     else {
         return Ok(None);
     };
-    // Establishing a session is refused for a closed thread; checking first
-    // keeps that refusal from aborting the sweep's transaction.
     let active = crate::threads::thread_status_conn(conn, &tenet.proposing_thread_id)
         .await?
         .is_some_and(|status| status.is_active());
@@ -1092,13 +877,6 @@ async fn tenet_proposer_session_conn(
         .map(|job| Some(TenetRecipient::Session(job)))
 }
 
-/// The message a foreclosure delivers: which execution, on which issue, which
-/// predicate, what foreclosed it, and the exits as writes the reader can send
-/// as-is.
-///
-/// A foreclosed tenet gate is the operator saying no (or the thread taking
-/// its question back), so its exits are to ask again or to drop the work;
-/// releasing the execution around the operator is not offered.
 async fn foreclosure_message(
     conn: &cairn_core_base::storage::TrackedConnection,
     execution: &HeldExecution,
@@ -1155,13 +933,6 @@ async fn foreclosure_message(
     ))
 }
 
-/// The soonest instant after `now` at which an unsatisfied gate could become
-/// true on its own, in unix seconds. Only `clock` gates answer.
-///
-/// The sweep loop folds this into its sleep bound so a `notBefore` releases on
-/// time rather than up to a tick late. A due instant already in the past is
-/// excluded: the pass that just ran handles it, and folding it in would let
-/// one gate that keeps failing to resolve spin the loop.
 pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
     let vocabulary = gate_vocabulary();
     let mut soonest: Option<i64> = None;
@@ -1184,9 +955,6 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
             }
         }
     }
-    // A `clock` deferral on a pending approval, a headline's expiry, and an
-    // owed recovery's deadline, and a wake owed to a parent thread are due on
-    // the same bound.
     [
         soonest,
         super::ask_conditions::next_condition_due_after(orch, now).await,
@@ -1199,7 +967,6 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
     .min()
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -1215,7 +982,6 @@ pub mod testing {
 
     use serde_json::Value;
 
-    /// The gate-sweep test world, shared with the execution queue's tests
     pub struct Env {
         pub _temp: tempfile::TempDir,
         pub orch: Orchestrator,
@@ -1223,17 +989,12 @@ pub mod testing {
         pub effects: mpsc::UnboundedReceiver<WorkflowEffect>,
     }
 
-    /// A project `prj` with issues 1..=5 (all live), a parent issue 9 driven by
-    /// a live coordinator node, and a real recipe on disk, so every filing below
-    /// goes through the same launch path an agent's write does.
     pub async fn env(name: &str) -> Env {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         env_over(temp, db).await
     }
 
-    /// `env` as after a restart: a new orchestrator over the same database
-    /// and configuration, with nothing it held in memory.
     pub fn restarted(env: Env) -> Env {
         let Env { _temp, db, .. } = env;
         let (orch, effects) = orchestrator_over(_temp.path(), "search-restarted", db.clone());
@@ -1280,7 +1041,6 @@ pub mod testing {
             .unwrap();
     }
 
-    /// The newest execution on issue `number`: (id, status, released_at, jobs).
     pub async fn execution(env: &Env, number: i32) -> (String, String, Option<i64>, i64) {
         env.db
             .read(move |conn| {
@@ -1316,8 +1076,6 @@ pub mod testing {
         advanced
     }
 
-    /// The instant the test world stands at: the services clock and every
-    /// explicit sweep agree on it.
     pub const NOW: i64 = 1_900_000_000;
 
     pub fn now() -> i64 {
@@ -1326,7 +1084,6 @@ pub mod testing {
 
     pub const RECIPE: &str = "chore";
 
-    /// [`env`] over a database the caller has already migrated.
     pub async fn env_over(temp: tempfile::TempDir, db: Arc<LocalDb>) -> Env {
         let config_dir = temp.path().join("config");
         let project_dir = temp.path().join("project");
@@ -1379,7 +1136,6 @@ pub mod testing {
         }
         db.execute_script(&seed).await.unwrap();
         let (orch, effects) = orchestrator_over(temp.path(), "search", db.clone());
-        // The coordinator was claimed by this orchestrator's own boot.
         db.execute(
             "UPDATE jobs SET started_at = ?1 WHERE id = 'coord'",
             (orch.boot_at,),
@@ -1401,8 +1157,6 @@ pub mod testing {
     ) -> (Orchestrator, mpsc::UnboundedReceiver<WorkflowEffect>) {
         let config_dir = root.join("config");
         let search = Arc::new(SearchIndex::open_or_create(root.join(search_dir)).unwrap());
-        // Creation-time evaluation reads the services clock, so it is pinned to
-        // the same instant every explicit sweep below is taken at.
         let mut clock = cairn_core_base::services::testing::MockClock::new();
         clock.expect_now().returning(|| NOW);
         clock.expect_now_u64().returning(|| NOW as u64);
@@ -1445,11 +1199,6 @@ pub(crate) mod tests {
     fn merged_after(number: i32) -> Value {
         json!([{"fact": "issue_resolution", "issue": format!("cairn://p/prj/{number}"), "resolution": "merged"}])
     }
-    /// A release whose node was claimed and never launched before the host
-    /// stopped: the claim committed `running`, the run was never inserted. Boot
-    /// reconciliation returns the job to pending and advances the execution
-    /// durably, and the DAG then claims the same job again. The execution stays
-    /// released throughout, so the queue does not count it twice.
     #[tokio::test]
     async fn a_claim_a_restart_cut_before_its_first_run_is_returned_to_pending_and_advanced() {
         let mut env = env("gate-sweep-restart-claim.db").await;
@@ -1469,8 +1218,6 @@ pub(crate) mod tests {
             "the release's advance is durable, so a restart before it runs replays it"
         );
 
-        // The advance claims the node and hands it back to be started; the
-        // host stops before it starts it, after the advance was acknowledged.
         let claimed =
             crate::execution::advancement::advance_execution_with_actions(&env.orch, &execution_id)
                 .await
@@ -1668,7 +1415,6 @@ pub(crate) mod tests {
             );
         }
     }
-    /// Plan verification 2: held on creation, released in place on merge.
     #[tokio::test]
     async fn a_held_execution_mints_nothing_until_its_gate_and_then_advances_in_place() {
         let mut env = env("gate-sweep-release.db").await;
@@ -1732,7 +1478,6 @@ pub(crate) mod tests {
         assert_eq!(execution(&env, 2).await.3, jobs, "no second set of jobs");
         assert!(advanced(&mut env).is_empty());
     }
-    /// Plan verification 4: foreclosure holds and wakes the filing thread once.
     #[tokio::test]
     async fn foreclosure_holds_the_execution_and_wakes_its_filer_exactly_once() {
         let env = env("gate-sweep-foreclose.db").await;
@@ -1774,8 +1519,6 @@ pub(crate) mod tests {
         json!([{"fact": "issue_resolution", "issue": format!("cairn://p/prj/{number}"), "resolution": resolution}])
     }
 
-    /// A `done` gate on an issue that is already done when the gate is filed
-    /// releases at filing.
     #[tokio::test]
     async fn a_done_gate_on_an_issue_already_done_releases_at_filing() {
         let env = env("gate-sweep-already-done.db").await;
@@ -1788,9 +1531,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// An execution held on `done` whose issue went done with no nudge reaching
-    /// any sweep (resolved while this host was down, or the hint lost) is
-    /// released by the next host's first pass, with nobody releasing it by hand.
     #[tokio::test]
     async fn a_done_gate_whose_issue_went_done_unheard_releases_on_the_next_boot_pass() {
         let env = env("gate-sweep-done-unheard.db").await;
@@ -1813,9 +1553,6 @@ pub(crate) mod tests {
         assert_eq!(status, "running");
     }
 
-    /// A resolution other than the one a gate asks for forecloses it, worded
-    /// for what happened, and wakes its filer once: `done` can never become
-    /// `merged`, and `merged` or `closed` can never become `done`.
     #[tokio::test]
     async fn a_resolution_other_than_the_one_asked_for_forecloses_and_wakes_once() {
         for (resolved, asked, says) in [
@@ -1848,8 +1585,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Dismissing the pending foreclosure notification through the real dismiss
-    /// path does not re-arm the wake: the message row is the delivery record.
     #[tokio::test]
     async fn dismissing_a_foreclosure_notification_does_not_resend_it() {
         use crate::messages::pending::{dismiss_pending_delivery, PendingDeliverySource};
@@ -1887,14 +1622,10 @@ pub(crate) mod tests {
         assert_eq!(count(&env, pushes).await, 0, "no replacement push");
         assert_eq!(count(&env, messages).await, 1, "no duplicate message");
     }
-    /// A self-gate whose evidence is already in is no wait at all: it files with
-    /// no live producer and releases at once. The same gate with no evidence and
-    /// no producer is still refused.
     #[tokio::test]
     async fn an_already_satisfied_self_gate_files_and_releases() {
         let env = env("gate-sweep-self-satisfied.db").await;
         let own_plan = |n: i32| json!([{"fact": "artifact_confirmed", "issue": format!("cairn://p/prj/{n}"), "artifact": "plan"}]);
-        // A finished planner on 3 left a confirmed plan; the one on 4 left none.
         env.db
             .execute_script(
                 "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
@@ -1925,10 +1656,6 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
-    /// The observation that waived a self-wait is latched with the gate on
-    /// filing: the plan the preflight saw is gone by the time the filing
-    /// commits, and nothing on the issue is live, yet the accepted gate keeps
-    /// its satisfaction and releases instead of becoming a silent self-cycle.
     #[tokio::test]
     async fn the_satisfaction_that_waived_a_self_wait_is_latched_on_filing() {
         let env = env("gate-sweep-self-observed-filing.db").await;
@@ -1967,8 +1694,6 @@ pub(crate) mod tests {
             "released: {released_at:?}, {jobs} jobs"
         );
     }
-    /// The same on patch: a newly added self-gate whose satisfaction was seen
-    /// before the patch transaction keeps it, though the evidence is gone.
     #[tokio::test]
     async fn the_satisfaction_that_waived_a_self_wait_is_latched_on_patch() {
         let env = env("gate-sweep-self-observed-patch.db").await;
@@ -2008,8 +1733,6 @@ pub(crate) mod tests {
             "still held on prj/1"
         );
     }
-    /// A held execution whose own-artifact gate already latched may have its
-    /// gates patched without a live producer: the latched gate waits on nothing.
     #[tokio::test]
     async fn patching_beside_a_latched_self_gate_needs_no_producer() {
         let env = env("gate-sweep-self-latched.db").await;
@@ -2021,7 +1744,6 @@ pub(crate) mod tests {
         };
         file(&env, 5, json!([])).await.unwrap();
         file(&env, 5, gates(1)).await.unwrap();
-        // The producer finishes with a confirmed plan, and a sweep latches it.
         env.db
             .execute_script(
                 "UPDATE executions SET status = 'complete' WHERE issue_id = 'i5' AND seq = 1;
@@ -2062,8 +1784,6 @@ pub(crate) mod tests {
         .await
         .unwrap();
     }
-    /// Deleting a `pr_state` gate's target forecloses the dependent and wakes
-    /// its filer, rather than leaving it held behind a PR that can never open.
     #[tokio::test]
     async fn deleting_a_pr_gate_target_forecloses_the_dependent() {
         let env = env("gate-sweep-deleted-pr-target.db").await;
@@ -2089,9 +1809,6 @@ pub(crate) mod tests {
         let (_, status, released_at, jobs) = execution(&env, 2).await;
         assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
     }
-    /// A filer that cannot be addressed when its gate forecloses (its job has
-    /// no run yet, as a freshly established thread session does not) is still
-    /// owed the wake: it arrives on the first sweep after a run exists, once.
     #[tokio::test]
     async fn a_foreclosure_wake_waits_for_an_addressable_filer_and_arrives_once() {
         let env = env("gate-sweep-foreclose-later.db").await;
@@ -2138,8 +1855,6 @@ pub(crate) mod tests {
         let (_, status, released_at, jobs) = execution(&env, 2).await;
         assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
     }
-    /// Plan verification 5: a chain runs one link at a time, and a burst is
-    /// released in ascending issue order.
     #[tokio::test]
     async fn a_chain_walks_one_link_at_a_time() {
         let mut env = env("gate-sweep-chain.db").await;
@@ -2187,7 +1902,6 @@ pub(crate) mod tests {
         assert_eq!(report.released, expected, "all at once, in issue order");
         assert_eq!(advanced(&mut env), expected);
     }
-    /// Plan verification 6, clock half.
     #[tokio::test]
     async fn a_clock_gate_in_the_past_releases_at_creation() {
         let mut env = env("gate-sweep-clock-past.db").await;
@@ -2203,7 +1917,6 @@ pub(crate) mod tests {
         assert_eq!(status, "running");
         assert!(released_at.is_some() && jobs > 0);
         assert_eq!(advanced(&mut env), vec![id.clone()]);
-        // Released at creation, the reply still says where it went.
         filed_agrees(&env, &reply, &id).await;
     }
 
@@ -2218,9 +1931,6 @@ pub(crate) mod tests {
             .expect("listed")
     }
 
-    /// A filing reply names the place its placement record carries: the line
-    /// is the persisted snapshot's, on the record the capture chose, and its
-    /// queue number is the queue's own.
     async fn filed_agrees(env: &Env, reply: &str, execution_id: &str) {
         let (state, _, placement) =
             crate::execution::queue::filing_snapshot(&env.orch, execution_id)
@@ -2252,8 +1962,6 @@ pub(crate) mod tests {
             placement.status == "provisional" && snapshot.queued.is_some()
         );
     }
-    /// A future `notBefore` bounds the sweep loop's sleep, and releases at the
-    /// pass taken once it is due.
     #[tokio::test]
     async fn a_future_clock_gate_bounds_the_scheduler_sleep_and_releases_when_due() {
         let env = env("gate-sweep-clock-future.db").await;
@@ -2284,9 +1992,6 @@ pub(crate) mod tests {
         assert_eq!(report.released, vec![execution(&env, 2).await.0]);
         assert_eq!(next_gate_due_after(&env.orch, now()).await, None);
     }
-    /// `check_verdict` with its gated-ref coordinate pinned, so the sweep is
-    /// exercised without a repository while the verdict itself is still judged
-    /// by the real reuse guard.
     #[derive(Debug)]
     struct PinnedCheckVerdict(CheckVerdictCoordinate);
     impl GateFact for PinnedCheckVerdict {
@@ -2331,8 +2036,6 @@ pub(crate) mod tests {
             CheckVerdictFact.render(clause)
         }
     }
-    /// Plan verification 6, check half: a reusable green from a lane that
-    /// persists zero per-test rows (rust-fmt's shape) releases.
     #[tokio::test]
     async fn a_reusable_green_with_no_per_test_rows_releases_a_check_gate() {
         let env = env("gate-sweep-check.db").await;
@@ -2384,8 +2087,6 @@ pub(crate) mod tests {
         let report = sweep_with(&env.orch, &vocabulary, now()).await.unwrap();
         assert_eq!(report.released, vec![execution(&env, 2).await.0]);
     }
-    /// Sweeps racing each other, and a manual release racing them, start the
-    /// execution exactly once: one set of jobs, one advancement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_sweeps_release_exactly_once() {
         let mut env = env("gate-sweep-concurrent.db").await;
@@ -2442,7 +2143,6 @@ pub(crate) mod tests {
         patch_execution_gates(&env.orch, &request, "prj", number, 1, patch, false).await
     }
     use cairn_common::protocol::CallbackRequest;
-    /// Plan verification 9: cycles are refused with their path.
     #[tokio::test]
     async fn a_wait_cycle_is_refused_naming_its_path() {
         let env = env("gate-sweep-cycle.db").await;
@@ -2459,13 +2159,9 @@ pub(crate) mod tests {
             "a refused filing leaves nothing behind"
         );
 
-        // Releasing the waiting link breaks the cycle, so the same filing is
-        // then accepted.
         patch(&env, 2, GatePatch::Release).await.unwrap();
         file(&env, 3, merged_after(2)).await.unwrap();
     }
-    /// An artifact or check-verdict gate is a wait edge like a resolution: a
-    /// cycle through one is refused on filing and on gate patch alike.
     #[tokio::test]
     async fn a_cycle_through_artifact_and_check_gates_is_refused() {
         let env = env("gate-sweep-cycle-artifact.db").await;
@@ -2476,8 +2172,6 @@ pub(crate) mod tests {
         file(&env, 3, plan_of(2)).await.unwrap_err();
         file(&env, 3, green_on(2)).await.unwrap_err();
 
-        // Through three issues and the patch door: 4 waits on 5's merge, 5 is
-        // held on a clock, and re-gating 5 on 4's plan would close the loop.
         file(&env, 4, merged_after(5)).await.unwrap();
         file(
             &env,
@@ -2491,9 +2185,6 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
     }
-    /// Waiting on your own issue's plan or verdict is legitimate while another
-    /// live execution there can produce it, and refused, naming the way out,
-    /// when none can. Waiting on your own resolution is always a cycle.
     #[tokio::test]
     async fn a_self_wait_on_an_artifact_or_verdict_needs_a_live_producer() {
         let env = env("gate-sweep-self-wait.db").await;
@@ -2514,11 +2205,9 @@ pub(crate) mod tests {
             "a refused filing leaves nothing behind"
         );
 
-        // A held producer produces nothing, so it does not count.
         file(&env, 3, merged_after(1)).await.unwrap();
         file(&env, 3, own_plan.clone()).await.unwrap_err();
 
-        // A running one does.
         file(&env, 3, json!([])).await.unwrap();
         file(&env, 3, own_plan).await.unwrap();
         file(&env, 3, own_green).await.unwrap();
@@ -2547,8 +2236,6 @@ pub(crate) mod tests {
             "refused filings must leave no held successor",
         );
     }
-    /// Plan verification 9: `{release:true}` records the principal, and gates on
-    /// a released execution are frozen.
     #[tokio::test]
     async fn early_release_records_its_principal_and_freezes_the_gates() {
         let mut env = env("gate-sweep-override.db").await;
@@ -2634,8 +2321,6 @@ pub(crate) mod tests {
         assert!(released_at.is_some() && jobs > 0);
         assert_eq!(advanced(&mut env), vec![id]);
     }
-    /// The held execution on issue `number` as the sweep enumerates it, and its
-    /// gate list as of this moment — the snapshot a sweep resolves from.
     async fn snapshot(env: &Env, number: i32) -> (HeldExecution, Vec<ExecutionGate>) {
         let id = execution(env, number).await.0;
         let held = env
@@ -2660,18 +2345,12 @@ pub(crate) mod tests {
         let clauses = super::super::authoring::parse_after(Some(&after), "after").unwrap();
         patch(env, number, GatePatch::Replace(clauses)).await
     }
-    /// Review finding: a sweep resolves the gate list it READ, and a patch can
-    /// land between that read and the release. Each case below is that exact
-    /// interleaving, made deterministic by handing the evaluation the stale
-    /// snapshot: the sweep's view says "all satisfied", the stored gates do
-    /// not, and the stored gates win.
     #[tokio::test]
     async fn a_gate_added_while_a_sweep_runs_is_not_bypassed() {
         let mut env = env("gate-sweep-race-add.db").await;
         file(&env, 2, merged_after(1)).await.unwrap();
         let (held, stale) = snapshot(&env, 2).await;
 
-        // The patch lands after the sweep read [A]: now [A, B] with B unmet.
         replace(
             &env,
             2,
@@ -2693,7 +2372,6 @@ pub(crate) mod tests {
         assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
         assert!(advanced(&mut env).is_empty());
 
-        // An authoritative sweep sees B and keeps holding; B landing releases.
         assert!(sweep_at(&env.orch, now())
             .await
             .unwrap()
@@ -2708,7 +2386,6 @@ pub(crate) mod tests {
         file(&env, 2, merged_after(1)).await.unwrap();
         let (held, stale) = snapshot(&env, 2).await;
 
-        // The patch replaces A with an unmet B after the sweep read [A].
         replace(&env, 2, merged_after(3)).await.unwrap();
         resolve_issue(&env, 1, "merged").await;
 
@@ -2719,8 +2396,6 @@ pub(crate) mod tests {
         assert!(!evaluation.released);
         assert_eq!(execution(&env, 2).await.3, 0, "no jobs were minted");
     }
-    /// A gate naming a project this host cannot see is silence, not a
-    /// foreclosure: the project may be a replica not yet open.
     #[tokio::test]
     async fn a_gate_on_an_unreachable_project_waits_instead_of_foreclosing() {
         let env = env("gate-sweep-unreachable.db").await;
@@ -2742,9 +2417,6 @@ pub(crate) mod tests {
             0
         );
     }
-    /// Review finding: resolving the issue that OWNS a held execution means it
-    /// never starts, even once its gates come true, and it cannot be released
-    /// by hand either.
     #[tokio::test]
     async fn a_held_execution_on_a_resolved_issue_never_starts() {
         let mut env = env("gate-sweep-owner-closed.db").await;
@@ -2849,8 +2521,6 @@ pub(crate) mod tests {
             1
         );
     }
-    /// If the attempt a held filing was waiting to follow finishes first, the
-    /// release supersedes a finished execution and cancels nothing.
     #[tokio::test]
     async fn a_release_after_the_prior_attempt_finished_cancels_nothing() {
         let env = env("gate-sweep-pending-finished.db").await;
@@ -2886,10 +2556,6 @@ pub(crate) mod tests {
             1
         );
     }
-    /// A queued execution none of whose nodes has launched can be held after
-    /// all: it leaves the run queue keeping its number, its unclaimed jobs go,
-    /// and the override names who decided. Once a node launches, the patch is
-    /// refused with what to do instead.
     #[tokio::test]
     async fn a_queued_execution_can_be_held_until_a_node_launches() {
         let env = env("gate-sweep-rehold.db").await;
@@ -2932,7 +2598,6 @@ pub(crate) mod tests {
             )
             .await
         }
-        // No authority without an authenticated caller, and nothing to remove.
         replace(&env, 2, merged_after(1)).await.unwrap_err();
         let empty = as_operator(&env, json!([])).await.unwrap_err();
         assert!(empty.contains("no gates to remove"), "got: {empty}");
@@ -2961,13 +2626,10 @@ pub(crate) mod tests {
             1
         );
 
-        // Its gate releases it; once a node has launched it cannot be held.
         resolve_issue(&env, 1, "merged").await;
         sweep_at(&env.orch, now()).await.unwrap();
         let (_, _, released_at, jobs) = execution(&env, 2).await;
         assert!(released_at.is_some() && jobs > 0);
-        // The gate release is a first membership again: a new incarnation
-        // with its own obligation and provisional placement.
         let second = membership(&env, &id).await;
         assert_ne!(second, first);
         assert_eq!(count(&env, &insertion("", &second)).await, 1);

@@ -1,9 +1,3 @@
-//! The stored gate standing (`cairn_db::stored_status::executions`) against
-//! the derivation it replaced ([`super::census::oracle`]). Every writer is
-//! driven through its production entry point — filing, the sweep, a release
-//! override, withdrawal, a gate patch, and the issue's resolve and reopen —
-//! and after each one the stored census must equal the derived one.
-
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
@@ -18,7 +12,6 @@ use super::sweep::{release, sweep_at, ReleaseCause};
 use crate::transitions::Resolution;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Every issue of the sweep test world: 1..=5 and the parent.
 fn issue_ids() -> Vec<String> {
     ["i1", "i2", "i3", "i4", "i5", "ip"]
         .into_iter()
@@ -44,7 +37,6 @@ async fn derived(db: &LocalDb) -> Census {
     .unwrap()
 }
 
-/// Stored equals derived, by issue ids and by project alike. Returns it.
 async fn agrees(db: &LocalDb, step: &str) -> Census {
     let stored = stored(db).await;
     assert_eq!(
@@ -60,7 +52,6 @@ async fn agrees(db: &LocalDb, step: &str) -> Census {
     stored
 }
 
-/// Every rendered line on issue `i{number}`: waiting first, then won't-start.
 fn lines(census: &Census, number: i32) -> Vec<String> {
     census
         .get(&format!("i{number}"))
@@ -102,7 +93,6 @@ async fn reopen(env: &Env, number: i32) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// The newest execution on issue `i{number}`, if it has one.
 async fn newest(env: &Env, number: i32) -> Result<String, String> {
     env.db
         .query_opt_text(
@@ -143,7 +133,6 @@ async fn withdraw(env: &Env, number: i32) -> Result<(), String> {
         .map(|_| ())
 }
 
-/// Patch the newest execution's gates down to its first one, or to none.
 async fn replace(env: &Env, number: i32, keep_first: bool) -> Result<(), String> {
     let id = newest(env, number).await?;
     let first = env
@@ -166,11 +155,8 @@ fn announced() -> bool {
         .any(|(projection, project)| projection == "issue_list" && project == "p")
 }
 
-/// One case per writer site: what each one leaves stored is what the census
-/// derived, renders the same line, and is announced to the project's list.
 #[tokio::test]
 async fn each_writer_stores_what_the_census_derives() {
-    // Filing a gated execution: held.
     let env = env("standing-filing.db").await;
     let _ = announced();
     file(&env, 1, waiting()).await.unwrap();
@@ -183,7 +169,6 @@ async fn each_writer_stores_what_the_census_derives() {
         "{filed:?}"
     );
 
-    // A second filing supersedes the first, naming its successor.
     file(&env, 1, waiting()).await.unwrap();
     let census = agrees(&env.db, "superseded").await;
     assert_eq!(census["i1"].held.len(), 1);
@@ -192,7 +177,6 @@ async fn each_writer_stores_what_the_census_derives() {
         "exec 1 — won't start: superseded by exec 2"
     );
 
-    // Resolving the issue ends both; the resolution outranks supersession.
     resolve(&env, 1, Resolution::Merged).await.unwrap();
     assert!(announced(), "resolution announces");
     let census = agrees(&env.db, "merged").await;
@@ -211,7 +195,6 @@ async fn each_writer_stores_what_the_census_derives() {
         "a merge outranks a later close"
     );
 
-    // Reopening restores each execution's own standing.
     reopen(&env, 1).await.unwrap();
     let census = agrees(&env.db, "reopened").await;
     assert_eq!(census["i1"].held.len(), 1);
@@ -220,7 +203,6 @@ async fn each_writer_stores_what_the_census_derives() {
         "exec 1 — won't start: superseded by exec 2"
     );
 
-    // A close alone reads closed.
     file(&env, 2, waiting()).await.unwrap();
     resolve(&env, 2, Resolution::Closed).await.unwrap();
     assert_eq!(
@@ -228,20 +210,16 @@ async fn each_writer_stores_what_the_census_derives() {
         vec!["exec 1 — won't start: prj/2 closed".to_string()]
     );
 
-    // Withdrawal removes the gates, so the execution leaves the census.
     file(&env, 3, waiting()).await.unwrap();
     let _ = announced();
     withdraw(&env, 3).await.unwrap();
     assert!(announced(), "withdrawal announces");
     assert!(lines(&agrees(&env.db, "withdrawn").await, 3).is_empty());
 
-    // An override release starts it.
     file(&env, 4, waiting()).await.unwrap();
     override_release(&env, 4).await.unwrap();
     assert!(lines(&agrees(&env.db, "released early").await, 4).is_empty());
 
-    // A gate patch that keeps a gate leaves it waiting; one that removes the
-    // last releases it.
     file(&env, 5, json!([waiting()[0], merged_after(9)[0]]))
         .await
         .unwrap();
@@ -250,8 +228,6 @@ async fn each_writer_stores_what_the_census_derives() {
     replace(&env, 5, false).await.unwrap();
     assert!(lines(&agrees(&env.db, "ungated").await, 5).is_empty());
 
-    // The sweep records evidence (rendered from the gate rows, not stored)
-    // and releases what is satisfied.
     let env = env_with_dependency().await;
     sweep(&env).await.unwrap();
     let census = agrees(&env.db, "swept").await;
@@ -270,7 +246,6 @@ async fn env_with_dependency() -> Env {
     env
 }
 
-/// A deterministic stream, so a failing sequence replays exactly.
 struct Lcg(u64);
 
 impl Lcg {
@@ -283,10 +258,6 @@ impl Lcg {
     }
 }
 
-/// Random sequences of every production writer, the stored census checked
-/// against the derived one after each step. A step the system refuses (filing
-/// on a resolved issue, withdrawing a released execution) is a step too: a
-/// refusal must leave the standing where it was.
 #[tokio::test]
 async fn random_writer_sequences_keep_stored_equal_to_derived() {
     for seed in [7_u64, 1_312] {
@@ -321,7 +292,6 @@ async fn random_writer_sequences_keep_stored_equal_to_derived() {
     }
 }
 
-/// A write that rolls back leaves the standing and announces nothing.
 #[tokio::test]
 async fn a_rolled_back_write_stores_and_announces_nothing() {
     let env = env("standing-rollback.db").await;
@@ -350,7 +320,6 @@ async fn a_rolled_back_write_stores_and_announces_nothing() {
 const MIGRATION: &str =
     include_str!("../../../../../turso_migrations/0520_execution_gate_standing.sql");
 
-/// The migration's backfill statements, comments stripped.
 fn backfill_statements() -> Vec<String> {
     let code = MIGRATION
         .lines()
@@ -364,8 +333,6 @@ fn backfill_statements() -> Vec<String> {
         .collect()
 }
 
-/// The backfill, replayed over every standing the census distinguishes,
-/// stores what the census derives.
 #[tokio::test]
 async fn the_backfill_stores_what_the_census_derives() {
     let statements = backfill_statements();

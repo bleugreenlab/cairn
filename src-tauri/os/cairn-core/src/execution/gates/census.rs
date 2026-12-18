@@ -1,21 +1,3 @@
-//! The gate census: the ONE place an `after:` gate becomes words.
-//!
-//! Release is asymmetric — a gate that comes true starts its execution, but a
-//! gate that never comes true produces no attention at all. Some predicates are
-//! unsatisfiable in practice rather than in principle (a check lane that has no
-//! executor, a lane that rarely goes reusably green), so nothing forecloses them
-//! and nothing wakes anyone. The rendering is the whole defense: every surface
-//! that lists executions or summarizes an issue shows a held execution as held,
-//! names each unmet predicate, and says what the evidence for it is.
-//!
-//! Everything that displays a gate goes through [`census`]. Rust resources call
-//! it directly; the frontend receives its output on the issue and execution DTOs
-//! (`Issue::held_executions`, `Execution::gate_census`) and never renders a
-//! predicate itself. The predicate prose comes from the fact source's own
-//! [`GateFact::render`](super::vocabulary::GateFact::render) and the evidence
-//! phrases from [`GateOutcome::evidence_phrase`], so a held execution reads the
-//! same in the sidebar, the issue list, the project overview, and a thread seed.
-
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -34,28 +16,17 @@ use cairn_core_base::storage::{DbResult, RowExt};
 use cairn_db::stored_status::executions::{GateReason, Withdrawal};
 use cairn_workflow::gates::store::list_gates_for_executions_conn;
 
-/// The shared fact registry, whose gate half is the vocabulary every census
-/// renders through. Built once: rendering is on every issue-list read.
 static REGISTRY: LazyLock<FactRegistry> = LazyLock::new(FactRegistry::default);
 
 fn vocabulary() -> &'static GateVocabulary {
     REGISTRY.gates()
 }
 
-/// Prefix for a foreclosed gate's evidence phrase. The reason after it is the
-/// fact source's own words for what closed the door.
 const FORECLOSED_PREFIX: &str = "can never be satisfied";
 
-/// Render one gate: its predicate in prose and where its evidence stands.
-///
-/// Precedence is satisfied, then foreclosed, then the newest resolution. A gate
-/// no sweep has resolved yet reads as `no verdict yet`, which is exactly true.
 pub fn render_gate(vocabulary: &GateVocabulary, gate: &ExecutionGate) -> GateCensusEntry {
     let predicate = match serde_json::from_str::<TriggerClause>(&gate.predicate_json) {
         Ok(clause) => vocabulary.render(&clause),
-        // A stored predicate that no longer parses is still something an
-        // execution is held behind, so it renders as itself rather than
-        // vanishing from the census.
         Err(_) => gate.predicate_json.clone(),
     };
     let (state, evidence) = if gate.is_satisfied() {
@@ -90,18 +61,8 @@ pub fn render_gate(vocabulary: &GateVocabulary, gate: &ExecutionGate) -> GateCen
     }
 }
 
-/// Prefix for the summary of a gated, unreleased execution that can never
-/// start. The reason after it names what ended it.
 const WONT_START_PREFIX: &str = "won't start";
 
-/// The census for one execution, or `None` when it has nothing to say: an
-/// execution filed without gates and never released by hand.
-///
-/// `gates` must be this execution's gates in authored order. `wont_start` is
-/// why a gated, unreleased execution fails [`cairn_db::awaiting_release_sql!`]
-/// — the predicate the sweep releases by — and so can never start (see
-/// [`wont_start_reason`]). A withdrawn execution may have no gates. The reason
-/// is ignored for a released execution, which has already started.
 pub fn census(
     gates: &[ExecutionGate],
     released_at: Option<i64>,
@@ -117,8 +78,6 @@ pub fn census(
     )
 }
 
-/// [`census`] over an explicit vocabulary, so a registered extension fact
-/// renders through the same path a built-in one does.
 pub fn census_with(
     vocabulary: &GateVocabulary,
     gates: &[ExecutionGate],
@@ -153,13 +112,6 @@ pub fn census_with(
     })
 }
 
-/// Why a gated, unreleased execution that is no longer live can never start.
-///
-/// The issue's resolution outranks supersession, matching how a gate patch on
-/// such an execution is refused: the issue being done is the larger fact.
-/// `issue` is `(project key, number, resolution)` and present only when the
-/// issue is resolved; `successor_seq` is the seq of the execution whose launch
-/// fenced this one, when the supersession audit row names it.
 pub fn wont_start_reason(
     superseded: bool,
     successor_seq: Option<i64>,
@@ -177,7 +129,6 @@ pub fn wont_start_reason(
     }
 }
 
-/// One line naming every authored gate that is not yet met.
 fn summarize(
     held: bool,
     entries: &[GateCensusEntry],
@@ -208,7 +159,6 @@ fn summarize(
     }
 }
 
-/// The line a text census prints per execution: `exec N — <summary>`.
 pub fn census_line(seq: Option<i64>, census: &ExecutionGateCensus) -> String {
     match seq {
         Some(seq) => format!("exec {seq} — {}", census.summary),
@@ -216,11 +166,6 @@ pub fn census_line(seq: Option<i64>, census: &ExecutionGateCensus) -> String {
     }
 }
 
-/// Decode `release_override_json` (`{principal, at}`).
-///
-/// The override's PRESENCE is the fact that matters — someone decided not to
-/// wait — so an unreadable record still renders as an override, naming what
-/// it can.
 fn parse_release_override(json: &str) -> ReleaseOverride {
     let value: Value = serde_json::from_str(json).unwrap_or(Value::Null);
     let principal = value
@@ -254,18 +199,6 @@ fn bound_ids(ids: &[String]) -> Vec<SqlValue> {
     ids.iter().map(|id| SqlValue::Text(id.clone())).collect()
 }
 
-/// Every fact a census reads about one execution, beyond its gates. A filter
-/// over `e` (and optionally `i`/`p`) is appended after `WHERE`.
-///
-/// Column 5 is the shared predicate's complement — gated and unreleased, yet
-/// NOT [`cairn_db::awaiting_release_sql!`] — so the census calls an execution
-/// held exactly when the sweep would release it, never by a second definition
-/// that could drift from the sweep's.
-///
-/// Every column it takes from `e` and from `successor` is in
-/// `idx_executions_hold_facts`, so neither is read from its row (and its
-/// snapshot). `e` names no `INDEXED BY`: each filter below seeks it through an
-/// `IN` list, which a forced index would turn into a scan of the whole index.
 const CENSUS_ROW_SQL: &str = concat!(
     "SELECT e.id, e.issue_id, e.seq, e.released_at, e.release_override_json,
             CASE WHEN ",
@@ -292,7 +225,6 @@ const CENSUS_ROW_SQL: &str = concat!(
       WHERE "
 );
 
-/// One execution's census-relevant facts, as [`CENSUS_ROW_SQL`] reads them.
 struct CensusRow {
     id: String,
     issue_id: Option<String>,
@@ -302,8 +234,6 @@ struct CensusRow {
     wont_start: Option<String>,
 }
 
-/// [`CENSUS_ROW_SQL`] over `filter`, a predicate on `e` (and optionally
-/// `i`/`p`), in issue then execution order.
 pub(super) fn census_rows_sql(filter: &str) -> String {
     format!("{CENSUS_ROW_SQL}{filter} ORDER BY e.issue_id, e.seq, e.id")
 }
@@ -354,7 +284,6 @@ fn census_rows<'a, C: cairn_db::storage::QueryConn + ?Sized>(
     }
 }
 
-/// Render `rows` against their gates, keeping only those with a census.
 async fn render_rows(
     conn: &cairn_core_base::storage::TrackedConnection,
     rows: Vec<CensusRow>,
@@ -376,8 +305,6 @@ async fn render_rows(
         .collect())
 }
 
-/// The census rows of `n` listed executions that can have a census: gated, or
-/// released by hand.
 pub(super) fn executions_census_sql(n: usize) -> String {
     census_rows_sql(&format!(
         "e.id IN ({})
@@ -387,9 +314,6 @@ pub(super) fn executions_census_sql(n: usize) -> String {
     ))
 }
 
-/// The census of each execution in `execution_ids` that has one, including
-/// started executions with job holds. Three queries per [`IN_LIST_CHUNK`]
-/// executions, plus a batched launch-hold projection.
 pub async fn census_for_executions_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     execution_ids: &[String],
@@ -407,16 +331,6 @@ pub async fn census_for_executions_conn(
     Ok(out)
 }
 
-/// The census rows of the gated, unreleased executions `filter` selects, from
-/// their stored standing (`cairn_db::stored_status::executions`) rather than
-/// from the facts that decide it. `filter` is a predicate over `e` and its
-/// issue `i`. Every column taken from `e` is in the partial
-/// `idx_executions_gate_standing`, so no execution row (and its snapshot) is
-/// read, and the issue and project are each one primary-key probe.
-///
-/// The issue's number and its project's key are joined rather than stored in
-/// the reason: neither ever changes, so a stored copy would only be a second
-/// place to keep right.
 const STANDING_ROW_SQL: &str =
     "SELECT e.id, e.issue_id, e.seq, e.gate_standing, e.gate_reason_json,
             p.key, i.number
@@ -429,18 +343,14 @@ fn standing_rows_sql(filter: &str) -> String {
     format!("{STANDING_ROW_SQL}{filter} ORDER BY e.issue_id, e.seq, e.id")
 }
 
-/// The issue list's census statement: every gated, unreleased execution on an
-/// issue of project `?1`, read whole from the partial index.
 fn project_standing_sql() -> String {
     standing_rows_sql("i.project_id = ?1")
 }
 
-/// The gated, unreleased executions on `n` issues.
 fn issues_standing_sql(n: usize) -> String {
     standing_rows_sql(&format!("e.issue_id IN ({})", placeholders(n)))
 }
 
-/// The gated, unreleased executions on the unresolved issues of project `?1`.
 fn open_project_standing_sql() -> String {
     standing_rows_sql(concat!(
         "i.project_id = ?1 AND i.status NOT IN (",
@@ -474,8 +384,6 @@ fn standing_rows<'a>(
                 id: row.text(0)?,
                 issue_id: row.opt_text(1)?,
                 seq: row.opt_i64(2)?,
-                // A stored standing is only ever written for an unreleased
-                // execution, and only a release records an override.
                 released_at: None,
                 release_override_json: None,
                 wont_start,
@@ -485,10 +393,6 @@ fn standing_rows<'a>(
     }
 }
 
-/// What a stored reason says, in the census's words: a withdrawal first, then
-/// the issue's resolution, then the supersession — the order
-/// [`wont_start_reason`] and the derivation it replaced rank them in.
-/// `issue` is the issue's `(project key, number)`.
 fn stored_wont_start_reason(reason: &GateReason, issue: Option<(&str, i64)>) -> String {
     if let Some(withdrawal) = &reason.withdrawn {
         return withdrawn_reason(withdrawal);
@@ -517,14 +421,6 @@ fn stored_wont_start_reason(reason: &GateReason, issue: Option<(&str, i64)>) -> 
     )
 }
 
-/// Gated, unreleased census rows paired with their issue id.
-/// Both kinds come back — those waiting to start
-/// (`census.held`) and those that never will (`census.wont_start`) — for the
-/// caller to list apart.
-///
-/// This reads facts rather than `status = 'held'`: the status projection
-/// derives `held` for both kinds (see `cairn_workflow::transitions::outcome`),
-/// and only the shared predicate tells them apart.
 async fn gated_unreleased_rows(
     conn: &cairn_core_base::storage::TrackedConnection,
     rows: Vec<CensusRow>,
@@ -547,14 +443,9 @@ async fn gated_unreleased_rows(
         .collect())
 }
 
-/// One issue's gated, unreleased executions, split by whether they can still
-/// start. Every surface lists the two apart: only `held` is waiting.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IssueGatedExecutions {
-    /// Waiting to start: the sweep releases these when their gates are met.
     pub held: Vec<HeldExecution>,
-    /// Gated and unreleased, but superseded or on a resolved issue: they will
-    /// never start, whatever their gates do.
     pub wont_start: Vec<HeldExecution>,
 }
 
@@ -574,15 +465,11 @@ fn group(grouped: &mut HashMap<String, IssueGatedExecutions>, gated: Vec<(String
     }
 }
 
-/// Every gated, unreleased execution on each of `issue_ids`, grouped by issue
-/// and split into waiting and won't-start.
 pub async fn gated_executions_for_issues_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     issue_ids: &[String],
 ) -> DbResult<HashMap<String, IssueGatedExecutions>> {
     let mut grouped = HashMap::<String, IssueGatedExecutions>::new();
-    // Each issue lands in exactly one chunk, so its executions keep their seq
-    // order across the split.
     for chunk in issue_ids.chunks(IN_LIST_CHUNK) {
         let rows = standing_rows(conn, &issues_standing_sql(chunk.len()), bound_ids(chunk)).await?;
         group(&mut grouped, gated_unreleased_rows(conn, rows).await?);
@@ -590,9 +477,6 @@ pub async fn gated_executions_for_issues_conn(
     Ok(grouped)
 }
 
-/// Every gated, unreleased execution on an issue of `project_id`, grouped by
-/// issue: the issue list's census, one statement for the rows and one for
-/// their gates however many issues the project has.
 pub async fn gated_executions_for_project_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -608,8 +492,6 @@ pub async fn gated_executions_for_project_conn(
     Ok(grouped)
 }
 
-/// A gated, unreleased execution on an open issue in one project, for a
-/// project census. `execution.census.held` says whether it is waiting.
 #[derive(Debug, Clone)]
 pub struct ProjectHeldExecution {
     pub issue_number: i64,
@@ -617,11 +499,6 @@ pub struct ProjectHeldExecution {
     pub execution: HeldExecution,
 }
 
-/// Every gated, unreleased execution on an unresolved issue in `project_id`,
-/// waiting and won't-start alike, ordered by issue number then execution seq —
-/// the order a release burst would start the waiting ones in. A merged or
-/// closed issue's are left out: the issue's own resolution already ended that
-/// work, and the issue's own surfaces say so.
 pub async fn held_executions_for_project_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -665,17 +542,10 @@ pub async fn held_executions_for_project_conn(
     Ok(out)
 }
 
-/// The derivation the stored standing replaced, kept as the oracle every
-/// writer of it is tested against: an execution is listed when it is gated and
-/// unreleased, and won't start when it is not live
-/// ([`cairn_db::awaiting_release_sql!`]'s complement).
 #[cfg(test)]
 pub(crate) mod oracle {
     use super::*;
 
-    /// The census statement for gated, unreleased executions selected by
-    /// `filter`, a SQL predicate over `e`. The gate list is its row source
-    /// ([`cairn_db::gated_execution_source_sql!`]).
     fn gated_unreleased_rows_sql(filter: &str) -> String {
         census_rows_sql(&format!(
             "{} AND {filter} AND e.issue_id IS NOT NULL AND {}",
@@ -684,13 +554,10 @@ pub(crate) mod oracle {
         ))
     }
 
-    /// The gated, unreleased executions on `n` issues.
     pub(crate) fn issues_gated_sql(n: usize) -> String {
         gated_unreleased_rows_sql(&format!("+e.issue_id IN ({})", placeholders(n)))
     }
 
-    /// The derived census of every gated, unreleased execution on
-    /// `issue_ids`, grouped by issue exactly as the stored read groups it.
     pub(crate) async fn gated_executions_for_issues_conn(
         conn: &cairn_core_base::storage::TrackedConnection,
         issue_ids: &[String],
@@ -704,25 +571,17 @@ pub(crate) mod oracle {
     }
 }
 
-/// Seed gate rows directly, through the same store helpers the sweep uses, so
-/// census tests exercise exactly the rows a real sweep would leave behind.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support {
     use cairn_workflow::gates::store::{insert_gates_conn, record_outcome_conn};
 
     use cairn_core_base::storage::LocalDb;
 
-    /// Renders as `check rust-tests passed on cairn://p/cairn/4724`.
     pub const CHECK_GATE: &str = r#"{"fact":"check_verdict","check":"rust-tests","issue":"cairn://p/cairn/4724","verdict":"passed"}"#;
-    /// Renders as `check lint passed on cairn://p/cairn/4724`.
     pub const LINT_GATE: &str = r#"{"fact":"check_verdict","check":"lint","issue":"cairn://p/cairn/4724","verdict":"passed"}"#;
 
-    /// The census both test gates produce: one quiet, one answered.
     pub const HELD_SUMMARY: &str = "held, waiting on check rust-tests passed on cairn://p/cairn/4724 (no verdict yet); check lint passed on cairn://p/cairn/4724 (evidence says no)";
 
-    /// Gate an existing execution with `gates` — `(predicate, last_outcome)`,
-    /// where `None` leaves the gate as no sweep has touched it — and record it
-    /// held, as filing a gated execution does.
     pub async fn gate_execution(db: &LocalDb, execution_id: &str, gates: &[(&str, Option<&str>)]) {
         let execution_id = execution_id.to_string();
         let gates: Vec<(String, Option<String>)> = gates
@@ -749,7 +608,6 @@ pub mod test_support {
         .unwrap();
     }
 
-    /// The pair of gates that renders [`HELD_SUMMARY`].
     pub async fn hold_execution(db: &LocalDb, execution_id: &str) {
         gate_execution(
             db,
@@ -787,8 +645,6 @@ mod tests {
         db
     }
 
-    /// A held execution beside a completed one on the same issue: only the
-    /// held one is listed as held, and only it carries a census.
     #[tokio::test]
     async fn a_held_execution_beside_a_completed_one_is_the_only_one_held() {
         let db = issue_with_two_executions().await;
@@ -817,7 +673,6 @@ mod tests {
         );
     }
 
-    /// The plan of `sql` with `n` bound ids, one node per line.
     async fn query_plan(db: &LocalDb, sql: String, n: usize) -> Vec<String> {
         db.read(move |conn| {
             let sql = format!("EXPLAIN QUERY PLAN {sql}");
@@ -835,16 +690,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The issue route hydrates the issue's gated executions and every listed
-    /// execution's census through these two statements. With the ids bound as
-    /// one `json_each` array the planner could not seek and scanned the whole
-    /// executions table: 5.4 s and 2.7 s on a production database of 5.5k
-    /// executions (cairn/5206). Every table they reach, the gate EXISTS
-    /// probes and the supersession subquery included, must be a seek, and
-    /// every execution, the successor too, is read from
-    /// `idx_executions_hold_facts` rather than its row, whose snapshot a row
-    /// read pays for (cairn/5894). The one scan allowed is the gate list the
-    /// issue and project statements are driven from, over a covering index.
     #[tokio::test]
     async fn census_statements_never_scan() {
         let db = cairn_core_base::storage::migrated_test_db("gate-census-plan.db").await;
@@ -879,9 +724,6 @@ mod tests {
         }
     }
 
-    /// The stored census rows come from the partial standing index alone: a
-    /// workspace's few dozen gated executions, never an execution's row, and
-    /// each issue and project one primary-key probe.
     #[tokio::test]
     async fn stored_standing_statements_read_only_the_partial_index() {
         let db = cairn_core_base::storage::migrated_test_db("gate-standing-plan.db").await;
@@ -904,8 +746,6 @@ mod tests {
         }
     }
 
-    /// More issues than one bound list carries: the held execution in the
-    /// second chunk is still found and grouped under its issue.
     #[tokio::test]
     async fn gated_executions_span_chunks() {
         let db = issue_with_two_executions().await;
@@ -922,9 +762,6 @@ mod tests {
         assert_eq!(gated["i"].held[0].execution_id, "e-held");
     }
 
-    /// The two derivations: the issue listings' (now the stored standing's
-    /// oracle) and the per-execution census. These tests move facts with raw
-    /// SQL, which no stored-standing writer sees, so they read the oracle.
     async fn listings(
         db: &LocalDb,
     ) -> (IssueGatedExecutions, HashMap<String, ExecutionGateCensus>) {
@@ -940,9 +777,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The defect: a gated row a later launch fenced is still gated and
-    /// unreleased, but the sweep will never release it. It must read as won't
-    /// start — naming its successor — and leave the held listing.
     #[tokio::test]
     async fn a_superseded_gated_execution_wont_start_and_is_not_held() {
         let db = issue_with_two_executions().await;
@@ -965,7 +799,6 @@ mod tests {
         assert_eq!(census.gates.len(), 2, "its gates are still listed");
     }
 
-    /// The other half: a gated row on an issue that has since merged or closed.
     #[tokio::test]
     async fn a_gated_execution_on_a_resolved_issue_wont_start() {
         for (column, resolution) in [("merged_at", "merged"), ("closed_at", "closed")] {
@@ -983,8 +816,6 @@ mod tests {
         }
     }
 
-    /// A held next attempt is filed `pending`, not superseded: it is exactly
-    /// what the sweep will release, so it stays waiting.
     #[tokio::test]
     async fn a_pending_gated_execution_is_still_waiting() {
         let db = issue_with_two_executions().await;
@@ -1002,9 +833,6 @@ mod tests {
         assert_eq!(census["e-held"].wont_start, None);
     }
 
-    /// The census and the sweep share one definition: every execution the
-    /// census calls held is one the sweep would try to release, and nothing it
-    /// calls won't-start is.
     #[tokio::test]
     async fn the_census_and_the_sweep_agree_on_what_is_waiting() {
         let db = issue_with_two_executions().await;
@@ -1034,8 +862,6 @@ mod tests {
         assert!(gated.held.is_empty());
     }
 
-    /// Releasing the execution takes it out of every held listing, and its
-    /// census then says how it started.
     #[tokio::test]
     async fn a_released_execution_is_no_longer_held() {
         let db = issue_with_two_executions().await;
@@ -1131,7 +957,6 @@ mod tests {
             &[gate(CHECK)],
             Some(10),
             Some(r#"{"principal":{"kind":"agent","node":"cairn://p/cairn/4735/1/coordinator"},"at":10}"#),
-            // A released execution started; no reason can unstart it.
             Some("superseded"),
         )
         .unwrap();
@@ -1157,8 +982,6 @@ mod tests {
     }
 }
 
-/// A withdrawal's audit record (`{kind, ref, at}`, any of them absent), in
-/// words.
 fn withdrawal_reason(record: &str) -> String {
     withdrawn_reason(&serde_json::from_str::<Withdrawal>(record).unwrap_or_default())
 }

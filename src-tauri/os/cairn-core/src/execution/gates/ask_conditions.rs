@@ -1,34 +1,3 @@
-//! Conditions on a pending ask: an approver's deferral of a gated artifact
-//! (`patch {defer: {until: [...]}}`), resolved by the gate sweep's own pass.
-//!
-//! ## One engine
-//!
-//! A condition is a row in `ask_conditions` keyed by `(ask_kind, ask_id)`, its
-//! `until_json` clauses written in the `after:` vocabulary and resolved through
-//! the same [`GateVocabulary`] a held execution's gates are. The sweep calls
-//! [`sweep_ask_conditions`] at the end of every pass; there is no second loop,
-//! no timer and no reminder. This change writes only artifact deferrals
-//! (`effect = 'resurface'`); a question's `moot_when` (cairn/5519) is another
-//! kind of row in the same table, through the same pass, with its own effect.
-//!
-//! ## Latch, then deliver, exactly once
-//!
-//! Each open row is latched once, by a guarded update, as one of:
-//! - `cleared`: the ask it deferred is no longer pending (confirmed, revised
-//!   into a new version, its job ended, its issue resolved). Nobody is woken.
-//! - `satisfied`: every clause is true.
-//! - `foreclosed`: some clause can never become true, so under AND semantics
-//!   the whole condition never will.
-//! - `superseded`: the approver deferred again (written by [`defer`]).
-//!
-//! A satisfied or foreclosed row then owes one re-wake to the ask's approver,
-//! the same parent-axis coordinator a foreclosed `after:` gate wakes. The
-//! re-wake's message row, whose id is derived from the condition, is the
-//! delivery record, exactly as for a foreclosure, so dismissing the push does
-//! not re-arm it. When the approver is the operator (no coordinating session),
-//! nothing is sent: the notification center re-surfaces the entry as a new
-//! occurrence instead.
-
 use cairn_db::turso::params;
 use serde_json::Value;
 
@@ -42,45 +11,31 @@ use crate::orchestrator::Orchestrator;
 use crate::routes::TriggerClause;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// The one effect artifact deferrals run when they fire.
 pub const EFFECT_RESURFACE: &str = "resurface";
 
-/// A question's `moot_when` (cairn/5519): `ask_id` is the `prompts.id`.
 pub const ASK_KIND_QUESTION: &str = "question";
 
-/// What a question's condition does when it comes true: close it as moot.
 pub const EFFECT_MOOT: &str = "moot";
 
-/// A condition's clauses in canonical form, and where they stand right now.
 pub(crate) struct AssessedUntil {
     pub(crate) predicates: Vec<String>,
     pub(crate) rendered: String,
     pub(crate) standing: UntilStanding,
-    /// Clauses filed other than as written (a `merged` clause on a
-    /// report-ending issue reads `done`), for the writer's reply.
     pub(crate) adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
 
 impl AssessedUntil {
-    /// The stored `until_json`: the canonical predicates as one array.
     pub(crate) fn until_json(&self) -> String {
         format!("[{}]", self.predicates.join(","))
     }
 }
 
 pub(crate) enum UntilStanding {
-    /// Some clause is false and every false clause can still come true.
     Open,
-    /// Every clause is true already.
     AlreadyTrue,
-    /// `clause` can never come true, so under AND semantics the whole never will.
     Never { clause: String, reason: String },
 }
 
-/// Parse, canonicalize and evaluate the clauses a condition is written with.
-/// `None` when there are no clauses; refusals of the clause shapes are the
-/// `after:` vocabulary's own, naming `key`. Every writer of a condition words
-/// its refusal of an already-true or never-true condition from the standing.
 pub(crate) async fn assess_until(
     orch: &Orchestrator,
     until: Option<&Value>,
@@ -131,15 +86,12 @@ pub(crate) async fn assess_until(
     }))
 }
 
-/// A question's validated `moot_when`, ready to store beside its prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MootWhen {
     pub until_json: String,
     pub rendered: String,
 }
 
-/// Validate a questions append's `moot_when`: clauses in the `after:`
-/// vocabulary that can still come true and are not all true yet.
 pub async fn question_moot_when(
     orch: &Orchestrator,
     value: &Value,
@@ -169,7 +121,6 @@ pub async fn question_moot_when(
     }
 }
 
-/// Record a question's `moot_when`, in the transaction that inserts its prompt.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_question_condition_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
@@ -201,28 +152,16 @@ pub(crate) async fn insert_question_condition_conn(
     .map_err(DbError::from)
 }
 
-/// The facts an approver may defer on, for refusals and the affordance.
 pub fn deferrable_facts() -> Vec<&'static str> {
     gate_vocabulary().fact_names().into_iter().collect()
 }
 
-/// What one pass did with ask conditions.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AskSweepReport {
-    /// Conditions latched this pass, as `(condition id, fired_kind)`.
     pub fired: Vec<(String, &'static str)>,
-    /// Conditions whose re-wake this pass delivered, or handed to the operator.
     pub delivered: Vec<String>,
 }
 
-// ---------------------------------------------------------------------------
-// The write
-// ---------------------------------------------------------------------------
-
-/// The `until` value of an artifact patch's `defer` key, after refusing the
-/// shapes a deferral cannot take: `defer` beside `confirmed` or `action`
-/// (those act now, a deferral waits on a cause), a non-object, or a field
-/// other than `until`.
 pub fn defer_until(payload: &Value) -> Result<Option<&Value>, String> {
     for other in ["confirmed", "action"] {
         if payload.get(other).is_some() {
@@ -243,11 +182,6 @@ pub fn defer_until(payload: &Value) -> Result<Option<&Value>, String> {
     Ok(defer.get("until"))
 }
 
-/// Defer the pending approval on `job_id` until every clause of `until` holds.
-///
-/// `artifact_name` is the name the write addressed (`/plan`), checked against
-/// the pending version so a deferral never lands on a different artifact than
-/// the writer meant. Returns the reply line.
 pub async fn defer(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -367,7 +301,6 @@ pub async fn defer(
         .await
         .map_err(|error| format!("failed to record the deferral: {error}"))?;
     announce(orch, &approval.job_id, project_id.as_deref(), "insert");
-    // A clock deferral moves the sweep's next due instant.
     super::sweep::notify_gate_evidence_changed();
     Ok(cairn_common::adjustment::with_summary(
         format!(
@@ -386,12 +319,6 @@ fn announce(orch: &Orchestrator, job_id: &str, project_id: Option<&str>, action:
     );
 }
 
-// ---------------------------------------------------------------------------
-// The pass
-// ---------------------------------------------------------------------------
-
-/// Every condition whose effect has not run: open ones to evaluate, and fired
-/// ones still owed a delivery.
 const OWED_SQL: &str = "SELECT c.id, c.ask_kind, c.ask_id, c.job_id, c.issue_id, c.until_json,
         c.fired_at, c.fired_kind, c.fired_reason, j.project_id
    FROM ask_conditions c
@@ -429,9 +356,6 @@ async fn list_owed(db: &LocalDb) -> DbResult<Vec<OwedCondition>> {
     .await
 }
 
-/// Resolve every open condition and deliver every owed one, in every database.
-/// Failures are logged per database, so one unreadable condition never holds
-/// up the execution releases of the pass it rides in.
 pub(crate) async fn sweep_ask_conditions(
     orch: &Orchestrator,
     vocabulary: &GateVocabulary,
@@ -478,7 +402,6 @@ async fn sweep_db(
             continue;
         }
         if row.ask_kind != ASK_KIND_ARTIFACT {
-            // Another kind's effect is its own module's; this pass leaves it.
             continue;
         }
         let approval = pending_for(&row);
@@ -511,7 +434,6 @@ async fn sweep_db(
                     report.delivered.push(row.id.clone());
                 }
             }
-            // Fired, then answered before the wake went out: nothing to say.
             None => {
                 stamp_delivered(db, &row.id, now).await?;
                 report.delivered.push(row.id.clone());
@@ -521,10 +443,6 @@ async fn sweep_db(
     Ok(())
 }
 
-/// Whether a question still waits on the operator, by the one definition every
-/// operator-facing surface uses ([`cairn_db::pending_question_sql!`]). A
-/// question whose asker's job has ended is not: its condition clears rather
-/// than delivering a moot to work that is over.
 async fn question_pending(db: &LocalDb, prompt_id: &str) -> Result<bool, String> {
     db.query_opt_text(
         concat!(
@@ -542,16 +460,6 @@ async fn question_pending(db: &LocalDb, prompt_id: &str) -> Result<bool, String>
     .map_err(|error| format!("failed to read a question's state: {error}"))
 }
 
-/// One question's `moot_when`.
-///
-/// - Not pending (answered, handled, moot, withdrawn): latch `cleared`; nobody
-///   is told anything, since whatever closed it already said so.
-/// - Satisfied: close the question as moot through the one resolution path,
-///   whose compare-and-set on the prompt is the exactly-once guarantee, then
-///   latch. A crash between the two leaves an open row on a question that is
-///   no longer pending, which the next pass clears.
-/// - Foreclosed: the question does NOT become moot, because its cause can no
-///   longer resolve on its own. The asker is woken once to decide.
 #[allow(clippy::too_many_arguments)]
 async fn sweep_question_condition(
     orch: &Orchestrator,
@@ -587,7 +495,6 @@ async fn sweep_question_condition(
             match crate::authorization::prompts::resolve_prompt(orch, &row.ask_id, moot, None).await
             {
                 Ok(outcome) if outcome.withdrawn.is_none() && !outcome.duplicate => "satisfied",
-                // Answered or withdrawn first: the condition had nothing left to do.
                 Ok(_) => "cleared",
                 Err(error) => {
                     log::warn!(
@@ -613,7 +520,6 @@ async fn sweep_question_condition(
         }
     }
     match row.fired_kind.as_deref() {
-        // The moot's delivery rode the resolution path.
         Some("satisfied") => {
             stamp_delivered(db, &row.id, now).await?;
             report.delivered.push(row.id.clone());
@@ -631,7 +537,6 @@ async fn sweep_question_condition(
     Ok(())
 }
 
-/// Wake a question's asker once: its `moot_when` can no longer come true.
 async fn deliver_question_foreclosure(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -657,7 +562,6 @@ async fn deliver_question_foreclosure(
                     stamp_delivered_conn(conn, &condition_id, now).await?;
                     return Ok(Delivery::Done(None));
                 }
-                // Still open: an answer since the latch leaves nothing to decide.
                 let open = cairn_core_base::storage::query_opt_text_conn(
                     conn,
                     "SELECT uri_segment FROM prompts WHERE id = ?1 AND response IS NULL AND withdrawn_at IS NULL",
@@ -708,7 +612,6 @@ async fn deliver_question_foreclosure(
     }
 }
 
-/// `Some((kind, reason))` when the condition fires now.
 async fn evaluate(
     vocabulary: &GateVocabulary,
     ctx: &GateContext<'_>,
@@ -750,7 +653,6 @@ async fn latch(
     reason: &str,
     now: i64,
 ) -> Result<bool, String> {
-    // A cleared condition owes nothing, so it is delivered as it latches.
     let delivered = (kind == "cleared").then_some(now);
     let id = id.to_string();
     let reason = reason.to_string();
@@ -776,8 +678,6 @@ async fn latch(
             let Some((ask_kind, ask_id, written_at)) = latched else {
                 return Ok(false);
             };
-            // A fired deferral leaves its review waiting undeferred again; one
-            // whose cause came true or could not resurfaces it.
             if let (ASK_KIND_ARTIFACT, Some(written_at)) = (ask_kind.as_str(), written_at) {
                 use cairn_db::stored_status::notifications as stored;
                 let _ = stored::review_deferral_fired(
@@ -806,9 +706,6 @@ async fn stamp_delivered(db: &LocalDb, id: &str, now: i64) -> Result<(), String>
     .map_err(|error| format!("failed to stamp ask condition delivered: {error}"))
 }
 
-/// Deliver one fired condition's re-wake, unless it was already delivered.
-/// Returns whether this call finished the delivery (sent it, or handed it to
-/// the operator's surface); `false` leaves it owed for the next pass.
 async fn deliver(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -837,8 +734,6 @@ async fn deliver(
                 let Some(recipient) =
                     crate::orchestrator::wakes::coordinating_job_for_child(conn, &issue_id).await?
                 else {
-                    // No coordinating session: the operator approves, and the
-                    // notification center re-surfaces the entry. Nothing is sent.
                     stamp_delivered_conn(conn, &condition_id, now).await?;
                     return Ok(Delivery::Done(None));
                 };
@@ -897,8 +792,6 @@ async fn stamp_delivered_conn(
     .map_err(DbError::from)
 }
 
-/// The re-wake: which artifact, what it was deferred until, what fired, and
-/// the exits as writes the approver can send as-is.
 fn resurface_message(
     row: &OwedCondition,
     approval: &PendingApproval,
@@ -925,8 +818,6 @@ fn resurface_message(
     )
 }
 
-/// The soonest instant after `now` an open condition's clause could become
-/// true on its own (only `clock` answers), for the sweep loop's sleep bound.
 pub(crate) async fn next_condition_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
     let vocabulary = gate_vocabulary();
     let mut soonest: Option<i64> = None;
@@ -964,8 +855,6 @@ mod tests {
     const WAKES: &str = "SELECT COUNT(*) FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'run-coord')";
     const PUSHES: &str = "SELECT COUNT(*) FROM attention_pushes WHERE key LIKE 'ask-condition:%'";
 
-    /// A planner on issue 2 (a child of issue 9, whose coordinator approves it)
-    /// whose plan is pending, its job stored `running`.
     async fn pending_plan(env: &Env, issue: &str, number: i32) {
         env.db
             .execute_script(format!(
@@ -1070,8 +959,6 @@ mod tests {
         );
     }
 
-    /// Give issue `number` a canonical execution running a report-ending
-    /// recipe: one agent whose terminal artifact is a gated report, no `pr`.
     async fn runs_report(env: &Env, number: i32) {
         use crate::models::{
             ExecutionSnapshot, RecipeFile, RecipeSnapshot, TriggerContext, TriggerType,
@@ -1123,9 +1010,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Agents name `merged` out of habit; on an issue whose recipe ends in a
-    /// report that could only ever foreclose, so it is filed as `done` and the
-    /// reply says so. The deferral then fires when the report resolves it.
     #[tokio::test]
     async fn a_merged_deferral_on_a_report_ending_issue_is_filed_as_done() {
         let env = env("ask-conditions-report-done.db").await;
@@ -1152,9 +1036,6 @@ mod tests {
         assert_eq!(fired.asks.fired[0].1, "satisfied");
     }
 
-    /// `done` is a resolution: an omitted `resolution` and an explicit `done`
-    /// are both satisfied by it, while `merged` on an issue that could have
-    /// merged but resolved done is foreclosed, saying no code landed.
     #[tokio::test]
     async fn a_done_resolution_satisfies_done_and_omitted_and_forecloses_merged() {
         for (case, until, kind) in [
@@ -1208,8 +1089,6 @@ mod tests {
             .unwrap()
     }
 
-    /// The review state reads the deferral back with its cause and its author,
-    /// and a revision's state says it cleared the old version's deferral.
     #[tokio::test]
     async fn a_deferral_clears_silently_when_the_plan_is_confirmed_or_revised() {
         use crate::execution::approvals::{ClearedDeferral, ReviewState};
@@ -1376,8 +1255,6 @@ mod tests {
         defer_on(&env, "i2", merged(1)).await.unwrap_err();
     }
 
-    /// Age and stale are marks, never wakes (cairn/5708): an approval left
-    /// undeferred far past a week is swept like any other and nobody hears.
     #[tokio::test]
     async fn an_undeferred_stale_approval_wakes_nobody() {
         let env = env("ask-conditions-stale.db").await;
@@ -1412,8 +1289,6 @@ mod tests {
         );
     }
 
-    /// The pass reads its owed rows through the partial index, never by
-    /// scanning every condition ever written.
     #[tokio::test]
     async fn the_owed_listing_reads_through_its_partial_index() {
         let env = env("ask-conditions-plan.db").await;

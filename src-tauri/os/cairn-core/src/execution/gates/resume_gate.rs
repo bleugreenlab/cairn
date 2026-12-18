@@ -1,23 +1,3 @@
-//! Resume gates: a `context-self` artifact under confirmPolicy `user`.
-//!
-//! Writing one stores the version unconfirmed
-//! (`mcp::handlers::comments_artifacts`) and parks the producer's `write`
-//! call on a [`Condition::ArtifactGate`] `agent_waits` row. The gate owner
-//! answers through the acts a gated artifact already has: a confirmation
-//! resolves the call `confirmed`, a direct message from someone who may confirm
-//! resolves it `changes_requested` (`durable_suspend::steer_gate_feedback`), and
-//! a deferral leaves it parked. Either way the same session continues; a resume
-//! gate never ends its node or advances the DAG.
-//!
-//! The call parks at once rather than holding inline first: a person answers
-//! it, and a write's answer bound is not sized for a blocking call. The wait is
-//! level-triggered from the artifact row. Its resolver re-reads the row on
-//! every [`gate_changed`] signal, which a confirmation sends after it commits,
-//! and once a minute besides, so an issue resolved or a job ended by any path
-//! is still found. A restart re-arms the row through `durable_suspend::reconcile`,
-//! and a confirmation that landed while the runner was down is found by the
-//! first read.
-
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -32,32 +12,19 @@ use crate::runs::durable_suspend::{self, Condition, Record};
 use crate::runs::tool_use_correlation::{claim_tool_use_id, Claim};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// What a producer's `write` reads when its resume gate parks. The transcript
-/// mirrors this phrase (`suspensionHandoff.ts`) to keep the call in flight until
-/// the gate owner's answer lands on the same tool-use id.
 pub const RESUME_GATE_SUSPENDED_MARKER: &str =
     "Resume gate suspended; the same write call will resume with its gate owner's answer.";
 
-/// How often a parked gate's resolver re-reads its row without a signal, to
-/// find an issue resolved or a job ended by a path that sends none.
 const RECHECK_EVERY: Duration = Duration::from_secs(60);
 
-/// The artifact keys that act on a gate rather than write a version.
 const GATE_ACTS: [&str; 3] = ["confirmed", "defer", "action"];
 
-/// Job ids whose resume gate just changed, published after the change
-/// committed. A waiter re-reads its own row on every signal, so a signal for a
-/// job in another database costs one read, never a wrong answer.
 static CHANGES: LazyLock<broadcast::Sender<String>> = LazyLock::new(|| broadcast::channel(256).0);
 
-/// Signal that `job_id`'s gated artifact changed: confirmed, or its job or
-/// issue settled. Called after the change commits.
 pub(crate) fn gate_changed(job_id: &str) {
-    // No receiver is the ordinary case: nothing is parked.
     let _ = CHANGES.send(job_id.to_string());
 }
 
-/// A resume-gate version a write stored, which its call parks on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeGateWrite {
     pub job_id: String,
@@ -66,12 +33,6 @@ pub struct ResumeGateWrite {
     pub artifact_uri: String,
 }
 
-/// Whether `item` writes a new version of a resume gate: a create, patch or
-/// replace of a node or task artifact that its node declares as a
-/// `context-self` target under confirmPolicy `user`, carrying content rather
-/// than a gate act. Read before the write applies anything, so a batch that
-/// would park twice, or park beside a blocking append, is refused whole.
-/// `item.target` is already canonical.
 pub async fn writes_resume_gate(orch: &Orchestrator, item: &ChangeItem) -> bool {
     if !matches!(
         item.mode,
@@ -108,7 +69,6 @@ pub async fn writes_resume_gate(orch: &Orchestrator, item: &ChangeItem) -> bool 
         } => (project, number, exec_seq, node_id, Some(task_name), name),
         _ => return false,
     };
-    // A living doc is always addressed by its name.
     let Some(name) = name else {
         return false;
     };
@@ -135,12 +95,6 @@ pub async fn writes_resume_gate(orch: &Orchestrator, item: &ChangeItem) -> bool 
     .is_resume_gate()
 }
 
-/// A resume-gate write admitted to park: its wait row exists and its turn has
-/// yielded, and the version it names is the one the write is about to store.
-/// The wait lands before the version is published, so a gate owner who answers
-/// the published version always finds something to answer, a competing write
-/// is refused before anything is stored (a job has one pending wait), and a
-/// crash between the two leaves a wait that reconciliation closes.
 pub struct Admitted {
     record: Record,
     handoff: durable_suspend::ParkHandoff,
@@ -148,7 +102,6 @@ pub struct Admitted {
 }
 
 impl Admitted {
-    /// The version the wait names, which the write must store.
     pub fn version(&self) -> i64 {
         match &self.record.condition {
             Condition::ArtifactGate { version, .. } => *version,
@@ -156,11 +109,6 @@ impl Admitted {
         }
     }
 
-    /// The version is stored: arm the resolver once the park lands. Feedback
-    /// that arrived while the park was handing off is answered first. The
-    /// landed park is also when the producer stops for its gate owner, so the
-    /// issue's review is evaluated then, and the owner is told which version
-    /// waits.
     pub fn start(self, orch: &Orchestrator) {
         let orch = orch.clone();
         let Admitted {
@@ -184,8 +132,6 @@ impl Admitted {
         });
     }
 
-    /// The version could not be stored: the parked call answers with `error`
-    /// once its park lands, and its turn resumes.
     pub fn fail(self, orch: &Orchestrator, error: String) {
         let orch = orch.clone();
         let Admitted {
@@ -210,11 +156,6 @@ impl Admitted {
     }
 }
 
-/// Admit the producer's write of resume gate `output_name` of `job_id` to
-/// park, before its version is stored: the wait row names the version the
-/// write will store, and the turn yields. Refused, with nothing stored, when
-/// the write is not its producer's own run, another write of this job is
-/// already parked (a competing write), or the call cannot park.
 pub async fn admit(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -311,8 +252,6 @@ pub async fn admit(
         deadline: None,
         created: chrono::Utc::now().timestamp_millis(),
     };
-    // A competing write that got past the read above loses here: the job's
-    // one-pending-wait index refuses its row.
     let handoff = durable_suspend::suspend(orch, &db, &record)
         .await
         .map_err(|error| refuse(&error))?;
@@ -323,8 +262,6 @@ pub async fn admit(
     })
 }
 
-/// The `write` invocation that wrote `name`, for a transport that carries no
-/// tool-use id.
 fn writes_named_artifact(tool: &str, input: &Value, name: &str) -> bool {
     (tool == "write" || tool.ends_with("__write"))
         && input
@@ -348,12 +285,6 @@ fn writes_named_artifact(tool: &str, input: &Value, name: &str) -> bool {
             })
 }
 
-/// Evaluate the review of `job_id`'s issue now that its resume gate has parked:
-/// the wait, the yielded turn and the stored version the evaluator reads are
-/// all in place. Detached, because the caller goes on to hold the gate open
-/// until it is answered. Feedback answering the gate at the same moment is
-/// harmless: the evaluator then finds nothing parked, or the answer closes the
-/// review it pushed as it closes any answered gate's.
 async fn evaluate_review_on_park(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
     let issue_id = match db
         .query_opt(
@@ -376,10 +307,6 @@ async fn evaluate_review_on_park(orch: &Orchestrator, db: &LocalDb, job_id: &str
     });
 }
 
-/// A sibling call of a parked gate's turn settled without resuming the turn.
-/// When the gate is now the job's only wait, the producer has just come to
-/// rest on it, and its gate owner is owed the review the park itself could
-/// not send while the sibling was in flight.
 pub(crate) async fn review_if_gate_left_alone(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
     let owned = job_id.to_string();
     let parked = db
@@ -397,8 +324,6 @@ pub(crate) async fn review_if_gate_left_alone(orch: &Orchestrator, db: &LocalDb,
     }
 }
 
-/// Resolve a parked gate's call once its gate owner answers. A call another
-/// path already answered (feedback, a stop) is left to that path.
 pub(crate) async fn resolve_parked(
     orch: Orchestrator,
     db: std::sync::Arc<LocalDb>,
@@ -416,10 +341,6 @@ pub(crate) async fn resolve_parked(
     }
 }
 
-/// Await the gate owner's answer to `record`'s parked gate, level-triggered:
-/// the artifact row is read first, again on every [`gate_changed`] signal, and
-/// at least every [`RECHECK_EVERY`]. `Err` carries the text a resolver holds
-/// when another path settled the wait first.
 pub(crate) async fn trigger(db: &LocalDb, record: &Record) -> Result<String, String> {
     let Condition::ArtifactGate {
         artifact_job_id,
@@ -430,8 +351,7 @@ pub(crate) async fn trigger(db: &LocalDb, record: &Record) -> Result<String, Str
     else {
         return Err("this wait is not a resume gate".into());
     };
-    // Subscribe before reading, so a change committed between the read and the
-    // first receive is still signalled.
+    // WHY: Subscribe before reading so a commit between the read and first receive still wakes us.
     let mut changes = CHANGES.subscribe();
     loop {
         if !durable_suspend::still_pending(db, &record.id).await {
@@ -447,7 +367,6 @@ pub(crate) async fn trigger(db: &LocalDb, record: &Record) -> Result<String, Str
                 match changes.recv().await {
                     Ok(changed) if &changed == artifact_job_id => break,
                     Ok(_) => {}
-                    // Missed signals may include ours: re-read rather than guess.
                     Err(broadcast::error::RecvError::Lagged(_)) => break,
                     Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
                 }
@@ -457,12 +376,9 @@ pub(crate) async fn trigger(db: &LocalDb, record: &Record) -> Result<String, Str
     }
 }
 
-/// How a parked gate was answered, read from its rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Answer {
-    /// The version was confirmed at `at` (unix seconds).
     Confirmed { at: i64 },
-    /// Nothing will answer it any more.
     Closed { reason: &'static str },
 }
 
@@ -488,9 +404,6 @@ impl Answer {
     }
 }
 
-/// Whether version `version` of `job_id`'s chain `output_name` has been
-/// answered: confirmed, or closed because its issue resolved, its job ended or
-/// its execution was superseded. `None` while it still waits.
 async fn standing(
     db: &LocalDb,
     job_id: &str,
@@ -513,8 +426,6 @@ async fn standing(
                     return Ok(Some(Answer::Confirmed { at: row.i64(1)? }));
                 }
                 Some(_) => {}
-                // The wait lands before its version is stored, so a crash
-                // between the two leaves a wait for a version that never was.
                 None => {
                     return Ok(Some(Answer::Closed {
                         reason: "its version was never stored; write it again",
@@ -564,11 +475,6 @@ async fn standing(
     .map_err(|error| error.to_string())
 }
 
-/// Refuse a confirmation addressed to chain `name` of `job_id` that would not
-/// confirm that chain: another chain is parked on its gate owner's answer, or
-/// `name` is a resume gate that nothing waits on now. Confirmation resolves the
-/// job's gated chain (`cairn_workflow::checkpoints::gated_chain_conn`), so
-/// without this a confirmation of one name could land on another.
 pub async fn check_confirm_target(
     orch: &Orchestrator,
     job_id: &str,
@@ -614,11 +520,6 @@ pub async fn check_confirm_target(
     }
 }
 
-/// Whether a direct message to `job_id` answers its parked resume gate: one is
-/// parked, and the sender may confirm it (the operator, or the run
-/// `sender_run` when it is the issue's gate owner, by the rule confirmation
-/// itself applies). A message from anyone else is delivered the ordinary way
-/// and reaches the producer once the gate resolves.
 pub(crate) async fn may_answer(
     orch: &Orchestrator,
     job_id: &str,
@@ -657,11 +558,6 @@ pub(crate) async fn may_answer(
     .is_ok()
 }
 
-/// End `job_id`'s parked resume gate with `message` as its gate owner's
-/// feedback, for a sender [`may_answer`] admitted. `None` when the gate could
-/// not be ended now (nothing parked any more, or its park has not landed), and
-/// the message then takes the ordinary delivery ladder. Runs on a blocking
-/// thread, as the delivery ladder does.
 pub(crate) fn answer_with_feedback(
     orch: &Orchestrator,
     job_id: &str,
@@ -684,8 +580,6 @@ pub(crate) fn answer_with_feedback(
             return None;
         }
     };
-    // The answered version waits on no one now: its review closes, and the
-    // issue's attention re-derives without the parked wait.
     let closed = cairn_core_base::storage::run_db_blocking({
         let db = db.clone();
         move || async move { close_answered_review(&db, &record).await }
@@ -699,8 +593,6 @@ pub(crate) fn answer_with_feedback(
     Some(crate::messages::delivery::NudgeOutcome::SupersededWait { labels })
 }
 
-/// Close the review notification of the exact version the claimed wait
-/// `record` named, which its gate owner just answered.
 async fn close_answered_review(db: &LocalDb, record: &Record) -> Result<(), String> {
     let Condition::ArtifactGate {
         artifact_job_id,
@@ -739,13 +631,6 @@ async fn close_answered_review(db: &LocalDb, record: &Record) -> Result<(), Stri
     .map_err(|error| error.to_string())
 }
 
-/// Inside a confirmation's transaction: when `artifact` is a resume-gate
-/// version, claim the wait parked on exactly it with the `confirmed` answer, so
-/// a confirmation and a feedback message contend for one durable outcome and
-/// only one of them stands. Refused (rolling the confirmation back) when
-/// nothing waits on that exact version any more: its producer was already
-/// answered. Returns the claimed wait and its answer, which the caller drives
-/// once the transaction commits; `None` for a terminal artifact.
 pub(crate) async fn claim_confirmed_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -798,8 +683,6 @@ pub(crate) async fn claim_confirmed_conn(
     Ok(Some((record, result)))
 }
 
-/// Drive a wait [`claim_confirmed_conn`] claimed, once its transaction has
-/// committed: the producer's call answers `confirmed` and its turn resumes.
 pub(crate) fn resume_confirmed(orch: &Orchestrator, record: Record, result: String) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
@@ -820,10 +703,6 @@ pub(crate) fn resume_confirmed(orch: &Orchestrator, record: Record, result: Stri
     });
 }
 
-/// Answer a just-parked gate with feedback that reached its producer while the
-/// park was handing off, when delivery could not yet end the wait: the oldest
-/// undelivered direct message sent since the write, from someone who may
-/// confirm. `true` when one was claimed.
 async fn catch_up_feedback(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -900,9 +779,6 @@ async fn catch_up_feedback(
     false
 }
 
-/// What a parked gate's call answers when its gate owner replies with a
-/// message instead of confirming. The message itself arrives in the resume
-/// briefing.
 pub(crate) fn changes_requested_result(
     condition: &Condition,
     message: &crate::messages::delivery::MessageRef,
@@ -954,9 +830,6 @@ mod tests {
         }
     }
 
-    /// The planner of [`approvals_fixture`] with a yielded turn, an unconfirmed
-    /// terminal `plan` already confirmed, and a resume-gate `proposal` v1
-    /// whose write is parked on its gate owner.
     async fn parked_gate(name: &str) -> LocalDb {
         let db = approvals_fixture(name).await;
         let condition = serde_json::to_string(&gate_record().condition).unwrap();
@@ -991,10 +864,6 @@ mod tests {
             .collect()
     }
 
-    /// While the write is parked the version is pending, the job's gated chain
-    /// is the gate's, and it is confirmable. Once the wait ends without a
-    /// confirmation (feedback), the version waits on no one, nothing is
-    /// confirmable, and its review reads answered.
     #[tokio::test]
     async fn a_resume_gate_is_pending_only_while_its_write_is_parked() {
         let db = parked_gate("resume-gate-pending.db").await;
@@ -1038,8 +907,6 @@ mod tests {
         );
     }
 
-    /// The review surface shows the version the gate awaits even when a newer
-    /// artifact of another chain was written after it.
     #[tokio::test]
     async fn the_review_shows_the_awaited_version_not_the_newest_write() {
         let db = parked_gate("resume-gate-review.db").await;
@@ -1069,9 +936,6 @@ mod tests {
         assert_eq!((shown.id.as_str(), awaiting), ("n1", false));
     }
 
-    /// The parked wait answers `confirmed` once its version is confirmed, read
-    /// from the row alone, so a confirmation that landed while the runner was
-    /// down is found by the first read after a restart.
     #[tokio::test]
     async fn the_parked_write_answers_confirmed_from_the_row() {
         let db = parked_gate("resume-gate-confirmed.db").await;
@@ -1088,7 +952,6 @@ mod tests {
         assert_eq!(answer["artifact"], "cairn://p/prj/4/1/planner/proposal");
     }
 
-    /// A resolved issue closes the gate rather than leaving the call parked.
     #[tokio::test]
     async fn a_resolved_issue_closes_the_parked_write() {
         let db = parked_gate("resume-gate-closed.db").await;
@@ -1108,8 +971,6 @@ mod tests {
             await_wait_state, durable_env, register_warm, tool_results, wait_resolved_turns,
         };
 
-        /// `durable_env`'s builder parked on resume gate `proposal` v1 through
-        /// the real establishing write (the turn yields), with the version stored.
         async fn parked(stored: bool) -> (Orchestrator, Record) {
             let (orch, mut record, _) = durable_env().await;
             record.condition = Condition::ArtifactGate {
@@ -1137,8 +998,6 @@ mod tests {
             (orch, record)
         }
 
-        /// A Lead whose `context-self` `proposal` is a resume gate, read by a
-        /// reviewer through its `context-ref` port.
         fn lead_snapshot() -> String {
             let nodes = serde_json::json!([
                 {"id": "lead-node", "nodeType": "agent", "name": "Lead",
@@ -1181,9 +1040,6 @@ mod tests {
             .unwrap()
         }
 
-        /// A resume gate's consumer holds confirmed versions only: while v2 is
-        /// parked on its gate owner nothing reaches the reviewer holding v1, and
-        /// confirming v2 delivers it at once.
         #[tokio::test(flavor = "multi_thread")]
         async fn confirming_a_resume_gate_delivers_it_to_its_consumers() {
             let (orch, mut record, _) = durable_env().await;
@@ -1267,7 +1123,6 @@ mod tests {
             );
         }
 
-        /// The confirmation's own write, as `confirm_artifact` makes it.
         async fn confirm(orch: &Orchestrator) -> Result<Option<(Record, String)>, String> {
             orch.db
                 .local
@@ -1303,7 +1158,6 @@ mod tests {
             .unwrap()
         }
 
-        /// The call's one answer, once its wait resolved and its turn resumed once.
         async fn the_one_answer(orch: &Orchestrator) -> String {
             await_wait_state(orch, "wait-1", "resolved").await;
             let results = tool_results(orch).await;
@@ -1312,8 +1166,6 @@ mod tests {
             results[0].1.clone()
         }
 
-        /// Confirming the parked version claims the wait in the confirmation's
-        /// own write and resumes the producer's call once, with `confirmed`.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_confirmation_resumes_the_parked_write_once() {
             let (orch, _) = parked(true).await;
@@ -1324,18 +1176,12 @@ mod tests {
             assert!(feedback(&orch).await.is_none(), "nothing is left to answer");
         }
 
-        /// A confirmation names the gate it means, and is refused when the
-        /// gate moved to another chain with the same version number since: by
-        /// the artifact shown (the desktop), or by the chain addressed (an
-        /// agent's patch). Only the exact version waiting is confirmed.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_confirmation_aimed_at_another_gate_is_refused() {
             use crate::execution::checkpoints::{
                 confirm_gated_artifact_as, ConfirmTarget, Confirmed, Confirmer,
             };
             let (orch, _) = parked(true).await;
-            // `notes` v1 was answered with feedback and still reads
-            // unconfirmed; the producer is now parked on `proposal` v1.
             orch.db
                 .local
                 .execute(
@@ -1389,8 +1235,6 @@ mod tests {
             assert!(answer.contains("confirmed"), "{answer}");
         }
 
-        /// Feedback that answers first wins alone: the later confirmation is
-        /// refused and rolls back, and the version stays unconfirmed.
         #[tokio::test(flavor = "multi_thread")]
         async fn feedback_first_refuses_the_confirmation() {
             let (orch, _) = parked(true).await;
@@ -1409,10 +1253,6 @@ mod tests {
             assert_eq!(confirmed, 0);
         }
 
-        /// A batch parked beside the gate holds the review back while it is in
-        /// flight. When it settles through its resolver first, the turn stays
-        /// parked on the gate alone, and that stand-down wakes the gate owner
-        /// with the waiting version.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_sibling_settling_beside_the_gate_wakes_its_gate_owner() {
             let (orch, record) = parked(true).await;
@@ -1504,8 +1344,6 @@ mod tests {
             assert_eq!(gate, "pending", "the gate still waits on its owner");
         }
 
-        /// A second write of the job cannot park beside the first: the one
-        /// pending wait per job refuses its row.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_competing_write_cannot_park_beside_the_first() {
             let (orch, record) = parked(true).await;
@@ -1519,8 +1357,6 @@ mod tests {
                 .is_err());
         }
 
-        /// A confirmation that landed while the runner was down is found from
-        /// the row by startup reconciliation, which resumes the call.
         #[tokio::test(flavor = "multi_thread")]
         async fn reconciliation_finds_a_confirmation_made_while_down() {
             let (orch, _) = parked(true).await;
@@ -1534,8 +1370,6 @@ mod tests {
             assert!(answer.contains("confirmed"), "{answer}");
         }
 
-        /// A crash between the wait and its version's store leaves a wait for a
-        /// version that never was; reconciliation closes it.
         #[tokio::test(flavor = "multi_thread")]
         async fn reconciliation_closes_a_wait_whose_version_was_never_stored() {
             let (orch, _) = parked(false).await;
@@ -1545,7 +1379,6 @@ mod tests {
         }
     }
 
-    /// A gate another path already answered stands its resolver down.
     #[tokio::test]
     async fn a_resolver_stands_down_when_the_wait_was_answered_elsewhere() {
         let db = parked_gate("resume-gate-elsewhere.db").await;
