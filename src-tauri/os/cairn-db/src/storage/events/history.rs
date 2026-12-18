@@ -1,3 +1,78 @@
+//! The one read seam for transcript history.
+//!
+//! Every transcript reader resolves its scope through hot skeleton tables (runs,
+//! turns, sessions, jobs) and then asks here for the events. A [`HistoryReader`]
+//! answers from wherever they live: the hot `events` table, or the execution's
+//! history pack ([`crate::storage::history_pack`]) once eviction has removed the
+//! hot rows. The caller cannot tell the two apart. Both give the same
+//! [`HistoryRow`]s in the same order: a run's events are keyed by rowid, the
+//! pack carries each row's rowid, and a hot row that reconstructed completely
+//! has its `data_blob` cleared just as a pack row has none.
+//!
+//! # Source
+//!
+//! A run is pack-sourced only when `history_tier_runs` joined to `history_tier`
+//! has `evicted_at` set, and a session the same way through
+//! `history_tier_sessions`. A turn resolves through its run's mapping, or its
+//! session's when it has no run. Every resolution goes through a mapping the
+//! publication wrote, never through `jobs.execution_id`: a thread's execution
+//! holds many scopes, or none, so a run or session no pack maps reads hot
+//! whatever its execution's catalog says. A team replica has no catalog and
+//! reads hot. Tests and the clone harness force a source through
+//! `LocalDb::set_history_source_override`, compiled only under `test-utils`.
+//!
+//! # The gate
+//!
+//! The disclosure quarantine runs last for both sources. A hot row goes through
+//! [`reconstruct_events_reporting`]. A pack row was reconstructed at pack time,
+//! so nothing regenerates it, and it is gated on either of its two keys: the
+//! transcript event and its copy in the pack. A row quarantined after packing
+//! is withheld on read like any other; a row stored as its notice re-gates to
+//! itself.
+//!
+//! # Errors
+//!
+//! A pack behind a catalog row that cannot be fetched is a [`HistoryError`],
+//! never a silent stub: `archive offline: <path>` names what to reconnect.
+//!
+//! # Readers not moved here
+//!
+//! Derived readers keep their own statements over the hot table. The packed
+//! history eviction ([`crate::storage::history_pack::evict`]) archives an
+//! execution's `events`, `event_vibes` and `event_read_tokens`; each reader
+//! below tells archived history from none with [`archived_run_sql`] or
+//! [`archived_session_sql`], or reads the pack, as stated. A new derived reader
+//! of those tables belongs in this table.
+//!
+//! | Reader | Once a run is archived |
+//! |---|---|
+//! | embedder sweep, counts and `turn_excerpts` (`embeddings/turns.rs`) | archived turns are passed over, never tombstoned or pending; excerpts read the pack |
+//! | vibe recompute `draw_sample` (`embeddings/vibe_recompute.rs`) | samples only runs not archived |
+//! | search incremental upsert (`search_index.rs`) | a missing row keeps its document; the drain strips the delete trigger's outbox rows |
+//! | search rebuild `load_event_documents` (`search_index.rs`) | indexes archived runs from their packs; an unreadable pack fails the rebuild before it deletes |
+//! | search hit locations (`search.rs`) | resolves an archived hit's session and turn from its pack |
+//! | analytics token fold and tool reconciliation (`cairn-analytics/src/queries.rs`) | archived runs are never re-folded or re-reconciled; their rollups stand |
+//! | analytics time composition (`cairn-analytics/src/queries.rs`) | reads `tool_invocations`, which stay hot for this reason |
+//! | attention catch-up count, window and prose (`cairn-attention`) | counts archived turns from the skeleton; prose reads the pack |
+//! | remediation scan and derived rebuild (`security/remediation/`) | packs are scanned on their own; a packed-only leak loses its turn vector, vibe and search document |
+//! | skyline/vibe session reads (`embeddings/queries.rs`) | answer an archived session's vibes from its pack; the skyline cache and watermarks are untouched |
+//! | node and child activity (`resources/node.rs`, `resources/thread_seed.rs`) | counts and clocks from `history_tier_runs.event_rows` / `last_event_at`; the assistant preview is hot-only by design |
+//! | empty-digest diagnostic (`execution/jobs/lifecycle.rs`) | an archived run is transcript, never "no history" |
+//! | cold-resume and provider-cache clocks (`execution/jobs/persistence.rs`) | fall back to the archived run's `last_event_at` |
+//! | Home candidates (`resources/home.rs`) | hot enumeration stays complete: only thread session jobs are walked, and thread ranges are not archived |
+//! | thread unread watermarks (`stored_status/threads.rs`) | thread ranges only; not archived |
+//! | project export (`projects/export.rs`) | writes archived rows from their packs, re-gated; an unreadable pack fails the export |
+//! | move to team (`projects/migrate.rs`) | refuses a project with archived history, which a replica could not read |
+//! | owner deletion (`jobs/cleanup.rs`) | queues a job-scoped search delete and drops the scope's catalog rows |
+//! | durable waits and delegation follow-ups | an execution with open waits, permissions, questions or batch publications is never archived; a delivery stamp whose event is archived counts as seen |
+//!
+//! Live transaction readers remain on their owning connections: sequence
+//! allocation, tool correlation, prompt/resume deduplication, change-preview
+//! application, stop reconciliation and stream finalization. They never meet
+//! an archived run, because a scope is archived only when no run of it is live
+//! and none of its unresolved work is open, and both are re-checked in the
+//! write that marks it.
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -13,6 +88,12 @@ use crate::storage::history_pack::{decode_event_row, HistoryPack, PackError, Sco
 use crate::storage::quarantine::withhold_pack_rows_reporting;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 
+/// An SQL predicate: the run named by the SQL expression `run` reads from its
+/// pack, because its scope was archived out of the hot table
+/// ([`crate::storage::history_pack::evict`]). A derived reader that walks hot
+/// rows uses it to tell "archived" from "never recorded". On a database with
+/// no history catalog (a team replica) it is constant false, since the
+/// catalog tables do not exist there.
 pub fn archived_run_sql(db: &LocalDb, run: &str) -> String {
     if !db.has_history_catalog() {
         return "0".to_string();
@@ -24,6 +105,7 @@ pub fn archived_run_sql(db: &LocalDb, run: &str) -> String {
     )
 }
 
+/// [`archived_run_sql`] for a session, through its own mapping.
 pub fn archived_session_sql(db: &LocalDb, session: &str) -> String {
     if !db.has_history_catalog() {
         return "0".to_string();
@@ -35,6 +117,11 @@ pub fn archived_session_sql(db: &LocalDb, session: &str) -> String {
     )
 }
 
+/// The live `events` columns beyond [`EVENT_COLUMNS`] that a reader consumes.
+///
+/// A pack carries every live column; a column added here is read from both
+/// sources, and one added to the table but not here still travels in the pack
+/// for whoever needs it later.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventExtras {
     pub reported_model: Option<String>,
@@ -48,6 +135,7 @@ const EXTRA_COLUMNS: &str =
     "reported_model, change_preview_status, change_applied_at, account_id, selected_model";
 const EXTRA_COLUMN_COUNT: usize = 5;
 
+/// One event as a reader sees it.
 #[derive(Debug, Clone)]
 pub struct HistoryRow {
     pub event: Event,
@@ -56,6 +144,7 @@ pub struct HistoryRow {
     pub extras: EventExtras,
 }
 
+/// The pack a read is answered from: its catalog scope and its object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackRef {
     pub scope_id: String,
@@ -63,24 +152,34 @@ pub struct PackRef {
     pub content_hash: String,
 }
 
+/// Where a page's rows came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provenance {
     Hot,
     Pack(PackRef),
 }
 
+/// A forced source, for tests and the clone harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistorySource {
+    /// Read hot whatever the catalog says.
     Hot,
+    /// Read from the pack whenever a catalog row names one, evicted or not.
     Pack,
 }
 
+/// One read's rows.
 #[derive(Debug, Clone)]
 pub struct Page {
     pub rows: Vec<HistoryRow>,
     pub provenance: Provenance,
+    /// Rows the source yielded, including any that failed to parse, so a page
+    /// shorter than its limit still means the scope is exhausted.
     pub fetched: usize,
+    /// The highest rowid yielded, including any row that failed to parse: the
+    /// keyset to resume after. `None` on an empty page.
     pub last_rowid: Option<i64>,
+    /// Maximum raw (created_at, rowid) key, including rows that failed to decode.
     pub last_chat_key: Option<(i64, i64)>,
 }
 
@@ -104,15 +203,27 @@ impl Page {
         self
     }
 
+    /// The events, without their rowids and labels.
     pub fn into_events(self) -> Vec<Event> {
         self.rows.into_iter().map(|row| row.event).collect()
     }
 }
 
+/// `(created_at, rowid)`: the order a job's or a session's chat reads in.
+/// `created_at` separates events across seconds, and `rowid` (insertion order)
+/// is the stable tiebreaker within one.
 pub fn sort_chat_order(rows: &mut [HistoryRow]) {
     rows.sort_by_key(|row| (row.event.created_at, row.rowid));
 }
 
+/// A body a reader never renders, projected away.
+///
+/// A transcript list reads none of an unrendered event's body, and those are
+/// the heaviest rows a transcript holds. Hot, the `CASE` here keeps the engine
+/// from reading their pages at all; `withhold` then writes what the row carries
+/// instead, before reconstruction, so an archived body is never decompressed.
+/// From a pack the same `withhold` runs on the decoded row, so both sources
+/// return the same event.
 pub struct BodyProjection {
     select_columns: String,
     is_unread: fn(&str) -> bool,
@@ -120,6 +231,7 @@ pub struct BodyProjection {
 }
 
 impl BodyProjection {
+    /// `unread_sql` is `is_unread` as a SQL predicate over `event_type`.
     pub fn new(unread_sql: &str, is_unread: fn(&str) -> bool, withhold: fn(&mut Event)) -> Self {
         let select_columns = EVENT_COLUMNS
             .split(',')
@@ -139,9 +251,12 @@ impl BodyProjection {
     }
 }
 
+/// Which of a scope's events a read wants.
 #[derive(Clone, Copy, Default)]
 pub struct EventFilter<'a> {
+    /// Only these event types: applied in SQL hot, in memory from a pack.
     pub event_types: Option<&'a [&'a str]>,
+    /// Bodies the reader never renders.
     pub bodies: Option<&'a BodyProjection>,
 }
 
@@ -172,8 +287,12 @@ impl<'a> EventFilter<'a> {
         format!("{base}, {EXTRA_COLUMNS}, rowid")
     }
 
-    // WHY: the unary + keeps event_type out of index selection; without it Turso seeks
-    // idx_events_type_run and sorts every event of those types in the database.
+    /// `AND +event_type IN (...)`, numbered from `first`, and its binds.
+    ///
+    /// The unary `+` keeps `event_type` out of index selection. Without it Turso
+    /// seeks `idx_events_type_run` on the type list and sorts, which walks every
+    /// event of those types in the database rather than the one run or session
+    /// asked for.
     fn type_clause(&self, first: usize) -> (String, Vec<Value>) {
         let Some(types) = self.event_types else {
             return (String::new(), Vec::new());
@@ -189,14 +308,18 @@ impl<'a> EventFilter<'a> {
     }
 }
 
+/// Why a history read failed.
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
     #[error(transparent)]
     Db(#[from] DbError),
+    /// The archive holding the pack is not there.
     #[error("archive offline: {}", path.display())]
     Offline { path: PathBuf },
+    /// The catalog names a pack the store does not hold.
     #[error("history pack {content_hash} is missing from the archive")]
     Missing { content_hash: String },
+    /// The catalog names a pack but this database has no store to fetch it from.
     #[error("history pack {content_hash} cannot be fetched: no archive store")]
     NoStore { content_hash: String },
     #[error(transparent)]
@@ -227,6 +350,8 @@ enum Source {
     Pack(PackRef),
 }
 
+/// A catalog row as the source statements select it, from column `at`:
+/// `scope_id, kind, content_hash, evicted_at`.
 fn catalog_row_at(row: &turso::Row, at: usize) -> DbResult<(PackRef, Option<i64>)> {
     let kind = row.text(at + 1)?;
     let kind = ScopeKind::parse(&kind).ok_or_else(|| {
@@ -242,6 +367,7 @@ fn catalog_row_at(row: &turso::Row, at: usize) -> DbResult<(PackRef, Option<i64>
     ))
 }
 
+/// Identity and ordering only, without fetching or reconstructing a body.
 #[derive(Debug, Clone)]
 pub struct HistoryKey {
     pub id: String,
@@ -259,28 +385,40 @@ fn history_key_from_row(row: &turso::Row) -> DbResult<HistoryKey> {
     })
 }
 
+/// Where [`HistoryReader::locate_event`] found an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventLocation {
     pub run_id: String,
     pub sequence: i64,
 }
 
+/// The event rows a read segments lookup found.
 #[derive(Debug, Default)]
 pub struct ReadSegments {
+    /// event id -> its `event_read_tokens.segments_json`.
     pub json: HashMap<String, String>,
+    /// The asked-for runs answered from a pack. Their cache rows are frozen: a
+    /// miss there is not a row to backfill.
     pub pack_runs: HashSet<String>,
 }
 
+/// One packed `event_vibes` row, with the order key of the event it colours.
 #[derive(Debug, Clone)]
 pub struct PackedVibe {
+    /// The row's columns as the pack stores them, `rowid` included.
     pub row: serde_json::Map<String, Json>,
+    /// The event's `created_at`.
     pub event_created_at: i64,
+    /// The event's `sequence`.
     pub event_sequence: i64,
 }
 
+/// The statements the seam runs against the hot table. Named so their plans can
+/// be pinned.
 pub mod statements {
     use super::EventFilter;
 
+    /// One keyset page of a run, in rowid order, on `idx_events_run_id`.
     pub fn run_page(filter: &EventFilter<'_>) -> String {
         let (types, _) = filter.type_clause(4);
         format!(
@@ -289,6 +427,7 @@ pub mod statements {
         )
     }
 
+    /// A bounded chronological page for first-match scans.
     pub fn run_chat_page(filter: &EventFilter<'_>) -> String {
         let (types, _) = filter.type_clause(5);
         format!(
@@ -297,6 +436,8 @@ pub mod statements {
         )
     }
 
+    /// A run's events below a sequence, newest first, on
+    /// `idx_events_run_sequence` with no sort.
     pub fn run_window(filter: &EventFilter<'_>) -> String {
         let (types, _) = filter.type_clause(5);
         format!(
@@ -305,6 +446,7 @@ pub mod statements {
         )
     }
 
+    /// One event by its per-run ordinal.
     pub fn run_sequence() -> String {
         format!(
             "SELECT {} FROM events WHERE run_id = ?1 AND sequence = ?2 LIMIT 1",
@@ -312,7 +454,7 @@ pub mod statements {
         )
     }
 
-    // WHY: the + on run_id keeps the run guard from redirecting the plan away from the rowid seek.
+    /// One exact rowid seek, with a run guard that cannot redirect the plan.
     pub fn run_rowid() -> String {
         format!(
             "SELECT {} FROM events WHERE rowid = ?2 AND +run_id = ?1",
@@ -320,6 +462,8 @@ pub mod statements {
         )
     }
 
+    /// A run's events past a sequence, in sequence order. The range seeks
+    /// `idx_events_run_sequence`, so the rows before the bound are never read.
     pub fn run_after_sequence() -> String {
         format!(
             "SELECT {} FROM events INDEXED BY idx_events_run_sequence WHERE run_id = ?1 AND sequence > ?2 ORDER BY sequence ASC",
@@ -327,7 +471,8 @@ pub mod statements {
         )
     }
 
-    // WHY: without INDEXED BY, Turso chooses the run-id index and sorts full bodies.
+    /// A signed sequence-ordered slice on the run/sequence index. Without
+    /// the explicit index Turso chooses the run-id index and sorts full bodies.
     pub fn run_slice() -> String {
         format!(
             "SELECT {} FROM events INDEXED BY idx_events_run_sequence WHERE run_id = ?1 ORDER BY sequence ASC LIMIT ?2 OFFSET ?3",
@@ -335,6 +480,9 @@ pub mod statements {
         )
     }
 
+    /// Select only keys through the global lineage ordering and count offset.
+    /// The outer rowid join fetches bodies after that selection, never into the
+    /// metadata sorter. Its selected metadata keys let Rust restore final order.
     pub fn sessions_after_count(session_count: usize) -> String {
         let sessions = (1..=session_count)
             .map(|i| format!("?{i}"))
@@ -363,9 +511,11 @@ pub mod statements {
             super::HotRow::columns(Some("e"))
         )
     }
+    /// A session's metadata, paged without touching data or data_blob.
     pub const SESSION_KEYS: &str = "SELECT id, run_id, sequence, rowid FROM events
          WHERE session_id = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3";
 
+    /// A run's events named by `count` ids, bound from `?2`, on the primary key.
     pub fn run_ids(count: usize) -> String {
         let placeholders = (0..count)
             .map(|offset| format!("?{}", offset + 2))
@@ -377,6 +527,7 @@ pub mod statements {
         )
     }
 
+    /// One keyset page of a turn, in rowid order, on `idx_events_turn_id`.
     pub fn turn_page() -> String {
         format!(
             "SELECT {} FROM events WHERE turn_id = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3",
@@ -384,6 +535,8 @@ pub mod statements {
         )
     }
 
+    /// One keyset page of a session, in rowid order, on
+    /// `idx_events_session_id`. `except_run` binds `?4` when present.
     pub fn session_page(filter: &EventFilter<'_>, except_run: bool) -> String {
         let first_type = if except_run { 5 } else { 4 };
         let (types, _) = filter.type_clause(first_type);
@@ -394,6 +547,7 @@ pub mod statements {
         )
     }
 
+    /// A session's newest events.
     pub fn session_tail() -> String {
         format!(
             "SELECT {} FROM events WHERE session_id = ?1 ORDER BY rowid DESC LIMIT ?2",
@@ -401,11 +555,15 @@ pub mod statements {
         )
     }
 
+    /// An event's run and sequence, by primary key.
     pub const LOCATE_EVENT: &str = "SELECT run_id, sequence FROM events WHERE id = ?1";
-    // WHY: the + keeps the planner off the run's indexes, which would walk the whole run.
+    /// The first sequence of a turn in a run, sought by turn. The `+` keeps the
+    /// planner off the run's indexes, which would walk the whole run.
     pub const TURN_START: &str =
         "SELECT MIN(sequence) FROM events WHERE turn_id = ?1 AND +run_id = ?2";
+    /// A session's newest event rowid.
     pub const SESSION_MAX_ROWID: &str = "SELECT MAX(rowid) FROM events WHERE session_id = ?1";
+    /// Resolve a batch of runs by their mappings, ignoring orphan mappings.
     pub fn run_sources(count: usize) -> String {
         let placeholders = vec!["?"; count].join(", ");
         format!(
@@ -416,6 +574,7 @@ pub mod statements {
         )
     }
 
+    /// Resolve both scope lists in one statement per bounded batch.
     pub fn scope_sources(run_count: usize, session_count: usize) -> String {
         let mut parts = Vec::new();
         if run_count > 0 {
@@ -437,6 +596,8 @@ pub mod statements {
         parts.join(" UNION ALL ")
     }
 
+    /// The catalog row behind a turn: its run's mapping, or, for a turn with
+    /// no run, its session's. At most one arm can match.
     pub const SOURCE_OF_TURN: &str = "SELECT h.scope_id, h.kind, h.content_hash, h.evicted_at
          FROM turns t
          JOIN history_tier_runs m ON m.run_id = t.run_id
@@ -448,12 +609,16 @@ pub mod statements {
          JOIN history_tier_sessions m ON m.session_id = t.session_id
          JOIN history_tier h ON h.scope_id = m.scope_id
          WHERE t.id = ?1 AND t.run_id IS NULL";
+    /// The catalog row behind a session, through its mapping.
     pub const SOURCE_OF_SESSION: &str = "SELECT h.scope_id, h.kind, h.content_hash, h.evicted_at
          FROM history_tier_sessions m
          JOIN history_tier h ON h.scope_id = m.scope_id
          WHERE m.session_id = ?1";
 }
 
+/// Reads transcript history for one logical read. Caches resolved run sources
+/// and opened packs, including turn and session sources across pages.
+/// Short-lived: make one per read. Holds no connection between calls.
 pub struct HistoryReader<'db> {
     db: &'db LocalDb,
     runs: HashMap<String, Source>,
@@ -483,12 +648,15 @@ impl<'db> HistoryReader<'db> {
         None
     }
 
+    /// No archive source can be selected. This is a synchronous capability
+    /// check, including test overrides, with no statement or pool checkout.
     pub fn is_hot_only(&self) -> bool {
         !self.db.has_history_catalog()
             || self.forced() == Some(HistorySource::Hot)
             || (self.forced() != Some(HistorySource::Pack) && !self.db.has_evicted_history())
     }
 
+    /// Whether a catalog row sends reads to its pack.
     fn pack_sourced(&self, evicted_at: Option<i64>) -> bool {
         match self.forced() {
             Some(HistorySource::Hot) => false,
@@ -497,6 +665,8 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// Resolve `run_ids`' sources in one batched lookup, so a walk over a job's
+    /// or a lineage's runs asks once rather than once per run.
     pub async fn prime_runs(&mut self, run_ids: &[String]) -> Result<(), HistoryError> {
         let missing: Vec<String> = run_ids
             .iter()
@@ -534,6 +704,8 @@ impl<'db> HistoryReader<'db> {
         Ok(())
     }
 
+    /// Prime a request's sessions and runs together, including negative hot
+    /// answers. Subsequent pages and projections reuse these decisions.
     pub async fn prime_sessions_and_runs(
         &mut self,
         session_ids: &[String],
@@ -604,6 +776,7 @@ impl<'db> HistoryReader<'db> {
         Ok(self.runs.get(run_id).cloned().unwrap_or(Source::Hot))
     }
 
+    /// The source behind a turn or a session, from its catalog statement.
     async fn source_of_scope(&self, sql: &str, id: &str) -> Result<Source, HistoryError> {
         if self.is_hot_only() {
             return Ok(Source::Hot);
@@ -642,6 +815,7 @@ impl<'db> HistoryReader<'db> {
         Ok(source)
     }
 
+    /// Fetch and open a pack once per reader.
     async fn pack(&mut self, content_hash: &str) -> Result<Arc<HistoryPack>, HistoryError> {
         if let Some(pack) = self.packs.get(content_hash) {
             return Ok(pack.clone());
@@ -669,6 +843,8 @@ impl<'db> HistoryReader<'db> {
         Ok(pack)
     }
 
+    /// Hydrate selected candidates without re-seeking hot bodies. Only rows
+    /// whose runs resolve to packs take an archive read; preserve input order.
     pub async fn hydrate_selected_hot_rows(
         &mut self,
         rows: Vec<HotRow>,
@@ -708,8 +884,10 @@ impl<'db> HistoryReader<'db> {
             .collect())
     }
 
-    // WHY: the predicate must be pure: hot pages visit chronologically, while a pack visits in
-    // rowid order and keeps the earliest match.
+    /// The earliest matching row in chat order. The predicate must be pure:
+    /// hot pages visit chronologically, while a pack visits in indexed rowid
+    /// order and retains the earliest match. Projection and quarantine run
+    /// before the predicate for both sources.
     pub async fn find_run_event(
         &mut self,
         run_id: &str,
@@ -761,6 +939,8 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// A bounded chronological page, so first-match consumers can stop before
+    /// reconstructing later pages. The cursor is (created_at, rowid).
     pub async fn run_events_chat_page(
         &mut self,
         run_id: &str,
@@ -784,6 +964,8 @@ impl<'db> HistoryReader<'db> {
             }
             Source::Pack(source) => {
                 let pack = self.pack(&source.content_hash).await?;
+                // The pack indexes rowid, not time. Inspect every frame for
+                // chronological selection, retaining only the requested top-k.
                 let mut selected = BTreeMap::new();
                 for row in pack_rows(&pack, run_id, i64::MIN) {
                     let row = row?;
@@ -803,6 +985,8 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// One keyset page of a run, in rowid order. `after_rowid` is exclusive;
+    /// start from `i64::MIN`.
     pub async fn run_events_page(
         &mut self,
         run_id: &str,
@@ -839,6 +1023,7 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// Every event of a run, in chat order `(created_at, rowid)`.
     pub async fn run_events(
         &mut self,
         run_id: &str,
@@ -886,6 +1071,8 @@ impl<'db> HistoryReader<'db> {
         .sorted_for_chat())
     }
 
+    /// A run's events with `floor <= sequence < below`, newest first, at most
+    /// `limit` of them.
     pub async fn run_events_window(
         &mut self,
         run_id: &str,
@@ -923,6 +1110,9 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// One event by its original rowid, scoped to its run. The pack index
+    /// selects only the frame that can hold the key; a miss never becomes the
+    /// next row, nor a read of the next frame.
     pub async fn run_event_by_rowid(
         &mut self,
         run_id: &str,
@@ -967,6 +1157,7 @@ impl<'db> HistoryReader<'db> {
         Ok(page.rows.into_iter().next())
     }
 
+    /// The event at `sequence` in a run.
     pub async fn run_event_by_sequence(
         &mut self,
         run_id: &str,
@@ -990,6 +1181,8 @@ impl<'db> HistoryReader<'db> {
         Ok(page.rows.into_iter().next())
     }
 
+    /// A run's events with `sequence > after_seq`, in sequence order: the rest
+    /// of a run past a position its reader already holds.
     pub async fn run_events_after_sequence(
         &mut self,
         run_id: &str,
@@ -1014,6 +1207,9 @@ impl<'db> HistoryReader<'db> {
         Ok(rows)
     }
 
+    /// A run's sequence-ordered slice, with SQL's signed LIMIT/OFFSET semantics:
+    /// a negative limit is unlimited, a negative offset is zero. Hot selection
+    /// happens on metadata before any body is read or reconstructed.
     pub async fn run_events_slice(
         &mut self,
         run_id: &str,
@@ -1053,6 +1249,10 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// A hot lineage after its cached count, ordered by run creation ordinal,
+    /// sequence, lineage-session position and rowid. Keys are selected before
+    /// bodies in one autocommit statement. None asks the caller to use its
+    /// pack-aware metadata/frame path; deciding that costs no statement.
     pub async fn hot_sessions_after_count(
         &self,
         session_ids: &[String],
@@ -1095,6 +1295,8 @@ impl<'db> HistoryReader<'db> {
         ))
     }
 
+    /// A session's identities in insertion order. Count-based consumers can
+    /// discard their cached prefix before asking for the selected bodies.
     pub async fn session_event_keys(
         &mut self,
         session_id: &str,
@@ -1148,6 +1350,7 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// The events of a run named by `ids`, in rowid order, read in chunks.
     pub async fn run_events_by_id(
         &mut self,
         run_id: &str,
@@ -1181,6 +1384,10 @@ impl<'db> HistoryReader<'db> {
         Ok(rows)
     }
 
+    /// Which of `run_ids` holds `event_id`, and at what sequence. For a caller
+    /// holding only an event id and the runs it could belong to. A pack-sourced
+    /// run is scanned, since a pack has no index by event id; a hot row answers
+    /// by primary key.
     pub async fn locate_event(
         &mut self,
         run_ids: &[String],
@@ -1222,6 +1429,7 @@ impl<'db> HistoryReader<'db> {
         }))
     }
 
+    /// A turn's events, in `(sequence, rowid)` order.
     pub async fn turn_events(&mut self, turn_id: &str) -> Result<Page, HistoryError> {
         let filter = EventFilter::default();
         let mut page = match self.source_of_turn(turn_id).await? {
@@ -1260,6 +1468,7 @@ impl<'db> HistoryReader<'db> {
         Ok(page)
     }
 
+    /// The first sequence of a turn in a run.
     pub async fn turn_start_sequence(
         &mut self,
         turn_id: &str,
@@ -1286,6 +1495,8 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// One keyset page of a session, in rowid order, optionally leaving out one
+    /// run. `after_rowid` is exclusive; start from `i64::MIN`.
     pub async fn session_events_page(
         &mut self,
         session_id: &str,
@@ -1323,6 +1534,7 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// Every event of a session after `after_rowid`, in rowid order.
     pub async fn session_events_after(
         &mut self,
         session_id: &str,
@@ -1383,6 +1595,8 @@ impl<'db> HistoryReader<'db> {
         })
     }
 
+    /// Every event of a session, in chat order
+    /// `(created_at, rowid)`.
     pub async fn session_events(
         &mut self,
         session_id: &str,
@@ -1395,6 +1609,7 @@ impl<'db> HistoryReader<'db> {
             .sorted_for_chat())
     }
 
+    /// A session's newest `limit` events, oldest of them first.
     pub async fn session_tail(
         &mut self,
         session_id: &str,
@@ -1422,6 +1637,7 @@ impl<'db> HistoryReader<'db> {
         Ok(page)
     }
 
+    /// A session's newest event rowid.
     pub async fn session_max_rowid(
         &mut self,
         session_id: &str,
@@ -1447,6 +1663,9 @@ impl<'db> HistoryReader<'db> {
         }
     }
 
+    /// `event_read_tokens` rows for `(run_id, event_id)` pairs, keyed by event
+    /// id. One statement per chunk of hot ids; pack rows come from each run's
+    /// `event_read_tokens` frames.
     pub async fn read_segments(
         &mut self,
         events: &[(String, String)],
@@ -1509,6 +1728,14 @@ impl<'db> HistoryReader<'db> {
         Ok(found)
     }
 
+    /// A pack-sourced session's `event_vibes` rows, those whose `session_id`
+    /// names it, ordered by their events' `(created_at, sequence)`: what the
+    /// hot read of a session's vibes, joined to its events for order, returns.
+    /// `None` when the session reads hot, where its vibes are in the hot table.
+    ///
+    /// A vibe whose event is not in the pack is left out, as the hot join
+    /// leaves out a vibe whose event is gone. Every run's vibe frames are read
+    /// (they are small), and the events frames only of runs holding a match.
     pub async fn session_packed_vibes(
         &mut self,
         session_id: &str,
@@ -1520,8 +1747,10 @@ impl<'db> HistoryReader<'db> {
         Ok(Some(pack_session_vibes(&pack, session_id)?))
     }
 
-    // WHY: Turso plans +event_type IN () as a walk of every event, so an empty type set is answered
-    // here without a statement.
+    /// Run one hot statement in its own short read and build its rows.
+    ///
+    /// An empty type set matches no row, so it is answered here without a
+    /// statement: Turso plans `+event_type IN ()` as a walk of every event.
     async fn hot_page(
         &self,
         sql: String,
@@ -1545,6 +1774,7 @@ pub struct HotPage {
     pub rows: Vec<HotRow>,
     pub fetched: usize,
     pub last_rowid: Option<i64>,
+    /// Maximum raw (created_at, rowid) key, including rows that failed to decode.
     pub last_chat_key: Option<(i64, i64)>,
 }
 
@@ -1559,6 +1789,7 @@ impl HotPage {
         }
     }
 
+    /// Release the selecting connection before reconstructing archived bodies.
     pub async fn reconstruct(self, db: &LocalDb, filter: EventFilter<'_>) -> Page {
         let mut page = Page::hot(
             reconstruct_hot_rows(db, self.rows, filter).await,
@@ -1570,6 +1801,7 @@ impl HotPage {
     }
 }
 
+/// An already-selected hot event, not reconstructed or quarantine-gated yet.
 pub struct HotRow {
     pub event: Event,
     pub rowid: i64,
@@ -1579,6 +1811,7 @@ pub struct HotRow {
 impl HotRow {
     pub const COLUMN_COUNT: usize = EVENT_COLUMN_COUNT + EXTRA_COLUMN_COUNT + 1;
 
+    /// The canonical full event, extras and rowid projection.
     pub fn columns(alias: Option<&str>) -> String {
         let columns = format!("{EVENT_COLUMNS}, {EXTRA_COLUMNS}, rowid");
         columns
@@ -1611,8 +1844,8 @@ impl HotRow {
     }
 }
 
-// WHY: selection must not acquire another connection or fetch archive bytes; reconstruction runs
-// only after this checkout is released.
+/// Select rows on an existing checkout. Reconstruct only after releasing it;
+/// selection itself must not acquire another connection or fetch archive bytes.
 pub async fn gather_hot_page(
     conn: &TrackedConnection,
     sql: &str,
@@ -1628,6 +1861,7 @@ pub async fn gather_hot_page(
 
 fn select_hot_row(row: &turso::Row) -> DbResult<(i64, i64, Option<HotRow>)> {
     let rowid = row.i64(EVENT_COLUMN_COUNT + EXTRA_COLUMN_COUNT)?;
+    // A malformed event still advances the keyset and counts toward exhaustion.
     let hot = match event_from_row(row) {
         Ok(event) => Some(HotRow {
             event,
@@ -1653,6 +1887,11 @@ fn limit_bind(limit: usize) -> i64 {
     i64::try_from(limit.max(1)).unwrap_or(i64::MAX)
 }
 
+/// Reconstruct hot rows and label them. A body the reader never renders is
+/// withheld first, so an archived one is never decompressed or fetched. The
+/// quarantine gate runs last, inside [`reconstruct_events_reporting`]. A row
+/// that resolved has no further use for its compressed form, and clearing it
+/// makes the row equal to its pack form.
 pub async fn reconstruct_hot_rows(
     db: &LocalDb,
     rows: Vec<HotRow>,
@@ -1705,6 +1944,9 @@ async fn reconstruct_hot_batch(
         .collect()
 }
 
+/// A run's rows from a pack, past `after_rowid`, skipping whole frames that
+/// end at or before it. Lazily decoded: a caller that stops early inflates
+/// nothing further.
 fn pack_rows<'p>(
     pack: &'p HistoryPack,
     run_id: &'p str,
@@ -1719,8 +1961,9 @@ fn pack_rows<'p>(
         )
 }
 
-// WHY: filter after merging: seeking a matching head in each run first could decode a whole
-// filtered-out run before an earlier page returns.
+/// Merge run cursors in rowid order, holding only one frame and one head per
+/// run. Filter after merging: seeking a matching head in each run could decode
+/// a whole filtered-out run before returning an early page from another.
 fn pack_session_page(
     pack: &HistoryPack,
     session_id: &str,
@@ -1752,8 +1995,7 @@ fn pack_session_page(
         {
             rows.push(row);
             if rows.len() == limit.max(1) {
-                // WHY: peeking into the next frame after the page fills would inflate a frame no
-                // caller asked for.
+                // Do not peek into the next frame after filling the page.
                 break;
             }
         }
@@ -1766,6 +2008,7 @@ fn pack_session_page(
     Ok(rows)
 }
 
+/// A session's rows from a pack, in rowid order.
 fn pack_session_rows(
     pack: &HistoryPack,
     session_id: &str,
@@ -1789,6 +2032,7 @@ fn pack_session_rows(
     Ok(rows)
 }
 
+/// [`HistoryReader::session_packed_vibes`] over one opened pack.
 fn pack_session_vibes(pack: &HistoryPack, session_id: &str) -> Result<Vec<PackedVibe>, PackError> {
     let text = |row: &serde_json::Map<String, Json>, column: &str| {
         row.get(column).and_then(Json::as_str).map(str::to_string)
@@ -1836,6 +2080,9 @@ fn pack_session_vibes(pack: &HistoryPack, session_id: &str) -> Result<Vec<Packed
     Ok(vibes)
 }
 
+/// Finish rows decoded from a pack: apply the body projection, then the
+/// quarantine gate, last, on both of the row's keys. A projected body reads as
+/// stored plain, because a hot read never reconstructs one.
 fn pack_page(mut rows: Vec<HistoryRow>, filter: EventFilter<'_>, source: PackRef) -> Page {
     if let Some(bodies) = filter.bodies {
         for row in rows.iter_mut() {

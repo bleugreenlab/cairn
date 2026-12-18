@@ -1,5 +1,35 @@
-// WHY: the engine's send path returns reqwest 0.12 responses while this crate's
-// `reqwest` is 0.13, hence the `reqwest_oauth` alias.
+//! Web fetch behind `read http(s)://`.
+//!
+//! The `web-fetch` slot's contract lives here: the built-in **Regular** fetch
+//! (the zero-config default), guidance when the selected provider cannot run,
+//! the one failure text every provider shares, and the content-type-aware
+//! markdown conversion. Which provider answers, and how its request and
+//! response look, is a pack declaration resolved by [`cairn_core::web_providers`]:
+//! an HTTP adapter run by [`cairn_packs::provider::http`], or an MCP-tool
+//! binding called through the readiness-gated MCP layer. There is no
+//! per-provider code here.
+//!
+//! A provider failure (non-2xx, `success: false`, a refused tool call) is an
+//! `Err`, so the read renders as `[error]`. A configuration gap (not
+//! installed, no key, not authorized, needs setup, MCP server not connected)
+//! is `Ok` guidance naming the Library.
+//!
+//! The pipeline itself (the Regular fetch, content-type gating, main-content
+//! extraction, HTML to markdown) is [`cairn_web`]; this module only chooses
+//! who answers, and whether a Regular page that turned out client-rendered is
+//! worth rendering in the desktop's private webview. Pack providers never
+//! escalate: the operator chose them, and the ones that render do so on their
+//! own side. PDF targets are handled by [`super::pdf`], not here.
+//!
+//! A GitHub pull request, issue, listing or release address is answered by
+//! [`cairn_web::github`] before any provider: a provider is the operator's
+//! choice of scraper, and the reader does not scrape, it reads GitHub's own
+//! data. `?full` skips it. When the API cannot answer, the read takes the
+//! ordinary path with a line saying why above it; a private or missing
+//! repository is an `Err` naming the `gh` command a run request can use.
+
+// The engine sends web requests with its reqwest (0.12), so its responses
+// are read with that version.
 use cairn_packs::provider::http::{self, HttpAdapter, Inputs, MarkdownFailure, ResponseMapping};
 use cairn_packs::provider::{Adapter, CredentialKind, Slot};
 use reqwest_oauth as reqwest;
@@ -11,6 +41,9 @@ use cairn_core::web_providers::choices::{self, Gap};
 use cairn_core::web_providers::{self, McpOutcome, Resolved, LIBRARY_LOCATION};
 use cairn_core_base::browsers::{self, RenderFor};
 
+/// Convert an `http(s)://` target to markdown via the active fetch provider.
+/// `mode` reaches every path that converts HTML itself; a provider that
+/// returns its own markdown decides its own extraction.
 pub(crate) async fn read_fetch_markdown(
     orch: &Orchestrator,
     target: &str,
@@ -30,6 +63,8 @@ pub(crate) async fn read_fetch_markdown(
     }
 }
 
+/// The GitHub reader's address for `target`, unless the read asked for the
+/// whole page.
 fn github_address(target: &str, mode: cairn_web::Mode) -> Option<cairn_web::github::Address> {
     match mode {
         cairn_web::Mode::Main => cairn_web::github::Address::parse(target),
@@ -37,6 +72,7 @@ fn github_address(target: &str, mode: cairn_web::Mode) -> Option<cairn_web::gith
     }
 }
 
+/// The page path: the selected provider, or the built-in fetch.
 async fn provider_fetch(
     orch: &Orchestrator,
     target: &str,
@@ -53,6 +89,11 @@ async fn provider_fetch(
     }
 }
 
+/// The built-in Regular fetch. A page that holds its content reads exactly as
+/// a static fetch always has. A client-rendered shell or a bot check is
+/// rendered in the desktop's private webview when the target is a public https
+/// destination, and the output's `Fetched:` line says what happened: rendered,
+/// or the static page with the reason rendering was refused or unavailable.
 async fn regular_fetch(
     orch: &Orchestrator,
     target: &str,
@@ -66,6 +107,9 @@ async fn regular_fetch(
         PageKind::Shell(reason) => format!("a client-rendered shell ({reason})"),
         PageKind::Challenge(vendor) => format!("a {vendor} bot check"),
     };
+    // A bot check's script runs quietly for seconds before it navigates to
+    // the page, so the render holds while the document is still the check,
+    // and gets the longer cap.
     let reason = match page.kind {
         PageKind::Challenge(_) => RenderFor::Challenge {
             title: page.title.as_deref(),
@@ -101,6 +145,8 @@ async fn regular_fetch(
             }
         }
     };
+    // The rendered document arrives whole: judged with its scripts, then
+    // converted without them.
     let final_url = rendered.url.as_str();
     let verdict = cairn_web::page_kind(&rendered.html);
     let html = cairn_web::without_noise(&rendered.html);
@@ -130,6 +176,11 @@ async fn regular_fetch(
     ))
 }
 
+/// Whether a page may be rendered: its JavaScript runs on the operator's
+/// machine, so the target must be https, a public name, and resolve only to
+/// public addresses. An address literal is refused too, since the renderer's
+/// isolation rules block every one. A static fetch has no such limit: it runs
+/// no page code, and agents use it on their own local servers.
 async fn render_target_allowed(url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|error| format!("`{url}` is not a URL ({error})"))?;
     let host = parsed.host_str().unwrap_or_default().to_string();
@@ -148,6 +199,8 @@ async fn render_target_allowed(url: &str) -> Result<(), String> {
         .await
         .map_err(|error| format!("{host} did not resolve ({error})"))?
         .collect();
+    // Every address, not just the first: a name with one private address
+    // among public ones would let the renderer reach it.
     if addresses.is_empty()
         || !addresses
             .iter()
@@ -191,6 +244,9 @@ fn not_connected_message(label: &str, server: &str) -> String {
     )
 }
 
+/// A pack's web-fetch provider: a required choice the credential can fill is
+/// filled, any other required option left blank is guidance, then the adapter
+/// runs.
 async fn pack_fetch(
     orch: &Orchestrator,
     active: &mut web_providers::Active,
@@ -227,6 +283,8 @@ async fn pack_fetch(
     }
 }
 
+/// An HTTP provider: its declared request, the credential sent only to the
+/// hosts it lists, and the response read by the slot's contract.
 async fn http_fetch(
     active: &web_providers::Active,
     adapter: &HttpAdapter,
@@ -291,6 +349,8 @@ fn header(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option
         .map(str::to_owned)
 }
 
+/// A provider's HTTP response, separated from the network so the slot's
+/// contract is testable.
 struct Response<'a> {
     status: u16,
     retry_after: Option<&'a str>,
@@ -298,6 +358,9 @@ struct Response<'a> {
     body: &'a [u8],
 }
 
+/// The slot's contract for a provider response. Non-2xx is one failure text
+/// for every provider, carrying the declared error detail (else the start of
+/// the body) and, on a 429, the `Retry-After` the provider sent.
 fn provider_response(
     label: &str,
     mapping: &ResponseMapping,
@@ -384,6 +447,7 @@ mod tests {
         case
     }
 
+    /// `?full` means the page, so it is the way past the GitHub reader.
     #[test]
     fn a_full_read_of_a_github_address_takes_the_page_path() {
         let pull = "https://github.com/jundot/omlx/pull/5777";
@@ -392,6 +456,8 @@ mod tests {
         assert!(github_address("https://example.com/pull/1", cairn_web::Mode::Main).is_none());
     }
 
+    /// What an agent read from each captured response before the port is what
+    /// it reads after it, except where a case records a deliberate change.
     #[test]
     fn every_captured_response_reads_as_recorded() {
         let goldens = goldens();

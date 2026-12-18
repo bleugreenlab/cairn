@@ -524,17 +524,6 @@ pub fn fence_unavailable() -> Option<String> {
     }
 }
 
-pub fn glob_write_grants_unenforceable() -> Option<&'static str> {
-    #[cfg(target_os = "linux")]
-    {
-        Some(linux::GLOB_WRITE_GRANTS_REFUSED)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn landlock_floor_shortfall(
     abi: Option<i32>,
@@ -1683,12 +1672,6 @@ mod tests {
             policy.writable_regex,
             vec!["^/home/u/\\.cairn/worktrees/.*/target/.*".to_string()]
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_enforces_glob_write_grants() {
-        assert_eq!(glob_write_grants_unenforceable(), None);
     }
 
     #[test]

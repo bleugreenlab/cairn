@@ -908,6 +908,49 @@ pub fn convert_tiers(
 
     let cell = |backend: &str, tier: &str| grid_cell(legacy, backend, tier);
     let ladder = grid_rungs(legacy, &tiers, enabled);
+    let cell = |backend: &str, tier: &str| -> Option<&Preset> {
+        legacy
+            .backends
+            .get(backend)
+            .and_then(|tiers| tiers.get(tier))
+    };
+    let options_of = |preset: &Preset| -> BTreeMap<String, PresetOptionValue> {
+        preset
+            .options
+            .iter()
+            .filter(|(key, _)| key.as_str() != EFFORT_OPTION)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+
+    let mut ladder: Vec<(usize, Rung, Vec<String>)> = Vec::new();
+    for (rank, tier) in tiers.iter().enumerate() {
+        for backend in enabled {
+            let Some(preset) = cell(backend, tier) else {
+                continue;
+            };
+            let selection = ModelSelection::new(backend.clone(), preset.model.clone());
+            let rung = Rung {
+                model: selection.clone(),
+                band: Some(tier.to_string()),
+                options: options_of(preset),
+            };
+            let here = format!("{backend}/{tier}");
+            match ladder
+                .iter_mut()
+                .find(|(_, known, _)| known.model == selection)
+            {
+                Some(existing) if rank > existing.0 => {
+                    let previous = format!("{backend}/{}", tiers[existing.0]);
+                    existing.2.push(previous);
+                    existing.0 = rank;
+                    existing.1 = rung;
+                }
+                Some(existing) => existing.2.push(here),
+                None => ladder.push((rank, rung, Vec::new())),
+            }
+        }
+    }
     for (rank, rung, others) in &ladder {
         if !others.is_empty() {
             notes.push(format!(

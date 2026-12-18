@@ -1,20 +1,54 @@
+//! The migrations that follow the cutover, read from their directory.
+//!
+//! Up to [`CUTOVER`] the lineage is composed by hand in `storage/migrations.rs`
+//! and pinned by its tests. That history is frozen. Every migration after it is
+//! a file and nothing else: the file's stem gives its identity, and `build.rs`
+//! derives the whole tail from the directory listing. A branch that adds a migration
+//! adds a file and touches no shared line, so two branches adding migrations
+//! never meet in a registry.
+//!
+//! A branch names a new migration `NEXT_name.sql` (or `NEXT<k>_name.sql`, when it
+//! carries several that must apply in a given order), and the store binds the
+//! number when the branch lands on the default branch: it renames the file to
+//! the tip's next free number and seals that rename into the landing. Until
+//! then the provisional version is the whole stem, which is unique and never a
+//! real number.
+//!
+//! This file is compiled twice: into the crate, where the migration tests read
+//! the directory through it, and into `build.rs` by `#[path]`, which writes the
+//! derived tail. One grammar, so the tail the build writes and the tail the tests
+//! expect cannot disagree. It therefore depends on `std` alone.
+
 use std::collections::BTreeMap;
 
+/// The highest migration number composed by hand. Every numbered file above it,
+/// and every `NEXT` file, is derived from the directory instead.
+///
+/// It never moves again once the derived tail is on the default branch: a file
+/// above it with no `-- lineage:` header fails this crate's build, and one that
+/// is also registered by hand in `migrations.rs` is refused by
+/// `check:migrations`, so the frozen history cannot grow by hand.
 pub const CUTOVER: u32 = 288;
 
+/// Digits in a bound migration number.
 pub const VERSION_DIGITS: usize = 4;
 
+/// The prefix a provisional stem opens with.
 pub const PROVISIONAL_PREFIX: &str = "NEXT";
 
+/// One `RebuildCheck` a `-- rebuild-fk-off:` header declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RebuildSpec {
     Conserved(String),
     Reshaped(String),
 }
 
+/// What a migration file's stem says about its place in the lineage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StemKind {
+    /// `NNNN_name`: a number already bound.
     Bound { version: u32, name: String },
+    /// `NEXT_name` or `NEXT<k>_name`: a number the landing will bind.
     Provisional { name: String },
 }
 
@@ -36,6 +70,8 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
+/// Read a migration stem: `NNNN_name`, `NEXT_name`, or `NEXT<k>_name` with one
+/// digit `k`. The name is lowercase words joined by single underscores.
 pub fn parse_stem(stem: &str) -> Result<StemKind, String> {
     if let Some(rest) = stem.strip_prefix(PROVISIONAL_PREFIX) {
         let rest = match rest.as_bytes() {
@@ -76,6 +112,10 @@ pub fn parse_stem(stem: &str) -> Result<StemKind, String> {
     })
 }
 
+/// The order the tail applies in, and the order a landing binds provisional
+/// stems in: bound numbers ascending, then provisional stems in lexical order.
+/// The landing binder (`orchestrator/landing/bind.rs`) numbers a branch's
+/// additions by this same rule, so binding never reorders a tail.
 pub fn apply_order_key(stem: &str, kind: &StemKind) -> (u8, u32, String) {
     match kind {
         StemKind::Bound { version, .. } => (0, *version, String::new()),
@@ -83,11 +123,25 @@ pub fn apply_order_key(stem: &str, kind: &StemKind) -> (u8, u32, String) {
     }
 }
 
+/// A migration's headers: the rebuild checks a table-rebuilding
+/// migration declares (`None` for a migration applied in the ordinary
+/// transaction).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Headers {
     pub rebuild_fk_off: Option<Vec<RebuildSpec>>,
 }
 
+/// Read the header lines a post-cutover migration opens with.
+///
+/// The headers are the file's leading lines of the form `-- key: value` with a
+/// lowercase key. There is one lineage: new migrations open with `-- lineage: private`.
+/// The first line also accepts `shared` as frozen history; it selects nothing.
+/// The only
+/// other key is `-- rebuild-fk-off:`, which declares a table rebuild run with
+/// foreign keys off and the checks it must pass: `none`, or a comma-separated
+/// list of `Conserved(table)` and `Reshaped(table)`. Anything else in the header
+/// block is refused rather than ignored, because a misspelled key would
+/// otherwise drop the declaration it carried.
 pub fn parse_headers(file: &str, sql: &str) -> Result<Headers, String> {
     let mut lineage = None;
     let mut rebuild = None;
@@ -172,12 +226,23 @@ fn parse_rebuild_checks(file: &str, value: &str) -> Result<Vec<RebuildSpec>, Str
         .collect()
 }
 
+/// One derived migration, in apply order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailMigration {
+    /// The file's stem, which is its whole identity.
     pub stem: String,
     pub headers: Headers,
 }
 
+/// The derived tail: every numbered file above [`CUTOVER`] and every provisional
+/// file, in [`apply_order_key`] order, from `(file name, content)` pairs of one
+/// directory. Files at or below the cutover are the hand-composed history and
+/// are skipped; anything that is not a `.sql` file is ignored.
+///
+/// Refuses, naming the file: a stem this grammar does not read, a missing or
+/// unknown header, a number two files share, and a name two files share (the
+/// runner adopts a provisional row by name, so a name must identify one
+/// migration).
 pub fn derive_tail(files: &[(String, String)]) -> Result<Vec<TailMigration>, String> {
     let mut tail: Vec<((u8, u32, String), TailMigration)> = Vec::new();
     let mut numbers: BTreeMap<u32, &str> = BTreeMap::new();
@@ -325,6 +390,8 @@ mod tests {
         let header = "-- lineage: shared\n";
         derive_tail(&[file("0900_a.sql", header), file("0900_b.sql", header)]).unwrap_err();
         derive_tail(&[file("0900_a.sql", header), file("NEXT_a.sql", header)]).unwrap_err();
+        // History below the cutover is not re-read for headers, but still holds
+        // its numbers: a post-cutover file cannot reuse one.
         derive_tail(&[
             file("0007_old.sql", "SELECT 1;"),
             file("0007_new.sql", header),

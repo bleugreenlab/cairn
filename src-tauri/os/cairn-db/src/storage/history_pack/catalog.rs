@@ -1,3 +1,21 @@
+//! The catalog of history packs: `history_tier`, keyed by scope, and its two
+//! mappings, `history_tier_runs` and `history_tier_sessions`.
+//!
+//! The file store cannot be enumerated, so these rows are the only list of
+//! packs. [`publish`] is the one path into them, and its order is the
+//! guarantee: store the object, read it back, verify it against what was
+//! written, and only then write the catalog rows. The run mappings go first,
+//! then the session mappings, in chunks, and the `history_tier` row last, in its
+//! own short write, which makes that row the commit point. A crash before it
+//! leaves orphan mappings that the read seam's join ignores and the next pack of
+//! the scope replaces, and a crash before the catalog at all leaves an
+//! unreferenced object for the store's collector (cairn/4648).
+//!
+//! The mappings are the only way a read reaches a pack: a run by its own row, a
+//! session by its own row, and a turn through its run (or its session, when it
+//! has no run). Nothing resolves through `jobs.execution_id`, so a run or a
+//! session no pack mapped reads hot whatever its execution's catalog says.
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -8,17 +26,24 @@ use super::{HistoryPack, PackError, ScopeKind};
 use crate::storage::content_store::content_hash;
 use crate::storage::{ContentStore, DbResult, LocalDb, RowExt};
 
+/// Rows per mapping write.
 const MAPPING_ROWS_PER_WRITE: usize = 500;
 
+/// What a catalog row is keyed by and who owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierScope {
     pub kind: ScopeKind,
+    /// `history_tier.scope_id`: the execution id, or
+    /// `<session job id>/<first sequence>-<last sequence>` for a thread range.
     pub id: String,
+    /// The execution, or the thread's session job.
     pub owner_id: String,
+    /// The compaction generation a thread range was cut at.
     pub through_generation: Option<i64>,
 }
 
 impl TierScope {
+    /// An execution scope: its id is its owner.
     pub fn execution(execution_id: &str) -> TierScope {
         TierScope {
             kind: ScopeKind::Execution,
@@ -29,6 +54,7 @@ impl TierScope {
     }
 }
 
+/// One scope's catalog row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierEntry {
     pub scope_id: String,
@@ -43,12 +69,25 @@ pub struct TierEntry {
     pub packed_at: i64,
     pub evicted_at: Option<i64>,
     pub through_generation: Option<i64>,
+    /// Events the pack keeps in their stored form. `None` on a pack written
+    /// before reconstruction outcomes were recorded, as are the two below.
     pub reconstruction_degraded: Option<i64>,
+    /// Git-coordinate reads whose render matches no recorded sha.
     pub reconstruction_unverified: Option<i64>,
+    /// Git-coordinate reads that verified only under an older composition.
     pub reconstruction_legacy: Option<i64>,
 }
 
 impl TierEntry {
+    /// Why eviction must not remove this scope's hot rows yet, or `None`.
+    ///
+    /// Eviction makes the pack the only copy, so the pack has to be provably
+    /// what an agent saw. A pack written before its reconstruction was recorded
+    /// is unknown, and one holding an unverified read holds bytes no sha
+    /// vouches for while the hot row's file coordinate may still be repaired by
+    /// a later composition. Degraded rows are no hold: the pack keeps their
+    /// stored form, so evicting loses nothing the hot row had. Only a re-pack
+    /// that records zero unverified reads clears the hold.
     pub fn eviction_hold(&self) -> Option<String> {
         match self.reconstruction_unverified {
             None => Some("reconstruction not recorded (packed before disclosure)".to_string()),
@@ -60,22 +99,36 @@ impl TierEntry {
     }
 }
 
+/// When a pack was made, and what the scope holds hot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishFacts {
+    /// The estimated bytes eviction would free.
     pub hot_bytes_estimate: i64,
+    /// When the scope stopped changing, epoch seconds: an execution's issue
+    /// resolution, or a thread range's last session closing.
     pub resolved_at: i64,
+    /// When this pack was written, epoch seconds.
     pub packed_at: i64,
 }
 
+/// What a publication cost.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Published {
+    /// Each catalog statement's duration: run mappings, then session mappings,
+    /// and the `history_tier` row last.
     pub catalog_writes: Vec<Duration>,
 }
 
+/// Why a pack was not catalogued. A failed attempt can leave an unreferenced
+/// object or mappings, but cannot replace an evicted catalog or take another
+/// catalogued scope's runs or sessions.
 #[derive(Debug, thiserror::Error)]
 pub enum PublishError {
     #[error("{kind} {scope_id} has already been evicted; its history pack cannot be replaced")]
     Evicted { kind: ScopeKind, scope_id: String },
+    /// A run or session the pack covers is mapped to another catalogued
+    /// scope. One run or session belongs to one live scope; that scope's
+    /// row must be dropped before another can take it.
     #[error("{kind} {scope_id} covers a {what} already mapped to another catalogued scope")]
     Claimed {
         kind: ScopeKind,
@@ -94,6 +147,20 @@ pub enum PublishError {
     Db(#[from] crate::storage::DbError),
 }
 
+/// Store a built pack, verify the stored copy, and catalog it under the scope
+/// it was built for.
+///
+/// The stored bytes must hash to the built object's content hash, open, verify
+/// against their own manifest, and carry the manifest that was built, so a
+/// catalog row never names an unverified pack or bytes stored under a wrong key.
+/// An evicted scope's catalog is immutable, even if the same pack is offered.
+/// Verification decompresses and hashes every frame, so it runs on the blocking
+/// pool, inside an `archival/pack` runtime region.
+///
+/// Callers must exclude eviction and other publishers for this scope from
+/// pack construction through publication. The SQL guards preserve an eviction
+/// marker set during publication, but cannot prove the hot snapshot was complete
+/// or stop an evictor from using an older catalog it read before publication.
 pub async fn publish(
     db: &LocalDb,
     built: &BuiltPack,
@@ -103,6 +170,7 @@ pub async fn publish(
     publish_to(db, store.as_ref(), built, facts).await
 }
 
+/// [`publish`] through a named store.
 pub async fn publish_to(
     db: &LocalDb,
     store: &dyn ContentStore,
@@ -142,6 +210,8 @@ fn evicted(scope: &TierScope) -> PublishError {
     }
 }
 
+/// The stored bytes hash to their key, open, verify against their own
+/// manifest, and carry the manifest that was built.
 fn verify_stored(
     stored: Vec<u8>,
     expected_hash: &str,
@@ -165,6 +235,14 @@ fn verify_stored(
     Ok(())
 }
 
+/// The mapping statement for one chunk of `count` ids, bound from `?2`, with
+/// the scope at `?1`. It writes the whole chunk or none of it: none when the
+/// scope has been evicted, and none when any id is already mapped to another
+/// scope that still has a catalog row. An orphan mapping, whose scope has no
+/// row, is replaced. Under execution keying a run could only ever be mapped by
+/// its own execution; once many scopes can cover one job, this guard is what
+/// keeps a later publication from taking an evicted range's runs, which would
+/// send their reads hot to rows that are gone.
 pub(crate) fn mapping_sql(table: &str, key: &str, count: usize) -> String {
     let placeholders = (0..count)
         .map(|index| format!("(?{})", index + 2))
@@ -185,11 +263,14 @@ pub(crate) fn mapping_sql(table: &str, key: &str, count: usize) -> String {
     )
 }
 
+/// Why [`map_to_scope`] stopped.
 enum MappingRefused {
     Evicted,
     Claimed,
 }
 
+/// Map `ids` to `scope_id` in `table`, in chunks. Returns each statement's
+/// duration, or why the guard refused a chunk.
 async fn map_to_scope(
     db: &LocalDb,
     table: &str,
@@ -220,6 +301,13 @@ async fn map_to_scope(
     Ok(Ok(writes))
 }
 
+/// Write the catalog rows for a pack already verified in the store, timing
+/// each statement.
+///
+/// The sessions mapped are the scope's own, the manifest sessions with a job:
+/// a session some event names but whose job lies outside the scope belongs to
+/// another scope, and mapping it here would send its reads to a pack that holds
+/// only part of it.
 async fn record(
     db: &LocalDb,
     built: &BuiltPack,
@@ -311,6 +399,18 @@ async fn record(
     Ok(writes)
 }
 
+/// Drop the catalog row of the unevicted pack holding `event_id`, and its
+/// mappings, so the next pack pass packs its scope again. Returns the scope
+/// whose row went.
+///
+/// A pack is frozen as of its pass: an event withheld then is stored as its
+/// notice. When a quarantine is released, the hot row is the truth again and
+/// the pack must be rebuilt before eviction can rely on it. The scope is found
+/// through the event's run mapping, the same path a read takes. The object
+/// stays in the store for its collector (cairn/4648). The mappings go with the
+/// row, in the same transaction, because a thread range is eligible only while
+/// its sessions are unmapped. An evicted scope's catalog is never touched here:
+/// the hot row is gone, and repacking it is eviction's concern.
 pub async fn invalidate_for_event(db: &LocalDb, event_id: &str) -> DbResult<Option<String>> {
     if !db.has_history_catalog() {
         return Ok(None);
@@ -355,6 +455,7 @@ pub async fn invalidate_for_event(db: &LocalDb, event_id: &str) -> DbResult<Opti
     Ok((dropped > 0).then_some(scope_id))
 }
 
+/// One scope's catalog row, if it has been packed.
 pub async fn tier_entry(db: &LocalDb, scope_id: &str) -> DbResult<Option<TierEntry>> {
     db.query_opt(
         "SELECT scope_id, kind, owner_id, content_hash, format, bytes, hot_bytes_estimate,
@@ -424,6 +525,7 @@ mod tests {
             entry(Some(3)).eviction_hold().as_deref(),
             Some("3 reconstructions do not match their recorded sha")
         );
+        // Degraded and legacy-verified rows are recorded, and neither holds.
         assert_eq!(entry(Some(0)).eviction_hold(), None);
     }
 }

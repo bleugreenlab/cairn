@@ -1,10 +1,26 @@
+//! The non-secret record of each secret slot the operator has supplied.
+//!
+//! A row holds only what the sealed secret store does not: the slot's minted
+//! reference (the join to its store slot and its grant's place), its scope and
+//! name, the card's field spec, the grant that carries the binding, the request
+//! it came from, the asking run, and whether the value was typed or read from a
+//! file. The binding itself (consumer, audience, generation) lives only in the
+//! grant; the label, generation and provenance live in the store. A row never
+//! holds a value, and it is written only inside the supply transaction
+//! ([`super::requests::supply_secret_slot`]), beside the grant and the
+//! request's settlement, so the three can never disagree.
+
 use cairn_common::secret_slot::{SlotField, SlotScope, SlotSource};
 
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 
+/// One supplied slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretSlotRow {
+    /// `secret-store/sl_<32 hex>`, the store's reference for the slot: minted
+    /// at the first supply and kept across rotation; a slot deleted and
+    /// recreated gets a new one.
     pub slot_ref: String,
     pub workspace_id: String,
     pub scope: SlotScope,
@@ -12,6 +28,8 @@ pub struct SecretSlotRow {
     pub description: Option<String>,
     pub fields: Vec<SlotField>,
     pub grant_id: String,
+    /// The first filer's run: an operational join, not attribution (the
+    /// store's provenance names the requesting principal).
     pub requester_run_id: String,
     pub source: SlotSource,
     pub source_path: Option<String>,
@@ -60,6 +78,7 @@ fn row(r: &crate::turso::Row) -> DbResult<SecretSlotRow> {
     })
 }
 
+/// The slot named `name` in `scope`, if it was ever supplied.
 pub async fn get_slot(
     db: &LocalDb,
     workspace_id: &str,
@@ -76,6 +95,7 @@ pub async fn get_slot(
     .await
 }
 
+/// Every supplied slot, by scope and name.
 pub async fn list_slots(db: &LocalDb, workspace_id: &str) -> DbResult<Vec<SecretSlotRow>> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM secret_slots WHERE workspace_id=?1 ORDER BY scope, name"),
@@ -105,6 +125,8 @@ pub(super) async fn slot_conn(
     }
 }
 
+/// Insert or replace the slot's row in the caller's transaction. The row's
+/// reference and creation time are kept by the caller across rotation.
 pub(super) async fn upsert_conn(conn: &TrackedConnection, slot: &SecretSlotRow) -> DbResult<()> {
     conn.execute(
         "DELETE FROM secret_slots WHERE workspace_id=?1 AND scope=?2 AND name=?3",

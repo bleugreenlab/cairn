@@ -1,6 +1,38 @@
-// WHY: every call propagates its error with `?` inside the caller's write
-// closure: a same-row conflict under MVCC rolls the whole transaction back, and
-// only a propagated error retries it cleanly.
+//! The operator's notification center, one row per cause in
+//! `operator_notifications`, and the per-job input counters the sidebar reads
+//! (`jobs.open_questions`, `jobs.open_permissions`).
+//!
+//! A row's openness is [`OPEN_SQL`] over its own columns. Each column has one
+//! kind of writer, below, called by the site whose action moved it with the
+//! value that action caused:
+//!
+//! | Column | Written by |
+//! |---|---|
+//! | the row, `cause_open`, `resolved_at` | the cause's own insert and resolution (an ask, an answer, a PR merge, a failure, a successor turn, a confirmation) |
+//! | `job_live` | the job-status writers, on ending and on resuming |
+//! | `on_current_turn` | the writers that move `jobs.current_turn_id` |
+//! | `turn_cancelled` | the writers that cancel a turn |
+//! | `issue_resolved_at` | the issue resolve and unresolve writers |
+//! | `deferral_id`, `stale_at`, `resurfaced_by` | the ask-condition defer and latch writers |
+//! | `owed_until` | a failure an automatic recovery owes ([`FailureOwner::AutomaticRetry`]); cleared by its successor, its give-up, its job's end, or the gate sweep pass at the deadline ([`owed_failures_lapsed`]) |
+//!
+//! Three composite calls name what a common kind of write caused, so each of
+//! its many sites makes one call: [`turn_state_written`] after any write of
+//! `turns.state`, [`turn_started`] after a turn insert that moves the head,
+//! and [`job_status_written`] after any write of `jobs.status`. Each reads only
+//! the written row and its job, by primary key, in the writer's transaction
+//! ([`job_facts`]), which is what the write itself caused; none re-derives an
+//! entry from other tables.
+//!
+//! Every call must propagate its error with `?` inside the caller's write
+//! closure: a same-row conflict under MVCC rolls the whole transaction back,
+//! and only a propagated error retries it cleanly.
+//!
+//! The counters are not written on their own: a setter that flips a question
+//! row into or out of "unanswered on the current turn", or a permission row
+//! into or out of "pending", moves its job's counter by exactly that flip in
+//! the same statement sequence. So each counter equals the count of its rows,
+//! and can never go negative (the column's CHECK refuses it).
 
 use super::{projection, StatusWritten};
 use crate::storage::{DbResult, RowExt, TrackedConnection};
@@ -14,22 +46,29 @@ pub const KIND_FAILURE: &str = "agent_failed";
 pub const KIND_REVIEW: &str = "awaiting_review";
 pub const KIND_DEAD_AIR: &str = "child_dead_air";
 
+/// A row's turn rule: a question waits on its job's current turn, unless it
+/// was asked non-blocking. Bound to the alias `n`; both predicates below
+/// spell it out, which the test pins.
 #[cfg(test)]
 const TURN_RULE_SQL: &str = "(n.kind <> 'question' OR n.background = 1 OR (n.on_current_turn = 1 AND n.turn_cancelled = 0))";
 
-// WHY: the first three clauses are idx_operator_notifications_open's predicate,
-// so the read seeks it.
+/// An entry open now. Bound to the alias `n`. Its first three clauses are the
+/// open index's predicate, so the read seeks it.
 pub const OPEN_SQL: &str = concat!(
     "n.cause_open = 1 AND n.job_live = 1 AND n.issue_resolved_at IS NULL AND ",
     "(n.kind <> 'question' OR n.background = 1 OR (n.on_current_turn = 1 AND n.turn_cancelled = 0))"
 );
 
+/// An entry that would be open but for its issue's resolution: shown as
+/// resolved at the issue's time. An artifact awaiting review on a resolved
+/// issue is not shown at all. Bound to `n`.
 pub const OPEN_BUT_FOR_ISSUE_SQL: &str = concat!(
     "n.cause_open = 1 AND n.job_live = 1 AND n.issue_resolved_at IS NOT NULL ",
     "AND n.kind <> 'awaiting_review' AND ",
     "(n.kind <> 'question' OR n.background = 1 OR (n.on_current_turn = 1 AND n.turn_cancelled = 0))"
 );
 
+/// What a cause's row is born with.
 #[derive(Debug, Clone, Copy)]
 pub struct Cause<'a> {
     pub source_id: &'a str,
@@ -37,6 +76,7 @@ pub struct Cause<'a> {
     pub job_id: Option<&'a str>,
     pub turn_id: Option<&'a str>,
     pub issue_id: Option<&'a str>,
+    /// When the cause arose: the entry's sort key.
     pub at: i64,
 }
 
@@ -49,6 +89,11 @@ fn announce_job_inputs(conn: &TrackedConnection, project_id: &str) {
     conn.announce_on_commit(projection::ISSUE_STATUS, project_id);
 }
 
+/// The issue's resolution time as the row is born. A cause can arise on an
+/// already-resolved issue (a stop that fails a turn, a late permission), and
+/// the resolve writer that stamps existing rows has already run by then. This
+/// is the one value a setter copies rather than receives: the issue row's own
+/// stored resolution, by primary key.
 const ISSUE_RESOLVED_AT_SQL: &str = concat!(
     "(SELECT CASE WHEN i.status IN (",
     crate::resolved_issue_statuses_sql!(),
@@ -57,8 +102,19 @@ const ISSUE_RESOLVED_AT_SQL: &str = concat!(
     FROM issues i WHERE i.id = ?6)"
 );
 
-// WHY: a failed read of the reporting line fails the write rather than reach
-// the operator.
+/// Insert a cause's row, open; or, with `owed_until`, as a debt: neither open
+/// nor resolved, so no read shows it, until it is settled or the deadline
+/// passes. A debt changes nothing the operator sees, so it announces nothing.
+///
+/// A child thread's own attention is its parent's (tenet 1510): a question or
+/// a failure on a job whose reporting line is a parent, at any task depth
+/// ([`crate::lineage::reporting_line_conn`]), is no operator entry but a wake
+/// owed to the parent ([`super::parent_wakes`]), due now or, for a debt, at
+/// its deadline, so the parent hears of a failure only if its recovery never
+/// comes. Permission requests, tenets, PRs and review gates keep their owners:
+/// the first two are the operator's authority, and the last two belong to
+/// issues, whose attention is the operator's under any thread. A failed read
+/// of the reporting line fails the write rather than reach the operator.
 #[allow(clippy::too_many_arguments)]
 async fn insert(
     conn: &TrackedConnection,
@@ -77,6 +133,7 @@ async fn insert(
                 parent_thread_id,
             } = crate::lineage::reporting_line_conn(conn, job_id).await?
             {
+                // Nothing the operator sees changed, whatever the wake did.
                 let _ = super::parent_wakes::owe(
                     conn,
                     &super::parent_wakes::Owed {
@@ -111,6 +168,7 @@ async fn insert(
     .await
 }
 
+/// [`insert`]'s row, for the operator whoever the job reports to.
 #[allow(clippy::too_many_arguments)]
 async fn insert_row(
     conn: &TrackedConnection,
@@ -156,6 +214,8 @@ async fn insert_row(
     Ok(written)
 }
 
+/// Every project a `RETURNING project_id` statement touched, announced once
+/// each. Whether any row changed.
 async fn announce_returned(
     conn: &TrackedConnection,
     sql: &str,
@@ -175,6 +235,8 @@ async fn announce_returned(
     })
 }
 
+/// Close the row `kind`/`source_id` if its cause is open, at `at`. Returns the
+/// row's job, project and whether it was on its job's current turn.
 async fn close(
     conn: &TrackedConnection,
     kind: &str,
@@ -223,6 +285,7 @@ async fn move_counter(
     };
     drop(rows);
     announce_job_inputs(conn, project_id);
+    // A thread's attention is these counters' first two arms.
     if let Some(thread_id) = thread_id {
         let _ = super::threads::write_thread_attention(
             conn,
@@ -234,6 +297,13 @@ async fn move_counter(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// The acting job
+// ---------------------------------------------------------------------------
+
+/// The job an acting site is acting on, as a cause needs it: where its entry
+/// belongs and whether it is the top-level, current-turn, live job a rule
+/// names. Read by primary key in the acting site's transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobFacts {
     pub project_id: String,
@@ -244,11 +314,13 @@ pub struct JobFacts {
 }
 
 impl JobFacts {
+    /// The job has ended: complete, failed or cancelled.
     pub fn ended(&self) -> bool {
         job_status_ended(&self.status)
     }
 }
 
+/// A job status that ends the job: its questions and reviews stop waiting.
 pub fn job_status_ended(status: &str) -> bool {
     matches!(status, "complete" | "failed" | "cancelled")
 }
@@ -274,6 +346,8 @@ pub async fn job_facts(conn: &TrackedConnection, job_id: &str) -> DbResult<Optio
     Ok(facts)
 }
 
+/// Job `job_id`'s status was written `status`: the one call a job-status
+/// writer makes, in its transaction.
 pub async fn job_status_written(
     conn: &TrackedConnection,
     job_id: &str,
@@ -288,6 +362,8 @@ pub async fn job_status_written(
     Ok(written.merge(owed_failures_handed_back(conn, job_id).await?))
 }
 
+/// A turn `turn_id` was inserted for `job_id` at `at` and made its current
+/// turn: the one call every inserter that moves the head makes.
 pub async fn turn_started(
     conn: &TrackedConnection,
     job_id: &str,
@@ -298,6 +374,8 @@ pub async fn turn_started(
     Ok(created.merge(current_turn_moved(conn, job_id, Some(turn_id)).await?))
 }
 
+/// Job `job_id` is being deleted with everything it caused: its entries go
+/// with it.
 pub async fn job_deleted(conn: &TrackedConnection, job_id: &str) -> DbResult<StatusWritten> {
     let artifacts = super::executions::job_artifacts_removing(conn, job_id).await?;
     Ok(artifacts.merge(
@@ -310,6 +388,7 @@ pub async fn job_deleted(conn: &TrackedConnection, job_id: &str) -> DbResult<Sta
     ))
 }
 
+/// Project `project_id` is being deleted: every entry under it goes with it.
 pub async fn project_deleted(
     conn: &TrackedConnection,
     project_id: &str,
@@ -339,6 +418,13 @@ async fn deleted(conn: &TrackedConnection, sql: &str, id: &str) -> DbResult<Stat
     }
 }
 
+// ---------------------------------------------------------------------------
+// Questions
+// ---------------------------------------------------------------------------
+
+/// A question asked. `on_current_turn` is whether its turn is its job's
+/// current one (an MCP tool's input request has no turn, so never is);
+/// `background` is a non-blocking ask not owned by an MCP wait.
 pub async fn question_asked(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -364,6 +450,7 @@ pub async fn question_asked(
     Ok(written)
 }
 
+/// A question answered, handled, made moot or withdrawn, at `at`.
 pub async fn question_closed(
     conn: &TrackedConnection,
     prompt_id: &str,
@@ -383,6 +470,8 @@ pub async fn question_closed(
     Ok(StatusWritten { changed: true })
 }
 
+/// `job_id`'s current turn is now `turn_id`: its questions on that turn are
+/// on the current turn, every other one is not.
 pub async fn current_turn_moved(
     conn: &TrackedConnection,
     job_id: &str,
@@ -415,6 +504,8 @@ pub async fn current_turn_moved(
     Ok(StatusWritten { changed: true })
 }
 
+/// Turn `turn_id` was cancelled (or a cancelled turn was rewritten to a state
+/// that is not cancelled): its blocking questions stop or resume waiting.
 pub async fn turn_cancelled(
     conn: &TrackedConnection,
     turn_id: &str,
@@ -442,6 +533,8 @@ pub async fn turn_cancelled(
     }
 }
 
+/// Job `job_id` ended (`live = false`) or resumed from an ending: its
+/// questions and artifact reviews stop or resume waiting on the operator.
 pub async fn job_liveness(
     conn: &TrackedConnection,
     job_id: &str,
@@ -469,6 +562,10 @@ pub async fn job_liveness(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Permissions
+// ---------------------------------------------------------------------------
+
 async fn permission_owns_wait(conn: &TrackedConnection, request_id: &str) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -483,6 +580,8 @@ async fn permission_owns_wait(conn: &TrackedConnection, request_id: &str) -> DbR
     Ok(rows.next().await?.map(|row| row.i64(0)).transpose()? == Some(1))
 }
 
+/// A permission request filed, pending. `cause.job_id` is the request's job,
+/// or its run's when the request names none.
 pub async fn permission_requested(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -496,6 +595,9 @@ pub async fn permission_requested(
     Ok(written)
 }
 
+/// The one call a permission-request inserter makes: request `request_id`
+/// was filed pending at `at` by a run of `job_id` (the request's job, or its
+/// run's). A run with no job files no entry, as the center never showed one.
 pub async fn permission_filed(
     conn: &TrackedConnection,
     request_id: &str,
@@ -522,6 +624,7 @@ pub async fn permission_filed(
     .await
 }
 
+/// A pending permission request answered or withdrawn at `at`.
 pub async fn permission_closed(
     conn: &TrackedConnection,
     request_id: &str,
@@ -538,6 +641,12 @@ pub async fn permission_closed(
     Ok(StatusWritten { changed: true })
 }
 
+// ---------------------------------------------------------------------------
+// Tenets
+// ---------------------------------------------------------------------------
+
+/// A tenet proposed, awaiting a verdict. `cause.source_id` is the tenet's id.
+/// Its proposing thread's row counts it, so the thread rollup moves too.
 pub async fn tenet_proposed(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -549,6 +658,11 @@ pub async fn tenet_proposed(
     Ok(written)
 }
 
+/// A rewording of an approved tenet, awaiting a verdict. `cause.source_id` is
+/// the revision's id, and `detail_json` carries the tenet's `number`, the
+/// `revision` and the proposed `statement` the entry renders. The thread's
+/// rollup counts only unanswered proposals, which hold work; a rewording holds
+/// nothing.
 pub async fn tenet_reworded(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -567,6 +681,8 @@ pub async fn tenet_reworded(
     .await
 }
 
+/// A proposed tenet, or a rewording (by its revision id), answered, withdrawn
+/// or superseded at `at`.
 pub async fn tenet_closed(
     conn: &TrackedConnection,
     tenet_id: &str,
@@ -581,12 +697,18 @@ pub async fn tenet_closed(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Pull requests
+// ---------------------------------------------------------------------------
+
+/// The merge-request snapshot stored in the notification projection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrDetail {
     pub title: String,
     pub merge_method: String,
     pub checks_status: Option<String>,
     pub mergeable: Option<String>,
+    /// The output name of the PR job's newest artifact, which addresses it.
     pub output_name: Option<String>,
 }
 
@@ -594,6 +716,8 @@ fn detail_json<T: serde::Serialize>(detail: &T) -> String {
     serde_json::to_string(detail).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// A PR row opened, or a merged or closed one set open again. `cause.job_id`
+/// is the row's owner (a job, or a PR action run).
 pub async fn pr_opened(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -631,6 +755,8 @@ pub async fn pr_opened(
     Ok(written)
 }
 
+/// A PR merged or closed at `at`. A closed PR later found merged resolves at
+/// its merge instead.
 pub async fn pr_resolved(
     conn: &TrackedConnection,
     merge_request_id: &str,
@@ -662,6 +788,9 @@ pub async fn pr_resolved(
     }
 }
 
+/// The one call a writer that sets a merge request open (its insert, or a
+/// merged or closed row set open again) makes: the PR's entry, from the row it
+/// wrote, addressed by its job's newest artifact. Returns whether it changed.
 pub async fn pr_row_opened(
     conn: &TrackedConnection,
     merge_request_id: &str,
@@ -710,6 +839,8 @@ pub async fn pr_row_opened(
     Ok(shown.merge(entry))
 }
 
+/// The one call a writer of a merge request's title, checks verdict or
+/// mergeability makes to refresh the stored PR notification detail.
 pub async fn pr_row_summarized(
     conn: &TrackedConnection,
     merge_request_id: &str,
@@ -735,6 +866,7 @@ pub async fn pr_row_summarized(
     .await
 }
 
+/// A PR's title, checks verdict or mergeability changed.
 pub async fn pr_summary(
     conn: &TrackedConnection,
     merge_request_id: &str,
@@ -769,6 +901,8 @@ pub async fn pr_summary(
     }
 }
 
+/// Job `job_id` wrote a new artifact version named `output_name`: its PR's
+/// address follows its newest artifact.
 pub async fn pr_job_artifact(
     conn: &TrackedConnection,
     job_id: &str,
@@ -798,11 +932,18 @@ pub async fn pr_job_artifact(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Agent failures
+// ---------------------------------------------------------------------------
+
+/// How a failed turn ended, as its entry names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureEnding {
     Failed,
     Crashed,
     ProviderFailure,
+    /// No turn ran: the launch was refused for a reason no wait cures
+    /// ([`launch_refused`]). Never read from a turn's state.
     LaunchRefused,
 }
 
@@ -816,6 +957,8 @@ impl FailureEnding {
         }
     }
 
+    /// The ending a failed turn's stored state and end reason name, if they
+    /// name one: `failed`, or `interrupted` by a crash or a provider failure.
     pub fn of(state: &str, end_reason: Option<&str>) -> Option<Self> {
         match (state, end_reason) {
             ("failed", Some("provider_failure")) => Some(Self::ProviderFailure),
@@ -827,6 +970,12 @@ impl FailureEnding {
     }
 }
 
+/// A top-level job's current turn failed, and nothing automatic owes it a
+/// successor: the operator owns it. `cause.source_id` and `cause.turn_id` are
+/// the failed turn; `cause.at` its end.
+///
+/// A recovery that claimed a successor and then gave up hands the failure back
+/// to the operator: the entry its successor resolved opens again.
 pub async fn agent_failed(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -837,6 +986,8 @@ pub async fn agent_failed(
     if written.changed {
         return Ok(written);
     }
+    // A debt (or a resolved entry) is handed to the operator: it opens, and
+    // owes nothing any longer.
     let reopened = conn
         .execute(
             "UPDATE operator_notifications SET cause_open = 1, resolved_at = NULL, owed_until = NULL
@@ -851,6 +1002,15 @@ pub async fn agent_failed(
     Ok(written)
 }
 
+// ---------------------------------------------------------------------------
+// Dead air (tenet 1548)
+// ---------------------------------------------------------------------------
+
+/// A recipe node marked idle without handoff has held its run-queue seat with
+/// no parent action for the operator threshold: the operator is told, once
+/// per silence. `cause.source_id` is `{job_id}:{anchor}` and `cause.at` the
+/// anchor. Always the operator's: the parent was already told on the ladder,
+/// so this never routes to a parent wake.
 pub async fn child_dead_air(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -870,6 +1030,8 @@ pub async fn child_dead_air(
     .await
 }
 
+/// Job `job_id`'s silence ended at `at` (it took a turn, handed off, or a
+/// parent acted): every open dead-air entry of it closes.
 pub async fn child_dead_air_ended(
     conn: &TrackedConnection,
     job_id: &str,
@@ -885,6 +1047,8 @@ pub async fn child_dead_air_ended(
     .await
 }
 
+/// The one silence `source_id` (`{job_id}:{anchor}`) no longer stands: its
+/// entry closes at `at`, and no other silence of the same job does.
 pub async fn child_dead_air_lapsed(
     conn: &TrackedConnection,
     source_id: &str,
@@ -900,9 +1064,15 @@ pub async fn child_dead_air_lapsed(
     .await
 }
 
+/// The automatic recovery that owes a failed turn its successor, named on the
+/// debt's row as `owed_by`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryOwner {
+    /// The Codex capacity retry, which claims the successor right after the
+    /// failure write and launches it after a delay.
     CapacityRetry,
+    /// The unowned-running sweep, which continues a warm job some time after
+    /// its turn ended.
     UnownedRunning,
 }
 
@@ -915,18 +1085,29 @@ impl RecoveryOwner {
     }
 }
 
+/// What an automatic recovery owes a failed turn: a successor within
+/// `within_secs` of the turn's end. Past that, with no successor, the failure
+/// is the operator's ([`owed_failures_lapsed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwedRecovery {
     pub by: RecoveryOwner,
     pub within_secs: i64,
 }
 
+/// Who answers a failure a turn writer records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureOwner {
+    /// Nothing automatic will start a successor: the failure is the operator's.
     Operator,
+    /// An automatic recovery owes the turn a successor. The failure is stored
+    /// as a debt, no entry, until a successor settles it ([`turn_created`]),
+    /// the recovery gives up ([`failure_given_up`], [`failure_reported`]), its
+    /// job ends, or its deadline passes.
     AutomaticRetry(OwedRecovery),
 }
 
+/// A top-level job's current turn failed and `owed` names the recovery that
+/// owes it a successor: the failure's row, as a debt that nothing shows.
 async fn failure_owed(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -948,6 +1129,8 @@ async fn failure_owed(
     .await
 }
 
+/// The written turn's own facts and its job's, read by primary key in the
+/// writer's transaction.
 struct WrittenTurn {
     state: String,
     end_reason: Option<String>,
@@ -985,6 +1168,11 @@ async fn written_turn(conn: &TrackedConnection, turn_id: &str) -> DbResult<Optio
     }))
 }
 
+/// The one call every writer of `turns.state` makes after its write, in its
+/// transaction. Two facts follow from the state it wrote: whether the turn's
+/// blocking questions are on a cancelled turn, and, when it wrote a failure on
+/// a top-level job's current turn, the failure entry, or the debt `owner`
+/// records in its place.
 pub async fn turn_state_written(
     conn: &TrackedConnection,
     turn_id: &str,
@@ -1018,6 +1206,9 @@ pub async fn turn_state_written(
     Ok(written.merge(failure))
 }
 
+/// An automatic recovery for failed turn `turn_id` gave up (its claimed
+/// successor never started, or it could not claim one): the failure is the
+/// operator's again, whether or not the turn is still its job's head.
 pub async fn failure_given_up(conn: &TrackedConnection, turn_id: &str) -> DbResult<StatusWritten> {
     let Some(turn) = written_turn(conn, turn_id).await? else {
         return Ok(StatusWritten::UNCHANGED);
@@ -1046,6 +1237,9 @@ pub async fn failure_given_up(conn: &TrackedConnection, turn_id: &str) -> DbResu
     .await
 }
 
+/// The unowned-running sweep reported failed turn `turn_id` instead of
+/// continuing it, for `cause` (its stable tag): the failure is the operator's,
+/// and its entry names why nothing continued it.
 pub async fn failure_reported(
     conn: &TrackedConnection,
     turn_id: &str,
@@ -1064,8 +1258,11 @@ pub async fn failure_reported(
     Ok(opened.merge(named))
 }
 
-// WHY: only for a refusal nothing automatic repairs (routing's `Refused`),
-// never a supply hold.
+/// Top-level job `job_id`'s launch was refused at `at` for `reason`, a
+/// configuration nothing automatic repairs (routing's `Refused`, not a supply
+/// hold): the operator owns it. One entry per job, keyed
+/// `launch_refused:{job_id}`; a later refusal reopens and re-words it, and the
+/// job's next turn resolves it ([`turn_created`]).
 pub async fn launch_refused(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1118,6 +1315,8 @@ pub async fn launch_refused(
     .await
 }
 
+/// Job `job_id` started a turn at `at`: any failure still open on it, or still
+/// owed a successor, is resolved by its successor.
 pub async fn turn_created(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1138,6 +1337,8 @@ pub async fn turn_created(
     ))
 }
 
+/// Job `job_id` ended: nothing automatic continues an ended job, so every
+/// failure still owed on it is the operator's.
 async fn owed_failures_handed_back(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1156,6 +1357,11 @@ async fn owed_failures_handed_back(
     ))
 }
 
+/// A wake owed to a child thread's parent for `kind`/`source_id` could not be
+/// delivered within [`super::parent_wakes::FALLBACK_AFTER_SECS`] of falling
+/// due: at `now` the cause becomes the operator's after all, as the entry it
+/// would have had. Its job's place labels it with the child's address, and a
+/// failure's line says its parent could not be told.
 pub async fn parent_wake_fell_back(
     conn: &TrackedConnection,
     kind: &str,
@@ -1165,6 +1371,7 @@ pub async fn parent_wake_fell_back(
     let Some(wake) = super::parent_wakes::fall_back(conn, kind, source_id, now).await? else {
         return Ok(StatusWritten::UNCHANGED);
     };
+    // The operator's own act on a child has no entry to stand in for.
     if super::parent_wakes::is_operator_act(kind) {
         return Ok(StatusWritten { changed: true });
     }
@@ -1220,13 +1427,27 @@ pub async fn parent_wake_fell_back(
     Ok(StatusWritten { changed: true }.merge(written))
 }
 
+/// What [`question_handed_over`] found the question's old reader knew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandedOver {
+    /// The old reader had been told: the operator's entry was open, or the
+    /// wake to the old parent had been delivered.
     pub told: bool,
 }
 
-// WHY: call after the thread's new parent is written, in the move's
-// transaction: the reporting line is read live.
+/// A thread move (cairn/8965) changed the reporting line of the job that asked
+/// the open question `prompt_id`: it now belongs to the reader that line
+/// names, read live inside the move's transaction after the thread's parent
+/// was written, exactly as if it had been asked now.
+///
+/// To the operator: a wake owed or delivered to the old parent is settled,
+/// and the operator's entry is written as [`question_asked`] would. To a
+/// parent: the operator's entry, if any, is closed and removed (it was never
+/// his to answer under this line), and the wake is owed to the new parent,
+/// due now, whatever it was before. The question itself, its asker's
+/// `asked_recipient_kind` stamp and any answered history are untouched.
+///
+/// `None` when the question is no longer open or has no job.
 pub async fn question_handed_over(
     conn: &TrackedConnection,
     prompt_id: &str,
@@ -1281,6 +1502,7 @@ pub async fn question_handed_over(
     match crate::lineage::reporting_line_conn(conn, &job_id).await? {
         crate::lineage::ReportingLine::Operator => {
             super::parent_wakes::handed_to_operator(conn, KIND_QUESTION, prompt_id, now).await?;
+            // An entry an earlier move closed is born again, not left closed.
             conn.execute(
                 "DELETE FROM operator_notifications
                   WHERE kind = ?1 AND source_id = ?2 AND cause_open = 0",
@@ -1343,8 +1565,12 @@ pub async fn question_handed_over(
     Ok(Some(HandedOver { told }))
 }
 
+/// A fallen-back failure's `cause`: the child's parent could not be told.
 pub const CAUSE_PARENT_UNREACHABLE: &str = "parent_unreachable";
 
+/// The recoveries owed by `now` that never produced a successor: each failure
+/// is the operator's. Run by the gate sweep pass, whose sleep bound
+/// [`next_owed_failure_after`] keeps it on time.
 pub async fn owed_failures_lapsed(conn: &TrackedConnection, now: i64) -> DbResult<StatusWritten> {
     announce_returned(
         conn,
@@ -1356,6 +1582,8 @@ pub async fn owed_failures_lapsed(conn: &TrackedConnection, now: i64) -> DbResul
     .await
 }
 
+/// The soonest deadline after `now` of a recovery still owed, from the
+/// deadline index.
 pub async fn next_owed_failure_after(conn: &TrackedConnection, now: i64) -> DbResult<Option<i64>> {
     let mut rows = conn
         .query(
@@ -1370,6 +1598,7 @@ pub async fn next_owed_failure_after(conn: &TrackedConnection, now: i64) -> DbRe
     }
 }
 
+/// Whether any recovery owed by `now` still stands, so a pass knows to write.
 pub async fn any_owed_failure_lapsed(conn: &TrackedConnection, now: i64) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -1381,12 +1610,21 @@ pub async fn any_owed_failure_lapsed(conn: &TrackedConnection, now: i64) -> DbRe
     Ok(rows.next().await?.is_some())
 }
 
+// ---------------------------------------------------------------------------
+// Artifacts awaiting review
+// ---------------------------------------------------------------------------
+
+/// How long an undeferred review waits before it reads stale.
 pub const REVIEW_STALE_AFTER_SECS: i64 = 7 * 86_400;
 
+/// The moment an undeferred review written at `pending_since` turns stale.
 pub fn review_stale_at(pending_since: i64) -> i64 {
     pending_since + REVIEW_STALE_AFTER_SECS + 1
 }
 
+/// An unconfirmed artifact version written on a top-level job with no PR: it
+/// is the job's review, replacing any earlier version's. `cause.source_id` is
+/// the version's artifact id; `cause.at` when it was written.
 pub async fn review_pending(
     conn: &TrackedConnection,
     cause: &Cause<'_>,
@@ -1409,6 +1647,10 @@ pub async fn review_pending(
     Ok(replaced.merge(written))
 }
 
+/// The one call every artifact-version inserter makes, after inserting
+/// `artifact_id`. The version replaces its chain's previous head, whose review
+/// ends; unconfirmed, on a top-level issue job with no PR, it is the job's
+/// review; and its job's PR is addressed by it, the job's newest artifact.
 pub async fn artifact_version_written(
     conn: &TrackedConnection,
     artifact_id: &str,
@@ -1470,6 +1712,8 @@ pub async fn artifact_version_written(
     Ok(written)
 }
 
+/// The review on artifact `artifact_id` ended at `at`: confirmed, or replaced
+/// by a newer version.
 pub async fn review_closed(
     conn: &TrackedConnection,
     artifact_id: &str,
@@ -1480,6 +1724,9 @@ pub async fn review_closed(
     })
 }
 
+/// Every review on job `job_id` ended at `at`: a newer version replaced it,
+/// the job opened a PR (whose own lifecycle is its approval), or its
+/// artifacts were removed.
 pub async fn reviews_closed_for_job(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1507,6 +1754,8 @@ pub async fn reviews_closed_for_job(
     }
 }
 
+/// The approver deferred the review on `artifact_id` until condition
+/// `condition_id` fires: it shows what it waits on, and never reads stale.
 pub async fn review_deferred(
     conn: &TrackedConnection,
     artifact_id: &str,
@@ -1521,6 +1770,10 @@ pub async fn review_deferred(
     .await
 }
 
+/// The deferral `condition_id` on `artifact_id` fired. `resurfaces` when its
+/// cause came true or could not: the entry becomes a new occurrence, keyed by
+/// the condition, which an earlier dismissal does not hide. Either way the
+/// review waits undeferred again, stale from `stale_at`.
 pub async fn review_deferral_fired(
     conn: &TrackedConnection,
     artifact_id: &str,
@@ -1538,6 +1791,7 @@ pub async fn review_deferral_fired(
     .await
 }
 
+/// Update the review whose artifact is `?1` in `params`.
 async fn review_update(
     conn: &TrackedConnection,
     set: &str,
@@ -1568,6 +1822,12 @@ async fn review_update(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Issues
+// ---------------------------------------------------------------------------
+
+/// Issue `issue_id` merged or closed at `at`, or (`None`) was reopened. Every
+/// entry under it is resolved by the issue, or open again.
 pub async fn issue_resolution(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -1599,6 +1859,13 @@ pub async fn issue_resolution(
 mod tests {
     use super::*;
 
+    /// A child thread's own session and its tasks at any depth report to
+    /// their parent (tenet 1510); the parent's own session, and an issue's
+    /// job under the child, report to the operator. The two task generations
+    /// are left unstamped (`thread_id` NULL, as rows from before stamping
+    /// are), so the walk, not the stamp, finds the child at depth two. A
+    /// question from depth two is no operator notification but one wake owed
+    /// to the parent.
     #[cfg(feature = "test-utils")]
     #[tokio::test]
     async fn one_reporting_line_decides_parent_or_operator_at_any_depth() {
@@ -1676,6 +1943,8 @@ mod tests {
         );
     }
 
+    /// A lineage that never ends is an error, not the operator: the walk
+    /// fails closed.
     #[cfg(feature = "test-utils")]
     #[tokio::test]
     async fn a_lineage_cycle_is_an_error_not_the_operator() {

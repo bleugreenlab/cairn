@@ -1,3 +1,13 @@
+//! What one statement costs at Cairn's own schema size once its tables are
+//! checkpointed. Each cursor a statement opens resolves its physical root page
+//! to an MVCC table id, and that lookup's cost grows with the number of tables
+//! and indexes unless the engine indexes it (docs/database.md, "The Turso pin
+//! carries one patch"). A freshly migrated store still holds negative,
+//! uncheckpointed roots, which skip the lookup altogether, so the bench
+//! checkpoints and reopens the store before timing anything.
+//!
+//! Run: `cargo test -p cairn-db --release --lib cursor_open_cost -- --ignored --nocapture`
+
 use super::{migrated_test_db, LocalDb, RowExt};
 use std::time::Instant;
 
@@ -16,6 +26,8 @@ async fn schema_shape(db: &LocalDb) -> (i64, i64, i64) {
     .unwrap()
 }
 
+/// Microseconds per execution of `sql` with `param` bound, on one connection
+/// and one prepared statement, after a warm-up.
 async fn micros_per_statement(db: &LocalDb, sql: &str, param: &str) -> f64 {
     let conn = db.connect().await.unwrap();
     let mut statement = conn.prepare(sql).await.unwrap();

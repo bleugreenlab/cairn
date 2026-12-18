@@ -1,3 +1,16 @@
+//! The live line of a running MCP-tool item: how long it has run, and the
+//! latest progress its server reported (`notifications/progress`).
+//!
+//! It travels the run's existing live-tail channel, a `run-output` event on
+//! the item's own stream, marked `stream: "progress"`. A progress event is a
+//! snapshot that replaces the last one rather than a chunk that appends, and it
+//! is re-sent on a heartbeat, so a transcript opened mid-call is current within
+//! one beat. The item's batch control keeps the same latest line for the
+//! batch's page (`cairn:~/batches/<id>`).
+//!
+//! Progress is display only: nothing here reaches the item's outcome, its
+//! bound, or its error flag.
+
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,16 +22,22 @@ use cairn_core_base::services::EventEmitter;
 
 use super::types::{RunCompletePayload, RunOutputPayload};
 
+/// The `stream` a progress snapshot travels on, beside `stdout` and `stderr`.
 const PROGRESS_STREAM: &str = "progress";
 
+/// How often the live line is re-sent while nothing new arrives.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// One running MCP-tool item's live line, published from its start until it
+/// is dropped, when its stream is marked complete.
 pub(super) struct McpProgressRelay(Arc<Relay>);
 
 struct Relay {
     emitter: Arc<dyn EventEmitter>,
+    /// `None` without a run context: there is no transcript to show it on.
     run_id: Option<String>,
     stream_id: String,
+    /// The batch request and this item's index in it, for the batch's page.
     batch: Option<(String, usize)>,
     started_ms: i64,
     latest: Mutex<Option<String>>,
@@ -60,6 +79,7 @@ impl Relay {
 }
 
 impl McpProgressRelay {
+    /// The relay for the item streaming as `stream_id`, starting now.
     pub(super) fn new(
         orch: &Orchestrator,
         run_context: Option<&RunContext>,
@@ -78,11 +98,15 @@ impl McpProgressRelay {
         }))
     }
 
+    /// The sink a gateway call hands each progress report to.
     pub(super) fn sink(&self) -> McpProgressSink {
         let relay = self.0.clone();
         Arc::new(move |progress| relay.report(progress))
     }
 
+    /// Run `call`, publishing the live line at once and on every heartbeat
+    /// until it ends. The line carries when the item started, so a server that
+    /// reports nothing still shows how long it has run.
     pub(super) async fn alongside<F: Future>(&self, call: F) -> F::Output {
         tokio::pin!(call);
         let mut heartbeat = tokio::time::interval(HEARTBEAT);

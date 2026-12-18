@@ -1,6 +1,12 @@
 use super::*;
 use serde_json::json;
 
+/// Regression for CAIRN-1538: real sessions record MCP-prefixed tool names
+/// (`mcp__cairn__read`, `mcp__cairn__write`, `mcp__cairn__run`), not the bare
+/// verbs the classifier matched on. Without prefix normalization every result
+/// falls to zstd and the gitcoord counts stay zero. Both backends emit the
+/// `__`-joined form; the dotted `mcp__cairn.read` variant is exercised too so
+/// the normalizer's delimiter tolerance is covered.
 #[tokio::test]
 async fn mcp_prefixed_names_classify_to_gitcoord() {
     let fx = build_fixture();
@@ -11,6 +17,8 @@ async fn mcp_prefixed_names_classify_to_gitcoord() {
     let stored_b = rendered(&[("file:dir/b.txt", b_txt)]);
     let w1_short = short(&fx.repo, &fx.w1);
 
+    // Claude-form read, then the dotted Codex-style variant, both at the
+    // anchor (current == base), then a prefixed write that committed W1.
     insert_event(
         &db,
         "a1",
@@ -98,6 +106,7 @@ async fn mcp_prefixed_names_classify_to_gitcoord() {
     );
     assert_eq!(summary.mismatch_fallback, 0);
 
+    // Reconstruct: the short result is verbatim, the assistant payload regen'd.
     let events = load_events(&db).await;
     let reconstructed = reconstruct_events(&db, events).await;
     let by_id: HashMap<&str, &Event> = reconstructed.iter().map(|e| (e.id.as_str(), e)).collect();
@@ -113,6 +122,10 @@ async fn mcp_prefixed_names_classify_to_gitcoord() {
     );
 }
 
+/// A single-tool-use write carries its input twice (`toolUses[0].input` and
+/// the backwards-compat top-level `toolInput`). The archived `data_blob` must
+/// retain neither heavy payload copy, while reconstruction still regenerates
+/// the committed diff from the coordinate.
 #[tokio::test]
 async fn duplicate_tool_input_archives_without_either_payload() {
     let fx = build_fixture();
@@ -144,6 +157,7 @@ async fn duplicate_tool_input_archives_without_either_payload() {
     let summary = archive(&db, Some(fx.range())).await.unwrap();
     assert_eq!(summary.gitcoord_write, 1);
 
+    // The stored remainder (zstd in data_blob) carries neither payload copy.
     let (blob, codec) = db
         .read(|conn| {
             Box::pin(async move {
@@ -174,6 +188,7 @@ async fn duplicate_tool_input_archives_without_either_payload() {
         "duplicate toolInput payload stripped"
     );
 
+    // Reconstruction regenerates the committed diff into the toolUses changes.
     let events = load_events(&db).await;
     let reconstructed = reconstruct_events(&db, events).await;
     let recon = reconstructed.iter().find(|e| e.id == "a-w1").unwrap();
@@ -188,6 +203,8 @@ async fn duplicate_tool_input_archives_without_either_payload() {
     assert_eq!(combined, expected.trim_start_matches('\n'));
 }
 
+/// An execution whose range is empty (tip == anchor == default branch)
+/// archives reads with a NULL pack and still reconstructs from the repo ODB.
 #[tokio::test]
 async fn empty_range_archives_with_null_pack() {
     let dir = tempfile::tempdir().unwrap();
@@ -226,6 +243,7 @@ async fn empty_range_archives_with_null_pack() {
         .unwrap();
     assert_eq!(summary.gitcoord_read, 1);
 
+    // The execution_history row exists with no pack, inline or stored.
     let pack_is_null = db
         .read(|conn| {
             Box::pin(async move {
@@ -249,6 +267,9 @@ async fn empty_range_archives_with_null_pack() {
     assert_eq!(tool_result_of(read), stored);
 }
 
+/// No range (the sweep, or a branch that no longer resolves) → the whole
+/// execution is zstd-only, no pack, no execution_history; every event still
+/// round-trips.
 #[tokio::test]
 async fn no_range_is_zstd_only_and_writes_no_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -311,6 +332,9 @@ async fn no_range_is_zstd_only_and_writes_no_history() {
     assert_eq!(tool_result_of(read), stored);
 }
 
+/// Full-text search still finds an archived session's text: the writer
+/// rewrites a `user` event to a zstd stub (its needle living in `data_blob`),
+/// and the index rebuild reconstructs it before indexing.
 #[tokio::test]
 async fn archived_session_text_is_still_searchable() {
     let dir = tempfile::tempdir().unwrap();
@@ -336,6 +360,7 @@ async fn archived_session_text_is_still_searchable() {
         .await
         .unwrap();
 
+    // The user event is now a zstd stub; its text survives only in data_blob.
     let stub_data = db
         .read(|conn| {
             Box::pin(async move {

@@ -1,3 +1,56 @@
+//! Packed history leaves the database (C2, cairn/7801): the retention
+//! evictor's [`crate::storage::retention::Eviction::PackedHistory`] rule.
+//!
+//! A resolved execution's history is packed into the content store by the
+//! pack pass ([`super::catalog::publish`]) and read through the history seam
+//! ([`crate::storage::events::history`]). This rule is what then moves it out:
+//! it archives, never deletes. A scope's hot rows go only when every one of
+//! them is proven present in its pack, and a scope it cannot prove stays hot.
+//!
+//! # One scope, three steps
+//!
+//! 1. **Prove**, holding no write. The catalog row is past the window and not
+//!    held ([`super::catalog::TierEntry::eviction_hold`]); every issue of the
+//!    execution is still resolved at the time it was packed (a reopened or
+//!    re-resolved issue is the pack pass's to repack); no run is live; and no
+//!    wait, permission, question or batch publication of its jobs is open,
+//!    because those readers correlate against hot transcript rows. The pack is
+//!    fetched, must hash to its key, open, and verify every frame. Then, per
+//!    run, the hot event rowids must equal the pack's.
+//! 2. **Mark**, one short write: each run's packed row count and newest event
+//!    time go onto its mapping, and `evicted_at` is set by a statement that
+//!    re-states every condition of step 1 that another writer could change,
+//!    including that the catalog still names the verified pack. From here on
+//!    every read of the scope answers from the pack.
+//! 3. **Drain**, after [`DRAIN_GRACE_SECS`] (so a read that resolved its
+//!    source as hot just before the mark finishes against rows still there):
+//!    pages of at most [`PAGE_EVENTS`] events, each with its `event_vibes` and
+//!    `event_read_tokens`. Every row a page
+//!    deletes must be in the pack, or the scope stops draining and says why.
+//!    Each page's write also removes the search-outbox `delete` rows the
+//!    events' delete trigger queued in it: an archived event keeps its search
+//!    document. When nothing is left, `hot_drained_at` is stamped.
+//!
+//! Kept, deliberately: `turn_embeddings` (semantic search scans them hot),
+//! `session_skyline_cache` with its chunks, and `session_skyline_watermarks` (an archived event
+//! still exists, so no counter moves), `tool_invocation_runs` (the
+//! reconciliation watermark), the rollups, and `tool_invocations`: the
+//! time-composition view intersects their spans with `run_activity_minutes`
+//! over windows of any length, and no rollup keeps tool seconds per run and
+//! minute. The table is about 2% of the database; it can drain once such a
+//! fact is kept.
+//!
+//! Only execution scopes are archived. Thread ranges are packed but stay hot
+//! until the thread readers (unread watermarks, cold-resume clocks) read
+//! through to packs.
+//!
+//! # Cost
+//!
+//! The walk reads `idx_history_tier_undrained`, which holds only scopes that
+//! may still have hot rows, so a pass reads what is left to do, never the
+//! catalog. Every hot statement is a seek on run or primary key. A page's write
+//! deletes a few hundred rows by rowid.
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,11 +62,23 @@ use super::{HistoryPack, PackError, Section};
 use crate::storage::content_store::content_hash;
 use crate::storage::{ContentStoreError, DbError, DbResult, LocalDb, RowExt};
 
+/// Events one drain page deletes at most, with their child rows.
 pub const PAGE_EVENTS: usize = 200;
+/// Event payload (`data` plus `data_blob`) one drain page deletes at most,
+/// past its first event. A fold's work follows the payload the deletes freed,
+/// and payloads run from bytes to megabytes, so pages bounded by rows alone
+/// differ a hundredfold in what folding them costs and the evictor's learned
+/// cost per page cannot predict the next window; on a production clone one
+/// such window folded for 57 s.
 pub const PAGE_BYTES: i64 = 1024 * 1024;
+/// How long a marked scope's hot rows outlive the mark.
 pub const DRAIN_GRACE_SECS: i64 = 120;
+/// Notes one pass keeps for its report.
 const NOTES_KEPT: usize = 20;
 
+/// The catalog rows that may still hold hot rows, in archive order: every
+/// evicted scope not yet drained, whatever its age, and every packed scope
+/// past the cutoff, oldest first.
 pub(crate) const UNDRAINED_WALK: &str = "SELECT scope_id, content_hash, resolved_at, evicted_at,
             reconstruction_unverified
      FROM history_tier
@@ -22,6 +87,9 @@ pub(crate) const UNDRAINED_WALK: &str = "SELECT scope_id, content_hash, resolved
        AND (resolved_at < ?1 OR evicted_at IS NOT NULL)
      ORDER BY kind, resolved_at, scope_id LIMIT 1";
 
+/// Why an execution's issues do not allow it to leave the database: one with
+/// no issue, or an issue reopened or resolved again since `?2` (the catalog
+/// row's `resolved_at`).
 pub(crate) const UNRESOLVED_SQL: &str = concat!(
     "SELECT CASE
          WHEN NOT EXISTS (SELECT 1 FROM jobs j WHERE j.execution_id = ?1 AND j.issue_id IS NOT NULL)
@@ -36,6 +104,9 @@ pub(crate) const UNRESOLVED_SQL: &str = concat!(
        END"
 );
 
+/// Whether any job of the execution still has a run, wait, permission,
+/// question or batch publication open. Each probe is driven from `jobs` by
+/// execution, through the child table's job or run index.
 pub(crate) const OPEN_WORK_SQL: &str = concat!(
     "SELECT 1 FROM jobs j
      WHERE j.execution_id = ?1 AND (
@@ -53,6 +124,9 @@ pub(crate) const OPEN_WORK_SQL: &str = concat!(
      LIMIT 1"
 );
 
+/// Set `evicted_at`, re-stating what another writer could have changed since
+/// the proof: the catalog still names the verified pack, recorded as clean;
+/// every issue is still resolved as packed; nothing of the execution is open.
 pub(crate) const MARK_SQL: &str = concat!(
     "UPDATE history_tier SET evicted_at = ?3
      WHERE scope_id = ?1 AND content_hash = ?2 AND kind = 'execution'
@@ -79,26 +153,36 @@ pub(crate) const MARK_SQL: &str = concat!(
                       WHERE r.job_id = j.id AND q.response IS NULL)))"
 );
 
+/// One run's hot event rowids, on `idx_events_run_id`.
 pub(crate) const RUN_ROWIDS: &str = "SELECT rowid FROM events WHERE run_id = ?1";
-// WHY: Turso reads the whole record to return any column, so the size costs
-// nothing.
+/// The next page of a run's hot events, with each one's payload size. Turso
+/// reads the whole record to return any column, so the size costs nothing.
 pub(crate) const RUN_PAGE: &str = "SELECT rowid, id, length(data) + COALESCE(length(data_blob), 0)
      FROM events WHERE run_id = ?1 ORDER BY rowid LIMIT ?2";
-// WHY: read in the page's write before its deletes, so the rows the delete
-// trigger queues are exactly those past it.
+/// The search outbox's newest row, read in the page's write before its
+/// deletes, so the rows the delete trigger adds are exactly those past it.
 const OUTBOX_MARK: &str = "SELECT COALESCE(MAX(rowid), 0) FROM search_outbox";
 
+/// What a pass archived, and what it could not, for its report.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArchiveTally {
+    /// Scopes whose `evicted_at` this pass set.
     pub marked: usize,
+    /// Scopes whose last hot row this pass removed.
     pub drained: usize,
+    /// Rows removed per table.
     pub events: u64,
     pub event_vibes: u64,
     pub event_read_tokens: u64,
+    /// Event payload bytes removed.
     pub bytes: u64,
+    /// Scopes passed over, each with why, the first [`NOTES_KEPT`].
     pub passed: Vec<String>,
+    /// Scopes passed over in all.
     pub passed_count: usize,
+    /// Why the walk stopped early, if it did.
     pub halted: Option<String>,
+    /// The slowest prove step, which holds no write.
     pub prove_max: Duration,
 }
 
@@ -110,6 +194,7 @@ impl ArchiveTally {
         }
     }
 
+    /// The tally as report lines.
     pub fn notes(&self) -> Vec<String> {
         let mut notes = vec![format!(
             "marked {} drained {} scopes; rows events {} event_vibes {} event_read_tokens {}; bytes {}; slowest proof {} ms",
@@ -132,6 +217,7 @@ impl ArchiveTally {
     }
 }
 
+/// Where the rule's walk stands within one pass.
 #[derive(Debug, Default)]
 pub struct PackedWalk {
     after: Option<(i64, String)>,
@@ -139,6 +225,7 @@ pub struct PackedWalk {
     pub tally: ArchiveTally,
 }
 
+/// One scope being drained.
 #[derive(Debug)]
 struct Draining {
     scope_id: String,
@@ -146,17 +233,25 @@ struct Draining {
     runs: VecDeque<String>,
 }
 
+/// What a verified pack holds, keyed for the drain's membership checks.
 #[derive(Debug, Default)]
 struct PackProof {
+    /// Run -> its event rowids.
     events: HashMap<String, HashSet<i64>>,
+    /// Run -> its newest event's `created_at`.
     last_event_at: HashMap<String, i64>,
+    /// Event ids with a packed `event_vibes` row.
     vibes: HashSet<String>,
+    /// Event ids with a packed `event_read_tokens` row.
     read_tokens: HashSet<String>,
+    /// The runs, in manifest order.
     runs: Vec<String>,
 }
 
+/// One page's outcome, for the evictor's report.
 pub struct PackedPage {
     pub rows: usize,
+    /// Event payload bytes the page removed.
     pub bytes: u64,
     pub select: Duration,
     pub write: Duration,
@@ -177,6 +272,8 @@ enum Proven {
     Halt(String),
 }
 
+/// One step of the rule: a drain page of the scope in hand, or the proof and
+/// mark of the next one. `cutoff` is `now` less the history window.
 pub async fn page(
     db: &LocalDb,
     now: i64,
@@ -236,6 +333,7 @@ pub async fn page(
             return Ok(idle(started, false));
         }
         walk.tally.marked += 1;
+        // The scope drains on a later page once its grace has run.
         return Ok(PackedPage {
             rows: 0,
             bytes: 0,
@@ -268,6 +366,7 @@ fn idle(started: Instant, done: bool) -> PackedPage {
     }
 }
 
+/// Why a scope not yet evicted must stay, read without opening its pack.
 async fn hold(db: &LocalDb, candidate: &Candidate) -> DbResult<Option<String>> {
     match candidate.unverified {
         None => {
@@ -301,6 +400,8 @@ async fn hold(db: &LocalDb, candidate: &Candidate) -> DbResult<Option<String>> {
     Ok(open.map(|_| "a run, wait, permission, question or publication is still open".into()))
 }
 
+/// Fetch, verify and index the pack, then check every run's hot rowids
+/// against it: equal before the mark, contained after it.
 async fn prove(db: &LocalDb, candidate: &Candidate) -> DbResult<Proven> {
     let Some(store) = db.content_store().cloned() else {
         return Ok(Proven::Halt("this database has no archive store".into()));
@@ -349,6 +450,8 @@ async fn prove(db: &LocalDb, candidate: &Candidate) -> DbResult<Proven> {
     Ok(Proven::Proof(proof))
 }
 
+/// The stored bytes hash to their key, open, verify against their manifest,
+/// and are indexed by run for the membership checks.
 fn index_pack(bytes: Vec<u8>, expected: &str) -> Result<PackProof, String> {
     let _region = cairn_platform::runtime_regions::enter("archival/pack");
     let stored = content_hash(&bytes);
@@ -407,6 +510,8 @@ fn proof_of(pack: &HistoryPack) -> Result<PackProof, PackError> {
     Ok(proof)
 }
 
+/// Record each run's packed metadata and set `evicted_at`, in one write.
+/// Returns whether the scope was marked.
 async fn mark(db: &LocalDb, candidate: &Candidate, proof: &PackProof, now: i64) -> DbResult<bool> {
     let runs: Vec<(String, i64, Option<i64>)> = proof
         .runs
@@ -421,8 +526,8 @@ async fn mark(db: &LocalDb, candidate: &Candidate, proof: &PackProof, now: i64) 
         .collect();
     let scope_id = candidate.scope_id.clone();
     let hash = candidate.content_hash.clone();
-    // WHY: raised before the transaction can commit, so no reader takes the
-    // hot-only shortcut once the scope reads from its pack.
+    // Raised before the transaction can commit, so no reader takes the
+    // hot-only shortcut once a scope reads from its pack.
     db.mark_history_evicted();
     db.write(move |conn| {
         let runs = runs.clone();
@@ -453,6 +558,7 @@ async fn mark(db: &LocalDb, candidate: &Candidate, proof: &PackProof, now: i64) 
                 )
                 .await?;
             if marked == 0 {
+                // Roll the metadata back with the mark it belongs to.
                 return Err(DbError::internal(NOT_MARKED));
             }
             Ok(())
@@ -468,6 +574,7 @@ async fn mark(db: &LocalDb, candidate: &Candidate, proof: &PackProof, now: i64) 
 
 const NOT_MARKED: &str = "packed history: the scope changed after its proof";
 
+/// One page of the scope in hand: its next events with their child rows.
 async fn drain_page(
     db: &LocalDb,
     now: i64,
@@ -547,6 +654,8 @@ async fn drain_page(
     Ok(idle(started, false))
 }
 
+/// Stop draining the scope in hand: it stays evicted, reads stay on its pack,
+/// and the rows the pack does not hold stay where they are.
 fn stop(walk: &mut PackedWalk, reason: String, started: Instant) -> PackedPage {
     if let Some(draining) = walk.draining.take() {
         walk.tally.pass(&draining.scope_id, reason);
@@ -554,6 +663,7 @@ fn stop(walk: &mut PackedWalk, reason: String, started: Instant) -> PackedPage {
     idle(started, false)
 }
 
+/// `(rowid, event_id)` of a child table's rows for `ids`, by primary key.
 async fn children(db: &LocalDb, table: &str, ids: &[String]) -> DbResult<Vec<(i64, String)>> {
     let placeholders = (1..=ids.len())
         .map(|at| format!("?{at}"))
@@ -591,6 +701,8 @@ async fn delete_rowids(
         .await?)
 }
 
+/// Delete one page's child rows and events, and the search-outbox deletes the
+/// events' trigger queued, in one write. Returns the rows removed.
 async fn delete_events(
     db: &LocalDb,
     events: &[(i64, String)],

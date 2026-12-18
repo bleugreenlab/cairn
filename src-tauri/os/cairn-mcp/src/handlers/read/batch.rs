@@ -1,3 +1,11 @@
+//! Batch read assembler and the `read_batch` dispatch entry.
+//!
+//! The CLI resolves the `paths` array and forwards it as one `read_batch`
+//! callback. Here we classify each target, run its producer to a
+//! [`ReadSegment`], window/truncate each under one shared budget via the view
+//! layer, append shared
+//! affordances once after truncation, and return a [`ReadBatchEnvelope`].
+
 use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
 use cairn_common::read::{NaturalUnit, ReadBatchEnvelope, ReadSegment, SegmentKind, SegmentMeta};
 use cairn_core::internal::callback::read_policy::{
@@ -15,14 +23,29 @@ use super::{error_segment, view, FenceAsk, Produced};
 struct ReadBatchPayload {
     #[serde(default)]
     paths: Vec<String>,
+    /// Opt in to final per-segment bodies alongside the composed batch text.
     #[serde(default)]
     include_bodies: bool,
 }
 
+/// Handle a `read_batch` callback: classify, produce, and assemble under
+/// [`read_budget_for`].
 pub async fn handle_read_batch(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
     read_batch(orch, request, read_budget_for(orch, request)).await
 }
 
+/// The budget a `read_batch` callback composes under. The read budget is the
+/// calling run's client delivery limit
+/// ([`cairn_core::internal::backends::tool_result_delivery_bytes_for_run`]); [`compose_read`]
+/// frames it for the reminders it claims beside the composed segments, so the
+/// final text, reminders included, stays under it. Only a call a model-facing
+/// edge stamped (the MCP tools, the HTTP-loop backend) reads under it. Every
+/// other caller hands the body to code that parses it: the standalone `cairn`
+/// CLI, an `@cairn/sdk` script or a service's `ctx.cairn`, the database
+/// browser. Those read every target whole, without an implicit byte ceiling.
+/// An agent that runs one of
+/// them inside a `run` batch still sees only what the batch result's own output
+/// cap lets through.
 pub fn read_budget_for(orch: &Orchestrator, request: &McpCallbackRequest) -> view::ReadBudget {
     if request.is_model_facing() {
         view::ReadBudget::Context {
@@ -36,6 +59,9 @@ pub fn read_budget_for(orch: &Orchestrator, request: &McpCallbackRequest) -> vie
     }
 }
 
+/// A `read_batch` composed under `budget`, which the caller chooses for who the
+/// read is for. It is never read from the payload: a read's audience is a fact
+/// about the caller, not a request a caller may make.
 pub async fn read_batch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -64,28 +90,42 @@ pub async fn read_batch(
     }
 }
 
+/// How one read composition is carried out.
 #[derive(Debug, Clone, Copy)]
 pub struct ReadOptions {
     pub(crate) budget: view::ReadBudget,
+    /// Keep each segment's final post-budget body in the envelope.
     pub(crate) include_bodies: bool,
     pub(crate) fence_ask: FenceAsk,
 }
 
+/// What a read composition produced.
 #[allow(clippy::large_enum_variant)]
 pub enum Composed {
     Envelope(ReadBatchEnvelope),
+    /// A fence crossing suspended the read pending permission.
     Suspended(String),
-    Declined { target: String, reason: String },
+    /// Under [`FenceAsk::Decline`], `target` would have needed a permission
+    /// prompt. Nothing was recorded for any target.
+    Declined {
+        target: String,
+        reason: String,
+    },
 }
 
+/// Compose `paths` into one envelope: produce every segment, apply the
+/// affordance collapse, promote images, and assemble under `options.budget`.
+/// `read` serializes the envelope; a `run` item served as a read renders it
+/// item by item, so both are the same read.
 pub async fn compose_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     paths: &[String],
     options: ReadOptions,
 ) -> Composed {
-    // WHY: a fence suspension or decline aborts before affordance bookkeeping,
-    // so a permission re-dispatch still gets the full reference blocks.
+    // Produce every segment first. A fence suspension aborts the whole batch
+    // before affordance bookkeeping, so a permission re-dispatch still gets
+    // the full reference blocks. A decline aborts it the same way.
     let mut segments: Vec<ReadSegment> = Vec::with_capacity(paths.len());
     let mut aborted: Option<Composed> = None;
     produce_targets(
@@ -125,19 +165,30 @@ pub async fn compose_read(
         cairn_core::search::opened::mark_opened_results(orch, request, run_id, &segments).await;
     }
 
+    // Every block reads in its short form, rendered from its spec for this
+    // reader, unless the reader asked for it whole.
     let caller = read_caller(orch, request, &segments).await;
     shorten_affordances(&mut segments, &caller);
 
+    // Only model-facing reads collapse affordances. Code under the same run
+    // gets its blocks without affecting the model's later read.
     let model_run = request
         .run_id
         .as_deref()
         .filter(|_| request.is_model_facing());
 
+    // Session-scoped affordance collapse (CAIRN-2592): a block renders once
+    // per run. A later read whose displayed block was already shown collapses
+    // to a one-line pointer at its `full_ref`. Keyed by the displayed block's
+    // hash, so schema-distinct artifact blocks, or one short form whose
+    // refused actions differ, never collapse into one another. A block the
+    // reader asked for whole is never collapsed.
     let mut first_shown: Vec<u64> = Vec::new();
     if let Some(run_id) = model_run {
-        // WHY: deciding per distinct hash, not per segment, keeps `assemble`'s
-        // batch-local `(kind, block)` dedup from emitting a full block and a
-        // pointer for one kind.
+        // Distinct affordance blocks still present. Deciding per distinct hash
+        // (not per segment) keeps a kind uniformly full-or-pointer within one
+        // batch, so `assemble`'s batch-local `(kind, block)` dedup never emits a
+        // full block and a pointer for the same kind in the same call.
         let mut hashes: Vec<u64> = Vec::new();
         for segment in &segments {
             if let Some(affordance) = segment
@@ -175,6 +226,10 @@ pub async fn compose_read(
         }
     }
 
+    // Promote every image a producer emitted into the owning project's content
+    // store and record its durable URI on the block, so the composed text carries
+    // a reference the transcript keeps and the frontend can resolve. Runs after
+    // affordance collapse, which leaves every segment's body and images intact.
     cairn_core_base::durable_content::images::promote_read_images(&orch.db, request, &mut segments)
         .await;
 
@@ -183,6 +238,10 @@ pub async fn compose_read(
         .as_deref()
         .map(|run_id| cairn_core::token_meters::meter_for_process(&orch.process_state, run_id))
         .unwrap_or(&cairn_core::token_meters::CLAUDE_TOKEN_METER);
+    // The final text is ordered mandatory structure, then reminders, then
+    // water-filled content: with every segment produced, the call's reminders
+    // are claimed beside what these segments cannot carry less than, and the
+    // segments compose under what both leave.
     let context = match options.budget {
         view::ReadBudget::Context { byte_ceiling } => Some((byte_ceiling, 0)),
         view::ReadBudget::FramedContext {
@@ -206,6 +265,8 @@ pub async fn compose_read(
             }
         }
     };
+    // Content outranks affordances: a block that went out as its pointer was
+    // not shown, so it leaves the session's seen-set for a roomier read.
     let shed = shed_affordances_before_content(&mut segments, budget, meter);
     if let Some(run_id) = model_run {
         let unshown: Vec<u64> = shed
@@ -223,6 +284,11 @@ pub async fn compose_read(
             view::assemble(segments, budget, meter)
         }
     };
+    // A page the budget cut whose records cannot be counted apart is shown
+    // empty, naming the same start under a smaller `limit`. Read that smaller
+    // page here instead of handing the round trip to the agent: each pass
+    // strictly lowers the page's `limit`, so the loop ends on a page that
+    // fits, and the bound only guards a producer that ignores `limit`.
     let mut envelope = compose(segments.clone());
     for _ in 0..UNCOUNTED_REREAD_PASSES {
         let rereads: Vec<(usize, String)> = envelope
@@ -241,6 +307,8 @@ pub async fn compose_read(
             else {
                 return Composed::Envelope(envelope);
             };
+            // The page's affordance was already collapsed or kept for this
+            // session; the smaller page of the same resource carries the same.
             smaller.affordance = segments[index].affordance.clone();
             segments[index] = smaller;
         }
@@ -249,11 +317,18 @@ pub async fn compose_read(
     Composed::Envelope(envelope)
 }
 
+/// Whether [`produce_targets`] goes on to the next target.
 pub(super) enum Next {
     Continue,
     Stop,
 }
 
+/// Produce `paths` in input order, handing each target's [`Produced`] with
+/// its index to `sink` as soon as it exists, so a caller can drop what it
+/// will not keep before the next target is produced. When `sink` answers
+/// [`Next::Stop`], no later target is produced: nothing after a pending
+/// permission, or past a caller's own limit, runs. Status projections are
+/// read together up front, as one store query, before any target.
 pub(super) async fn produce_targets(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -304,6 +379,8 @@ pub(super) async fn produce_targets(
     }
     .into_iter();
     for (index, (path, projection)) in paths.iter().zip(projections).enumerate() {
+        // Each target's production time goes on the callback's answered log
+        // line, in input order, named by family.
         let started = std::time::Instant::now();
         let produced = match projection {
             Ok(Some(_)) => Produced::Segment(status_segment(
@@ -326,8 +403,15 @@ pub(super) async fn produce_targets(
     }
 }
 
+/// The most times one read re-reads an uncounted page at a smaller `limit`.
 const UNCOUNTED_REREAD_PASSES: usize = 8;
 
+/// When `segments` would not deliver every target's content whole beside their
+/// affordance blocks within `budget`, put each block's one-line pointer at its
+/// `full_ref` in its place, so content is cut only if the batch still does
+/// not fit. The pointer reads back as the exact full block, so nothing is
+/// withheld. A block the reader asked for whole, or one with no fuller form
+/// (a web page's), stays. Returns the hashes of the blocks replaced.
 fn shed_affordances_before_content(
     segments: &mut [ReadSegment],
     budget: view::ReadBudget,
@@ -354,6 +438,7 @@ fn shed_affordances_before_content(
     shed
 }
 
+/// Classify one resolved target and run its producer.
 async fn produce_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -426,7 +511,10 @@ async fn produce_translated_segment(
     if is_web_target(target) {
         return Produced::Segment(produce_web_segment(orch, request, target).await);
     }
+    // A read mutates nothing and shows what it returned, so a request with
+    // one meaning is read in that form and the header names each change.
     let requested_target = target;
+    // Modifier applicability belongs to the resolved resource's contract.
     let resolved = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
     {
         match cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
@@ -440,7 +528,7 @@ async fn produce_translated_segment(
     } else {
         target.to_string()
     };
-    // WHY: mapped before normalization so the file read's own aliases apply.
+    // Mapped before normalization so the file read's own aliases apply to it.
     let bare = bare_path_file_target(&resolved);
     let resolved = match &bare {
         Some((file_target, _)) => file_target.clone(),
@@ -489,8 +577,10 @@ async fn produce_translated_segment(
             .first()
             .is_some_and(|adjustment| adjustment.reason == BARE_PATH)
         {
-            // WHY: looked up with only the revision, because a projection can
-            // succeed over a missing path and a typo must not read as empty.
+            // The path is looked up with the read's revision and nothing else:
+            // a projection can succeed over a path that is not there (a glob
+            // under a missing directory matches nothing), and a typo must not
+            // read as an empty answer.
             let lookup = branch_only(&target);
             let found = produce_file_target(orch, request, &lookup, fence_ask).await;
             let Produced::Segment(segment) = &found else {
@@ -547,6 +637,10 @@ async fn produce_file_target(
 const BARE_PATH: &str =
     "a target with no scheme that names a project path reads as that `file:` path";
 
+/// A relative target with no scheme, as the `file:` target it can only mean,
+/// and the adjustment that names the mapping. A leading `./` is dropped. An
+/// absolute path is not mapped: `file:/abs` is the explicit way to the host
+/// filesystem. Nor is anything with a scheme of its own.
 fn bare_path_file_target(target: &str) -> Option<(String, cairn_common::adjustment::Adjustment)> {
     let (identity, query) = match target.split_once('?') {
         Some((identity, query)) => (identity, Some(query)),
@@ -580,6 +674,8 @@ fn bare_path_file_target(target: &str) -> Option<(String, cairn_common::adjustme
     Some((file_target, adjustment))
 }
 
+/// `target` with every query key but `branch` removed: the same path at the
+/// same revision, read plainly.
 fn branch_only(target: &str) -> String {
     let Ok(split) = split_target_query(target) else {
         return target.to_string();
@@ -593,6 +689,7 @@ fn branch_only(target: &str) -> String {
     strip_query_keys(target, &others)
 }
 
+/// Whether a `file:` read failed because its path is not in the tree it read.
 fn is_missing_path(segment: &ReadSegment) -> bool {
     segment.meta.kind == SegmentKind::Error
         && segment
@@ -600,6 +697,9 @@ fn is_missing_path(segment: &ReadSegment) -> bool {
             .contains(cairn_core_base::git::file_targets::MISSING_PATH)
 }
 
+/// The refusal of a bare target whose path is not in the project: the path
+/// it looked for, the explicit forms, and the file read's own diagnosis (with
+/// its near matches).
 fn missing_bare_path_refusal(requested: &str, diagnosis: &str) -> String {
     let identity = requested.split('?').next().unwrap_or(requested);
     let path = identity.trim_start_matches("./");
@@ -610,6 +710,7 @@ fn missing_bare_path_refusal(requested: &str, diagnosis: &str) -> String {
     )
 }
 
+/// The segment's adjustments, led by the read's own.
 fn with_adjustments(
     produced: Produced,
     adjustments: &[cairn_common::adjustment::Adjustment],
@@ -625,6 +726,9 @@ fn with_adjustments(
     }
 }
 
+/// A `file:` target without the query keys its read does not take, each
+/// named; a read changes nothing, so a key it cannot use is set aside rather
+/// than refusing the read.
 fn drop_unread_file_keys(target: &str) -> (String, Vec<cairn_common::adjustment::Adjustment>) {
     let Ok(split) = split_target_query(target) else {
         return (target.to_string(), Vec::new());
@@ -653,6 +757,8 @@ fn drop_unread_file_keys(target: &str) -> (String, Vec<cairn_common::adjustment:
     (strip_query_keys(target, &unread), adjustments)
 }
 
+/// A missing `file:` path that exactly one file's path ends in: that file's
+/// target, carrying the same query, and the adjustment that names it.
 fn unique_suffix_resolution(
     produced: &Produced,
     target: &str,
@@ -684,6 +790,8 @@ fn unique_suffix_resolution(
     ))
 }
 
+/// The query key a resource reader refused as one it does not read, when the
+/// refusal names a key the target carries.
 fn refused_query_key(content: &str, target: &str) -> Option<String> {
     let first = content.trim_start().lines().next()?;
     if !first.starts_with("Unsupported query parameter") {
@@ -701,12 +809,19 @@ fn refused_query_key(content: &str, target: &str) -> Option<String> {
         })
 }
 
-// WHY: a local PDF is a `file:` read, so it meets the protected-path,
-// deny-read and logical-root checks before its bytes are read.
+/// An `http(s)://` URL. A local PDF is not a web target: it is a `file:` read,
+/// so it meets the same protected-path, deny-read and logical-root checks as
+/// every other file before its bytes are read.
 fn is_web_target(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://")
 }
 
+/// The family one read target belongs to, as its answered log line names its
+/// production time: `web`, `file`, `mcp`, `db`, `terminal`,
+/// `browser`, `vcs`, `search`, any other resource as `cairn`, and anything
+/// unreadable as `other`. A resource is classified by the route it parses to,
+/// so a project, thread or artifact that happens to be named `search` stays
+/// `cairn`.
 fn target_family(target: &str) -> &'static str {
     use cairn_uri::ResourceKind as Kind;
     if is_web_target(target) {
@@ -718,6 +833,8 @@ fn target_family(target: &str) -> &'static str {
     if !is_cairn_resource_target(target) {
         return "other";
     }
+    // A home-relative target names the same route under any home, so a
+    // stand-in home classifies it without the run's home lookup.
     let canonical = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
     {
         cairn_core::internal::resource_support::home::resolve_home_relative_against(
@@ -755,6 +872,11 @@ fn target_family(target: &str) -> &'static str {
     }
 }
 
+/// Why a program may not read `target` itself, when reading it would do more
+/// than read: connecting to or starting an MCP server, creating or driving a
+/// browser session, or advancing a terminal's shared `new` cursor. Decided
+/// from the route alone, before anything is produced; the top-level `read`
+/// of the same target is unchanged.
 pub(super) fn program_read_effect(target: &str) -> Option<&'static str> {
     use cairn_uri::ResourceKind as Kind;
     let routed = cairn_uri::legacy::translate(target);
@@ -793,14 +915,23 @@ pub(super) fn program_read_effect(target: &str) -> Option<&'static str> {
     }
 }
 
+/// The resource a canonical target names, normalized the way the dispatchers
+/// normalize it, so a thread home's descendants classify as the node-family
+/// resources they stand for.
 fn classify_resource(target: &str) -> Option<(CairnResource, Vec<QueryParam>)> {
     let split = split_target_query(target).ok()?;
     let resource = cairn_uri::delegate_thread_descendant(parse_uri(&split.identity)?).ok()?;
     Some((resource, split.params))
 }
 
+/// Grep-family params peeled off a materialized body (web URL, terminal buffer)
+/// before the body is fetched/forwarded — the grep runs client-side over the
+/// rendered text. `offset`/`limit` are stripped by `split_line_scope`; the rest
+/// are stripped here.
 const GREP_STRIP_KEYS: &[&str] = cairn_common::query::GREP_MODIFIER_KEYS;
 
+/// Drop `keys` from a target's query, rebuilding the URL without them. Left
+/// byte-for-byte when there is nothing to strip, so plain URLs are untouched.
 fn strip_query_keys(target: &str, keys: &[&str]) -> String {
     let split = match split_target_query(target) {
         Ok(split) => split,
@@ -821,6 +952,9 @@ fn strip_query_keys(target: &str, keys: &[&str]) -> String {
     }
 }
 
+/// A resource target's `affordance=full|short`, the reader's choice of
+/// affordance form: peeled off before the resource reads it, so no producer
+/// sees or refuses it.
 fn take_affordance_form(target: &str) -> Result<(String, bool), String> {
     let Ok(split) = split_target_query(target) else {
         return Ok((target.to_string(), false));
@@ -840,6 +974,8 @@ fn take_affordance_form(target: &str) -> Result<(String, bool), String> {
     Ok((strip_query_keys(target, &["affordance"]), full))
 }
 
+/// Who is reading, for judging which actions are theirs. Looked up only when
+/// some block holds an action an agent could be refused.
 async fn read_caller(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -868,6 +1004,8 @@ async fn read_caller(
     }
 }
 
+/// Each block in the short form for `caller`, except one the reader asked
+/// for whole.
 fn shorten_affordances(segments: &mut [ReadSegment], caller: &cairn_common::read::ReadCaller) {
     for affordance in segments
         .iter_mut()
@@ -885,6 +1023,9 @@ fn shorten_affordances(segments: &mut [ReadSegment], caller: &cairn_common::read
     }
 }
 
+/// A web target's bare `?full` flag: the reader's, never the site's. It is
+/// peeled off the URL before the fetch, and only in its bare form, so a site's
+/// own `full=...` parameter still reaches the site.
 fn take_full_flag(target: &str) -> (String, bool) {
     let flagged = split_target_query(target).is_ok_and(|split| {
         split
@@ -899,13 +1040,20 @@ fn take_full_flag(target: &str) -> (String, bool) {
     }
 }
 
+/// The affordance a web read carries: web targets are no `cairn://` resource
+/// kind, so their read flags are listed here rather than in a contract.
 const WEB_AFFORDANCE: &str = "## Web page\n- `full` (no value) — the whole page; an HTML page otherwise reads as its main content (navigation, sidebars and footers dropped) under its title and URL\n";
 
+/// A web/PDF segment: fetch markdown through the active web-fetch or PDF
+/// provider, then either grep the markdown (universal grep over the
+/// materialized body) or window it client-side, wrapped as a `Grep`/`Web`
+/// segment. A failed fetch becomes an inline `Error` segment.
 async fn produce_web_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     target: &str,
 ) -> ReadSegment {
+    // Parse grep from the raw target query (web URLs carry no `glob` pushdown).
     let grep_payload = match split_target_query(target) {
         Ok(split) => match crate::handlers::search::body_grep_payload(&split.params, false) {
             Ok(payload) => payload.map(|payload| payload.for_reader(request)),
@@ -915,6 +1063,8 @@ async fn produce_web_segment(
     };
 
     let (clean, offset, limit) = split_line_scope(target, true);
+    // Peel grep-family params and read flags off the URL so they never reach
+    // the provider.
     let clean = strip_query_keys(&clean, GREP_STRIP_KEYS);
     let (clean, full) = take_full_flag(&clean);
     let web_request = McpCallbackRequest {
@@ -963,6 +1113,15 @@ async fn produce_web_segment(
     }
 }
 
+/// A cairn:// resource segment built from the structured resource producer:
+/// content and affordance arrive separated, with natural-unit metadata. A
+/// `Line` resource is windowed by the shared view layer (offset/limit count
+/// lines); a `Record` collection (`/issues`, `/messages`) is already
+/// item-windowed by the producer (SQL/cursor pushdown) and must not be
+/// re-windowed by lines. Terminals keep their JSON-extraction path.
+/// A resource target read at its thread's current address when it names a
+/// former one (tenet 1517): the segment's header is the current address, and
+/// its first line says which address was asked for.
 async fn produce_resource_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -996,6 +1155,10 @@ async fn produce_resource_segment_at(
     request: &McpCallbackRequest,
     target: &str,
 ) -> ReadSegment {
+    // Resolve a deictic (`cairn:~` / `cairn:@`) target before classifying it:
+    // only the canonical form parses, and a terminal must be recognized here
+    // because it reads through the live-buffer/cursor adapter rather than the
+    // ordinary resource renderer. Segment headers keep the target as typed.
     let resolved_target =
         if cairn_core::internal::resource_support::home::is_home_relative_target(target) {
             match cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
@@ -1012,8 +1175,15 @@ async fn produce_resource_segment_at(
     let identity = split_target_query(&resolved_target)
         .map(|split| split.identity)
         .unwrap_or_else(|_| resolved_target.clone());
+    // Classify against the NORMALIZED resource, so a thread's terminal — at
+    // either the session or the task level — is recognized as a terminal by the
+    // same map the dispatchers use. Matching a raw `Thread` path here meant this
+    // router carried its own copy of the thread-path vocabulary, and it knew
+    // only the session-level shape.
     let terminal_resource =
         cairn_core::internal::execution::terminal_refs::terminal_resource(&identity).is_some();
+    // grep beside offset searched a line window wherever the body is not a
+    // page of records its renderer owns; the reply names it there.
     let window_note = split_target_query(&resolved_target)
         .ok()
         .and_then(|split| cairn_common::query::windowed_grep_adjustment_for(&split.params))
@@ -1032,12 +1202,17 @@ async fn produce_resource_segment_at(
         return segment;
     }
 
+    // Name a malformed task-terminal shape instead of failing with a generic
+    // unknown-resource error.
     if parse_uri(&identity).is_none() {
         if let Some(hint) = crate::handlers::resources::task_terminal_hint(&identity) {
             return error_segment(target, hint);
         }
     }
 
+    // A key the resource does not read is set aside and the read made again,
+    // naming it: the reader's own refusal is what says it does not read it,
+    // so no key it does read is ever dropped.
     let mut resolved_target = resolved_target;
     let mut ignored: Vec<String> = Vec::new();
     let mut rendered = loop {
@@ -1064,6 +1239,7 @@ async fn produce_resource_segment_at(
                 .join(", ")
         })
         .filter(|keys| !keys.is_empty());
+    // The producer's own adjustments first, then each key it did not read.
     let adjustment_lines: Vec<String> = std::mem::take(&mut rendered.adjustments)
         .into_iter()
         .chain(ignored.iter().map(|key| {
@@ -1090,14 +1266,23 @@ async fn produce_resource_segment_at(
         return segment;
     }
     let affordance = rendered.affordance;
+    // Image blocks (e.g. a browser screenshot) ride alongside the text body into
+    // the segment; `assemble` lifts them into the envelope and cairn-cmd emits
+    // each as an MCP image content block.
     let images = rendered.images;
 
     let format = rendered.body_format;
     let mut segment = match rendered.natural_unit {
         NaturalUnit::Match => {
+            // Universal grep already paginated the body by head_limit, so the
+            // view must not re-window it. Emit a Grep segment; the view renders
+            // the `[N matches]` header and the grep continue footer. A single
+            // rendered body has no file dimension, so file_count stays None.
             let mut meta = SegmentMeta::new(target, SegmentKind::Grep, NaturalUnit::Match, format);
             meta.match_count = rendered.match_count;
             meta.file_count = None;
+            // What the window elided, so a capped grep over a resource body is
+            // as self-evidently partial as one over a file.
             meta.total_units = rendered.total_units;
             meta.unit_noun = rendered.unit_noun.map(str::to_string);
             meta.grep_shown = rendered.grep_shown;
@@ -1111,6 +1296,9 @@ async fn produce_resource_segment_at(
             }
         }
         NaturalUnit::Record => {
+            // Body is already item-windowed by the producer; report item counts
+            // and an item offset, and let the view render the header/footer
+            // without re-windowing.
             let mut meta =
                 SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Record, format);
             meta.total_units = rendered.total_units;
@@ -1222,12 +1410,22 @@ fn status_segment(target: &str, result: Result<String, String>) -> ReadSegment {
     }
 }
 
+/// A terminal resource segment. The terminal handler returns a structured
+/// `TerminalReadResult` whose `output` is a one-line status banner, a blank
+/// line, then the rendered buffer. The banner is peeled off and the universal
+/// read grammar applies over the buffer alone — exactly like web/resource
+/// segments: `grep` greps the rendered text, otherwise the body is line-windowed
+/// by `offset`/`limit` (negative offset tails) — then the banner is re-prepended
+/// to the surviving slice so every read leads with live status. The
+/// terminal-specific params are forwarded to the handler. A page or grep uses
+/// the retained transcript when available, unless `new` selects the live cursor.
 async fn produce_terminal_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     target: &str,
     resolved_target: &str,
 ) -> ReadSegment {
+    // Universal grep over the rendered buffer (a single body has no glob pushdown).
     let grep_payload = match split_target_query(target) {
         Ok(split) => match crate::handlers::search::body_grep_payload(&split.params, false) {
             Ok(payload) => payload.map(|payload| payload.for_reader(request)),
@@ -1259,6 +1457,8 @@ async fn produce_terminal_segment(
     )
     .await;
 
+    // The handler returns a structured result: surface its errors as error
+    // segments, otherwise window/grep the `output` text.
     let value = serde_json::from_str::<serde_json::Value>(&raw).ok();
     if value
         .as_ref()
@@ -1276,6 +1476,13 @@ async fn produce_terminal_segment(
         .and_then(|v| v.get("output").and_then(|o| o.as_str()).map(str::to_string))
         .unwrap_or(raw);
 
+    // Peel the one-line status banner (`[terminal <slug>: …]` + blank line) off
+    // the front so the universal grammar applies to the buffer alone, then
+    // re-prepend it to whatever slice survives. This keeps live status on every
+    // read — including `grep` (which would never match it) and tail windows
+    // (which start past line 1) — without it counting as a content line for
+    // offset/limit or as a grep match. The buffer-byte accounting that `?new=true`
+    // relies on lives in the resource handler and is untouched here.
     let (banner, rendered) = peel_terminal_banner(rendered);
 
     if let Some(payload) = grep_payload {
@@ -1302,6 +1509,10 @@ async fn produce_terminal_segment(
     ReadSegment::text(body, meta)
 }
 
+/// Split the leading status banner (`[terminal …]` followed by a blank line) off
+/// a rendered terminal body. Returns `(Some(banner), buffer)` when the prefix is
+/// present, else `(None, body)` unchanged. The banner is a single line, so the
+/// first `\n\n` is always the separator the resource handler inserted.
 fn peel_terminal_banner(rendered: String) -> (Option<String>, String) {
     if rendered.starts_with("[terminal ") {
         if let Some((banner, rest)) = rendered.split_once("\n\n") {
@@ -1311,6 +1522,9 @@ fn peel_terminal_banner(rendered: String) -> (Option<String>, String) {
     (None, rendered)
 }
 
+/// Re-attach a peeled status banner above a windowed/grepped buffer slice, so
+/// every terminal read leads with live status regardless of filter. Presentation
+/// only: the banner is never grep-matched and never counted in offset/limit.
 fn prepend_terminal_banner(banner: Option<&str>, body: String) -> String {
     match banner {
         Some(banner) if body.is_empty() => banner.to_string(),
@@ -1319,6 +1533,10 @@ fn prepend_terminal_banner(banner: Option<&str>, body: String) -> String {
     }
 }
 
+/// Strip the client-side line-window params (`offset`, and `limit` when
+/// `include_limit`) out of a target's query, returning the target rebuilt
+/// without them plus the parsed values. The target is left byte-for-byte when
+/// there is nothing to strip, so web URLs and projection queries are preserved.
 fn split_line_scope(target: &str, include_limit: bool) -> (String, Option<i64>, Option<usize>) {
     let split = match split_target_query(target) {
         Ok(split) => split,
@@ -1356,6 +1574,7 @@ fn split_line_scope(target: &str, include_limit: bool) -> (String, Option<i64>, 
     (clean, offset, limit)
 }
 
+/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 #[cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub mod testing {
@@ -1366,6 +1585,8 @@ pub mod testing {
         orch_in(tempfile::tempdir().unwrap().keep()).await
     }
 
+    /// An orchestrator whose config directory, where project stores live, is
+    /// `config_dir`.
     pub async fn orch_in(config_dir: std::path::PathBuf) -> Orchestrator {
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
         use cairn_core_base::db::DbState;
@@ -1440,6 +1661,8 @@ pub mod testing {
         seed_home_run_at(orch, "/tmp/repo").await;
     }
 
+    /// A live run of job `job-rb`, working on `agent/builder` in a project
+    /// whose repository is `repo_path`.
     pub async fn seed_home_run_at(orch: &Orchestrator, repo_path: &str) {
         seed_project_at(orch, repo_path).await;
         exec(
@@ -1475,6 +1698,7 @@ pub mod testing {
         read_batch_envelope_for_run(orch, paths, None).await
     }
 
+    /// A read as the agent's own `read` tool sends it.
     pub async fn read_batch_envelope_for_run(
         orch: &Orchestrator,
         paths: serde_json::Value,
@@ -1484,6 +1708,7 @@ pub mod testing {
         read_batch_envelope_for_origin(orch, paths, run_id, origin).await
     }
 
+    /// A read stamped with `origin`. `None` is how `@cairn/sdk` sends one.
     pub async fn read_batch_envelope_for_origin(
         orch: &Orchestrator,
         paths: serde_json::Value,
@@ -1516,6 +1741,10 @@ mod tests {
     use super::*;
     use cairn_common::read::{Affordance, NaturalUnit, ReadBatchEnvelope, SegmentKind};
 
+    /// Tenet 1517: a target at a renamed thread's former address, or anything
+    /// beneath it, is carried to the current address with one Adjusted line
+    /// naming both, its path and query kept. A current address is left alone.
+    /// (The rendered read is proven in cairn-resources' read_batch tests.)
     #[tokio::test]
     async fn a_target_at_a_former_thread_address_is_carried_to_the_current_one() {
         let orch = seeded_orch().await;
@@ -1603,6 +1832,7 @@ mod tests {
             },
             &cairn_core::token_meters::O200K_TOKEN_METER,
         );
+        // The identical affordance appears exactly once, at the very end.
         assert_eq!(envelope.text.matches("--- actions ---").count(), 1);
         assert!(envelope.text.trim_end().ends_with("--- actions ---"));
         assert_eq!(envelope.affordances.len(), 2);
@@ -1666,6 +1896,7 @@ mod tests {
             );
         }
 
+        // A batch that fits whole keeps its full blocks.
         let mut small = vec![file_segment("cairn://p/X/2", 2)];
         small[0].affordance = Some(full_affordance(
             cairn_uri::ResourceKind::Issue,
@@ -1673,6 +1904,7 @@ mod tests {
         ));
         assert!(shed_affordances_before_content(&mut small, budget, meter).is_empty());
 
+        // A block the reader asked for whole is never shed.
         let mut asked = vec![file_segment("cairn://p/X/1", 220)];
         asked[0].meta.kind = SegmentKind::Resource;
         let mut affordance = full_affordance(cairn_uri::ResourceKind::Issue, "cairn://p/X/1");
@@ -1684,6 +1916,8 @@ mod tests {
         assert!(shed_affordances_before_content(&mut asked, tiny, meter).is_empty());
     }
 
+    /// A resource read's affordance as its producer builds it: the full block
+    /// and where it reads back.
     fn full_affordance(kind: cairn_uri::ResourceKind, uri: &str) -> Affordance {
         cairn_core::internal::resource_support::affordance::affordance_from_spec(
             cairn_core::internal::resource_support::affordance::affordance_spec_for_kind(
@@ -1694,6 +1928,9 @@ mod tests {
         )
     }
 
+    /// `affordance=` is the reader's key: peeled off before any producer sees
+    /// it, `full` keeps the whole block, and a bad value is refused naming
+    /// both forms. Every other block reads in its short form.
     #[test]
     fn the_affordance_key_chooses_the_form_and_never_reaches_the_resource() {
         assert_eq!(
@@ -1783,14 +2020,18 @@ mod tests {
         let result = handle_read_batch(&orch, &request).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
 
+        // Both targets are represented, in order.
         let big_at = envelope
             .text
             .find("=== file:big.rs?offset=2&limit=3")
             .unwrap();
         let small_at = envelope.text.find("=== file:small.rs").unwrap();
         assert!(big_at < small_at);
+        // The windowed file carries the enriched line suffix and a valid continue
+        // footer; the small file renders whole.
         assert!(envelope.text.contains("continue: file:big.rs?offset=5"));
         assert!(envelope.text.contains("hello"));
+        // Metadata rides the envelope losslessly.
         assert_eq!(envelope.segments.len(), 2);
         assert_eq!(envelope.segments[0].total_units, Some(40));
         assert_eq!(envelope.segments[0].offset, 2);
@@ -1850,12 +2091,22 @@ mod tests {
         let plain: ReadBatchEnvelope = serde_json::from_str(&plain_raw).unwrap();
         assert!(plain.bodies.is_none());
     }
+    /// The read budget is the calling session's client delivery limit, which
+    /// for Claude is a share of its model's window: a model-facing read in a
+    /// Claude session on a 200k window composes under 50,000 bytes, and the
+    /// same read on a 1M window under 100,000 and carries more of the target;
+    /// both cut reads end on a `continue:` footer that resumes exactly where
+    /// the shown text stops. The same read from code (the CLI's `cli` stamp,
+    /// or an `@cairn/sdk` script, a service, or the database browser, which
+    /// stamp nothing) carries the target whole.
     #[tokio::test]
     async fn only_a_model_facing_read_is_cut_to_its_backends_delivery_limit() {
         use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
         use cairn_models::interface::session::SessionFacts;
 
         let orch = seeded_orch().await;
+        // Claude's windows come from its model table: a bare `haiku` runs on
+        // 200k tokens, `opus` on 1M.
         let provider = "claude";
         for (run_id, model) in [("run-claude-200k", "haiku"), ("run-claude-1m", "opus")] {
             let mut handle = cairn_core::internal::agent_process::process::RunHandle::test_handle(
@@ -1913,6 +2164,8 @@ mod tests {
         }
 
         let worktree = tempfile::tempdir().unwrap();
+        // One 300 KB line of numbered words, so any 64 bytes of it say where
+        // in the target they come from.
         let huge: String = (0..30_000).map(|i| format!("{i:09} ")).collect();
         std::fs::write(worktree.path().join("huge.rs"), &huge).unwrap();
         let read = |origin: Option<&str>, run_id: Option<&str>| {
@@ -1930,6 +2183,8 @@ mod tests {
             }
         };
 
+        // How far into the target a cut read's footer resumes, checked to be
+        // exactly where the shown text stops.
         let mut resumes = Vec::new();
         for (run_id, limit) in [("run-claude-200k", 50_000), ("run-claude-1m", 100_000)] {
             assert_eq!(
@@ -1989,6 +2244,10 @@ mod tests {
             );
         }
     }
+    /// `?full` is the reader's flag and never reaches the site. Without it an
+    /// HTML page reads as its main content under its title and URL, a header
+    /// line names the cut, and the read lists the flag in its affordance;
+    /// with it, the whole page and no cut line.
     #[tokio::test]
     async fn web_reads_take_full_as_a_read_flag_and_default_to_main_content() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2002,6 +2261,7 @@ mod tests {
             paragraph.repeat(4),
             paragraph.repeat(4)
         );
+        // A script-only page: a client-rendered shell.
         let shell = "<html><head><title>App</title><script src=\"/app.js\"></script></head>\
                      <body><div id=\"root\"></div></body></html>";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2045,7 +2305,11 @@ mod tests {
                 "GET /app HTTP/1.1"
             ]
         );
+        // A page that held its content does not say how it was fetched.
         assert!(!main.contains("Fetched:"), "{main}");
+        // A shell on loopback is exactly what rendering refuses: its scripts
+        // would run with the operator's network reach. The read is the static
+        // page, saying so.
         assert!(
             app.contains(
                 "Fetched: static; the page looks client-rendered (0 characters of text) but \
@@ -2103,6 +2367,8 @@ mod tests {
         assert_eq!(hit.segments[0].kind, SegmentKind::Glob);
         assert_eq!(hit.segments[0].file_count, Some(2), "{}", hit.text);
 
+        // The one-line "No files matched" body is prose, not a matched file: the
+        // header must report the absence it describes.
         let miss = read_batch_envelope_in(
             &orch,
             cwd.path(),
@@ -2112,6 +2378,7 @@ mod tests {
         assert_eq!(miss.segments[0].kind, SegmentKind::Glob);
         assert_eq!(miss.segments[0].file_count, Some(0), "{}", miss.text);
     }
+    /// `payload` as the agent's own `read` tool sends it.
     fn model_facing(mut payload: serde_json::Value) -> serde_json::Value {
         cairn_common::protocol::stamp_callback_origin(
             &mut payload,
@@ -2119,6 +2386,9 @@ mod tests {
         );
         payload
     }
+    /// A file read in the shapes agents reach for is carried out on the first
+    /// call: grep within a window, `lines=`, an unread key, and a path missing
+    /// its leading directory.
     #[tokio::test]
     async fn a_file_read_in_the_shapes_agents_reach_for_reads() {
         let orch = seeded_orch().await;
@@ -2155,12 +2425,16 @@ mod tests {
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
         let text = envelope.text;
         assert!(!text.contains("[error]"), "{text}");
+        // grep searched lines 11-50: foo 20, 30, 40, 50, not 10 or 60.
         assert!(
             text.contains("20:foo 20") && text.contains("50:foo 50") && !text.contains("foo 60"),
             "{text}"
         );
         assert!(!text.contains("10:foo 10"), "{text}");
 
+        // Over a directory a line window means nothing: every line of every
+        // file is searched, `limit` caps matches, and the reply says so
+        // rather than claiming a window it did not apply.
         std::fs::write(worktree.path().join("src/deep/y.rs"), &body).unwrap();
         let request = McpCallbackRequest {
             payload: serde_json::json!({ "paths": [
@@ -2234,6 +2508,11 @@ mod tests {
         assert_ne!(envelope.segments[1].kind, SegmentKind::Error);
     }
 
+    /// A target with no scheme that names a project path reads exactly as its
+    /// `file:` target, query and revision included, and says so. The path is
+    /// resolved where a `file:` read resolves it: the project's store, at the
+    /// run's branch or the one named. The request's cwd is an empty directory,
+    /// so nothing here is a stat of the process cwd.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_bare_project_path_reads_as_its_file_target() {
@@ -2314,6 +2593,8 @@ mod tests {
             assert!(content.contains(shows), "{bare}: {content}");
         }
 
+        // A path missing only its leading directory, which exactly one file
+        // ends in, reads that file and names both changes.
         let raw = handle_read_batch(&orch, &read(vec!["deep/x.rs"])).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
         assert!(envelope.text.contains("fn needle"), "{}", envelope.text);
@@ -2324,6 +2605,9 @@ mod tests {
             envelope.text
         );
 
+        // A path that is not there is refused with the path it looked for and
+        // the explicit form, even where the projection alone would have
+        // answered with an empty match. An absolute path is not mapped.
         let raw = handle_read_batch(
             &orch,
             &read(vec![
@@ -2352,6 +2636,7 @@ mod tests {
             bodies[2]
         );
 
+        // A write keeps requiring the explicit form.
         let refused = cairn_common::change_validation::validate_change_value(&serde_json::json!({
             "changes": [{"target": "docs/guide.md", "mode": "create", "payload": {"content": "x"}}],
             "commit_msg": "m"
@@ -2453,6 +2738,9 @@ mod tests {
         assert_eq!(grep.segments[0].match_count, Some(1), "{}", grep.text);
     }
 
+    // An exited terminal with a known multi-line retained buffer, so tail windows
+    // and grep actually exercise the banner-peel boundary (a one-line running
+    // terminal is too small for a tail to ever drop line 1).
     async fn seed_project_terminal_with_buffer(orch: &Orchestrator) {
         seed_project(orch).await;
         exec(
@@ -2487,11 +2775,15 @@ omega-24')",
         )
         .await;
     }
+    // The status banner survives grep and tail slices that would otherwise drop
+    // line 1, and the banner itself is never counted as a grep match.
     #[tokio::test]
     async fn terminal_banner_survives_grep_and_tail() {
         let orch = seeded_orch().await;
         seed_project_terminal_with_buffer(&orch).await;
 
+        // Tail window starts well past line 1, yet still leads with the banner
+        // and shows the true tail (last line present, first line gone).
         let tail = read_batch_text(
             &orch,
             serde_json::json!(["cairn://p/RB/terminal/logs?offset=-5"]),
@@ -2500,6 +2792,7 @@ omega-24')",
         assert!(tail.contains("omega-24"), "{tail}");
         assert!(!tail.contains("alpha-1"), "tail leaked the head: {tail}");
 
+        // Grep that matches a buffer line still carries the banner.
         let grep = read_batch_text(
             &orch,
             serde_json::json!(["cairn://p/rb/terminal/logs?grep=sigma"]),
@@ -2507,6 +2800,8 @@ omega-24')",
         .await;
         assert!(grep.contains("sigma-18"), "{grep}");
 
+        // The banner is not grep-matchable: a word that lives only in the banner
+        // (`exited`) yields zero buffer matches, yet the banner is still shown.
         let envelope = read_batch_envelope(
             &orch,
             serde_json::json!(["cairn://p/rb/terminal/logs?grep=exited"]),
@@ -2588,6 +2883,7 @@ omega-24')",
             ("cairn://p/cairn/8924", "cairn"),
             ("cairn:~/feed", "cairn"),
             ("ftp://example.com", "other"),
+            // Names that collide with a family word classify by route.
             ("cairn://p/search/123", "cairn"),
             ("cairn://p/terminal/7", "cairn"),
             ("cairn://p/vcs/1/1/browser", "cairn"),
@@ -2596,9 +2892,13 @@ omega-24')",
         }
     }
 
+    /// A read records one phase per target, in input order, named by family;
+    /// outside an answer scope it records nothing.
     #[tokio::test]
     async fn compose_read_records_one_phase_per_target_in_order() {
         let orch = seeded_orch().await;
+        // A request that speaks for no run is refused each of these targets
+        // before any I/O, which still produces one segment per target.
         let request = McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
@@ -2628,10 +2928,13 @@ omega-24')",
         let names: Vec<&str> = timeline.phases.iter().map(|(name, _)| *name).collect();
         assert_eq!(names, ["file", "web", "other"]);
 
+        // Outside an answer scope, recording is a no-op.
         let unscoped = compose_read(&orch, &request, &paths, options).await;
         assert!(matches!(unscoped, Composed::Envelope(_)));
     }
 
+    /// One target composed exactly as an agent's `read` composes it, returning
+    /// its single segment's kind and final body.
     async fn compose_one(
         orch: &Orchestrator,
         worktree: &std::path::Path,
@@ -2665,6 +2968,11 @@ omega-24')",
             Composed::Declined { reason, .. } => panic!("{target}: declined: {reason}"),
         }
     }
+    /// A PDF in a deny-listed directory meets the same deny-read crossing a
+    /// text file there does. The run here has no resolvable permission context,
+    /// so the crossing reports that rather than prompting; what matters is that
+    /// both reads stop at the same gate with the same answer, and neither
+    /// returns the file's contents.
     #[tokio::test]
     async fn pdf_in_a_deny_listed_directory_meets_the_same_crossing_as_a_text_file() {
         let config = tempfile::tempdir().unwrap();
@@ -2708,6 +3016,10 @@ omega-24')",
         );
         assert!(!pdf_body.contains("pdf-secret"), "{pdf_body}");
     }
+    /// A worktree `x.pdf` that is a symlink to the operator credential is
+    /// judged by the path it resolves to and refused, whether named logically
+    /// or absolutely. The credential here is a real PDF, so a read that got as
+    /// far as the bytes would have returned its text.
     #[cfg(unix)]
     #[tokio::test]
     async fn pdf_symlink_to_the_operator_credential_is_refused() {
@@ -2730,6 +3042,8 @@ omega-24')",
             assert!(!body.contains("credential-bytes"), "{target}: {body}");
         }
     }
+    /// An ordinary PDF in the worktree still reads as text, and greps over
+    /// that text rather than the raw PDF bytes.
     #[tokio::test]
     async fn worktree_pdf_still_reads_and_greps_as_text() {
         let config = tempfile::tempdir().unwrap();

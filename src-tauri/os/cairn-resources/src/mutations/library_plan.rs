@@ -215,24 +215,24 @@ pub(crate) async fn plan(
     let mut preceding = 0;
     for (index, kind, project, id) in addressed {
         for earlier in &changes[preceding..index] {
-            if !context.is_workspace()
-                && earlier.target.starts_with("file:")
-                && cairn_mcp::handlers::write::advance_file_planning_bytes(
+            if !context.is_workspace() && earlier.target.starts_with("file:") {
+                if cairn_mcp::handlers::write::advance_file_planning_bytes(
                     &request.cwd,
                     &mut bytes,
                     earlier,
                 )
                 .is_ok()
-            {
-                files = bytes
-                    .iter()
-                    .map(|(path, content)| {
-                        (
-                            path.clone(),
-                            String::from_utf8(content.clone()).unwrap_or_default(),
-                        )
-                    })
-                    .collect();
+                {
+                    files = bytes
+                        .iter()
+                        .map(|(path, content)| {
+                            (
+                                path.clone(),
+                                String::from_utf8(content.clone()).unwrap_or_default(),
+                            )
+                        })
+                        .collect();
+                }
             }
         }
         preceding = index + 1;
@@ -440,7 +440,7 @@ async fn plan_other(
         match kind {
             LibraryKind::Response => {
                 content = Some(super::responses::markdown(payload, None)?);
-                cairn_core::models::slugify(
+                cairn_core::config::slugify(
                     super::payload_trimmed_non_empty_str(payload, "name", &[])
                         .ok_or("payload.name is required")?,
                 )

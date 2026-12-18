@@ -1,3 +1,8 @@
+//! Durable Discord container lifecycle.
+//!
+//! Domain mutations only need to ensure or update desired rows and wake a
+//! reconciler. This module is the sole owner of remote container mutations.
+
 use cairn_core::channels::discord::DiscordApi;
 use cairn_core::channels::discord_intent::canonical_target;
 #[cfg(test)]
@@ -18,6 +23,9 @@ pub enum SurfaceKind {
     ThreadChannel,
     UnmanagedHome,
     IssueThread,
+    /// The project's `ambient` text channel: bound to the project root rather
+    /// than to one thread, through an ambient binding. Distinct from
+    /// `UnmanagedHome`, which parents ownerless issue threads.
     AmbientHome,
 }
 
@@ -72,8 +80,11 @@ fn truncate_at_word(value: &str, limit: usize) -> String {
     format!("{prefix}…")
 }
 
-// WHY: the issue row may stay pending until its channel is bound; delivery never falls back to
-// another Discord destination.
+/// Materialize the durable rows needed for an issue's first Discord-carried event.
+///
+/// Callers must invoke this only after message-class eligibility is established.
+/// The returned issue row may still be pending; delivery must wait for its structural
+/// binding instead of falling back to another Discord destination.
 pub async fn ensure_issue_surface(
     db: &LocalDb,
     guild_id: u64,
@@ -121,6 +132,9 @@ pub async fn ensure_issue_surface(
     .await
 }
 
+/// Materialize the durable rows for a Cairn thread's Discord channel. As with
+/// issues, the binding a sender needs lands only once the reconciler has created
+/// the remote channel.
 pub async fn ensure_thread_surface(
     db: &LocalDb,
     guild_id: u64,
@@ -141,6 +155,7 @@ pub async fn ensure_thread_surface(
     ensure_thread_under(db, guild_id, project_key, thread_target, category.id, now).await
 }
 
+/// Materialize a project's ambient channel under its category.
 pub async fn ensure_ambient_surface(
     db: &LocalDb,
     guild_id: u64,
@@ -160,6 +175,9 @@ pub async fn ensure_ambient_surface(
     ensure_ambient_under(db, guild_id, project_key, category.id, now).await
 }
 
+/// Materialize the ambient channel of every project whose category is live.
+/// Idempotent, so the surface loop runs it before each reconcile pass; a
+/// category created before ambient channels existed gains one this way.
 pub async fn ensure_ambient_homes(db: &LocalDb, now: i64) -> Result<(), String> {
     let categories = db
         .query_all(
@@ -213,7 +231,8 @@ async fn ensure_thread_under(
     category_id: i64,
     now: i64,
 ) -> Result<DiscordSurface, String> {
-    // WHY: a renamed thread keeps its one remote channel, so the lookup tries its former addresses.
+    // A thread's channel is the thread's at whichever of its addresses it was
+    // made (tenet 1517): a renamed thread keeps its one remote channel.
     let guild = guild_id.to_string();
     let project = project_key.to_ascii_lowercase();
     for former in cairn_core::threads::aliases::thread_addresses(db, thread_target)
@@ -409,6 +428,9 @@ mod tests {
         assert!(!summary.contains("unfinishedword"));
     }
 
+    /// A live project category gains one `ambient` text channel, bound to the
+    /// project root through exactly one ambient binding that carries agent text
+    /// only and is never focused. Ensuring and reconciling again changes nothing.
     #[tokio::test]
     async fn a_live_category_gains_one_ambient_channel_with_one_ambient_binding() {
         let db =
@@ -568,6 +590,9 @@ mod tests {
         assert_eq!(reconciler.reconcile_due(17).await.unwrap(), 0);
     }
 
+    /// The reconciler re-installs every active surface's binding on each sweep,
+    /// with the structural defaults. That re-install must never undo the
+    /// operator's own choice about agent text on the row.
     #[tokio::test]
     async fn reconcile_sweeps_keep_the_operators_agent_text_choice() {
         use cairn_core::channels::bindings::{MESSAGE_CLASSES_ALL, MESSAGE_CLASS_AGENT_TEXT};
@@ -634,6 +659,9 @@ mod tests {
         }
     }
 
+    /// Under Turso a conflicting `INSERT OR IGNORE` changes no row but still
+    /// advances the table's rowid allocator, so `MAX(rowid)` is exactly what a
+    /// pass that re-binds already-bound surfaces moves.
     #[tokio::test]
     async fn a_steady_pass_inserts_no_bindings_and_a_new_surface_still_binds() {
         let db = Arc::new(
@@ -1087,6 +1115,8 @@ mod tests {
         let _ = issue;
     }
 
+    /// Counts every Discord call, whatever it is, so a pass that should touch
+    /// nothing can say so.
     #[derive(Default)]
     struct CountingDiscordApi {
         calls: AtomicUsize,
@@ -1188,8 +1218,11 @@ mod tests {
         }
     }
 
-    // WHY: the core sweep removes this project's surfaces and bindings by key, so no later pass
-    // owes a Discord call.
+    /// Deleting a project through the routed delete leaves the reconciler
+    /// nothing to do: its surfaces and bindings are swept by project key, so no
+    /// pass afterwards recreates, repairs, or binds a Discord channel for it.
+    /// The sweep of every channel table is asserted in core's
+    /// `routed_delete_sweeps_channel_state`; this is its Discord half.
     #[tokio::test]
     async fn routed_project_delete_quiets_discord_reconciliation() {
         let db =
@@ -1492,8 +1525,9 @@ pub async fn ensure_surface(
     let kind_name = kind.as_str().to_string();
     let project = project_key.to_ascii_lowercase();
     let find = || find_surface(db, &guild, &kind_name, &project, target_uri.as_deref());
-    // WHY: under Turso an ignored `INSERT OR IGNORE` still advances the rowid allocator, so look
-    // first.
+    // Look first: the ambient sweep ensures every live category's home on
+    // every pass, and an ignored insert still advances the AUTOINCREMENT
+    // sequence under Turso. The insert stays OR IGNORE for concurrent ensures.
     if let Some(row) = find().await? {
         return Ok(row);
     }
@@ -1617,8 +1651,10 @@ impl DiscordSurfaceReconciler {
             (),
             DiscordSurface::from_row,
         ).await.map_err(|error| error.to_string())?;
-        // WHY: under Turso an ignored `INSERT OR IGNORE` still advances the rowid allocator, so
-        // bind only the missing.
+        // Under Turso an ignored `INSERT OR IGNORE` still commits a write
+        // transaction and advances the rowid allocator, so re-binding every
+        // active surface on every pass is a standing writer. Bind only the
+        // ones that are missing.
         let bound =
             cairn_core::channels::ledger::bound_conversation_targets(&self.binding_db, "discord")
                 .await?;
@@ -1713,8 +1749,8 @@ impl DiscordSurfaceReconciler {
                         let (title, description) = self.issue_seed_metadata(target).await?;
                         let body = render_issue_seed(&title, description.as_deref(), target);
                         let id = self.api.send_message(parent, &body).await?;
-                        // WHY: persist the seed, the remote idempotency key, before creating the
-                        // thread.
+                        // The seed is the remote idempotency key. Persist it before
+                        // thread creation so every retry addresses the same object.
                         self.persist_seed(row.id, id).await?;
                         id
                     }
@@ -1722,8 +1758,9 @@ impl DiscordSurfaceReconciler {
                 match self.api.create_public_thread(parent, seed, &name).await {
                     Ok(id) => Ok((id, Some(seed))),
                     Err(create_error) => {
-                        // WHY: Discord threads started from a message share its snowflake, so an
-                        // ambiguous success is recoverable.
+                        // Discord threads created from messages share the starter
+                        // message's snowflake. An ambiguous success is therefore
+                        // recoverable by inspecting that stable id.
                         match self.api.inspect_channel(seed).await {
                             Ok(remote) if remote.parent_id == Some(parent) => {
                                 Ok((remote.channel_id, Some(seed)))
@@ -1935,10 +1972,14 @@ impl DiscordSurfaceReconciler {
             return Ok(());
         };
         let (kind, classes) = match row.kind {
+            // The ambient channel belongs to the whole project: threads may
+            // speak there, and no operator ask is ever carried there.
             SurfaceKind::AmbientHome => (
                 cairn_core::channels::bindings::BindingKind::Ambient,
                 cairn_core::channels::bindings::MESSAGE_CLASS_AGENT_TEXT,
             ),
+            // A thread or issue speaking in its own channel is the point of the
+            // surface, so structural rows carry the agent-text grant too.
             SurfaceKind::ProjectCategory
             | SurfaceKind::ThreadChannel
             | SurfaceKind::UnmanagedHome
@@ -1969,6 +2010,8 @@ impl DiscordSurfaceReconciler {
     }
 }
 
+/// The `(conversation, target_uri)` key a surface's binding is stored under,
+/// once the surface has both a target and a remote channel.
 fn binding_key(row: &DiscordSurface) -> Option<(String, String)> {
     let (Some(target), Some(remote)) = (row.target_uri.as_deref(), row.remote_channel_id) else {
         return None;

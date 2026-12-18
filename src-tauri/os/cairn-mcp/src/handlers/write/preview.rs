@@ -27,6 +27,13 @@ pub(super) struct ChangePreviewEvent {
     call: usize,
 }
 
+/// Whether a stored change tool-use input is preview-shaped — its tool result is
+/// a preview report and it participates in the apply round-trip. An explicit
+/// `preview` boolean wins; when it is absent (the case for a bare
+/// `mode:"rename"` call, which defaults to the preview path without the agent
+/// passing `preview:true`), a rename change item makes the call preview-shaped.
+/// This is what lets the transcript-event matcher recognize a rename preview
+/// even though `preview:true` is not literally in its input.
 pub(super) fn input_is_preview_shaped(input: &serde_json::Value) -> bool {
     if let Some(explicit) = input.get("preview").and_then(|value| value.as_bool()) {
         return explicit;
@@ -116,8 +123,9 @@ async fn find_current_change_event(
             let run_id = run_id.clone();
             let tool_use_id = tool_use_id.clone();
             Box::pin(async move {
-                // WHY: archive teardown rewrites event rows to git coordinates, so only live rows
-                // can match a preview.
+                // Live-only reader (no archival reconstruction): change-preview
+                // matching runs during an active session, before teardown
+                // rewrites events to coordinates. It never sees an archived row.
                 let mut rows = conn
                     .query(
                         "SELECT sequence, data
@@ -142,10 +150,23 @@ async fn find_current_change_event(
         .map_err(|e| e.to_string())
 }
 
+/// How long a preview waits for the assistant event carrying its own tool use
+/// when the run has no message still streaming. The tool call reaches the host
+/// over the MCP callback while the event arrives over the provider's output
+/// stream, so neither is ordered against the other; this covers ordinary
+/// persistence lag.
 const PREVIEW_EVENT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the wait may extend while the run still has an open message
+/// stream. A provider can dispatch one tool use while later tool uses of the
+/// same message are still streaming, and the Claude reader holds the finished
+/// assistant event until the message's trailing usage arrives, so the event
+/// lands only when the whole message ends.
 const PREVIEW_EVENT_STREAM_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 const PREVIEW_EVENT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// [`find_current_change_event`], waiting for the event to be persisted: for
+/// [`PREVIEW_EVENT_GRACE`], and past it for as long as the run still has a
+/// message streaming, up to [`PREVIEW_EVENT_STREAM_CAP`].
 async fn await_current_change_event(
     orch: &Orchestrator,
     run_id: &str,
@@ -189,6 +210,9 @@ async fn await_current_change_event(
     }
 }
 
+/// MCP carries no provider tool-use id. Match the unanswered write in the
+/// current turn, not the latest transcript event: another call's result may
+/// already follow the assistant message containing this preview.
 async fn correlate_preview_call(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -254,6 +278,7 @@ async fn run_has_open_message_stream(db: &cairn_core_base::storage::LocalDb, run
     .unwrap_or(false)
 }
 
+/// The receipt is the pending record for this call, once its tool result lands.
 async fn register_preview_event(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -388,6 +413,8 @@ async fn load_tool_result_for_event(
         .map_err(|e| e.to_string())
 }
 
+/// The sequence of the assistant event in `run_id` that carries the tool use
+/// `tool_use_id`: the transcript event a write call answers.
 pub(super) async fn tool_use_event_sequence(
     db: &cairn_core_base::storage::LocalDb,
     run_id: &str,
@@ -447,8 +474,8 @@ pub(super) async fn preview_change(
     }
 
     let worktree = std::path::Path::new(&request.cwd);
-    // WHY: preview resolves only the immutable coordinate and never reserves or
-    // replays the branch, even while a batch owns its projection.
+    // Resolve only the immutable read coordinate: preview never reserves a write
+    // or prepares/replays the branch, even while a batch owns its projection.
     let initial_snapshot = if payload.changes.iter().enumerate().any(|(index, change)| {
         !scratch.items.contains_key(&index)
             && matches!(target_family(&change.target), Ok(TargetFamily::File))
@@ -512,12 +539,15 @@ pub(super) async fn preview_change(
     }) {
         target_hashes.push(logical_snapshot::hash_namespace(&initial_snapshot));
     }
+    // Planned bytes also come from inputs no file hash covers (inherited
+    // definitions, host packages); bind the preview to what it showed.
     if !effects.is_empty() {
         target_hashes.push(
             cairn_core::internal::resource_support::values::resource_file_effects_hash(effects)
                 .into(),
         );
     }
+    // A store plan binds both the store commit it was made on and its bytes.
     if let Some(plan) = store {
         target_hashes.push(plan.effects_hash().into());
     }
@@ -531,6 +561,10 @@ pub(super) async fn preview_change(
             continue;
         }
 
+        // Rename preview: compute the edit set read-only and report one entry per
+        // edited file, pushing a target hash for every edited/moved path so the
+        // apply round-trip's drift guard rejects a stale apply. A move's new path
+        // hashes as "missing" on both preview and apply, so the guard still holds.
         if item.mode == ChangeMode::Rename
             && matches!(target_family(&item.target), Ok(TargetFamily::File))
         {
@@ -644,8 +678,8 @@ pub(super) async fn preview_change(
             }
         };
 
-        // WHY: a Workspace library item's planned effects are the whole answer, because
-        // the dry-run dispatcher would read the checkout, not the store.
+        // A Workspace library item's planned effects are the whole answer: the
+        // dry-run dispatcher would consult the checkout, not the store.
         if let Some(plan) = store.filter(|plan| plan.mutations.contains_key(&index)) {
             applied.push(super::workspace_store::planned(index, item, plan).into());
             index += 1;
@@ -709,6 +743,8 @@ pub(super) async fn preview_change(
             })
             .collect::<Vec<_>>();
 
+        // Preview never fences: resolve allowing escape so an out-of-worktree
+        // crossing is reported in the change report rather than rejected.
         match prepare_file_changes_with_snapshot(worktree, &batch, true, snapshot.clone(), effects)
         {
             Ok((prepared, summaries)) => {
@@ -751,6 +787,9 @@ pub(super) async fn preview_change(
         }
     }
 
+    // The preview itself succeeded; failing to register it for `mode:"apply"`
+    // only costs the by-reference apply, so it is said plainly rather than
+    // reported as a failed change.
     let (event_uri, apply_uri, apply_unavailable) = match register_preview_event(orch, request).await {
         Ok((event_uri, apply_uri)) => (Some(event_uri), Some(apply_uri), None),
         Err(reason) => (
@@ -774,6 +813,7 @@ pub(super) async fn preview_change(
         apply_uri,
         apply_unavailable,
         target_hashes,
+        // A preview applies nothing, so it is never a replay to suppress.
         replayed: None,
         held_publications: Vec::new(),
         advance_pending: None,
@@ -804,6 +844,9 @@ pub(super) async fn handle_apply_change(
     let Some(run_id) = request.run_id.as_deref() else {
         return Some("Invalid payload: mode=apply requires current run_id".to_string());
     };
+    // Apply is the step that writes, so it — not the read-only preview — carries
+    // the commit_msg that commits the landed edits. Without one, the message
+    // is written from the previewed call's targets once it is loaded.
     let apply_commit_msg = payload.commit_msg.clone();
     let target = &payload.changes[0].target;
     let Some((address, event_seq, call)) = parse_apply_target(target) else {
@@ -887,6 +930,8 @@ pub(super) async fn handle_apply_change(
         Err(error) => return Some(format!("Preview result is not a change report: {error}")),
     };
 
+    // New receipts are pending until their own tool result is marked applied or
+    // stale. Legacy receipts used the assistant event as both address and state.
     let (status_seq, status) = if let Some(call) = call {
         let receipt = preview_report
             .apply_uri
@@ -912,6 +957,8 @@ pub(super) async fn handle_apply_change(
         Err(error) => return Some(format!("Stored preview payload is invalid: {error}")),
     };
     original_payload.preview = Some(false);
+    // The apply call's commit_msg lands the edits; the stored preview carried
+    // none (a preview writes nothing).
     let derived = apply_commit_msg.is_none();
     original_payload.commit_msg = apply_commit_msg.or_else(|| {
         cairn_common::change_validation::derived_commit_message(
@@ -936,8 +983,13 @@ pub(super) async fn handle_apply_change(
             )
         });
 
-    // WHY: this view must plan the same normalized items the apply plans, or a valid
-    // preview fails to apply.
+    // The transcript stores the resource call, while preview hashes name its
+    // lowered files. Re-plan into a separate view for loading and hashing
+    // those files; the apply itself is handed the original resource items so
+    // its own planning re-derives their typed file effects. That planning runs
+    // on the normalized items (a string `"true"` the planner would refuse is
+    // already a boolean) and leaves out the ones normalization refused, so
+    // this view is planned the same way or a valid preview fails to apply.
     let stored_value = match serde_json::to_value(&original_payload) {
         Ok(value) => value,
         Err(error) => {
@@ -1101,6 +1153,8 @@ pub(super) async fn handle_apply_change(
     }
 }
 
+/// Carry prepared logical effects forward across resource boundaries and renames
+/// without performing the host writes that the apply interpreter may perform.
 fn update_snapshot(snapshot: &mut logical_snapshot::LogicalSnapshot, prepared: &[PreparedChange]) {
     for change in prepared {
         match change {
@@ -1129,6 +1183,8 @@ fn hash_preview_target(
     worktree: &std::path::Path,
     target: &str,
 ) -> Result<cairn_core::internal::callback::write_report::TargetHash, String> {
+    // Only explicit host capabilities may consult disk, never a relative target
+    // that failed logical validation.
     if target
         .strip_prefix("file:")
         .is_some_and(|path| std::path::Path::new(path).is_absolute())

@@ -20,6 +20,8 @@ pub enum CairnError {
     Internal(String),
 }
 
+/// Tauri commands and other host code return Result<T, String>.
+/// This impl lets `?` propagate CairnError through those boundaries.
 impl From<CairnError> for String {
     fn from(e: CairnError) -> String {
         e.to_string()

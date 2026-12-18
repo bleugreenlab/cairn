@@ -1,3 +1,8 @@
+//! A reviewed artifact written through the artifact write handler wakes the
+//! node that reviews it, exactly once, whoever wrote it. These drive the
+//! engine's review edge through the callback surface, so they sit with the
+//! handler; the review topology is core's test-utils fixture.
+
 use cairn_core::internal::orchestrator::attention_push::latest_push_fingerprint;
 use cairn_core::internal::orchestrator::attention_push::stamp_delivered;
 use cairn_core::internal::orchestrator::attention_push::Wake;
@@ -5,12 +10,18 @@ use cairn_core::internal::orchestrator::lifecycle::review_push_testing::*;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
+/// Who edits the child's plan: the parent coordinator's run, the builder's own
+/// run, or the desktop operator, whose request carries no run.
 enum PlanEditor {
     Parent,
     Builder,
     Operator,
 }
 
+/// The review fixture with a parent: issue `i-rev` hangs from coordinator
+/// `j-coord` (on its own issue, with run `r-coord`) through the parent edge,
+/// `j-watch` subscribes to it as a second watcher, and builder `j-prod` holds
+/// an unconfirmed plan that both have already been told about and read.
 async fn seed_reviewed_plan() -> Orchestrator {
     let orch = seed_plan_under_parent().await;
     run_review_push(&orch).await;
@@ -24,6 +35,8 @@ async fn seed_reviewed_plan() -> Orchestrator {
     orch
 }
 
+/// Patch the plan through the artifact write door as `editor`. The caller runs
+/// the readiness edge, so two edits can land before any push for the first.
 async fn edit_plan_as(orch: &Orchestrator, editor: PlanEditor) {
     let run_id = match editor {
         PlanEditor::Parent => Some("r-coord".to_string()),
@@ -77,6 +90,9 @@ async fn plan_head_writer(db: &LocalDb) -> Option<String> {
     .unwrap()
 }
 
+/// A reviewer that writes into its child's artifact made the new reviewable
+/// state, so it is not woken with "ready for review" about its own edit. Every
+/// other watcher still is.
 #[tokio::test]
 async fn the_parent_that_edits_its_childs_artifact_is_not_told_of_its_own_edit() {
     let orch = seed_reviewed_plan().await;
@@ -99,6 +115,8 @@ async fn the_parent_that_edits_its_childs_artifact_is_not_told_of_its_own_edit()
     assert_eq!(watcher[0].content_ref, "cairn://p/prj/7/1/builder/plan");
 }
 
+/// The builder revising its own artifact is the case the review push exists
+/// for: the parent is woken as it always was.
 #[tokio::test]
 async fn the_builder_revising_its_own_artifact_still_wakes_the_parent() {
     let orch = seed_reviewed_plan().await;
@@ -120,6 +138,10 @@ async fn the_builder_revising_its_own_artifact_still_wakes_the_parent() {
     assert!(pending(&orch, "j-prod").await.is_empty());
 }
 
+/// The builder revises its plan and, before any push for that revision exists,
+/// the parent patches one sentence. The head is the parent's, but the change
+/// since the parent was last told is not all its own: it has not been shown
+/// the builder's revision, so it is woken (to read the head, which holds both).
 #[tokio::test]
 async fn a_parent_edit_over_an_unseen_builder_revision_still_wakes_the_parent() {
     let orch = seed_reviewed_plan().await;
@@ -142,6 +164,9 @@ async fn a_parent_edit_over_an_unseen_builder_revision_still_wakes_the_parent() 
     assert_eq!(pending(&orch, "j-watch").await.len(), 1);
 }
 
+/// The operator editing from the desktop is a different principal from the
+/// parent, even when the edit is made on its behalf: the parent did not make
+/// the change and must hear of it.
 #[tokio::test]
 async fn an_operator_edit_from_the_desktop_still_wakes_the_parent() {
     let orch = seed_reviewed_plan().await;
@@ -165,6 +190,10 @@ async fn an_operator_edit_from_the_desktop_still_wakes_the_parent() {
 
 const PLAN_URI: &str = "cairn://p/prj/7/1/builder/plan";
 
+/// A builder that messages its parent and revises its handed-off artifact in
+/// one turn wakes the parent once, in either order: the review rides along
+/// with the message, and the one delivery names the artifact. A watcher the
+/// builder did not message is still woken.
 #[tokio::test]
 async fn an_update_messaged_in_the_same_turn_rides_along_with_the_message() {
     for message_first in [true, false] {
@@ -211,6 +240,9 @@ async fn an_update_messaged_in_the_same_turn_rides_along_with_the_message() {
     }
 }
 
+/// A builder that silently changes its PR is what a reviewer most needs to
+/// hear about: with no message in the turn that made the change (including
+/// one sent in an earlier turn), the parent is woken once.
 #[tokio::test]
 async fn an_update_without_a_message_in_its_turn_wakes_the_parent_once() {
     let orch = seed_reviewed_plan().await;
@@ -233,6 +265,9 @@ async fn an_update_without_a_message_in_its_turn_wakes_the_parent_once() {
     assert_eq!(parent[0].content_ref, PLAN_URI);
 }
 
+/// The parent has already started the turn the message woke (the message is
+/// delivered) when the builder's update lands: the update waits for the
+/// parent's next tool boundary or resume and does not start a turn of its own.
 #[tokio::test]
 async fn an_update_landing_mid_turn_on_the_message_starts_no_second_turn() {
     let orch = seed_reviewed_plan().await;
@@ -255,6 +290,8 @@ async fn an_update_landing_mid_turn_on_the_message_starts_no_second_turn() {
     assert_eq!(parent[0].wake, Wake::Passive);
 }
 
+/// Use the artifact writer's actual declared contract, rather than inserting an
+/// unconfirmed row that an ungated writer could never produce.
 async fn gated_output_fixture(name: &str, policy: &str) -> (Orchestrator, String) {
     let db = test_db().await;
     seed(&db, "initial").await;
@@ -386,7 +423,8 @@ async fn gated_report_and_arbitrary_declared_output_wake_thread_then_confirmatio
             format!("cairn://p/prj/7/1/builder/{name}")
         );
         assert!(pending(&orch, "j-prod").await.is_empty());
-        // WHY: deliver every copy before confirmation so a new receipt cannot hide in coalescing.
+        // Other explicit subscribers may also receive this review. Deliver all
+        // copies before confirmation so a new receipt cannot hide in coalescing.
         for recipient in [owner.as_str(), "j-watch"] {
             let rows = pending(&orch, recipient).await;
             let ids = rows.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
@@ -468,6 +506,7 @@ async fn auto_node_output_and_task_return_are_confirmed_and_never_reviewable() {
         vec![1, 1],
         "both real writers persist ungated output confirmed"
     );
+    // Older delegated returns were stored unconfirmed despite having no gate.
     orch.db
         .local
         .execute(

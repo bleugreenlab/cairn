@@ -1,3 +1,7 @@
+//! The resolved-resource reconcile pass backs off an owed cleanup it cannot
+//! finish. The stuck resource is a resolved issue's running terminal, whose
+//! stop is the callback host's.
+
 use cairn_core::internal::execution::resolution_cleanups::testing::{
     schedule, stuck_orchestrator, NOW,
 };

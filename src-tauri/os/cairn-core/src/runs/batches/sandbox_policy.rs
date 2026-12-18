@@ -73,8 +73,9 @@ fn apply_safe_jj_workspace_refresh_status_carveout(
 /// This is structural, not inferable from the path. A job's execution home is an
 /// ordinary detached Git checkout carrying no `.jj` markers — on disk it is
 /// indistinguishable from the project's live checkout — yet one is the agent's
-/// own writable home and the other is read-only for agents, non-negotiably. The
-/// surface that spawns the process states which it holds.
+/// own writable home and the other is read-only for agents, non-negotiably. A
+/// caller that knows which it holds says so; only the ambient host path, whose
+/// cwd is either the agent's jj residence or the live checkout, may infer it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunCheckout {
     /// The agent's own checkout: its jj residence, or its execution home.
@@ -84,6 +85,17 @@ pub enum RunCheckout {
 }
 
 impl RunCheckout {
+    /// Classify a cwd that is known to be either the agent's jj residence or the
+    /// project's live checkout. An execution home is neither, so a surface that
+    /// runs in one must state its class instead of calling this.
+    pub fn infer(cwd: &str) -> Self {
+        if cairn_core_base::jj::is_jj_dir(std::path::Path::new(cwd)) {
+            Self::AgentOwned
+        } else {
+            Self::ProjectLive
+        }
+    }
+
     pub fn is_project_live(self) -> bool {
         matches!(self, Self::ProjectLive)
     }
@@ -120,6 +132,15 @@ impl RunConfinement {
         }
     }
 
+    /// The spawn-seam form of this decision.
+    pub fn into_confinement(self) -> sandbox::Confinement {
+        match self {
+            Self::Fenced { policy, .. } => sandbox::Confinement::Fenced(*policy),
+            Self::CredentialFloor => sandbox::Confinement::CredentialFloor,
+            Self::DeclaredCheck => sandbox::Confinement::for_branch_code(),
+        }
+    }
+
     /// The executor's name for this decision, given the checkout a fenced
     /// profile was shaped for.
     pub fn sandbox_mode(
@@ -140,7 +161,8 @@ impl RunConfinement {
 /// canonical main checkout (the worktree `cwd` only when the project's
 /// repository is unresolved), so a branch cannot declare its own.
 ///
-/// One reading answers every shell item of an executor-dispatched batch.
+/// One reading answers every command of a batch: a host spawn asks about its
+/// one command, an executor-dispatched batch about each of its shell items.
 pub struct DeclaredChecks {
     checks: std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
     scripts: std::collections::BTreeSet<String>,
@@ -252,19 +274,80 @@ pub async fn is_declared_check(
         .declares(command)
 }
 
+/// Decide what a process spawned for a run is wrapped in.
+///
+/// Two separate questions are answered here. The fence dial decides whether a
+/// *fence* profile exists, and nothing else does. Whether the spawn carries the
+/// operator credential boundary is not the dial's question: every agent spawn
+/// does, under `allow`, with no resolvable run identity (a project terminal an
+/// agent created is an agent's process all the same), after an accepted dev
+/// command, and when the OS cannot sandbox at all. The one
+/// exception is a project-declared check in the agent's own checkout, which
+/// runs as the check cadences do (see [`RunConfinement::DeclaredCheck`]).
+pub async fn resolve_run_confinement(
+    orch: &Orchestrator,
+    cwd: &str,
+    checkout_kind: RunCheckout,
+    run_id: Option<&str>,
+    project_id: Option<&str>,
+    command: Option<&str>,
+) -> RunConfinement {
+    resolve_run_confinement_for(
+        orch,
+        cwd,
+        checkout_kind,
+        run_id,
+        project_id,
+        command,
+        PolicyHost::Runner,
+    )
+    .await
+}
+
+/// Resolve only explicit/session grants for transport. The resident executor
+/// supplies defaults from its own account, not from the runner's environment.
+pub async fn resolve_resident_run_confinement(
+    orch: &Orchestrator,
+    cwd: &str,
+    checkout_kind: RunCheckout,
+    run_id: Option<&str>,
+    project_id: Option<&str>,
+    command: Option<&str>,
+) -> RunConfinement {
+    resolve_run_confinement_for(
+        orch,
+        cwd,
+        checkout_kind,
+        run_id,
+        project_id,
+        command,
+        PolicyHost::Executor,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum PolicyHost {
+    Runner,
+    Executor,
+}
+
 fn run_fence_policy(
     checkout: &std::path::Path,
     readonly: bool,
     deny_read: Vec<std::path::PathBuf>,
+    host: PolicyHost,
 ) -> sandbox::SandboxPolicy {
     let mut policy = if readonly {
         sandbox::SandboxPolicy::for_readonly_checkout(checkout, &[], deny_read)
     } else {
         sandbox::SandboxPolicy::for_run(checkout, &[], deny_read)
     };
-    // WHY: clear defaults before applying grants: an explicit grant can name a
-    // runner-default path and must not be lost by subtracting paths later.
-    policy.writable_extra.clear();
+    if matches!(host, PolicyHost::Executor) {
+        // Clear defaults before applying grants: an explicit grant can name a
+        // runner-default path and must not be lost by subtracting paths later.
+        policy.writable_extra.clear();
+    }
     policy
 }
 
@@ -289,15 +372,14 @@ pub fn resident_sandbox_policy(
     }
 }
 
-/// Resolve only explicit/session grants for transport. The resident executor
-/// supplies defaults from its own account, not from the runner's environment.
-pub async fn resolve_resident_run_confinement(
+async fn resolve_run_confinement_for(
     orch: &Orchestrator,
     cwd: &str,
     checkout_kind: RunCheckout,
     run_id: Option<&str>,
     project_id: Option<&str>,
     command: Option<&str>,
+    host: PolicyHost,
 ) -> RunConfinement {
     use crate::authorization::fence::resolve_fence_policy;
 
@@ -307,8 +389,8 @@ pub async fn resolve_resident_run_confinement(
     let classified = classified.as_deref();
 
     // The checkout decides the fenced profile's shape. The live checkout is
-    // read-only for a fenced agent and non-grantable with it: a denial there
-    // is answered with a plain explanation rather than a fence prompt, since no
+    // read-only for a fenced agent and non-grantable with it: run_one routes a
+    // denial there to a plain explanation rather than a fence prompt, since no
     // grant can publish through someone else's working tree.
     let readonly_non_worktree = checkout_kind.is_project_live();
 
@@ -430,7 +512,7 @@ pub async fn resolve_resident_run_confinement(
     // grants flow into either policy, but `for_readonly_checkout` drops any grant
     // that lies within (or contains) the checkout, so a grant can never re-open it.
     let checkout = std::path::Path::new(cwd);
-    let mut policy = run_fence_policy(checkout, readonly_non_worktree, deny_read);
+    let mut policy = run_fence_policy(checkout, readonly_non_worktree, deny_read, host);
     apply_session_grants(&mut policy, &granted);
     if !readonly_non_worktree {
         apply_safe_jj_workspace_refresh_status_carveout(&mut policy, checkout, classified);
@@ -467,7 +549,7 @@ mod tests {
         let explicit = std::path::Path::new("/etc/hosts");
         let defaults = sandbox::default_writable_extra();
         for readonly in [false, true] {
-            let mut policy = run_fence_policy(checkout, readonly, vec![]);
+            let mut policy = run_fence_policy(checkout, readonly, vec![], PolicyHost::Executor);
             let serialized = serde_json::to_value(resident_sandbox_policy(&policy)).unwrap();
             assert_eq!(serialized["writableExtra"], serde_json::json!([]));
             let wire: cairn_common::executor_protocol::ResidentSandboxPolicy =

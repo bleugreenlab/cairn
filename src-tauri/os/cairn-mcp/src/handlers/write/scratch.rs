@@ -1,3 +1,4 @@
+//! Route executor replica addresses without resolving any host path.
 use super::file_mutations::FileChangePayload;
 use super::types::{mode_name, AppliedChange, TargetHash};
 use cairn_common::executor_paths::parse_node_scratch_target;

@@ -48,7 +48,7 @@ fn nonblank(s: &str) -> bool {
     !s.trim().is_empty()
 }
 /// A contribution that names no run: Cairn's own ([`file_system_request`]) or
-/// an operator's ([`file_operator_adopt`], [`file_operator_slot`]). There is no run to wake and no
+/// an operator's ([`file_operator_adopt`]). There is no run to wake and no
 /// owner to tell. It decides delivery only, never what is allowed.
 fn runless(c: &RequestContribution) -> bool {
     c.run_id.is_empty()
@@ -1116,7 +1116,6 @@ pub async fn file_request_from_issue(
         || !nonblank(&input.contribution.owner_uri)
         || !nonblank(&input.contribution.rationale)
         || input.contribution.filer_appearance.is_some()
-        || input.contribution.origin_uri == STORAGE_SETTINGS_ORIGIN
     {
         return Err(error(
             "filing requires normalized identity and verified run attribution",
@@ -1125,19 +1124,6 @@ pub async fn file_request_from_issue(
     db.exclusive(move |conn| {
         let input = input_owned.clone();
         Box::pin(async move {
-            if input.kind == RequestKind::SecretSlot {
-                if let Some(open) =
-                    open_for_key(conn, &input.workspace_id, input.coalescing_key.as_deref())
-                        .await?
-                {
-                    if open.requesters.iter().any(is_settings_contribution) {
-                        return Err(error(format!(
-                            "The operator is setting up slot {} from Settings → Storage; ask again once it is filled",
-                            open.target.as_deref().unwrap_or_default()
-                        )));
-                    }
-                }
-            }
             let filed = file_conn(conn, &input, now).await?;
             if let Some(generation) = filing_generation.filter(|_| filed.created) {
                 conn.execute(
@@ -1272,7 +1258,6 @@ pub async fn file_system_request(
 ) -> DbResult<FiledOperatorRequest> {
     let c = &input.contribution;
     if !input.kind.filed_by_cairn()
-        || c.origin_uri == STORAGE_SETTINGS_ORIGIN
         || !runless(c)
         || c.filer_appearance.is_some()
         || !nonblank(&input.workspace_id)
@@ -1353,108 +1338,6 @@ pub async fn file_operator_adopt(
     })
     .await
 }
-pub async fn file_operator_slot(
-    db: &LocalDb,
-    input: &NormalizedRequest,
-    now: i64,
-) -> DbResult<FiledOperatorRequest> {
-    let Some(target) = settings_slot(input) else {
-        return Err(error(
-            "an operator files from Settings → Storage only a workspace storage_backend secret_slot for one origin, naming no run, under its own verified appearance, with nothing waiting",
-        ));
-    };
-    let name = target.slot.name;
-    let audience = target.slot.audience.unwrap_or_default();
-    let input_owned = input.clone();
-    db.exclusive(move |conn| {
-        let input = input_owned.clone();
-        let (name, audience) = (name.clone(), audience.clone());
-        Box::pin(async move {
-            if let Some(open) =
-                open_for_key(conn, &input.workspace_id, input.coalescing_key.as_deref()).await?
-            {
-                if !open.requesters.iter().all(is_settings_contribution) {
-                    return Err(error(format!(
-                        "An open request already asks for slot {name} ({}); answer it there or choose another name",
-                        open.uri
-                    )));
-                }
-                let existing = open.requesters.iter().find_map(frozen_audience);
-                if existing.as_deref() != Some(audience.as_str()) {
-                    return Err(error(format!(
-                        "Slot {name} is already being set up for {}",
-                        existing.as_deref().unwrap_or("another origin")
-                    )));
-                }
-            }
-            file_conn(conn, &input, now).await
-        })
-    })
-    .await
-}
-pub async fn open_request_for_key(
-    db: &LocalDb,
-    workspace_id: &str,
-    key: &str,
-) -> DbResult<Option<OperatorRequest>> {
-    let (workspace_id, key) = (workspace_id.to_string(), key.to_string());
-    db.read(move |conn| {
-        let (workspace_id, key) = (workspace_id.clone(), key.clone());
-        Box::pin(async move { open_for_key(conn, &workspace_id, Some(&key)).await })
-    })
-    .await
-}
-fn settings_slot(input: &NormalizedRequest) -> Option<cairn_common::secret_slot::SecretSlotTarget> {
-    use cairn_common::secret_slot::{SecretSlotTarget, SlotConsumerSpec, SlotScope, KIND};
-    let c = &input.contribution;
-    let target: SecretSlotTarget =
-        serde_json::from_value(c.normalized_target.get("slot")?.clone()).ok()?;
-    let spec = &target.slot;
-    let key = format!("{KIND}:{}:{}", spec.scope.key(), spec.name);
-    let admitted = input.kind == RequestKind::SecretSlot
-        && spec.scope == SlotScope::Workspace
-        && spec.consumer == SlotConsumerSpec::StorageBackend
-        && spec.audience.as_deref().is_some_and(nonblank)
-        && !target.rotate
-        && target.suggested_import.is_none()
-        && input.target.as_deref() == Some(spec.name.as_str())
-        && input.coalescing_key.as_deref() == Some(key.as_str())
-        && input.target_identity == format!("{}/{}", spec.scope.key(), spec.name)
-        && nonblank(&input.workspace_id)
-        && is_settings_contribution(c)
-        && c.wake_destination.is_empty()
-        && c.owner_uri.is_empty()
-        && c.waiting.is_empty()
-        && !c.answered_by_call
-        && c.rationale == STORAGE_SETTINGS_RATIONALE;
-    admitted.then_some(target)
-}
-fn frozen_audience(c: &RequestContribution) -> Option<String> {
-    c.normalized_target
-        .get("slot")?
-        .get("slot")?
-        .get("audience")?
-        .as_str()
-        .map(str::to_string)
-}
-async fn open_for_key(
-    conn: &TrackedConnection,
-    workspace_id: &str,
-    key: Option<&str>,
-) -> DbResult<Option<OperatorRequest>> {
-    let request = text(
-        conn,
-        "SELECT r.id FROM requests r JOIN request_cohorts c ON c.id=r.cohort_id \
-          WHERE c.workspace_id=?1 AND c.coalescing_key=?2 AND c.state='open' AND r.state='open' \
-          ORDER BY r.id LIMIT 1",
-        params![workspace_id, key],
-    )
-    .await?;
-    match request {
-        Some(id) => get_conn(conn, &id).await,
-        None => Ok(None),
-    }
-}
 /// What an operator's `adopt` must agree with in storage, read in the
 /// transaction that files it. The PR's reservation is held for this round,
 /// and the issue holding it is the contribution's origin; the owner is that
@@ -1534,7 +1417,6 @@ pub async fn file_address_request(
         || !nonblank(&input.contribution.owner_uri)
         || !nonblank(&input.contribution.rationale)
         || input.contribution.filer_appearance.is_some()
-        || input.contribution.origin_uri == STORAGE_SETTINGS_ORIGIN
     {
         return Err(error(
             "filing requires normalized identity and verified run attribution",
@@ -5605,287 +5487,6 @@ mod tests {
         let told = told(&db).await;
         assert!(told.is_empty(), "{told:?}");
     }
-    const S3_ORIGIN: &str = "https://s3.example.com:443";
-    fn storage_slot(name: &str, audience: &str) -> cairn_common::secret_slot::SecretSlotTarget {
-        use cairn_common::secret_slot::{
-            SecretSlotSpec, SecretSlotTarget, SlotConsumerSpec, SlotField, SlotScope,
-        };
-        SecretSlotTarget {
-            slot: SecretSlotSpec {
-                name: name.into(),
-                scope: SlotScope::Workspace,
-                label: name.into(),
-                description: None,
-                fields: vec![SlotField {
-                    name: "accessKeyId".into(),
-                    label: "Access key ID".into(),
-                    optional: false,
-                }],
-                consumer: SlotConsumerSpec::StorageBackend,
-                audience: Some(audience.into()),
-            },
-            suggested_import: None,
-            rotate: false,
-        }
-    }
-    fn slot_filing(
-        target: &cairn_common::secret_slot::SecretSlotTarget,
-        mut contribution: RequestContribution,
-    ) -> NormalizedRequest {
-        let name = &target.slot.name;
-        contribution.normalized_target = json!({
-            "slot": target,
-            "filing": {"target": target, "requirements": {"commits": []}},
-        });
-        NormalizedRequest {
-            workspace_id: "default".into(),
-            kind: RequestKind::SecretSlot,
-            target: Some(name.clone()),
-            target_identity: format!("ws/{name}"),
-            coalescing_key: Some(format!("secret_slot:ws:{name}")),
-            contribution,
-        }
-    }
-    fn settings_filing(name: &str, audience: &str) -> NormalizedRequest {
-        let (principal, appearance) = desktop(DESKTOP_OPERATOR_CREDENTIAL_REF);
-        slot_filing(
-            &storage_slot(name, audience),
-            RequestContribution {
-                id: String::new(),
-                request_id: String::new(),
-                origin_uri: STORAGE_SETTINGS_ORIGIN.into(),
-                run_id: String::new(),
-                principal,
-                wake_destination: String::new(),
-                owner_uri: String::new(),
-                answered_by_call: false,
-                rationale: STORAGE_SETTINGS_RATIONALE.into(),
-                waiting: vec![],
-                requirements: RequestRequirements::default(),
-                minimum_target: None,
-                normalized_target: Value::Null,
-                active: true,
-                satisfied_by_attempt: None,
-                withdrawal: None,
-                filer_appearance: Some(appearance),
-                created_at: 0,
-            },
-        )
-    }
-    fn agent_slot_filing(name: &str, audience: &str) -> NormalizedRequest {
-        let contribution = input(RequestKind::SecretSlot, "cairn://p/cairn/1", None).contribution;
-        let mut filing = slot_filing(&storage_slot(name, audience), contribution);
-        filing.contribution.requirements = RequestRequirements::default();
-        filing
-    }
-    #[tokio::test]
-    async fn the_settings_door_files_only_a_storage_backend_slot_naming_no_run() {
-        use cairn_common::secret_slot::{SlotConsumerSpec, SlotScope};
-        let db = db().await;
-        let canonical = || settings_filing("s3.cairn", S3_ORIGIN);
-        let reslot = |change: fn(&mut cairn_common::secret_slot::SecretSlotTarget)| {
-            let mut target = storage_slot("s3.cairn", S3_ORIGIN);
-            change(&mut target);
-            slot_filing(&target, canonical().contribution)
-        };
-        let mut refusals: Vec<(&str, NormalizedRequest)> = Vec::new();
-        let mut run = canonical();
-        run.contribution.run_id = "run".into();
-        refusals.push(("a run", run));
-        let mut missing = canonical();
-        missing.contribution.filer_appearance = None;
-        refusals.push(("no appearance", missing));
-        let mut runner = canonical();
-        runner.contribution.filer_appearance = Some(desktop(RUNNER_SESSION_CREDENTIAL_REF).1);
-        refusals.push(("the runner session", runner));
-        let mut elsewhere = canonical();
-        elsewhere.contribution.origin_uri = "cairn://p/cairn/1".into();
-        refusals.push(("another origin", elsewhere));
-        let mut destination = canonical();
-        destination.contribution.wake_destination = STORAGE_SETTINGS_ORIGIN.into();
-        refusals.push(("a destination", destination));
-        let mut owner = canonical();
-        owner.contribution.owner_uri = "cairn://p/cairn/devops".into();
-        refusals.push(("an owner", owner));
-        let mut waiting = canonical();
-        waiting.contribution.waiting = vec!["cairn://p/cairn/1".into()];
-        refusals.push(("waiting work", waiting));
-        let mut held = canonical();
-        held.contribution.answered_by_call = true;
-        refusals.push(("a held call", held));
-        let mut reworded = canonical();
-        reworded.contribution.rationale = "Please".into();
-        refusals.push(("another rationale", reworded));
-        let mut other_kind = canonical();
-        other_kind.kind = RequestKind::Rebuild;
-        refusals.push(("another kind", other_kind));
-        let mut rekeyed = canonical();
-        rekeyed.coalescing_key = Some("secret_slot:ws:s3.other".into());
-        refusals.push(("another key", rekeyed));
-        refusals.push((
-            "an mcp_server consumer",
-            reslot(|t| {
-                t.slot.consumer = SlotConsumerSpec::McpServer {
-                    server: "linear".into(),
-                }
-            }),
-        ));
-        refusals.push(("a rotation", reslot(|t| t.rotate = true)));
-        refusals.push(("no audience", reslot(|t| t.slot.audience = None)));
-        let mut project = reslot(|t| {
-            t.slot.scope = SlotScope::Project {
-                project_id: "p".into(),
-            }
-        });
-        project.target_identity = "project:p/s3.cairn".into();
-        project.coalescing_key = Some("secret_slot:project:p:s3.cairn".into());
-        refusals.push(("a project scope", project));
-        for (why, filing) in &refusals {
-            assert!(file_operator_slot(&db, filing, 1).await.is_err(), "{why}");
-        }
-        assert_eq!(count(&db, "requests").await, 0);
-
-        let filed = file_operator_slot(&db, &canonical(), 2).await.unwrap();
-        assert!(filed.created);
-        let [asker] = filed.request.requesters.as_slice() else {
-            panic!("one contribution");
-        };
-        assert!(asker.run_id.is_empty());
-        assert!(is_settings_contribution(asker));
-    }
-    #[tokio::test]
-    async fn a_slot_cohort_never_spans_the_operator_and_an_agent() {
-        let db = db().await;
-        let agent = file_request(&db, &agent_slot_filing("s3.cairn", S3_ORIGIN), 1)
-            .await
-            .unwrap();
-        let refused = file_operator_slot(&db, &settings_filing("s3.cairn", S3_ORIGIN), 2)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            refused.contains("already asks for slot s3.cairn"),
-            "{refused}"
-        );
-        assert!(refused.contains(&agent.request.uri), "{refused}");
-        let unchanged = get_request(&db, &agent.request.id).await.unwrap().unwrap();
-        assert_eq!(unchanged.requesters, agent.request.requesters);
-        assert_eq!(
-            unchanged.member_request_ids,
-            agent.request.member_request_ids
-        );
-
-        let first = file_operator_slot(&db, &settings_filing("s3.archive", S3_ORIGIN), 3)
-            .await
-            .unwrap();
-        assert!(first.created);
-        let refused = file_request(&db, &agent_slot_filing("s3.archive", S3_ORIGIN), 4)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(refused.contains("setting up slot s3.archive"), "{refused}");
-        let again = file_operator_slot(&db, &settings_filing("s3.archive", S3_ORIGIN), 5)
-            .await
-            .unwrap();
-        assert!(!again.created);
-        assert_eq!(again.request.id, first.request.id);
-        assert_eq!(again.contribution_id, first.contribution_id);
-        let refused = file_operator_slot(
-            &db,
-            &settings_filing("s3.archive", "http://minio.lan:9000"),
-            6,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(
-            refused.contains(&format!(
-                "Slot s3.archive is already being set up for {S3_ORIGIN}"
-            )),
-            "{refused}"
-        );
-        let stored = get_request(&db, &first.request.id).await.unwrap().unwrap();
-        assert_eq!(stored.requesters.len(), 1);
-        assert_eq!(stored.revision, again.request.revision);
-    }
-    #[tokio::test]
-    async fn only_the_settings_door_takes_the_settings_origin() {
-        let db = db().await;
-        let mut agent = agent_slot_filing("s3.cairn", S3_ORIGIN);
-        agent.contribution.origin_uri = STORAGE_SETTINGS_ORIGIN.into();
-        assert!(file_request(&db, &agent, 1).await.is_err());
-        let mut system = cairn_filed();
-        system.contribution.origin_uri = STORAGE_SETTINGS_ORIGIN.into();
-        system.contribution.wake_destination = STORAGE_SETTINGS_ORIGIN.into();
-        system.contribution.owner_uri = STORAGE_SETTINGS_ORIGIN.into();
-        assert!(file_system_request(&db, &system, 1).await.is_err());
-        let mut address = input(RequestKind::CreateThread, STORAGE_SETTINGS_ORIGIN, None);
-        address.target = Some("cairn://p/cairn/new".into());
-        assert!(file_address_request(&db, &address, 1).await.is_err());
-        assert_eq!(count(&db, "requests").await, 0);
-
-        let marks = |origin: bool, runless: bool, operator: bool| {
-            let mut c = settings_filing("s3.cairn", S3_ORIGIN).contribution;
-            if !origin {
-                c.origin_uri = "cairn://p/cairn/1".into();
-            }
-            if !runless {
-                c.run_id = "run".into();
-            }
-            if !operator {
-                c.filer_appearance = None;
-            }
-            c
-        };
-        for origin in [true, false] {
-            for runless in [true, false] {
-                for operator in [true, false] {
-                    assert_eq!(
-                        is_settings_contribution(&marks(origin, runless, operator)),
-                        origin && runless && operator,
-                        "origin {origin}, runless {runless}, operator {operator}"
-                    );
-                }
-            }
-        }
-        let mut runner = marks(true, true, true);
-        runner.filer_appearance = Some(desktop(RUNNER_SESSION_CREDENTIAL_REF).1);
-        assert!(!is_settings_contribution(&runner));
-    }
-    #[tokio::test]
-    async fn a_settings_filing_tells_nobody() {
-        let db = db().await;
-        let filed = file_operator_slot(&db, &settings_filing("s3.cairn", S3_ORIGIN), 1)
-            .await
-            .unwrap();
-        let (p, s) = proof();
-        decline_request(
-            &db,
-            &filed.request.id,
-            filed.request.revision,
-            None,
-            "not now",
-            &p,
-            &s,
-            2,
-        )
-        .await
-        .unwrap();
-        let told = told(&db).await;
-        assert!(told.is_empty(), "{told:?}");
-        let kinds: Vec<String> = pending_outbox(&db, 200)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|item| item.kind)
-            .collect();
-        assert!(
-            kinds
-                .iter()
-                .all(|kind| kind == "changed" || kind == "request_settled"),
-            "{kinds:?}"
-        );
-    }
     /// A contribution's stored appearance is attribution, never authority. In
     /// this store its field and column (both spelled `filer_appearance`, a
     /// name nothing else carries) are touched only where contributions are
@@ -5927,15 +5528,13 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            reading(&["filer_appearance", "is_settings_contribution"]),
+            reading(&["filer_appearance"]),
             [
                 "contributions",
                 "file_request_from_issue",
                 "file_conn",
                 "file_system_request",
                 "file_operator_adopt",
-                "file_operator_slot",
-                "settings_slot",
                 "file_address_request",
             ]
         );

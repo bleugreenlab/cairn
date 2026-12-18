@@ -114,6 +114,7 @@ async fn closed_time_controls_window_and_live_straddle_holds_back_entire_suffix(
     )
     .await
     .unwrap();
+    // r2 reaches s4, pulling s2 back; r1 then pulls s1 back as well.
     assert!(build(&db, &owner).await.candidates.is_empty());
 }
 
@@ -164,6 +165,7 @@ async fn running_task_is_deferred_then_terminal_descendants_are_included_once() 
         .await
         .unwrap()
         .is_some());
+    // A terminal grandchild is found through its still-running task parent.
     db.execute_script(
         "INSERT INTO jobs(id,project_id,parent_job_id,status,created_at,updated_at)
            VALUES('grandchild','p','task','cancelled',180,1);
@@ -231,6 +233,8 @@ async fn reopened_task_invalidates_only_unevicted_scope_not_owner_live_tail() {
     );
     assert!(!is_stale(&db, &scope).await.unwrap());
     assert!(build(&db, &owner).await.candidates.is_empty());
+    // A range packed before its reconstruction outcomes were recorded is stale
+    // until it is packed again, which records them.
     db.execute(
         "UPDATE history_tier SET reconstruction_unverified=NULL WHERE scope_id=?1",
         (scope.clone(),),
@@ -398,6 +402,8 @@ async fn event_only_straddles_participate_in_discovery_and_closure() {
     let held = build(&db, &owner).await;
     assert!(held.skips.is_empty());
     assert_eq!(held.candidates[0].range.sessions, ["s1"]);
+    // The inverse edge matters too: a packed run must not name the live tail
+    // solely through an event's session coordinate.
     db.execute_script(
         "DELETE FROM events WHERE id='event-only';
          INSERT INTO events(id,run_id,session_id,sequence,event_type,data,created_at,timestamp)

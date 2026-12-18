@@ -1,12 +1,33 @@
+//! The durable fact log: one row per minted route fact.
+//!
+//! A row is an index entry, not a copy: it carries registry-typed fields that
+//! are bounded by the minter, and a pointer (`record_ref`, `record_id`) to the
+//! canonical record that holds the content. The fact log worker consumes rows
+//! in id order through two claims: `indexed_at` (the index lane, which wakes
+//! threads and decides whether any route matches) and `route_state` (the route
+//! lane, which runs matched routes one row at a time).
+//!
+//! Thread wakes do not go out per row: the index lane folds each matching row
+//! into one pending `fact_log_wakes` row per (thread job, source), which the
+//! worker delivers once its settle window closes.
+
 use super::{DbError, DbResult, LocalDb, RowExt};
 use crate::turso::params;
 
+/// How minting decides that a fact is a redelivery rather than a new row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogDedupe {
+    /// The identity is per event: any existing row with the same
+    /// `(source, identity)` means this mint is a redelivery.
     Unique,
+    /// The identity is a state: a mint is skipped only when the latest row for
+    /// the same `(source, record_ref)` already holds this identity, so a state
+    /// that changes and changes back is recorded each time it transitions.
     Transition,
 }
 
+/// The lane outcome a row carries. `pending` is the index lane's queue,
+/// `queued` the route lane's.
 pub mod route_state {
     pub const PENDING: &str = "pending";
     pub const UNMATCHED: &str = "unmatched";
@@ -28,6 +49,7 @@ pub struct NewFact {
     pub record_id: Option<String>,
     pub fields_json: String,
     pub summary: Option<String>,
+    /// `active` or `away`, decided by the minter at decision time.
     pub presence: String,
     pub actor_job_id: Option<String>,
     pub origin_principal_json: Option<String>,
@@ -83,6 +105,9 @@ fn from_row(row: &crate::turso::Row) -> DbResult<FactRow> {
     })
 }
 
+/// Insert one fact, applying the source's dedupe rule in the same statement so
+/// two minters racing on one redelivery cannot both land a row. Returns the
+/// new row id, or `None` when the dedupe rule held the row back.
 pub async fn insert_fact(db: &LocalDb, fact: NewFact, dedupe: LogDedupe) -> DbResult<Option<i64>> {
     let guard = match dedupe {
         LogDedupe::Unique => "NOT EXISTS (SELECT 1 FROM fact_log WHERE source=?2 AND identity=?3)",
@@ -126,6 +151,9 @@ pub async fn insert_fact(db: &LocalDb, fact: NewFact, dedupe: LogDedupe) -> DbRe
     .await
 }
 
+/// Claim the oldest row the index lane has not seen. The claim is one
+/// conditional UPDATE, so two processes sharing the database never both
+/// index a row.
 pub async fn claim_for_index(db: &LocalDb, now_ms: i64) -> DbResult<Option<FactRow>> {
     let sql = format!(
         "UPDATE fact_log SET indexed_at=?1 WHERE id=(SELECT MIN(id) FROM fact_log WHERE indexed_at IS NULL) AND indexed_at IS NULL RETURNING {COLUMNS}"
@@ -143,6 +171,8 @@ pub async fn claim_for_index(db: &LocalDb, now_ms: i64) -> DbResult<Option<FactR
     .await
 }
 
+/// Record what the index lane decided: the route outcome it reached and the
+/// thread wakes it delivered.
 pub async fn set_index_outcome(
     db: &LocalDb,
     id: i64,
@@ -163,6 +193,10 @@ pub async fn set_index_outcome(
     Ok(())
 }
 
+/// Claim the oldest row queued for the route lane, marking it `running`. A
+/// queued row minted before `stale_before_ms` is marked `stale` instead and the
+/// next one is considered: a burst that piled up behind a stuck route must not
+/// replay minutes-old notifications.
 pub async fn claim_next_queued(db: &LocalDb, stale_before_ms: i64) -> DbResult<Option<FactRow>> {
     let sql = format!(
         "UPDATE fact_log SET route_state='running' WHERE id=(SELECT MIN(id) FROM fact_log WHERE route_state='queued') AND route_state='queued' RETURNING {COLUMNS}"
@@ -205,14 +239,31 @@ pub async fn finish(db: &LocalDb, id: i64, state: &str, note: Option<&str>) -> D
     Ok(())
 }
 
+/// What a restart found and settled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Recovery {
     pub interrupted: u64,
     pub stale: u64,
+    /// Rows the index lane had claimed but not settled, handed back to it.
     pub reindexed: u64,
+    /// Coalesced wakes that were mid-delivery, handed back to the drain.
     pub requeued_wakes: u64,
 }
 
+/// Settle rows a previous process left mid-flight.
+///
+/// The route lane is at-most-once: a row that was `running` becomes
+/// `interrupted` and never re-fires. Unindexed rows older than
+/// `stale_before_ms` become `stale` without being indexed.
+///
+/// The index lane and the wake drain are idempotent instead, because every
+/// recipient they owe is a delivery receipt unique per (fact, recipient): a
+/// row the index lane had claimed but not settled is indexed again (a receipt
+/// it already wrote is found, not duplicated, and its row is not folded into
+/// the wake twice), and a wake caught mid-delivery returns to pending. Its
+/// receipts keep whatever binding they reached: a receipt bound to a message
+/// id is re-settled into exactly that message, and a queued one is carried
+/// by the next attempt. Nothing is inferred from a message row.
 pub async fn recover_on_start(
     db: &LocalDb,
     now_ms: i64,
@@ -250,6 +301,8 @@ pub async fn recover_on_start(
     })
 }
 
+/// Which rows a read covers. A project view holds that project's rows only; the
+/// workspace view holds every row, including the project-less ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactScope {
     Project(String),
@@ -261,6 +314,7 @@ pub struct FactFilter {
     pub scope: FactScope,
     pub source: Option<String>,
     pub since_ms: Option<i64>,
+    /// Inclusive row id bounds: the range a coalesced wake cites.
     pub from_id: Option<i64>,
     pub to_id: Option<i64>,
     pub limit: i64,
@@ -291,6 +345,8 @@ pub async fn list_facts(db: &LocalDb, filter: FactFilter) -> DbResult<Vec<FactRo
     .await
 }
 
+/// Up to `limit` rows of `source` after `after_id`, oldest first: a cursor
+/// walk for a consumer that settles rows in log order.
 pub async fn list_facts_after(
     db: &LocalDb,
     source: &str,
@@ -305,6 +361,7 @@ pub async fn list_facts_after(
     .await
 }
 
+/// All sources after `after_id`, oldest first, for cross-source consumers.
 pub async fn list_all_facts_after(
     db: &LocalDb,
     after_id: i64,
@@ -334,6 +391,9 @@ fn scope_params(scope: &FactScope) -> (i64, Option<String>) {
     }
 }
 
+/// The newest producer-minted row of each source in a scope: the route
+/// Playground's sampled facts. Route-generated rows are excluded because a
+/// route cannot fire on them, so they would be a misleading sample.
 pub async fn latest_per_source(db: &LocalDb, scope: &FactScope) -> DbResult<Vec<FactRow>> {
     let (scoped, project) = scope_params(scope);
     db.query_all(
@@ -362,6 +422,8 @@ pub async fn latest_for_source(
     .await
 }
 
+/// The newest row of `source` that records `record_ref`, through
+/// `idx_fact_log_subject`: how a canonical record finds the fact minted for it.
 pub async fn latest_fact_for_subject(
     db: &LocalDb,
     source: &str,
@@ -375,6 +437,8 @@ pub async fn latest_fact_for_subject(
     .await
 }
 
+/// [`latest_fact_for_subject`] for many records in one query: the newest row
+/// of `source` for each of `record_refs` that has one, in id order.
 pub async fn facts_for_subjects(
     db: &LocalDb,
     source: &str,
@@ -398,12 +462,16 @@ pub async fn facts_for_subjects(
     .await
 }
 
+/// Which sources one prune pass covers. A source with its own retention is
+/// pruned by name; the default retention covers every other source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PruneSelector {
     Source(String),
     Except(Vec<String>),
 }
 
+/// The `source` predicate a selector stands for, and the source it binds as
+/// `?3` (if any).
 fn selector_sql(selector: &PruneSelector) -> (String, Vec<String>) {
     match selector {
         PruneSelector::Source(source) => ("source=?3".to_string(), vec![source.clone()]),
@@ -435,6 +503,8 @@ async fn delete_batch(
     }
 }
 
+/// Delete up to `batch` rows minted before `older_than_ms`. A row the route
+/// lane still owns (`queued`, `running`) is never pruned out from under it.
 pub async fn prune(
     db: &LocalDb,
     selector: &PruneSelector,
@@ -448,6 +518,9 @@ pub async fn prune(
     delete_batch(db, sql, &sources, older_than_ms, batch).await
 }
 
+/// Delete up to `batch` settled coalesced wakes opened before
+/// `older_than_ms`, under the same per-source retention as their rows. A
+/// pending wake is never pruned: it still owes a delivery.
 pub async fn prune_wakes(
     db: &LocalDb,
     selector: &PruneSelector,
@@ -461,9 +534,12 @@ pub async fn prune_wakes(
     delete_batch(db, sql, &sources, older_than_ms, batch).await
 }
 
+/// Delete up to `batch` settled delivery receipts settled before
+/// `older_than_ms`. A queued or delivering receipt is never pruned: it still
+/// owes a delivery, or is bound to one being settled.
 pub async fn prune_receipts(db: &LocalDb, older_than_ms: i64, batch: i64) -> DbResult<u64> {
-    // WHY: a request_settled receipt is the subscription's dedupe record and must
-    // outlive the receipt window while its recipient job exists.
+    // A named request stays subscribable long after the ordinary receipt
+    // window. Keep its dedupe receipt for as long as the recipient job exists.
     db.execute(
         "DELETE FROM delivery_receipts WHERE id IN (
             SELECT id FROM delivery_receipts r
@@ -476,21 +552,32 @@ pub async fn prune_receipts(db: &LocalDb, older_than_ms: i64, batch: i64) -> DbR
     .await
 }
 
+/// One coalesced wake: every row of one source owed to one stable recipient
+/// within one settle window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactWake {
     pub id: i64,
+    /// `thread:<threads.id>` or `job:<jobs.id>`: who the wake is owed to.
     pub recipient_key: String,
+    /// The job the wake was delivered to; `None` until it is.
     pub job_id: Option<String>,
+    /// The highest level any folded row reached the recipient at.
     pub level: String,
     pub source: String,
+    /// The route the wake reads as: the clause of its loudest folded match.
     pub clause_ref: String,
+    /// The rows' shared project, or `None` when they are project-less or span
+    /// projects; either way the workspace view is the one that holds them all.
     pub project_id: Option<String>,
     pub first_row_id: i64,
     pub last_row_id: i64,
     pub count: i64,
     pub opened_at: i64,
     pub deliver_after: i64,
+    /// `None` while pending.
     pub delivered_at: Option<i64>,
+    /// `delivering` while claimed, then the wake route's outcome
+    /// (`delivered`, `suppressed`, `dropped`, `failed: …`) or `interrupted`.
     pub delivered_action: Option<String>,
 }
 
@@ -515,31 +602,53 @@ fn wake_from_row(row: &crate::turso::Row) -> DbResult<FactWake> {
     })
 }
 
+/// One matched row, to be folded into its recipient's pending wake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeMatch {
+    /// `thread:<threads.id>` or `job:<jobs.id>`.
     pub recipient_key: String,
     pub source: String,
+    /// The route that reached the recipient at `level`.
     pub clause_ref: String,
+    /// `passive`, `wake` or `interrupt`: how loudly this match reaches it.
     pub level: String,
     pub project_id: Option<String>,
     pub row_id: i64,
+    /// The row's `minted_at`. Windows are measured on mint time, so a backlog
+    /// the index lane works through late coalesces the way it would have live.
     pub at_ms: i64,
 }
 
+/// How long a pending wake waits for more rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WakeWindow {
+    /// Quiet time after the latest row before the wake is due (debounce).
     pub settle_ms: i64,
+    /// The cap: a wake is due no later than this long after its first row,
+    /// so a continuous stream still delivers once per window.
     pub max_window_ms: i64,
 }
 
+/// The clause-ref namespace of a project-wide notice's delivery. A wake's
+/// level, not this prefix, decides how it is delivered; the prefix is identity
+/// only, distinct from direct addressing so a node can mute project-wide
+/// notices apart from it.
 pub const PASSIVE_PROJECT_FACT_REF_PREFIX: &str = "project-passive:";
 
+/// Rank of a stored wake level, for `level = max(level, new)` in SQL.
 const LEVEL_RANK_SQL: &str = "CASE {} WHEN 'interrupt' THEN 2 WHEN 'wake' THEN 1 ELSE 0 END";
 
 fn level_rank(expr: &str) -> String {
     LEVEL_RANK_SQL.replace("{}", expr)
 }
 
+/// Fold one matched row into its (recipient, source) pending wake, opening one
+/// when none is still open, and return the wake's id. A wake is open while its
+/// `deliver_after` lies beyond the row's time; each joining row pushes
+/// `deliver_after` to `at + settle` but never past `opened_at + max_window`.
+/// The wake's level only rises, and its clause is the clause of the match that
+/// last raised it, so a passive route never quiets a louder one in either
+/// order.
 pub async fn coalesce_wake(db: &LocalDb, matched: WakeMatch, window: WakeWindow) -> DbResult<i64> {
     db.write(move |conn| {
         let matched = matched.clone();
@@ -548,6 +657,8 @@ pub async fn coalesce_wake(db: &LocalDb, matched: WakeMatch, window: WakeWindow)
     .await
 }
 
+/// [`coalesce_wake`] inside the caller's transaction, so a delivery receipt
+/// and the wake that carries it commit together.
 pub async fn coalesce_wake_conn(
     conn: &super::TrackedConnection,
     matched: &WakeMatch,
@@ -611,6 +722,9 @@ pub async fn coalesce_wake_conn(
     }
 }
 
+/// Raise a still-pending wake to `level` (and the clause that reached it) when
+/// that is louder than what it holds: a receipt it carries gained a louder
+/// reason after the row was folded.
 pub async fn raise_wake_level_conn(
     conn: &super::TrackedConnection,
     id: i64,
@@ -628,6 +742,10 @@ pub async fn raise_wake_level_conn(
     Ok(())
 }
 
+/// Keep a still-pending wake from coming due before `not_before_ms`. Paces a
+/// burst whose deliveries would each launch a turn, such as the rebuild
+/// subscriptions one boot fires: the drain delivers them at their spaced
+/// instants rather than all at once.
 pub async fn hold_wake_until_conn(
     conn: &super::TrackedConnection,
     id: i64,
@@ -641,6 +759,8 @@ pub async fn hold_wake_until_conn(
     Ok(())
 }
 
+/// Claim the oldest wake due by `due_by_ms` for delivery, stamping it
+/// `delivering` at `now_ms`. One conditional UPDATE, so a wake is claimed once.
 pub async fn claim_due_wake(
     db: &LocalDb,
     due_by_ms: i64,
@@ -662,6 +782,7 @@ pub async fn claim_due_wake(
     .await
 }
 
+/// Record a claimed wake's outcome and the job it reached, if any.
 pub async fn finish_wake(
     db: &LocalDb,
     id: i64,
@@ -676,6 +797,8 @@ pub async fn finish_wake(
     Ok(())
 }
 
+/// Hand a claimed wake back to the drain, due again at `deliver_after`: its
+/// recipient could not take it yet (a deferral, a session still starting).
 pub async fn requeue_wake(db: &LocalDb, id: i64, deliver_after: i64) -> DbResult<()> {
     db.execute(
         "UPDATE fact_log_wakes SET delivered_at=NULL, delivered_action=NULL, deliver_after=?2 WHERE id=?1",
@@ -685,6 +808,7 @@ pub async fn requeue_wake(db: &LocalDb, id: i64, deliver_after: i64) -> DbResult
     Ok(())
 }
 
+/// The wakes with these ids, in id order. Ids a prune removed are absent.
 pub async fn get_wakes(db: &LocalDb, ids: &[i64]) -> DbResult<Vec<FactWake>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -845,6 +969,7 @@ mod tests {
             "A again is a transition"
         );
         assert_eq!(count_facts(&db).await.unwrap(), 3);
+        // Another issue's state is its own subject.
         assert!(insert_fact(
             &db,
             fact("attention", "A", "cairn://p/cairn/2", 5),
@@ -878,6 +1003,8 @@ mod tests {
             .unwrap();
         assert_eq!(claim_for_index(&db, 13).await.unwrap(), None);
 
+        // The first queued row is too old by the time the route lane reaches
+        // it, so it goes stale and the second is claimed.
         let running = claim_next_queued(&db, 1).await.unwrap().unwrap();
         assert_eq!(running.id, second.id);
         assert_eq!(running.route_state, route_state::RUNNING);
@@ -911,6 +1038,7 @@ mod tests {
             .unwrap();
         claim_next_queued(&db, 0).await.unwrap().unwrap();
         claim_for_index(&db, 100).await.unwrap().unwrap();
+        // Claimed by the index lane, then the runner stopped before settling it.
         let indexing = insert_fact(&db, fact("s", "indexing", "r", 300), LogDedupe::Unique)
             .await
             .unwrap()
@@ -1129,12 +1257,15 @@ mod tests {
         let due = claim_due_wake(&db, 70, 1).await.unwrap().unwrap();
         assert_eq!(due.id, first);
         assert_eq!(due.delivered_action.as_deref(), Some("delivering"));
+        // A row after the window closed opens a fresh wake.
         let next = coalesce_wake(&db, matched("j", "s", 6, 75), WINDOW)
             .await
             .unwrap();
         assert_ne!(next, first);
     }
 
+    /// A wake's level is the maximum of its folded matches, in either order,
+    /// and its clause is the one that reached that level.
     #[tokio::test]
     async fn a_wake_keeps_the_loudest_level_any_folded_match_reached() {
         let db = crate::storage::migrated_test_db("fact-log-coalesce-level.db").await;

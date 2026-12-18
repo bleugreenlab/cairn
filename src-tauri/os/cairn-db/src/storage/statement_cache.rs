@@ -1,3 +1,5 @@
+//! Read statements prepared once and re-bound for the rest of a transaction.
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -5,6 +7,19 @@ use turso::{params::IntoParams, Row, Statement};
 
 use super::{DbResult, TrackedConnection};
 
+/// Read statements prepared on one connection, each SQL text at most once, and
+/// re-bound for every use.
+///
+/// Translating SQL is most of what a short indexed read costs, so a pass that
+/// asks the same questions of every job in an execution prepares each question
+/// once instead of once per job. A statement belongs to its connection, so a
+/// cache lives no longer than the one transaction attempt that borrowed it.
+///
+/// Reads only. A statement run here is not watched for an engine-internal
+/// commit the way [`TrackedConnection::query`] watches one, and is not counted
+/// as in flight. Each read takes the rows it wants and resets its statement
+/// before returning, so no statement is left mid-step when the caller writes
+/// on the same connection.
 pub struct StatementCache<'c> {
     conn: &'c TrackedConnection,
     prepared: Mutex<HashMap<String, Statement>>,
@@ -18,6 +33,8 @@ impl<'c> StatementCache<'c> {
         }
     }
 
+    /// The connection the statements are prepared on, for reads that do not
+    /// go through the cache.
     pub fn connection(&self) -> &'c TrackedConnection {
         self.conn
     }
@@ -37,6 +54,7 @@ impl<'c> StatementCache<'c> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The first row `sql` returns for `params`, if any.
     pub async fn first(&self, sql: &str, params: impl IntoParams) -> DbResult<Option<Row>> {
         let mut statement = self.statement(sql).await?;
         let row = {
@@ -47,6 +65,7 @@ impl<'c> StatementCache<'c> {
         Ok(row?)
     }
 
+    /// Every row `sql` returns for `params`.
     pub async fn all(&self, sql: &str, params: impl IntoParams) -> DbResult<Vec<Row>> {
         let mut statement = self.statement(sql).await?;
         let collected = async {
@@ -68,6 +87,9 @@ mod tests {
     use super::*;
     use crate::storage::RowExt;
 
+    /// Each SQL text is prepared once however often it is read, a statement
+    /// re-bound with new parameters answers for them, and a read that stops at
+    /// the first of several rows leaves the connection free to write.
     #[tokio::test]
     async fn a_statement_is_prepared_once_and_rebound_for_each_read() {
         let db = crate::storage::migrated_test_db("statement-cache").await;

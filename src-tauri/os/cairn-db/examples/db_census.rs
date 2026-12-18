@@ -1,3 +1,49 @@
+//! Storage census of a Cairn database CLONE (cairn/5545, tenet 1303).
+//!
+//! Measures what the database holds, what grows, and what the history tier
+//! would move, so retention windows and the hot budget are set from numbers.
+//! Never point it at the live file. docs/database.md "Taking a census" owns
+//! the procedure: scripts/db-census-window.ts runs a prebuilt consumer on a
+//! complete same-volume APFS clone, with monitored checkpoint budgets and
+//! clone creation through verified deletion bounded to 900 seconds. Running
+//! captures are approximate and carry TAKEN_WHILE_RUNNING; operator-approved
+//! quiescent copies carry TAKEN. Keep the .db filename and all three files.
+//! Every subcommand refuses a database inside a live Cairn data directory.
+//! Select explicit steps: fold writes the supplied clone; delete-probe creates
+//! a sibling clone and is prohibited on the bounded in-place path, as is reclaim.
+//! Longer workloads use the documented exceptional copy procedures.
+//! scripts/db-census.ts caps each process's memory and renders the report.
+//!
+//! Each subcommand prints one JSON document on stdout:
+//!
+//!   fold <db>                            TRUNCATE-checkpoint the clone's logical log
+//!   tables <db> <as_of_unix_s>           per-table rows, payload bytes, 30-day growth
+//!   history <db> <as_of_unix_s>          history bytes by owner class and resolution age
+//!   sample <db> <as_of_unix_s>           the daily live census (`storage::census`), for
+//!                                        scoring its estimates against `tables`
+//!   sample-days <db> <as_of> <days>      that many daily censuses replayed on the clone,
+//!                                        to score the pooled estimates
+//!   sql <db> <statement>                 one ad-hoc statement, rows as JSON
+//!   reclaim <db> <dest> [--rehearse] [--cap-gb N] [--fold-mib N] [--stop-after-mib N]
+//!                                        the bounded reclaim copy (`storage::reclaim`)
+//!                                        into <dest>, then its verification; with
+//!                                        --stop-after-mib, a partial copy and no
+//!                                        verification (the fold-size probe); with
+//!                                        --rehearse, every step but the row copy,
+//!                                        leaving no <dest> (minutes, not hours)
+//!   delete-probe <db> <pages> [rows]     delete the oldest events a page per write,
+//!                                        on a sibling clone of <db>
+//!
+//! These are clone-only measurements, not a live instrument. Tables are walked
+//! in rowid ranges of 50k rows (one span of `events` reads about 100 MB), a
+//! table with sparse rowids is read in one statement, and `history` loads the
+//! skeleton tables whole. `reclaim` enforces its own memory cap (default 8 GB)
+//! inside the process, beside the cap `scripts/db-census.ts` polls from
+//! outside.
+//!
+//! Usage:
+//!   cargo run --release -p cairn-db --example db_census -- tables <clone>/cairn.db 1793332400
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -16,13 +62,20 @@ use serde_json::{json, Value as Json};
 type Res<T> = Result<T, String>;
 
 const DAY_S: i64 = 86_400;
+/// Rowid span per range read. Large rows make a span expensive, not long:
+/// every read here is its own statement on a clone.
 const SPAN: i64 = 50_000;
+/// Above this many spans the rowids are not dense enough to walk by range.
 const MAX_SPANS: i64 = 200_000;
-// WHY: equals cairn-transport's startup FOLD_THRESHOLD_BYTES, which cairn-db cannot import.
+/// The production fold threshold (`db_maintenance::FOLD_THRESHOLD_BYTES`).
 const FOLD_BYTES: u64 = 16 * 1024 * 1024;
+/// Issue statuses after which an issue's executions are resolved history.
 const RESOLVED_ISSUE: &[&str] = &["merged", "closed", "done", "complete", "failed"];
+/// Resolution-age windows (days) the hot-window projection is reported for.
 const WINDOWS: &[i64] = &[7, 14, 30, 60, 90];
 
+/// Columns tried, in order, as a table's creation time. A row's age only
+/// measures growth when the column is stamped once, at insert.
 const CREATED_COLUMNS: &[&str] = &[
     "created_at",
     "occurred_at_ms",
@@ -52,11 +105,14 @@ const CREATED_COLUMNS: &[&str] = &[
     "computed_at",
 ];
 
+/// Fallback age columns that are rewritten in place: a recent value means the
+/// row was touched, not that it is new, so they never count as growth.
 const UPDATED_COLUMNS: &[&str] = &["updated_at", "updated_at_unix_ms"];
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The database, and for `reclaim` the destination.
     let paths = if args.first().map(String::as_str) == Some("reclaim") {
         2
     } else {
@@ -98,6 +154,8 @@ async fn main() {
     }
 }
 
+/// Refuse a path inside a live Cairn data directory. A path that does not end
+/// in `.db` is refused by `LocalDb::open` itself.
 fn check_path(path: &str) -> Res<()> {
     refuse_live_directory(Path::new(path))
 }
@@ -211,6 +269,8 @@ async fn columns(conn: &TrackedConnection, table: &str) -> Res<Vec<Column>> {
         .collect())
 }
 
+/// A table's age column, the multiplier that turns unix seconds into its unit,
+/// and whether it is a creation time (growth) rather than a touch time.
 async fn time_column(
     conn: &TrackedConnection,
     table: &str,
@@ -264,6 +324,8 @@ async fn rowid_bounds(conn: &TrackedConnection, table: &str) -> Res<(i64, i64)> 
     Ok((int(&lo[0]), int(&hi[0])))
 }
 
+/// Rowid ranges covering `[lo, hi]`, or one unbounded range when the rowids
+/// are too sparse to walk.
 fn spans(lo: i64, hi: i64) -> Vec<String> {
     if hi < lo {
         return Vec::new();
@@ -359,6 +421,8 @@ async fn tables(path: &str, as_of: i64) -> Res<Json> {
     }))
 }
 
+/// Token throughput from `token_rollup` (hour buckets in unix seconds): the
+/// denominator for bytes per billion tokens.
 async fn token_summary(conn: &TrackedConnection, as_of: i64) -> Res<Json> {
     let total = "input_tokens + cache_read_tokens + cache_create_tokens + output_tokens";
     let window = |days: i64| {
@@ -394,12 +458,19 @@ async fn token_summary(conn: &TrackedConnection, as_of: i64) -> Res<Json> {
     }))
 }
 
+/// Who a run's history belongs to, which decides whether the sweep can see it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Owner {
+    /// An execution whose history is final: its issue resolved, or it was
+    /// superseded and finished.
     Resolved,
+    /// An execution still live, under an unresolved issue.
     Active,
+    /// A thread's own jobs and their children: no issue ever resolves them.
     Thread,
+    /// A job with neither an execution nor a thread (chats and orphans).
     Unowned,
+    /// Rows whose run or job no longer exists.
     Orphaned,
 }
 
@@ -425,6 +496,7 @@ struct Job {
 #[derive(Default, Clone)]
 struct Tally {
     events_rows: i64,
+    /// Rows the archival sweep already compressed in place (`storage_mode` not `full`).
     compressed_rows: i64,
     events_bytes: i64,
     derived_bytes: i64,
@@ -455,6 +527,7 @@ impl Tally {
     }
 }
 
+/// Sum `value` per `key` over a table walked by rowid range.
 async fn per_key(
     conn: &TrackedConnection,
     table: &str,
@@ -487,6 +560,7 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
     let conn = db.connect().await.map_err(|e| e.to_string())?;
     let started = Instant::now();
 
+    // Small skeleton tables, loaded whole.
     let mut issues: HashMap<String, (bool, i64)> = HashMap::new();
     for r in rows(
         &conn,
@@ -501,6 +575,7 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
             (RESOLVED_ISSUE.contains(&status.as_str()), int(&r[2])),
         );
     }
+    // execution id -> (resolved, resolved_at)
     let mut executions: HashMap<String, (bool, i64)> = HashMap::new();
     for r in rows(
         &conn,
@@ -553,6 +628,8 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
         .collect();
     eprintln!("skeleton loaded in {:.1}s", started.elapsed().as_secs_f64());
 
+    // A job's owner: walk to the root job, which carries the thread or the
+    // execution; the execution decides resolved or active.
     let classify = |job_id: &str| -> (Owner, Option<String>, String) {
         let mut id = job_id.to_string();
         let mut thread = None;
@@ -582,6 +659,7 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
         }
     };
 
+    // Per-run history.
     let mut per_run: HashMap<String, Tally> = HashMap::new();
     let events_payload = payload_of(&conn, "events").await?;
     let by_mode = per_key(
@@ -636,6 +714,7 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
         per_run.entry(run).or_default().tokens += sum;
     }
 
+    // Per-job history (embeddings, skyline) joins the job's classification directly.
     let mut per_job: HashMap<String, i64> = HashMap::new();
     for (job, (_, bytes)) in embeddings {
         *per_job.entry(job).or_default() += bytes;
@@ -645,6 +724,7 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
         *per_job.entry(job).or_default() += bytes;
     }
 
+    // Per-execution pack bytes (the git range packs still inline in execution_history).
     let mut pack_bytes: HashMap<String, i64> = HashMap::new();
     for r in rows(
         &conn,
@@ -682,6 +762,7 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
         attribute(owner, exec, agent, &tally);
     }
 
+    // Resolved executions by resolution age, and the hot set each window keeps.
     let mut ages: Vec<(i64, i64, &Tally, i64)> = Vec::new();
     for (exec, tally) in &by_execution {
         if let Some((true, at)) = executions.get(exec) {
@@ -738,6 +819,9 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
         slot.2 += pack;
     }
 
+    // The per-execution estimate the budget orders candidates by: bytes from
+    // the event row count alone (one index count per run), checked against the
+    // measured bytes of every resolved execution.
     let (sum_rows, sum_bytes, sum_xy, sum_xx, sum_tokens) = ages.iter().fold(
         (0f64, 0f64, 0f64, 0f64, 0f64),
         |(r, b, xy, xx, tk), (_, _, t, _)| {
@@ -769,6 +853,8 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
                 .get(((errors.len() as f64 - 1.0) * q) as usize)
                 .copied()
         };
+        // The budget sums estimates over the oldest candidates, so the error
+        // that matters is on the sum of the oldest thousand, not one execution.
         let mut oldest: Vec<&(i64, i64, &Tally, i64)> = ages.iter().collect();
         oldest.sort_by_key(|(_, at, ..)| *at);
         let (est, act) = oldest
@@ -805,10 +891,15 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
         "always_hot_bytes": always_hot,
         "estimators": estimators,
         "inline_pack_bytes_total": pack_bytes.values().sum::<i64>(),
+        // One row per resolved execution, for fitting estimators offline:
+        // [age_days, events_rows, compressed_rows, events_bytes, derived_bytes, tokens, inline_pack_bytes]
         "resolved_executions": ages.iter().map(|(age, _, t, pack)| json!([age, t.events_rows, t.compressed_rows, t.events_bytes, t.derived_bytes, t.tokens, pack])).collect::<Vec<_>>(),
     }))
 }
 
+/// The live instrument (`storage::census`), run against the clone exactly as
+/// the runner runs it daily, so its estimates can be scored against `tables`.
+/// Its archive is a sibling `archive` directory of the clone, normally absent.
 async fn sample(path: &str, as_of: i64) -> Res<Json> {
     let (db, open_s) = open(path).await?;
     let archive = Path::new(path)
@@ -823,6 +914,11 @@ async fn sample(path: &str, as_of: i64) -> Res<Json> {
     Ok(doc)
 }
 
+/// `days` daily censuses ending at `as_of`, each taken after the ones before
+/// it, against the one clone. The data stays put while each day's windows land
+/// elsewhere, so the last census shows what pooling across days does to the
+/// sampling error. Prints the last census, with each day's duration, slowest
+/// read and payload.
 async fn sample_days(path: &str, as_of: i64, days: i64) -> Res<Json> {
     let (db, open_s) = open(path).await?;
     let archive = Path::new(path)
@@ -852,6 +948,7 @@ async fn sample_days(path: &str, as_of: i64, days: i64) -> Res<Json> {
     Ok(doc)
 }
 
+/// One read-only statement against the clone, rows as JSON arrays.
 async fn adhoc(path: &str, sql: &str) -> Res<Json> {
     let (db, _) = open(path).await?;
     let conn = db.connect().await.map_err(|e| e.to_string())?;
@@ -876,6 +973,11 @@ async fn adhoc(path: &str, sql: &str) -> Res<Json> {
     Ok(json!({"ms": started.elapsed().as_secs_f64() * 1000.0, "rows": out}))
 }
 
+/// The bounded reclaim copy of the clone into `dest`, then its verification.
+/// The copy's own memory guard enforces `--cap-gb`; a failed copy removes
+/// `dest` itself. A passing verification still leaves `dest` for the caller
+/// to measure and delete. With `--rehearse`, every step but the row copy,
+/// and `dest` is removed afterwards.
 async fn reclaim(path: &str, dest: &str, options: &[&str]) -> Res<Json> {
     let mut limits = ReclaimLimits::with_cap(8_000_000_000);
     let mut rehearsal = false;
@@ -969,6 +1071,10 @@ async fn reclaim(path: &str, dest: &str, options: &[&str]) -> Res<Json> {
     ))
 }
 
+/// The `reclaim` document. `passed` is the verdict a swap may act on; the
+/// duplicates the copy dropped and the tables without a retention rule are
+/// raised to the top beside it because an operator should see them, though
+/// neither fails the copy.
 fn reclaim_report(
     started: Instant,
     copy_s: f64,
@@ -996,6 +1102,9 @@ fn reclaim_report(
     })
 }
 
+/// Clone `path`'s three-file set to a `<stem>.probe.db` sibling, run the
+/// delete probe there, and remove the sibling whatever the outcome: the probe
+/// never deletes from the database it is given.
 async fn delete_probe(path: &str, pages: i64, page_rows: i64) -> Res<Json> {
     let probe = format!("{}.probe.db", path.trim_end_matches(".db"));
     let sources = db_set_paths(Path::new(path));
@@ -1024,6 +1133,10 @@ async fn delete_probe(path: &str, pages: i64, page_rows: i64) -> Res<Json> {
     result
 }
 
+/// Delete the oldest `events` rows a page per write transaction, folding the
+/// log whenever it passes the production threshold, and report per-page cost
+/// and log growth. Deletes fire every trigger and cascade the live schema
+/// carries, so the cost includes the search outbox and `event_vibes`.
 async fn delete_probe_on(path: &str, pages: i64, page_rows: i64) -> Res<Json> {
     let (db, open_s) = open(path).await?;
     let outbox_before = {
@@ -1046,6 +1159,9 @@ async fn delete_probe_on(path: &str, pages: i64, page_rows: i64) -> Res<Json> {
     let mut write_ms = Vec::new();
     let mut folds = Vec::new();
     let mut deleted = 0i64;
+    // A fresh clone inherits the live log. Fold it before the first page, or
+    // every page past the threshold retries a fold that cannot finish and the
+    // probe measures checkpoints rather than deletes.
     let initial_fold = if log_bytes(path) >= FOLD_BYTES {
         let report = db
             .checkpoint(3, Duration::from_millis(250), DrainBudget::PRODUCTION)

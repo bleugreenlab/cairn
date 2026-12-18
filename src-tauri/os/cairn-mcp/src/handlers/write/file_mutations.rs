@@ -18,6 +18,9 @@ use cairn_vcs::PublicationIdentity;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+/// File-target keys parsed from a change item's `payload`. Mirrors how resource
+/// handlers read structured keys from `item.payload`, so every change item is
+/// uniformly `{target, mode, payload}` regardless of target family.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(super) struct FileChangePayload {
     #[serde(default)]
@@ -115,6 +118,8 @@ pub(super) fn apply_prepared_logical(
             } => {
                 let indexed = &changes[*change_pos];
                 if *outside_worktree {
+                    // Written to disk now, and never rolled back: the write's
+                    // first effect, which a dropped callback must not cut off.
                     if !cairn_core::internal::callback::delivery::begin_delivery_effect() {
                         return Err(build_failure(
                             indexed.index,
@@ -202,6 +207,8 @@ pub(super) fn apply_prepared_logical(
     })
 }
 
+/// Line statistics are display-only: a binary side counts as no lines, as in
+/// [`reverted_file_changes`].
 fn snapshot_text<'a>(snapshot: &'a LogicalSnapshot, target: &str) -> Option<&'a str> {
     snapshot
         .get(target)
@@ -209,6 +216,8 @@ fn snapshot_text<'a>(snapshot: &'a LogicalSnapshot, target: &str) -> Option<&'a 
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
 }
 
+/// Keep a lowered resource's multi-file effects under its original receipt.
+/// Ordinary file envelopes continue to report each affected file independently.
 pub(super) fn summarize_prepared_changes(
     changes: &[IndexedChange<'_>],
     prepared: &[PreparedChange],
@@ -435,10 +444,18 @@ pub(crate) async fn record_agent_file_change(
     Ok(())
 }
 
-// WHY: Myers runs on a runtime worker in O((n+m)·D) time, so past this budget the
-// counts fall back to the trimmed middle rather than stalling the worker.
+/// Upper bound on the Myers search's work (diagonals visited plus snake steps)
+/// in [`changed_line_counts`]. Myers is O((n+m)·D), so a mostly rewritten large
+/// file (a regenerated lockfile, a reformatted JSON blob) would still pin the
+/// runtime worker for seconds; past this budget the counts fall back to the
+/// trimmed middle's line counts. A few million interned-id comparisons is tens
+/// of milliseconds.
 const LINE_DIFF_WORK_BUDGET: usize = 8_000_000;
 
+/// Lines added and deleted between two versions of a file, as
+/// `(additions, deletions)`. These are display statistics on the recorded file
+/// change, so they are minimal (`m - LCS`, `n - LCS`) whenever that is cheap to
+/// compute, and an over-count bounded by the changed region when it is not.
 pub(crate) fn changed_line_counts(before: Option<&str>, after: Option<&str>) -> (i32, i32) {
     let span = tracing::info_span!(
         target: "profiler",
@@ -479,6 +496,7 @@ pub(crate) fn changed_line_counts(before: Option<&str>, after: Option<&str>) -> 
     } else {
         match myers_edit_distance(before_mid, after_mid, LINE_DIFF_WORK_BUDGET) {
             Some(distance) => {
+                // D = n + m - 2·LCS for an insert/delete-only edit script.
                 let unchanged = (before_mid.len() + after_mid.len() - distance) / 2;
                 (after_mid.len() - unchanged, before_mid.len() - unchanged)
             }
@@ -491,6 +509,11 @@ pub(crate) fn changed_line_counts(before: Option<&str>, after: Option<&str>) -> 
     (additions as i32, deletions as i32)
 }
 
+/// Length of the shortest insert/delete edit script between `before` and
+/// `after` (Myers' greedy forward pass, keeping only the furthest-reaching
+/// frontier, so O(n+m) space), or `None` once the search has done `budget`
+/// units of work. Lines are interned to integer ids first so each snake step is
+/// one integer compare rather than a string compare.
 fn myers_edit_distance<'a>(before: &[&'a str], after: &[&'a str], budget: usize) -> Option<usize> {
     let mut ids = std::collections::HashMap::<&'a str, u32>::new();
     let mut intern = |lines: &[&'a str]| -> Vec<u32> {
@@ -506,6 +529,7 @@ fn myers_edit_distance<'a>(before: &[&'a str], after: &[&'a str], budget: usize)
     let b = intern(after);
     let (n, m) = (a.len(), b.len());
     let max = n + m;
+    // frontier[k + max] is the furthest x reached on diagonal k = x - y.
     let mut frontier = vec![0usize; 2 * max + 2];
     let mut work = 0usize;
     for d in 0..=max {
@@ -536,16 +560,24 @@ fn myers_edit_distance<'a>(before: &[&'a str], after: &[&'a str], budget: usize)
     Some(max)
 }
 
+/// A validated, ready-to-apply file change.
 pub(super) enum PreparedChange {
+    /// Write new content to this path (create or patch).
     Write {
         change_pos: usize,
         target_uri: String,
         repo_path: String,
         full_path: std::path::PathBuf,
         content: Vec<u8>,
+        /// Whether this is a new file (didn't exist before this batch).
         is_new: bool,
+        /// Whether the resolved path is outside the worktree (a fence-approved
+        /// or `Fence::Allow` escaping write). Outside writes are applied to
+        /// disk but excluded from git staging / `file_changes` recording, since
+        /// they are not part of the worktree's branch.
         outside_worktree: bool,
     },
+    /// Delete this file.
     Delete {
         change_pos: usize,
         target_uri: String,
@@ -573,14 +605,18 @@ impl PreparedChange {
 
 pub(super) type PreparedFileChanges = (Vec<PreparedChange>, Vec<String>);
 
+/// File effects a resource planner already prepared, keyed by the original
+/// caller item index. An item with effects is never reinterpreted from its
+/// carrier's payload; the carrier only names its paths for authorization,
+/// hashing and snapshot loading.
 pub(super) type ItemFileEffects = std::collections::BTreeMap<
     usize,
     Vec<cairn_core::internal::resource_support::values::ResourceFileMutation>,
 >;
 
-// WHY: set by a resource planner in another crate; the carrier envelope is
-// placeholder text read for authorization, so a marked item applies only through
-// its prepared effects.
+/// Payload key a resource planner sets on each carrier it lowers. Its carrier
+/// envelope holds placeholder bytes, so a marked item is only ever published
+/// through its prepared effects; any presence of the key counts.
 const RESOURCE_EFFECTS_MARKER: &str = "_resource_effects";
 
 pub(super) struct FileBatchSuccess {
@@ -592,6 +628,9 @@ pub(super) struct FileBatchSuccess {
 
 pub(super) struct CompletedCommit {
     pub(super) report: Option<CommitReport>,
+    /// The jj→git export leg of this commit's publication. `Err` means the
+    /// bookmark advanced but `refs/heads/<branch>` did not, so the commit is
+    /// sealed locally and unpublished.
     pub(super) export: Result<(), String>,
     pub(super) publication_requirement: cairn_core::merge_requests::queries::PublicationRequirement,
     pub(super) affected_paths: Vec<String>,
@@ -608,6 +647,11 @@ pub(super) struct RecordFileChange {
     pub(super) deletions: i32,
 }
 
+/// Add to a file patch's old_string miss that an earlier item of the same
+/// write edited the text away, when old_string is in the file as it stood at
+/// the write's start. A non-atomic write prepares each item against the text
+/// its predecessors left, so only the caller holding the write's starting
+/// snapshot can tell.
 pub(super) fn note_text_edited_away(
     batch: &[IndexedChange<'_>],
     batch_start: &LogicalSnapshot,
@@ -652,6 +696,11 @@ const AMBIGUOUS_MATCH_CONTINUATION_LINES: usize = 40;
 const MAX_AMBIGUOUS_EXCERPT_LINES: usize = 8;
 const MAX_DIAGNOSTIC_LINE_CHARS: usize = 180;
 
+/// Build a message when a literal (non-wildcard) `old_string` matches more than
+/// one site and `replace_all` was not set. Editing the first match silently
+/// would let the caller believe they edited the unique site they meant, so this
+/// remains an explicit refusal. The matching excerpts make the safe follow-up
+/// edit possible without a separate discovery read.
 fn non_unique_match_diagnostic(
     target: &str,
     content: &str,
@@ -874,6 +923,9 @@ pub(super) fn hash_file_target_uri(
     worktree: &std::path::Path,
     target: &str,
 ) -> Result<TargetHash, String> {
+    // Preview hashing tolerates escaping targets (allow_escape = true) so a
+    // dry-run reports an out-of-worktree crossing instead of rejecting it; the
+    // fence is only raised on the real apply path.
     let normalized_target = normalize_change_target(target, true)?;
     let full_path = resolve_change_target(worktree, &normalized_target, true)
         .map_err(|e| format!("Invalid file target: {e}"))?;
@@ -980,10 +1032,12 @@ fn resolve_mutation_target(
         .is_some_and(|path| std::path::Path::new(path).is_absolute())
     {
         let logical = resolve_logical_file_target(normalized_target)?;
+        // Logical names never acquire content or authority from the host.
         return Ok((std::path::PathBuf::from(logical.relative_path), false));
     }
 
     let full_path = resolve_change_target(worktree, normalized_target, allow_escape)?;
+    // Only explicit host paths bypass the logical namespace.
     Ok((full_path, true))
 }
 
@@ -1114,12 +1168,17 @@ fn prepare_unified_patch_change(
     Ok(())
 }
 
+/// Lower one item's planner-prepared effects. Each effect's `before` is the
+/// in-flight view the planner saw immediately before this item; any drift
+/// refuses the item rather than overwriting what changed since.
 fn prepare_item_effects(
     change_pos: usize,
     change: &IndexedChange<'_>,
     mutations: &[cairn_core::internal::resource_support::values::ResourceFileMutation],
     sinks: &mut PreparedSinks<'_>,
 ) -> IndexedResult<()> {
+    // Authorization, the fence, snapshot loading and preview hashing all read
+    // the carrier's envelope paths; the effects may write exactly those.
     let refuse = |error: String| build_failure(change.index, change.item, error);
     let patch = change
         .item
@@ -1258,6 +1317,9 @@ pub(super) fn prepare_file_changes_with_snapshot(
             .unwrap_or_default()
             .to_string();
 
+        // Every change item is `{target, mode, payload}`; file-target keys ride
+        // under `payload` just like resource-target keys. An empty payload parses
+        // to all-None and the per-mode arms below reject what they require.
         let fp: FileChangePayload = match item.payload.as_ref() {
             Some(value) => serde_json::from_value(value.clone()).map_err(|e| {
                 build_failure(change.index, item, format!("Invalid file payload: {e}"))
@@ -1383,9 +1445,15 @@ pub(super) fn prepare_file_changes_with_snapshot(
                             build_failure(change.index, item, format!("Wildcard edit failed: {e}"))
                         })?
                     } else {
+                        // Not a wildcard edit: strip escaping backslashes so an
+                        // escaped marker (`\\~~*~~`) targets a literal `~~*~~`.
                         let literal_old =
                             cairn_core_base::text_edits::wildcard::unescape_literal(old);
                         let replace_all = fp.replace_all.unwrap_or(false);
+                        // Count occurrences against the in-flight working content the
+                        // patch operates on, so an earlier item in the same batch that
+                        // made old_string non-unique surfaces a clear count error
+                        // instead of silently editing the first match.
                         let matches = content.matches(literal_old.as_str()).count();
                         if matches == 0 {
                             return Err(build_failure(
@@ -1520,6 +1588,10 @@ pub(super) fn prepare_file_changes_with_snapshot(
     Ok((prepared, summaries))
 }
 
+/// Parse a `mode:"rename"` item's payload into the route file, the symbol
+/// locator, and the new name. The payload contract is enforced here — mirroring
+/// how file modes validate their payload at apply time — `new_name` is required
+/// and exactly one of `old_name` | `symbol_at` must be present.
 pub(super) fn parse_rename_spec(
     worktree: &std::path::Path,
     item: &ChangeItem,
@@ -1586,8 +1658,13 @@ pub(super) fn parse_rename_spec(
     }
 }
 
-// WHY: a move yields two prepared changes but one applied entry, so callers take
-// the applied list from the return value.
+/// Build synthetic prepared changes for a rename plan plus the per-file `applied`
+/// report. A move yields a write at the destination and a delete of the old path
+/// (two prepared changes) but a single rename `applied` entry, so the returned
+/// `applied` list is authoritative and the caller overrides whatever
+/// [`apply_prepared`] derives from the prepared/summaries zip. Every prepared
+/// change references index 0 of the single-item synthetic slice the rename
+/// branch passes to [`apply_prepared`].
 pub(super) fn prepare_rename_changes(
     worktree: &std::path::Path,
     rename_index: usize,
@@ -1684,8 +1761,19 @@ pub(super) fn prepare_rename_changes(
     (prepared, applied, summaries)
 }
 
+/// The request field an agent sets to commit deliberate literal conflict
+/// markers. Named in every refusal, so the escape is discoverable from the
+/// refusal itself rather than only from the schema.
 pub(crate) const MARKER_ESCAPE_KEY: &str = "conflict_markers_reason";
 
+/// Every conflict-marker line in the content this batch proposes to publish.
+///
+/// Only [`cairn_core_base::jj::ProposedPublication::Mutations`] carries agent-authored
+/// content: it is the write path's complete resulting content for each path,
+/// which is exactly what the guard must screen. `Revert` republishes a tree that
+/// already exists in history, and `DeltaCommit` never reaches this carrier —
+/// `run` commits go through the barrier instead, where the same scan runs
+/// against the working tree.
 fn proposed_conflict_markers(
     proposed: &cairn_core_base::jj::ProposedPublication,
 ) -> Vec<cairn_common::conflict_scaffolding::ConflictMarkerHit> {
@@ -1728,6 +1816,7 @@ pub(super) async fn finalize_file_commit(
     {
         return Ok(CommitOutcome::Done(CompletedCommit {
             report: None,
+            // Nothing was published, so there was nothing to export.
             export: Ok(()),
             publication_requirement:
                 cairn_core::merge_requests::queries::PublicationRequirement::DeferredUntilPublication,
@@ -1735,6 +1824,11 @@ pub(super) async fn finalize_file_commit(
         }));
     }
 
+    // The durable boundary for conflict scaffolding. Markers may live in a
+    // working tree for the length of a resolution session; they may never become
+    // history. Screened here rather than deeper in `jj::publish` because this is
+    // where the batch that authored the content can still be refused whole, with
+    // an index and target the agent can act on.
     let marker_hits = proposed_conflict_markers(&proposed);
     if !marker_hits.is_empty() {
         match marker_escape {
@@ -1809,7 +1903,9 @@ pub(super) async fn finalize_file_commit(
 
     let author = resolve_git_author_for_run(orch, request).await;
 
-    // WHY: an amend re-stamps the committer, so the identity must reach Amend mode too.
+    // Carried for BOTH modes: an amend re-stamps the committer even though it
+    // preserves the author, so withholding the identity here leaves the amended
+    // commit unpushable.
     let publication_identity = author;
     let publication_mode = if commit_msg == "^" {
         cairn_vcs::PublicationMode::Amend
@@ -1877,6 +1973,9 @@ pub(super) async fn finalize_file_commit(
             ));
         }
     }
+    // Asked here, under the store lock this finalizer runs inside, and not when
+    // the write was prepared: the issue can resolve while a prepared write waits
+    // for the lock, and the seal below is the step that cannot be taken back.
     if let Some((run, db)) = routed_run.as_ref() {
         let refusal = match cairn_core::internal::runs::branch::publication_authority_in(
             db,
@@ -1921,6 +2020,8 @@ pub(super) async fn finalize_file_commit(
         }
     }
 
+    // Under the store lock this write holds: a fence the previous holder
+    // recorded is seen, and a fenced branch's write is refused with its route.
     let fence_db = cairn_core::internal::orchestrator::base_advance::recovery_fence_db(
         orch,
         &logical_resolution.repository_path,
@@ -1951,6 +2052,8 @@ pub(super) async fn finalize_file_commit(
             }),
         }));
     }
+    // The resolved coordinate owns the publication, even without a routed run
+    // (or when the write explicitly targets another project's branch).
     let publication_db =
         cairn_core_base::routing::owning_db_for_project(&orch.db, &logical_resolution.project_id)
             .await
@@ -1993,8 +2096,8 @@ pub(super) async fn finalize_file_commit(
                     )
                     .await
                 }
-                // WHY: fail closed: an unresolvable run cannot prove no open PR needs this
-                // publication.
+                // An unresolvable authenticated run cannot prove that no open PR
+                // requires publication, so preserve the fail-closed behavior.
                 _ => cairn_core::merge_requests::queries::PublicationRequirement::RequiredForOpenPr,
             };
             Ok(CommitOutcome::Done(CompletedCommit {
@@ -2052,9 +2155,11 @@ mod tests {
 
     #[test]
     fn line_counts_are_minimal_across_interleaved_edits() {
+        // LCS of the two is a,c,e,g (4): 7-4 deletions, 6-4 additions.
         let before = "a\nb\nc\nd\ne\nf\ng\n";
         let after = "a\nc\nx\ne\ny\ng\n";
         assert_eq!(changed_line_counts(Some(before), Some(after)), (2, 3));
+        // A moved line is one deletion and one addition.
         assert_eq!(
             changed_line_counts(Some("1\n2\n3\n4\n"), Some("2\n3\n4\n1\n")),
             (1, 1)

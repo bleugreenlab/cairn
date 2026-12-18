@@ -1274,14 +1274,13 @@ fn compile<W: Walk>(w: &mut W, shown: Option<&Value>, current: Option<&Value>) {
 }
 
 /// The document keys [`SecretSlotFacts`] reads.
-const SLOT_DOCUMENT_KEYS: [&str; 7] = [
+const SLOT_DOCUMENT_KEYS: [&str; 6] = [
     "spec",
     "suggestedImport",
     "replace",
     "current",
     "nextGeneration",
     "mcp",
-    "bindingFixed",
 ];
 
 fn slot_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
@@ -1305,15 +1304,8 @@ fn slot_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
         current: presence,
         next_generation,
         mcp,
-        binding_fixed,
     } = &from;
     w.typed(FactField::SlotSpec, "document.spec", spec, &to.spec);
-    w.typed(
-        FactField::SlotSpec,
-        "document.bindingFixed",
-        binding_fixed,
-        &to.binding_fixed,
-    );
     w.typed(
         FactField::SlotSuggestedImport,
         "document.suggestedImport",

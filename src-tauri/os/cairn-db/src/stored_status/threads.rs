@@ -1,7 +1,26 @@
+//! A thread's unread transcript entries, stored on its read position
+//! (`thread_read_positions.unread_count` and `.latest_event_rowid`).
+//!
+//! What counts is a top-level entry (`parent_tool_use_id IS NULL`) of any
+//! session of the thread's own session job (`parent_job_id IS NULL AND
+//! uri_segment = 'thread'`), above the operator's acknowledged rowid. The
+//! count is stored uncapped; the sidebar caps what it shows at read.
+//!
+//! The read position is this operator's (private lineage), so on a team
+//! project's replica there is no position to count against: every writer here
+//! returns unchanged on a synced connection, and on any store whose lineage
+//! lacks the table, rather than fail the transcript write it rides.
+//!
+//! Three writers, each in the transaction that caused the change:
+//! [`thread_event_inserted`] at the one event-insert seam,
+//! [`thread_event_deleting`] before each event delete, and
+//! [`thread_viewed`] when the operator marks a thread read.
+
 use super::{projection, StatusWritten};
 use crate::storage::{DbError, DbResult, RowExt, TrackedConnection};
 use crate::turso::params;
 
+/// The session job whose transcript is a thread's. Bound to the alias `j`.
 const SESSION_JOB_SHAPE: &str = "j.parent_job_id IS NULL AND j.uri_segment = 'thread'";
 
 async fn announce_thread(conn: &TrackedConnection, thread_id: &str) -> DbResult<()> {
@@ -19,6 +38,11 @@ async fn announce_thread(conn: &TrackedConnection, thread_id: &str) -> DbResult<
     Ok(())
 }
 
+/// A writer's first statement on the read positions failed with `error`. On a
+/// store whose lineage has no read positions (a team store not opened through
+/// sync, as tools and tests open one) that is the absence, and the writer
+/// stores nothing; anywhere else it is a real failure and is returned. The
+/// schema is asked only after a failure, so the private path pays nothing.
 async fn unless_no_read_positions(
     conn: &TrackedConnection,
     error: DbError,
@@ -35,8 +59,11 @@ async fn unless_no_read_positions(
     Ok(StatusWritten::UNCHANGED)
 }
 
-// WHY: not idempotent: call only for a top-level event that was actually
-// inserted, never an ignored duplicate.
+/// A top-level transcript event `event_id` was inserted into `session_id`.
+/// When the session is a thread's, that thread has one more unread entry and
+/// the event is its newest. One statement: for any other session the thread
+/// lookup finds nothing and nothing is written. Call it only for a top-level
+/// event that was actually inserted (not an ignored duplicate).
 pub async fn thread_event_inserted(
     conn: &TrackedConnection,
     session_id: &str,
@@ -76,8 +103,10 @@ pub async fn thread_event_inserted(
     }
 }
 
-// WHY: call before the delete, in its transaction: the event row is what
-// finds the thread.
+/// Event `event_id` is about to be deleted. If it is an unread top-level
+/// entry of a thread's transcript, the thread has one fewer; if it is the
+/// newest, the newest becomes the one before it. Call before the delete, in
+/// its transaction.
 pub async fn thread_event_deleting(
     conn: &TrackedConnection,
     event_id: &str,
@@ -90,6 +119,7 @@ pub async fn thread_event_deleting(
            JOIN thread_read_positions rp ON rp.thread_id = j.thread_id
           WHERE e.id = ?1 AND e.parent_tool_use_id IS NULL AND {SESSION_JOB_SHAPE}"
     );
+    /// Thread id, job id, event rowid, acknowledged rowid, latest rowid.
     type DeletedEntry = (String, String, i64, i64, i64);
     let found: DbResult<Option<DeletedEntry>> = async {
         let mut rows = conn.query(&sql, params![event_id]).await?;
@@ -130,6 +160,12 @@ pub async fn thread_event_deleting(
     Ok(StatusWritten { changed: true })
 }
 
+/// What a thread asks of the operator, by precedence, over its jobs' stored
+/// facts: an open question on a job's current turn, else a pending permission,
+/// else a job blocked on an approval, else nothing. The first two are the
+/// sidebar's awaiting-input facts (`jobs.open_questions`,
+/// `jobs.open_permissions`), so the thread's attention and its sidebar row
+/// cannot disagree. Binds the thread as `?1`.
 const THREAD_ATTENTION_SQL: &str = "(SELECT CASE
         WHEN COALESCE(SUM(j.open_questions), 0) > 0 THEN 'needs_input'
         WHEN COALESCE(SUM(j.open_permissions), 0) > 0 THEN 'needs_authorization'
@@ -145,6 +181,10 @@ fn write_thread_attention_sql() -> String {
     )
 }
 
+/// Write thread `thread_id`'s attention from its jobs' stored facts, only on
+/// change, so `threads.updated_at` moves only when the attention does. Called
+/// by every writer of an input: the input counters' setters and the job-status
+/// projection (through `recompute_thread_attention_conn`).
 pub async fn write_thread_attention(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -160,9 +200,11 @@ pub async fn write_thread_attention(
     Ok(written)
 }
 
-// WHY: `e.parent_tool_use_id IS NULL` is spelled as idx_events_session_top_level
-// spells its predicate: Turso substitutes a partial index only when the
-// query's terms imply it.
+/// The newest top-level entry of session job `?1` below rowid `?2`.
+///
+/// `e.parent_tool_use_id IS NULL` is spelled exactly as the partial index
+/// `idx_events_session_top_level` (migration 0206) spells its predicate: Turso
+/// substitutes a partial index only when the query's terms imply it.
 const NEWEST_ENTRY_BELOW_SQL: &str = "SELECT COALESCE(MAX(newest), 0) FROM (
         SELECT (SELECT e.rowid FROM events e
                  WHERE e.session_id = s.id AND e.parent_tool_use_id IS NULL
@@ -170,8 +212,9 @@ const NEWEST_ENTRY_BELOW_SQL: &str = "SELECT COALESCE(MAX(newest), 0) FROM (
                  ORDER BY e.rowid DESC LIMIT 1) AS newest
           FROM sessions s WHERE s.job_id = ?1)";
 
-// WHY: Turso does not seek a rowid bound, so the descending walk with LIMIT 1
-// is the bounded form.
+/// The newest top-level entry of session job `job_id` below `rowid`, walking
+/// each of its sessions down from the newest end (Turso does not seek a rowid
+/// bound, so the descending walk is the bounded form).
 async fn newest_entry_below(conn: &TrackedConnection, job_id: &str, rowid: i64) -> DbResult<i64> {
     let mut rows = conn
         .query(NEWEST_ENTRY_BELOW_SQL, params![job_id, rowid])
@@ -182,6 +225,12 @@ async fn newest_entry_below(conn: &TrackedConnection, job_id: &str, rowid: i64) 
     })
 }
 
+/// The operator was shown thread `thread_id` through `through_rowid` and read
+/// it. The acknowledged rowid only moves forward, and never past the thread's
+/// own newest entry. The unread count becomes the entries above it: zero when
+/// he read through the newest, else a count of at most the entries that were
+/// unread before, read from each session's newest end. Returns whether the
+/// watermark moved.
 pub async fn thread_viewed(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -233,6 +282,9 @@ pub async fn thread_viewed(
     Ok(StatusWritten::from_rows(changed))
 }
 
+/// How many of thread `thread_id`'s top-level entries lie above `rowid`,
+/// reading at most `bound` from each session's newest end: every such entry
+/// was already among the `bound` unread before the watermark moved.
 async fn unread_above(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -248,8 +300,10 @@ async fn unread_above(
     })
 }
 
-// WHY: the descending walk stays inside the per-session correlated subquery:
-// hoisted above the `sessions` join, it sorts the thread's whole transcript.
+/// Binds thread `?1`, rowid `?2` and per-session bound `?3`. The descending
+/// walk has to stay inside the per-session correlated subquery: hoisted above
+/// the `sessions` join, it sorts the thread's whole transcript instead of
+/// stopping at the newest `?3` entries.
 fn unread_above_sql() -> String {
     format!(
         "SELECT COALESCE(SUM((
@@ -272,6 +326,9 @@ mod tests {
         Value::Text(value.to_string())
     }
 
+    /// Every plan step that reads a table rather than seeking it, sorts, or
+    /// builds an index for itself. `SCAN newest` and `SCAN (subquery-N)` walk
+    /// a bounded subquery result, not a table.
     fn unbounded_steps(plan: &str) -> Vec<&str> {
         plan.lines()
             .filter(|step| {
@@ -285,6 +342,11 @@ mod tests {
             .collect()
     }
 
+    /// The recount when the operator reads part of a thread, and the newest
+    /// entry after one is deleted, are index-only walks of each session's
+    /// newest end. Both stay correct if Turso drops the partial index (a
+    /// reworded predicate) or hoists the descending walk into a sorter, so
+    /// only the plan witnesses either regression.
     #[tokio::test]
     async fn thread_unread_counts_seek_the_top_level_index() {
         let db = migrated_test_db("thread-unread-plan").await;
@@ -314,8 +376,9 @@ mod tests {
         assert!(unbounded_steps(&below).is_empty(), "{below}");
     }
 
-    // WHY: idx_jobs_thread_id is what keeps the attention fold a seek; without it
-    // Turso builds an ephemeral index per execution.
+    /// A thread's attention is folded from its jobs on every input change.
+    /// `jobs(thread_id)` (migration 0198) is what keeps that a seek; without
+    /// it Turso builds an ephemeral index per execution.
     #[tokio::test]
     async fn thread_attention_seeks_jobs_by_thread() {
         let db = migrated_test_db("thread-attention-plan").await;

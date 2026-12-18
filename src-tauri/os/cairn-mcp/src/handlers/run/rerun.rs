@@ -1,3 +1,16 @@
+//! Re-running a recorded batch by handle: `run({from, patch, timeout, ...})`.
+//!
+//! A re-run is expanded into an ordinary [`RunPayload`] before anything else
+//! reads the call, so grants, placement, containment and the commit barrier
+//! see exactly what a fresh `run` would send. The call's own payload is never
+//! rewritten: correlation and the reissue check match it against the
+//! provider's recorded tool input, which is the `from` call as sent.
+//!
+//! Nothing that grants authority is inherited. `commit_msg` and
+//! `conflict_markers_reason` are never stored with a batch, so a re-run
+//! commits only when its own call says so; cited grants are checked again
+//! against this caller exactly as on a fresh call.
+
 use cairn_common::adjustment::Adjustment;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -6,19 +19,25 @@ use cairn_core::internal::runs::batches::types::{RunPatch, RunPayload};
 use cairn_core::internal::runs::owned_wait::{resolve_batch_handle, BatchHandleUse};
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 
+/// What a re-run came from, for its ledger row and its result's first line.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Rerun {
     pub source_request_id: String,
+    /// The handle as the call named it.
     pub source_handle: String,
     pub patches: Vec<RunPatch>,
 }
 
+/// A call ready to run: its batch, and for a re-run where it came from and
+/// what was adjusted on the way.
 pub(super) struct Expanded {
     pub payload: RunPayload,
     pub rerun: Option<Rerun>,
     pub adjustments: Vec<Adjustment>,
 }
 
+/// Expand `payload` when it names a recorded batch with `from`; any other
+/// call passes through untouched.
 pub(super) async fn expand(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -73,8 +92,12 @@ pub(super) async fn expand(
         }
         StoredPayload::Absent => return Err(absent_payload(&db, &source.request_id, &from).await),
     };
+    // `grants: []` asks for none, which an omitted key does not: presence is
+    // read from the call as sent, since the parsed payload holds both as empty.
     let grants_given = request.payload.get("grants").is_some();
     let (expanded, adjustments) = rebuild(stored, &payload, grants_given, &from)?;
+    // A credential registered since the source ran, or one stitched together
+    // from patch text, is refused here exactly as a fresh call's would be.
     let mut probe = request.clone();
     probe.payload = serde_json::to_value(&expanded).map_err(|error| error.to_string())?;
     if let Err(rejected) = cairn_core::internal::security::CheckedInvocation::from_model(&probe) {
@@ -91,6 +114,7 @@ pub(super) async fn expand(
     })
 }
 
+/// Why a batch that resolved has no payload to re-run.
 async fn absent_payload(
     db: &cairn_core_base::storage::LocalDb,
     request_id: &str,
@@ -117,6 +141,11 @@ async fn absent_payload(
     )
 }
 
+/// The batch a re-run runs: `stored`'s items with the call's `patch` applied
+/// and its `timeout` folded in, under the call's options where it names them
+/// and the recorded ones where it does not. `commit_msg` and
+/// `conflict_markers_reason` come only from the call. `grants_given` says the
+/// call named `grants` at all, so an empty list clears the recorded ones.
 pub(super) fn rebuild(
     stored: RunPayload,
     call: &RunPayload,
@@ -166,12 +195,21 @@ pub(super) fn rebuild(
     Ok((payload, adjustments))
 }
 
+/// A re-run's admission judged against the items it will actually run, as a
+/// fresh call's is judged against its own: the grammar defers a `from` call's
+/// call-level statement until its recorded items are known. It is ignored
+/// over a batch with no process item, and a call-level class at or below what
+/// the (possibly patched) commands classify as is taken off, each with an
+/// `Adjusted:` line. The recorded items' own statements are carried as
+/// recorded: a patch that makes one redundant now may be undone by the next.
 fn judge_admission_over_items(
     payload: RunPayload,
     adjustments: &mut Vec<Adjustment>,
 ) -> Result<RunPayload, String> {
     let mut value = serde_json::to_value(&payload).map_err(|error| error.to_string())?;
     if let Some(call) = value.as_object_mut() {
+        // A serialized item names its absent keys as null; the grammar reads
+        // which keys an item has.
         let items: Vec<serde_json::Value> = call
             .get("commands")
             .and_then(serde_json::Value::as_array)
@@ -203,6 +241,7 @@ fn judge_admission_over_items(
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
+/// Which text of an item a patch edits: its shell `command` or inline `code`.
 fn item_text(item: &cairn_core::internal::runs::batches::types::RunItem) -> Option<&str> {
     item.code.as_deref().or(item.command.as_deref())
 }
@@ -318,6 +357,8 @@ mod tests {
         rebuild(stored(), &payload(call), grants_given, "cairn:~/batches/5")
     }
 
+    /// A recorded batch's call-level admission is inherited like its machine,
+    /// and a re-run that states its own replaces it.
     #[test]
     fn a_rerun_inherits_the_call_admission_unless_it_states_one() {
         let mut recorded = stored();
@@ -336,6 +377,9 @@ mod tests {
         );
     }
 
+    /// A re-run's admission is judged against the expanded items, as a fresh
+    /// call's is: ignored over a batch no machine runs, and a class the
+    /// commands already reach taken off, each named.
     #[test]
     fn a_rerun_judges_its_admission_against_the_items_it_runs() {
         let rebuilt = |stored: serde_json::Value, admission: serde_json::Value| {
@@ -366,6 +410,8 @@ mod tests {
             "{lines:?}"
         );
 
+        // A recorded item's own class is kept even when a patch makes its
+        // command reach it, so patching the command back keeps the class.
         let stored = json!({"commands": [
             {"command": "./build.sh", "admission": {"class": "cargoTest"}}
         ]});
@@ -382,6 +428,7 @@ mod tests {
         );
         assert!(adjustments.is_empty(), "{adjustments:?}");
 
+        // A statement the items need passes through without a line.
         let (admission, lines) = rebuilt(
             json!({"commands": [{"code": "x", "interpreter": "python"}]}),
             json!({"class": "releaseBuild"}),
@@ -499,6 +546,8 @@ mod tests {
             .iter()
             .all(|item| item.timeout == Some(9000)));
 
+        // An explicit empty list re-runs inside the ordinary fence; only an
+        // omitted key inherits the recorded grants.
         let (cleared, _) = rerun(json!({"grants": []})).unwrap();
         assert!(cleared.grants.is_empty(), "{:?}", cleared.grants);
     }
@@ -524,6 +573,8 @@ mod tests {
         assert_eq!(adjustments.len(), 1);
         assert_eq!(adjustments[0].location, "branch");
 
+        // A branch the call names itself is kept, and the commit gate refuses
+        // the pair as it would on any call.
         let (explicit, adjustments) =
             rerun(json!({"commit_msg": "fix", "branch": "main"})).unwrap();
         assert_eq!(explicit.branch.as_deref(), Some("main"));

@@ -56,7 +56,7 @@ fn a_write_check_submission_fits_in_half_a_default_stack() {
     });
 }
 
-pub(crate) fn assert_state(name: &str, limit: usize, future: &impl std::future::Future) {
+pub(super) fn assert_state(name: &str, limit: usize, future: &impl std::future::Future) {
     let bytes = std::mem::size_of_val(future);
     assert!(
         bytes <= limit,

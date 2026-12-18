@@ -1,14 +1,37 @@
+//! Web reads, routed through typed services.
+//!
+//! `read` detects `http(s)://` targets and forwards them here as a `read_web`
+//! callback. Remote `.pdf` URLs route to the typed PDF service
+//! ([`super::pdf`]); everything else routes to the typed web-fetch service
+//! ([`super::fetch_web`]).
+//!
+//! Local files never read through here, PDFs included: a `file:` target is an
+//! ordinary file read (`read/file.rs`), which owns the protected-path,
+//! deny-read and logical-root checks. This handler refuses one rather than
+//! open a second path to disk that would skip them.
+//!
+//! Running through cairn-core (rather than directly in `cairn-cmd`) keeps PATH
+//! and MCP resolution correct in the signed app and gives `cairn-server`
+//! headless parity via the shared dispatcher. Fetch / extraction failures
+//! surface as clean guidance text — never a panic.
+
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 struct ReadWebPayload {
+    /// An `http(s)://…` URL.
     target: String,
+    /// The whole page rather than its main content: the read's bare `?full`
+    /// flag, peeled off the URL before it reaches here.
     #[serde(default)]
     full: bool,
 }
 
+/// Handle a `read_web` callback. Thin String entry kept for the legacy dispatch
+/// route; the batch path calls [`read_web_markdown`] so it can window the
+/// markdown and surface a failure as an `Error`-kind segment.
 pub(crate) async fn handle_read_web(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
     match read_web_markdown(orch, request).await {
         Ok(markdown) => markdown,
@@ -16,6 +39,8 @@ pub(crate) async fn handle_read_web(orch: &Orchestrator, request: &McpCallbackRe
     }
 }
 
+/// Convert a URL to markdown via the active typed service. `Ok` is the raw
+/// markdown; `Err` is a clean guidance message.
 pub(crate) async fn read_web_markdown(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -68,6 +93,8 @@ mod tests {
         .build()
     }
 
+    /// A remote `.pdf` URL still routes to the PDF service and comes back as
+    /// the document's text.
     #[tokio::test]
     async fn remote_pdf_url_still_extracts_through_the_pdf_service() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -104,6 +131,8 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// The legacy `read_web` route must not be a way around the file-read
+    /// checks: a local target is refused before any path is resolved or read.
     #[tokio::test]
     #[allow(clippy::single_element_loop)]
     async fn local_targets_are_refused_before_anything_is_read() {

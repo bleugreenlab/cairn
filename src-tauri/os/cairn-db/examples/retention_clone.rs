@@ -1,3 +1,117 @@
+//! Retention rehearsals and a bounded synthetic migration probe.
+//!
+//! `synthetic <temp-root>` (Linux) creates a fresh temporary DB under
+//! `<temp-root>`, applies every migration before the historical-observation
+//! relink through the real MigrationRunner, seeds post-trim attribution rows
+//! (no jobId, requestId, failureNames or failureKind; name and ranAt kept)
+//! with unique, missed, ambiguous, undated and already-cited lanes, then times
+//! the relink and checks every row against the expected result. The
+//! directory is removed before the report prints. A synthetic measurement,
+//! not a clone measurement.
+//!
+//! Never point this at live files or take an unmonitored clone. For production
+//! data, docs/database.md "Taking a census" requires the guarded window wrapper.
+//! This example is not yet an admitted consumer: first add a reviewed bounded
+//! subcommand route to `validateConsumer` in scripts/db-census-window.ts and
+//! prebuild the binary. Until then use synthetic data or an explicitly approved
+//! operator-run app-quit copy, not a bare `cp -c`.
+//!
+//! Every subcommand refuses a database inside a live Cairn data directory and
+//! any path not ending in `.db` (Turso names the logical log from the
+//! extension; cairn/5590). Each prints one JSON document on stdout:
+//!
+//!   fold <db>                  TRUNCATE-checkpoint the clone's logical log
+//!   migration <db> <name>      apply one named pending migration, timed as at boot,
+//!                              with the logical log's growth
+//!   synthetic-rename <temp-root>
+//!                              the `recipe_build_chore` migration (cairn/9027) on a
+//!                              fresh database of the live shape of 2026-12-11:
+//!                              9,280 executions (7,503 `build`, 1,742 `planbuild`,
+//!                              8 `PlanBuild`, the rest another id) whose snapshots
+//!                              total about 190 MiB, ten of them 1 to 3.25 MB.
+//!                              Folds the seeding's log, then times the migration,
+//!                              the log it adds, and the fold that follows. The
+//!                              directory is removed before the report prints
+//!   migration-clone <clone-dir> <name>
+//!                              the same on a window's clone directory; admitted
+//!                              through scripts/db-census-window.ts `--kind migration`
+//!   sql <db> <statement>       one ad-hoc statement, rows as JSON
+//!   catchup <db> <now> <rules> run the evictor (`retention::run_rules`) to
+//!                              completion at clock `now` (unix seconds; use the
+//!                              clone's TAKEN time) for the comma-separated rule
+//!                              names, with the production fold threshold, and
+//!                              report pages, rows, per-page select and write
+//!                              times, the largest page, folds and the log peak
+//!   logdelta <db> <statement>  fold the log, run one statement, and report how
+//!                              many bytes it added to the logical log (the
+//!                              write amplification of that one statement)
+//!   loadfold <db> <target_mib> <cpu_threads> <fsync:on|off>
+//!                              grow the log to `target_mib` in a scratch table
+//!                              (`fold_probe`: 4 KiB blobs, every third deleted),
+//!                              then fold it with the production checkpoint call
+//!                              while `cpu_threads` busy-spin threads, an optional
+//!                              1 MiB write + fsync loop in the clone's directory,
+//!                              and 16 pooled readers plus 4 pooled writers run;
+//!                              report the fold's throughput and what every
+//!                              concurrent caller saw (calls, `database is
+//!                              locked`, other errors, longest wait). Each row
+//!                              carries the host's load average, because on a
+//!                              busy host the storm adds to real load rather than
+//!                              simulating it
+//!   passes <db> <now> <n> [folds_per_pass]
+//!                              run `n` production evictor passes
+//!                              (`retention::run_pass`, `EvictorBudget::PRODUCTION`,
+//!                              with the fold cap overridden when given) back to
+//!                              back on one `EvictorState`, under loadfold's full
+//!                              storm (12 spinners, fsync, pooled callers), and
+//!                              report the rules each pass served, its folds and
+//!                              writes, the cost per page each rule learned, and
+//!                              what the concurrent callers saw
+//!   foldfit <db> <now> <rules> <windows> <reps> <max_seconds>
+//!                              under the same storm, for each comma-separated rule
+//!                              and window size (pages, 0 for a fold of the storm's
+//!                              log alone), fold the log, delete that many pages,
+//!                              and fold them with the production call; report each
+//!                              fold's work and the fit of work against pages as a
+//!                              fixed floor plus a per-page slope, per rule. No new
+//!                              window starts past `max_seconds`
+//!   archive <clone-dir> <archive> <now> <seconds> <report>
+//!                              rehearse packed-history archiving: apply pending
+//!                              migrations, install `<archive>` read-only (no
+//!                              `tmp/` sweep, no writes; the live app may be
+//!                              writing there), and run production passes of the
+//!                              `packed_history` rule at clock `now`, advancing
+//!                              past the drain grace each pass, until it has
+//!                              nothing left or `seconds` pass. Reports used
+//!                              pages before and after a final fold, rows per
+//!                              table, scopes archived and left hot with why,
+//!                              the longest write hold, the slowest pack proof,
+//!                              folds, and wall time, and what remains eligible.
+//!                              Admitted through scripts/db-census-window.ts
+//!                              `--kind retention-archive`, which passes the
+//!                              clone directory for `{clone}`. Before the
+//!                              passes, walks the skill prompt sharing to the
+//!                              end and reports it under `skill_prompts`: used
+//!                              pages before and after, pages, rows rewritten,
+//!                              the longest write and the folds
+//!   backlog <db> <seconds>     apply pending migrations and fold their log,
+//!                              then drain the pre-7717 plain-pass rows of
+//!                              `check_test_results` exactly as the startup task
+//!                              does (`check_passes::drain_backlog`, production
+//!                              pacing) until the walk completes or `seconds`
+//!                              pass. Samples this process's resident size and
+//!                              physical footprint at each phase and every 1,000
+//!                              pages, and reports drain-phase growth alone, the
+//!                              rows folded, the control's state and used bytes
+//!                              (cairn/8866)
+//!   qosprobe                   the QoS class a plain `std::thread` gets when a
+//!                              user-initiated thread spawns it, which is how a
+//!                              production runtime worker spawns the checkpoint
+//!                              thread (macOS only)
+//!
+//! Usage:
+//!   cargo run --release -p cairn-db --example retention_clone -- fold <clone>/cairn.db
+
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +183,8 @@ async fn main() {
     }
 }
 
+/// Refuse a live database: the evictor deletes, and this tool exists to
+/// rehearse it where a mistake costs a clone.
 fn check_path(path: &str) -> Res<()> {
     if !path.ends_with(".db") {
         return Err(format!(
@@ -123,6 +239,8 @@ async fn migration(path: &str, name: &str) -> Res<Json> {
         "log_bytes_before": log_before, "log_bytes_after": db.logical_log_bytes() }))
 }
 
+/// [`migration`] on a census window's clone directory (`--kind migration`),
+/// which holds the set as `cairn.db`.
 async fn migration_clone(clone: &str, name: &str) -> Res<Json> {
     let path = Path::new(clone).join("cairn.db");
     let path_str = path.to_str().ok_or("clone path is not UTF-8")?.to_string();
@@ -149,6 +267,8 @@ async fn adhoc(path: &str, sql: &str) -> Res<Json> {
     Ok(json!({ "ms": started.elapsed().as_millis() as u64, "rows": out }))
 }
 
+/// Fold first so the delta is this statement's alone, then run it once. A read
+/// is run as a query and its rows counted; anything else is executed.
 async fn logdelta(path: &str, sql: &str) -> Res<Json> {
     let (db, open_s) = open(path).await?;
     let fold = db
@@ -193,6 +313,10 @@ async fn logdelta(path: &str, sql: &str) -> Res<Json> {
     }))
 }
 
+/// Run passes until every named rule has finished, accumulating each rule's
+/// pages. Passes are unbounded in time and rows but fold the log exactly as
+/// production does, so the log peak and the per-write times are the
+/// production shape of a full catch-up.
 async fn catchup(path: &str, now: &str, rules: &str) -> Res<Json> {
     let now: i64 = now.parse().map_err(|_| format!("bad clock {now}"))?;
     let rules = parse_rules(rules)?;
@@ -286,10 +410,14 @@ async fn catchup(path: &str, now: &str, rules: &str) -> Res<Json> {
     }))
 }
 
+/// Catalogued execution scopes not yet archived, those past `cutoff`, and the
+/// hot bytes the pack pass estimated for them. `history_tier` is one row per
+/// pack, a few thousand rows, so this reads it whole.
 const ARCHIVE_ELIGIBLE: &str = "SELECT COUNT(*),
         COALESCE(SUM(resolved_at < ?1), 0),
         COALESCE(SUM(CASE WHEN resolved_at < ?1 THEN hot_bytes_estimate END), 0)
      FROM history_tier WHERE kind = 'execution' AND evicted_at IS NULL";
+/// Archived scopes, drained scopes, and the events the drained ones packed.
 const ARCHIVE_DONE: &str = "SELECT
         (SELECT COUNT(*) FROM history_tier WHERE evicted_at IS NOT NULL),
         (SELECT COUNT(*) FROM history_tier WHERE hot_drained_at IS NOT NULL),
@@ -415,6 +543,8 @@ async fn archive(
         if halted.is_some() {
             break "halted";
         }
+        // Marks wait out the drain grace; a pass that neither marked nor
+        // removed anything and ran out of scopes leaves nothing for the next.
         if rule.finished && rule.rows == 0 && counts[0] == 0 {
             break "done";
         }
@@ -492,6 +622,8 @@ async fn archive(
     Ok(doc)
 }
 
+/// This process's resident size (`ps`) and physical footprint (`vmmap
+/// --summary`, now and peak), in MB where they parse, at one point of a run.
 fn memory_sample(phase: &str, extra: Json) -> Json {
     let pid = std::process::id().to_string();
     let rss_mb = std::process::Command::new("ps")
@@ -520,6 +652,8 @@ fn memory_sample(phase: &str, extra: Json) -> Json {
     json!({"phase": phase, "rss_mb": rss_mb, "footprint": footprint, "at": extra})
 }
 
+/// The startup drain as it ships, for `limit`, sampling memory every `every`
+/// pages under `phase`.
 async fn drain_sampled(
     db: &LocalDb,
     limit: Duration,
@@ -551,6 +685,12 @@ async fn one_i64(db: &LocalDb, sql: &'static str) -> Res<i64> {
         .map(|value| value.unwrap_or(0))
 }
 
+/// The memory question for the startup drain, in one run: sample this process
+/// at start, after the clone's pending migrations, after folding the log they
+/// left, and then every 1,000 pages of the drain exactly as it ships
+/// (`check_passes::drain_backlog` with `DrainPacing::PRODUCTION`: the page
+/// control, the rests, the yield) until `seconds` pass. Drain-phase growth is
+/// the last and the largest sample against the one after the fold.
 async fn backlog(path: &str, seconds: &str) -> Res<Json> {
     use cairn_db::storage::check_passes::backlog_state;
     use cairn_db::storage::history_pack::budget::used_bytes;
@@ -579,6 +719,10 @@ async fn backlog(path: &str, seconds: &str) -> Res<Json> {
     let report = drain_sampled(&db, limit, 1_000, "drain", &mut drain_samples).await?;
     let wall_s = started.elapsed().as_secs_f64();
     drain_samples.push(memory_sample("drain end", json!(report.pages)));
+    // What holds the drain's growth: a fold drops folded row versions; closing
+    // the database drops the page caches, the pooled connections and the
+    // engine's store; a second drain from the reopened database shows whether
+    // growth restarts from the lower base at the same rate.
     let release_fold = quiet_fold(&db).await?;
     drain_samples.push(memory_sample("after fold", release_fold));
     drop(db);
@@ -619,6 +763,10 @@ async fn backlog(path: &str, seconds: &str) -> Res<Json> {
     }))
 }
 
+/// The skill prompt sharing walk (`storage::skill_prompts::share_page`) to
+/// the end, folding the log at the production threshold as the boot walk
+/// does: used pages before and after a final fold, pages, rows rewritten and
+/// their bytes, write and read times, folds, and wall time.
 async fn share_skill_prompts(db: &LocalDb) -> Res<Json> {
     use cairn_db::storage::history_pack::budget::used_bytes;
     use cairn_db::storage::skill_prompts::{share_page, sharing_state};
@@ -711,7 +859,9 @@ async fn archive_eligible(db: &LocalDb, cutoff: i64) -> Res<Json> {
     .map_err(|e| e.to_string())
 }
 
-// WHY: the word order must match the tally note history_pack::evict writes.
+/// The counts in a packed-history tally note, as `history_pack::evict`
+/// writes it: marked, drained, events, event_vibes, event_read_tokens, payload
+/// bytes, and the slowest proof in ms.
 fn tally_of(note: &str) -> [u64; 7] {
     let words: Vec<&str> = note.split_whitespace().collect();
     let after = |key: &str| {
@@ -755,13 +905,22 @@ fn fold_work(folds: &[Json]) -> Json {
     })
 }
 
+/// Rows the log-growing loop inserts per write transaction.
 const GROW_BATCH: usize = 256;
+/// The payload of one `fold_probe` row.
 const GROW_ROW_BYTES: usize = 4096;
+/// Pooled readers and writers running through a fold.
 const LOAD_READERS: usize = 16;
 const LOAD_WRITERS: usize = 4;
-// WHY: the engine's futures never return Pending, so a call loop with no other
-// await would starve the timer driver; the pause yields between calls.
+/// The pause each load task takes between calls. A loop over `LocalDb` calls
+/// with no other await monopolises its worker, because the engine's futures
+/// never return `Pending`, and enough of them starve the timer driver
+/// (cairn/5644, builder finding 4). Twenty tasks at this pace offer about
+/// 4,000 calls a second, far above production's ~70, so a wait a caller pays
+/// here is the fold's and not the queue's.
 const LOAD_PACE: Duration = Duration::from_millis(5);
+/// How long the storm runs before the fold starts, so the fold meets it at
+/// full strength.
 const STORM_SETTLE: Duration = Duration::from_secs(2);
 
 async fn loadfold(path: &str, mib: &str, threads: &str, fsync: &str) -> Res<Json> {
@@ -809,6 +968,9 @@ async fn loadfold(path: &str, mib: &str, threads: &str, fsync: &str) -> Res<Json
         .await
         .map_err(|e| e.to_string())?;
     let returned_ms = fold_started.elapsed().as_millis() as u64;
+    // An abandoned attempt keeps folding in the engine with the gate open, and
+    // the callers that meet it then are the ones this measurement is for, so
+    // the load runs until the attempt has left.
     while db.checkpoint_in_flight() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1012,8 +1174,8 @@ async fn foldfit(
     let mut samples: Vec<FoldSample> = Vec::new();
     'reps: for rep in 0..reps {
         for rule in &rules {
-            // WHY: the order rotates each rep because a large window's dirty pages
-            // bias whichever window runs next.
+            // Rotated each rep, so a window size is not tied to one position
+            // after a large window's dirty pages.
             for offset in 0..windows.len() {
                 if started.elapsed() >= limit {
                     break 'reps;
@@ -1048,6 +1210,7 @@ async fn foldfit(
     }))
 }
 
+/// One window `foldfit` deleted and folded.
 struct FoldSample {
     rule: &'static str,
     wanted: usize,
@@ -1084,6 +1247,10 @@ impl FoldSample {
     }
 }
 
+/// Fold the log, delete `wanted` pages of `rule`, and fold those with the
+/// production call. A budget of one row ends each `run_rules` after one page,
+/// and with no fold trigger it never folds on its own, so the window holds
+/// exactly the pages asked for (fewer only when the rule runs out).
 async fn fold_window(db: &LocalDb, now: i64, rule: Eviction, wanted: usize) -> Res<FoldSample> {
     let budget = EvictorBudget {
         pass_time: Duration::from_secs(3600),
@@ -1136,6 +1303,9 @@ async fn fold_window(db: &LocalDb, now: i64, rule: Eviction, wanted: usize) -> R
     })
 }
 
+/// The evictor's checkpoint call, waiting out an attempt the backstop gave up
+/// on so the next window starts from a log nothing is folding. The flag says
+/// whether that happened.
 async fn production_fold(db: &LocalDb) -> Res<(CheckpointReport, bool)> {
     let report = db
         .checkpoint(3, Duration::from_millis(50), DrainBudget::PRODUCTION)
@@ -1148,6 +1318,9 @@ async fn production_fold(db: &LocalDb) -> Res<(CheckpointReport, bool)> {
     Ok((report, abandoned))
 }
 
+/// Least squares of fold work on pages over one rule's windows, with the
+/// median work at each window size beside it so a fit a line does not describe
+/// shows as one.
 fn fit_json(rule: &str, samples: &[&FoldSample], windows: &[usize]) -> Json {
     let n = samples.len() as f64;
     let mean_x = samples.iter().map(|s| s.pages as f64).sum::<f64>() / n.max(1.0);
@@ -1190,6 +1363,10 @@ fn fit_json(rule: &str, samples: &[&FoldSample], windows: &[usize]) -> Json {
     })
 }
 
+/// Fold whatever the log holds with nothing else running, and say what it was
+/// and how long the engine took. A cold first fold on a large clone can outlive
+/// the pass's attempt bound with nothing else running, so an abandoned attempt
+/// is waited out rather than treated as failure.
 async fn quiet_fold(db: &LocalDb) -> Res<Json> {
     let started = Instant::now();
     let log_bytes_before = db.logical_log_bytes();
@@ -1221,6 +1398,9 @@ async fn quiet_fold(db: &LocalDb) -> Res<Json> {
     }))
 }
 
+/// Write `fold_probe` rows until the logical log reaches `target` bytes: 4 KiB
+/// random blobs, a third of each batch deleted again, the delete-heavy shape
+/// production's log has. Returns the rows inserted.
 async fn grow_log(db: &LocalDb, target: u64) -> Res<usize> {
     let mut next_id = 1i64;
     while db.logical_log_bytes() < target {
@@ -1259,6 +1439,8 @@ async fn grow_log(db: &LocalDb, target: u64) -> Res<usize> {
     Ok((next_id - 1) as usize)
 }
 
+/// The host's one-minute load average, from `sysctl vm.loadavg` (macOS) or
+/// `/proc/loadavg` (Linux).
 fn load_average() -> Option<f64> {
     let text = std::process::Command::new("sysctl")
         .args(["-n", "vm.loadavg"])
@@ -1271,6 +1453,7 @@ fn load_average() -> Option<f64> {
         .find_map(|field| field.parse::<f64>().ok())
 }
 
+/// What one kind of concurrent caller saw.
 #[derive(Default)]
 struct CallStats {
     calls: u64,
@@ -1317,6 +1500,9 @@ impl CallStats {
     }
 }
 
+/// A storm for a fold to run through: CPU spinners, an optional write + fsync
+/// loop on the clone's volume, and pooled database callers measuring what they
+/// see. Runs until [`Load::finish`].
 struct Load {
     stop: Arc<AtomicBool>,
     spinners: Vec<std::thread::JoinHandle<()>>,
@@ -1332,6 +1518,10 @@ impl Load {
             .map(|_| {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
+                    // The storm production's folds met was the orchestrator's
+                    // own runtime workers, which run at user-initiated QoS,
+                    // while a spawned checkpoint thread comes up at default
+                    // (see `qosprobe`). The spinners stand in for the workers.
                     cairn_platform::priority::raise_current_thread_for_orchestration();
                     let mut x = 1u64;
                     while !stop.load(Ordering::Relaxed) {
@@ -1431,6 +1621,8 @@ impl Load {
     }
 }
 
+/// Write 1 MiB and fsync it, round a 64 MiB file, until `stop`; the file is
+/// removed afterwards. Returns how many syncs completed.
 fn fsync_loop(path: &Path, stop: &AtomicBool) -> Result<u64, String> {
     const CHUNK: usize = 1 << 20;
     let mut file = std::fs::OpenOptions::new()
@@ -1495,21 +1687,40 @@ fn json_value(value: Value) -> Json {
     }
 }
 
+// The live store's historical attribution rows after the original 0393 ran:
+// lanes keep name, ranAt, state and counts, but no jobId, requestId,
+// failureNames or failureKind. The job is recovered from the attribution's
+// merge request, and the observation by an exact (job, check name, ranAt)
+// match.
 const SYNTHETIC_ROWS: usize = 3659;
 const SYNTHETIC_LANES: usize = 41;
 const SYNTHETIC_OBSERVATIONS: usize = 135_000;
+/// Two attribution rows per merge request (merge plus a re-journal), so a
+/// job's observation catalog is shared by rows that must not cite each other.
 const ROWS_PER_MR: usize = 2;
 const FORWARD_MIGRATION: &str = "relink_pr_resolution_lane_observations";
 
+/// What a historical lane offers the forward migration.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LaneCase {
+    /// Exactly one observation of the row's job, this check and this ranAt.
+    /// Lanes 5, 15, 25 and 35 carry `observation: null`, which is no citation.
     Unique,
+    /// None of the row's job; one of another job with the same name and ranAt.
     Miss,
+    /// Two observations of the row's job, this check and this ranAt.
     Ambiguous,
+    /// ranAt null (even lanes) or absent (odd lanes); a same-job, same-name
+    /// observation exists at another time.
     NoRanAt,
+    /// Already carries a citation (`observationId`, or an `observation` object
+    /// on odd lanes) and also has a unique match that must not replace it.
     Cited,
 }
 
+/// Rows with lanes are two in three; a third of those have only null or
+/// absent ranAt, which puts the share of lane-bearing rows with a real ranAt
+/// near the live 1,643 of 2,386.
 fn row_has_lanes(row: usize) -> bool {
     row % 3 != 2
 }
@@ -1591,12 +1802,14 @@ fn post_trim_snapshot(row: usize) -> Json {
     value
 }
 
+/// The observations each lane's case calls for: (id, job, check, ran_at).
 fn key_observations(row: usize, lane: usize) -> Vec<(String, String, String, i64)> {
     let (job, name, ran_at) = (row_job(row), lane_name(lane), lane_ran_at(row, lane));
     let id = |tag: &str| format!("{tag}-{row:04}-{lane:02}");
     match lane_case(row, lane) {
         LaneCase::Unique => vec![
             (id("obs"), job.clone(), name.clone(), ran_at),
+            // Same job and check one millisecond later: not exact.
             (id("near"), job, name, ran_at + 1),
         ],
         LaneCase::Miss => vec![(id("otherjob"), format!("other-{job}"), name, ran_at)],
@@ -1612,9 +1825,12 @@ fn key_observations(row: usize, lane: usize) -> Vec<(String, String, String, i64
     }
 }
 
+/// The lane snapshot the forward migration must produce: the input unchanged
+/// except a unique match gains the canonical citation new rows carry.
 fn expected_snapshot(row: usize) -> Json {
     let mut value = post_trim_snapshot(row);
-    // WHY: serde_json's IndexMut would insert a null key into rows that have none.
+    // `get_mut`, not `value[..]`: indexing would insert a null key into the
+    // rows that have none.
     if let Some(lanes) = value
         .get_mut("systematicChecks")
         .and_then(Json::as_array_mut)
@@ -1631,8 +1847,8 @@ fn expected_snapshot(row: usize) -> Json {
 
 fn process_cpu_ticks() -> Res<[u64; 2]> {
     let stat = std::fs::read_to_string("/proc/self/stat").map_err(|e| e.to_string())?;
-    // WHY: /proc comm may contain spaces and ')', so fields are read after the
-    // last ')'; utime and stime include every thread of the process.
+    // comm (field 2) may contain spaces or parentheses; fields after its final
+    // ')' start at state (3). utime/stime (14/15) include all process threads.
     let fields: Vec<_> = stat
         .rsplit_once(')')
         .ok_or("malformed process stat")?
@@ -1674,6 +1890,8 @@ async fn synthetic_fold(db: &LocalDb) -> Res<()> {
     Ok(())
 }
 
+/// Lane-level census of the attribution table, computed by SQL so it counts
+/// what the store holds rather than what the fixture intended.
 async fn lane_census(db: &LocalDb) -> Res<Json> {
     let mut rows = db
         .query_all(
@@ -1710,6 +1928,7 @@ async fn lane_census(db: &LocalDb) -> Res<Json> {
                     "lanes_with_jobId": row.get::<Option<i64>>(7)?.unwrap_or(0),
                     "lanes_with_failureNames": row.get::<Option<i64>>(8)?.unwrap_or(0),
                     "lanes_with_failureKind": row.get::<Option<i64>>(9)?.unwrap_or(0),
+                    // The relink's own candidate filter: uncited, integer ranAt.
                     "uncited_integer_ranAt_lanes": row.get::<Option<i64>>(10)?.unwrap_or(0),
                 }))
             },
@@ -1890,6 +2109,8 @@ async fn synthetic_migration(root: &str) -> Res<Json> {
         .prefix(SYNTHETIC_PREFIX)
         .tempdir_in(root)
         .map_err(|e| e.to_string())?;
+    // `dir` outlives everything that opens the database, so an early return
+    // drops the database first and then removes the directory.
     let mut report = synthetic_run(&dir.path().join("synthetic.db")).await?;
     dir.close().map_err(|e| format!("cleanup: {e}"))?;
     report["cleanup"] = json!({
@@ -1977,6 +2198,8 @@ async fn synthetic_run(path: &Path) -> Res<Json> {
             "{key_observation_count} key observations exceed the catalog"
         ));
     }
+    // The rest of the catalog: the same jobs and checks at other times, so the
+    // match has to discriminate by ranAt within a job's own history.
     for index in key_observation_count..SYNTHETIC_OBSERVATIONS {
         observations.push((
             format!("catalog-{index}"),
@@ -2110,6 +2333,9 @@ async fn synthetic_run(path: &Path) -> Res<Json> {
     eprintln!("synthetic migration finished: {seconds:.3}s, loads {loads_after:?}");
 
     let after = lane_census(&db).await?;
+    // Every row compared whole: lanes, untouched siblings, and the columns
+    // beside the snapshot. Any difference other than the expected citations
+    // fails the probe and names the row.
     let mut mismatches = Vec::new();
     for row in 0..SYNTHETIC_ROWS {
         let id = format!("attribution-{row:04}");

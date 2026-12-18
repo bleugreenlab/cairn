@@ -122,12 +122,16 @@ pub async fn next_i64(rows: &mut Rows, idx: usize) -> DbResult<Option<i64>> {
     rows.next().await?.map(|row| row.i64(idx)).transpose()
 }
 
+/// Rows from either connection kind. The tracked variant keeps the statement
+/// in flight until these rows are dropped.
 pub enum QueryRows {
     Raw(Rows),
     Tracked(TrackedRows),
 }
 
 impl QueryRows {
+    /// Fetch the next row, preserving [`TrackedRows::next`]'s commit watch on
+    /// tracked connections.
     pub async fn next(&mut self) -> turso::Result<Option<Row>> {
         match self {
             Self::Raw(rows) => rows.next().await,
@@ -156,6 +160,11 @@ impl DerefMut for QueryRows {
     }
 }
 
+/// A connection a caller-SQL helper can query without erasing tracking.
+///
+/// Helpers and these methods are `#[track_caller]` functions returning futures,
+/// not `async fn`s: constructing the query before the future carries the
+/// caller's statement identity down to `TrackedConnection::query`.
 pub trait QueryConn: Sync {
     #[track_caller]
     fn query_rows<'a, P>(
@@ -166,6 +175,7 @@ pub trait QueryConn: Sync {
     where
         P: IntoParams + Send + 'a;
 
+    /// Run `sql` and return its first row, if any.
     #[track_caller]
     fn query_first_row<'a, P>(
         &'a self,
@@ -210,6 +220,7 @@ impl QueryConn for TrackedConnection {
     }
 }
 
+/// The first row's column 0 as text, or `None` when there is no row.
 #[track_caller]
 pub fn query_text_conn<'a, C, P>(
     conn: &'a C,
@@ -224,6 +235,7 @@ where
     async move { row.await?.map(|row| row.text(0)).transpose() }
 }
 
+/// The first row's column 0 as optional text.
 #[track_caller]
 pub fn query_opt_text_conn<'a, C, P>(
     conn: &'a C,
@@ -243,6 +255,7 @@ where
     }
 }
 
+/// The first row's column 0 as an optional integer.
 #[track_caller]
 pub fn query_opt_i64_conn<'a, C, P>(
     conn: &'a C,

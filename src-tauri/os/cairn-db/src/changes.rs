@@ -1,3 +1,7 @@
+//! Scoped `db-change` payloads derived from records and their database context.
+//!
+//! Callers publish these values through their event emitter after persistence.
+
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -5,6 +9,8 @@ use serde_json::{json, Value};
 use crate::models;
 use crate::storage::{run_db_blocking, LocalDb, RowExt};
 
+/// Build an ask-condition change in its owning job's scope.
+/// A workspace-owned job has no project; retain an explicit null in that case.
 pub fn ask_condition_db_change(action: &str, job_id: &str, project_id: Option<&str>) -> Value {
     json!({
         "table": "ask_conditions",
@@ -14,6 +20,7 @@ pub fn ask_condition_db_change(action: &str, job_id: &str, project_id: Option<&s
     })
 }
 
+/// Build a project-scoped `issues` db-change payload.
 pub fn issue_db_change_ids(action: &str, issue_id: &str, project_id: Option<&str>) -> Value {
     json!({
         "table": "issues",
@@ -23,6 +30,8 @@ pub fn issue_db_change_ids(action: &str, issue_id: &str, project_id: Option<&str
     })
 }
 
+/// A thread home as a db-change carries it: `{name, child}`, the JSON shape
+/// of `cairn_uri::ThreadHome`, which the frontend reads as that type.
 fn thread_home_json(home: &cairn_uri::ThreadHome) -> Value {
     let (name, child) = home.parts();
     json!({ "name": name, "child": child })
@@ -32,6 +41,18 @@ fn home_of(thread: &models::Thread) -> cairn_uri::ThreadHome {
     crate::lineage::thread_home(thread.name.clone(), thread.parent_name.clone())
 }
 
+/// Build a fully-scoped `threads` db-change payload.
+///
+/// LOAD-BEARING INVARIANT: every row-specific thread change carries its current
+/// typed `home` and an explicit `previousHome`. Address-holding panes can only
+/// re-point after a remote rename when this payload supplies the old address;
+/// there is no rename-history lookup on the client or in thread resolution. A
+/// child's address moves when its parent is renamed, so the home, not the
+/// leaf `name`, is what says whether the address moved.
+///
+/// `parentThreadId` is the parent's id beside the home's parent name, so a
+/// cache can re-nest a thread a move put under, or took out from under, a
+/// parent (cairn/8965) without waiting for its refetch.
 pub fn thread_db_change_ids(
     action: &str,
     thread_id: &str,
@@ -63,6 +84,10 @@ pub fn thread_db_change(thread: &models::Thread, action: &str) -> Value {
     )
 }
 
+/// The `update` payload: `previousHome` is set only when this write actually
+/// moved the thread's address (its own rename, its parent's, or a move), so a
+/// status or definition edit is not mistaken for a rename by the pane
+/// re-pointer.
 pub fn thread_update_db_change(previous: &models::Thread, updated: &models::Thread) -> Value {
     let before = home_of(previous);
     let after = home_of(updated);
@@ -80,6 +105,17 @@ pub fn issue_db_change(issue: &models::Issue, action: &str) -> Value {
     issue_db_change_ids(action, &issue.id, Some(&issue.project_id))
 }
 
+/// Build a fully-scoped `jobs` db-change payload.
+///
+/// LOAD-BEARING INVARIANT: any `jobs` db-change that carries `jobId` MUST also
+/// carry the complete scoping set (`issueId`/`threadId`/`executionId`/
+/// `parentJobId`/`parentToolUseId`/`projectId`). The frontend precisely-invalidates from these
+/// ids and has no cache-scan fallback to recover a missing one, so a payload
+/// with `jobId` but a missing `issueId` would silently skip the issue's
+/// job-list pane. Route every single-job change through this builder (it is
+/// always complete). Only the documented bare sweeps (`teardown`,
+/// `reconcile_stale_runs`) may emit `{table:"jobs"}` with no ids at all, which
+/// correctly degrades to a broad `["jobs"]` invalidation.
 #[allow(clippy::too_many_arguments)]
 pub fn job_db_change_ids(
     action: &str,
@@ -104,6 +140,12 @@ pub fn job_db_change_ids(
     })
 }
 
+/// Build a fully-scoped `jobs` db-change payload from a `Job`, carrying its
+/// status.
+///
+/// `job` must be the row as it stands after the write being announced, never a
+/// copy loaded before it: see [`with_job_status`]. See [`job_db_change_ids`]
+/// for the scoping invariant.
 pub fn job_db_change(job: &models::Job, action: &str) -> Value {
     with_job_status(
         job_db_change_ids(
@@ -121,12 +163,20 @@ pub fn job_db_change(job: &models::Job, action: &str) -> Value {
     )
 }
 
+/// Include committed state so consumers can distinguish job lifecycle changes
+/// from writes to other fields such as the current turn or branch head.
 fn with_job_status(mut payload: Value, status: &str, has_session: bool) -> Value {
     payload["status"] = json!(status);
     payload["hasSession"] = json!(has_session);
     payload
 }
 
+/// Load the authoritative job scope after a write and build its payload.
+///
+/// The counterpart to [`run_db_change_for_id`] for call sites that hold only a
+/// job id. A job row that has vanished degrades to the documented bare sweep
+/// rather than emitting a partially-scoped payload, which the frontend would
+/// mis-invalidate (see [`job_db_change_ids`]).
 pub async fn job_db_change_for_id(db: &LocalDb, job_id: &str, action: &str) -> Value {
     let job_id_owned = job_id.to_string();
     let scope = db
@@ -189,6 +239,7 @@ pub async fn job_db_change_for_id(db: &LocalDb, job_id: &str, action: &str) -> V
     }
 }
 
+/// Build a fully-scoped `runs` db-change payload.
 pub fn run_db_change_ids(
     action: &str,
     run_id: &str,
@@ -206,6 +257,7 @@ pub fn run_db_change_ids(
     })
 }
 
+/// Build a fully-scoped `runs` db-change payload from a `Run`.
 pub fn run_db_change(run: &models::Run, action: &str) -> Value {
     run_db_change_ids(
         action,
@@ -216,6 +268,8 @@ pub fn run_db_change(run: &models::Run, action: &str) -> Value {
     )
 }
 
+/// Load the authoritative run scope after a write and build its payload. A
+/// missing row is reserved for recovery/delete paths and falls back to runId.
 pub async fn run_db_change_for_id(db: &LocalDb, run_id: &str, action: &str) -> Value {
     let run_id_owned = run_id.to_string();
     let scope = db
@@ -251,6 +305,14 @@ pub async fn run_db_change_for_id(db: &LocalDb, run_id: &str, action: &str) -> V
     }
 }
 
+/// A `turns` payload. `state` is the turn's state as committed by the write
+/// being announced, present only when the builder read the row after it: the
+/// operator notification center places a turn frame by it, and treats a frame
+/// without one as relevant.
+///
+/// The owning job's thread and execution travel too: they are what scope the
+/// frontend's per-execution and per-thread activity strips, which every turn
+/// boundary recolors. Without them each turn refreshed every open strip.
 #[derive(Default)]
 struct TurnScope<'a> {
     turn_id: Option<&'a str>,
@@ -373,6 +435,7 @@ pub async fn turn_db_change_for_job_id(db: &LocalDb, job_id: &str, action: &str)
         ..TurnScope::default()
     };
     match scope {
+        // Several of the job's turns may have moved, so there is no one state.
         Ok(Some([issue_id, project_id, session_id, thread_id, execution_id])) => {
             turn_db_change_ids(
                 action,
@@ -395,6 +458,22 @@ pub async fn turn_db_change_for_job_id(db: &LocalDb, job_id: &str, action: &str)
     }
 }
 
+// ── Projection-input scoping ──
+//
+// The sidebar projections (thread status, issue status, issue list) are
+// per-project snapshots invalidated by these payloads. A payload on one of
+// their input tables that carries no `projectId` cannot be placed and so
+// invalidates EVERY project's snapshot; one with no `jobId` counts as relevant
+// to every job the projection read. So every builder below carries the
+// project, and the job wherever the row hangs off one. The `*_for_id` loaders
+// resolve that scope after the write for call sites holding only a row id; a
+// row that has vanished degrades to an unscoped payload, which over-invalidates
+// rather than strands.
+
+/// Where a row that hangs off one job sits: the job, its owner, and the project.
+///
+/// Prompts, permission requests and artifacts carry no scope of their own beyond
+/// a job (or a run that names one), so they all inherit it from here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobScope {
     pub job_id: String,
@@ -420,6 +499,7 @@ const JOB_SCOPE_BY_JOB_SQL: &str =
     "SELECT j.id, j.issue_id, j.thread_id, j.execution_id, j.project_id
      FROM jobs j WHERE j.id = ?1 LIMIT 1";
 
+/// `COALESCE(p.job_id, r.job_id)`: older prompt rows name only their run.
 const JOB_SCOPE_BY_PROMPT_SQL: &str =
     "SELECT j.id, j.issue_id, j.thread_id, j.execution_id, j.project_id
      FROM prompts p
@@ -427,6 +507,9 @@ const JOB_SCOPE_BY_PROMPT_SQL: &str =
      JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
      WHERE p.id = ?1 LIMIT 1";
 
+/// The same owning-job resolution the thread rollup uses for a permission row
+/// (`COALESCE(pr.job_id, r.job_id)`), so the frame names the job the rollup
+/// will attribute it to.
 const JOB_SCOPE_BY_PERMISSION_REQUEST_SQL: &str =
     "SELECT j.id, j.issue_id, j.thread_id, j.execution_id, j.project_id
      FROM permission_requests pr
@@ -476,10 +559,13 @@ async fn load_job_scope_by(db: &LocalDb, sql: &'static str, id: &str) -> Option<
     }
 }
 
+/// Load the scope a job's rows inherit, or `None` when the job is gone.
 pub async fn load_job_scope(db: &LocalDb, job_id: &str) -> Option<JobScope> {
     load_job_scope_by(db, JOB_SCOPE_BY_JOB_SQL, job_id).await
 }
 
+/// The shared shape of a payload for a row under a job. `scope: None` is the
+/// vanished-row fallback and names only the row.
 fn job_row_db_change(
     table: &str,
     action: &str,
@@ -501,6 +587,8 @@ fn job_row_db_change(
     Value::Object(payload)
 }
 
+/// Build a job-scoped `prompts` db-change payload. `prompt_id` is `None` when a
+/// write settled several of one job's prompts at once.
 pub fn prompt_db_change(action: &str, prompt_id: Option<&str>, scope: &JobScope) -> Value {
     job_row_db_change("prompts", action, "promptId", prompt_id, Some(scope))
 }
@@ -516,6 +604,7 @@ pub async fn prompt_db_change_for_id(db: &LocalDb, prompt_id: &str, action: &str
     )
 }
 
+/// For a write that settled every open prompt of one job.
 pub async fn prompt_db_change_for_job(db: &LocalDb, job_id: &str, action: &str) -> Value {
     match load_job_scope(db, job_id).await {
         Some(scope) => prompt_db_change(action, None, &scope),
@@ -523,6 +612,7 @@ pub async fn prompt_db_change_for_job(db: &LocalDb, job_id: &str, action: &str) 
     }
 }
 
+/// Build a job-scoped `permission_requests` db-change payload.
 pub fn permission_request_db_change(
     action: &str,
     request_id: Option<&str>,
@@ -552,6 +642,7 @@ pub async fn permission_request_db_change_for_id(
     )
 }
 
+/// Build a job-scoped `artifacts` db-change payload.
 pub fn artifact_db_change(action: &str, artifact_id: &str, scope: &JobScope) -> Value {
     job_row_db_change(
         "artifacts",
@@ -573,6 +664,10 @@ pub async fn artifact_db_change_for_id(db: &LocalDb, artifact_id: &str, action: 
     )
 }
 
+/// One fully-scoped `jobs` payload per job of an execution, for a write that
+/// moved several of them at once (job creation, a node restart, a recipe
+/// edit). Per-job rather than one execution-wide frame because the frontend's
+/// single-job queries are only reached through a `jobId`.
 pub async fn job_db_changes_for_execution(
     db: &LocalDb,
     execution_id: &str,
@@ -589,6 +684,7 @@ pub async fn job_db_changes_for_execution(
     .await
 }
 
+/// [`job_db_changes_for_execution`] across every execution of one issue.
 pub async fn job_db_changes_for_issue(db: &LocalDb, issue_id: &str, action: &str) -> Vec<Value> {
     job_db_changes_where(
         db,
@@ -601,6 +697,8 @@ pub async fn job_db_changes_for_issue(db: &LocalDb, issue_id: &str, action: &str
     .await
 }
 
+/// A failed read degrades to the documented bare sweep rather than to silence,
+/// so a write is never left unannounced.
 async fn job_db_changes_where(
     db: &LocalDb,
     sql: &'static str,
@@ -669,6 +767,7 @@ async fn job_db_changes_where(
     }
 }
 
+/// Build a project-scoped `executions` db-change payload.
 pub fn execution_db_change_ids(
     action: &str,
     execution_id: &str,
@@ -684,6 +783,8 @@ pub fn execution_db_change_ids(
     })
 }
 
+/// Load an execution's scope after a write and build its payload.
+/// `executions.project_id` is nullable on older rows; the issue supplies it.
 pub async fn execution_db_change_for_id(db: &LocalDb, execution_id: &str, action: &str) -> Value {
     let execution_id_owned = execution_id.to_string();
     let scope = db
@@ -716,6 +817,10 @@ pub async fn execution_db_change_for_id(db: &LocalDb, execution_id: &str, action
     }
 }
 
+/// An `execution_gates` payload for a write that moved one execution's gate
+/// rows without touching the execution itself: a recorded outcome or a latched
+/// foreclosure. Placed exactly like the execution it belongs to, because the
+/// gate census renders on that execution's issue row.
 pub async fn execution_gates_db_change_for_execution(
     db: &LocalDb,
     execution_id: &str,
@@ -726,6 +831,8 @@ pub async fn execution_gates_db_change_for_execution(
     change
 }
 
+/// One `executions` payload per execution of an issue, for a write that moved
+/// all of them (a reopen lifting resolution-cancelled work).
 pub async fn execution_db_changes_for_issue(
     db: &LocalDb,
     issue_id: &str,
@@ -765,6 +872,11 @@ pub async fn execution_db_changes_for_issue(
     }
 }
 
+/// Build a project-scoped `action_runs` db-change payload.
+///
+/// An action run has no job of its own; `parentJobId` names the job that
+/// produced it. It is deliberately not sent as `jobId`, which the projections
+/// read as "a row under this job" and would use to skip the frame.
 pub fn action_run_db_change_ids(
     action: &str,
     action_run_id: &str,
@@ -836,6 +948,13 @@ pub async fn action_run_db_change_for_id(db: &LocalDb, action_run_id: &str, acti
     }
 }
 
+/// Build a project-scoped `merge_requests` db-change payload.
+///
+/// `merge_request_id` and `job_id` are `None` only for a write that touched
+/// every open request on a branch at once. `status` is the row's status after
+/// the write when the emitter knows it: a reader may scope an `open` request's
+/// change to its own job, while any other status (or none said) may be a
+/// landing that moved the base under every other request in the project.
 pub fn merge_request_db_change_ids(
     action: &str,
     merge_request_id: Option<&str>,
@@ -855,6 +974,9 @@ pub fn merge_request_db_change_ids(
     })
 }
 
+/// Build a `check_result_cache` db-change payload naming whose results moved:
+/// the job whose lanes or verdicts changed, or (with no job) every job in the
+/// project. Neither is `None` only for a change that can have moved any job.
 pub fn check_result_cache_db_change(
     action: &str,
     job_id: Option<&str>,
@@ -922,6 +1044,8 @@ pub async fn merge_request_db_change_for_id(
     }
 }
 
+/// Build a project-scoped `issue_labels` db-change payload for one issue's
+/// label links.
 pub fn issue_labels_db_change(action: &str, issue_id: &str, project_id: &str) -> Value {
     json!({
         "table": "issue_labels",
@@ -931,6 +1055,7 @@ pub fn issue_labels_db_change(action: &str, issue_id: &str, project_id: &str) ->
     })
 }
 
+/// Load an issue's project after a write and build its payload.
 pub async fn issue_db_change_for_id(db: &LocalDb, issue_id: &str, action: &str) -> Value {
     let issue_id_owned = issue_id.to_string();
     let project_id = db
@@ -956,6 +1081,8 @@ pub async fn issue_db_change_for_id(db: &LocalDb, issue_id: &str, action: &str) 
     issue_db_change_ids(action, issue_id, project_id.as_deref())
 }
 
+/// Load a thread's project and name after a write and build its payload. A
+/// thread that has vanished degrades to a payload naming only the thread.
 pub async fn thread_db_change_for_id(db: &LocalDb, thread_id: &str, action: &str) -> Value {
     let thread_id_owned = thread_id.to_string();
     let scope = db
@@ -997,18 +1124,54 @@ pub async fn thread_db_change_for_id(db: &LocalDb, thread_id: &str, action: &str
     }
 }
 
+/// Build a fully-scoped `events` db-change payload.
+///
+/// LOAD-BEARING INVARIANT: the live chat transcript's incremental delta cache
+/// (`useSessionEvents(sessionId)`) is invalidated ONLY by the `events` resolver,
+/// which scopes by `sessionId`. An events insert that emits the wrong
+/// `session_id` — or skips the emit entirely — strands the transcript until a
+/// manual reload, while the issue-overview job row survives on sibling
+/// invalidations and masks the freeze (CAIRN-1916). So every live/finalize
+/// events insert must emit through this one builder and always carry both
+/// `run_id` and `session_id`. Route inserts through one of the shared emitting
+/// seams so the scoped emit can't be forgotten:
+/// `cairn_core::transcripts::stream_store::insert_event_emit` /
+/// `cairn_core::transcripts::stream_store::finalize_stream_emit` for the durable
+/// streaming/tool-call path, and the private `messages::transcript`
+/// `insert_system_event` / `insert_system_event_sync` seams (which emit via
+/// [`event_db_change_for_run`]) for boundary-delivered system/user transcript
+/// inserts (CAIRN-2558). Both camel- and snake-cased keys are emitted because the
+/// frontend `parseScopeIds` reads either.
 pub fn event_db_change(run_id: &str, session_id: Option<&str>, action: &str) -> Value {
     event_db_change_scoped(run_id, session_id, &EventRunScope::default(), action)
 }
 
+/// Where a transcript event sits in the workspace: the issue it belongs to, the
+/// job that produced it, and the project that owns both.
+///
+/// Resolved in ONE query rather than one per field, because these facts are only
+/// useful together. A live surface that filters by project needs `project_id`
+/// on the same frame that carries `run_id`, and the per-job file-activity
+/// stream needs `job_id` beside it; reading them separately would let a run's
+/// rows change between lookups and describe a placement that never existed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventRunScope {
     pub issue_id: Option<String>,
+    /// The thread that owns this event's job, when the job belongs to a thread's
+    /// descent rather than an issue's execution. Exactly one of `issue_id` and
+    /// `thread_id` is set for a canonical job, so a live surface scoped to one
+    /// owner is never invalidated by the other's traffic.
     pub thread_id: Option<String>,
     pub job_id: Option<String>,
     pub project_id: Option<String>,
 }
 
+/// Load a run's issue/job/project scope, degrading to an empty scope (which
+/// serializes as explicit nulls) rather than failing the emit it decorates.
+///
+/// `runs.project_id` and `runs.job_id` are nullable for runs recorded before a
+/// job was attached, so the owning job is the fallback for both — the same
+/// `COALESCE` shape the analytics token CTE uses.
 pub fn event_run_scope(db: Arc<LocalDb>, run_id: &str) -> EventRunScope {
     let run_id_owned = run_id.to_string();
     let loaded = run_db_blocking(move || async move {
@@ -1082,6 +1245,13 @@ pub fn event_db_change_scoped(
     })
 }
 
+/// A sidebar projection's announcement that its published answer for one
+/// project changed: `projection` is `thread_status`, `issue_status` or
+/// `issue_list`.
+///
+/// The only frame the frontend refetches those projections on. It is not a
+/// table, and nothing that invalidates a projection reads it, so publishing
+/// never feeds back into another rebuild.
 pub fn projection_published_db_change(projection: &str, project_id: &str) -> Value {
     json!({
         "table": projection,
@@ -1090,6 +1260,12 @@ pub fn projection_published_db_change(projection: &str, project_id: &str) -> Val
     })
 }
 
+/// A job's pending-delivery list changed: the system-originated items queued
+/// for its agent that the composer shows as dismissible chips (cairn/5619).
+///
+/// Like [`projection_published_db_change`], the only frame the frontend
+/// refetches that list on, and not a table, so publishing never feeds another
+/// rebuild. Keyed by job because the list is per job.
 pub fn pending_deliveries_published_db_change(job_id: &str) -> Value {
     json!({
         "table": "pending_deliveries",
@@ -1163,6 +1339,8 @@ mod tests {
             assert_eq!(payload["jobId"], "job-1", "{table}");
             assert_eq!(payload["issueId"], "issue-1", "{table}");
             assert_eq!(payload["executionId"], "exec-1", "{table}");
+            // Present-and-null, so a thread-scoped surface can tell "not a
+            // thread's" from "this build predates the key".
             assert!(payload.get("threadId").is_some_and(Value::is_null));
         }
     }
@@ -1242,12 +1420,15 @@ mod tests {
         assert_eq!(payload["projectId"], "project-1");
         assert_eq!(payload["status"], "open");
 
+        // A branch-wide write names no row or job, but still its project.
         let branch = merge_request_db_change_ids("update", None, None, None, "project-1", None);
         assert_eq!(branch["projectId"], "project-1");
         assert!(branch["jobId"].is_null());
         assert!(branch["status"].is_null());
     }
 
+    /// The status a reader scopes by comes from the stored row, so a landing's
+    /// frame reaches every reader in the project and an open refresh only its own.
     #[tokio::test]
     async fn merge_request_change_for_a_stored_row_carries_its_status() {
         let path = tempfile::tempdir().unwrap().keep().join("changes.db");
@@ -1293,6 +1474,8 @@ mod tests {
         assert_eq!(payload["executionId"], "exec-1");
         assert_eq!(payload["parentJobId"], "job-1");
         assert_eq!(payload["projectId"], "project-1");
+        // The projections read `jobId` as "a row under this job" and would skip
+        // the frame for any job outside the set they read.
         assert!(payload.get("jobId").is_none());
     }
 

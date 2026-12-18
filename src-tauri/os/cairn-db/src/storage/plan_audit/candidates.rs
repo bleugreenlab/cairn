@@ -1,3 +1,18 @@
+//! A measurement, not a rule: how many statements seek an index whose leading
+//! column is a type or status while binding a column that leads a better one.
+//!
+//! The planner keeps no statistics, so it can prefer `idx_artifacts_type` to the
+//! job index beside it and walk every artifact of that type per job (5643). The
+//! same shape cost `messages` (5930) and `events` (5618). The performance thread
+//! decides whether it becomes a rule after reading the count, so nothing here
+//! gates or reaches a production log: it runs only when the test log is set, and
+//! its index catalog is loaded on that path alone.
+//!
+//! Binding is read from the statement's text, because bytecode does not say
+//! which register holds a parameter a column was compared with. A join's two
+//! tables can therefore lend each other a column name: this counts candidates,
+//! it does not convict.
+
 use std::collections::HashMap;
 
 use crate::storage::{DbResult, RowExt};
@@ -5,8 +20,10 @@ use crate::turso::Connection;
 
 use super::Classified;
 
+/// The rule's name in the test log.
 pub const LOW_CARDINALITY_SEEK: &str = "low-cardinality-seek";
 
+/// Each index's columns and leading column, and which indexes each column leads.
 #[derive(Debug, Default)]
 pub struct IndexCatalog {
     columns: HashMap<String, Vec<String>>,
@@ -27,8 +44,8 @@ impl IndexCatalog {
             names.push((row.text(0)?, row.text(1)?));
         }
         drop(rows);
-        // WHY: a partial index serves only a statement whose terms imply its predicate, so
-        // it never leads a better index for an arbitrary one.
+        // A partial index serves only a statement whose terms imply its
+        // predicate, so it never leads a better index for an arbitrary one.
         let mut partial = std::collections::HashSet::new();
         let tables: std::collections::BTreeSet<&String> =
             names.iter().map(|(_, table)| table).collect();
@@ -47,6 +64,7 @@ impl IndexCatalog {
             let mut info = conn
                 .query(format!("PRAGMA index_info(\"{index}\")"), ())
                 .await?;
+            // An expression has no name.
             let mut columns = Vec::new();
             while let Some(row) = info.next().await? {
                 columns.push(row.opt_text(2)?);
@@ -69,11 +87,14 @@ impl IndexCatalog {
     }
 }
 
+/// One seek a better index might serve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub table: String,
+    /// The index the plan seeks, and the type or status column leading it.
     pub index: String,
     pub leading: String,
+    /// The column the statement binds, and the index it leads.
     pub column: String,
     pub better_index: String,
 }
@@ -91,8 +112,9 @@ fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-// WHY: unary `+` on a column keeps the planner from using an index on it, so a
-// `+column` binding does not count.
+/// Whether `sql` compares `column` with a parameter or another column, or tests
+/// it against an `IN` list, in a form an index on it could serve. `+column`
+/// keeps a column out of index selection, so it does not count.
 fn binds(sql: &str, column: &str) -> bool {
     let (text, column) = (sql.to_ascii_lowercase(), column.to_ascii_lowercase());
     let bytes = text.as_bytes();
@@ -131,6 +153,8 @@ fn binds(sql: &str, column: &str) -> bool {
     })
 }
 
+/// Every stepped, non-point seek in `classified` led by a low-cardinality column
+/// where `sql` binds a column leading a different index of the same table.
 pub fn low_cardinality_seeks(
     classified: &Classified,
     catalog: &IndexCatalog,
@@ -144,6 +168,9 @@ pub fn low_cardinality_seeks(
         if !is_low_cardinality(leading) {
             continue;
         }
+        // A bound column in the sought index narrows that seek only with every
+        // column before it bound too. Then the type or status column in front of it
+        // costs nothing the other index would save.
         let narrowing: Vec<&String> = catalog
             .columns
             .get(&seek.index)

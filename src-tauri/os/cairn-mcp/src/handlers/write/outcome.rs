@@ -1,9 +1,32 @@
+//! A write whose answer was lost: its late outcome and its one notice.
+//!
+//! When a write's caller gives up before the answer (its connection closed,
+//! the sender's own timeout fired), the transport drops the delivery. A write
+//! that has begun an effect is not cut off: it stops before its next item and
+//! finishes, and its ledger row keeps what it did (`replay`). Reply ownership
+//! ([`cairn_core::internal::callback::delivery::ReplyOwner`]) then says the answer is the work's own.
+//! The core task that served the call, not the transport and not a second
+//! supervisor, reports it here once it has finished: one notice to the job
+//! that made the call, naming the outcome record when one is known durable.
+//!
+//! Exactly once: the notice row's id is deterministic for the call
+//! ([`cairn_core::internal::orchestrator::wakes::write_outcome_notice_id`]), so a repeated
+//! finalization inserts nothing, and delivery stamps the row's
+//! `delivered_at` with its carrying event, so the sink receives it once
+//! however often it is drained or the host restarts. The settled report row
+//! is never rewritten to record delivery.
+
 use cairn_core::internal::callback::delivery::{Delivery, ItemState, ReplyOwner, WriteSnapshot};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 
+/// The most of the write's own report a notice carries; the rest stays at
+/// its outcome address.
 const NOTICE_REPORT_CHARS: usize = 1500;
 
+/// Report a finished write whose transport gave up on it. `content` is the
+/// sanitized result the transport would have carried. A run-less call has no
+/// job to tell and no outcome record, so it reports nothing.
 pub(crate) async fn finish_late(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -13,6 +36,7 @@ pub(crate) async fn finish_late(
     if request.run_id.is_none() {
         return;
     }
+    // Copied once, under the snapshot's own lock, before any await.
     let snapshot = delivery.snapshot();
     let (run, db) = match cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await {
         Ok(found) => found,
@@ -82,6 +106,9 @@ pub(crate) async fn finish_late(
     }
 }
 
+/// The call's confirmed outcome address, `(id, canonical uri)`: only when a
+/// ledger row is known durable and the id names that row (its callback alias,
+/// or the key itself).
 fn outcome_address(
     request: &McpCallbackRequest,
     snapshot: &WriteSnapshot,
@@ -93,6 +120,10 @@ fn outcome_address(
     Some((id, uri))
 }
 
+/// The id of the call's confirmed outcome record, `writes/<id>`: only once a
+/// ledger row is known durable, and only an id that names that row (its
+/// callback alias, or the key itself). The one rule both the deadline answer
+/// and the late notice name a record by.
 pub(crate) fn confirmed_write_id(
     request: &McpCallbackRequest,
     snapshot: &WriteSnapshot,
@@ -144,6 +175,8 @@ fn notice_text(
     text
 }
 
+/// `: 2 applied, 1 not applied (commit abc1234)` from the snapshot, or
+/// nothing when it holds no items.
 fn progress_phrase(snapshot: &WriteSnapshot) -> String {
     let count = |state: ItemState| snapshot.items.iter().filter(|item| **item == state).count();
     let parts: Vec<String> = [
@@ -204,6 +237,7 @@ mod tests {
                 "cairn://p/cairn/1/1/builder/writes/cb-1".into()
             ))
         );
+        // No callback id: the key itself names the row when it is a valid id.
         assert_eq!(
             outcome_address(&request(None, Some("toolu_1")), &recorded, home).map(|(id, _)| id),
             Some("toolu_1".into())
@@ -236,6 +270,9 @@ mod tests {
     }
 }
 
+/// The late notice end to end, on a migrated database: exactly one row per
+/// call however often it is finalized, delivered once however often it is
+/// drained, and the ledger row it names never rewritten.
 #[cfg(test)]
 mod late_notice_tests {
     use super::*;
@@ -248,6 +285,8 @@ mod late_notice_tests {
     const NODE: &str = "cairn://p/prj/2/1/builder";
     const REPORT: &str = r#"{"applied":[{"index":0,"target":"cairn:~/todos","mode":"append","kind":"resource","summary":"todo late-marker"}]}"#;
 
+    /// A builder job on issue 2 with one run, and the settled ledger row of
+    /// its write `toolu_late`, aliased `cb-late`.
     async fn orch() -> (Orchestrator, tempfile::TempDir) {
         let db = cairn_core_base::storage::migrated_test_db("write-late-notice.db").await;
         for sql in [
@@ -300,6 +339,8 @@ mod late_notice_tests {
         )
     }
 
+    /// A write that applied its one item and recorded its row, whose
+    /// transport then gave up on it.
     fn outlived_its_answer() -> std::sync::Arc<Delivery> {
         let delivery = Delivery::new();
         assert!(delivery.begin_effect());
@@ -310,6 +351,7 @@ mod late_notice_tests {
         delivery
     }
 
+    /// Every write-outcome notice: `(id, source_ref, delivered_at, content)`.
     async fn notices(db: &LocalDb) -> Vec<(String, Option<String>, Option<i64>, String)> {
         db.read(|conn| {
             Box::pin(async move {
@@ -354,6 +396,7 @@ mod late_notice_tests {
         let request = request(Some("run"), "cb-late");
         let delivery = outlived_its_answer();
 
+        // Repeated finalization: one row, under the call's deterministic id.
         finish_delivery(&orch, &request, &delivery, &answer()).await;
         finish_delivery(&orch, &request, &delivery, &answer()).await;
         let queued = notices(&db).await;
@@ -373,6 +416,8 @@ mod late_notice_tests {
         );
         assert!(content.contains("todo late-marker"), "{content}");
 
+        // The drain stamps it delivered; a second drain, a finalization
+        // repeated after it, and a drain after that deliver nothing more.
         let drained =
             cairn_core::internal::messages::side_channel::claim_pending_side_channel_for_job_async(
                 &db, "j",
@@ -397,9 +442,12 @@ mod late_notice_tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].2, stamped, "delivery is stamped once");
 
+        // The settled report is never rewritten to record delivery.
         assert_eq!(ledger_report(&db).await, settled);
     }
 
+    /// An answer the transport received is not reported again, and a run-less
+    /// call has no job to tell.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_inline_answer_or_a_runless_call_queues_no_notice() {
         let (orch, _dir) = orch().await;

@@ -7,13 +7,18 @@ use cairn_core_base::git::file_targets::resolve_logical_file_target;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+/// Exact committed bytes per `file:` target; `None` is an absent path. Only a
+/// text-interpreting mode decodes, through [`decode_text`].
 pub(super) type LogicalSnapshot = HashMap<String, Option<Vec<u8>>>;
 
+/// The UTF-8 boundary for modes that interpret a file as text.
 pub(super) fn decode_text<'a>(target: &str, bytes: &'a [u8]) -> Result<&'a str, String> {
     std::str::from_utf8(bytes)
         .map_err(|_| format!("File `{target}` is not valid UTF-8; text edits cannot interpret it"))
 }
 
+/// The rename engine's inputs: bundled-language sources only, the files it
+/// parses, decoded at that boundary.
 pub(super) fn rename_sources(
     snapshot: &LogicalSnapshot,
     worktree: &std::path::Path,
@@ -29,6 +34,7 @@ pub(super) fn rename_sources(
         .collect()
 }
 
+/// Both interpretation paths read one immutable logical head, never a projection.
 pub(super) fn load(
     resolution: &BranchResolution,
     request: &McpCallbackRequest,
@@ -54,6 +60,8 @@ pub(super) fn load(
             resolution.commit_id.clone(),
         )?
         .into_iter()
+        // Rename only parses bundled source languages. Unrelated binary assets
+        // are not text inputs, but explicitly edited paths still must be loaded.
         .filter(|(path, _)| {
             paths.contains(path)
                 || cairn_core::symbols::engine::lang_for_path(std::path::Path::new(path)).is_some()
@@ -93,6 +101,8 @@ pub(super) fn hash_target(snapshot: &LogicalSnapshot, target: &str) -> Result<Ta
     })
 }
 
+/// Structural rename depends on the entire namespace, including files that
+/// did not contain a reference when the preview was computed.
 pub(super) fn hash_namespace(snapshot: &LogicalSnapshot) -> TargetHash {
     let mut files = snapshot
         .iter()

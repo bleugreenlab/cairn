@@ -1,3 +1,5 @@
+//! File target producers and the legacy single-target `read` callback.
+
 use crate::handlers::read::{error_segment, Produced};
 use cairn_common::query::{split_target_query, QueryParam};
 use cairn_common::read::{ImageBlock, NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
@@ -13,12 +15,20 @@ use cairn_db::turso::params;
 use cairn_uri::{build_issue_uri, classify_uri, CairnResource};
 use serde::Serialize;
 
+/// Size past which a model-facing glob `content` projection elides a file
+/// (250KB), so one large file cannot spend a broad glob's budget.
 const LARGE_FILE_THRESHOLD: u64 = 250_000;
 
+/// The elision threshold a glob `content` projection on behalf of `request`
+/// applies: [`LARGE_FILE_THRESHOLD`] for a read composed into a model's
+/// context, none for a read from code, which gets every matched file whole.
 fn glob_elision_for(request: &McpCallbackRequest) -> Option<u64> {
     request.is_model_facing().then_some(LARGE_FILE_THRESHOLD)
 }
 
+/// How a glob projection renders its matched files: the `offset`/`limit`
+/// window over them, the `output_mode`, and the size past which a `content`
+/// projection elides a file (see [`glob_elision_for`]).
 #[derive(Debug, Clone, Copy)]
 struct GlobShape<'a> {
     offset: Option<i64>,
@@ -31,6 +41,8 @@ fn large_file_note(bytes: u64) -> String {
     format!("(file is large: {bytes} bytes — read it directly with offset/limit to view)")
 }
 
+/// One matched file's body in a glob `content` projection: elided when it is
+/// past `elide_over`, else its text.
 fn glob_content_body(bytes: Vec<u8>, elide_over: Option<u64>) -> String {
     let size = bytes.len() as u64;
     if elide_over.is_some_and(|limit| size > limit) {
@@ -173,8 +185,9 @@ fn classify_branch_grep_target(context: &BranchReadContext) -> Result<BranchGrep
                 .is_ignored_path(&context.repo_path)
                 .map_err(|error| error.to_string())?
             {
-                // WHY: an ignored logical target's runner-side path is absent by
-                // design; consulting the process cwd would make it a tree grep.
+                // An ignored logical target is necessarily a direct materialization
+                // projection here. Its runner-side path is deliberately absent, so
+                // consulting process cwd would incorrectly turn it into a tree grep.
                 Ok(BranchGrepTarget::SingleFile)
             } else {
                 Err(object_error.to_string())
@@ -183,6 +196,17 @@ fn classify_branch_grep_target(context: &BranchReadContext) -> Result<BranchGrep
     }
 }
 
+/// Classify a grep target as one file or a tree, and resolve the output mode
+/// that classification implies.
+///
+/// One classification drives both answers. A logical project target resolves
+/// through the branch's object tree, and its `full_path` is a bare
+/// repository-relative path that never exists under the process cwd — so
+/// stat-ing it would call every logical single-file grep a tree and default it
+/// to `files_with_matches`, rendering the bare filename the caller already
+/// typed where the matched lines belong. The filesystem is consulted only when
+/// there is no branch classification to consult. A `glob`/`type` push-down
+/// always means a multi-file walk, whatever the target is.
 fn resolve_grep_target_mode(
     branch_target: Option<BranchGrepTarget>,
     full_path: &std::path::Path,
@@ -190,8 +214,6 @@ fn resolve_grep_target_mode(
 ) -> (bool, String) {
     let single_file = branch_target
         .map(|target| target == BranchGrepTarget::SingleFile)
-        // WHY: a logical target's `full_path` is repository-relative and never
-        // exists under the process cwd, so stat only without a classification.
         .unwrap_or_else(|| full_path.is_file())
         && payload.glob.is_none()
         && payload.file_type.is_none();
@@ -241,6 +263,8 @@ async fn resolve_branch_direct_read(
     }
 }
 
+/// Read one ignored project path's bytes from the live materialization: the
+/// CAIRN-3048 contract.
 async fn read_ignored_materialization(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -326,11 +350,23 @@ fn load_overlay_entries(
         .map_err(|error| error.to_string())
 }
 
+/// A rendered glob projection body paired with the number of files it stands for.
+///
+/// The count comes from the matched-path list the projection sliced, never from
+/// the rendered string. A body is not a file list in general: an empty result is
+/// one line of prose, a timed-out walk carries a trailing warning, and `content`
+/// spans many lines per file. Counting lines back out of any of those reports a
+/// file count the projection never had — most visibly an absence headed
+/// `[1 files]`.
 struct GlobProjection {
     body: String,
+    /// Files rendered in `body`, after `offset`/`limit` slicing.
     files: usize,
 }
 
+/// The rejection every glob projection returns for an unexpected `output_mode`.
+/// `parse_file_projection` validates the mode up front, so this is defensive
+/// against a value that reached a projection without passing through it.
 fn invalid_glob_output_mode(mode: &str) -> String {
     format!("Invalid output_mode '{mode}'. Must be 'content', 'files_with_matches', or 'count'.")
 }
@@ -413,6 +449,7 @@ fn overlay_structural_files(
     load_overlay_entries(orch, context, &entries)
 }
 
+/// Returns MIME type if path has a known image extension supported by the Claude API
 fn get_image_mime_type(path: &std::path::Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_lowercase().as_str() {
         "png" => Some("image/png"),
@@ -571,10 +608,15 @@ enum ReadProjection {
         output_mode: Option<String>,
     },
     Grep(crate::handlers::search::GrepPayload),
+    /// `?ast=<pattern>` structural search over a file or directory tree
+    /// (composes with `?glob=`). Sibling to grep; backed by the in-process
+    /// ast-grep engine.
     Ast {
         pattern: String,
         glob: Option<String>,
     },
+    /// `?outline` signature-skeleton lens over a file or directory tree
+    /// (composes with `?glob=`). A flag projection — no pattern.
     Outline {
         glob: Option<String>,
     },
@@ -707,6 +749,17 @@ fn resolve_offset(offset: Option<i64>, total_lines: usize) -> usize {
     }
 }
 
+/// Render a windowed, line-numbered text view from a file's bytes.
+///
+/// Single source of truth for the live read pipeline's text rendering: line
+/// windowing (offset/limit, negative tail) and `{:>6}\t` line numbering. The
+/// per-batch character budget is applied later by the assembler's view layer, so
+/// this returns the full windowed content. `char_offset`, when set, skips that
+/// many characters of the first shown line's text — the resume half of the
+/// single-huge-line character-fallback continuation. The live read fills `bytes`
+/// from disk; archival reconstruction fills it from a git blob. Reading through
+/// an in-memory cursor preserves `read_line` semantics (UTF-8 validation,
+/// final-line-without-newline counting) byte-for-byte against a file read.
 fn render_text_from_bytes(
     bytes: &[u8],
     offset: Option<i64>,
@@ -715,8 +768,6 @@ fn render_text_from_bytes(
 ) -> std::io::Result<TextFileResponse> {
     use std::io::BufRead;
 
-    // WHY: the in-memory cursor keeps `read_line` semantics (UTF-8 validation,
-    // final-line counting) byte for byte; archived render shas depend on it.
     let total_lines = {
         let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
         let mut line = String::new();
@@ -778,6 +829,8 @@ fn render_text_from_bytes(
     })
 }
 
+/// A single `file:` target one archived blob can faithfully address, as parsed by
+/// [`parse_archived_file_target`].
 struct ArchivedFileTarget {
     rel_path: String,
     projection: ReadProjection,
@@ -786,6 +839,15 @@ struct ArchivedFileTarget {
     char_offset: Option<usize>,
 }
 
+/// Parse `target` as an archived file read, or name the shape that keeps a
+/// single blob from reproducing it: a `?branch` read (resolved live from jj), an
+/// `issue_history` request (sourced from the DB), a glob projection, or a
+/// multi-file grep, ast, or outline walk.
+///
+/// Every eligibility decision lives here and none needs the bytes, so the
+/// archival writer can ask ([`archived_file_target_support`]) before resolving
+/// any coordinate, and [`produce_archived_file_segment`] refuses exactly the
+/// targets this refuses.
 fn parse_archived_file_target(target: &str) -> Result<ArchivedFileTarget, String> {
     let split = split_target_query(target)?;
     if !split.identity.starts_with("file:") {
@@ -805,12 +867,20 @@ fn parse_archived_file_target(target: &str) -> Result<ArchivedFileTarget, String
     if branch.is_some() {
         return Err("Archived file reconstruction does not support ?branch; branch reads are resolved live from jj".to_string());
     }
+    // History rows come from the DB at read time, not the blob, so a recorded
+    // `issue_history` read can never round-trip from a coordinate. The live read
+    // appended the history below the body; make the ineligibility explicit instead
+    // of rendering a body that will never compare equal.
     if issue_history.is_some() {
         return Err(
             "archival read target requests issue_history, which is sourced from the DB, not the blob"
                 .to_string(),
         );
     }
+    // A single blob addresses exactly one file. A glob projection, or a
+    // `glob`/`type` push-down on a grep, ast, or outline read, means the live
+    // read walked the tree, which no blob reproduces. ast-grep and outline are
+    // in-process and stateless, so their single-file forms are eligible.
     let multi_file = match &projection {
         ReadProjection::Glob { .. } => Some("a glob projection"),
         ReadProjection::Ast { glob: Some(_), .. } => Some("a multi-file ast search (glob)"),
@@ -843,17 +913,35 @@ fn parse_archived_file_target(target: &str) -> Result<ArchivedFileTarget, String
     })
 }
 
+/// Whether one archived blob can ever reproduce `target`, decided from the
+/// target alone. `Err` names the refusing shape.
 pub(crate) fn archived_file_target_support(target: &str) -> Result<(), String> {
     parse_archived_file_target(target).map(|_| ())
 }
 
+/// Produce the same [`ReadSegment`] the live read producer would have built from
+/// `bytes` for a single `file:` target.
+///
+/// Reconstruction calls this per target in an archived `gitcoord` read and then
+/// runs the resulting segments through the very same `assemble` the live
+/// `read_batch` ran, so a reconstructed batch reproduces the live envelope
+/// byte-for-byte: enriched headers, continue footers, fair-share budgets, and the
+/// empty-body header collapse. The query parsing ([`parse_file_projection`]) and
+/// the byte renderers (`render_text_from_bytes`, `render_single_file_grep`) are
+/// the same ones [`produce_file_segment`] uses, so there is no frozen second copy
+/// of the windowing/grep logic — only the disk read is swapped for the resolved
+/// git blob. Returns `Err` for any target [`parse_archived_file_target`] refuses;
+/// the caller then falls to zstd.
+///
+/// Under [`ReadComposition::Summer2026`] a single-file grep is produced as the
+/// builds of that era produced it (see `read::summer2026`). Every other shape
+/// produces as it does now: a plain file read has not changed since, and an
+/// `?ast` or `?outline` body that has changed is not reproduced.
 pub(crate) fn produce_archived_file_segment(
     target: &str,
     bytes: &[u8],
     composition: ReadComposition,
 ) -> Result<ReadSegment, String> {
-    // WHY: archived renders must equal the live producer's byte for byte, so
-    // they call its parser and renderers and never copy them.
     let ArchivedFileTarget {
         rel_path,
         projection,
@@ -865,6 +953,8 @@ pub(crate) fn produce_archived_file_segment(
     let rel_path = rel_path.as_str();
     let path = std::path::Path::new(rel_path);
 
+    // The live producer renders a PDF's extracted text in its plain and grep
+    // arms; reconstruction renders the same text so the two compare equal.
     let text;
     let bytes = if matches!(projection, ReadProjection::Grep(_) | ReadProjection::None) {
         text = match crate::handlers::pdf::file_text_bytes(path, bytes) {
@@ -909,6 +999,10 @@ pub(crate) fn produce_archived_file_segment(
             Ok(ReadSegment::text(rendered.body, meta))
         }
         ReadProjection::Grep(mut grep_payload) => {
+            // Resolve the effective output mode through the very function the
+            // live producer uses, with the classification a blob makes certain:
+            // one file. It touches no disk, so the path need not exist during
+            // reconstruction, and the two can never drift apart.
             let (_single_file, effective_mode) =
                 resolve_grep_target_mode(Some(BranchGrepTarget::SingleFile), path, &grep_payload);
             grep_payload.output_mode = Some(effective_mode.clone());
@@ -925,6 +1019,9 @@ pub(crate) fn produce_archived_file_segment(
                     &grep_payload,
                 ));
             }
+            // A failed search reconstructs as the same error segment the live
+            // read rendered, not as an ineligible target: the coordinate is
+            // faithfully addressable, the search itself is what failed.
             let window = match crate::handlers::search::render_single_file_grep(
                 bytes,
                 &label,
@@ -933,6 +1030,8 @@ pub(crate) fn produce_archived_file_segment(
                 Ok(window) => window,
                 Err(error) => return Ok(error_segment(uri, error)),
             };
+            // Mirrors the live producer's single-file grep arm: no file dimension
+            // except under `files_with_matches`, whose body is the file list.
             let meta = window.segment_meta(uri, effective_mode == "files_with_matches");
             Ok(ReadSegment::text(window.body, meta))
         }
@@ -989,6 +1088,8 @@ pub(crate) fn produce_archived_file_segment(
     }
 }
 
+/// The query keys a `file:` read takes, by the projection its keys select:
+/// grep, an ast pattern, an outline, a glob, or a plain (windowed) read.
 pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'static str] {
     if find_query_value(params, "grep").is_some() {
         &[
@@ -1029,6 +1130,7 @@ pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'stat
     }
 }
 
+/// `outline` set: bare, `=true` or `=1`.
 fn outline_requested(params: &[QueryParam]) -> bool {
     cairn_common::query::parse_flag(find_query_value(params, "outline"), "outline")
         == Ok(Some(true))
@@ -1071,21 +1173,30 @@ fn parse_file_projection(
     let offset = payload.offset.or(query_offset);
     let limit = payload.limit.or(query_limit);
 
-    // WHY: reported before the grep-plus-offset/limit conflict, because "omit
-    // grep" is the actionable fix when there is no pattern.
+    // An empty `grep=` is most often someone who meant a plain (line-window)
+    // read, so report that before the grep+offset/limit conflict — the
+    // "omit grep" guidance is more actionable than the head_limit redirect when
+    // there is no pattern at all.
     if grep == Some("") {
         return Err(
             "Empty 'grep' pattern; omit 'grep' for a plain read or provide a search pattern"
                 .to_string(),
         );
     }
-    // WHY: offset/limit arrive in the query string from direct callers or in
-    // the payload where cairn-cmd peels them off; both fold into the locals.
+    // Beside grep, `offset` chooses a line window grep searches within, and
+    // `limit` sizes that window; without `offset`, `limit` aliases
+    // `head_limit`. offset/limit may arrive via the query string (direct
+    // callers) or the payload (cairn-cmd peels them off); both are folded into
+    // the locals above.
     let allowed_keys = file_read_accepted_keys(params);
 
-    if let Some(unsupported) = params.iter().find(|param| {
-        !allowed_keys.contains(&param.key.as_str()) && !(param.key == "outline" && !outline)
-    }) {
+    if let Some(unsupported) = params
+        .iter()
+        // `outline=false` asks for no outline, so it is the read without one.
+        .find(|param| {
+            !allowed_keys.contains(&param.key.as_str()) && !(param.key == "outline" && !outline)
+        })
+    {
         return Err(format!(
             "Unsupported query parameter '{}' for filesystem read target (a literal `&` \
              immediately before a query-key name, as in a grep pattern, must be written `%26`)",
@@ -1094,6 +1205,8 @@ fn parse_file_projection(
     }
 
     let projection = if let Some(pattern) = grep {
+        // The grep field mapping is shared with the universal body-grep parser
+        // (`search::build_grep_payload`) so there is no frozen second copy.
         let mut payload = crate::handlers::search::build_grep_payload(
             params,
             pattern.to_string(),
@@ -1152,6 +1265,19 @@ fn parse_file_projection(
     ))
 }
 
+/// Run a glob filesystem projection in the requested output mode.
+///
+/// - `files_with_matches` (default): the matched paths, sliced by offset/limit.
+/// - `count`: one `path:1` line per matched file, sliced by offset/limit. A
+///   glob path matches exactly once, so the count is always 1 — this keeps the
+///   `path:count` shape consistent with grep and the `/changed` projection.
+/// - `content`: the contents of the matched files (sliced by offset/limit),
+///   each under a `=== <path> ===` header, with files past `elide_over`
+///   elided.
+///
+/// Every mode renders from the one matched-path list, so the projection reports
+/// its own file count, and a failed walk returns `Err` rather than folding its
+/// message into a body the header would then count as a result.
 async fn run_glob_projection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1167,6 +1293,8 @@ async fn run_glob_projection(
 
     let matches = glob_matched_paths(orch, request).await?;
 
+    // Nothing matched at all: say so, once, in the shared wording. A window that
+    // overshoots a non-empty match set is a different thing and renders empty.
     if matches.paths.is_empty() {
         let mut body = glob_no_matches_body(&matches.pattern, matches.search_dir.display());
         if matches.timed_out {
@@ -1214,6 +1342,8 @@ async fn run_glob_projection(
     })
 }
 
+/// Read one file for a glob `content` projection, eliding it unread when it is
+/// past `elide_over`.
 fn read_glob_content_file(path: &std::path::Path, elide_over: Option<u64>) -> String {
     match std::fs::metadata(path) {
         Ok(meta) if elide_over.is_some_and(|limit| meta.len() > limit) => {
@@ -1227,6 +1357,11 @@ fn read_glob_content_file(path: &std::path::Path, elide_over: Option<u64>) -> St
     }
 }
 
+/// String entry for a single `file:` or `cairn://` read.
+///
+/// Used by the permission preview and the worktree-fence re-dispatch of a single
+/// read. The batch path calls [`produce_file_segment`] directly; this wrapper
+/// renders one produced segment to its composed text.
 pub async fn handle_read_file(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
     let payload: ReadFilePayload = match crate::handlers::parse_payload(request) {
         Ok(payload) => payload,
@@ -1303,6 +1438,7 @@ pub async fn handle_read_file(orch: &Orchestrator, request: &McpCallbackRequest)
     }
 }
 
+/// [`produce_file_segment_with`] for an agent's own read, which may ask.
 pub(crate) async fn produce_file_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1311,6 +1447,15 @@ pub(crate) async fn produce_file_segment(
     produce_file_segment_with(orch, request, payload, super::FenceAsk::Ask).await
 }
 
+/// Produce a structured [`ReadSegment`] for a `file:` read target.
+///
+/// Owns the worktree-fence gate, path validation, and the text / grep / glob /
+/// image / directory arms. A fence suspension returns [`Produced::Suspended`] so
+/// the whole batch aborts and the permission flow can re-dispatch it; every
+/// other failure becomes an inline `Error`-kind segment so a partial failure
+/// never aborts the batch. Under [`super::FenceAsk::Decline`] a crossing only a
+/// prompt could allow returns [`Produced::Declined`] instead, with nothing
+/// recorded.
 pub(crate) async fn produce_file_segment_with(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1352,13 +1497,17 @@ pub(crate) async fn produce_file_segment_with(
 
     let worktree = std::path::Path::new(&request.cwd);
 
+    // Explicit host crossings are gated before existence validation. Logical
+    // relative targets never derive authority from process cwd.
     if let Ok(full) =
         cairn_core_base::git::file_targets::resolve_file_path_lenient(worktree, &split.identity)
     {
-        // WHY: the operator credential is refused, never prompted, independently
-        // of the read denylist: a denied read raises a crossing an agent may
-        // approve through its own `permissions` resource, so a prompt would be
-        // one self-approval from disclosing the credential.
+        // The desktop operator credential is refused rather than prompted, and
+        // the check is deliberately independent of the read denylist below: a
+        // denied read raises an APPROVABLE crossing, and allowing a containment
+        // crossing is something an agent may do through its own `permissions`
+        // resource. A prompt here would therefore be one self-approval away
+        // from disclosing the credential that approves authority.
         if let Some(refusal) =
             cairn_core::internal::authorization::protected::read_refusal(&orch.config_dir, &full)
         {
@@ -1418,6 +1567,8 @@ pub(crate) async fn produce_file_segment_with(
                 fence::RunFenceResolution::Unavailable(error) => {
                     return Produced::Segment(error_segment(uri, error));
                 }
+                // A crossing is decided for a run or by asking its operator. With
+                // no run there is nobody to ask and nothing to answer for it.
                 fence::RunFenceResolution::Ambient => {
                     return Produced::Segment(error_segment(
                         uri,
@@ -1461,6 +1612,9 @@ pub(crate) async fn produce_file_segment_with(
             Ok(resolution) => resolution,
             Err(error) => return Produced::Segment(error_segment(uri, error.to_string())),
         };
+        // Only an explicitly named revision is stamped: a read of the session's
+        // own branch is the tree the agent is working in, not a claim about
+        // another one.
         if branch.is_some() {
             revision_label = Some(
                 cairn_core::internal::orchestrator::base_branch_sync::revision_label(
@@ -1551,6 +1705,11 @@ pub(crate) async fn produce_file_segment_with(
                 NaturalUnit::File,
                 cairn_common::read::BodyFormat::Text,
             );
+            // `[N files]` describes a body that *is* the file list, so only
+            // `files_with_matches` carries it; a `count` tally or `content` dump
+            // reports no suffix. The count is the projection's own, so a pattern
+            // that matched nothing reads `[0 files]` rather than counting the one
+            // line of prose that says so.
             if output_mode.as_deref().unwrap_or("files_with_matches") == "files_with_matches" {
                 meta.file_count = Some(projection.files);
             }
@@ -1570,6 +1729,9 @@ pub(crate) async fn produce_file_segment_with(
             let (single_file, effective_mode) =
                 resolve_grep_target_mode(branch_target, full_path, &grep_payload);
             grep_payload.output_mode = Some(effective_mode.clone());
+            // A line window belongs to one file. Over a tree it is set aside,
+            // `limit` caps matches as it does without `offset`, and the reply
+            // says which it was.
             let window_note = grep_payload.line_window.map(|(offset, limit)| {
                 if single_file {
                     cairn_common::query::windowed_grep_adjustment(offset, limit)
@@ -1590,6 +1752,9 @@ pub(crate) async fn produce_file_segment_with(
                 }
             });
 
+            // Every producer below returns `Err` for a failed search rather than
+            // folding the failure text into its body, so an error can never reach
+            // the count/header projection and be presented as a result.
             let rendered = if let Some(context) = branch_context.as_ref() {
                 if single_file {
                     let bytes = match classify_branch_direct_read(context) {
@@ -1656,6 +1821,10 @@ pub(crate) async fn produce_file_segment_with(
                 Ok(window) => window,
                 Err(error) => return Produced::Segment(error_segment(uri, error)),
             };
+            // A `content`/`count` body over one named file has no useful file
+            // dimension — the caller named the file. A `files_with_matches` body
+            // *is* the file dimension, so it always reports one, and a match is
+            // never rendered as a bare filename with no count beside it.
             let mut meta =
                 window.segment_meta(uri, !single_file || effective_mode == "files_with_matches");
             meta.revision = revision_label.clone();
@@ -1935,6 +2104,7 @@ struct FileIssueHistoryRow {
     pr_url: Option<String>,
 }
 
+/// Get issue history for a file path.
 async fn get_file_issue_history(
     orch: &Orchestrator,
     file_path: &str,
@@ -2023,6 +2193,7 @@ async fn get_file_issue_history(
     output
 }
 
+/// Format a directory listing with directories first, then files with sizes.
 fn format_directory_listing(dir_path: &std::path::Path) -> String {
     let entries = match std::fs::read_dir(dir_path) {
         Ok(e) => e,
@@ -2035,6 +2206,7 @@ fn format_directory_listing(dir_path: &std::path::Path) -> String {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
 
+        // Skip .git directory contents but include dotfiles
         if name == ".git" {
             dirs.push(name);
             continue;
@@ -2067,6 +2239,7 @@ fn format_directory_listing(dir_path: &std::path::Path) -> String {
     output
 }
 
+/// Format bytes into human-readable size.
 fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{} B", bytes)
@@ -2103,7 +2276,8 @@ mod tests {
         let summary = render_mat_file_summary(std::path::Path::new("data.mat"), bytes)
             .expect("recognized MAT file")
             .expect("rendered summary");
-        // WHY: the fixture is matfile's MIT-licensed tests/two_arrays.mat.
+        // Fixture: matfile's MIT-licensed tests/two_arrays.mat. Keeping a known
+        // parser fixture here distinguishes our summary contract from generator quirks.
         assert!(summary.contains("`A`: double [2 × 2]"), "{summary}");
         assert!(summary.contains("preview: [1, 3, 2, 4]"), "{summary}");
         assert!(summary.contains("`B`: double [2 × 3]"), "{summary}");
@@ -2215,6 +2389,8 @@ mod tests {
 
     #[test]
     fn overlay_glob_projection_reports_zero_files_when_nothing_matched() {
+        // A pattern that matches nothing renders one line of prose. Counting the
+        // rendered body's lines would head that absence `[1 files]`.
         let (dir, service, base) = projection_fixture();
         let registry = cairn_core_base::git::overlay::ProjectOverlayRegistry::default();
         let entries = registry
@@ -2349,6 +2525,9 @@ mod tests {
             format_virtual_directory_listing(&root, service.listing().unwrap()),
             format_directory_listing(&root)
         );
+        // A model-facing projection elides large.txt; a projection for code
+        // renders it whole. Each audience agrees across overlay, object store,
+        // and filesystem.
         for (mode, elide_over) in ["files_with_matches", "count", "content"]
             .into_iter()
             .flat_map(|mode| [(mode, Some(LARGE_FILE_THRESHOLD)), (mode, None)])
@@ -2388,6 +2567,9 @@ mod tests {
                     "content elision, elide_over {elide_over:?}"
                 );
             }
+            // Every mode projects the same matched set (notes.txt, large.txt),
+            // so the count the header reports must not vary with the shape the
+            // body happened to be written in.
             assert_eq!(overlay.files, 2, "overlay glob file count, mode {mode}");
         }
 
@@ -2412,6 +2594,8 @@ mod tests {
             lines_unaddressable: false,
             whole_lines: false,
         };
+        // The visible tree exceeds this budget, but each scoped query fits.
+        // Exercise the real overlay loader rather than a synthetic byte counter.
         let bounded =
             cairn_core_base::git::overlay::ProjectOverlayRegistry::with_query_capacity(256);
         let load = |entries: &[super::super::object_read::ContentEntry]| {
@@ -2454,6 +2638,7 @@ mod tests {
         assert!(error.contains("aggregate limit"), "{error}");
         assert!(error.contains("glob="), "{error}");
 
+        // A type-only query must exclude unrelated blobs just as a glob does.
         scoped_grep.file_type = Some("rust".to_string());
         assert_eq!(
             crate::handlers::search::render_tree_grep_loading(
@@ -2575,6 +2760,8 @@ mod tests {
             .unwrap()
             .0;
         let filesystem_outline = cairn_core::symbols::outline::outline(&root, &root, Some("*.rs"));
+        // Whole-value equality, so parity covers the entry and file counts each
+        // producer reports and not just the text they render.
         assert_eq!(object_outline, filesystem_outline);
         assert_eq!(
             cairn_core::symbols::outline::outline_texts(&overlay_texts, Some("*.rs")),
@@ -2693,6 +2880,8 @@ mod tests {
         project("branch=").unwrap_err();
     }
 
+    /// `state` is a contract key, so `&state` in a grep pattern splits; the
+    /// refusal has to name the escape that keeps it literal.
     #[test]
     fn a_key_colliding_with_a_grep_ampersand_names_the_escape() {
         project("grep=a&state").unwrap_err();
@@ -2732,6 +2921,8 @@ mod tests {
 
     #[test]
     fn render_text_char_offset_skips_first_line_text() {
+        // char_offset skips characters of the first shown line's text while the
+        // line number is preserved — the resume half of the char fallback.
         let (content, _total, _offset) = text_with(b"abcdef\nghij\n", None, None, Some(3));
         assert_eq!(content, "     1\tdef\n     2\tghij");
     }
@@ -2807,6 +2998,13 @@ mod tests {
         }
     }
 
+    /// The wave-1 regression: a directory grep with a context flag and no
+    /// explicit output_mode must render content (the path as a heading over
+    /// `N:text` match rows and `N-text` context rows) AND classify the segment
+    /// as a content grep so
+    /// the `[N matches in M files]` header suffix survives. Before the fix, the
+    /// body was content but the metadata was silently `files_with_matches`
+    /// (match_count unset), dropping the suffix.
     #[tokio::test]
     async fn directory_grep_with_context_renders_content_and_counts_matches() {
         let (orch, worktree) = grep_test_orch().await;
@@ -2819,10 +3017,15 @@ mod tests {
 
         let seg = grep_segment(&orch, worktree.path(), "file:d?grep=NEEDLE&-C=1").await;
 
+        // The metadata must agree with the body: a content grep carries a match
+        // count so the enriched header renders `[N matches in M files]`.
         assert_eq!(seg.meta.match_count, Some(1), "body:\n{}", seg.body);
         assert_eq!(seg.meta.file_count, Some(1));
     }
 
+    /// An explicit `output_mode=files_with_matches` wins even when a context flag
+    /// is present: the body is paths only and the segment stays
+    /// files_with_matches (no match count).
     #[tokio::test]
     async fn directory_grep_explicit_files_with_matches_overrides_context() {
         let (orch, worktree) = grep_test_orch().await;
@@ -2853,6 +3056,14 @@ mod tests {
         assert_eq!(seg.meta.match_count, None);
     }
 
+    /// The reported regression: a logical project target has no host path, so
+    /// its `full_path` is a bare repository-relative path that never stats as a
+    /// file. Resolving the output mode from that stat classified every logical
+    /// single-file grep as a tree and defaulted it to `files_with_matches`,
+    /// rendering the filename the caller already typed — a hit that reads like a
+    /// miss. The branch classification, not the filesystem, decides. A
+    /// `glob`/`type` push-down is a multi-file walk even against a single-file
+    /// target, so it keeps the tree default.
     #[test]
     fn logical_single_file_grep_defaults_to_content_without_a_host_path() {
         let payload = grep_projection("grep=needle");
@@ -2901,6 +3112,10 @@ mod tests {
         }
     }
 
+    /// Every grep mode's header must agree with the body it labels. A
+    /// `files_with_matches` body is the file list, so it counts files; a `count`
+    /// body is `path:N` tallies, which read as zero matches under the content
+    /// shape and rendered `[0 matches]` over a body full of them.
     #[tokio::test]
     async fn grep_header_counts_follow_the_output_mode() {
         let (orch, worktree) = grep_test_orch().await;
@@ -2940,17 +3155,23 @@ mod tests {
         assert_eq!(file_count.meta.file_count, None);
     }
 
+    /// A failed search is an error, never a counted result. The failure text is
+    /// an ordinary string, so folding it into the body would have let the
+    /// files-with-matches count read one line of error prose as one matched
+    /// file and head it `[1 files]` — asserting a match that never happened.
     #[tokio::test]
     async fn grep_failure_is_an_error_segment_not_a_counted_result() {
         let (orch, worktree) = grep_test_orch().await;
         std::fs::create_dir(worktree.path().join("d")).unwrap();
         std::fs::write(worktree.path().join("d/a.txt"), "NEEDLE\n").unwrap();
 
+        // Default tree mode — the files_with_matches path the header now counts.
         let tree = grep_segment(&orch, worktree.path(), "file:d?grep=(unclosed").await;
         assert_eq!(tree.meta.kind, SegmentKind::Error, "{}", tree.body);
         assert_eq!(tree.meta.match_count, None);
         assert_eq!(tree.meta.file_count, None);
 
+        // And on the single-file path, in every mode it can reach.
         for target in [
             "file:d/a.txt?grep=(unclosed",
             "file:d/a.txt?grep=(unclosed&output_mode=files_with_matches",
@@ -2963,6 +3184,9 @@ mod tests {
         }
     }
 
+    /// An empty result stays empty in every mode: the no-match body is prose,
+    /// and counting its single line as a matched file would render an absence as
+    /// `[1 files]`.
     #[tokio::test]
     async fn grep_with_no_matches_reports_zero_in_every_mode() {
         let (orch, worktree) = grep_test_orch().await;
@@ -2980,6 +3204,9 @@ mod tests {
 
     #[test]
     fn archived_image_target_produces_image_block_not_json() {
+        // The archived image path emits an empty-body Image segment plus a base64
+        // ImageBlock — the same shape the live producer builds — not the pre-#1485
+        // JSON envelope.
         let bytes = b"\x89PNG\r\n\x1a\nbinary-bytes\x00\xff";
         let segment =
             produce_archived_file_segment("file:logo.png", bytes, ReadComposition::Current)
@@ -2992,6 +3219,8 @@ mod tests {
         assert_eq!(segment.images[0].data, expected);
     }
 
+    /// The bytes-free support check and the renderer refuse the same targets,
+    /// so the archival writer can classify a read without resolving anything.
     #[test]
     fn archived_target_support_matches_what_the_renderer_refuses() {
         let refused = [

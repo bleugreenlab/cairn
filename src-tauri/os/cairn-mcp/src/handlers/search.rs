@@ -1,3 +1,5 @@
+//! Glob and grep handlers.
+
 use cairn_common::query::QueryParam;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -13,6 +15,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Grep an in-memory file set (a branch's object tree or an overlay), rendering
+/// the same output the filesystem walker renders.
+///
+/// `Err` is a failure of the search itself — an unusable pattern, mode, glob, or
+/// file type. It is never a body: a caller that folded it into one would count
+/// the failure text as grep output and head it with a count, presenting an error
+/// as a result.
 pub fn render_tree_grep(
     files: &[(String, Vec<u8>)],
     payload: &GrepPayload,
@@ -32,6 +41,7 @@ pub fn render_tree_grep(
     )
 }
 
+/// Select paths before invoking a blob loader, preserving the pre-type glob count.
 pub(crate) fn render_tree_grep_loading<T>(
     entries: Vec<T>,
     path: impl Fn(&T) -> &str,
@@ -66,6 +76,8 @@ fn prepare_tree_grep(payload: &GrepPayload) -> Result<(GrepMatcher, TreeGrepSele
     Ok((matcher, selection))
 }
 
+/// Path-only selection shared by metadata push-down and in-memory tree grep.
+/// Keep the glob count separate: type exclusions do not mean the glob was empty.
 pub(crate) struct TreeGrepSelection {
     glob: Option<globset::GlobSet>,
     file_types: Option<ignore::types::Types>,
@@ -139,14 +151,21 @@ fn render_selected_tree_grep<'a>(
     Ok(finish_tree_grep(tree, payload, output_mode, &shape))
 }
 
+/// A tree grep's collected lines, plus how many files its glob selected — the
+/// one fact that tells "the pattern hit nothing" from "nothing was searched".
 #[derive(Debug, Default)]
 struct CollectedTree {
     lines: Vec<GrepLine>,
-    // WHY: `ignore`'s whitelist override skips its type and ignore-file filters, so the
-    // walk and the in-memory set count the same files only when a glob selects them.
+    /// Files that passed the glob. The in-memory set counts before its file-type
+    /// filter; the filesystem walk counts what the walker yields, which is the
+    /// same set when a glob is present, because a whitelist override match in
+    /// `ignore` short-circuits its type and ignore-file filters.
     files_selected: usize,
 }
 
+/// The finalization both tree producers share: window the lines, then, when a
+/// glob selected no file at all, say that instead of reporting a pattern that
+/// found nothing in files it never searched.
 fn finish_tree_grep(
     tree: CollectedTree,
     payload: &GrepPayload,
@@ -171,6 +190,14 @@ fn finish_tree_grep(
     window
 }
 
+/// The body a tree grep renders when its glob selected no files, so the pattern
+/// was never searched. Distinct from [`grep_no_matches_body`]: an empty grep
+/// over zero files says nothing about the pattern, and reporting it as "no
+/// matches" sends a reader to fix a pattern that was never the problem.
+///
+/// A glob carrying whitespace is most often a query modifier joined with a space
+/// instead of `&` (`glob=**/*.rs output_mode=content`), which silently becomes
+/// part of the glob; the body names that likely cause.
 pub(crate) fn grep_glob_no_files_body(glob: &str, pattern: &str) -> String {
     let mut body =
         format!("glob '{glob}' matched no files, so pattern '{pattern}' searched nothing");
@@ -191,15 +218,21 @@ fn should_walk_entry(entry_path: &Path, walk_root: &Path, deny_read: &[PathBuf])
     !cairn_core_base::git::file_targets::path_within_any(entry_path, deny_read)
 }
 
+// ---------------------------------------------------------------------------
+// Glob / Grep handlers
+// ---------------------------------------------------------------------------
+
 const WALK_TIMEOUT: Duration = Duration::from_secs(30);
 const GREP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Payload for glob tool (matches cairn-cmd GlobInput)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GlobPayload {
     pattern: String,
     path: Option<String>,
 }
 
+/// Payload for grep tool (matches cairn-cmd GrepInput)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GrepPayload {
     pub pattern: String,
@@ -220,14 +253,31 @@ pub struct GrepPayload {
     #[serde(rename = "-n")]
     pub line_numbers: Option<bool>,
     pub head_limit: Option<u32>,
+    /// Results skipped before the `head_limit` window, in its unit (matches,
+    /// or files under `files_with_matches`/`count`). A read sets it from
+    /// `head_offset`, so a capped grep's `continue:` delivers the next results
+    /// rather than a wider window over the ones already shown.
     pub offset: Option<u32>,
     pub multiline: Option<bool>,
+    /// A line window `(offset, limit)` a single-body grep searches within:
+    /// `offset` lines skipped (negative tails), at most `limit` lines. Matches
+    /// keep their own line numbers. Set from a read's `offset`/`limit` beside
+    /// `grep`; never part of the tool payload.
     #[serde(skip)]
     pub line_window: Option<(i64, Option<usize>)>,
+    /// ripgrep's `-o`: render only the matched text of each match, one row per
+    /// match under its line number, and no context rows.
     #[serde(default)]
     pub only_matching: Option<bool>,
+    /// The target's `offset`/`limit` page something other than lines (its own
+    /// records, a transcript's fields), so a windowed line cannot be re-read
+    /// whole by its number. Only changes what the windowing note advises.
     #[serde(skip)]
     pub lines_unaddressable: bool,
+    /// Render every kept line whole. A grep composed into a model's context
+    /// windows a line past [`LONG_LINE_CAP`] around its matches so one minified
+    /// line cannot spend the read's budget; a grep from code returns each line
+    /// as it is. Set from the read's audience; never part of the tool payload.
     #[serde(skip)]
     pub whole_lines: bool,
     #[serde(default)]
@@ -239,12 +289,15 @@ impl GrepPayload {
         grep_no_matches_body(&self.pattern, self.exclude.as_deref())
     }
 
+    /// This grep shaped for the audience `request` reads for: whole lines for
+    /// code, windowed long lines for a model's context.
     pub fn for_reader(mut self, request: &McpCallbackRequest) -> Self {
         self.whole_lines = !request.is_model_facing();
         self
     }
 }
 
+/// Resolve the search directory from the payload path and the agent cwd.
 fn resolve_search_dir(cwd: &str, path: Option<&str>) -> PathBuf {
     match path {
         Some(p) => {
@@ -259,6 +312,16 @@ fn resolve_search_dir(cwd: &str, path: Option<&str>) -> PathBuf {
     }
 }
 
+/// Default grep output mode for a target that has already been classified as
+/// one file or a tree. Grepping a single file should print matching lines (you
+/// already named the file — echoing it back is useless and dead-ends agents
+/// into shelling out to grep), while grepping a tree lists which files matched.
+///
+/// The classification is the caller's: a filesystem walk stats the path, and a
+/// logical project read classifies against the branch's object tree. Taking the
+/// decision rather than a path keeps a target that has no host path — every
+/// logical `file:` read — from being misclassified as a tree by a `stat` that
+/// was never going to find it.
 fn default_grep_output_mode(single_file: bool) -> &'static str {
     if single_file {
         "content"
@@ -267,6 +330,12 @@ fn default_grep_output_mode(single_file: bool) -> &'static str {
     }
 }
 
+/// Resolve the effective grep output mode. An explicit `output_mode` always
+/// wins. Absent one, context flags (`-C`/`-A`/`-B`/`context`) force `content`:
+/// asking for context lines around a bare filename is meaningless, so a
+/// directory grep with `-C=N` would otherwise silently drop both the context
+/// and the matched lines. With no override and no context request, fall back to
+/// the target-aware default (see `default_grep_output_mode`).
 pub(crate) fn resolve_grep_output_mode(
     explicit: Option<&str>,
     requested_context: bool,
@@ -281,6 +350,8 @@ pub(crate) fn resolve_grep_output_mode(
     })
 }
 
+/// Matched files for a glob, as paths relative to the resolved search dir,
+/// sorted most-recently-modified first.
 pub(crate) struct GlobMatches {
     pub search_dir: PathBuf,
     pub pattern: String,
@@ -382,6 +453,7 @@ pub(crate) fn glob_matched_paths_walk(
     Ok((matches.into_iter().map(|(p, _)| p).collect(), timed_out))
 }
 
+/// Append the shared "search timed out" warning to a glob result body.
 pub(crate) fn glob_timeout_warning() -> String {
     format!(
         "\n\n[WARNING: Search timed out after {}s — results are incomplete. \
@@ -390,10 +462,20 @@ pub(crate) fn glob_timeout_warning() -> String {
     )
 }
 
+/// The body every glob entry point renders when a pattern matched nothing.
+///
+/// Shared so the live filesystem walk and the branch/overlay projection spell an
+/// absence identically — one message with one meaning, rather than two spellings
+/// neither of which a reader downstream can recognize.
 pub(crate) fn glob_no_matches_body(pattern: &str, location: impl std::fmt::Display) -> String {
     format!("No files matched pattern '{pattern}' in {location}")
 }
 
+/// Grep a filesystem tree — in-process ripgrep over the host filesystem —
+/// resolving `payload.path` against `cwd`.
+///
+/// `Err` is a failed search (unusable payload/pattern/mode, a timeout, a worker
+/// failure), never a body — see [`render_tree_grep`].
 pub(crate) async fn handle_grep(
     orch: &Orchestrator,
     cwd: &str,
@@ -406,6 +488,9 @@ pub(crate) async fn handle_grep(
         search_path.display()
     );
 
+    // Validate output mode early. An explicit `output_mode` always wins;
+    // otherwise the default is target-aware (see `default_grep_output_mode`),
+    // except that context flags (`-C`/`-A`/`-B`/`context`) force `content`.
     let requested_context = payload.context.is_some()
         || payload.context_alias.is_some()
         || payload.after_context.is_some()
@@ -428,6 +513,9 @@ pub(crate) async fn handle_grep(
 
     let walk_mode = output_mode.clone();
     let walk_payload = payload.clone();
+    // Collect structurally and window before rendering: the cap counts matches,
+    // and only `GrepLine::is_match` can tell a match from its context once line
+    // numbers are off.
     let result = tokio::time::timeout(
         GREP_TIMEOUT,
         tokio::task::spawn_blocking(move || {
@@ -473,14 +561,18 @@ impl Read for ControlledReader {
     }
 }
 
+/// A content source for a single-file grep: a filesystem path (live directory
+/// walk), an in-memory byte slice (single-file read / archival reconstruction),
+/// or a stream too large to materialize (a log window).
 enum GrepSource<'a> {
     Path(&'a Path, SearchControl),
     Bytes(&'a [u8]),
     Reader(Box<dyn Read + 'a>),
 }
 
-// WHY: `spawn_blocking` cannot be aborted, so a file scan checks its deadline between
-// reads or it outlives the timeout that already reported failure.
+/// Run a configured searcher over one source. Files use a deadline-aware reader
+/// rather than `search_path`, so an outer timeout can cooperatively stop a scan
+/// that is already inside one large file instead of detaching hidden work.
 fn run_search<S: grep_searcher::Sink>(
     searcher: &mut grep_searcher::Searcher,
     matcher: &GrepMatcher,
@@ -532,6 +624,8 @@ fn build_grep_matcher(payload: &GrepPayload) -> Result<GrepMatcher, String> {
     Ok(GrepMatcher { matcher, exclude })
 }
 
+// WHY: grep-searcher's default `find_candidate_line` reports a candidate, not a
+// confirmed line, so the searcher re-checks it through `find_at`, which excludes.
 #[derive(Clone, Debug)]
 pub(crate) struct GrepMatcher {
     matcher: grep_regex::RegexMatcher,
@@ -587,9 +681,6 @@ impl grep_matcher::Matcher for GrepMatcher {
         Ok(None)
     }
 
-    // WHY: grep-searcher trusts a `Confirmed` line without re-checking it, and the inner
-    // regex may confirm one. Under `exclude` every hit is only a `Candidate`, so the
-    // searcher confirms it through this matcher's exclusion-aware `find_at`.
     fn find_candidate_line(
         &self,
         haystack: &[u8],
@@ -632,8 +723,11 @@ impl grep_matcher::Matcher for GrepMatcher {
     }
 }
 
-// WHY: ripgrep's `-m` keeps printing the capped match's after-context, where a
-// matching line renders as a match without counting toward the cap.
+/// ripgrep's `-m N` for one file. The cap is not "stop at the Nth match":
+/// ripgrep keeps printing that match's after-context window, and a line inside
+/// the window that itself matches renders as a *match* (`:` separator) while
+/// neither counting toward the cap nor extending the window. Carrying the
+/// after-context alongside the count is what lets the sink reproduce that.
 #[derive(Clone, Copy)]
 struct GrepCap {
     max_per_file: usize,
@@ -649,6 +743,10 @@ impl GrepCap {
     }
 }
 
+/// The context window a payload asks for: the `-C`/`context` alias supplies
+/// both sides, and `-A`/`-B` override their own side. The single resolution
+/// used by the searcher, the warm index params, and the renderer's group
+/// separators.
 pub(crate) fn grep_context_window(payload: &GrepPayload) -> (usize, usize) {
     let combined = payload.context_alias.or(payload.context);
     (
@@ -657,6 +755,8 @@ pub(crate) fn grep_context_window(payload: &GrepPayload) -> (usize, usize) {
     )
 }
 
+/// Build the searcher (binary detection, line numbers, context window) for a
+/// grep. Shared by the directory walker and the single-file bytes renderer.
 fn build_grep_searcher(
     payload: &GrepPayload,
     binary_detection: grep_searcher::BinaryDetection,
@@ -676,6 +776,14 @@ fn build_grep_searcher(
     builder.build()
 }
 
+/// Collect one source's grep hits as [`GrepLine`]s, appending to `lines`. This
+/// is the single per-file collector shared by the directory walker
+/// (`grep_search`), the tree renderer, and the single-file bytes renderer, and
+/// it produces the same model the warm index produces — so
+/// [`render_grep_lines`] is the only place output bytes are decided.
+///
+/// `files_with_matches` and `count` need only match coordinates, so their lines
+/// carry no text; the renderer projects them to paths and per-path counts.
 fn grep_collect_into(
     searcher: &mut grep_searcher::Searcher,
     matcher: &GrepMatcher,
@@ -688,6 +796,9 @@ fn grep_collect_into(
     use grep_searcher::Searcher;
 
     let max_per_file = cap.map(|cap| cap.max_per_file);
+    // `-m 0` asks for no matches at all — ripgrep prints nothing and exits 1.
+    // Short-circuit before searching so no output mode can record a first hit
+    // and only then discover the cap.
     if max_per_file == Some(0) {
         return Ok(());
     }
@@ -731,6 +842,8 @@ fn grep_collect_into(
                 relative: &'a str,
                 cap: Option<GrepCap>,
                 matched: usize,
+                /// Last line the capped match's after-context window reaches,
+                /// set once the cap is hit. See [`GrepCap`].
                 window_end: Option<u64>,
                 lines: Vec<GrepLine>,
             }
@@ -759,6 +872,9 @@ fn grep_collect_into(
                     mat: &grep_searcher::SinkMatch<'_>,
                 ) -> Result<bool, Self::Error> {
                     let line_number = mat.line_number().unwrap_or(0);
+                    // Inside the capped match's window this line still renders
+                    // as a match, but it neither counts toward the cap nor
+                    // extends the window.
                     if let Some(end) = self.window_end {
                         if line_number > end {
                             return Ok(false);
@@ -772,6 +888,7 @@ fn grep_collect_into(
                         return Ok(true);
                     };
                     self.window_end = Some(line_number + cap.after_context);
+                    // With no after-context there is nothing left to drain.
                     Ok(cap.after_context > 0)
                 }
 
@@ -804,7 +921,11 @@ fn grep_collect_into(
     Ok(())
 }
 
-// WHY: `read/summer2026.rs` compares archived bodies against this exact text.
+/// The body every grep entry point renders when a search produced nothing.
+///
+/// Exported so the header-count projection can recognize an empty result in any
+/// output mode: a `files_with_matches` body is otherwise one line per matched
+/// file, and this message would count as a file.
 pub fn grep_no_matches_body(pattern: &str, exclude: Option<&str>) -> String {
     match exclude {
         Some(exclude) => {
@@ -814,6 +935,9 @@ pub fn grep_no_matches_body(pattern: &str, exclude: Option<&str>) -> String {
     }
 }
 
+/// The unit a `head_limit` window counts in each output mode: a `content` body
+/// is match lines plus their context, while a `files_with_matches` or `count`
+/// body is exactly one row per file.
 fn grep_window_unit(output_mode: &str) -> &'static str {
     match output_mode {
         "content" => "matches",
@@ -821,8 +945,28 @@ fn grep_window_unit(output_mode: &str) -> &'static str {
     }
 }
 
-// WHY: with `-n=false` a row has no `path:N:` prefix, so only `is_match` tells a match
-// from its context, and the window selects before rendering.
+/// Window collected grep lines and render them: the empty-result message, the
+/// counts of the WHOLE result, and the `offset`/`head_limit` window — the one
+/// finalization every grep entry point shares.
+///
+/// The window counts MATCHES, not rendered lines. Under `-C=3` one match costs
+/// four or more lines plus a separator, so a line-based cap stopped an
+/// enumeration at roughly an eighth of the limit the caller asked for while the
+/// header reported the fragment as the total. Under
+/// `files_with_matches`/`count`, whose bodies carry one row per file, the unit
+/// is the file.
+///
+/// Selection happens on the structured lines, before rendering, because the
+/// rendered text cannot be classified: with `-n=false` a content row is bare
+/// text with no `path:N:` prefix, so nothing in the bytes distinguishes a match
+/// from its context. `is_match` is the ground truth and is always available
+/// here.
+///
+/// After selection, each kept `content` line is shaped by `shape` (see
+/// [`shape_grep_lines`]): long lines are windowed around their matches, or
+/// reduced to the matched text under `only_matching`. Shaping happens after
+/// the counts and the window, so it changes what a match looks like and never
+/// what counts as one.
 #[allow(clippy::too_many_arguments)]
 fn window_grep_lines(
     mut lines: Vec<GrepLine>,
@@ -838,8 +982,11 @@ fn window_grep_lines(
     let content = output_mode == "content";
     let (before, after) = context;
 
+    // Select over the order and deduplication the reader will see.
     order_grep_lines(&mut lines);
 
+    // Counted over the whole result, before any window: this is the answer to
+    // "how many are there", which is the entire value of an enumeration.
     let match_count = lines.iter().filter(|line| line.is_match).count();
     let matched_paths: Vec<&str> = {
         let mut paths: Vec<&str> = lines
@@ -852,6 +999,8 @@ fn window_grep_lines(
     };
     let file_count = matched_paths.len();
     let total_units = if content { match_count } else { file_count };
+    // A `files_with_matches` body carries no match dimension at all; its honest
+    // count is the file count.
     let match_count = (output_mode != "files_with_matches").then_some(match_count);
 
     let kept = select_grep_window(lines, content, offset, head_limit, before, after);
@@ -894,6 +1043,8 @@ fn window_grep_lines(
         body,
         match_count,
         file_count,
+        // Anything elided — by the cap or by an offset that skipped past
+        // results — makes this body a sample rather than the set.
         shown: (shown < total_units).then_some(shown),
         unit_noun,
         total_units,
@@ -901,12 +1052,25 @@ fn window_grep_lines(
     }
 }
 
-// WHY: a minified row must not consume a client's delivery budget, and two radii plus
-// a match must fit under the cap or merged windows never merge.
+/// A line longer than this many characters renders as windows around its
+/// matches instead of whole. Formatted source stays far below it (rustfmt and
+/// prettier wrap at 80-120 columns, so even a long string literal rarely nears
+/// 400), which keeps an ordinary code grep byte-identical; minified JSON, a
+/// one-line HTML or markdown table row, or a log line carrying a payload runs
+/// to tens of thousands. At 400 a read can carry many matching rows within its
+/// client's delivery limit, where one uncapped line could consume all of it.
 const LONG_LINE_CAP: usize = 400;
+/// Characters kept on each side of an occurrence in a windowed line: enough for
+/// a JSON key and its value or the sentence around a word, and two of them plus
+/// the match fit within [`LONG_LINE_CAP`].
 const MATCH_WINDOW_RADIUS: usize = 150;
+/// Windows rendered per long line. A line can hold thousands of occurrences
+/// (every version object of a crate's JSON); four bounds one windowed row to
+/// about 1.6k characters, and the marker reports how many occurrences the row
+/// left out. `only_matching` is the tool for listing every one.
 const MAX_WINDOWS_PER_LINE: usize = 4;
 
+/// How [`window_grep_lines`] shapes a kept line before it renders.
 pub(crate) struct LineShape {
     matcher: grep_regex::RegexMatcher,
     only_matching: bool,
@@ -925,9 +1089,12 @@ impl LineShape {
     }
 }
 
+/// Byte spans of every occurrence of the grep's pattern in one line, found by
+/// the same matcher the search used.
 fn match_spans(matcher: &grep_regex::RegexMatcher, text: &str) -> Vec<(usize, usize)> {
     use grep_matcher::Matcher;
     let mut spans = Vec::new();
+    // The regex matcher's error type is uninhabited; the search cannot fail.
     let _ = matcher.find_iter(text.as_bytes(), |found| {
         spans.push((found.start(), found.end()));
         true
@@ -963,11 +1130,20 @@ fn thousands(count: usize) -> String {
     out
 }
 
+/// The head of an over-long text (a context line, or a match with nothing to
+/// centre on), followed by its marker.
 fn head_window(text: &str, marker: String) -> String {
     let end = floor_boundary(text, 2 * MATCH_WINDOW_RADIUS);
     format!("{}… [{marker}]", &text[..end])
 }
 
+/// Render a long matched line as windows of [`MATCH_WINDOW_RADIUS`] around
+/// each occurrence in `spans`. Windows that touch merge while the merged window
+/// stays within [`LONG_LINE_CAP`]; past that a new window starts where the last
+/// ended, so dense occurrences cannot grow one window into the whole line. `…`
+/// marks each elided stretch, and the marker gives the line's full length and,
+/// when [`MAX_WINDOWS_PER_LINE`] cut the row short, how many occurrences it
+/// shows.
 fn window_long_line(
     text: &str,
     spans: &[(usize, usize)],
@@ -1021,8 +1197,20 @@ fn window_long_line(
     out
 }
 
-// WHY: `render_grep_lines` dedupes by `(path, line)`, so `only_matching` joins one
-// line's fragments into one row.
+/// Shape the kept `content` lines of a grep, returning them with the number of
+/// rows that were windowed.
+///
+/// - A line (match or context) over [`LONG_LINE_CAP`] characters is windowed
+///   around its occurrences, or cut to its head when it has none to centre
+///   on. Shorter lines are untouched, so a grep over ordinary source renders
+///   exactly as before. Under `whole_lines` nothing is windowed.
+/// - Under `only_matching` context rows are dropped and each match line
+///   becomes its matched substrings, one row each. Rows sharing a line number
+///   would collapse in [`render_grep_lines`]'s coordinate dedupe, so the
+///   fragments ride in one line's text joined by the row prefix the renderer
+///   gives that line (`N:`, or nothing under `-n=false`). That prefix is exact
+///   because this finalizer always renders in heading style, where a row
+///   never carries its path.
 fn shape_grep_lines(
     mut lines: Vec<GrepLine>,
     shape: &LineShape,
@@ -1063,6 +1251,7 @@ fn shape_grep_lines(
             line.text = fragments.join(&separator);
             continue;
         }
+        // Bytes bound characters from above: most lines skip the count.
         if shape.whole_lines || line.text.len() <= LONG_LINE_CAP {
             continue;
         }
@@ -1088,6 +1277,8 @@ fn shape_grep_lines(
     (lines, windowed)
 }
 
+/// The closing line of a body whose rows were windowed: says so, and names how
+/// to see a whole line where the target can address one by number.
 fn windowed_lines_note(windowed: usize, lines_addressable: bool) -> String {
     let rows = if windowed == 1 {
         "1 long row was".to_string()
@@ -1105,6 +1296,18 @@ fn windowed_lines_note(windowed: usize, lines_addressable: bool) -> String {
     }
 }
 
+/// Keep the lines inside the `[offset, offset + head_limit)` window, counted in
+/// whole units.
+///
+/// In `content` mode a unit is one match together with the context lines that
+/// render with it, so the result reads as if only the selected matches had
+/// matched. A line that falls inside a selected match's context window is kept
+/// whatever it is: dropping a matched line from the middle of a context run
+/// would leave a hole the reader cannot see, and rendering it as context would
+/// misdescribe it. This mirrors ripgrep's own `-m N`, where a match inside the
+/// capped match's window still prints as a match (see [`GrepCap`]).
+///
+/// In the row modes a unit is a file, so the window keeps whole files.
 fn select_grep_window(
     lines: Vec<GrepLine>,
     content: bool,
@@ -1137,6 +1340,7 @@ fn select_grep_window(
             .collect();
     }
 
+    // The selected matches, and the line span each one's context covers.
     let selected: Vec<(String, u64)> = {
         let matches: Vec<(String, u64)> = lines
             .iter()
@@ -1155,6 +1359,8 @@ fn select_grep_window(
         .iter()
         .filter(|line| {
             spans.get(line.path.as_str()).is_some_and(|matched| {
+                // Ascending by construction: any selected match whose context
+                // window covers this line keeps it.
                 let low = line.line_number.saturating_sub(after as u64);
                 let high = line.line_number.saturating_add(before as u64);
                 let start = matched.partition_point(|number| *number < low);
@@ -1165,6 +1371,15 @@ fn select_grep_window(
         .collect()
 }
 
+/// Render a grep over a single file's bytes, reproducing the live single-file
+/// read-grep output without touching the filesystem. The live read feeds this
+/// from disk; archival reconstruction will feed it from a git blob. A single
+/// file always defaults to `content` mode (you already named the file), and
+/// directory/glob/file-type walks stay in `grep_search`. Both paths share this
+/// module's matcher, searcher, per-file collection, and finalization helpers, so
+/// there is no frozen second copy of the grep-rendering logic.
+///
+/// `Err` is a failed search, never a body — see [`render_tree_grep`].
 pub(crate) fn render_single_file_grep(
     bytes: &[u8],
     label: &str,
@@ -1194,8 +1409,11 @@ fn window_single_file_grep(
     ))
 }
 
-// WHY: `read/summer2026.rs` decodes archived reads through this collector, so its
-// collection must equal the live single-file read.
+/// The lines a grep over one file's bytes collects, before any window or
+/// rendering, after validating its output mode. Shared by
+/// [`render_single_file_grep`] and the frozen archived-read decoder
+/// (`read::summer2026`), so both search exactly alike and differ only in how
+/// they lay the lines out.
 pub(crate) fn collect_single_file_grep(
     bytes: &[u8],
     label: &str,
@@ -1230,6 +1448,9 @@ fn collect_grep_bytes(
     let matcher = build_grep_matcher(payload)?;
     let mut searcher = build_grep_searcher(payload, binary_detection);
     let mut collected: Vec<GrepLine> = Vec::new();
+    // `files_with_matches` stops at a file's first match, which may lie
+    // outside the window while a later one lies inside it; under a window,
+    // every match is collected and the window decides.
     let collect_mode = match (payload.line_window, output_mode) {
         (Some(_), "files_with_matches") => "count",
         _ => output_mode,
@@ -1260,6 +1481,11 @@ fn collect_grep_bytes(
     Ok(collected)
 }
 
+// ---------------------------------------------------------------------------
+// Shared grep param/payload helpers used by both the file-tree pushdown path
+// and the universal post-render grep over already-materialized bodies.
+// ---------------------------------------------------------------------------
+
 fn grep_query_value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
     params
         .iter()
@@ -1282,6 +1508,12 @@ fn grep_opt_bool(value: Option<&str>, key: &str) -> Result<Option<bool>, String>
     cairn_common::query::parse_flag(value, key)
 }
 
+/// Build a [`GrepPayload`] from the shared grep modifier params (`context`,
+/// `-A`/`-B`/`-C`, `-i`, `-n`, `head_limit`, `head_offset`, `multiline`). The caller supplies
+/// the target-specific fields (`pattern`, `glob`, `file_type`, `output_mode`,
+/// `offset`) and an optional `head_limit_fallback` (the `limit` alias). This is
+/// the single field-mapping shared by the filesystem projection parser and the
+/// universal body-grep parser so neither carries a frozen second copy.
 pub(crate) fn build_grep_payload(
     params: &[QueryParam],
     pattern: String,
@@ -1326,6 +1558,15 @@ pub(crate) fn build_grep_payload(
     })
 }
 
+/// Parse the universal body-grep payload from a target's query params. Returns
+/// `None` when no `grep` is present (the caller renders the body normally).
+///
+/// A materialized body has no file dimension, so `type` (file-type walk) and
+/// `glob` (unless the caller `allow_glob`, only `/changed`, which keeps `glob`
+/// as its own pushdown applied before grep) are refused. `output_mode=count`
+/// counts the body's matches, and `files_with_matches` is that count too.
+/// `offset` chooses a line window grep searches within, sized by `limit`;
+/// without `offset`, `limit` aliases `head_limit`.
 pub(crate) fn body_grep_payload(
     params: &[QueryParam],
     allow_glob: bool,
@@ -1333,6 +1574,10 @@ pub(crate) fn body_grep_payload(
     body_grep_payload_with(params, allow_glob, false)
 }
 
+/// [`body_grep_payload`] for a body whose renderer may own `offset`/`limit`.
+/// When `renderer_pages`, both keys belong to the resource (they choose the
+/// page grep runs over), so `offset` composes with grep and `limit` is not
+/// read as `head_limit`.
 pub fn body_grep_payload_with(
     params: &[QueryParam],
     allow_glob: bool,
@@ -1395,6 +1640,10 @@ pub fn body_grep_payload_with(
     Ok(Some(payload))
 }
 
+/// Run the universal post-render grep over an already-materialized body (a
+/// rendered resource, web markdown, artifact, or transcript): grep the produced
+/// text through the same matcher, searcher, and window the single-file path
+/// uses, with path-less output. The window's counts are the body's own.
 pub fn grep_materialized_body(body: &str, payload: &GrepPayload) -> Result<GrepWindow, String> {
     let collected = collect_grep_bytes(
         body.as_bytes(),
@@ -1405,6 +1654,11 @@ pub fn grep_materialized_body(body: &str, payload: &GrepPayload) -> Result<GrepW
     window_single_file_grep(collected, payload)
 }
 
+/// [`grep_materialized_body`] over text streamed from `reader`, for a body too
+/// large to build (a log window). The same matcher, searcher and window decide
+/// the result, so the two agree on any text both can hold; line numbers count
+/// the lines `reader` yields. A line window needs the body's length up front,
+/// so it is refused here.
 pub fn grep_reader<'a>(
     reader: impl Read + 'a,
     payload: &GrepPayload,
@@ -1431,6 +1685,12 @@ pub fn grep_reader<'a>(
     window_single_file_grep(collected, payload)
 }
 
+/// Engine-level bounds for one filesystem grep walk that the agent-facing
+/// [`GrepPayload`] cannot express: the ripgrep-style glob list (repeated
+/// `--glob`, `!` negations, the synthetic filename glob an explicit file target
+/// produces), rg's `-m N` per-file match cap, and the deadline plus shared
+/// cancel flag an outer timeout uses to stop a walk that is already inside one
+/// large file.
 #[derive(Clone)]
 pub(crate) struct GrepWalkLimits {
     pub globs: Vec<String>,
@@ -1440,6 +1700,8 @@ pub(crate) struct GrepWalkLimits {
 }
 
 impl GrepWalkLimits {
+    /// The `read ?grep=` walk: the payload's single glob, no per-file cap, the
+    /// module timeout, and no external cancellation.
     fn for_payload(payload: &GrepPayload) -> Self {
         Self {
             globs: payload.glob.clone().into_iter().collect(),
@@ -1450,6 +1712,7 @@ impl GrepWalkLimits {
     }
 }
 
+/// Perform the actual in-process grep search over a filesystem tree.
 pub fn grep_search(
     payload: GrepPayload,
     search_path: &Path,
@@ -1468,6 +1731,11 @@ pub fn grep_search(
     )
 }
 
+/// The glob override set a search applies to candidate paths. Both content
+/// sources build it here so `--glob` means exactly the same thing whether the
+/// bytes came off the filesystem or out of the object store. `root` is what
+/// candidate paths are matched relative to: the walk root for a filesystem
+/// walk, the empty path for store entries, which are already repo-relative.
 fn build_walk_overrides(
     root: &Path,
     globs: &[String],
@@ -1487,6 +1755,8 @@ fn build_walk_overrides(
         .map_err(|error| format!("Failed to build glob override: {}", error))
 }
 
+/// The `-t`/`--type` filter, shared by both content sources for the same reason
+/// [`build_walk_overrides`] is.
 fn build_walk_types(file_type: Option<&str>) -> Result<Option<ignore::types::Types>, String> {
     let Some(file_type) = file_type else {
         return Ok(None);
@@ -1500,6 +1770,8 @@ fn build_walk_types(file_type: Option<&str>) -> Result<Option<ignore::types::Typ
         .map_err(|error| format!("Invalid file type '{}': {}", file_type, error))
 }
 
+/// [`grep_search`] under explicit walk bounds, rendered in the read surface's
+/// heading form.
 fn grep_search_with_limits(
     payload: GrepPayload,
     search_path: &Path,
@@ -1519,6 +1791,11 @@ fn grep_search_with_limits(
     ))
 }
 
+/// Walk a filesystem tree and collect its grep hits as structured lines.
+///
+/// Collection and rendering are separate so a caller can window the lines
+/// before they become bytes — a `head_limit` that caps matches has to select on
+/// `is_match`, which only exists here.
 fn grep_collect_tree(
     payload: GrepPayload,
     search_path: &Path,
@@ -1579,8 +1856,10 @@ fn grep_collect_tree(
             Err(_) => continue,
         };
 
-        // WHY: `File::open` on a FIFO blocks before the deadline reader can see
-        // cancellation, so only regular files are searched.
+        // Virtual search reads regular files only. Special entries such as
+        // FIFOs can block in `File::open` before cooperative cancellation is
+        // observable, while symlink/device semantics belong to native CLI
+        // execution rather than the node-tree read contract.
         if entry.file_type().is_none_or(|ft| !ft.is_file()) {
             continue;
         }
@@ -1753,8 +2032,11 @@ mod tests {
 
     #[test]
     fn body_grep_payload_rejects_invalid_combinations() {
+        // An empty pattern and the file-walk selectors are refused on a single
+        // materialized body.
         assert!(body_grep_payload(&[qp("grep", "")], false).is_err());
         assert!(body_grep_payload(&[qp("grep", "x"), qp("type", "rust")], false).is_err());
+        // glob is rejected unless the caller (only `/changed`) allows it.
         assert!(body_grep_payload(&[qp("grep", "x"), qp("glob", "*.rs")], false).is_err());
         assert!(
             body_grep_payload(&[qp("grep", "x"), qp("glob", "*.rs")], true)
@@ -1818,6 +2100,8 @@ mod tests {
 
     #[test]
     fn body_grep_payload_leaves_a_self_paging_resources_keys_to_it() {
+        // `offset` composes with grep, and `limit` sizes the page rather than
+        // capping matches.
         let payload = body_grep_payload_with(
             &[qp("grep", "x"), qp("offset", "2"), qp("limit", "7")],
             false,
@@ -1844,6 +2128,7 @@ mod tests {
             .unwrap();
         assert_eq!(payload.head_limit, Some(7));
         assert_eq!(payload.output_mode.as_deref(), Some("content"));
+        // An explicit head_limit wins over the limit alias.
         let payload = body_grep_payload(
             &[qp("grep", "x"), qp("limit", "7"), qp("head_limit", "3")],
             false,
@@ -1868,21 +2153,29 @@ mod tests {
         let window = grep_materialized_body(body, &payload).unwrap();
         let rendered = window.body;
         assert_eq!(window.match_count, Some(2));
+        // A complete result confesses nothing, because nothing was elided.
         assert_eq!(window.shown, None);
+        // Path-less, line-number-prefixed match lines.
         assert!(rendered.contains("2:needle one"), "{rendered}");
         assert!(rendered.contains("4:needle two"), "{rendered}");
         assert!(!rendered.contains(":2:"), "no path prefix: {rendered}");
 
+        // An empty result yields the shared finalizer's message.
         let payload = body_grep_payload(&[qp("grep", "zzz")], false)
             .unwrap()
             .unwrap();
         let window = grep_materialized_body(body, &payload).unwrap();
         assert_eq!(window.match_count, Some(0));
 
+        // An unusable pattern is a failed search, not a body: it must never
+        // reach a caller as text that a header would then count.
         let mut invalid = payload.clone();
         invalid.pattern = "(unclosed".to_string();
         grep_materialized_body(body, &invalid).unwrap_err();
 
+        // A one-line JSON document (a crates.io response) renders as windows
+        // around its occurrences rather than whole, and still counts as the one
+        // matched line it is.
         let versions: Vec<String> = (0..200)
             .map(|i| {
                 format!(
@@ -1922,6 +2215,7 @@ mod tests {
             "{}",
             window.body
         );
+        // A long context line is cut to its head with the same marker.
         let payload = body_grep_payload(&[qp("grep", "preamble"), qp("-A", "1")], false)
             .unwrap()
             .unwrap();
@@ -1935,6 +2229,7 @@ mod tests {
             rendered.contains(&format!("… [line 2: {chars} chars, windowed]")),
             "{rendered}"
         );
+        // A grep from code returns the long lines whole, with no note.
         let mut whole = payload.clone();
         whole.whole_lines = true;
         assert_eq!(
@@ -1942,6 +2237,7 @@ mod tests {
             format!("1:preamble\n2-{json}")
         );
 
+        // `only_matching` prints each matched text on its own numbered row.
         let mut extract = license.to_vec();
         extract.push(qp("only_matching", ""));
         let payload = body_grep_payload(&extract, false).unwrap().unwrap();
@@ -1954,6 +2250,8 @@ mod tests {
             "{}",
             window.body
         );
+        // The flag is bare, or one of true|false|1|0; anything else is refused
+        // naming those forms.
         for (value, expected) in [
             ("true", Some(true)),
             ("1", Some(true)),
@@ -1969,6 +2267,7 @@ mod tests {
         let error = body_grep_payload(&extract, false).unwrap_err();
         assert!(error.contains("`only_matching=true|false|1|0`"), "{error}");
 
+        // Where `offset` pages records, the note does not promise a line read.
         let payload = body_grep_payload_with(&license, false, true)
             .unwrap()
             .unwrap();
@@ -1981,6 +2280,9 @@ mod tests {
 
     #[test]
     fn grep_directory_with_context_returns_content_lines() {
+        // End-to-end: resolving the mode for a directory + context flag yields
+        // `content`, and grepping the directory in that mode surfaces the match
+        // plus its surrounding context lines.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("ctx.txt");
         std::fs::write(&file, "alpha\nbeta\nNEEDLE\ngamma\ndelta\n").unwrap();
@@ -2178,6 +2480,10 @@ mod tests {
         assert!(!walked.contains("noise"), "{walked}");
     }
 
+    /// Reference single-file grep through the filesystem walker — the behavior
+    /// `render_single_file_grep` must reproduce byte-for-byte from in-memory
+    /// bytes. Both paths share this module's matcher/searcher/collect/finalize
+    /// helpers, so this asserts the two entry points stay in lockstep.
     fn fs_single_file_grep(
         content: &str,
         label: &str,
@@ -2219,6 +2525,10 @@ mod tests {
         assert_eq!(actual, expected, "payload: {payload:?}");
     }
 
+    /// `head_limit = 3` over a fixture with two matches: the cap counts
+    /// MATCHES, so both matches and all their context render and nothing is
+    /// reported as elided. Under the old line-based cap the same read kept three
+    /// rendered lines and dropped the second match entirely.
     #[test]
     fn render_tree_grep_preserves_context_glob_binary_and_match_window() {
         let files = vec![
@@ -2247,8 +2557,17 @@ mod tests {
         assert_eq!(window.shown, None, "nothing was elided: {output}");
     }
 
+    /// The reported defect. With `-C=3` one match costs at least four rendered
+    /// lines, so a line-counting cap stopped an enumeration far short of the
+    /// limit the caller asked for — and reported the fragment's size as the
+    /// answer, which is how a planner concluded there were four call sites when
+    /// there were six.
+    ///
+    /// Break either half and this fails: slice by line and the third match
+    /// vanishes; count the printed body and `match_count` drops to 3.
     #[test]
     fn head_limit_counts_matches_not_rendered_lines() {
+        // Six matches, each carrying six context lines under -C=3.
         let mut source = String::new();
         for index in 0..6 {
             source.push_str(&format!(
@@ -2265,6 +2584,7 @@ mod tests {
         let window = render_tree_grep(&files, &payload).unwrap();
         let body = &window.body;
 
+        // Exactly three matches, each with its context — not three lines.
         for index in 0..3 {
             assert!(body.contains(&format!("NEEDLE {index}")), "{body}");
         }
@@ -2275,6 +2595,8 @@ mod tests {
         assert!(body.contains("pad 2f"), "after-context: {body}");
         assert!(!body.contains("pad 3"), "next match's group: {body}");
 
+        // The counts answer "how many are there", and the window says plainly
+        // how much of that the body carries.
         assert_eq!(window.match_count, Some(6));
         assert_eq!(window.file_count, 1);
         assert_eq!(window.total_units, 6);
@@ -2282,6 +2604,8 @@ mod tests {
         assert_eq!(window.shown, Some(3));
     }
 
+    /// A complete read and a capped one must not look alike. The only difference
+    /// between these two calls is the cap, and it has to be visible.
     #[test]
     fn a_capped_grep_is_distinguishable_from_a_complete_one() {
         let files = vec![(
@@ -2294,12 +2618,15 @@ mod tests {
         let complete = render_tree_grep(&files, &payload).unwrap();
         assert_eq!(complete.shown, None);
 
+        // A cap at or above the total elides nothing and says so.
         payload.head_limit = Some(3);
         let exact = render_tree_grep(&files, &payload).unwrap();
         assert_eq!(exact.shown, None);
         assert_eq!(exact.body, complete.body);
     }
 
+    /// In `files_with_matches` and `count` a rendered row IS one file, so the
+    /// window's unit is the file and the totals still describe the whole result.
     #[test]
     fn head_limit_windows_row_modes_by_file() {
         let files = vec![
@@ -2320,11 +2647,14 @@ mod tests {
         payload.output_mode = Some("count".to_string());
         let window = render_tree_grep(&files, &payload).unwrap();
         assert_eq!(window.body.lines().count(), 2);
+        // Four matches across three files exist, whatever two rows we printed.
         assert_eq!(window.match_count, Some(4));
         assert_eq!(window.file_count, 3);
         assert_eq!(window.shown, Some(2));
     }
 
+    /// Context, head_limit, case-insensitivity and count mode each reach the
+    /// in-memory path exactly as they reach the filesystem walker.
     #[test]
     fn render_single_file_grep_matches_filesystem_for_each_option() {
         let mut payload = grep_payload("NEEDLE");
@@ -2352,6 +2682,7 @@ mod tests {
     fn render_single_file_grep_no_matches_reports_no_matches() {
         let payload = grep_payload("absent");
         let rendered = render_single_file_grep(b"alpha\nbeta\n", "f.txt", &payload).unwrap();
+        // An absence is complete: there is nothing elided to confess.
         assert_eq!(rendered.shown, None);
         assert_eq!(
             rendered,
@@ -2359,6 +2690,10 @@ mod tests {
         );
     }
 
+    /// A glob that selects no file never runs the pattern, and both tree
+    /// producers — the in-memory set and the filesystem walk — say so instead of
+    /// reporting "no matches". A glob that selects files the pattern misses still
+    /// reports no matches, so the two absences stay distinguishable.
     #[test]
     fn a_glob_selecting_no_files_is_not_reported_as_no_matches() {
         let files = vec![("src/a.rs".to_string(), b"alpha\n".to_vec())];
@@ -2397,6 +2732,7 @@ mod tests {
             assert_eq!((window.file_count, window.total_units), (0, 0));
         }
 
+        // A modifier joined with a space instead of `&` lands inside the glob.
         payload.glob = Some("**/*.rs output_mode=content".to_string());
         payload.output_mode = Some("content".to_string());
         for window in both(&payload) {

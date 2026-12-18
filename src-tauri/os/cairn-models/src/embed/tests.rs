@@ -546,25 +546,6 @@ fn a_cancelled_call_sends_no_further_sub_batch() {
     .unwrap_err();
     assert_eq!(error, EmbedError::Completion(http(503, None)));
     assert_eq!(flaky.inner.requests().len(), 1);
-
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let waiting = Scripted::answering(vec![Err(http(503, None))]);
-    let error = embed_with(
-        &waiting,
-        EmbedCall {
-            route: &hub(),
-            model: "m",
-            capabilities: &capabilities,
-            request: &request,
-            timeout: Duration::from_secs(5),
-            cancel: Some(&cancel),
-        },
-        &|_| cancel.store(true, std::sync::atomic::Ordering::SeqCst),
-        super::ATTEMPTS,
-    )
-    .unwrap_err();
-    assert_eq!(error, EmbedError::Cancelled);
-    assert_eq!(waiting.requests().len(), 1);
 }
 
 #[test]

@@ -7,10 +7,9 @@ use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
-use crate::config::{recipes as config_recipes, ConfigResult};
+use crate::config::{recipes as config_recipes, slugify, ConfigResult};
 use crate::models::{
-    slugify, CreateRecipe, Recipe, RecipeFile, RecipeFileValidation, RecipeVersionInfo,
-    UpdateRecipe,
+    CreateRecipe, Recipe, RecipeFile, RecipeFileValidation, RecipeVersionInfo, UpdateRecipe,
 };
 
 use super::config_resource::{self, merge_optional, ConfigResource};
@@ -510,11 +509,6 @@ impl Orchestrator {
             Some(pid) if existing.is_project_scoped() => Some(self.project_write(pid, principal)?),
             _ => None,
         };
-        config_resource::refuse_existing_target::<RecipeResource>(
-            target.as_ref(),
-            &config_root,
-            &new_id,
-        )?;
         self.save_recipe_change(
             &config_root,
             new_recipe,
@@ -602,11 +596,6 @@ impl Orchestrator {
             .transpose()?;
         let mut recipe = recipe_file.into_recipe(workspace_id.clone(), project_id.clone());
         let id = slugify(&recipe.name);
-        config_resource::refuse_existing_target::<RecipeResource>(
-            project.as_ref(),
-            &config_root,
-            &id,
-        )?;
         recipe.id = id.clone();
 
         self.save_recipe_change(
@@ -814,51 +803,5 @@ edges:
             .unwrap();
         assert!(validation.valid, "{:?}", validation.errors);
         assert!(orch.refuse_unanswerable_decisions(&nodes, None).is_ok());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_new_recipe_never_overwrites_the_recipe_its_name_folds_to() {
-        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-        let create = |name: &str| {
-            orch.create_recipe(
-                crate::models::CreateRecipe {
-                    name: name.into(),
-                    description: None,
-                    trigger: None,
-                    workspace_id: Some("default".into()),
-                    project_id: None,
-                    is_system: None,
-                    nodes: None,
-                    edges: None,
-                },
-                None,
-            )
-        };
-        let import = |name: &str| {
-            orch.import_recipe(
-                &format!("cairnVersion: 1\nname: {name}\ntrigger: manual\nnodes:\n- id: trigger-1\n  type: trigger\n  name: Trigger\n  position: 0@0\n  config:\n    triggerType: manual\n    scope: issue\nedges: []\n"),
-                "yaml",
-                None,
-                None,
-                None,
-            )
-        };
-        assert_eq!(import("Reviseur").unwrap().id, "reviseur");
-        let path = orch.config_dir.join("recipes/reviseur.yaml");
-        let before = std::fs::read_to_string(&path).unwrap();
-
-        let refusals = [
-            create("Réviseur").unwrap_err(),
-            orch.duplicate_recipe("reviseur", "RE\u{301}VISEUR", None, None, None)
-                .unwrap_err(),
-            import("Réviseur").unwrap_err(),
-        ];
-        for refusal in refusals {
-            assert!(
-                refusal.contains("`reviseur` already exists in the workspace"),
-                "{refusal}"
-            );
-        }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 }

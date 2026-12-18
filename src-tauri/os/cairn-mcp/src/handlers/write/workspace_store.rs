@@ -1,3 +1,14 @@
+//! Publication of planned library effects into a Workspace project's
+//! configuration store.
+//!
+//! A Workspace project's library items keep their original resource items in
+//! the batch; only the planner's typed [`ResourceStorePlan`] carries their bytes,
+//! never anything the payload says about itself. The first such item the write
+//! loop reaches publishes every planned effect in one store transaction against
+//! the commit the plan was made on, so a batch's store edits land together or
+//! not at all and no checkout commit is involved. Each item then reports its own
+//! share of that one store commit.
+
 use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::{
@@ -7,16 +18,26 @@ use cairn_core_base::project_config_store::ProjectConfigStore;
 
 const DEFAULT_MESSAGE: &str = "Edit project library definitions";
 
+/// One batch's store publication, attempted at most once.
+///
+/// The publication is a single effect covering every Workspace item, so the
+/// item that performs it also reports every item's outcome. A Stop or an
+/// atomic failure later in the batch then cannot leave an item unreported
+/// whose bytes already landed in the store.
 #[derive(Default)]
 pub(super) struct StorePublication {
     reported: std::collections::BTreeSet<usize>,
 }
 
 impl StorePublication {
+    /// Whether `index` was already reported with the batch's publication.
     pub(super) fn reported(&self, index: usize) -> bool {
         self.reported.contains(&index)
     }
 
+    /// Publish the whole plan and report each Workspace item, in item order:
+    /// all applied with the one store commit, or all failed with nothing
+    /// published.
     pub(super) async fn publish(
         &mut self,
         orch: &Orchestrator,
@@ -47,6 +68,12 @@ impl StorePublication {
     }
 }
 
+/// The first item that sits between two Workspace items. The store plan is
+/// published as one indivisible effect when its first item is reached, so an
+/// unrelated item between them would observe, or fail after, effects that
+/// belong to items ordered after it. Such a batch is refused before anything
+/// applies; items before or after the contiguous group are fine, and so is a
+/// `passable` item, one that is refused without any effect.
 pub(super) fn interleaved_index(plan: &ResourceStorePlan, passable: &[usize]) -> Option<usize> {
     let (first, last) = (
         *plan.mutations.keys().next()?,
@@ -64,6 +91,7 @@ pub(super) fn interleaved_refusal(index: usize) -> String {
     )
 }
 
+/// Whether a recorded change report published a store commit.
 pub(super) fn published(report: &serde_json::Value) -> bool {
     report["applied"].as_array().is_some_and(|applied| {
         applied.iter().any(|change| {
@@ -77,6 +105,7 @@ pub(super) fn published(report: &serde_json::Value) -> bool {
     })
 }
 
+/// What a preview shows for `index`: the planned paths, published nowhere.
 pub(super) fn planned(
     index: usize,
     item: &ChangeItem,
@@ -85,6 +114,8 @@ pub(super) fn planned(
     report(index, item, plan, None)
 }
 
+/// The store's current commit, so a write planned against an older one is
+/// re-planned before anything is claimed or applied.
 pub(super) async fn current_sha(orch: &Orchestrator, project_id: &str) -> Result<String, String> {
     let (home, project_id) = (orch.config_dir.clone(), project_id.to_string());
     tokio::task::spawn_blocking(move || {
@@ -101,8 +132,7 @@ async fn publish(
     message: Option<&str>,
 ) -> Result<String, String> {
     let principal = cairn_core::internal::authorization::mutation_principal(orch, request).await?;
-    // WHY: the plan's sha was read under this home, and the store transaction
-    // compares against that store.
+    // The home the planner read the store under.
     let home = orch.config_dir.clone();
     let effects = plan.store_effects();
     let project_id = plan.project_id.clone();
@@ -120,6 +150,8 @@ async fn publish(
     .map_err(|error| format!("workspace config store task failed: {error}"))??;
     let sha = snapshot.sha().to_string();
     if sha != plan.sha {
+        // Services reconcile from the new commit without waiting for a code
+        // merge; settings and library views re-read on the change event.
         cairn_core::internal::execution::checks_main::config_publication::published(
             orch,
             &plan.project_id,
@@ -276,9 +308,12 @@ mod tests {
     #[test]
     fn only_items_interleaved_among_store_items_are_refused() {
         let mut plan = plan("a", "{}");
+        // Items 0 and 2 are store-bound; item 1 sits between them.
         assert_eq!(super::interleaved_index(&plan, &[]), Some(1));
+        // An item refused without effect may sit among them.
         assert_eq!(super::interleaved_index(&plan, &[1]), None);
         plan.mutations.insert(1, Vec::new());
+        // A contiguous group with unrelated items before or after it is fine.
         plan.mutations = plan
             .mutations
             .into_iter()

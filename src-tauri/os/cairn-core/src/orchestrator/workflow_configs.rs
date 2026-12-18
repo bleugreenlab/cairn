@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 use crate::config::library_roots;
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::workflows::{self as config_workflows, FileWorkflow, WorkflowBranchMode};
-use crate::config::ConfigResult;
-use crate::models::{slugify, SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
+use crate::config::{slugify, ConfigResult};
+use crate::models::{SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
 use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
 
 use super::config_resource::InvalidConfig;
@@ -246,31 +246,13 @@ impl Orchestrator {
             Origin::Workspace
         };
 
-        let explicit_id = input.id.clone().filter(|s| !s.trim().is_empty());
-        let minted = explicit_id.is_none();
-        let id = explicit_id.unwrap_or_else(|| slugify(&input.name));
+        let id = input
+            .id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| slugify(&input.name));
         if id.trim().is_empty() {
             return Err("Workflow name must produce a non-empty id".to_string());
-        }
-        if minted {
-            let exists = match workspace_snapshot(project_ctx.as_ref()) {
-                Some(snapshot) => snapshot
-                    .file(&store_package_path(&id, "workflow.yaml"))?
-                    .is_some(),
-                None => roots
-                    .layer_dir(LibraryKind::Workflow, &layer)
-                    .is_some_and(|dir| dir.join(&id).exists()),
-            };
-            if exists {
-                return Err(format!(
-                    "Workflow `{id}` already exists {}; nothing was changed.",
-                    if is_project {
-                        "in this project"
-                    } else {
-                        "in the workspace"
-                    }
-                ));
-            }
         }
 
         let branch = match input.branch.as_deref() {
@@ -805,35 +787,6 @@ mod tests {
             None,
         );
         assert!(err.is_err());
-
-        // A new save whose name mints an existing id is refused untouched.
-        let refused = orch
-            .save_workflow_config(
-                SaveWorkflowConfig {
-                    id: None,
-                    name: "Mý Flow".to_string(),
-                    description: "other".to_string(),
-                    script: None,
-                    branch: None,
-                    args_schema: None,
-                    output: None,
-                    script_content: "// other\n".to_string(),
-                    workspace_id: Some("default".to_string()),
-                    project_id: None,
-                },
-                None,
-            )
-            .unwrap_err();
-        assert!(
-            refused.contains("`my-flow` already exists in the workspace"),
-            "{refused}"
-        );
-        let kept = orch
-            .get_workflow_config_detail("my-flow", None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(kept.config.description, "updated");
-        assert_eq!(kept.script_content, "export {};\n// v2\n");
 
         // Delete removes it.
         orch.delete_workflow_config("my-flow", None, Some("default"), None)

@@ -285,40 +285,6 @@ fn may_launch_service(
     !runner_is_confined
 }
 
-const NO_SERVICE_SANDBOX: &str =
-    "this host has no service sandbox, so builds compile uncached by design";
-
-const LANDLOCK_CANNOT_CONFINE_A_COMPILE_CACHE: &str = "Linux Landlock cannot confine a compile cache to each managed root's target/ trees, so no daemon runs here and builds compile uncached by design";
-
-fn service_sandbox_unsupported() -> Option<&'static str> {
-    if !sandbox::is_available() {
-        Some(NO_SERVICE_SANDBOX)
-    } else if sandbox::glob_write_grants_unenforceable().is_some() {
-        Some(LANDLOCK_CANNOT_CONFINE_A_COMPILE_CACHE)
-    } else {
-        None
-    }
-}
-
-fn warn_unsupported_services_once(reason: &str, services: &HashMap<String, BuildServiceConfig>) {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    let mut enabled: Vec<&str> = services
-        .iter()
-        .filter(|(_, cfg)| cfg.enabled)
-        .map(|(name, _)| name.as_str())
-        .collect();
-    if enabled.is_empty() {
-        return;
-    }
-    enabled.sort_unstable();
-    WARNED.call_once(|| {
-        log::warn!(
-            "build services [{}] are not launched: {reason}",
-            enabled.join(", ")
-        );
-    });
-}
-
 /// Build the spawn config for launching a service daemon. Pure (no spawning), so
 /// it can be asserted directly in tests.
 ///
@@ -340,11 +306,15 @@ fn build_service_spawn_config(
 
     // A build service is Cairn's own daemon, but it runs compilers over agent
     // code, so its profile also closes with the operator credential boundary.
-    let confinement = sandbox::Confinement::Fenced(SandboxPolicy::for_service(
-        &state_dir,
-        &write_globs,
-        deny_read,
-    ));
+    let confinement = if sandbox::is_available() {
+        sandbox::Confinement::Fenced(SandboxPolicy::for_service(
+            &state_dir,
+            &write_globs,
+            deny_read,
+        ))
+    } else {
+        sandbox::Confinement::Unconfined
+    };
     let mut config = SpawnConfig::new(program)
         .args(args.iter().cloned())
         // A foreground service keeps its cwd for its whole lifetime. Never let
@@ -2940,10 +2910,6 @@ impl Orchestrator {
     /// health round-trip as a subprocess, so call it off the async runtime
     /// (`spawn_blocking` / a dedicated thread), never on a hot path.
     pub fn ensure_build_services_ready(&self) {
-        self.ensure_build_services_ready_given(service_sandbox_unsupported());
-    }
-
-    fn ensure_build_services_ready_given(&self, unsupported: Option<&'static str>) {
         // Republish first, ahead of every early return below. What is configured
         // and installed is true regardless of whether this host can confine a
         // service or whether another reconcile currently holds the lock, and the
@@ -2951,8 +2917,9 @@ impl Orchestrator {
         let services = settings::load_build_services(&self.config_dir);
         self.publish_compile_cache_service(&services);
         self.deliver_cache_wrapper(&services);
-        if let Some(reason) = unsupported {
-            warn_unsupported_services_once(reason, &services);
+        if !sandbox::is_available() {
+            // No service sandbox on this host; clients run uncached (the
+            // cache-wrapper guard never auto-starts a confined server).
             return;
         }
         // Serialize reconciliation. A settings-triggered restart, the periodic
@@ -3965,13 +3932,6 @@ impl Orchestrator {
     /// reconciliation's [`ObservedCompileCacheService`] rather than from a
     /// settings parse and a `which` subprocess run per read.
     pub fn compile_cache_health(&self) -> Option<CompileCacheHealth> {
-        self.compile_cache_health_given(service_sandbox_unsupported())
-    }
-
-    fn compile_cache_health_given(
-        &self,
-        unsupported: Option<&'static str>,
-    ) -> Option<CompileCacheHealth> {
         let observed = self.observed_compile_cache_service()?;
         let name = observed.name;
         let now_ms = unix_ms();
@@ -3985,8 +3945,14 @@ impl Orchestrator {
 
         let (state, unsupervised) = if !observed.enabled {
             (CompileCacheState::Disabled, None)
-        } else if let Some(reason) = unsupported {
-            (CompileCacheState::Disabled, Some(reason))
+        } else if !sandbox::is_available() {
+            // No service sandbox means Cairn deliberately runs no confined
+            // daemon here and every build compiles uncached by design. That is a
+            // configuration, not a fault, and must not read as one.
+            (
+                CompileCacheState::Disabled,
+                Some("this host has no service sandbox, so builds compile uncached by design"),
+            )
         } else if !observed.installed {
             (CompileCacheState::NotInstalled, None)
         } else {
@@ -4619,10 +4585,9 @@ pub(crate) mod tests {
             .iter()
             .any(|regex| regex.ends_with("/worktrees/.*/target/.*")));
         let config = build_service_spawn_config(&cfg, &t, &roots, vec![]).unwrap();
-        let sandbox::Confinement::Fenced(policy) = &config.confinement else {
-            panic!("a build service always launches fenced");
-        };
-        assert_eq!(policy.writable_regex, expected);
+        if let sandbox::Confinement::Fenced(policy) = &config.confinement {
+            assert_eq!(policy.writable_regex, expected);
+        }
         // The probe's site is inside that shape, so a passing probe proves the
         // exact write a build under the root makes.
         for root in &roots {
@@ -6177,7 +6142,7 @@ Max cache size                       50 GiB
         });
 
         let health = orch
-            .compile_cache_health_given(None)
+            .compile_cache_health()
             .expect("a configured compile cache must be reported");
         assert_eq!(health.service, "sccache");
         assert_eq!(health.state, CompileCacheState::NotInstalled);
@@ -6188,8 +6153,7 @@ Max cache size                       50 GiB
         ))
         .unwrap();
         assert_eq!(
-            orch.compile_cache_health_given(None)
-                .map(|health| health.state),
+            orch.compile_cache_health().map(|health| health.state),
             Some(CompileCacheState::NotInstalled)
         );
     }
@@ -6271,53 +6235,6 @@ Max cache size                       50 GiB
             orch.compile_cache_health().map(|health| health.service),
             Some("sccache".to_string())
         );
-    }
-
-    #[tokio::test]
-    async fn an_unsupported_service_sandbox_reports_disabled_with_its_reason_and_never_launches() {
-        const REASON: &str = "this host cannot confine a build service";
-        let config_dir = tempfile::tempdir().unwrap();
-        write_sccache_settings(config_dir.path(), true);
-        let mut spawner = MockProcessSpawner::new();
-        spawner.expect_spawn().times(0);
-        let orch = test_orchestrator_with(config_dir.path(), spawner).await;
-
-        orch.ensure_build_services_ready_given(Some(REASON));
-        orch.ensure_build_services_ready_given(Some(REASON));
-
-        let health = orch
-            .compile_cache_health_given(Some(REASON))
-            .expect("a configured compile cache must be reported");
-        assert_eq!(health.state, CompileCacheState::Disabled);
-        assert_eq!(health.condition.as_deref(), Some(REASON));
-        assert_eq!(health.consecutive_failures, 0);
-        assert_eq!(health.next_attempt_unix_ms, None);
-        assert_eq!(health.restart_count, 0);
-    }
-
-    #[test]
-    fn the_spawn_config_is_always_fenced_with_the_root_grants() {
-        let t = templates();
-        let roots = managed_build_roots(&t);
-        let config =
-            build_service_spawn_config(&default_sccache_service(), &t, &roots, vec![]).unwrap();
-        let sandbox::Confinement::Fenced(policy) = &config.confinement else {
-            panic!("a build service always launches fenced");
-        };
-        assert!(!policy.writable_regex.is_empty());
-        #[cfg(target_os = "linux")]
-        {
-            let mut command = std::process::Command::new("/bin/true");
-            let refused = sandbox::install_pre_exec(&mut command, policy)
-                .expect_err("Linux refuses the daemon's real policy");
-            assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn service_sandbox_unsupported_matches_the_platform() {
-        assert_eq!(service_sandbox_unsupported(), None);
     }
 
     #[test]

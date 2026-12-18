@@ -1,3 +1,8 @@
+//! Immutable replacement journal and the active/audit history projection.
+//!
+//! Projection happens before grouping or pairing tool results. Search and audit
+//! readers deliberately keep the physical events; automatic context must select
+//! Active explicitly. A missing cut or replacement is an error, not a tip resume.
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +25,7 @@ pub enum ReplacementStage {
     Failed,
 }
 
+/// Only installed operations participate in active history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryReplacement {
     pub operation_id: String,
@@ -28,12 +34,25 @@ pub struct HistoryReplacement {
     pub cut_item_ordinal: i64,
     pub abandoned_event_ids: Vec<String>,
     pub replacement_event_id: String,
+    /// Where retained context ends, at or before the cut. It differs from
+    /// `cut_event_id` only when an assistant event that may hold text from both
+    /// sides of the replaced delivery precedes it; that event is abandoned
+    /// whole. The corrected message still occupies the cut's logical slot.
     pub context_event_id: String,
+    /// The generated effects notice recorded with the operation. Active history
+    /// shows it as a derived row immediately before the correction
+    /// ([`effects_notice_event`]); it is never an operator message.
     pub effects_notice: Option<String>,
 }
 
+/// An installed journal whose shape contradicts the history it names: an
+/// unsupported revision sequence, an absent cut, context or correction, or a
+/// suffix that does not follow its exclusive cut. Distinct from a failed read,
+/// so a display reader can fall back to physical history while context
+/// assembly still refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalRejected {
+    /// The operation whose row was refused, when one row is to blame.
     pub operation_id: Option<String>,
     pub reason: String,
 }
@@ -56,6 +75,7 @@ impl std::fmt::Display for JournalRejected {
     }
 }
 
+/// The journal clock, independent of the display traversal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JournalPosition {
     pub run_seq: i64,
@@ -74,6 +94,8 @@ impl JournalPosition {
     }
 }
 
+/// Select the stored rows in an active snapshot. Derived rows have no
+/// physical identity in the journal, even when they inherit a coordinate.
 pub fn suffix_ids(
     events: &[crate::models::Event],
     run_sequences: &HashMap<String, i64>,
@@ -126,6 +148,8 @@ impl SuffixPlacement {
     }
 }
 
+/// Validate the immutable snapshot. The correction need not exist yet;
+/// only the installed layout requires its physical coordinate.
 pub fn place_suffix(
     change: &HistoryReplacement,
     position: impl Fn(&str) -> Option<JournalPosition>,
@@ -208,6 +232,8 @@ pub async fn installed_history(db: &LocalDb, job_id: &str) -> DbResult<Vec<Histo
     .await
 }
 
+/// [`installed_history`] on a connection the caller already holds, so a read
+/// can decide from the same snapshot whether any edit applies to what it read.
 pub async fn installed_history_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -220,6 +246,7 @@ pub async fn installed_history_conn(
     Ok(history)
 }
 
+/// The job's active-history revision: installed revisions are contiguous from 1.
 pub async fn installed_revision(db: &LocalDb, job_id: &str) -> DbResult<i64> {
     Ok(db
         .query_opt(
@@ -232,6 +259,8 @@ pub async fn installed_revision(db: &LocalDb, job_id: &str) -> DbResult<i64> {
         .unwrap_or(0))
 }
 
+/// Project a complete, reconstructed history in the caller's display order.
+/// A correction takes its cut's display slot without changing its stored address.
 pub fn project_events(
     rows: Vec<crate::models::Event>,
     replacements: &[HistoryReplacement],
@@ -291,10 +320,19 @@ pub fn project_events(
     Ok(active)
 }
 
+/// The identity of an operation's derived effects-notice row.
 pub fn effects_notice_id(operation_id: &str) -> String {
     format!("{operation_id}:effects")
 }
 
+/// Whether `id` names a row active history derives from `replacements` (an
+/// effects notice or a retained carrier item) rather than a stored event.
+///
+/// An abandoned snapshot names stored events only: a derived row has no
+/// physical existence to abandon, and a notice must outlive any later edit,
+/// including one whose context boundary reaches before it. A preparer taking
+/// its suffix from active history filters with this; projection rejects a
+/// journal that names one. Identity comes from the journal, never from text.
 pub fn is_derived_row_id(id: &str, replacements: &[HistoryReplacement]) -> bool {
     replacements.iter().any(|change| {
         id == effects_notice_id(&change.operation_id)
@@ -305,6 +343,12 @@ pub fn is_derived_row_id(id: &str, replacements: &[HistoryReplacement]) -> bool 
     })
 }
 
+/// An operation's effects notice as the generated row active history shows
+/// immediately before its correction. It takes the correction's physical
+/// address and reconstruction provenance (`raw.source_event_id`), and is a
+/// `system:message`, so no reader can mistake it for operator input. Windowed
+/// readers build it here from [`LogicalSlot::effects_notices`] too, so every
+/// surface shows the same row.
 pub fn effects_notice_event(
     corrected: &crate::models::Event,
     operation_id: &str,
@@ -331,6 +375,16 @@ pub fn effects_notice_event(
     row
 }
 
+/// SQL predicate: run `run` (a `runs` row alias) was launched at or after the
+/// run of every installed replacement of job `job` (an SQL expression).
+///
+/// For surfaces that quote only a job's newest prose (a summary preview, a
+/// watcher's catch-up line) and cannot afford the full-source projection. Every
+/// event a replacement abandons, the suffix snapshot and any late row of an
+/// abandoned run alike, lies in a run older than that replacement's own
+/// corrected run, which installation pre-allocates (`new_run_id`). Restricting
+/// quotes to runs no older than the newest such run therefore never quotes
+/// abandoned text, at the cost of also passing over the retained prefix.
 pub fn run_after_installed_replacements_sql(run: &str, job: &str) -> String {
     format!(
         "NOT EXISTS (
@@ -343,6 +397,11 @@ pub fn run_after_installed_replacements_sql(run: &str, job: &str) -> String {
     )
 }
 
+/// The individually authored items of a bundled carrier that precede an item
+/// cut, as derived rows `{carrier}:item:{n}`. Each keeps the carrier's physical
+/// address (run, session, sequence) and names its immutable source coordinate;
+/// its body is a complete transcript event, so list and context readers decode
+/// it like any stored message.
 pub fn retained_carrier_items(
     carrier: &crate::models::Event,
     cut_item_ordinal: i64,
@@ -405,21 +464,35 @@ pub fn derived_item_id(carrier_id: &str, ordinal: usize) -> String {
     format!("{carrier_id}:item:{ordinal}")
 }
 
+/// A physical slot that hosts rows stored elsewhere: the slot of a chain's
+/// original cut event. It shows the carrier items before the cut, then the
+/// current corrected message. A later edit of that correction reuses the slot,
+/// so a correction never drifts toward the tail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicalSlot {
     pub slot_event_id: String,
+    /// Carrier items `0..retained_items` precede the correction in this slot.
     pub retained_items: i64,
+    /// `None` once a later suffix abandoned the correction without editing it.
     pub corrected_event_id: Option<String>,
+    /// Effects notices of every operation that installed into this slot, in
+    /// order, as `(operation_id, text)`. Each shows as
+    /// [`effects_notice_event`] after the retained items and before the
+    /// correction; a later edit of the correction keeps the earlier notices.
     pub effects_notices: Vec<(String, String)>,
 }
 
+/// Display slots shared by full and windowed readers, independent of paging.
 #[derive(Debug, Default)]
 pub struct ActiveLayout {
     pub revision: i64,
+    /// Correction sources are not rendered at their physical addresses.
     pub relocated: HashSet<String>,
     pub slots: Vec<LogicalSlot>,
 }
 
+/// Prove the journal against physical event coordinates, then describe the
+/// display slots. A correction is moved, not abandoned, at its source.
 pub fn positioned_layout(
     replacements: &[HistoryReplacement],
     position: impl Fn(&str) -> Option<JournalPosition>,
@@ -506,6 +579,8 @@ pub fn positioned_layout(
     Ok((layout, suffix))
 }
 
+/// A non-queue operator ingress uses this in the transaction accepting its send.
+/// Queue ingress is covered by the migration's insert trigger.
 pub async fn invalidate_for_send_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<()> {
     conn.execute(
         "INSERT INTO job_history_revisions(job_id, send_generation) VALUES (?1, 1)
@@ -522,6 +597,8 @@ pub async fn invalidate_for_send_conn(conn: &TrackedConnection, job_id: &str) ->
     Ok(())
 }
 
+/// Persist this before any native mutation. Abandoning a reservation never clears
+/// it: a normal launch must first build a fresh provider context from active history.
 pub async fn mark_provider_unsafe_conn(
     conn: &TrackedConnection,
     operation_id: &str,
@@ -561,11 +638,15 @@ pub async fn fail_reserved_conn(
     Ok(())
 }
 
+/// Startup spends any unused native start before installed-turn recovery.
+/// The host separately abandons reservations under per-job launch authority,
+/// where it can distinguish a current worker from a departed host.
 pub async fn invalidate_native_starts_on_start(db: &LocalDb, boot_at: i64) -> DbResult<u64> {
     db.write(|conn| {
         Box::pin(async move {
-            // WHY: boot timestamps have second precision and can repeat, so this
-            // keys on an unspent token rather than comparing clocks.
+            // Boot timestamps have second precision and can repeat. Startup
+            // must invalidate unused native starts even when the clock matches
+            // the preparing host; continuation data itself remains immutable.
             conn.execute(
                 "UPDATE message_replacements SET native_start_token = ?1
                  WHERE stage = 'installed' AND native_start_token IS NULL",
@@ -577,6 +658,12 @@ pub async fn invalidate_native_starts_on_start(db: &LocalDb, boot_at: i64) -> Db
     })
     .await
 }
+
+// ---- Reservation and installation journal ------------------------------------
+//
+// Every check below runs inside the caller's write transaction. The process-local
+// launch lock keeps launches out of the critical section; these durable checks are
+// what still hold across a restart or a second process.
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JobHistoryState {
@@ -606,20 +693,29 @@ pub async fn history_state_conn(
     })
 }
 
+/// Why an edit cannot be reserved or installed. Each is a typed outcome the
+/// operator sees with their draft intact, never a silent drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplacementConflict {
+    /// The message has no complete delivery-ledger row.
     MissingSource,
+    /// A later operator message was delivered.
     NotLatest,
     StaleRevision,
     StaleHistory,
+    /// An operator message is accepted but not yet delivered.
     LaterOperatorInput,
+    /// A send arrived after the reservation.
     SendConflict,
     AnotherReservation,
     IdempotencyMismatch,
+    /// The job's head moved while the old turn was being stopped.
     HeadMoved,
     NoLongerReserved,
+    /// The message was authored by another principal.
     NotOwner,
+    /// This backend has no verified replacement admission/recovery path.
     UnsupportedBackend,
 }
 
@@ -670,6 +766,7 @@ pub struct ReplacementOperation {
     pub installed_revision: Option<i64>,
     pub created_at: i64,
     pub new_run_id: Option<String>,
+    /// The conservative context cut, when it starts before the logical cut.
     pub context_cut_event_id: Option<String>,
     pub context_cut_item_ordinal: Option<i64>,
 }
@@ -722,6 +819,9 @@ fn operation_from_row(row: &crate::turso::Row) -> DbResult<ReplacementOperation>
     })
 }
 
+/// Record the conservative context cut while the operation is reserved; the
+/// logical cut (the corrected message's slot) is unchanged. False when the
+/// reservation is no longer current.
 pub async fn record_context_cut_conn(
     conn: &TrackedConnection,
     operation_id: &str,
@@ -773,10 +873,15 @@ pub async fn operation(db: &LocalDb, operation_id: &str) -> DbResult<Option<Repl
     .await
 }
 
+/// The installed operation whose corrected message a launch of `turn_id` must
+/// deliver. This is the durable launch intent: boot recovery of the pending
+/// turn reaches the same delivery as the launch that followed installation.
 pub async fn installed_for_turn_conn(
     conn: &TrackedConnection,
     turn_id: &str,
 ) -> DbResult<Option<ReplacementOperation>> {
+    // Only while the turn is still pending: once a launch started it, the
+    // corrected message was handed to a provider and must not be sent again.
     operation_where_conn(
         conn,
         "new_turn_id = ?1 AND stage = 'installed' AND ?2 IS NULL
@@ -787,12 +892,23 @@ pub async fn installed_for_turn_conn(
     .await
 }
 
+/// The `raw.reason` of the session boundary every seeded replacement launch
+/// writes on its run and turn before the provider is started.
 pub const REPLACEMENT_BOUNDARY_REASON: &str = "message_replacement";
 
+/// `turns.start_reason` of a turn created to deliver an unanswered correction
+/// again (`TurnStartReason::CorrectionRecovery`): its durable ownership.
 pub const CORRECTION_RECOVERY_START_REASON: &str = "correction_recovery";
 
+/// How many interrupted launches a correction chain may span. Past it the
+/// walk fails visibly instead of answering "no correction", so nothing ever
+/// continues ordinarily over a conversation that may hold it unanswered.
 pub const CORRECTION_CHAIN_LIMIT: usize = 64;
 
+/// An installed correction whose delivery a launch owns again because no
+/// launch carrying it is known to have reached the model: the operation, and
+/// the operator messages delivered after it into that same turn chain, which
+/// travel after it in order (their events already exist).
 #[derive(Debug, Clone)]
 pub struct RecoveredCorrection {
     pub operation: ReplacementOperation,
@@ -837,6 +953,12 @@ async fn exists_conn(conn: &TrackedConnection, sql: &str, arg: &str) -> DbResult
     Ok(rows.next().await?.is_some())
 }
 
+/// The one proof that the model behind `run_id` received that run's input:
+/// a top-level, non-API-error `assistant` row the provider reader stored under
+/// the run it was spawned for. Every run a correction chain launches is minted
+/// for that launch on a session no earlier process holds, so its first input is
+/// the launch prompt and any such row follows it. Host-written rows
+/// (synthetic tool results, `result:*`, `system:*`) never count.
 async fn model_answered_conn(conn: &TrackedConnection, run_id: &str) -> DbResult<bool> {
     exists_conn(
         conn,
@@ -848,6 +970,10 @@ async fn model_answered_conn(conn: &TrackedConnection, run_id: &str) -> DbResult
     .await
 }
 
+/// A link a correction chain passes through. A link that ran on a run ended
+/// because the host restarted, and no model answered on that run. A link that
+/// never got a run never reached a provider: one the restart swept, or one a
+/// failed or withdrawn launch refused. An operator Stop ends the chain.
 async fn unanswered_interruption_conn(
     conn: &TrackedConnection,
     turn: &ChainTurn,
@@ -867,6 +993,10 @@ async fn unanswered_interruption_conn(
     }
 }
 
+/// Walk back from `from` through interrupted, unanswered links to the turn an
+/// installed correction was installed with. A link that ran must be that turn
+/// or a correction-recovery turn, so a turn an ordinary launch ran breaks the
+/// chain. `chain` already holds any turn the caller counts as carrying.
 async fn correction_chain_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -910,13 +1040,24 @@ async fn correction_chain_conn(
     )))
 }
 
+/// The chain's correction, if it is still the job's current history and every
+/// operator message delivered after it went into the same chain.
+/// Where an unanswered correction chain stands. Ownership and launchability
+/// are separate: an edit reserved on the job blocks the launch without ending
+/// the chain's ownership, while moved history ends it.
 #[derive(Debug, Clone)]
 pub enum CorrectionBinding {
+    /// The chain owns the job's current correction; deliver it now.
     Current(Box<RecoveredCorrection>),
+    /// Still owned, but an edit is reserved on the job: launch nothing now.
     Blocked,
+    /// History moved past it (a newer correction, a delivery outside the
+    /// chain, another session at the head): it owns nothing any more.
     Stale,
 }
 
+/// The binding of the chain that walks back from `from`; `None` when the walk
+/// reaches no installed correction (the turns were never a correction's).
 async fn correction_binding_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -974,6 +1115,8 @@ async fn correction_binding_conn(
     ))))
 }
 
+/// The binding the boot restart pass finds when it resumes `restart_turn_id`,
+/// the head turn it compare-and-set under the job's launch lock.
 pub async fn correction_for_restart_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -992,6 +1135,11 @@ pub async fn correction_for_restart_conn(
     .await
 }
 
+/// The binding of a still-pending correction-recovery turn, revalidated on
+/// every launch that takes it: created by the restart pass, its launch has not
+/// run yet (it was held, queued, withdrawn, or failed before sending). `None`
+/// for any other turn. A recovery turn whose chain no longer reaches its
+/// correction is `Stale`, never `None`.
 pub async fn correction_for_pending_turn_conn(
     conn: &TrackedConnection,
     turn_id: &str,
@@ -1020,14 +1168,33 @@ pub async fn correction_for_pending_turn_conn(
     ))
 }
 
+/// `sessions.terminal_reason` of a session a replacement rotated off
+/// (`RotationReason::MessageReplacement`).
 const MESSAGE_REPLACEMENT_ROTATION: &str = "rotated_message_replacement";
 
+/// The job's current session, when its provider context was built for the
+/// newest installed correction and no model is known to have received it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnprovenReplacementContext {
     pub session_id: String,
+    /// The installed history revision that context was built for.
     pub revision: i64,
 }
 
+/// Whether the job's current session holds a provider context no model is
+/// known to have received, built for the job's newest installed correction:
+/// the session that correction installed (seeded or native), or one reached
+/// from it by rotations each recorded as a message replacement's. Only a model
+/// answer on a run of that session itself proves its context arrived; a
+/// provider handle does not.
+///
+/// An ordinary launch must then rebuild from active history rather than
+/// resume that conversation. This grants no authority to deliver the
+/// correction again: the launch's own input stays its only trigger. A
+/// recorded rotation of another kind ends the lineage (`None`). A broken
+/// lineage (a session not the job's, a rotation without a reason or onto
+/// another job, an end short of the current session), a cycle, or one past
+/// [`CORRECTION_CHAIN_LIMIT`] rotations is an error, never `None`.
 pub async fn unproven_replacement_context_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1094,6 +1261,9 @@ pub async fn unproven_replacement_context_conn(
                 revision: history.revision,
             }));
         }
+        // The rotation writes the successor link and the predecessor's
+        // terminal reason in one transaction, so a rotation the host died
+        // after is still recognised before its launch wrote anything.
         let mut rows = conn
             .query(
                 "SELECT s.replaced_by_id, s.terminal_reason, n.job_id
@@ -1110,6 +1280,8 @@ pub async fn unproven_replacement_context_conn(
         };
         let (next, reason, next_job) = (row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?);
         drop(rows);
+        // The current session is not where the lineage leads: the job moved
+        // to it without a recorded rotation.
         let Some(next) = next else {
             return Err(DbError::Row(format!(
                 "job {job_id}'s replacement lineage ends at {session} without reaching its current session"
@@ -1130,19 +1302,37 @@ pub async fn unproven_replacement_context_conn(
             }
         }
     }
+    // Past the bound nothing proves the current context safe to resume, so the
+    // launch fails visibly rather than resuming it.
     Err(DbError::Row(format!(
         "job {job_id}'s replacement lineage exceeds {CORRECTION_CHAIN_LIMIT} session rotations"
     )))
 }
 
+/// What a pending turn owns of a message replacement, read at the moment a
+/// launch would hand it to a provider (or withdraw it). Ownership and
+/// launchability are separate: a reservation blocks the launch but leaves the
+/// turn the correction's; moved history, another head or a settled turn ends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorrectionOwnership {
+    /// Neither an installed operation's successor nor a correction-recovery
+    /// turn: only the ordinary launch rules apply.
     NotCorrection,
+    /// The job's head, owning its current correction: deliver it now.
     Current,
+    /// Still the owner, but an edit is reserved on the job, whose own stop
+    /// settles this head: launch nothing now and keep the turn.
     Blocked,
+    /// A correction's turn that owns nothing any more. Its prepared input must
+    /// never reach a provider, by this launch or by an ordinary fallback.
     Stale,
 }
 
+/// [`CorrectionOwnership`] of `turn_id`. The installed arm requires the
+/// operation's revision to still be the job's; the recovery arm is
+/// [`correction_for_pending_turn_conn`]. Both require the turn pending, the
+/// job's head, and on the job's current session (the turn's own session, so a
+/// recovery turn on a rotated session is judged by where it lives).
 pub async fn correction_ownership_conn(
     conn: &TrackedConnection,
     turn_id: &str,
@@ -1196,6 +1386,9 @@ pub async fn correction_ownership_conn(
     )
 }
 
+/// The job's newest operation while its draft is still the operator's to
+/// recover: reserved, or failed and not dismissed. A newer installed operation,
+/// or a dismissed newest failure, answers none.
 pub async fn pending_for_job_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1212,6 +1405,7 @@ pub async fn pending_for_job_conn(
     .await
 }
 
+/// Abandon a failed operation's draft. Idempotent; a no-op for any other stage.
 pub async fn dismiss_draft_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1228,6 +1422,10 @@ pub async fn dismiss_draft_conn(
     Ok(changed == 1)
 }
 
+/// The installed operation whose successor run is `run_id`.
+/// Claim the one actual provider start an installed native continuation
+/// allows, as `token`. Strictly once: a start that failed after claiming, a
+/// retry, or a start in another boot finds it taken.
 pub async fn claim_native_start_conn(
     conn: &TrackedConnection,
     operation_id: &str,
@@ -1243,6 +1441,10 @@ pub async fn claim_native_start_conn(
         == 1)
 }
 
+/// Spend the native start of the installed replacement whose prepared run
+/// `run_id` admission withdrew for good, so whichever start delivers the
+/// corrected message begins fresh from the recorded safe prefix. A run only
+/// waiting (requeued, deferred) is not withdrawn and keeps it.
 pub async fn spend_native_start_for_withdrawn_run_conn(
     conn: &TrackedConnection,
     run_id: &str,
@@ -1270,6 +1472,15 @@ pub async fn installed_for_run_conn(
     .await
 }
 
+/// Undelivered operator input: an operator queue row, or a person's thread
+/// message that a live push is still carrying to the job. A thread message
+/// waits only while that push does: once a turn carries it, its ledger row
+/// takes the latest position, and a dismissed or retired push never reached
+/// the model, so, like a deleted queue row, it holds nothing open. A thread
+/// send is therefore concurrent with an edit from when its delivery is queued:
+/// one accepted but not yet queued when the edit installs is delivered after
+/// the corrected turn, in order, never hidden. Installation rechecks this in
+/// its own transaction, so a push written before then refuses the edit.
 pub async fn later_operator_input_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -1317,6 +1528,10 @@ pub async fn later_operator_input_conn(conn: &TrackedConnection, job_id: &str) -
     Ok(false)
 }
 
+/// The one edit-window predicate, shared by the UI read, reservation, and
+/// installation so none of them can disagree about which message is the edit
+/// candidate. It decides position only; whether the candidate is the actor's
+/// to edit (ownership, a complete source) is decided by `messages::replacement`.
 async fn validate_target_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1348,6 +1563,10 @@ pub struct EditableTarget {
     pub history: JobHistoryState,
 }
 
+/// The latest delivered operator message when its edit window is open now: the
+/// candidate, before `messages::replacement` checks it is the actor's. A
+/// reservation in flight hides the action, so the UI cannot start a competing
+/// edit.
 pub async fn editable_target_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -1389,6 +1608,7 @@ pub struct ReserveRequest {
     pub operation_id: String,
     pub job_id: String,
     pub idempotency_key: String,
+    /// Canonical encoding of the operator's request; the same key must carry it.
     pub request_payload: String,
     pub expected_history_revision: i64,
     pub target_delivery_id: String,
@@ -1403,6 +1623,7 @@ pub struct ReserveRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReserveOutcome {
     Reserved(ReplacementOperation),
+    /// The same key and request: whatever stage that operation reached.
     Existing(ReplacementOperation),
     Conflict(ReplacementConflict),
 }
@@ -1482,6 +1703,8 @@ pub async fn reserve_conn(
     Ok(ReserveOutcome::Reserved(reserved))
 }
 
+/// Record what preparation decided while the operation is still reserved. Returns
+/// false when a send or restart already failed the reservation.
 pub async fn record_preparation_conn(
     conn: &TrackedConnection,
     operation_id: &str,
@@ -1511,6 +1734,10 @@ pub struct InstallRecord {
     pub replacement_event_id: String,
 }
 
+/// Revalidate and mark the operation installed, advancing the job's history
+/// revision and clearing its unsafe-continuation bit (the installed successor is
+/// the safe context). A conflict writes nothing, so the caller can return it
+/// without having touched the session, turn, or event it would have installed.
 pub async fn install_conn(
     conn: &TrackedConnection,
     record: &InstallRecord,
@@ -1555,6 +1782,9 @@ pub async fn install_conn(
         .ok_or_else(|| DbError::Row("installed replacement vanished".into()))
 }
 
+/// Every installation check, with no writes. The installer runs this first in
+/// its transaction so a conflict returns before the successor session, turn,
+/// run, or event exist.
 pub async fn validate_install_conn(
     conn: &TrackedConnection,
     operation_id: &str,
@@ -1596,6 +1826,10 @@ pub async fn validate_install_conn(
     Ok(Ok((operation, state)))
 }
 
+/// The runs an installed replacement pre-allocated and its launch has not yet
+/// started a turn on. They are launch claims exactly as queued admission rows
+/// are: the stale-run reaper and the boot sweep must not settle them, because
+/// the funnel adopts each one for the pending turn it was installed with.
 pub async fn installed_launch_run_ids_conn(conn: &TrackedConnection) -> DbResult<Vec<String>> {
     let mut rows = conn
         .query(
@@ -1613,6 +1847,8 @@ pub async fn installed_launch_run_ids_conn(conn: &TrackedConnection) -> DbResult
     Ok(runs)
 }
 
+/// A normal launch that found the bit set rebuilt its context from active
+/// history; afterwards ordinary resume is safe again.
 pub async fn clear_provider_unsafe_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<()> {
     conn.execute(
         "UPDATE job_history_revisions SET provider_continuation_unsafe = 0 WHERE job_id = ?1",
@@ -1639,6 +1875,9 @@ mod tests {
         }
     }
 
+    /// One stored event. Each exchange (the ids sharing a first letter) ran in
+    /// its own run, as a correction does: one shared run would make every later
+    /// row a late row of the abandoned run.
     fn event(id: &str, kind: &str, content: &str) -> crate::models::Event {
         serde_json::from_value(serde_json::json!({
             "id": id, "runId": format!("run-{}", &id[..1]),
@@ -1752,6 +1991,7 @@ mod tests {
             ["A-keep", "E-correction", "B-prefix", "C-untouched"]
         );
 
+        // Relocation cannot rescue a correction stored in an abandoned tail.
         rows[8].run_id = "run-D".into();
         rows[8].sequence = 4;
         let error = project_events(rows, &[change], HistoryMode::Active, &runs).unwrap_err();
@@ -1760,6 +2000,9 @@ mod tests {
             .contains("shares a run with an abandoned suffix"));
     }
 
+    /// Each operation's notice precedes its correction in the original slot, and
+    /// editing the correction again keeps the earlier notice ahead of the new
+    /// one: what the first abandoned exchange did is still known.
     #[test]
     fn effects_notices_precede_their_correction_and_survive_a_repeat_edit() {
         let rows = vec![
@@ -1786,6 +2029,9 @@ mod tests {
         assert!(active[1].data.contains("NOTICE_ONE"));
         assert!(active[2].data.contains("NOTICE_TWO"));
 
+        // A third edit whose context boundary reaches before both notices: the
+        // preparer's snapshot of that span drops the derived rows, and the
+        // projection keeps both warnings ahead of the new correction.
         let rows = vec![
             event("A", "user", "a"),
             event("A-answer", "assistant", "spans the third delivery"),
@@ -1816,6 +2062,7 @@ mod tests {
                 "E"
             ]
         );
+        // The preparer's snapshot from the context boundary through the head.
         let span = suffix_ids(
             &active_before[..active_before.len() - 1],
             &runs,
@@ -1839,6 +2086,7 @@ mod tests {
             .map(|event| event.id)
             .collect();
         assert_eq!(ids, vec!["A", "op-1:effects", "op-2:effects", "E"]);
+        // A journal naming a derived row is refused rather than dropping it.
         let mut corrupt = chained.clone();
         corrupt[2].abandoned_event_ids.push("op-1:effects".into());
         assert!(project_events(rows, &corrupt, HistoryMode::Active, &runs).is_err());
@@ -1854,6 +2102,9 @@ mod tests {
         );
     }
 
+    /// An assistant event spanning the replaced delivery is abandoned from the
+    /// context boundary, while retained rows between it and the cut stay and the
+    /// correction takes the cut's own slot.
     #[test]
     fn a_spanning_assistant_is_abandoned_while_the_correction_keeps_the_cut_slot() {
         let mut rows = exchange_rows(&[
@@ -2080,6 +2331,9 @@ mod tests {
         ));
         let crossed =
             project_events(rows.clone(), &[change, next], HistoryMode::Active, &runs).unwrap();
+        // A whole-row suffix abandons stored events, not an earlier edit's
+        // independent carrier items or effects notice. Those remain in their
+        // original display slot even when its correction is abandoned.
         assert_eq!(ids(&crossed), ["latest", "bundle:item:0", "op-1:effects"]);
         let notice: serde_json::Value = serde_json::from_str(&crossed[2].data).unwrap();
         assert_eq!(notice["raw"]["source_event_id"], "corrected");
@@ -2180,6 +2434,8 @@ mod journal_tests {
                     (first.cut_event_id.as_str(), first.cut_item_ordinal),
                     ("e", 0)
                 );
+                // The same key and request answer the same operation; another
+                // payload under it, or a second key, conflicts.
                 assert_eq!(
                     reserve_conn(conn, &request("k1", "a")).await?,
                     ReserveOutcome::Existing(first.clone())
@@ -2197,6 +2453,8 @@ mod journal_tests {
                     "a reservation hides Edit"
                 );
 
+                // A send accepted into the ordinary queue fails the reservation
+                // in its own transaction and stays queued for normal delivery.
                 conn.execute(
                     "INSERT INTO queued_messages (id,job_id,content,delivery,created_at)
                      VALUES ('later','j','later','queue',6)",
@@ -2216,6 +2474,7 @@ mod journal_tests {
                 );
                 assert!(editable_target_conn(conn, "j").await?.is_none());
 
+                // The failed draft stays recoverable until dismissed, once.
                 assert_eq!(
                     pending_for_job_conn(conn, "j").await?.map(|op| op.id),
                     Some(first.id.clone())
@@ -2230,6 +2489,10 @@ mod journal_tests {
         .unwrap();
     }
 
+    /// The documented boundary for a thread send: it is concurrent with an
+    /// edit once its delivery is queued. One accepted but not yet queued does
+    /// not stop a reservation; once its push exists, installation refuses, in
+    /// the installing transaction, and writes nothing.
     #[tokio::test]
     async fn a_thread_send_queued_before_installation_refuses_it() {
         use crate::push_keys::{direct_push_key, DirectTrigger};
@@ -2237,6 +2500,8 @@ mod journal_tests {
         db.write(|conn| {
             Box::pin(async move {
                 seed(conn).await?;
+                // A person's thread message, accepted and marked, whose push
+                // has not been written yet.
                 conn.execute(
                     "INSERT INTO messages (id, channel_type, channel_id, sender_name, content, created_at,
                          operator_job_id, operator_source_payload, operator_author_provenance)
@@ -2301,9 +2566,12 @@ mod journal_tests {
                     new_run_id: "r2".into(),
                     replacement_event_id: "e2".into(),
                 };
+                // Preparation must be recorded before installation.
                 assert!(install_conn(conn, &record).await.is_err());
                 assert!(record_preparation_conn(conn, &operation.id, &["e".into()], None, "{}").await?);
 
+                // A history revision that moved underneath is a conflict, and
+                // nothing is written for it.
                 conn.execute("UPDATE job_history_revisions SET revision = 7 WHERE job_id = 'j'", ()).await?;
                 assert_eq!(
                     install_conn(conn, &record).await?.unwrap_err(),
@@ -2318,6 +2586,7 @@ mod journal_tests {
                 assert_eq!(installed.new_run_id.as_deref(), Some("r2"));
                 let state = history_state_conn(conn, "j").await?;
                 assert_eq!((state.revision, state.provider_continuation_unsafe), (1, false));
+                // Installed is terminal: it is never re-installed or failed.
                 assert!(install_conn(conn, &record).await?.is_err());
                 assert!(conn
                     .execute("UPDATE message_replacements SET stage = 'failed', failure_code = 'x' WHERE id = ?1", params![operation.id.as_str()])
@@ -2338,6 +2607,7 @@ mod journal_tests {
                 }
                 assert_eq!(operation_conn(conn, &operation.id).await?.unwrap(), installed);
 
+                // The pre-allocated run is a launch claim while its turn waits.
                 conn.execute(
                     "INSERT INTO turns (id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
                      VALUES ('t2','s2','j',1,'pending','follow_up',6,6)",
@@ -2348,6 +2618,9 @@ mod journal_tests {
                 conn.execute("UPDATE turns SET state = 'running' WHERE id = 't2'", ()).await?;
                 assert!(installed_launch_run_ids_conn(conn).await?.is_empty());
 
+                // The installed session is unproven until a model answers on
+                // it, and so is a replacement rotation's successor from the
+                // rotation's own commit, before any launch row exists.
                 exec_all(conn, &[
                     "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
                        VALUES ('s2','j','claude','open',2,6,6)",
@@ -2380,6 +2653,8 @@ mod journal_tests {
                 assert_eq!(unproven_replacement_context_conn(conn, "j").await?, None, "answered");
                 conn.execute("DELETE FROM events WHERE id = 'a3'", ()).await?;
 
+                // Another kind of rotation ends the lineage; one with no
+                // recorded reason, a cycle, or a lineage past its bound fails.
                 conn.execute("UPDATE sessions SET terminal_reason = 'rotated_compaction' WHERE id = 's2'", ()).await?;
                 assert_eq!(unproven_replacement_context_conn(conn, "j").await?, None);
                 conn.execute("UPDATE sessions SET terminal_reason = NULL WHERE id = 's2'", ()).await?;

@@ -145,9 +145,6 @@ pub(crate) const PAYLOAD_READ: &str =
     "SELECT payload_json FROM check_transport_payloads WHERE project_id = ?1 AND digest = ?2";
 pub(crate) const PAYLOAD_DELETE: &str =
     "DELETE FROM check_transport_payloads WHERE project_id = ?1 AND digest = ?2";
-// WHY: under BEGIN CONCURRENT two transactions conflict only on a row both write; attachment and
-// collection both write the pin row, so a racing release cannot delete a payload an attachment has
-// just named.
 pub(crate) const PIN_TOUCH: &str =
     "UPDATE check_transport_pins SET attached_at_ms = ?3 WHERE project_id = ?1 AND digest = ?2";
 pub(crate) const PIN_INSERT: &str =

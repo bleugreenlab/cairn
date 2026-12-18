@@ -1,3 +1,6 @@
+//! The gate: every step a Record or Thread kind can issue explains as one fetch
+//! through its declared unique key on the migrated private schema.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_uri::ResourceKind;
@@ -7,11 +10,13 @@ use super::*;
 use crate::storage::plan_audit::{explain, point_lookup, SchemaView};
 use crate::storage::{LocalDb, RowExt};
 
+/// One step's verdict, as the table prints it.
 struct Verdict {
     via: String,
     problems: Vec<String>,
 }
 
+/// The table's `INTEGER PRIMARY KEY` column, if it has one.
 async fn rowid_alias(conn: &crate::storage::TrackedConnection, table: &str) -> Option<String> {
     let mut rows = conn
         .query(format!("PRAGMA table_info({table})"), ())
@@ -58,6 +63,8 @@ async fn audit_step(db: &LocalDb, step: &'static KeyStep) -> Verdict {
                     if verdict.seeks != 1 {
                         problems.push(format!("expected one seek, got {}", verdict.seeks));
                     }
+                    // Rebind through the very same generator production uses.
+                    // Two branches exercise independent bindings and cursors.
                     let width = step
                         .sql
                         .split('?')
@@ -173,6 +180,7 @@ fn every_record_kind_declares_its_steps_and_every_computed_kind_its_reason() {
                 let steps = lookup.statements();
                 assert!(!steps.is_empty(), "{kind:?} declares no step");
                 for step in steps {
+                    // One name, one statement: the gate caches verdicts by name.
                     let seen = names.entry(step.name).or_insert(step.sql);
                     assert_eq!(*seen, step.sql, "two steps are named {}", step.name);
                     assert!(
@@ -188,6 +196,9 @@ fn every_record_kind_declares_its_steps_and_every_computed_kind_its_reason() {
     }
 }
 
+/// Every migration that builds a unique address key repairs duplicates first,
+/// so a store holding one nobody has seen still boots; and `runs.run_seq` is
+/// backfilled in creation order and then allocated per job by its trigger.
 #[tokio::test]
 async fn address_key_migrations_repair_duplicates_and_number_runs() {
     use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
@@ -280,6 +291,7 @@ async fn address_key_migrations_repair_duplicates_and_number_runs() {
         pairs("SELECT id, status = 'active' FROM ingress_endpoints ORDER BY id").await,
         vec![("n1".into(), Some(1)), ("n2".into(), Some(0))]
     );
+    // Runs number in creation order, and the next run takes the next number.
     db.execute(
         "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at) VALUES('r3','p','j1','exited',30,30)",
         (),
@@ -296,6 +308,8 @@ async fn address_key_migrations_repair_duplicates_and_number_runs() {
     );
 }
 
+/// A chain head passes only when its walk is bounded to one entry: the same
+/// reverse prefix seek under `LIMIT 2` reads two and fails.
 #[tokio::test]
 async fn a_chain_head_reads_exactly_one_entry() {
     let temp = tempdir().unwrap();

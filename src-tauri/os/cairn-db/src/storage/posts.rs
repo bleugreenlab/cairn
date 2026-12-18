@@ -14,21 +14,51 @@ fn decode_identity(
     Ok((principal, appearance))
 }
 
+/// The persisted columns of a post, in the order [`map_post`] decodes them.
 pub(super) const POST_COLUMNS: &str =
     "id, project_id, title, content, author_principal_json, appearance_snapshot_json, created_at";
 
+/// [`POST_COLUMNS`] qualified by the `p` alias, for queries that join.
 const POST_COLUMNS_P: &str = "p.id, p.project_id, p.title, p.content, p.author_principal_json, p.appearance_snapshot_json, p.created_at";
 
-// WHY: routes::predicate::scope_exclusion must admit the same rows for a project-less
-// or own-project home, and no test compares the two.
+/// The window a reader standing in one project has on the corpus: everything
+/// addressed to the whole workspace, plus that project's own scoped posts.
+///
+/// Written once and shared by every SQL surface that applies it — the corpus
+/// read, the project timeline, and both of the feed's queries — so they cannot
+/// drift apart. A function rather than a constant only because those queries
+/// bind their project id at different positions; `param` is that position.
+///
+/// The fact log's index lane enforces the same rule one layer up, against a
+/// job's home project rather than against a row (`routes::predicate::
+/// scope_exclusion`, which every post recipient passes). That is an equivalence
+/// this cannot mechanically hold, so it is stated rather than assumed: a change
+/// here is a change there.
 pub(super) fn visible_to_project(param: u8) -> String {
     format!("(project_id IS NULL OR project_id = ?{param})")
 }
 
+/// Which posts a listing renders.
+///
+/// Two different questions, named rather than inferred from an `Option`: the
+/// corpus as seen from somewhere, and one project's own scope. Scope is a
+/// relevance tag, not an access control — it decides what an *unaddressed* read
+/// of the whole corpus is worth showing, exactly as it decides which feeds,
+/// timelines, and wakes a post reaches. A post addressed deliberately, by id or
+/// through a named project's collection, stays readable from anywhere.
 #[derive(Clone, Copy, Debug)]
 pub enum PostScope<'a> {
+    /// Every post in the workspace, unfiltered. The operator's own view: an
+    /// operator stands in no project, so there is no other project's post to
+    /// leave out.
     Corpus,
+    /// The corpus as seen from inside one project, named by its row ID: the
+    /// workspace-wide posts plus that project's own. What `cairn://posts`
+    /// renders for an agent, and the same window
+    /// [`LocalDb::list_project_post_timeline`] renders for the desktop.
     VisibleTo(&'a str),
+    /// One project's own scoped posts, named by its KEY, and nothing else — the
+    /// strict projection `cairn://p/<key>/posts` renders.
     Project(&'a str),
 }
 
@@ -93,6 +123,10 @@ impl LocalDb {
         .await
     }
 
+    /// The newest posts one [`PostScope`] admits: `offset` posts are skipped
+    /// and at most `limit` returned, so a reader pages the scope newest first.
+    /// `limit: None` lists every post the scope admits past `offset`.
+    /// Searching posts is the search resources' (`kind=post`).
     pub async fn list_posts(
         &self,
         scope: PostScope<'_>,
@@ -162,6 +196,21 @@ impl LocalDb {
         self.query_all("SELECT id, post_id, content, author_principal_json, appearance_snapshot_json, created_at FROM post_comments WHERE post_id = ?1 ORDER BY id", (post_id,), map_comment).await
     }
 
+    /// The newest posts a reader standing in one project can see, and exactly
+    /// those posts' comments.
+    ///
+    /// Visibility is the corpus rule the rest of the system already enforces —
+    /// a workspace-wide post reaches every surface, a project-scoped post
+    /// reaches only its own project — the same [`visible_to_project`] predicate
+    /// [`PostScope::VisibleTo`] reads the corpus through and the feed pages
+    /// through, and the same rule attention routing applies when it decides
+    /// which subscribers a post may wake. That is a different question from
+    /// [`PostScope::Project`], which is the strict projection of one project's
+    /// own scope and is what `cairn://p/<key>/posts` renders.
+    ///
+    /// Posts and comments come back from one snapshot, and the comments are
+    /// windowed to the returned posts by construction, so a caller cannot pair
+    /// a page of posts with a mismatched page of comments.
     pub async fn list_project_post_timeline(
         &self,
         project_id: &str,

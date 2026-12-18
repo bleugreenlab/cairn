@@ -1,3 +1,21 @@
+//! A migrated test database materialized from a per-run template.
+//!
+//! Replaying the whole migration chain into a fresh file is the dominant cost of
+//! a database-backed test: on a 32-core Linux executor, open took ~0.16 s and the
+//! 267-migration replay ~5.2 s of a ~5.4 s fixture, while copying an already
+//! migrated, checkpointed image and opening it took ~0.02 s (CAIRN-5142). nextest
+//! runs every test in its own process, so the image has to live on disk to be
+//! shared at all: the first fixture a run needs replays the chain once into
+//! `temp_dir()`, and every later fixture — in any process — copies that image.
+//! Processes that need it before it exists wait on a per-chain lock file while
+//! one of them builds it.
+//!
+//! The image lives under the process temp dir, which the Rust test runner's seal
+//! points at per-run scratch it deletes afterwards, so nothing crosses runs
+//! there. Under bare `cargo test` it persists in the user's temp dir, which is
+//! harmless because the directory is keyed by a fingerprint of the exact chain
+//! that built it: a chain that differs by one byte builds its own image.
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,9 +29,29 @@ use super::{DbError, DbResult};
 
 const TEMPLATE_FILE: &str = "template.db";
 
+/// The published template for this process's migration chain, built or found
+/// once per process.
 static TEMPLATE: OnceCell<PathBuf> = OnceCell::const_new();
 
 impl LocalDb {
+    /// Open the database at `path` with the full private migration chain applied:
+    /// the same end state as `LocalDb::open(path)` followed by
+    /// `MigrationRunner::new(TURSO_MIGRATIONS.to_vec()).run(&db)`.
+    ///
+    /// When nothing exists at `path` yet, the migrated state is copied from the
+    /// run's template rather than replayed. When a database is already there,
+    /// this opens it and runs the chain over it exactly as that pair of calls
+    /// would, since a copy would clobber what the caller put there.
+    ///
+    /// Its connections run `PRAGMA synchronous = OFF`: a test database is
+    /// deleted moments after use, so the `fsync` on every commit and checkpoint
+    /// buys nothing and, across parallel test processes on a disk-backed temp
+    /// dir, saturates the volume.
+    ///
+    /// Either way the handle carries a [`FileContentStore`] at `<path>.archive`,
+    /// as every production private database does, so archival under test takes
+    /// the one offloaded path. Tests that install their own archive use
+    /// [`Self::open_migrated_without_archive_for_test`] instead.
     pub async fn open_migrated_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
         let path = path.as_ref();
         let db = Self::open_migrated_without_archive_for_test(path).await?;
@@ -21,6 +59,11 @@ impl LocalDb {
         Ok(db)
     }
 
+    /// Open a migrated, unsynced test database without installing a content store.
+    ///
+    /// Absent databases copy the same template as [`Self::open_migrated_for_test`].
+    /// Existing databases are migrated in place, preserving their data, including
+    /// persisted archive-use state, for tests that install their own archive.
     pub async fn open_migrated_without_archive_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
         let path = path.as_ref();
         if db_set_paths(path).iter().any(|member| member.exists()) {
@@ -46,21 +89,29 @@ impl LocalDb {
     }
 }
 
+/// Install a file store beside a test database, at `<path>.archive`.
 fn install_test_archive(db: &LocalDb, path: &Path) {
     let store = FileContentStore::open(path.with_extension("archive"));
     let _ = db.set_private_content_store(std::sync::Arc::new(store));
 }
 
+/// Find this chain's template under the temp dir, or build and publish it.
 async fn published_template() -> DbResult<PathBuf> {
     let root = std::env::temp_dir().join("cairn-test-db-templates");
     publish_template(
         &root,
         &chain_fingerprint(TURSO_MIGRATIONS),
         |path| async move {
+            // Unsynced is safe here too: copies read the image back through the
+            // page cache on this host, and publication's rename is what makes it
+            // visible, not durability.
             let db = LocalDb::open_unsynced_for_test(path).await?;
             MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
                 .run(&db)
                 .await?;
+            // Fold the logical log into the main file so every copy opens without
+            // replaying it. A pass that loses still leaves a valid three-file set,
+            // which the copy carries whole.
             db.checkpoint(
                 3,
                 Duration::from_millis(10),
@@ -73,6 +124,17 @@ async fn published_template() -> DbResult<PathBuf> {
     .await
 }
 
+/// The template at `root/<fingerprint>/template.db`, built by `build` (which
+/// writes the database at the path it is given) when none is published yet.
+///
+/// Builders take an exclusive lock on `root/<fingerprint>.lock` first, so of
+/// the test processes that start together on a fresh temp dir one replays the
+/// chain while the rest wait and then copy its image, rather than each
+/// replaying it and discarding all but one. The lock file sits beside the
+/// published directory, never in it, and the OS releases the lock when its
+/// holder exits, so a builder that dies leaves the next one free to start.
+/// Publication is an atomic directory rename, so a reader that skips the lock
+/// sees either no template or a complete one.
 async fn publish_template<F, Fut>(root: &Path, fingerprint: &str, build: F) -> DbResult<PathBuf>
 where
     F: FnOnce(PathBuf) -> Fut,
@@ -89,6 +151,7 @@ where
     };
     std::fs::create_dir_all(root).map_err(|e| io("root", e))?;
     let lock_path = root.join(format!("{fingerprint}.lock"));
+    // Held until this function returns; dropping the file releases the lock.
     let _builder = tokio::task::spawn_blocking(move || {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -232,6 +295,7 @@ mod tests {
                 tokio::spawn(async move {
                     publish_template(&root, "chain", |path| async move {
                         builds.fetch_add(1, Ordering::SeqCst);
+                        // Long enough that every caller arrives mid-build.
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         std::fs::write(path, b"image")
                             .map_err(|error| DbError::internal(format!("write template: {error}")))

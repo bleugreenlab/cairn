@@ -109,6 +109,9 @@ pub async fn issue_uri_for_id_db(db: &LocalDb, issue_id: &str) -> DbResult<Strin
     .await
 }
 
+/// Resolve a `(project key, issue number)` pair to its issue id, if it exists.
+/// The project key is canonicalized, mirroring issue-URI lookups, and each
+/// step is the address's own key fetch (`storage::address_lookup`).
 pub async fn issue_id_for_project_number(
     db: &LocalDb,
     project_key: &str,
@@ -133,6 +136,30 @@ pub async fn issue_key_for_messages(db: &LocalDb, issue_id: &str) -> DbResult<St
     Ok(uri.trim_start_matches("cairn://p/").to_string())
 }
 
+/// The durable integration branch a child issue should inherit from its parent.
+///
+/// `issues.parent_issue_id` carries two independent meanings, and only one of
+/// them is this function's business. It routes attention (a child wakes its
+/// parent) AND it derives branches (a child branches from, and merges into, its
+/// parent's integration branch). A thread parent takes the routing meaning and
+/// refuses the derivation one: a thread owns no branch and never terminates via a
+/// pull request, so a child of a thread derives exactly as if it had no parent —
+/// `None` here is what makes the caller stamp the project default, which is in
+/// turn the base ref the child's own pull request targets.
+///
+/// Keyed on the IMMEDIATE parent's kind, and it stops there: derivation never
+/// walks up, so a thread that itself has a parent does not pass a grandparent's
+/// branch through to its children. Symmetrically the refusal does not spread
+/// downward — an ordinary issue living under a thread still confers its own
+/// integration branch to its own children.
+///
+/// A child linked through parent_thread_id branches from the project base.
+///
+/// For an ordinary parent: the exact spawning job wins when it belongs to the
+/// declared parent issue, regardless of terminal state. Otherwise the newest live
+/// branch-bearing job on the parent issue is used. A missing branch falls back to
+/// the project default at the caller; filesystem residence is never part of
+/// branch authority.
 pub async fn resolve_parent_branch(
     conn: &crate::storage::TrackedConnection,
     child_issue_id: &str,
@@ -159,6 +186,8 @@ pub async fn resolve_parent_branch(
     };
     let parent_job_id = parent_row.opt_text(1)?;
 
+    // 1. Prefer the exact spawning coordinator job. Its durable branch remains
+    // authoritative regardless of the job's current status.
     if let Some(parent_job_id) = parent_job_id.as_deref() {
         let mut job_rows = conn
             .query(
@@ -178,6 +207,7 @@ pub async fn resolve_parent_branch(
         }
     }
 
+    // 2. Fall back to the newest live branch-bearing job on the parent issue.
     let mut branch_rows = conn
         .query(
             "
@@ -199,6 +229,10 @@ pub async fn resolve_parent_branch(
     Ok(Some(row.text(0)?))
 }
 
+/// Reject setting `child_issue_id`'s parent to `proposed_parent_id` when that
+/// would form a parent-chain cycle. Each issue has at most one parent, so this
+/// is a bounded linear walk up from the proposed parent; a self-parent is caught
+/// on the first iteration.
 pub async fn validate_no_parent_cycle(
     conn: &crate::storage::TrackedConnection,
     child_issue_id: &str,
@@ -211,6 +245,7 @@ pub async fn validate_no_parent_cycle(
             return Err("re-parenting would create a parent cycle".to_string());
         }
         if !visited.insert(id.clone()) {
+            // Pre-existing data cycle that does not involve the child; stop.
             break;
         }
         let mut rows = conn
@@ -291,6 +326,7 @@ mod tests {
                 seed_project(conn, "p-cairn", "cairn").await;
                 seed_issue(conn, "p-cairn", "i-a", 1, "A", "backlog").await;
                 seed_issue(conn, "p-cairn", "i-b", 2, "B", "backlog").await;
+                // No parent links yet: adopting B under A is acyclic.
                 validate_no_parent_cycle(conn, "i-b", "i-a").await.unwrap();
                 Ok(())
             })
@@ -307,6 +343,7 @@ mod tests {
                 seed_project(conn, "p-cairn", "cairn").await;
                 seed_issue(conn, "p-cairn", "i-a", 1, "A", "backlog").await;
                 seed_issue(conn, "p-cairn", "i-b", 2, "B", "backlog").await;
+                // A's parent is B; adopting B under A would close the loop.
                 conn.execute(
                     "UPDATE issues SET parent_issue_id = 'i-b' WHERE id = 'i-a'",
                     (),
@@ -317,6 +354,7 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert!(err.contains("cycle"), "got: {err}");
+                // A self-parent is caught on the first iteration.
                 let err = validate_no_parent_cycle(conn, "i-a", "i-a")
                     .await
                     .unwrap_err();

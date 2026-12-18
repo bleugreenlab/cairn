@@ -1,3 +1,22 @@
+//! A grant's binding budget expiring while its durable COMMIT is in flight.
+//!
+//! The COMMIT's indeterminacy is injected, not reproduced inside the
+//! database engine: the bind is held as a pending operation just before its
+//! real write, then told whether that write happens, and after a landed write
+//! held again before its awaiter observes the outcome.
+//!
+//! The invariant these protect: a committing row is `running` only while some
+//! machine holds its claim, or adoption will settle it. A dropped COMMIT can
+//! still commit, so dispatch withdraws the claim at expiry, drains the same
+//! bind, and puts back whatever it wrote. A restart between the landed COMMIT
+//! and that restore leaves a `running` row whose claiming machine reports it
+//! neither holds nor finished it, and boot settles it lost.
+//!
+//! A real jj store is the expensive part, so the three cases run at the tail
+//! of the queued-grant acceptance test on its store and runner
+//! ([`verify_grant_timeouts`]) rather than on a fixture of their own; each is
+//! its own function named for what it proves.
+
 use super::*;
 use cairn_core::internal::runs::batches::control::BindCommitProbe;
 use cairn_core::internal::runs::publication::testing::*;
@@ -6,6 +25,8 @@ use cairn_common::executor_protocol::{ExecutorMessage, ProcessBatch, ProcessSand
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+/// The machine every attempt is pinned to: remote, so a restart's verdict
+/// comes from its own report rather than from the colocated executor's rule.
 const MACHINE: &str = "grant-timeout-machine";
 const FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -15,21 +36,29 @@ struct Bench {
     machine: UnboundedReceiver<ExecutorMessage>,
 }
 
+/// One queued committing batch, claimed, its bind held at the COMMIT.
 struct AtCommit {
     control: Arc<BatchControl>,
     routed: CellRequest,
+    /// The base the parked row named before grant.
     provisional: String,
+    /// The head the bind resolves: a sibling advanced the branch while the
+    /// batch queued.
     bound_head: String,
     entry_id: String,
     probe: BindCommitProbe,
     expire: tokio::sync::oneshot::Sender<()>,
     submitting: tokio::task::JoinHandle<Driven>,
+    /// The grant-binding retry's pause, when the real placement loop drives
+    /// the batch: fires once it is between attempts, then resumes it.
     retry: Option<(
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     )>,
 }
 
+/// What drove the batch to its claim: the production attempt loop, or the
+/// dispatcher alone.
 enum Driven {
     Placement(Box<BatchAttempts>),
     Dispatch(Box<cairn_core::internal::fleet::ExecutedRequest>),
@@ -64,8 +93,9 @@ fn generation(orch: &Orchestrator) -> u64 {
         .expect("the machine is attached")
 }
 
-// WHY: cairn-core tests cannot serve the resource surface a write needs, so a sibling
-// commit stands in for it.
+/// A sibling's commit published to `feature` through the runner's ordinary
+/// publication path. The `write` handler itself reaches the resource surface,
+/// which cairn-core tests cannot serve, so a sibling commit stands in for it.
 async fn sibling_write(orch: &Orchestrator, fx: &mut Straddle, file: &str) -> String {
     let before = fx.bookmark();
     fx.delta.delta_commit = before.clone();
@@ -102,6 +132,8 @@ async fn settlement_json(orch: &Orchestrator, request_id: &str) -> Option<String
         .unwrap()
 }
 
+/// The next frame the machine receives. A `Granted` is never expected here:
+/// nothing in these cases may grant before its bind is accepted.
 async fn next_frame(machine: &mut UnboundedReceiver<ExecutorMessage>) -> ExecutorMessage {
     tokio::time::timeout(FRAME_WAIT, async {
         loop {
@@ -149,6 +181,11 @@ fn batch() -> ProcessBatch {
     }
 }
 
+/// File a committing batch, let a sibling advance the branch while it is
+/// parked, place it on the machine, have the machine claim it, and hold its
+/// bind at the COMMIT with the binding budget under the test's hand. With
+/// `through_placement` the production attempt loop places it, its retry
+/// pause under the test's hand too; otherwise the dispatcher alone does.
 async fn claim_to_commit(
     bench: &mut Bench,
     name: &str,
@@ -264,6 +301,8 @@ async fn claim_to_commit(
     }
 }
 
+/// Expire the budget while the COMMIT is held, and see the claim withdrawn
+/// before the COMMIT has any outcome.
 async fn expire_in_flight(bench: &mut Bench, at: AtCommit) -> AtCommit {
     at.expire.send(()).unwrap();
     let ExecutorMessage::Lost { entry_id } = next_frame(&mut bench.machine).await else {
@@ -282,6 +321,7 @@ async fn expire_in_flight(bench: &mut Bench, at: AtCommit) -> AtCommit {
     }
 }
 
+/// Hand back the bound grant's durable state once its COMMIT lands.
 async fn land(bench: &Bench, at: &mut AtCommit) -> detached::DetachedBatch {
     let gate = std::mem::replace(&mut at.probe.outcome, tokio::sync::oneshot::channel().0);
     gate.send(BindCommit::Lands).unwrap();
@@ -315,9 +355,13 @@ async fn expiry_while_commit_in_flight_that_lands_restores_parked(
     };
     land(bench, &mut at).await;
     if failed_send {
+        // Close the actual outbound transport after the durable bind lands,
+        // before dispatch can observe it and send Granted.
         bench.machine.close();
     }
 
+    // The dispatcher drains this same bind before restoring anything, and the
+    // attempt loop then pauses between attempts, the row parked again.
     let retry = at.retry.take();
     at.probe.observe.send(()).unwrap();
     let resume = if let Some((paused, resume)) = retry {
@@ -362,6 +406,7 @@ async fn expiry_while_commit_in_flight_that_lands_restores_parked(
     );
     assert!(!at.control.holds_branch());
 
+    // The branch is free again: a sibling write publishes.
     let sibling = sibling_write(
         &bench.orch,
         &mut bench.fx,
@@ -379,6 +424,7 @@ async fn expiry_while_commit_in_flight_that_lands_restores_parked(
             .attach_reported_remote_for_test(MACHINE, "project");
     }
 
+    // The attempt loop re-enters placement with its next attempt.
     if let Some(resume) = resume {
         resume.send(()).unwrap();
     } else {
@@ -458,6 +504,8 @@ async fn expiry_while_commit_in_flight_that_lands_restores_parked(
     retire(&bench.orch, &at.control.request_id).await;
 }
 
+/// Answer a case's batch inline so the next case starts with a free branch
+/// and the restart sweep sees only its own row.
 async fn retire(orch: &Orchestrator, request_id: &str) {
     detached::settle_answered_inline(orch, &orch.db.local, request_id, "succeeded", "answered")
         .await;
@@ -524,6 +572,7 @@ async fn restart_after_landed_commit_before_restore_settles_lost(bench: &mut Ben
         .expect("the bound settlement names the machine that claimed it");
     assert_eq!(placed.executor_id, MACHINE);
 
+    // The runner process dies here: its dispatcher never restores the row.
     at.submitting.abort();
     let _ = at.submitting.await;
     drop(at.control);
@@ -532,6 +581,9 @@ async fn restart_after_landed_commit_before_restore_settles_lost(bench: &mut Ben
         detached::DetachedState::Running
     );
 
+    // A new runner boots over the same database. Its fleet holds nothing, its
+    // queue journal closes the incarnation that claimed the batch, and the
+    // claiming machine reconnects and reports that it holds nothing.
     let restarted = Orchestrator::builder(
         bench.orch.db.clone(),
         Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
@@ -580,6 +632,8 @@ async fn restart_after_landed_commit_before_restore_settles_lost(bench: &mut Ben
     sibling_write(&restarted, &mut bench.fx, "after-restart.rs").await;
 }
 
+/// The three cases a grant timeout can leave behind, on a store and runner
+/// whose `feature` branch has a live publishing owner and no unsettled batch.
 pub(crate) async fn verify_grant_timeouts(fx: Straddle, orch: Orchestrator) {
     let machine = orch
         .fleet

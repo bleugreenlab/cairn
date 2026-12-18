@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 
 use cairn_db::turso::params;
-use cairn_platform::stack::off_frame;
 use cairn_uri::{parse_uri, CairnResource};
 
 use crate::callback::types::McpCallbackRequest;
@@ -952,16 +951,21 @@ pub(crate) async fn capture_revision(
     };
     // A check request is a background act: concurrent requests on the branch
     // share one preparation, under the background budget.
-    // Preparation's nested admission futures must not inflate the capture caller's stack.
-    let preparation = if check_request {
-        off_frame(|| prepare_for_check_request(orch, request)).await
-    } else {
-        off_frame(|| prepare_branch(orch, request)).await
+    let preparation = async {
+        if check_request {
+            prepare_for_check_request(orch, request).await
+        } else {
+            prepare_branch(orch, request).await
+        }
     };
-    let prepared = preparation.map_err(|refusal| RevisionCaptureError::Preparation {
-        branch: branch.clone(),
-        refusal: Box::new(refusal),
-    })?;
+    // Preparation's nested admission futures must not inflate the capture caller's stack.
+    let prepared =
+        Box::pin(preparation)
+            .await
+            .map_err(|refusal| RevisionCaptureError::Preparation {
+                branch: branch.clone(),
+                refusal: Box::new(refusal),
+            })?;
     use crate::orchestrator::base_advance::preparation::PreparedExport;
     let mut warnings = prepared.warnings.clone();
     if let PreparedExport::Failed { error, recorded } = &prepared.export {

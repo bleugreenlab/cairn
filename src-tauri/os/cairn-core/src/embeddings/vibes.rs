@@ -111,11 +111,6 @@ pub struct VibeState {
     sets: RwLock<Vec<AxisSet>>,
 }
 
-pub(crate) fn axis_key(provider: &str, model: &str, dims: Option<u32>) -> String {
-    let width = dims.map_or_else(|| "native".to_string(), |width| width.to_string());
-    format!("axis:v1:{}:{provider}:{model}:{width}", provider.len())
-}
-
 /// Cohere-space contrast axes + percentile tables generated offline.
 /// Regenerate with `cargo run --example compute_vibe_axes --features internal-api`.
 const BUNDLED_AXES: &str = include_str!("vibe_axes.json");
@@ -132,17 +127,12 @@ impl VibeState {
     /// leaves it empty, which colours nothing rather than panicking.
     pub fn from_bundled() -> Self {
         let state = Self::empty();
-        if let Some(mut bundle) = AxisSet::bundled() {
+        if let Some(bundle) = AxisSet::bundled() {
             log::info!(
                 "VibeState loaded {} contrast axes for {} at {}",
                 bundle.axes.len(),
                 bundle.model,
                 bundle.dims
-            );
-            bundle.model = axis_key(
-                cairn_models::types::embedding::CAIRN_GATEWAY_KEY,
-                &bundle.model,
-                Some(bundle.dims),
             );
             state.insert(bundle);
         }
@@ -336,11 +326,7 @@ mod tests {
         let state = VibeState::from_bundled();
         let vector = vec![0.01; 1536];
         assert!(state
-            .assign_one(
-                "evt",
-                &key(&axis_key("cairn", "cohere-embed-v4", Some(1536)), 1536),
-                &vector
-            )
+            .assign_one("evt", &key("cohere-embed-v4", 1536), &vector)
             .is_some());
         // Same width, another model: its projection would be noise.
         assert!(state
@@ -379,10 +365,7 @@ mod tests {
         );
         assert!(!state.covers("qwen", Some(3)));
         assert!(
-            state.covers(
-                &axis_key("cairn", "cohere-embed-v4", Some(1536)),
-                Some(1536)
-            ),
+            state.covers("cohere-embed-v4", Some(1536)),
             "the bundled set stays"
         );
         let ship = state.assign_one("e", &key("qwen", 2), &[1.0, 0.0]).unwrap();

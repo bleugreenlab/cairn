@@ -1,3 +1,58 @@
+//! Bounded offline reclaim: a compacted copy of a database made table by
+//! table in short transactions, and the verification that must pass before
+//! the copy may replace the original.
+//!
+//! Under MVCC the engine reuses freed pages but never returns them, so the
+//! file only shrinks when a compacted copy replaces it. `VACUUM INTO` cannot
+//! make that copy at production size on the pinned engine. It opens its
+//! destination in MVCC mode and writes every table, index, trigger and view
+//! inside one transaction, and every row it writes is an in-memory row version
+//! until that transaction's single commit. Resident memory is therefore at
+//! least the whole image: on the 30 GB production database it passed 80 GB
+//! without finishing. No engine setting bounds it: `cache_size` covers only
+//! the page cache, and the MVCC store has no spill.
+//!
+//! [`copy_compacted`] bounds memory by never letting the destination hold more
+//! than one fold's worth of row versions. Each table is read in rowid keyset
+//! pages, each page is written in its own destination transaction, and when
+//! the destination's logical log passes [`ReclaimLimits::fold_bytes`] the copy
+//! folds it, which drops the folded row versions from memory. The order of the
+//! schema follows from the same constraint:
+//!
+//! - Tables, then their explicit indexes, go first, on empty tables. Under
+//!   MVCC a `CREATE INDEX` on a full table fills the whole index inside one
+//!   statement, another unbounded transaction, and `REINDEX` is refused. Index
+//!   entries written alongside each row are folded with the rows.
+//! - Views and triggers go last, so no trigger fires on a copied row (the
+//!   search-outbox triggers, the run-activity trigger, the provenance
+//!   validators). Views go before triggers because an `INSTEAD OF` trigger
+//!   names its view.
+//!
+//! Before any of that, the whole schema is replayed into an empty scratch
+//! database and compared with the source, so a schema the copy cannot carry
+//! fails in seconds rather than after hours of rows.
+//!
+//! The schema is read from `sqlite_master` deduplicated by `(type, name)`,
+//! keeping the last row. The pinned engine has let a database list one trigger
+//! twice (cairn/7751), and replaying both rows fails on the second `CREATE`.
+//! The copy and its verification both name every duplicate they dropped.
+//!
+//! Rowids are preserved on every table: retention, the archival progress
+//! cursor and the census all page by rowid. AUTOINCREMENT counters are carried
+//! over too, including a counter above the table's largest rowid.
+//!
+//! [`verify`] reads both files whole and compares them: schema, AUTOINCREMENT
+//! counters, and per table the row count, largest rowid and a digest of every
+//! row's content in rowid order. It then checks the copy on its own:
+//! `integrity_check` and the migration chain. It reports the tables the
+//! retention registry has no rule for. Runtime thread objects are copied and
+//! verified like other schema objects; their tables share a retention rule.
+//! A missing rule is not a failure of the copy; `every_table_has_a_retention_rule` is where that fails.
+//!
+//! [`rehearse`] runs every step but the row copy, against a snapshot of the
+//! real database, so the tool can be checked against the production schema in
+//! minutes before an operator window.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -14,29 +69,55 @@ use crate::storage::{
 };
 use crate::turso::Value;
 
+/// Rows read and written as one page, at most.
 pub const PAGE_ROWS: usize = 2_000;
+/// Value bytes that end a page early. A single larger row is a page by itself.
 pub const PAGE_BYTES: usize = 8 * 1024 * 1024;
-// WHY: measured on the production clone: larger folds cost more than
-// proportionally, and a 256 MiB fold outran the 20 s checkpoint bound.
+/// Destination logical-log size that triggers a fold: the production fold
+/// threshold. A fold's cost grows faster than its size. Copying the first
+/// 2 GiB of the 36 GB production clone (11-03, external NVMe, host load
+/// 25-60), 16 MiB folds took 0.42 s each (p50) for a 0.74 GB peak at
+/// 4.5 MiB/s; 64 MiB folds took 2.9 s for a 1.13 GB peak at 3.4 MiB/s; and a
+/// 256 MiB fold outran the 20 s checkpoint bound and failed the copy.
 pub const DEFAULT_FOLD_BYTES: u64 = 16 * 1024 * 1024;
+/// A source whose log is still larger than this after folding is refused,
+/// the rule the census delete probe uses: an unfolded log means the source's
+/// main file is not the whole database, and reading it would be slower and
+/// hold the log's row versions in memory.
 const SOURCE_LOG_LIMIT: u64 = 16 * 1024 * 1024;
+/// Consecutive unreadable memory readings after which the copy stops.
 const UNREADABLE_READINGS: u32 = 3;
+/// The prefix of the backing tables that hold sequences, AUTOINCREMENT's
+/// counters among them. The engine creates them with their tables.
 const SEQUENCE_BACKING_PREFIX: &str = "__turso_internal_seq_";
+/// The MVCC store's per-file metadata (its persisted transaction timestamp),
+/// which every MVCC database creates for itself on open.
 const MVCC_META_TABLE: &str = "__turso_internal_mvcc_meta";
+/// The engine's name for the implicit sequence behind an AUTOINCREMENT table.
 const AUTOINCREMENT_SEQUENCE_PREFIX: &str = "__turso_internal_autoincrement_";
+/// The migration runner's ledger (`storage/migration.rs`): the one table whose
+/// rows a rehearsal copies, so the migration check means on the empty copy
+/// what it means on a full one.
 const MIGRATION_LEDGER: &str = "cairn_schema_migrations";
+/// The order the schema is replayed in; see the module docs.
 const REPLAY_ORDER: [&str; 4] = ["table", "index", "view", "trigger"];
 
+/// How large the copy's pages and folds are, and the memory it may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ReclaimLimits {
+    /// Resident memory past which the copy stops and removes its destination.
     pub cap_bytes: u64,
+    /// Destination logical-log size that triggers a fold.
     pub fold_bytes: u64,
     pub page_rows: usize,
     pub page_bytes: usize,
+    /// Stop once this many value bytes are copied, leaving a partial copy:
+    /// for measuring memory against fold size without copying everything.
     pub stop_after_bytes: Option<u64>,
 }
 
 impl ReclaimLimits {
+    /// The production pages and folds under a memory cap.
     pub const fn with_cap(cap_bytes: u64) -> Self {
         Self {
             cap_bytes,
@@ -80,34 +161,42 @@ impl From<turso::Error> for ReclaimError {
     }
 }
 
+/// One table's copy.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TableCopy {
     pub table: String,
     pub rows: u64,
+    /// Bytes of values read: text and blob lengths, eight per number.
     pub bytes: u64,
     pub pages: u64,
     pub ms: u64,
 }
 
+/// One fold of a logical log.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FoldRecord {
+    /// Value bytes copied when the fold ran.
     pub after_bytes: u64,
     pub log_bytes_before: u64,
     pub log_bytes_after: u64,
     pub ms: u64,
 }
 
+/// Wall time of each phase of the copy, in milliseconds.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CopyPhases {
     pub source_fold_ms: u64,
+    /// The whole schema replayed into an empty scratch database and compared.
     pub schema_check_ms: u64,
     pub schema_ms: u64,
     pub rows_ms: u64,
+    /// AUTOINCREMENT counters, views and triggers.
     pub finish_ms: u64,
     pub final_fold_ms: u64,
     pub total_ms: u64,
 }
 
+/// What [`copy_compacted`] did.
 #[derive(Debug, Clone, Serialize)]
 pub struct CopyReport {
     pub limits: ReclaimLimits,
@@ -118,11 +207,20 @@ pub struct CopyReport {
     pub folds: Vec<FoldRecord>,
     pub rows: u64,
     pub bytes: u64,
+    /// AUTOINCREMENT counters raised above the largest copied rowid.
     pub sequences_raised: Vec<(String, i64)>,
+    /// The largest reading of this process's resident memory, and how many
+    /// readings were taken (one per page and one per fold).
     pub peak_resident_bytes: u64,
     pub readings: u64,
+    /// The copy stopped at [`ReclaimLimits::stop_after_bytes`]: rows are
+    /// missing and no counters, views or triggers were created.
     pub partial: bool,
+    /// A [`rehearse`] copy: the whole schema and the counters, but only the
+    /// migration ledger's rows.
     pub rehearsal: bool,
+    /// `(type, name)`s the source's `sqlite_master` lists more than once, and
+    /// how many rows were dropped for them in all.
     pub schema_duplicates: Vec<SchemaDuplicate>,
     pub schema_rows_dropped: usize,
     pub source_set_bytes: u64,
@@ -130,12 +228,21 @@ pub struct CopyReport {
     pub phases: CopyPhases,
 }
 
+/// Progress the copy reports as it goes.
 #[derive(Debug)]
 pub enum CopyProgress<'a> {
     Table(&'a TableCopy),
     Fold(&'a FoldRecord),
 }
 
+/// Copy `source` into a new database at `dest`, compacted, in bounded memory.
+///
+/// `dest` must be a `.db` path none of whose file set exists. Nothing else may
+/// have either database open: the copy folds both, and a fold needs a moment
+/// with no transaction open. Folding the source is a write to it: its pending
+/// logical log moves into its main file, as at every boot, so its files change
+/// while its rows do not. Beyond that the source is only read. On any failure
+/// the destination set is removed.
 pub async fn copy_compacted(
     source: &Path,
     dest: &Path,
@@ -152,6 +259,10 @@ pub async fn copy_compacted(
     .await
 }
 
+/// [`copy_compacted`], carrying rows only for the tables `carries` names. The
+/// whole schema is still copied, so every other table exists empty, and its
+/// AUTOINCREMENT counter, views and triggers come across as they would in a
+/// full copy. A branch preview's seed is this copy (cairn-core `previews::seed`).
 pub async fn copy_selected(
     source: &Path,
     dest: &Path,
@@ -171,18 +282,29 @@ pub async fn copy_selected(
     .await
 }
 
+/// Which rows a copy carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    /// Every table's.
     Copy,
+    /// Only the migration ledger's: [`rehearse`].
     Rehearse,
 }
 
+/// What [`rehearse`] found.
 #[derive(Debug, Clone, Serialize)]
 pub struct Rehearsal {
     pub copy: CopyReport,
     pub verification: Verification,
 }
 
+/// Every step of [`copy_compacted`] and [`verify`] but the row copy, against
+/// `source`, which should be a snapshot: the source fold and its log bound,
+/// the schema check, the destination's schema, counters, views and triggers,
+/// then the schema, counter, `integrity_check`, migration and retention
+/// checks. Only the migration ledger's rows are copied, and the row digests
+/// and `foreign_key_check`, which read every row, are not run. The empty copy
+/// at `dest` is removed afterwards, whatever the outcome.
 pub async fn rehearse(
     source: &Path,
     dest: &Path,
@@ -227,6 +349,8 @@ async fn rehearse_with_reader(
     })
 }
 
+/// [`copy_compacted`] with the memory reading supplied, so a test can stand
+/// in a reader that fails.
 async fn copy_with_reader(
     source: &Path,
     dest: &Path,
@@ -237,6 +361,8 @@ async fn copy_with_reader(
     run_copy(source, dest, limits, Mode::Copy, None, read_memory, observe).await
 }
 
+/// Which tables' rows a copy carries, beyond what its [`Mode`] allows: `None`
+/// is every table the mode allows.
 type Carries<'a> = Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>;
 
 async fn run_copy(
@@ -261,6 +387,8 @@ async fn run_copy(
         )));
     }
     let mut guard = MemoryGuard::new(limits.cap_bytes, read_memory);
+    // Fail closed before anything is written: a cap that cannot be read now
+    // could not be enforced later either.
     guard.check(0)?;
     let result = copy_into(
         source,
@@ -280,6 +408,8 @@ async fn run_copy(
             Ok(report)
         }
         Err(error) => {
+            // `copy_into` has dropped the destination handle by now, so its
+            // files are closed.
             for member in db_set_paths(dest) {
                 let _ = std::fs::remove_file(member);
             }
@@ -374,7 +504,8 @@ async fn copy_into(
             .await?;
             guard.check(rows)?;
             if dest.logical_log_bytes() >= limits.fold_bytes {
-                // WHY: a fold drains the connection gate, so no copy connection may stay open.
+                // The fold drains the connection gate, so nothing of the
+                // copy's may stay open across it.
                 writer.release();
                 let record = fold(&dest, bytes).await?;
                 observe(CopyProgress::Fold(&record));
@@ -442,6 +573,13 @@ async fn copy_into(
     })
 }
 
+/// The destination connection the copy writes on, held across pages and
+/// released before every fold.
+///
+/// A connection of its own rather than a pooled write, because foreign keys
+/// must be off while tables are filled in an order that ignores their
+/// references, and `PRAGMA foreign_keys` is a no-op inside a transaction. A
+/// connection from `connect` is never pooled, so the pragma dies with it.
 #[derive(Default)]
 struct Writer {
     conn: Option<TrackedConnection>,
@@ -451,8 +589,6 @@ impl Writer {
     async fn get(&mut self, db: &LocalDb) -> DbResult<&TrackedConnection> {
         if self.conn.is_none() {
             let conn = db.connect().await?;
-            // WHY: tables fill in an order that ignores their references, and the pragma
-            // is a no-op inside a transaction, so the writer holds an unpooled connection.
             conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
             self.conn = Some(conn);
         }
@@ -464,6 +600,7 @@ impl Writer {
     }
 }
 
+/// Reads this process's resident memory against the cap, failing closed.
 struct MemoryGuard<'a> {
     cap: u64,
     read: &'a (dyn Fn() -> Option<u64> + Send + Sync),
@@ -487,6 +624,7 @@ impl<'a> MemoryGuard<'a> {
         self.readings += 1;
         let Some(resident) = (self.read)() else {
             self.unreadable += 1;
+            // The first reading has no history to fall back on.
             if self.unreadable >= UNREADABLE_READINGS || self.readings == 1 {
                 return Err(ReclaimError::MemoryUnreadable(self.unreadable));
             }
@@ -506,6 +644,7 @@ impl<'a> MemoryGuard<'a> {
 }
 
 async fn fold(db: &LocalDb, after_bytes: u64) -> Result<FoldRecord, ReclaimError> {
+    // Nothing but this copy has the database open, so a short drain is enough.
     let report = db
         .checkpoint(
             3,
@@ -535,6 +674,7 @@ async fn scalar(db: &LocalDb, sql: &str) -> DbResult<Option<i64>> {
     db.query_opt(sql.to_string(), (), |row| row.i64(0)).await
 }
 
+/// One `sqlite_master` entry.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct SchemaEntry {
     pub kind: String,
@@ -543,19 +683,28 @@ pub struct SchemaEntry {
     pub sql: Option<String>,
 }
 
+/// Whether an entry belongs to the engine rather than the schema: SQLite's
+/// own tables and Turso's internal ones, which the engine creates itself.
 fn engine_owned(name: &str) -> bool {
     name.starts_with("sqlite_") || name.starts_with("__turso")
 }
 
+/// A `(type, name)` that `sqlite_master` lists more than once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SchemaDuplicate {
     pub kind: String,
     pub name: String,
+    /// The row kept: the last one.
     pub kept_rowid: i64,
+    /// The earlier rows, dropped.
     pub dropped_rowids: Vec<i64>,
+    /// A dropped row's table or SQL differs from the kept row's, beyond the
+    /// whitespace [`normalized_sql`] ignores.
     pub texts_differ: bool,
 }
 
+/// The schema's entries in creation order, less the engine's own and with
+/// one entry per `(type, name)`, the last listed; and the duplicates dropped.
 async fn read_schema(db: &LocalDb) -> DbResult<(Vec<SchemaEntry>, Vec<SchemaDuplicate>)> {
     let rows = db
         .query_all(
@@ -585,8 +734,8 @@ fn schema_key(entry: &SchemaEntry) -> (String, String) {
     (entry.kind.clone(), entry.name.clone())
 }
 
-// WHY: the pinned engine has let sqlite_master list one trigger twice, and
-// replaying both rows fails on the second CREATE.
+/// `rows` (rowid, entry) in rowid order, one entry kept per `(type, name)`:
+/// the last, at its own place in the order.
 fn dedupe(rows: Vec<(i64, SchemaEntry)>) -> (Vec<SchemaEntry>, Vec<SchemaDuplicate>) {
     let last: BTreeMap<(String, String), usize> = rows
         .iter()
@@ -620,6 +769,9 @@ fn dedupe(rows: Vec<(i64, SchemaEntry)>) -> (Vec<SchemaEntry>, Vec<SchemaDuplica
     (entries, duplicates.into_values().collect())
 }
 
+/// Open a copy's source or destination. Both are real stores, so they keep
+/// `synchronous = FULL`; under test both are throwaway files in a temp dir, so
+/// their connections skip `fsync` as every other test database's do.
 async fn open_store(path: &Path) -> DbResult<LocalDb> {
     #[cfg(test)]
     return LocalDb::open_unsynced_for_test(path).await;
@@ -627,6 +779,12 @@ async fn open_store(path: &Path) -> DbResult<LocalDb> {
     LocalDb::open(path).await
 }
 
+/// Replay `entries` into an empty scratch database beside `dest`, in the
+/// copy's order, and compare what it holds with them: the copy will execute
+/// the same statements, so a statement that fails or stores something else
+/// here would fail or differ there, after the rows. Returns the check's wall
+/// time; the scratch database is removed either way, so it is opened without
+/// `fsync`.
 async fn check_replay(entries: &[SchemaEntry], dest: &Path) -> Result<u64, ReclaimError> {
     let started = Instant::now();
     let dir = dest
@@ -678,6 +836,11 @@ fn listed_twice(duplicate: &SchemaDuplicate) -> String {
     )
 }
 
+/// Refuse a schema holding something this copy would not carry: engine
+/// state other than what the destination recreates for itself (sequence
+/// backing tables, created with their tables, and the MVCC metadata table),
+/// such as custom types, namespaces or incremental-view state; or a virtual
+/// table, whose rows live elsewhere.
 async fn refuse_unknown_schema(db: &LocalDb) -> Result<(), ReclaimError> {
     let rows = db
         .query_all("SELECT type, name, sql FROM sqlite_master", (), |row| {
@@ -708,9 +871,12 @@ async fn refuse_unknown_schema(db: &LocalDb) -> Result<(), ReclaimError> {
     )))
 }
 
+/// A table's columns, and whether one of them is the rowid.
 struct TableShape {
     name: String,
     columns: Vec<String>,
+    /// The table has an INTEGER PRIMARY KEY column, which is the rowid itself:
+    /// writing that column writes the rowid, and naming both would conflict.
     rowid_alias: bool,
     rowid_column: String,
 }
@@ -765,6 +931,8 @@ impl TableShape {
             .join(", ")
     }
 
+    /// The first page's read, and every later page's, which starts after the
+    /// last rowid read. Every row comes back as its rowid then its columns.
     fn select_sql(&self, after: bool) -> String {
         let rowid = &self.rowid_column;
         let filter = if after {
@@ -797,6 +965,7 @@ impl TableShape {
 }
 
 struct Page {
+    /// Each row's rowid and its columns' values.
     rows: Vec<(i64, Vec<Value>)>,
     bytes: u64,
 }
@@ -809,6 +978,8 @@ fn value_bytes(value: &Value) -> u64 {
     }
 }
 
+/// The next page of `shape`'s rows after rowid `after`, in one short read: up
+/// to `page_rows` rows, ending early once `page_bytes` of values are read.
 async fn read_page(
     db: &LocalDb,
     shape: &TableShape,
@@ -853,6 +1024,7 @@ async fn read_page(
     .await
 }
 
+/// Write one page in one destination transaction, with each row at its rowid.
 async fn write_page(
     conn: &TrackedConnection,
     begin: &str,
@@ -885,6 +1057,8 @@ async fn write_page(
     written
 }
 
+/// Each AUTOINCREMENT table's counter, from the `sqlite_sequence` mirror the
+/// engine keeps of its implicit sequences. Empty when no table has one.
 async fn sequences(db: &LocalDb) -> DbResult<BTreeMap<String, i64>> {
     let exists = db
         .query_opt(
@@ -906,6 +1080,14 @@ async fn sequences(db: &LocalDb) -> DbResult<BTreeMap<String, i64>> {
         .collect())
 }
 
+/// Raise each destination counter that sits below the source's: a table whose
+/// newest rows were deleted keeps a counter above its largest rowid, and the
+/// copy's explicit rowids only carried the counter as far as that rowid.
+///
+/// On the pinned engine the counter is an implicit sequence and
+/// `sqlite_sequence` mirrors it, so the counter is set with `setval` on the
+/// sequence rather than by writing the mirror, which the engine would
+/// overwrite.
 async fn raise_sequences(
     source: &LocalDb,
     dest: &LocalDb,
@@ -918,8 +1100,6 @@ async fn raise_sequences(
         if have.get(&table).is_some_and(|current| *current >= seq) {
             continue;
         }
-        // WHY: on the pinned engine sqlite_sequence only mirrors the implicit sequence
-        // and would be overwritten, so the counter is raised with setval.
         let name = format!("{AUTOINCREMENT_SEQUENCE_PREFIX}{table}").replace('\'', "''");
         let conn = writer.get(dest).await?;
         let mut rows = conn
@@ -932,6 +1112,7 @@ async fn raise_sequences(
     Ok(raised)
 }
 
+/// One table compared across the two files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TableDigest {
     pub table: String,
@@ -939,6 +1120,8 @@ pub struct TableDigest {
     pub dest_rows: u64,
     pub source_max_rowid: Option<i64>,
     pub dest_max_rowid: Option<i64>,
+    /// SHA-256 over every row in rowid order: the rowid, then each value
+    /// with its type.
     pub source_sha256: String,
     pub dest_sha256: String,
 }
@@ -951,18 +1134,32 @@ impl TableDigest {
     }
 }
 
+/// `PRAGMA foreign_key_check` on both files, where the engine has it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ForeignKeyCheck {
-    Same { violations: usize },
-    Different { source: usize, dest: usize },
-    Unsupported { error: String },
+    /// Both files report the same violations (usually none).
+    Same {
+        violations: usize,
+    },
+    Different {
+        source: usize,
+        dest: usize,
+    },
+    /// The engine refused the pragma; the per-table digests still show the
+    /// copy carries every reference the source did.
+    Unsupported {
+        error: String,
+    },
+    /// A rehearsal, which copies no rows to check.
     NotRun,
 }
 
+/// Wall time of each phase of the verification, in milliseconds.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct VerifyPhases {
     pub schema_ms: u64,
+    /// Both files read whole, side by side.
     pub digest_ms: u64,
     pub integrity_check_ms: u64,
     pub foreign_key_check_ms: u64,
@@ -971,23 +1168,38 @@ pub struct VerifyPhases {
     pub total_ms: u64,
 }
 
+/// What [`verify`] found.
 #[derive(Debug, Clone, Serialize)]
 pub struct Verification {
+    /// A [`rehearse`] verification: no row digests or `foreign_key_check`.
     pub rehearsal: bool,
+    /// Duplicates in the source's `sqlite_master`, compared as their last row.
     pub source_schema_duplicates: Vec<SchemaDuplicate>,
+    /// Schema entries present on one side only, or different between them,
+    /// and any entry the copy lists twice.
     pub schema_differences: Vec<String>,
+    /// AUTOINCREMENT counters that differ.
     pub sequence_differences: Vec<String>,
     pub tables: Vec<TableDigest>,
+    /// The copy's `integrity_check` rows: `["ok"]` when clean.
     pub integrity_check: Vec<String>,
     pub foreign_key_check: ForeignKeyCheck,
+    /// Migrations the source has not applied, and those the migration runner
+    /// applied to the copy. They match when the copy is at the source's
+    /// schema; both are empty when the source was at this binary's head.
     pub source_pending_migrations: Vec<String>,
     pub migrations_applied: Vec<String>,
+    /// The migration runner failed on the copy.
     pub migration_error: Option<String>,
+    /// Tables in the copy with no retention rule. Reported, not a failure: a
+    /// missing rule says nothing about whether the copy is faithful, and
+    /// `every_table_has_a_retention_rule` is where it fails.
     pub unruled_tables: Vec<String>,
     pub phases: VerifyPhases,
 }
 
 impl Verification {
+    /// Why the copy may not replace the source; empty when it may.
     pub fn failures(&self) -> Vec<String> {
         let mut failures = Vec::new();
         if !self.schema_differences.is_empty() {
@@ -1045,6 +1257,13 @@ impl Verification {
     }
 }
 
+/// Compare a copy made by [`copy_compacted`] against its source, and check the
+/// copy on its own. Reads both files whole.
+///
+/// The migration check runs the migration runner on the copy, so it comes last
+/// among the comparisons: when the source was behind this binary, the copy
+/// leaves verification at this binary's schema, as the runner would have left
+/// it at the next boot.
 pub async fn verify(source_path: &Path, dest_path: &Path) -> Result<Verification, ReclaimError> {
     verify_in(source_path, dest_path, Mode::Copy).await
 }
@@ -1160,8 +1379,16 @@ async fn foreign_key_check(source: &LocalDb, dest: &LocalDb) -> ForeignKeyCheck 
     }
 }
 
-// WHY: the engine stores its own rendering of a CREATE statement, which differs
-// from the text executed only in whitespace outside quotes.
+/// `sql` with the whitespace outside quotes removed.
+///
+/// The engine stores its own rendering of a CREATE statement rather than the
+/// text it was given, and two renderings of one statement differ in
+/// whitespace alone: the source stores `CHECK(x)` and `REFERENCES t(id)` where
+/// executing that same text again stores `CHECK (x)` and `REFERENCES t (id)`,
+/// and a trigger body's statements on separate lines in one and on one line in
+/// the other. The copy executes the source's text verbatim, so whitespace is
+/// the only thing the rendering can change. Quoted literals and identifiers
+/// are kept byte for byte, so a changed string or name still differs.
 pub(crate) fn normalized_sql(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut quote: Option<char> = None;
@@ -1184,11 +1411,15 @@ pub(crate) fn normalized_sql(sql: &str) -> String {
     out
 }
 
+/// Both entries name one table and have the same SQL modulo whitespace.
 fn same_definition(a: &SchemaEntry, b: &SchemaEntry) -> bool {
     a.table == b.table
         && a.sql.as_deref().map(normalized_sql) == b.sql.as_deref().map(normalized_sql)
 }
 
+/// Schema entries on one side only, and entries whose table or SQL differ
+/// beyond the engine's whitespace (see [`normalized_sql`]). Both sides are
+/// deduplicated already ([`read_schema`]).
 fn schema_differences(source: &[SchemaEntry], dest: &[SchemaEntry]) -> Vec<String> {
     let source: BTreeMap<(String, String), &SchemaEntry> = source
         .iter()
@@ -1217,6 +1448,8 @@ fn schema_differences(source: &[SchemaEntry], dest: &[SchemaEntry]) -> Vec<Strin
     out
 }
 
+/// Entries on one side only, named by `label`. An entry changed between the
+/// sides shows as one on each.
 fn differences<T: Ord + Clone>(
     source: &[T],
     dest: &[T],
@@ -1235,6 +1468,7 @@ fn differences<T: Ord + Clone>(
     out
 }
 
+/// A table's row count, largest rowid, and content digest, read in pages.
 async fn digest(
     db: &LocalDb,
     shape: &TableShape,
@@ -1260,6 +1494,9 @@ async fn digest(
     Ok((rows, after, format!("{:x}", hasher.finalize())))
 }
 
+/// Feed one value to the digest with a type tag and, for text and blobs, a
+/// length, so neither a change of type nor a shifted boundary between two
+/// values hashes the same.
 fn hash_value(hasher: &mut Sha256, value: &Value) {
     match value {
         Value::Null => hasher.update([0u8]),
@@ -1284,8 +1521,10 @@ fn hash_value(hasher: &mut Sha256, value: &Value) {
     }
 }
 
+/// Every row a whole-database pragma returns, each rendered as one string.
+/// On a connection of its own, because a whole-file check outlasts the
+/// pooled read bound on a large database.
 async fn pragma_rows(db: &LocalDb, sql: &str) -> DbResult<Vec<String>> {
-    // WHY: a whole-file pragma outlasts the pooled read bound on a large database.
     let conn = db.connect().await?;
     let mut rows = conn.query(sql, ()).await?;
     let mut out = Vec::new();

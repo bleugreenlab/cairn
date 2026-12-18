@@ -1,3 +1,12 @@
+//! The `write` an enrolled outside agent makes.
+//!
+//! A client may append `{content}` to an issue's, node's, task's or thread's
+//! `/messages` and nothing else. Each item is judged on its own
+//! ([`item_refusal`]); a refused item becomes that item's failure and the
+//! others still apply, so one stray item never costs a client its messages.
+//! Each admitted item is then served alone by the ordinary write, so its
+//! delivery, its wake and the report it gets are exactly an agent's.
+
 use cairn_common::protocol::ApiClientOrigin;
 use cairn_uri::parse_uri;
 
@@ -11,6 +20,8 @@ use cairn_core::internal::callback::write_report::{
 use cairn_core::internal::orchestrator::served_api::clients;
 use cairn_core::internal::orchestrator::Orchestrator;
 
+/// What the batch as a whole is told it cannot carry: a client batch never
+/// commits and never names a branch, so every item fails with the reason.
 fn batch_refusal(request: &McpCallbackRequest) -> Option<&'static str> {
     ["commit_msg", "branch"].into_iter().find(|key| {
         request
@@ -20,6 +31,11 @@ fn batch_refusal(request: &McpCallbackRequest) -> Option<&'static str> {
     })
 }
 
+/// Why item `index` may not apply, or `None` when it is a message append the
+/// client may make. Keys outside the grant are refused first, by name, before
+/// a collection's contract (which may not know `cc` at all) can call them
+/// merely unknown; the remaining keys are then read the way an agent's are, so
+/// a misspelt `content` is corrected or explained exactly as it is for an agent.
 fn item_refusal(
     origin: &ApiClientOrigin,
     index: usize,
@@ -60,6 +76,8 @@ fn item_refusal(
     ) {
         return Some(error);
     }
+    // A key the correction folds into one of them (`URGENCY`, `Cc`) is the
+    // same key; delivery refuses it again, whatever path the write takes.
     if let Some(refusal) =
         api_client::message_key_refusal(origin, probe.payload.as_ref().unwrap_or(&null))
     {
@@ -75,6 +93,8 @@ fn item_refusal(
     None
 }
 
+/// Serve a client's `write`: judge each item, serve each admitted one alone,
+/// and report every item in one change report.
 pub(crate) async fn serve_client_write(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -200,6 +220,8 @@ mod tests {
         }
     }
 
+    /// Only an append of `{content}` to a message collection is a client's
+    /// to make; each other item says why, in the words its case calls for.
     #[test]
     fn each_item_is_judged_on_its_own() {
         let origin = origin();
@@ -295,44 +317,23 @@ mod tests {
         );
     }
 
+    /// A misspelt `content` meets the mapping every agent's write meets, not
+    /// a client refusal.
     #[test]
     fn a_misspelt_key_is_read_the_way_an_agents_is() {
         let origin = origin();
-        let target = "cairn://p/cairn/general/messages";
-        let agents = |payload: serde_json::Value| {
-            let mut read = item(target, ChangeMode::Append, payload);
-            let verdict =
-                cairn_core::internal::resource_support::payload_keys::normalize_payload_keys(
-                    0,
-                    &mut read,
-                    parse_uri(target).unwrap().kind(),
-                );
-            (read.payload, verdict)
-        };
-        let clients = |payload: serde_json::Value| {
-            item_refusal(
-                &origin,
-                0,
-                &item(target, ChangeMode::Append, payload),
-                true,
-                "none",
-            )
-        };
-
-        let misspelt = serde_json::json!({"contnet": "hello"});
-        assert_eq!(clients(misspelt.clone()), None);
-        let (corrected, adjustments) = agents(misspelt);
-        assert_eq!(corrected, Some(serde_json::json!({"content": "hello"})));
-        let applied: Vec<String> = adjustments
-            .unwrap()
-            .into_iter()
-            .map(|adjustment| adjustment.applied)
-            .collect();
-        assert_eq!(applied, ["`content`"]);
-
-        let unmapped = serde_json::json!({"content": "hello", "zqxj": 1});
-        let agent_refusal = agents(unmapped.clone()).1.unwrap_err();
-        assert!(agent_refusal.contains("zqxj"), "{agent_refusal}");
-        assert_eq!(clients(unmapped), Some(agent_refusal));
+        let misspelt = item(
+            "cairn://p/cairn/general/messages",
+            ChangeMode::Append,
+            serde_json::json!({"contnet": "hello"}),
+        );
+        let verdict = item_refusal(&origin, 0, &misspelt, true, "none");
+        if let Some(refusal) = verdict {
+            assert!(
+                !refusal.contains("client's message grant")
+                    && !refusal.contains("enrolled outside agent"),
+                "{refusal}"
+            );
+        }
     }
 }

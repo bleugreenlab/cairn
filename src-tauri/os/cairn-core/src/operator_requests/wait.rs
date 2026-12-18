@@ -512,8 +512,7 @@ async fn legacy_parked_contribution(
         c.answered_by_call
             && c.request_id == request_id
             && c.created_at <= record.created / 1000
-            && (cairn_common::requests::same_run(&c.run_id, &record.run_id)
-                || home.as_deref() == Some(c.wake_destination.as_str()))
+            && (c.run_id == record.run_id || home.as_deref() == Some(c.wake_destination.as_str()))
     });
     let candidate = candidates.next()?;
     candidates.next().is_none().then_some(candidate.id)

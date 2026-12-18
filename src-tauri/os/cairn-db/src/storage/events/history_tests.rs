@@ -1,3 +1,6 @@
+//! Each seam call, hot against pack-sourced, over a fixture execution holding
+//! every outcome and same-second ties.
+
 use super::*;
 use crate::storage::history_pack::catalog;
 use crate::storage::history_pack::testing::{
@@ -24,6 +27,7 @@ fn assert_pack(page: &Page) {
     );
 }
 
+/// Quarantine `event_id` under `sink` for the length of a test.
 struct Quarantined(std::path::PathBuf);
 
 impl Quarantined {
@@ -91,6 +95,7 @@ async fn run_events_keep_chat_order_with_same_second_ties() {
     .await;
     assert_eq!(fingerprint(&hot.rows), fingerprint(&pack.rows));
     assert_pack(&pack);
+    // Three rows share a second: insertion order breaks the tie, not sequence.
     let order: Vec<&str> = hot.rows.iter().map(|row| row.event.id.as_str()).collect();
     assert_eq!(
         order[..3],
@@ -151,6 +156,7 @@ async fn every_outcome_and_label_survives_the_pack() {
             }
         );
 
+        // An unresolved row keeps its stored blob either way.
         let undecodable = page
             .rows
             .iter()
@@ -295,6 +301,7 @@ async fn turn_reads_match_across_sources() {
     assert_pack(&pack.0);
     assert_eq!(hot.1, pack.1);
     assert_eq!(hot.1, Some(1));
+    // Sequence order, not insertion order.
     let order: Vec<&str> = hot.0.rows.iter().map(|row| row.event.id.as_str()).collect();
     assert_eq!(
         order,
@@ -419,6 +426,7 @@ async fn a_pack_keyed_quarantine_withholds_only_the_pack_read() {
     drop(guard);
     assert_eq!(pack[0].reconstruction, Reconstruction::Withheld);
     assert!(pack[0].event.data.contains(WITHHELD_PREFIX));
+    // The hot copy is a different record, quarantined separately.
     assert_eq!(hot[0].reconstruction, Reconstruction::Restored);
 }
 
@@ -433,6 +441,7 @@ async fn a_row_withheld_at_pack_time_is_stored_as_its_notice_and_regates_to_itse
     );
     let built = publish_for_test(&db, "exec-1").await;
 
+    // Nothing of the body or the stored blob reached the pack.
     let pack = crate::storage::history_pack::HistoryPack::open(built.bytes).unwrap();
     let stored = pack
         .rows(Section::Events, "run-1")
@@ -458,6 +467,8 @@ async fn a_row_withheld_at_pack_time_is_stored_as_its_notice_and_regates_to_itse
     assert_eq!(fingerprint(&first), fingerprint(&again));
     drop(guard);
 
+    // Released later, the pack still holds only the notice: its row reads as
+    // what was stored, a withheld notice, not as the original content.
     db.set_history_source_override(Some(HistorySource::Pack));
     let released = HistoryReader::new(&db)
         .run_events_by_id("run-1", std::slice::from_ref(&events.restored))
@@ -468,6 +479,8 @@ async fn a_row_withheld_at_pack_time_is_stored_as_its_notice_and_regates_to_itse
     assert!(released[0].event.data.contains(WITHHELD_PREFIX));
 }
 
+/// Set `evicted_at` as C2 will, to prove the production rule without the
+/// override.
 async fn mark_evicted(db: &LocalDb) {
     db.execute("UPDATE history_tier SET evicted_at = 5", ())
         .await
@@ -510,6 +523,7 @@ async fn a_run_is_hot_until_its_execution_is_evicted() {
             .unwrap(),
     );
 
+    // Eviction reads the pack even once the hot rows are gone.
     db.execute("DELETE FROM events WHERE run_id = 'run-1'", ())
         .await
         .unwrap();
@@ -528,6 +542,7 @@ async fn a_run_is_hot_until_its_execution_is_evicted() {
 async fn orphan_run_rows_are_ignored() {
     let db = crate::storage::migrated_test_db("seam-orphans").await;
     seed_fixture_execution(&db, "seam-orphans").await;
+    // A crash between the run rows and the commit point leaves these.
     db.execute(
         "INSERT INTO history_tier_runs(run_id, scope_id) VALUES ('run-1', 'exec-1')",
         (),
@@ -646,6 +661,7 @@ async fn the_hot_statements_stay_on_their_indexes() {
         "idx_events_session_id",
     );
 
+    // The filtered session replay keeps its keyset order on the session index.
     let replay = EventFilter::types(&["user", "assistant", "tool_result", "user:launch"]);
     let replay_plan = query_plan(
         &db,
@@ -724,6 +740,8 @@ async fn the_hot_statements_stay_on_their_indexes() {
 
 const RANGE_SCOPE: &str = "job-1/1-2";
 
+/// The fixture's two sessions as one thread range, with `run-1` straddling
+/// into `sess-2`, and a hot third session beside it.
 async fn thread_range_db(name: &str) -> (LocalDb, crate::storage::history_pack::write::BuiltPack) {
     use crate::storage::history_pack::testing::{
         insert_event, publish_unit_for_test, seed_hot_tail,
@@ -732,6 +750,8 @@ async fn thread_range_db(name: &str) -> (LocalDb, crate::storage::history_pack::
 
     let db = crate::storage::migrated_test_db(name).await;
     seed_fixture_execution(&db, name).await;
+    // A turn of sess-2 whose run belongs to sess-1: the straddle a rotation
+    // can leave. It joins the two sessions into one range.
     db.execute_script(
         "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
          VALUES('turn-straddle','sess-2','run-1','job-1',2,'complete',21,21);",
@@ -763,6 +783,9 @@ async fn thread_range_db(name: &str) -> (LocalDb, crate::storage::history_pack::
     (db, built)
 }
 
+/// Every read a transcript makes of one job, in a fixed order: each run, each
+/// turn, and each session's whole read, tail and after-cursor read, then the
+/// lineage path (keys, then bodies by id) and each session's newest rowid.
 async fn every_job_read(db: &LocalDb) -> (Vec<Page>, Vec<String>, Vec<Option<i64>>) {
     let mut reader = HistoryReader::new(db);
     let mut pages = Vec::new();
@@ -852,6 +875,7 @@ async fn a_thread_range_serves_its_sessions_and_leaves_the_rest_of_the_job_hot()
         kind: ScopeKind::ThreadRange,
         content_hash: built.content_hash.clone(),
     });
+    // Three runs, five turns, then three reads for each of three sessions.
     let mut expected = vec![packed.clone(), packed.clone(), Provenance::Hot];
     expected.extend([packed.clone(), packed.clone(), packed.clone()]);
     expected.extend([Provenance::Hot, Provenance::Hot]);
@@ -880,6 +904,8 @@ async fn a_thread_range_serves_its_sessions_and_leaves_the_rest_of_the_job_hot()
         "sess-2 holds the straddling run's event"
     );
 
+    // Evict the range as C2 will and delete its hot rows: the same reads still
+    // answer, from the pack, and the tail from hot.
     db.execute_script(
         "UPDATE history_tier SET evicted_at = 5;
          DELETE FROM events WHERE run_id IN ('run-1', 'run-2');",
@@ -905,6 +931,7 @@ async fn a_turn_or_session_no_pack_maps_reads_hot_whatever_its_execution_catalog
 
     let db = crate::storage::migrated_test_db("seam-unmapped").await;
     seed_fixture_execution(&db, "seam-unmapped").await;
+    // A run-less turn of a packed session resolves through the session.
     db.execute_script(
         "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
          VALUES('turn-runless-packed','sess-1',NULL,'job-1',2,'complete',14,14);",
@@ -922,6 +949,8 @@ async fn a_turn_or_session_no_pack_maps_reads_hot_whatever_its_execution_catalog
     )
     .await;
     let built = publish_for_test(&db, "exec-1").await;
+    // History its execution gained after the pack: exec-1 has a catalog row,
+    // and nothing maps any of this.
     seed_hot_tail(&db, "seam-unmapped").await;
 
     db.set_history_source_override(Some(HistorySource::Pack));
@@ -1073,6 +1102,7 @@ async fn every_event_read_preserves_a_restored_gitcoord_and_a_withheld_row() {
             "{rows:?}"
         );
     }
+    // All but the single-coordinate lookup also carry the quarantined row.
     for index in [0, 1, 2, 4, 5, 6, 7] {
         assert!(
             hot[index].iter().any(
@@ -1085,12 +1115,15 @@ async fn every_event_read_preserves_a_restored_gitcoord_and_a_withheld_row() {
             .iter()
             .any(|row| row.contains("the restored body")));
     }
+    // Once packed, no coordinate reconstruction is needed, even without its blob.
     db.execute("DELETE FROM archival_blobs", ()).await.unwrap();
     db.set_history_source_override(Some(HistorySource::Pack));
     assert_eq!(pack, all_event_reads(&db, &ids).await);
     db.set_history_source_override(None);
 }
 
+/// Three frames per run, with interleaved rowids, two sessions in each run,
+/// and chat timestamps deliberately disagreeing with rowid order.
 async fn multi_frame_session_db(
     name: &str,
 ) -> (LocalDb, crate::storage::history_pack::write::BuiltPack) {
@@ -1131,6 +1164,8 @@ async fn multi_frame_session_db(
     (db, built)
 }
 
+/// Inject damage after publication, directly into the reader's opened-pack
+/// cache. Corruption is a decode tripwire, not a content-store integrity test.
 fn reader_with_damaged_session_frames<'a>(
     db: &'a LocalDb,
     built: &crate::storage::history_pack::write::BuiltPack,
@@ -1159,6 +1194,8 @@ fn reader_with_damaged_session_frames<'a>(
 async fn session_pages_do_not_decode_later_or_excluded_run_frames() {
     let (db, built) = multi_frame_session_db("seam-session-bounded").await;
     let frame_end = (crate::storage::history_pack::FRAME_ROWS * 2) as i64;
+    // Only first frames are readable. In particular, seeking a filtered head
+    // eagerly through each run would trip over a later damaged frame.
     for (except, filter, limit) in [
         (None, EventFilter::default(), 1),
         (None, EventFilter::types(&["assistant"]), 64),
@@ -1182,6 +1219,7 @@ async fn session_pages_do_not_decode_later_or_excluded_run_frames() {
         assert_eq!(actual.fetched, limit);
         assert_eq!(actual.last_rowid, expected.last_rowid);
         if except.is_some() {
+            // The 410th session row is the last row of run-1's first frame.
             assert_eq!(actual.last_rowid, Some(frame_end - 1));
             assert!(
                 reader
@@ -1206,6 +1244,8 @@ async fn session_page_cursor_skips_earlier_frames_without_decoding_them() {
         .await
         .unwrap();
     db.set_history_source_override(Some(HistorySource::Pack));
+    // Only middle frames are readable: neither the prefix nor suffix may be
+    // decoded to answer this page.
     let mut reader = reader_with_damaged_session_frames(&db, &built, |entry| {
         entry.first_rowid <= frame_span || entry.first_rowid > frame_span * 2
     });
@@ -1270,6 +1310,8 @@ async fn filtered_window_applies_types_before_limit_in_sequence_order() {
     }
 }
 
+/// An empty type set reads nothing and costs no statement. Issued, its
+/// `+event_type IN ()` rewinds the whole `events` table.
 #[tokio::test]
 async fn an_empty_type_filter_reads_nothing_and_runs_no_statement() {
     let db = crate::storage::migrated_test_db("seam-empty-types").await;
@@ -1481,11 +1523,13 @@ async fn rowid_lookup_decodes_only_the_candidate_frame_even_on_a_miss() {
             .unwrap();
         assert_eq!(fingerprint(&[actual]), fingerprint(&[row]));
     }
+    // The key lies after the candidate's last row, before the next frame.
     assert!(reader
         .run_event_by_rowid("run-1", span * 2)
         .await
         .unwrap()
         .is_none());
+    // A key before the first indexed row must not inflate even that frame.
     assert!(reader
         .run_event_by_rowid("run-1", 0)
         .await
@@ -1599,6 +1643,7 @@ async fn source_selection_costs_zero_without_eviction_even_with_catalog_rows() {
                 Source::Hot
             );
         }
+        // A second reader must not even re-probe the schema.
         assert_eq!(
             HistoryReader::new(&db)
                 .source_of_run("run-2")
@@ -1632,6 +1677,7 @@ async fn request_priming_batches_and_caches_hot_and_pack_sources() {
         .map(str::to_string)
         .into();
     let runs: Vec<String> = ["run-1", "run-2", "missing-run"].map(str::to_string).into();
+    // Also exercise negative results when some unrelated history has evicted.
     for evicted in [false, true] {
         db.mark_history_evicted();
         if evicted {
@@ -1756,6 +1802,7 @@ async fn selected_hot_projection_offset_and_connection_gather_share_reconstructi
         .hydrate_selected_hot_rows(rows, EventFilter::default())
         .await
         .unwrap();
+    // Archived fixture rows can require reconstruction reads, but not source reads.
     assert_eq!(rows.len(), expected.rows.len());
     let mut rows = rows;
     sort_chat_order(&mut rows);
@@ -1791,6 +1838,7 @@ async fn selected_hot_projection_offset_and_connection_gather_share_reconstructi
 #[tokio::test]
 async fn chat_pages_match_sources_and_preserve_chronological_ties() {
     let (db, _) = packed_db("seam-chat-pages").await;
+    // Row insertion order need not agree with created_at.
     db.execute(
         "UPDATE events SET created_at = 9 WHERE sequence = 6 AND run_id = 'run-1'",
         (),
@@ -1927,8 +1975,8 @@ async fn full_hot_scopes_use_one_cursor_across_reconstruction_batches() {
 async fn chronological_cursor_advances_past_a_fully_malformed_page() {
     let db = crate::storage::migrated_test_db("seam-chat-malformed-cursor").await;
     let events = seed_fixture_execution(&db, "seam-chat-malformed-cursor").await;
-    // WHY: SQLite integer affinity lets a historic row hold a non-integer sequence; the
-    // chronological key stays valid while decoding the Event fails.
+    // SQLite's integer affinity permits this historic malformed row. The
+    // chronological key remains valid while decoding the Event fails.
     db.execute(
         "UPDATE events SET sequence = 'malformed' WHERE id = ?1",
         (events.second_run,),
@@ -2092,6 +2140,8 @@ async fn cached_prefix_is_selected_before_any_body_fetch_or_reconstruction() {
             "offset={offset}"
         );
         if offset >= 6 {
+            // The prefix contains a gitcoord body that would need metadata
+            // queries. Its selection metadata must not fetch or reconstruct it.
             assert_read_cost(&db, before, (1, 1, 0));
         }
     }

@@ -1,3 +1,22 @@
+//! `run cairn://models/embed`: the embed door as a run item answers it.
+//!
+//! The orchestrator embeds ([`Orchestrator::embed_named`]); this module keeps
+//! what comes back where the caller works next. The whole reply, with the
+//! input texts, is put into the calling node's scratch as
+//! `embeddings/<stamp>-<id>.json`, and the vectors beside it as a float32
+//! `.npy` of shape `[N, dims]` ([`cairn_core::internal::node_scratch::put`]). The agent reads
+//! one line of description and the two paths, and works on the vectors in its
+//! next `run` without carrying them through its transcript. The item's `data`,
+//! which the SDKs return, still carries every vector, with the paths.
+//!
+//! Paths are said relative to `$TMPDIR`, never as one machine's absolute
+//! path: the scratch sits somewhere different on every machine, and the
+//! node's next batch may run on any of them.
+//!
+//! A reply that is not saved (the caller has no node scratch, passed
+//! `save: false`, or the scratch refused it) has no file to point at, so its
+//! text is the whole reply, as `data` is.
+
 use serde::{Deserialize, Serialize};
 
 use super::types::ItemOutcome;
@@ -7,18 +26,25 @@ use cairn_core_base::run_context::RunContext;
 
 const URI: &str = "cairn://models/embed";
 
+/// The scratch directory saved replies go in.
 const DIRECTORY: &str = "embeddings";
 
+/// The writer a saved reply names in the node's next sync line.
 const WRITER: &str = "models-embed";
 
+/// Where the door saved a reply, relative to the node's `$TMPDIR`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SavedEmbeddings {
+    /// The whole reply and the input texts.
     pub json: String,
+    /// The vectors as float32, `[N, dims]`. Absent only when the vectors are
+    /// not all `dims` wide, which no offer returns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub npy: Option<String>,
 }
 
+/// What the door answers in `data`: the facet's reply, and where it was saved.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EmbedReply<'a> {
@@ -28,6 +54,8 @@ struct EmbedReply<'a> {
     saved: Option<&'a SavedEmbeddings>,
 }
 
+/// The saved JSON: provenance first, so the head of the file says what it
+/// is, then the texts and their vectors in input order.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EmbedFile<'a> {
@@ -42,12 +70,17 @@ struct EmbedFile<'a> {
     vectors: &'a [Vec<f32>],
 }
 
+/// What became of saving a reply.
 enum Kept {
     Saved(SavedEmbeddings),
+    /// No node scratch to save into, or the caller passed `save: false`.
     Unsaved,
     Refused(String),
 }
 
+/// Answer a `cairn://models/embed` item, bounded by the item's timeout under
+/// the host-item cap. A timeout releases the caller at once, and the call it
+/// abandons sends no further request.
 pub(super) async fn run_embed(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -124,6 +157,7 @@ pub(super) async fn run_embed(
     }
 }
 
+/// Save `outcome` into the calling node's scratch.
 async fn keep(
     orch: &Orchestrator,
     run_context: Option<&RunContext>,
@@ -187,6 +221,7 @@ async fn keep(
     }
 }
 
+/// `N × D · model · provider · cost · latency`.
 fn describe(outcome: &EmbedOutcome) -> String {
     format!(
         "{} × {} · {} · {} · {} · {:.1}s",
@@ -220,6 +255,8 @@ fn where_saved(outcome: &EmbedOutcome, saved: &SavedEmbeddings) -> String {
     }
 }
 
+/// A dollar amount to three significant figures, since an embedding's cost
+/// is often a small fraction of a cent.
 fn usd(cost: f64) -> String {
     let decimals = match cost > 0.0 {
         true => (2 - cost.log10().floor() as i32).clamp(2, 10) as usize,
@@ -228,8 +265,10 @@ fn usd(cost: f64) -> String {
     format!("${cost:.decimals$}")
 }
 
-// WHY: NumPy format 1.0 with the header padded so the data is 64-byte aligned, because
-// consumers read it in place (`np.load`, or a `Float32Array` at the header offset).
+/// `vectors` as a NumPy `.npy` (format 1.0): little-endian float32 of shape
+/// `[N, dims]`, its data 64-byte aligned as NumPy writes it, so it loads
+/// with `np.load` and as a `Float32Array` at the offset the header gives.
+/// `None` when a vector is not `dims` wide.
 fn npy(vectors: &[Vec<f32>], dims: usize) -> Option<Vec<u8>> {
     if vectors.iter().any(|vector| vector.len() != dims) {
         return None;
@@ -238,6 +277,7 @@ fn npy(vectors: &[Vec<f32>], dims: usize) -> Option<Vec<u8>> {
         "{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, {dims}), }}",
         vectors.len()
     );
+    // The magic, version and length (10 bytes), the header, and its newline.
     let unpadded = 10 + header.len() + 1;
     header.push_str(&" ".repeat((64 - unpadded % 64) % 64));
     header.push('\n');
@@ -260,6 +300,8 @@ mod tests {
     use cairn_core::internal::orchestrator::embed::EmbedOutcome;
     use cairn_core::internal::orchestrator::Orchestrator;
 
+    /// Three 1536-wide vectors whose components each print with many digits,
+    /// so a text holding any of them would show it.
     fn vector(seed: usize) -> Vec<f32> {
         (0..1536)
             .map(|i| ((seed * 1536 + i) as f32 * 0.618_034).sin() * 0.087_654_32)
@@ -298,6 +340,7 @@ mod tests {
         super::run_embed(orch, context.as_ref(), super::URI.into(), args, None).await
     }
 
+    /// The bytes at `path` in the head of run `r`'s node scratch, if any.
     async fn in_scratch(orch: &Orchestrator, path: &str) -> Option<Vec<u8>> {
         let scratch =
             cairn_core::internal::node_scratch::resolve_scratch(orch, &orch.db.local, "j")
@@ -319,6 +362,7 @@ mod tests {
         Some(repo.run(["cat-file", "blob", &file.oid], None).unwrap())
     }
 
+    /// A `.npy` read back: its shape as the header declares it, and its data.
     fn read_npy(bytes: &[u8]) -> (String, Vec<f32>) {
         assert_eq!(&bytes[..8], b"\x93NUMPY\x01\x00");
         let offset = 10 + u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
@@ -349,6 +393,7 @@ mod tests {
         assert!(outcome.succeeded, "{}", outcome.body);
         let expected: Vec<Vec<f32>> = (0..3).map(vector).collect();
 
+        // Scripts see exactly the vectors they always did, and the paths.
         let data = outcome.data.clone().expect("the reply rides in data");
         let reply: EmbedOutcome = serde_json::from_value(data.clone()).unwrap();
         assert_eq!(reply.vectors, expected);
@@ -358,16 +403,19 @@ mod tests {
         let npy = saved.npy.clone().expect("a float32 copy beside the JSON");
         assert_eq!(npy, saved.json.replace(".json", ".npy"));
 
+        // The agent reads a line of description and where the vectors are.
         let text = &outcome.body;
         assert!(text.contains(&format!("$TMPDIR/{}", saved.json)), "{text}");
         let shown = expected
             .iter()
             .flatten()
             .map(f32::to_string)
+            // Long enough not to occur in a timestamp or a count by chance.
             .filter(|value| value.len() >= 8)
             .find(|value| text.contains(value.as_str()));
         assert_eq!(shown, None, "no vector component is in the text: {text}");
 
+        // The paths exist, and hold exactly what data does.
         let json = in_scratch(&orch, &saved.json)
             .await
             .expect("the JSON is in the node's scratch");
@@ -384,6 +432,7 @@ mod tests {
         assert_eq!(flat, reply.vectors.concat());
     }
 
+    /// With no file to point at, the text is the whole reply, as before.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unsaved_reply_is_whole_in_the_text() {
         let orch = hub().await;

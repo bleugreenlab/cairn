@@ -313,48 +313,25 @@ pub(crate) struct Origin {
     appearance: Option<AppearanceSnapshot>,
 }
 
+/// Who files a request: a live run, or the operator who started a
+/// stewardship round on an issue from the composer.
 #[derive(Clone, Copy)]
 pub(crate) enum Filer<'a> {
     Run(&'a CallbackRequest),
     Operator {
         origin: &'a OperatorOrigin,
-        from: OperatorSource<'a>,
+        issue_id: &'a str,
     },
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum OperatorSource<'a> {
-    Issue(&'a str),
-    StorageSettings,
 }
 
 impl Filer<'_> {
     async fn origin(self, orch: &Orchestrator) -> Result<Origin, String> {
         match self {
             Filer::Run(request) => origin(orch, request).await,
-            Filer::Operator {
-                origin,
-                from: OperatorSource::Issue(issue_id),
-            } => operator_filing_origin(orch, origin, issue_id).await,
-            Filer::Operator {
-                origin,
-                from: OperatorSource::StorageSettings,
-            } => Ok(settings_filing_origin(origin)),
+            Filer::Operator { origin, issue_id } => {
+                operator_filing_origin(orch, origin, issue_id).await
+            }
         }
-    }
-}
-
-// WHY: No destination or owner: delivery would retry forever on a
-// settings address, so the dialog reads the outcome from the live card.
-fn settings_filing_origin(operator: &OperatorOrigin) -> Origin {
-    Origin {
-        uri: STORAGE_SETTINGS_ORIGIN.into(),
-        home: String::new(),
-        owner: String::new(),
-        acting_thread_id: None,
-        run_id: String::new(),
-        principal: operator.principal().clone(),
-        appearance: Some(operator.appearance().clone()),
     }
 }
 
@@ -639,24 +616,6 @@ pub(crate) async fn file_for(
     file_inner(orch, Filer::Run(request), input, None, answered_by_call).await
 }
 
-pub async fn file_from_storage_settings(
-    orch: &Orchestrator,
-    operator: &OperatorOrigin,
-    input: FileOperatorRequest,
-) -> Result<FiledOperatorRequest, String> {
-    file_inner(
-        orch,
-        Filer::Operator {
-            origin: operator,
-            from: OperatorSource::StorageSettings,
-        },
-        input,
-        None,
-        false,
-    )
-    .await
-}
-
 /// Files a request whose frozen target Cairn built itself, never the filer:
 /// an `upstream_contribution` `adopt`, filed on behalf of the run naming the
 /// PR in an execution, or of the operator starting the round.
@@ -676,12 +635,11 @@ async fn file_inner(
     frozen: Option<String>,
     answered_by_call: bool,
 ) -> Result<FiledOperatorRequest, String> {
+    // An operator files the frozen `adopt` of the round it starts, and
+    // nothing else.
     let request = match filer {
         Filer::Run(request) => Some(request),
-        Filer::Operator {
-            from: OperatorSource::Issue(_),
-            ..
-        } => {
+        Filer::Operator { .. } => {
             let adopt = input.kind == RequestKind::UpstreamContribution
                 && !answered_by_call
                 && frozen.as_deref().is_some_and(|frozen| {
@@ -693,37 +651,7 @@ async fn file_inner(
             }
             None
         }
-        Filer::Operator {
-            from: OperatorSource::StorageSettings,
-            ..
-        } => {
-            let slot = input.kind == RequestKind::SecretSlot
-                && frozen.is_none()
-                && !answered_by_call
-                && input.target.as_ref().is_some_and(|target| {
-                    serde_json::from_value::<cairn_common::secret_slot::SecretSlotTarget>(
-                        target.clone(),
-                    )
-                    .is_ok_and(|target| {
-                        target.slot.consumer
-                            == cairn_common::secret_slot::SlotConsumerSpec::StorageBackend
-                            && !target.rotate
-                            && target.suggested_import.is_none()
-                    })
-                });
-            if !slot {
-                return Err("From Settings → Storage the operator files only a storage_backend secret_slot; nothing was filed".into());
-            }
-            None
-        }
     };
-    let settings = matches!(
-        filer,
-        Filer::Operator {
-            from: OperatorSource::StorageSettings,
-            ..
-        }
-    );
     let kind = input.kind;
     let run_request = move || {
         request.ok_or_else(|| format!("{} is filed by a run, not by the operator", kind.as_str()))
@@ -783,12 +711,7 @@ async fn file_inner(
     let slot = match input.kind {
         RequestKind::SecretSlot => {
             let slot = secret_slot::freeze(orch, input.target.as_ref()).await?;
-            let answered = if settings {
-                secret_slot::filled_for_settings(orch, &slot).await?
-            } else {
-                secret_slot::already_filled(orch, &slot).await?
-            };
-            if let Some(id) = answered {
+            if let Some(id) = secret_slot::already_filled(orch, &slot).await? {
                 return Ok(FiledOperatorRequest {
                     request: require_request(orch, &id).await?,
                     contribution_id: String::new(),
@@ -1010,12 +933,9 @@ async fn file_inner(
         contribution,
     };
     if request.is_none() {
-        let filed = if settings {
-            store::file_operator_slot(&orch.db.local, &normalized, now()).await
-        } else {
-            store::file_operator_adopt(&orch.db.local, &normalized, now()).await
-        };
-        let mut filed = filed.map_err(|error| error.to_string())?;
+        let mut filed = store::file_operator_adopt(&orch.db.local, &normalized, now())
+            .await
+            .map_err(|error| error.to_string())?;
         filed.request = require_request(orch, &filed.request.id).await?;
         return Ok(filed);
     }

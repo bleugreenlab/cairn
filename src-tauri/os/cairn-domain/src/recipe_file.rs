@@ -4,7 +4,6 @@ use uuid::Uuid;
 
 use crate::allotment::{retired_model_key, AllotmentEntry, NodeConstraints};
 use crate::decision::{DecisionNode, DecisionQuestion, Thresholds};
-use crate::slugify;
 
 use super::{
     default_branch_targets, is_legacy_ai_condition, legacy_port_handle, ActionNodeConfig,
@@ -13,6 +12,17 @@ use super::{
     ContextNodeConfig, EventFilter, NodePosition, Recipe, RecipeEdge, RecipeEdgeType, RecipeNode,
     RecipeNodeType, RecipeTrigger, ScheduleConfig, SchemaConfig, TriggerConfig, TriggerScope,
 };
+
+fn slugify(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
 
 fn generate_readable_ids(nodes: &[RecipeNode]) -> HashMap<String, String> {
     let mut id_map: HashMap<String, String> = HashMap::new();
@@ -1161,17 +1171,6 @@ impl RecipeFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nodes_whose_names_slug_alike_keep_distinct_readable_ids() {
-        let mut recipe = make_test_recipe();
-        recipe.nodes[0].name = "日本".into();
-        let mut twin = recipe.nodes[0].clone();
-        twin.id = "twin".into();
-        recipe.nodes.push(twin);
-        let ids = generate_readable_ids(&recipe.nodes);
-        assert_ne!(ids[&recipe.nodes[0].id], ids["twin"]);
-    }
 
     fn make_test_recipe() -> Recipe {
         Recipe {

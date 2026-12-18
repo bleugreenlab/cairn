@@ -1,12 +1,26 @@
+//! Command redaction for safe logging.
+
+/// Redact common secret patterns from a command string for safe logging.
+///
+/// Replaces values matching bearer tokens, API keys, export statements with
+/// secret-like variable names, and password flags with `[REDACTED]`.
+///
+/// This is intentionally conservative — it only redacts well-known patterns
+/// to avoid false positives that would make logs unreadable.
 pub fn redact_command(command: &str) -> String {
     use regex::Regex;
     use std::sync::LazyLock;
 
     static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         vec![
+            // Bearer tokens: "Bearer sk-abc123..." or "Bearer eyJ..."
+            // [^\s'"]+ avoids eating surrounding quotes
             Regex::new(r#"(?i)(Bearer\s+)[^\s'"]+"#).unwrap(),
+            // API key patterns: sk-..., sk_live_..., etc.
             Regex::new(r"\bsk[-_][a-zA-Z0-9._-]{8,}\b").unwrap(),
+            // export KEY=value, export SECRET=value, export TOKEN=value, export PASSWORD=value
             Regex::new(r"(?i)(export\s+[A-Z_]*(?:KEY|SECRET|TOKEN|PASSWORD)\s*=)\S+").unwrap(),
+            // --password=value or --password value
             Regex::new(r"(?i)(--password[= ])\S+").unwrap(),
         ]
     });
@@ -15,6 +29,7 @@ pub fn redact_command(command: &str) -> String {
     for pattern in PATTERNS.iter() {
         result = pattern
             .replace_all(&result, |caps: &regex::Captures| {
+                // Preserve the prefix (e.g., "Bearer ", "export API_KEY=", "--password=")
                 if let Some(prefix) = caps.get(1) {
                     format!("{}[REDACTED]", prefix.as_str())
                 } else {

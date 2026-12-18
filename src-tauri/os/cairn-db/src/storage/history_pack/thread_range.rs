@@ -1,3 +1,5 @@
+//! Canonical whole-session eligibility for thread history. These routines only
+//! read hot history; invalidation removes unevicted catalog entries, never history.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::write::ThreadRange;
@@ -35,6 +37,7 @@ pub struct RangeBuild {
     pub skips: Vec<RangeSkip>,
 }
 
+/// Stable job-id cursor, independent of the execution source's cursor.
 pub async fn owners(db: &LocalDb, after_job_id: &str, limit: usize) -> DbResult<Vec<ThreadOwner>> {
     db.query_all(
         "SELECT j.id, t.name FROM jobs j JOIN threads t ON t.id = j.thread_id
@@ -143,6 +146,8 @@ async fn session_runs(db: &LocalDb, session: &str) -> DbResult<BTreeSet<String>>
         )
         .await?,
     );
+    // Event ownership can survive even when neither the run nor a turn names
+    // this session. Discover it here; post-build closure remains a backstop.
     let mut after = 0;
     loop {
         let page = db
@@ -172,6 +177,8 @@ struct Task {
     sessions: Vec<String>,
 }
 
+/// Walk every parent (even nonterminal parents), but never an unbounded graph.
+/// Exhausting the bound refuses this owner rather than silently losing children.
 async fn tasks(db: &LocalDb, owner: &str) -> DbResult<Option<Vec<Task>>> {
     let mut result = Vec::new();
     let mut queue = vec![(owner.to_string(), 0)];
@@ -247,6 +254,8 @@ async fn tasks(db: &LocalDb, owner: &str) -> DbResult<Option<Vec<Task>>> {
     Ok(Some(result))
 }
 
+/// Cut by the newest *applied generation's source session*, never by compaction
+/// timestamps or turn block indexes. Cutoff is an epoch-second hot-window bound.
 pub async fn build_ranges(
     db: &LocalDb,
     owner: &ThreadOwner,
@@ -322,6 +331,7 @@ pub async fn build_ranges(
             }
         }
     }
+    // An invalid suffix can pull earlier sessions back through any number of straddles.
     loop {
         let old = end;
         for run in runs.values() {
@@ -356,6 +366,8 @@ pub async fn build_ranges(
     let target = max_pack_bytes / 2;
     let mut pending: Option<RangeCandidate> = None;
     while start < remaining.len() {
+        // Connected sessions occupy an interval: unrelated sessions between a
+        // straddle's ends stay with that component, preserving consecutive ranges.
         let mut stop = start + 1;
         loop {
             let old = stop;
@@ -409,6 +421,8 @@ pub async fn build_ranges(
             start = stop;
             continue;
         }
+        // Tasks are indivisible too. A large task is named and deferred without
+        // preventing its owner's closed session history from packing.
         let mut keep = Vec::new();
         for task in task_pool {
             if task.created > resolved_at {
@@ -468,9 +482,12 @@ pub async fn build_ranges(
     Ok(result)
 }
 
+/// Session-keyed bounded pages avoid both bound IN lists and DISTINCT sorters.
 pub(super) const EVENT_CLOSURE_SQL: &str =
     "SELECT rowid, run_id FROM events WHERE session_id = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3";
 
+/// Recheck under the archival permit, and again with the built manifest before
+/// publication. Returns a standing-skip reason, or None when the range is closed.
 pub async fn validate_candidate(
     db: &LocalDb,
     candidate: &RangeCandidate,
@@ -598,6 +615,12 @@ pub(super) const STALE_TASK_SQL: &str = "SELECT 1 FROM runs r WHERE r.job_id = ?
      AND NOT EXISTS (SELECT 1 FROM history_tier_runs m JOIN history_tier h ON h.scope_id=m.scope_id
                      WHERE m.run_id=r.id) LIMIT 1";
 
+/// Owner probes are restricted to packed sessions: its live tail is expected.
+/// Task probes cover the whole job, so reopening cannot leave a stale pack.
+/// This detects unmapped runs, not late appends to an already mapped run.
+///
+/// A range packed before its reconstruction outcomes were recorded is stale
+/// too: rebuilding it records them, once, from the same hot history.
 pub async fn is_stale(db: &LocalDb, scope_id: &str) -> DbResult<bool> {
     let Some((owner, unrecorded)) = db
         .query_opt(
@@ -640,6 +663,7 @@ pub async fn is_stale(db: &LocalDb, scope_id: &str) -> DbResult<bool> {
             }
         }
     }
+    // A task with no session still has run mappings.
     let jobs = db.query_all(
         "SELECT r.job_id FROM history_tier_runs m JOIN runs r ON r.id=m.run_id WHERE m.scope_id=?1",
         (scope_id.to_string(),), |r| r.opt_text(0),
@@ -658,6 +682,8 @@ pub async fn is_stale(db: &LocalDb, scope_id: &str) -> DbResult<bool> {
     Ok(false)
 }
 
+/// The guard and mapping removal share a retrying transaction. Evicted scopes
+/// and their mappings are immutable. Unreferenced store objects remain for GC.
 pub async fn invalidate_unevicted(db: &LocalDb, scope_id: &str) -> DbResult<bool> {
     let id = scope_id.to_string();
     db.write(move |conn| {

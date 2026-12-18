@@ -646,7 +646,7 @@ pub(crate) const RECIPE_CONTENT: KeySpec = KeySpec::new(
 pub(crate) const RECIPE_ID: KeySpec = KeySpec::new(
     "id",
     KeyType::Str,
-    "filename id (ASCII letters, digits, `-`, `_`); defaults to an ASCII slug of the YAML name",
+    "filename id; defaults to slugify(name from the YAML)",
 );
 pub(crate) const RECIPE_OLD_STRING: KeySpec = KeySpec::new(
     "old_string",

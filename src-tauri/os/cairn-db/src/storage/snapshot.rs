@@ -1,3 +1,23 @@
+//! A crash-consistent copy of the live database set, taken by copy-on-write
+//! clones while one read transaction holds the set still.
+//!
+//! Under MVCC every transaction, a read included, holds the engine's
+//! checkpoint lock in read mode, and only a TRUNCATE checkpoint rewrites the
+//! main file and the `-wal`. While a read is open, then, those two files do not
+//! change, and writers only append to the `-log`. Cloning the three files at
+//! that moment yields a set equal to what a power cut would have left: the
+//! main file and `-wal` exactly, and a `-log` whose torn tail, if any, the
+//! engine's recovery discards on open.
+//!
+//! The read is declared as a [`MaintenanceRead::BackupSnapshot`], so a
+//! checkpoint pass that lands while it is open returns at once instead of
+//! closing the connection gate and stalling every call while it waits on a
+//! read it cannot outlast.
+//!
+//! There is no byte-copy fallback. A volume that cannot clone, or a clone that
+//! outlives its deadline, fails the capture and leaves nothing behind, so the
+//! live checkpoint is never held across a slow copy.
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -6,9 +26,14 @@ use cairn_common::cow::{self, CowSupport};
 use super::local_db::require_db_path;
 use super::{db_set_paths, DbError, LocalDb, MaintenanceRead};
 
+/// What [`LocalDb::clone_snapshot`] captured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotReport {
+    /// Each member of the set that existed, by file name, with the size its
+    /// clone has.
     pub files: Vec<(String, u64)>,
+    /// How long the read transaction was open: the only time the capture
+    /// touches the live database.
     pub lock_held: Duration,
 }
 
@@ -29,9 +54,12 @@ pub enum SnapshotError {
     Db(#[from] DbError),
 }
 
+/// One member of the set to clone: where it is, and where its clone goes.
 pub type CloneJob = (PathBuf, PathBuf);
 
 impl LocalDb {
+    /// Clone this database's set to `dest` (a `.db` path whose set does not
+    /// exist) under one held read transaction. See the module docs.
     pub async fn clone_snapshot(
         &self,
         dest: &Path,
@@ -41,6 +69,9 @@ impl LocalDb {
             .await
     }
 
+    /// [`Self::clone_snapshot`] with the volume probe and the clone supplied,
+    /// so a test can stand in a volume that cannot clone or observe the
+    /// database while the read is held.
     pub(crate) async fn clone_snapshot_using<F>(
         &self,
         dest: &Path,
@@ -78,6 +109,8 @@ impl LocalDb {
         conn.execute(self.concurrent_begin(), ())
             .await
             .map_err(DbError::from)?;
+        // `BEGIN` alone defers the snapshot; a read takes it, and with it the
+        // checkpoint lock.
         let held = async {
             let mut rows = conn.query("SELECT count(*) FROM sqlite_master", ()).await?;
             while rows.next().await?.is_some() {}
@@ -134,6 +167,8 @@ fn parent_dir(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Clone each member that exists. A sidecar may be absent (a folded `-log`,
+/// a fresh set's `-wal`), and an absent member has no clone.
 fn clone_members(jobs: &[CloneJob]) -> Result<(), SnapshotError> {
     for (from, to) in jobs {
         if !from.exists() {
@@ -178,6 +213,14 @@ mod tests {
         Arc::new(db)
     }
 
+    /// The probe the backup's capture rests on. While clones are taken back to
+    /// back, one writer commits rows numbered 1, 2, 3... each in its own
+    /// transaction, a second writer adds unrelated load, and a checkpointer
+    /// tries a TRUNCATE every 20 ms. Every clone must open, pass
+    /// `quick_check`, and hold exactly a gap-free prefix of the numbered rows:
+    /// the set it captured is one committed state, not a main file and `-wal`
+    /// from one moment and a `-log` from another. And while a capture holds
+    /// its read, neither the gated pass nor a raw TRUNCATE may checkpoint.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn clones_taken_under_concurrent_writes_and_checkpoints_are_committed_prefixes() {
         let temp = tempfile::tempdir().unwrap();
@@ -265,6 +308,11 @@ mod tests {
                             "{pass}"
                         );
                         assert!(!pass.succeeded(), "{pass}");
+                        // Below the gate: the engine itself must refuse a
+                        // TRUNCATE while the capture's read holds the
+                        // checkpoint lock.
+                        // It waits out the connection's busy timeout (five
+                        // seconds) before reporting `database is locked`.
                         let raw = runtime
                             .block_on(probe_db.consume_query("PRAGMA wal_checkpoint(TRUNCATE)"));
                         assert!(raw.is_err(), "a TRUNCATE checkpointed under a held capture");
@@ -312,6 +360,8 @@ mod tests {
         assert!(logged > 0, "no capture carried a live -log to recover");
     }
 
+    /// A volume that cannot clone refuses the capture before the database is
+    /// touched, and leaves nothing at the destination.
     #[tokio::test]
     async fn an_unsupported_volume_refuses_the_capture_and_leaves_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -339,6 +389,7 @@ mod tests {
         }
         assert_eq!(db.maintenance_read_open(), None);
 
+        // A clone that fails partway removes what it made.
         let error = db
             .clone_snapshot_using(
                 &dest,

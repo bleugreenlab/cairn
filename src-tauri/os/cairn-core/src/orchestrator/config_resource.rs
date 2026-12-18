@@ -619,28 +619,6 @@ pub(crate) fn get_config<R: ConfigResource>(
     Ok(None)
 }
 
-pub(crate) fn refuse_existing_target<R: ConfigResource>(
-    project: Option<&ProjectWrite>,
-    workspace_root: &Path,
-    id: &str,
-) -> Result<(), String> {
-    let layer_root = project
-        .and_then(|write| write.roots().project.as_ref())
-        .map_or(workspace_root, |layer| layer.definitions_root.as_path());
-    if !R::target_exists(layer_root, id) {
-        return Ok(());
-    }
-    Err(format!(
-        "{} `{id}` already exists {}; nothing was changed.",
-        title_case(R::ENTITY_TYPE),
-        if project.is_some() {
-            "in this project"
-        } else {
-            "in the workspace"
-        }
-    ))
-}
-
 pub(crate) fn create_config<R: ConfigResource>(
     orch: &Orchestrator,
     input: R::CreateInput,
@@ -666,7 +644,6 @@ pub(crate) fn create_config<R: ConfigResource>(
         .as_ref()
         .map_or(&workspace_roots, ProjectWrite::roots);
     let id = R::create_id(&input);
-    refuse_existing_target::<R>(project.as_ref(), &write_root, &id)?;
     let now = now_timestamp();
     let origin = scope_origin(roots);
     let file = R::build_create_file(input, id.clone(), origin, now);
@@ -1402,7 +1379,24 @@ pub(crate) fn copy_config<R: ConfigResource>(
         .as_ref()
         .map_or(&workspace_roots, ProjectWrite::roots);
 
-    refuse_existing_target::<R>(project.as_ref(), &save_base, target_id)?;
+    // The target layer's own directory: the project's selected definitions
+    // root (a staged store copy, or the checkout's `.cairn`), else the
+    // workspace root itself.
+    let layer_root = roots.project.as_ref().map_or(save_base.as_path(), |layer| {
+        layer.definitions_root.as_path()
+    });
+    if R::target_exists(layer_root, target_id) {
+        return Err(format!(
+            "{} '{}' already exists at {}",
+            title_case(R::ENTITY_TYPE),
+            target_id,
+            if project.is_some() {
+                "this project"
+            } else {
+                "workspace scope"
+            }
+        ));
+    }
 
     let now = now_timestamp();
     let origin = scope_origin(roots);

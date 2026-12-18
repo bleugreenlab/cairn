@@ -1,3 +1,19 @@
+//! Which machine serves a machine-service MCP call (`cairn://mcp/axon/<tool>`).
+//!
+//! A machine service is one MCP server that several machines may each run, and
+//! each machine's catalog is its own: capability differs by platform. A call is
+//! routed to exactly one machine, chosen by the batch's call-level `executor`
+//! selector (`{name}` or `{os}`), and needs none when exactly one machine serves
+//! the server. Several serving machines and no selector is refused rather than
+//! guessed: the call drives a screen, and the wrong screen is not a retry.
+//!
+//! The route is settled for the whole batch before any item runs, so a refusal
+//! runs nothing, and every refused item is named in that one refusal.
+//!
+//! A node's placement default never routes these calls. A default says where an
+//! agent's tree-bound work runs; which desktop a call drives is the call's own
+//! choice.
+
 use super::types::{McpRoute, RunSpec};
 use cairn_common::executor_protocol::{executor_names_match, ExecutorSelector};
 use cairn_config::fleet::MachineServiceKey;
@@ -7,6 +23,10 @@ use cairn_core::internal::project_services::supervisor::machine::{
 };
 use std::collections::BTreeMap;
 
+/// Whether `instance` takes a call: its resident speaks MCP and is ready or
+/// degraded. Degraded routes on purpose: a slow probe or a crash backoff may
+/// still answer, and a call that fails says so itself. Every other state names
+/// itself in the refusal instead.
 pub(crate) fn serves(instance: &MachineServiceInstance) -> bool {
     instance.serves_mcp
         && matches!(
@@ -15,12 +35,20 @@ pub(crate) fn serves(instance: &MachineServiceInstance) -> bool {
         )
 }
 
+/// Whether `instance` takes a call that names its machine. Every serving
+/// machine does, and so does one waiting for its operator: its resident is up
+/// (the state is reached only once it serves) and has merely reported that it
+/// lacks a grant, so it can still answer, most usefully with the request for
+/// that grant (Axon's `permit`). It never counts as serving for a call that does
+/// not name it, because it is not ready to do the work.
 pub(crate) fn takes_named_call(instance: &MachineServiceInstance) -> bool {
     serves(instance)
         || (instance.serves_mcp
             && matches!(instance.state, InstanceState::WaitingForOperator { .. }))
 }
 
+/// The note a refusal adds when a machine waits for its operator: it can still
+/// be named, which is how the grant it waits on gets asked for.
 fn waiting_note<'a>(
     server: &str,
     instances: impl IntoIterator<Item = &'a MachineServiceInstance>,
@@ -40,6 +68,7 @@ fn waiting_note<'a>(
     }
 }
 
+/// The `executor.os` vocabulary for a target triple.
 fn os_of_target(target: &str) -> Option<&'static str> {
     if target.contains("apple-darwin") {
         Some("macos")
@@ -52,6 +81,7 @@ fn os_of_target(target: &str) -> Option<&'static str> {
     }
 }
 
+/// The platform `machine` runs, when anything names its target.
 pub(crate) fn machine_os(machine: &str, machines: &[MachineCandidate]) -> Option<&'static str> {
     machines
         .iter()
@@ -60,6 +90,7 @@ pub(crate) fn machine_os(machine: &str, machines: &[MachineCandidate]) -> Option
         .and_then(os_of_target)
 }
 
+/// `local (macos, ready)`: a machine as a refusal names it.
 fn describe(instance: &MachineServiceInstance, machines: &[MachineCandidate]) -> String {
     match machine_os(&instance.machine, machines) {
         Some(os) => format!("{} ({os}, {})", instance.machine, instance.state.sentence()),
@@ -84,6 +115,8 @@ fn example(server: &str, tool: &str, machine: &str) -> String {
     )
 }
 
+/// The selector keys that place tree-bound work and say nothing about which
+/// machine serves a call, when the selector carries one.
 fn placement_only_key(selector: &ExecutorSelector) -> Option<&'static str> {
     if !selector.required_toolchains.is_empty() {
         Some("requiredToolchains")
@@ -98,6 +131,7 @@ fn placement_only_key(selector: &ExecutorSelector) -> Option<&'static str> {
     }
 }
 
+/// The one instance of `server` that takes a call to `tool`, or the refusal.
 pub(crate) fn route<'a>(
     server: &str,
     tool: &str,
@@ -227,6 +261,8 @@ pub(crate) fn route<'a>(
         }
     };
 
+    // An empty catalog is no evidence: a probe that failed and one that has
+    // not run yet both leave one. Only a listing that came back can refute.
     if !chosen.catalog.is_empty() && !chosen.catalog.iter().any(|item| item.name == tool) {
         let mut tools: Vec<&str> = chosen
             .catalog
@@ -244,6 +280,11 @@ pub(crate) fn route<'a>(
     Ok(chosen)
 }
 
+/// Route every machine-service item in a batch, before any item runs: set each
+/// one's machine and name it in the item's header, or refuse the whole batch,
+/// naming every item that could not be routed.
+///
+/// `instances_for` reads a service's instance set; it is asked once per key.
 pub(crate) fn route_batch(
     resolved: &mut [(String, Result<RunSpec, String>)],
     selector: Option<&ExecutorSelector>,
@@ -277,6 +318,9 @@ pub(crate) fn route_batch(
     }
 }
 
+/// Why a batch's call-level `executor` cannot apply, when it is not a
+/// tree-bound batch: it chooses a machine only for machine-service calls, so
+/// every other host item is named.
 pub(crate) fn host_selector_refusal(
     resolved: &[(String, Result<RunSpec, String>)],
 ) -> Option<String> {
@@ -387,6 +431,7 @@ mod tests {
             instance("bgsrv-mac", waiting(), &[]),
         ];
         assert_eq!(routed(&instances, None), Ok("local"));
+        // A degraded machine is in the routing set.
         let degraded = [instance(
             "local",
             InstanceState::Degraded {
@@ -423,6 +468,8 @@ mod tests {
             instance("bgsrv-mac", waiting(), &[]),
         ];
         routed(&instances, Some(&named("bglab-ub"))).unwrap_err();
+        // A machine waiting for its operator takes a call that names it (the
+        // request for its grant), but one that is merely starting does not.
         assert_eq!(
             routed(&instances, Some(&named("BGSRV-Mac"))),
             Ok("bgsrv-mac")
@@ -496,6 +543,8 @@ mod tests {
         }
     }
 
+    /// Every refused item is named in the one refusal, and the instance set is
+    /// read once per service however many items name it.
     #[test]
     fn a_batch_refusal_names_every_item_that_could_not_be_routed() {
         let reads = std::cell::Cell::new(0);

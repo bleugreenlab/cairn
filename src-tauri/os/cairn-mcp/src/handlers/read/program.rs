@@ -1,3 +1,25 @@
+//! Reads composed for a program rather than a model.
+//!
+//! A JavaScript cell's `read`/`readMany` lands in code that parses it, so it
+//! takes the same targets through the same production as `read`
+//! ([`super::batch::produce_targets`]): the same admission, URI resolution,
+//! status projections, producer pagination and fence. What it does not take is
+//! anything that exists to protect or account for a model's context: no
+//! delivery-budget water-filling, no affordance blocks or session collapse,
+//! no reminders, no opened-search bookkeeping and no per-target log line.
+//!
+//! In their place are explicit byte ceilings. A target whose content exceeds
+//! [`ProgramReadLimits::target_bytes`], or that would carry the call past
+//! [`ProgramReadLimits::total_bytes`], is a per-target error with no body: a
+//! program is never handed part of a target as though it were the whole. The
+//! producer's own page (`offset`/`limit`, a record page, a `grep` window) is
+//! still a complete answer to what was asked, and its next page is
+//! [`ProgramReadResult::continuation`].
+//!
+//! A program read never asks for permission. A target only a fence prompt
+//! could open is refused before anything is recorded, naming the top-level
+//! `read` as the way to ask; a suspension is never turned into content.
+
 use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
 use serde::Serialize;
 
@@ -6,10 +28,14 @@ use cairn_core::internal::orchestrator::Orchestrator;
 
 use super::{view, FenceAsk, Produced};
 
+/// Bounds on what one program read may carry back into a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgramReadLimits {
+    /// Targets one call may name.
     pub max_targets: usize,
+    /// Bytes one target's body may carry.
     pub target_bytes: usize,
+    /// Bytes every body and error of the call may carry together.
     pub total_bytes: usize,
 }
 
@@ -27,15 +53,21 @@ impl Default for ProgramReadLimits {
     }
 }
 
+/// One target's result, in the position its target had in the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgramReadResult {
+    /// The target as the program named it.
     pub target: String,
+    /// The address that was read, after home-relative resolution and any
+    /// rename or alias carried it elsewhere.
     pub uri: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ProgramReadError>,
+    /// The target that reads the next page, when the producer's page is not
+    /// the last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
     pub unit: NaturalUnit,
@@ -43,10 +75,14 @@ pub struct ProgramReadResult {
     pub total_units: Option<usize>,
     pub shown_units: usize,
     pub offset: usize,
+    /// What the read changed in the request to carry it out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub adjustments: Vec<String>,
+    /// What the producer says about how it reached the answer.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Stored image references the target produced, in order. Only an image
+    /// Cairn stored is listed; its bytes never enter the program.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
 }
@@ -61,17 +97,30 @@ pub struct ProgramReadError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProgramReadErrorCode {
+    /// The target's own failure: missing, refused, malformed.
     Target,
+    /// The target's body exceeds the per-target ceiling.
     TargetCeiling,
+    /// The call's earlier results already spent the aggregate ceiling.
     AggregateCeiling,
+    /// Only a fence permission could open the target, and a program read
+    /// cannot ask for one. Nothing was recorded.
     PermissionRequired,
+    /// Reading the target would start or change something (an MCP server, a
+    /// browser session, a terminal cursor). It was not read.
     TopLevelOnly,
 }
 
+/// Why a program read answered nothing at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgramReadRefusal {
     NoTargets,
-    TooManyTargets { count: usize, max: usize },
+    TooManyTargets {
+        count: usize,
+        max: usize,
+    },
+    /// A producer suspended on a permission despite the read never asking.
+    /// Nothing after it was produced and nothing is returned as content.
     Suspended,
 }
 
@@ -92,8 +141,15 @@ impl std::fmt::Display for ProgramReadRefusal {
     }
 }
 
+/// The longest error message one result carries. A producer's refusal can
+/// echo its input; the program gets the start and end of it, marked.
 const ERROR_MESSAGE_BYTES: usize = 8 * 1024;
 
+/// Read `paths` for a program, in order, one result per target.
+///
+/// `request` is an already admitted request carrying the calling run's
+/// identity: every target is authorized and resolved as that caller's own
+/// `read` of it would be.
 pub async fn compose_program_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -120,6 +176,8 @@ pub async fn compose_program_read(
     .await;
     let (mut results, mut held) = accountant.finish()?;
 
+    // Promotion stores each image in the project's content store, so only a
+    // target whose content was accepted has its images stored.
     let mut segments: Vec<ReadSegment> = held
         .iter_mut()
         .map(|(_, images)| images_only(images))
@@ -151,12 +209,20 @@ fn images_only(images: &mut Vec<cairn_common::read::ImageBlock>) -> ReadSegment 
     }
 }
 
+/// Charges each target against the ceilings as it is produced, in input
+/// order, so a refused target's content is dropped before the next one is
+/// produced. What the call holds at any moment is what it has accepted (at
+/// most [`ProgramReadLimits::total_bytes`]) plus the one target in hand.
 struct Accountant<'a> {
     paths: &'a [String],
     limits: ProgramReadLimits,
+    /// One slot per target; a slot still empty at the end was never produced.
     results: Vec<Option<ProgramReadResult>>,
+    /// Each accepted target's images, held for promotion, by result index.
     held: Vec<(usize, Vec<cairn_common::read::ImageBlock>)>,
     spent: usize,
+    /// The target that passed the aggregate ceiling; nothing after it is
+    /// produced.
     exhausted_at: Option<usize>,
     suspended: bool,
 }
@@ -215,6 +281,8 @@ impl<'a> Accountant<'a> {
             self.results[index] = Some(result);
             return Next::Continue;
         }
+        // Image bytes never reach the program, but the call holds them until
+        // promotion, so they count against the same ceilings.
         let bytes = segment.body.len()
             + segment.history.as_deref().map_or(0, str::len)
             + segment
@@ -258,6 +326,9 @@ impl<'a> Accountant<'a> {
             };
         }
         self.spent += bytes;
+        // The whole-read renderer cuts nothing; it is asked only for the page
+        // metadata (the continuation above all) a reader's read would carry,
+        // from the segment with its body intact and without its image bytes.
         let meta = view::assemble(
             vec![ReadSegment {
                 body: segment.body.clone(),
@@ -287,6 +358,8 @@ impl<'a> Accountant<'a> {
         Next::Continue
     }
 
+    /// One result per target, the targets after an exhausted ceiling refused
+    /// unread. A suspension anywhere answers nothing.
     #[allow(clippy::type_complexity)]
     fn finish(
         mut self,
@@ -326,6 +399,10 @@ impl<'a> Accountant<'a> {
     }
 }
 
+/// An error charged against the aggregate ceiling, cut to
+/// [`ERROR_MESSAGE_BYTES`] with a visible marker. Errors are short and always
+/// delivered, so the aggregate may run past its ceiling by error text alone,
+/// never by content.
 fn charge(
     spent: &mut usize,
     code: ProgramReadErrorCode,
@@ -384,6 +461,9 @@ mod tests {
         targets.iter().map(|target| (*target).to_string()).collect()
     }
 
+    /// A program gets every target in order, a body past any model delivery
+    /// limit whole, per-target errors in place, and the producer's own
+    /// pagination as a continuation.
     #[tokio::test]
     async fn results_are_ordered_whole_and_keep_producer_pagination() {
         let orch = seeded_orch().await;
@@ -433,11 +513,14 @@ mod tests {
             "{page:?}"
         );
 
+        // The serialized form is what a program receives.
         let json = serde_json::to_value(&results[1]).unwrap();
         assert_eq!(json["error"]["code"], "target");
         assert!(json.get("body").is_none());
     }
 
+    /// A target over the per-target ceiling, and every target from the one
+    /// that would pass the aggregate ceiling, is an error with no body.
     #[tokio::test]
     async fn ceilings_are_visible_errors_never_partial_bodies() {
         let orch = seeded_orch().await;
@@ -454,6 +537,7 @@ mod tests {
         let limits = ProgramReadLimits {
             max_targets: 8,
             target_bytes: 1_000,
+            // `a`, the refusal of `big`, and `b` fit; `c` would pass it.
             total_bytes: 900,
         };
         let results = compose_program_read(
@@ -475,6 +559,8 @@ mod tests {
                 Some(ProgramReadErrorCode::TargetCeiling),
                 None,
                 Some(ProgramReadErrorCode::AggregateCeiling),
+                // A later target that would fit is still not read: the call
+                // stops delivering at the first target past the ceiling.
                 Some(ProgramReadErrorCode::AggregateCeiling),
             ]
         );
@@ -492,6 +578,8 @@ mod tests {
             .contains("offset"));
     }
 
+    /// Reads that would start or change something are refused in place,
+    /// before production, and everything around them is still read.
     #[tokio::test]
     async fn effectful_targets_are_refused_before_production() {
         for target in [
@@ -550,6 +638,9 @@ mod tests {
         );
     }
 
+    /// A target only a prompt could open is refused in place, naming the
+    /// top-level read; a suspension anywhere refuses the whole call so no
+    /// pending permission reads as an answer.
     #[test]
     fn a_permission_is_refused_in_place_and_a_suspension_answers_nothing() {
         let file = |uri: &str| {
@@ -578,6 +669,7 @@ mod tests {
         assert!(results[0].body.is_none());
         assert_eq!(results[1].body.as_deref(), Some("ok"));
 
+        // A suspension stops production and answers nothing.
         let mut accountant = Accountant::new(&targets, ProgramReadLimits::DEFAULT);
         accountant.take(0, file("file:ok"));
         assert!(matches!(

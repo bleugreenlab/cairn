@@ -1,11 +1,22 @@
+//! A project's open top-level threads: the audience of a project-wide notice
+//! and the thread that takes what is owed to the project but addressed to
+//! none of its threads.
+//!
+//! A child thread reports to its parent, so a project-wide notice reaches the
+//! parent and never the child (tenet 1510). A closed thread hears nothing.
+
 use super::{DbResult, LocalDb, RowExt, TrackedConnection};
 use turso::params;
 
-// WHY: thread ids are random, so rowid breaks a tie between threads born in one second.
+/// The project (`?1`)'s open top-level threads, longest standing first.
+/// Thread ids are random, so `rowid` breaks a tie between two threads born in
+/// the same second.
 const OPEN_TOP_LEVEL_THREADS: &str = "FROM threads
      WHERE project_id = ?1 AND status != 'closed' AND parent_thread_id IS NULL
      ORDER BY created_at, rowid";
 
+/// The project's oldest open top-level thread, as `(id, name)`, whatever it
+/// is called. `None` when the project has no open thread.
 pub async fn oldest_open_thread_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -22,6 +33,7 @@ pub async fn oldest_open_thread_conn(
         .transpose()
 }
 
+/// Every open top-level thread of the project, by id, longest standing first.
 pub async fn open_top_level_threads_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -39,6 +51,8 @@ pub async fn open_top_level_threads_conn(
     Ok(threads)
 }
 
+/// Whether `thread_id` is an open top-level thread now, and so still hears
+/// its own project's notices.
 pub async fn is_open_top_level_thread_conn(
     conn: &TrackedConnection,
     thread_id: &str,

@@ -1,28 +1,70 @@
+//! Per-execution stored facts: its gate standing, and what its issue's
+//! sidebar row shows about it.
+//!
+//! | column | value | written by |
+//! |---|---|---|
+//! | `gate_standing`, `gate_reason_json` | below | filing, supersession, release, withdrawal, a gate patch, issue resolve and reopen |
+//! | `current_pr_id` | the merge request most recently opened by the execution's work | [`pr_opened`], from the one merge-request-open seam |
+//! | `awaiting_artifacts` | artifact chains ending in an unconfirmed, non-create-pr version | [`artifact_version_inserted`], [`artifact_confirmed`], [`job_artifacts_removing`] |
+//!
+//! An issue's current execution is its canonical one (`lifecycle`), so the
+//! sidebar reads these from that row; a new canonical execution starts with
+//! neither, which is why a lineage change writes nothing here.
+//!
+//! ## Gate standing
+//!
+//! Whether a gated, unreleased execution is waiting to start (`held`) or never
+//! will (`wont_start`), and why.
+//!
+//! The issue list and every issue read show each gated, unreleased execution
+//! with its census. Which of the two lists it belongs in used to be derived on
+//! every read from lifecycle, release, the gate rows, the supersession audit
+//! and the issue's resolution. It is stored here instead, by the site whose
+//! action moved it: filing, supersession, release, withdrawal, a gate patch,
+//! and the issue's resolution and reopening.
+//!
+//! `gate_standing` is NULL for every execution that is not gated and
+//! unreleased. A `wont_start` execution's `gate_reason_json` is a
+//! [`GateReason`] with one entry per cause that ended it, so each writer
+//! records only its own cause: reopening the issue removes the issue's entry
+//! and leaves a supersession standing. Each entry being a fact of the same row
+//! is what lets a writer decide its write without reading any other table.
+
 use serde::{Deserialize, Serialize};
 
 use super::{projection, StatusWritten};
 use crate::storage::{DbResult, RowExt, TrackedConnection};
 use crate::turso::params;
 
+/// Gated, unreleased and live: the sweep releases it once its gates are met.
 pub const HELD: &str = "held";
+/// Gated and unreleased, but superseded, withdrawn or on a resolved issue.
 pub const WONT_START: &str = "wont_start";
 
+/// Why a gated, unreleased execution can never start. Every entry that is
+/// `Some` holds; an empty reason means the execution is held.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateReason {
+    /// A later launch on its issue fenced it.
     #[serde(default)]
     pub superseded: Option<Superseded>,
+    /// Its issue was merged, closed or resolved done.
     #[serde(default)]
     pub issue: Option<IssueResolved>,
+    /// Someone withdrew it.
     #[serde(default)]
     pub withdrawn: Option<Withdrawal>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Superseded {
+    /// The seq of the execution whose launch fenced this one, when known.
     #[serde(default)]
     pub successor_seq: Option<i64>,
 }
 
+/// The issue's resolution columns, as bits: an issue can be closed and later
+/// merged, and a merge outranks a close in what the reader says.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueResolved {
     #[serde(default)]
@@ -33,6 +75,7 @@ pub struct IssueResolved {
     pub done: bool,
 }
 
+/// Who withdrew it and when, from the withdrawal's audit row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Withdrawal {
     #[serde(default)]
@@ -44,6 +87,7 @@ pub struct Withdrawal {
 }
 
 impl GateReason {
+    /// The stored reason, or none for a NULL or unreadable column.
     pub fn decode(json: Option<&str>) -> Self {
         json.and_then(|json| serde_json::from_str(json).ok())
             .unwrap_or_default()
@@ -57,6 +101,8 @@ impl GateReason {
             || self.withdrawn.is_some()
     }
 
+    /// The `(gate_standing, gate_reason_json)` pair this reason stores for a
+    /// gated, unreleased execution.
     fn stored(&self) -> (&'static str, Option<String>) {
         if self.ends_it() {
             (WONT_START, serde_json::to_string(self).ok())
@@ -66,6 +112,7 @@ impl GateReason {
     }
 }
 
+/// The resolution an issue's resolve wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueResolution {
     Merged,
@@ -73,6 +120,8 @@ pub enum IssueResolution {
     Done,
 }
 
+/// Write both columns, only on change, and announce the project's issue list
+/// when they moved.
 async fn write(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -96,6 +145,8 @@ async fn write(
     Ok(written)
 }
 
+/// The execution was filed with gates, or its gates were replaced, while it
+/// can still start: it is waiting.
 pub async fn set_held(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -104,6 +155,8 @@ pub async fn set_held(
     write(conn, execution_id, project_id, Some(HELD), None).await
 }
 
+/// The execution is no longer gated and unreleased: it was released, it was
+/// withdrawn (which removes its gates), or its last gate was removed.
 pub async fn set_ungated(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -112,6 +165,8 @@ pub async fn set_ungated(
     write(conn, execution_id, project_id, None, None).await
 }
 
+/// A later launch fenced the execution. Only a gated, unreleased execution
+/// has a standing to move; any other keeps none.
 pub async fn set_superseded(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -137,6 +192,7 @@ pub async fn set_superseded(
     write(conn, execution_id, project_id, Some(standing), json).await
 }
 
+/// Every gated, unreleased execution on the issue, with its stored reason.
 async fn standing_on_issue(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -158,6 +214,8 @@ async fn standing_on_issue(
     Ok(out)
 }
 
+/// The issue was merged, closed or resolved done: none of its gated, unreleased executions
+/// will ever start.
 pub async fn set_issue_resolved(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -180,6 +238,9 @@ pub async fn set_issue_resolved(
     Ok(written)
 }
 
+/// The issue was reopened: its resolution no longer ends anything. An
+/// execution superseded or withdrawn meanwhile still won't start; the rest
+/// are waiting again.
 pub async fn set_issue_reopened(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -197,14 +258,28 @@ pub async fn set_issue_reopened(
     Ok(written)
 }
 
+// ---------------------------------------------------------------------------
+// What the issue's sidebar row shows
+// ---------------------------------------------------------------------------
+
+/// The artifact type whose review is its pull request's, never an artifact
+/// waiting on its own.
 const CREATE_PR_TYPE: &str = "create-pr";
 
+/// Whether a chain-head version of `artifact_type`, confirmed or not, counts
+/// toward `awaiting_artifacts`.
 fn awaits(artifact_type: &str, confirmed: bool) -> bool {
     !confirmed && artifact_type != CREATE_PR_TYPE
 }
 
-// WHY: floors at zero: a row from before the backfill, or a raw fixture, was
-// never counted, and confirming or deleting it must still succeed.
+/// Add `delta` to `execution_id`'s `awaiting_artifacts`, announcing the issue
+/// rollup of its project when it moved.
+///
+/// The sum floors at zero. An artifact that reached the table without passing
+/// [`artifact_version_inserted`] (a raw fixture, a row older than the
+/// backfill) was never counted, and confirming or deleting it must still
+/// succeed: a sidebar counter never blocks a confirmation. The oracle walks in
+/// `notifications::stored_tests` are what hold the count exact.
 async fn add_awaiting(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -237,6 +312,11 @@ async fn add_awaiting(
     }
 }
 
+/// Artifact `artifact_id` was just inserted: the one call every
+/// artifact-version inserter makes (through
+/// [`super::notifications::artifact_version_written`]). A version above its
+/// chain's previous head replaces it; one level with it joins it; one below
+/// changes nothing.
 pub async fn artifact_version_inserted(
     conn: &TrackedConnection,
     artifact_id: &str,
@@ -302,9 +382,11 @@ pub async fn artifact_version_inserted(
     add_awaiting(conn, &execution_id, delta).await
 }
 
-// WHY: two probes rather than one OR keep both on the
-// idx_artifacts_output_job_version seek, where the OR plans as a multi-index
-// union; the second compares a legacy chain, as `NULL = NULL` is never true.
+/// True when artifact `a` is the newest version of its chain. A legacy chain
+/// with a NULL `output_name` is compared among its own versions by the second
+/// probe, because `NULL = NULL` is never true. Two probes rather than one `OR`
+/// keep both on the `idx_artifacts_output_job_version` seek, where the `OR`
+/// plans as a multi-index union.
 macro_rules! newest_in_chain_sql {
     () => {
         "NOT EXISTS (SELECT 1 FROM artifacts newer
@@ -316,6 +398,9 @@ macro_rules! newest_in_chain_sql {
     };
 }
 
+/// Artifact `artifact_id` was just confirmed; `was_confirmed` is what the
+/// confirming site read before its write. A chain head that was waiting stops
+/// waiting.
 pub async fn artifact_confirmed(
     conn: &TrackedConnection,
     artifact_id: &str,
@@ -345,8 +430,9 @@ pub async fn artifact_confirmed(
     }
 }
 
-// WHY: call before the delete, in its transaction: it reads the rows the
-// delete removes.
+/// Every artifact of job `job_id` is about to be deleted (the job itself, or
+/// a checkpoint reset): the chains it held waiting stop counting. Call before
+/// the delete, in its transaction.
 pub async fn job_artifacts_removing(
     conn: &TrackedConnection,
     job_id: &str,
@@ -376,8 +462,9 @@ pub async fn job_artifacts_removing(
     }
 }
 
-// WHY: call before the delete, in its transaction: it reads the rows the
-// delete removes.
+/// Every version of job `job_id`'s chain `output_name` is about to be deleted
+/// (a deleted page): a chain head that was waiting stops counting. Call before
+/// the delete, in its transaction.
 pub async fn artifact_chain_removing(
     conn: &TrackedConnection,
     job_id: &str,
@@ -409,6 +496,11 @@ pub async fn artifact_chain_removing(
     }
 }
 
+/// Merge request `merge_request_id` was just opened, or set open again: it is
+/// the pull request its owning execution shows, its owner being a job of the
+/// execution or a PR action run under one. Called from the one seam every
+/// merge-request opener goes through
+/// ([`super::notifications::pr_row_opened`]).
 pub async fn pr_opened(
     conn: &TrackedConnection,
     merge_request_id: &str,
@@ -448,6 +540,9 @@ pub async fn pr_opened(
 mod tests {
     use crate::storage::{LocalDb, RowExt};
 
+    /// Execution `e` with job `j`, holding a legacy chain with a NULL
+    /// `output_name` (versions `n1`, `n2`) and a named chain `plan` (`p1`,
+    /// `p2`), all unconfirmed, and an awaiting count of `awaiting`.
     async fn world(awaiting: i64) -> LocalDb {
         let db = crate::storage::migrated_test_db("artifact-chains.db").await;
         db.execute_script(format!(
@@ -484,8 +579,10 @@ mod tests {
         .unwrap()[0]
     }
 
-    // WHY: the starting count sits above the true one so the floor at zero cannot
-    // hide an extra decrement.
+    /// Only a chain's newest version moves the count, and a legacy chain's
+    /// versions are one chain: its older version is not mistaken for a head.
+    /// The starting count sits above the true one so the floor at zero cannot
+    /// hide an extra decrement.
     #[tokio::test]
     async fn only_a_chains_newest_version_moves_the_awaiting_count() {
         let db = world(5).await;

@@ -1,16 +1,41 @@
+//! The database's storage budget, and the history window it sets.
+//!
+//! Pure but for [`used_bytes`]: no clock. The budget is on used pages,
+//! `(page_count - freelist_count) * page_size`, which is exact and costs two
+//! pragmas. Free pages a deletion leaves are reused by later writes, so they
+//! are not counted; returning them to the disk is compaction's work, not this
+//! module's.
+//!
+//! Below [`PRESSURE_AT_PERMILLE`] of the budget the history window is the
+//! configured hot window (`archive.hotWindowDays`). From there to the budget it
+//! narrows linearly to [`FLOOR_SECS`], and stays at the floor past it. The pack
+//! pass and the packed-history eviction both take the window from here, so
+//! under pressure a resolved execution is packed and then archived out of the
+//! database sooner, oldest first, by itself. Nothing refuses a write, and
+//! nothing asks a person: the window is the whole response.
+
 use crate::storage::{DbResult, LocalDb};
 
+/// `archive.dbBudgetGb` is in decimal gigabytes.
 const GB: u64 = 1_000_000_000;
 const DAY_S: i64 = 86_400;
 
+/// The share of the budget, in thousandths, at which the window starts to
+/// narrow.
 pub const PRESSURE_AT_PERMILLE: u64 = 800;
+/// The narrowest the window gets: a week. A configured window shorter than
+/// this is never widened to it.
 pub const FLOOR_SECS: i64 = 7 * DAY_S;
 
+/// The window history is held to, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryWindow {
+    /// How long a resolved scope stays in the database, in seconds.
     pub window_secs: i64,
+    /// The used bytes the window was set from, if they could be read.
     pub used_bytes: Option<u64>,
     pub budget_bytes: u64,
+    /// Used bytes are at or past [`PRESSURE_AT_PERMILLE`] of the budget.
     pub pressure: bool,
 }
 
@@ -31,6 +56,9 @@ impl std::fmt::Display for HistoryWindow {
     }
 }
 
+/// The window for a database holding `used` bytes against `budget_bytes`, when
+/// the configured hot window is `configured_secs`. An unread `used` leaves the
+/// configured window: pressure is only ever applied on a measurement.
 pub fn history_window(configured_secs: i64, used: Option<u64>, budget_bytes: u64) -> HistoryWindow {
     let floor = FLOOR_SECS.min(configured_secs);
     let unpressed = HistoryWindow {
@@ -58,6 +86,7 @@ pub fn history_window(configured_secs: i64, used: Option<u64>, budget_bytes: u64
     }
 }
 
+/// The database's used bytes: `(page_count - freelist_count) * page_size`.
 pub async fn used_bytes(db: &LocalDb) -> DbResult<u64> {
     let pragma = |name: &'static str| async move {
         db.query_opt_i64(format!("PRAGMA {name}"), ())
@@ -72,6 +101,7 @@ pub async fn used_bytes(db: &LocalDb) -> DbResult<u64> {
         .saturating_mul(page_size))
 }
 
+/// [`history_window`] for `db` now.
 pub async fn current_window(
     db: &LocalDb,
     configured_secs: i64,
@@ -107,6 +137,10 @@ mod tests {
         }
     }
 
+    /// Pressure engages at 80% by itself and narrows the window toward the
+    /// floor, reaching it at the budget and never going under it past the
+    /// budget. The window is the only response: the type carries no notice,
+    /// alarm or refusal to raise.
     #[test]
     fn pressure_engages_at_eighty_percent_and_narrows_to_the_floor() {
         let engaged = window_at(BUDGET * 8 / 10);

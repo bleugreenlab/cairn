@@ -1,3 +1,41 @@
+//! rmcp-backed implementation of the core `McpGateway` trait.
+//!
+//! Cairn connects to external MCP servers as a client so spawned agents reach
+//! them through the `cairn://mcp/...` URI family. Three transports are
+//! supported, selected by `config.transport`: `stdio` (a spawned child
+//! process), `http` (rmcp's streamable-HTTP client), and deprecated `sse`
+//! (the legacy HTTP+SSE compatibility adapter). Remote transports carry `url` +
+//! `headers`; `${ENV_VAR}`
+//! references are already expanded by the credential broker before the gateway sees the
+//! config, so auth headers resolve at connect time.
+//!
+//! Connections are pooled per `(session_key, server)` — the session key is the
+//! run's job id — so two concurrent agents get isolated server connections
+//! (e.g. separate Playwright browsers). A connection is opened lazily on first
+//! use, kept warm for the session, and torn down on `close_session` when the
+//! job completes.
+//!
+//! A down or erroring server fails its own call only; callers (the `run` batch,
+//! the `read` composer) surface the error inline without aborting siblings.
+//!
+//! A pooled connection can outlive its transport: a stdio server process that
+//! exited leaves a handle that fails every later call with "Transport closed".
+//! Every pooled path therefore goes through [`lock_connected`], which replaces a
+//! closed connection before dispatching and records how the old one ended. A
+//! stdio server is spawned by [`stdio_process`] rather than by rmcp so that
+//! record can carry the process's exit status and the tail of its stderr.
+//!
+//! A remote server's `401` is the only definitive word on whether a stored
+//! OAuth credential still works, since revocation cannot be seen offline.
+//! [`connect_remote`] hands every `401` to the OAuth store, which renews the
+//! credential or records that it needs authorizing again, and announces the
+//! latter through the gateway's [`NeedsAuthListener`].
+//!
+//! rmcp puts a `progressToken` in the `_meta` of every request it sends, on
+//! every transport. Each connection's [`GatewayClient`] routes the server's
+//! `notifications/progress` back to the call that carries that token, which
+//! hands them to its caller's progress sink while it waits for the answer.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,8 +81,12 @@ use crate::legacy_sse::LegacySseTransport;
 mod stdio_process;
 use stdio_process::{now_ms, ProcessWatch, ServerProcess};
 
+/// A live client connection to one external MCP server.
 type Conn = RunningService<RoleClient, GatewayClient>;
 
+/// The client side of every gateway connection. It answers the server exactly
+/// as a bare client does, and routes each `notifications/progress` to the call
+/// whose request carried its token.
 #[derive(Clone, Debug, Default)]
 struct GatewayClient {
     progress: ProgressDispatcher,
@@ -60,12 +102,16 @@ impl ClientHandler for GatewayClient {
     }
 }
 
+/// Pool identity makes session and machine lifetimes structurally distinct.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PoolKey {
     Session { session: String, server: String },
     Placed(String),
 }
 
+/// Expand portable placeholders in one scan. Replacement text is never scanned
+/// again, even if a filesystem path itself happens to contain placeholder-like
+/// bytes.
 fn expand_plugin_placeholders(value: &str, root: &str, data: &str) -> String {
     let mut output = String::with_capacity(value.len());
     let mut rest = value;
@@ -174,6 +220,10 @@ fn plugin_launch_config(command: &str, config: &McpServerConfig) -> Result<Stdio
     })
 }
 
+/// Open a connection to a placed facade, which is an MCP server that happens to
+/// live on another machine. Each attempt opens the facade again because a
+/// handshake consumes its stream: the resident process has already read the
+/// discover request off its stdin, so the legacy retry needs a new one.
 async fn connect_placed(facade: Arc<dyn PlacedFacade>) -> Result<Opened, String> {
     let server = facade.label();
     connect_with_discover_probe(&server, |_| {
@@ -185,6 +235,12 @@ async fn connect_placed(facade: Arc<dyn PlacedFacade>) -> Result<Opened, String>
     .map_err(String::from)
 }
 
+/// One pool entry.
+///
+/// The async mutex serializes connect-and-call on a single pipe and is held
+/// only for that key, so calls to other servers proceed concurrently. The view
+/// beside it can be read, and a restart requested, without waiting behind a
+/// call that holds the mutex, which matters most when that call is wedged.
 #[derive(Default)]
 struct SlotCell {
     conn: Arc<AsyncMutex<Option<Conn>>>,
@@ -195,7 +251,10 @@ type Slot = Arc<SlotCell>;
 
 #[derive(Default)]
 struct SlotView {
+    /// The pooled connection, as seen from outside its mutex. Present exactly
+    /// when a connection this view has not yet recorded as ended is pooled.
     live: Option<LiveConn>,
+    /// How the most recent connection in this slot ended.
     last_closed: Option<ClosedConn>,
 }
 
@@ -213,15 +272,25 @@ struct ClosedConn {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CloseCause {
+    /// A call found its transport closed and replaced it.
     FoundClosed,
+    /// A restart was requested through `cairn://mcp/<server>`.
     Restarted,
 }
 
+/// How long a repair waits for a closed stdio connection's process to be
+/// reaped, so its record says how the process exited rather than that it was
+/// still running.
 const EXIT_SETTLE: Duration = Duration::from_secs(1);
 
+/// Stderr lines carried into a call's error text and the log. The status read
+/// shows the full bounded tail.
 const STDERR_SUMMARY_LINES: usize = 5;
 
 impl ClosedConn {
+    /// Rendered at report time rather than when recorded: a process that was
+    /// still running when its connection was found closed may since have been
+    /// stopped, and the report should say so.
     fn report(&self) -> McpProcessExit {
         let (status, at_ms) = match &self.process {
             Some(process) => match process.exit() {
@@ -264,6 +333,8 @@ impl SlotCell {
         });
     }
 
+    /// Record that the pooled connection was found closed, returning how it
+    /// ended. A connection a restart already recorded keeps that record.
     async fn record_closed(&self, server: &str) -> Option<McpProcessExit> {
         let live = self.view.lock().unwrap().live.take();
         let Some(live) = live else {
@@ -292,6 +363,8 @@ impl SlotCell {
         Some(report)
     }
 
+    /// Cancel the pooled connection without taking the call mutex, so a call
+    /// wedged on it fails now and the next call reconnects.
     fn restart(&self) -> bool {
         let mut view = self.view.lock().unwrap();
         let Some(live) = view.live.take() else {
@@ -306,6 +379,8 @@ impl SlotCell {
         true
     }
 
+    /// Drop the pooled connection for a reason that is Cairn's own (an
+    /// expired credential, a finished session). Not a closure worth recording.
     async fn discard(&self, conn: &mut Option<Conn>) {
         self.view.lock().unwrap().live = None;
         if let Some(conn) = conn.take() {
@@ -340,12 +415,26 @@ impl SlotCell {
     }
 }
 
+/// Default per-connect / per-call timeout.
 const MCP_TIMEOUT: Duration = DEFAULT_MCP_TIMEOUT;
 
+/// What an abandoned `tools/call` tells its server.
 const ABANDONED_CALL_REASON: &str = "the caller stopped waiting for this tool call";
 
-// WHY: rmcp sends `notifications/cancelled` only from its own timeout; a request future
-// dropped from outside just stops listening.
+/// An in-flight `tools/call` that tells its server to stop if it is abandoned.
+///
+/// rmcp sends `notifications/cancelled` only from its own request timeout. A
+/// request future dropped from outside just stops listening, and the server
+/// keeps working for nobody. Every way a gateway call ends early is a drop from
+/// outside: this gateway's timeout, a `run` item's bound, a stopped run. So the
+/// request is held here, and dropping it unanswered cancels it.
+///
+/// How the cancellation travels is rmcp's: a `notifications/cancelled` on a
+/// stdio or legacy HTTP session, and on a stateless HTTP connection the close
+/// of the request's response stream, which is that protocol's cancellation. A
+/// streamable-HTTP server that answers the call with a plain JSON body rather
+/// than an SSE stream holds rmcp's HTTP worker until that body arrives, so it
+/// learns of the cancellation late, or on a stateless connection not at all.
 struct CancelOnDrop(Option<RequestHandle<RoleClient>>);
 
 impl CancelOnDrop {
@@ -354,6 +443,7 @@ impl CancelOnDrop {
             return Err(ServiceError::TransportClosed);
         };
         let answered = (&mut handle.rx).await;
+        // Answered, or the transport closed under it: nothing is left to cancel.
         self.0 = None;
         answered.map_err(|_| ServiceError::TransportClosed)?
     }
@@ -364,6 +454,7 @@ impl Drop for CancelOnDrop {
         let Some(handle) = self.0.take() else {
             return;
         };
+        // Drop cannot await, so the notification goes out on its own task.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             cairn_common::task::spawn_on(&runtime, async move {
                 let _ = handle.cancel(Some(ABANDONED_CALL_REASON.to_string())).await;
@@ -372,6 +463,15 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Send one `tools/call` round, cancelling it at the server if the returned
+/// future is dropped before the answer arrives. While it waits, each progress
+/// report the server sends for the request goes to `progress`.
+///
+/// The token is rmcp's and exists only once the request is sent, so the
+/// subscription follows the send. A server would have to answer within that
+/// gap for a report to be missed, and rmcp dispatches each notification on a
+/// task of its own, so a report sent just before the answer can also arrive
+/// after it. Both lose a line of display, never anything in the result.
 async fn call_tool_cancellable(
     conn: &Conn,
     params: CallToolRequestParams,
@@ -425,10 +525,17 @@ async fn call_tool_cancellable(
     }
 }
 
+/// Told the credential key of a server whose stored OAuth credential was just
+/// recorded as needing authorization again. Readiness is derived on read, so
+/// without this nothing tells an open settings screen that it changed.
 pub type NeedsAuthListener = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Told each time the gateway spawns a fleet machine service's program: its
+/// mark, the program it ran, and the session it connected for. The host
+/// records it (`machine_service_launches`).
 pub type LaunchListener = Arc<dyn Fn(&FleetLaunchMark, &str, Option<&str>) + Send + Sync>;
 
+/// rmcp client gateway with a per-session connection pool.
 pub struct RmcpGateway {
     slots: Mutex<HashMap<PoolKey, Slot>>,
     needs_auth: NeedsAuthListener,
@@ -442,6 +549,9 @@ impl Default for RmcpGateway {
 }
 
 impl RmcpGateway {
+    /// A gateway that tells no one when a credential dies or a fleet service
+    /// launches; the host adds listeners with [`Self::announcing_needs_auth`]
+    /// and [`Self::recording_launches`].
     pub fn new() -> Self {
         Self {
             slots: Mutex::default(),
@@ -460,6 +570,7 @@ impl RmcpGateway {
         self
     }
 
+    /// Connect `server` for `session` (none for an unpooled fetch).
     async fn open(
         &self,
         server: &str,
@@ -469,6 +580,7 @@ impl RmcpGateway {
         connect(server, config, &self.needs_auth, &self.launches, session).await
     }
 
+    /// Get the slot for `(session_key, server)`, creating an empty one if absent.
     fn slot_for(&self, session_key: &str, server: &str) -> Slot {
         self.slot_for_key(PoolKey::Session {
             session: session_key.to_string(),
@@ -476,6 +588,8 @@ impl RmcpGateway {
         })
     }
 
+    /// The slot for `(session_key, server)` if one exists. Status and restart
+    /// use this so that looking does not create pool entries.
     fn existing_slot(&self, session_key: &str, server: &str) -> Option<Slot> {
         self.slots
             .lock()
@@ -497,6 +611,15 @@ impl RmcpGateway {
     }
 }
 
+/// Lock `slot` with a live connection in it, opening one with `connect` if the
+/// slot is empty or its connection has closed.
+///
+/// A pooled connection outlives its transport: a stdio child that exited, or a
+/// machine whose link dropped, leaves a handle that fails every later call with
+/// "Transport closed". Repair happens here, before dispatching, rather than by
+/// retrying after a failure, so a call that may have side effects is never sent
+/// twice. Every pooled path goes through this one function so that none of them
+/// can keep a dead connection.
 async fn lock_connected<F>(
     slot: &Slot,
     server: &str,
@@ -507,8 +630,8 @@ where
 {
     let mut guard = slot.conn.clone().lock_owned().await;
     let mut previous = None;
-    // WHY: a restart cancels the service before its transport finishes closing, so
-    // `is_transport_closed` alone misses it.
+    // `is_closed` covers a restart, which cancels the service before its
+    // transport has finished closing.
     if guard
         .as_ref()
         .is_some_and(|conn| conn.is_closed() || conn.is_transport_closed())
@@ -532,6 +655,7 @@ where
     Ok(guard)
 }
 
+/// A freshly opened connection and, for a stdio server, the process behind it.
 struct Opened {
     conn: Conn,
     process: Option<Arc<ProcessWatch>>,
@@ -546,6 +670,9 @@ impl Opened {
     }
 }
 
+/// Scrub registered credentials out of server-authored text bound for the log.
+/// A server's stderr is as likely as its tool results to echo the secrets
+/// Cairn launched it with.
 fn scrubbed_for_log(mut text: String) -> String {
     let mut sanitizer = Sanitizer::exact();
     if !sanitizer.is_noop() {
@@ -554,6 +681,8 @@ fn scrubbed_for_log(mut text: String) -> String {
     text
 }
 
+/// Connect (and run the initialize handshake with) an MCP server, dispatching on
+/// the configured transport.
 async fn connect(
     server: &str,
     config: &McpServerConfig,
@@ -566,6 +695,9 @@ async fn connect(
         "http" | "sse" => connect_remote(server, config, needs_auth)
             .await
             .map(Opened::remote),
+        // Machine-service calls and reads go through a placed facade per
+        // machine and never reach here; anything that does tried to connect
+        // one by its config.
         cairn_core::config::mcp_servers::MACHINE_SERVICE_TRANSPORT => Err(format!(
             "`{server}` is a machine service: Cairn reaches it per machine, not through one \
              connection; read `cairn://mcp/{server}`"
@@ -576,6 +708,11 @@ async fn connect(
     }
 }
 
+/// Spawn a stdio child process and run the initialize handshake.
+///
+/// Every spawn of a fleet machine service's program is reported to
+/// `launches` as it happens, whatever its handshake then does: a child that
+/// runs and fails, and each spawn of a probe-then-legacy retry, is a launch.
 async fn connect_stdio(
     server: &str,
     config: &McpServerConfig,
@@ -586,6 +723,8 @@ async fn connect_stdio(
         .command
         .as_deref()
         .ok_or_else(|| format!("MCP server '{server}' (stdio) is missing a `command`"))?;
+    // The handshake may spawn twice (probe, then legacy retry); the process
+    // that matters is the last one spawned.
     let spawned: Mutex<Option<Arc<ProcessWatch>>> = Mutex::new(None);
     let connected = connect_with_discover_probe(server, |attempt| {
         let spawned = &spawned;
@@ -603,6 +742,8 @@ async fn connect_stdio(
     let process = spawned.into_inner().unwrap();
     match connected {
         Ok(conn) => Ok(Opened { conn, process }),
+        // A server that dies during the handshake shows up as a closed
+        // connection; its exit status and stderr say why.
         Err(error) => match process {
             Some(process) => match process.settle(EXIT_SETTLE).await {
                 Some(exit) => Err(format!(
@@ -628,6 +769,9 @@ fn stdio_transport(
     action: &str,
 ) -> Result<ServerProcess, String> {
     let launch = plugin_launch_config(command, config)?;
+    // The runner runs as a launchd LaunchAgent with a minimal service PATH, so a
+    // bare-name stdio command like `node`/`npx`/`bunx`/`uvx` is resolved against
+    // the user's PATH unless the server config names its own.
     let search_path = match launch.env.get("PATH") {
         Some(path) if config.env.contains_key("PATH") => path.as_str(),
         _ => cairn_core::internal::env::get_user_path(),
@@ -648,6 +792,11 @@ fn stdio_transport(
         .map_err(|error| format!("Failed to {action} MCP server '{server}': {error}"))
 }
 
+/// The command a stdio server is spawned as: `command` resolved on
+/// `search_path`, with that PATH, wrapped in the credential floor when its
+/// fleet mark asks. The wrap keeps the PATH the unwrapped spawn gets, so a
+/// floored override's `#!/usr/bin/env` line and its helpers resolve as they
+/// would without the floor.
 fn stdio_command(
     command: &str,
     args: &[String],
@@ -668,10 +817,15 @@ fn stdio_command(
     wrapped
 }
 
+/// The argv a stdio server is spawned with. A fleet machine service's
+/// override is a binary of someone's naming launched here as a child of the
+/// runner with its environment, so it runs under the operator credential
+/// floor, as the same override does as a resident (cairn/6097). Authored
+/// servers and the pack's pinned artifact are spawned as they are. The floor
+/// has no in-process half (`Confinement::install_pre_exec` applies only a
+/// fence policy), so the argv is all of it.
 fn stdio_argv(program: &str, args: &[String], config: &McpServerConfig) -> (String, Vec<String>) {
     use cairn_core::internal::machine_service_launches::Confinement;
-    // WHY: the credential floor has no in-process half (`install_pre_exec` applies only a
-    // fence policy), so this argv wrap is the whole floor.
     if config
         .fleet_launch
         .as_ref()
@@ -699,6 +853,17 @@ impl RemoteWire {
     }
 }
 
+/// Connect to a remote server: rmcp's streamable-HTTP client transport, or the
+/// deprecated HTTP+SSE transport, which remains a separate protocol for the
+/// 12-month MCP 2026 compatibility offramp.
+///
+/// A `401` goes to [`oauth::store::reject`] along with the bearer it refused.
+/// A renewed or newly stored token earns exactly one more attempt; a refusal
+/// of that one is definitive. When the store records that the user must
+/// authorize again, `needs_auth` hears about it, and the error says so instead
+/// of leaving a dead credential indistinguishable from a network blip. Only
+/// streamable HTTP reports a `401` as such; the legacy SSE adapter does not, so
+/// its failures never touch a credential.
 async fn connect_remote(
     server: &str,
     config: &McpServerConfig,
@@ -763,6 +928,7 @@ async fn connect_legacy_sse(
         .map_err(|e| format!("Failed to connect to MCP server '{server}' over deprecated SSE: {e}"))
 }
 
+/// Resolve the non-empty `url` required by a remote transport.
 fn remote_url<'a>(
     server: &str,
     config: &'a McpServerConfig,
@@ -775,12 +941,31 @@ fn remote_url<'a>(
         .ok_or_else(|| format!("MCP server '{server}' ({transport}) is missing a `url`"))
 }
 
+/// Resolve the request headers for a remote connection: the server's configured
+/// headers, plus an `Authorization: Bearer <token>` when the server uses OAuth
+/// and a valid token is available, which is returned beside them so a `401` can
+/// name the token it refused. Token resolution refreshes on expiry (see
+/// [`oauth::store::get_valid_access_token`]). Only absent authorization omits
+/// the header; an unreadable credential, or one issued for a resource that
+/// does not cover `url`, fails before any connection is made.
 async fn resolve_headers(
     server: &str,
     config: &McpServerConfig,
     url: &str,
 ) -> Result<(HashMap<String, String>, Option<BrokeredSecret>), String> {
     let mut headers = config.headers.clone();
+    // Attach a stored OAuth bearer if this server has been authorized. Presence
+    // of a token in the keychain is the signal — no explicit config flag needed,
+    // so a server authorized once just works without a marker in settings.yaml.
+    //
+    // Through the broker, so the token is a scrub target before it is attached.
+    // That matters more for a bearer than for a static `${VAR}`: this header
+    // goes to a server Cairn does not control, and a server that echoes its own
+    // `Authorization` header into an error body would otherwise hand a live
+    // token straight to the model.
+    //
+    // The token is found by the server's name, so it is bound to `url` too: a
+    // name removed and re-added pointing at another host must not inherit it.
     let bearer = broker::mcp_oauth_token(server, url, "mcp bearer attachment").await?;
     if let Some(token) = &bearer {
         attach_bearer(&mut headers, token.expose());
@@ -788,10 +973,19 @@ async fn resolve_headers(
     Ok((headers, bearer))
 }
 
+/// Insert (or replace) an `Authorization: Bearer <token>` header.
 fn attach_bearer(headers: &mut HashMap<String, String>, token: &str) {
     headers.insert("Authorization".to_string(), format!("Bearer {token}"));
 }
 
+/// Whether a transport error is the server answering `401`.
+///
+/// Typed rather than matched on message text, because this decides whether a
+/// stored credential is declared dead. rmcp raises [`AuthRequiredError`] for a
+/// `401` carrying the `WWW-Authenticate` challenge MCP authorization requires,
+/// and a separate error for a `403` scope step-up, which refuses the request
+/// rather than the token. A timeout, a refused connection or a `5xx` is none of
+/// these.
 fn is_unauthorized(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut source = Some(error);
     while let Some(current) = source {
@@ -803,6 +997,7 @@ fn is_unauthorized(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// [`is_unauthorized`] for a handshake failure.
 fn handshake_unauthorized(error: &HandshakeError) -> bool {
     let HandshakeError::Initialize(error) = error else {
         return false;
@@ -815,6 +1010,8 @@ fn initialize_unauthorized(error: &ClientInitializeError) -> bool {
         ClientInitializeError::TransportError { error, .. } => {
             is_unauthorized(error.error.as_ref())
         }
+        // rmcp's in-place legacy retry: the `initialize` answer is the one that
+        // judged the credentials, since a `401` on discover never falls back.
         ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
             initialize_unauthorized(fallback)
         }
@@ -822,10 +1019,12 @@ fn initialize_unauthorized(error: &ClientInitializeError) -> bool {
     }
 }
 
+/// [`is_unauthorized`] for a request on an open connection.
 fn request_unauthorized(error: &ServiceError) -> bool {
     matches!(error, ServiceError::TransportSend(error) if is_unauthorized(error.error.as_ref()))
 }
 
+/// Build a reqwest client whose configured headers are sent on every request.
 fn build_http_client(
     server: &str,
     headers: &HashMap<String, String>,
@@ -846,6 +1045,16 @@ fn build_http_client(
         .map_err(|e| format!("Failed to build HTTP client for MCP server '{server}': {e}"))
 }
 
+/// Every protocol version this SDK implements, newest first.
+///
+/// Cairn adds no version-specific behavior of its own — the SEP-2243 standard
+/// header regime and the tool-schema cache both live inside rmcp's transports —
+/// so the honest claim to make to a server is "everything my SDK implements".
+/// Announcing fewer is what makes a connect fail outright when a server has
+/// moved on: negotiation intersects this list with the server's, and a
+/// single-element list is all-or-nothing. Deriving the list from
+/// `KNOWN_VERSIONS` keeps the claim true across an rmcp upgrade instead of
+/// drifting behind a hand-maintained copy.
 fn preferred_versions() -> Vec<ProtocolVersion> {
     ProtocolVersion::KNOWN_VERSIONS
         .iter()
@@ -857,12 +1066,44 @@ fn preferred_versions() -> Vec<ProtocolVersion> {
 fn auto_lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: preferred_versions(),
-        // WHY: matches what `ClientConfig::default()` sends on the `Initialize` retry, so both
-        // legacy paths look alike on the wire.
+        // rmcp's own in-place fallback re-sends `initialize`; announce the last
+        // stable spec release there rather than the 2026 draft, so a pre-draft
+        // server that hard-errors on a version it does not recognize still gets
+        // one it does. This is also what `()`'s `ClientConfig::default()` sends on
+        // the `Initialize` retry below, so both legacy paths look identical on
+        // the wire.
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
     }
 }
 
+/// Whether a failed `server/discover` means "this server cannot do the discover
+/// lifecycle" — in which case the universally supported `initialize` handshake
+/// is still worth trying.
+///
+/// `server/discover` is a 2026-draft method, so treating it as a *probe* rather
+/// than a requirement is the whole contract here: a server that answers it with
+/// any JSON-RPC error, closes its response stream, or answers with something
+/// that is not a `DiscoverResult` has told us it does not speak discover, not
+/// that it is unreachable. Real servers disagree about how to say so. rmcp
+/// itself retries `initialize` on the same connection for any correlated
+/// JSON-RPC rejection outside its modern-era codes (deepwiki's `-32602`
+/// included), so those reach here only as a success or as
+/// `LegacyFallbackFailed`. What rmcp does not retry still lands here:
+/// context7's `-32022` (which reaches us as `NoCompatibleProtocolVersion` once
+/// the preference list is exhausted), a modern-era rejection code, a reply
+/// that is not a `DiscoverResult`, and a closed discover stream — and all of
+/// them still complete a legacy `initialize`.
+///
+/// `LegacyFallbackFailed` stays fatal: rmcp already ran `initialize` and it
+/// failed, so a fresh connection would only repeat that answer.
+///
+/// Failures about the connection itself are not probe results and stay fatal.
+/// `TransportError` is the load-bearing one: an OAuth-gated server's `401`
+/// arrives that way, and its credentials are no more acceptable to `initialize`
+/// than they were to `server/discover`. Retrying buys a second guaranteed `401`
+/// and replaces an actionable "requires authorization" message with a doubled
+/// one. An unrecognized future variant stays fatal too, so its real error
+/// survives instead of being masked by a legacy retry's.
 fn discover_lifecycle_unavailable(error: &HandshakeError) -> bool {
     let HandshakeError::Initialize(error) = error else {
         return false;
@@ -878,13 +1119,17 @@ fn discover_lifecycle_unavailable(error: &HandshakeError) -> bool {
     }
 }
 
+/// Which of the two connect attempts a transport is being built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectAttempt {
+    /// The `server/discover` probe.
     Probe,
+    /// The legacy `initialize` retry, after the probe came back negative.
     LegacyRetry,
 }
 
 impl ConnectAttempt {
+    /// How a stdio child process is being started, for its own error text.
     fn stdio_verb(self) -> &'static str {
         match self {
             Self::Probe => "spawn",
@@ -893,6 +1138,15 @@ impl ConnectAttempt {
     }
 }
 
+/// Open a connection by probing with `server/discover`, falling back to the
+/// legacy `initialize` handshake when the probe shows the server cannot do the
+/// discover lifecycle.
+///
+/// `make_transport` is called once per attempt because a handshake consumes its
+/// transport: a stdio child has already read the discover request off its pipe,
+/// and an HTTP transport has already bound a session. Every transport shares
+/// this one probe-then-fall-back shape, so the fallback predicate and the error
+/// composition have a single home rather than one copy per transport.
 async fn connect_with_discover_probe<T, E, A, F, Fut>(
     server: &str,
     make_transport: F,
@@ -910,6 +1164,12 @@ where
         Err(error) => return Err(ConnectFailure::handshake(server, &error)),
     };
 
+    // Both halves matter once the fallback fails too: the second error is what
+    // the user actually hit, and the probe error is the only record of why we
+    // were on the legacy path at all. Rebuilding the transport can fail on its
+    // own — an SSE reconnect can time out, a stdio child can fail to respawn —
+    // so that path composes the same way rather than surfacing a bare reconnect
+    // error with no explanation of why Cairn was reconnecting.
     let transport = make_transport(ConnectAttempt::LegacyRetry)
         .await
         .map_err(|error| with_probe_cause(error, &probe_error))?;
@@ -924,10 +1184,15 @@ where
         })
 }
 
+/// A failed legacy `initialize`, told together with the `server/discover`
+/// failure that put the connect on the legacy path — whether Cairn retried on a
+/// fresh transport or rmcp retried in place.
 fn with_probe_cause(error: impl std::fmt::Display, probe_error: impl std::fmt::Display) -> String {
     format!("{error} (its `server/discover` probe failed first: {probe_error})")
 }
 
+/// A failed connect: what to tell the user, and whether the server's answer
+/// was a `401`, the one failure that says something about the credentials.
 struct ConnectFailure {
     message: String,
     unauthorized: bool,
@@ -965,6 +1230,7 @@ enum HandshakeError {
     Initialize(Box<ClientInitializeError>),
 }
 
+/// Run one MCP lifecycle handshake over `transport`, bounded by `MCP_TIMEOUT`.
 async fn serve<T, E, A>(
     transport: T,
     lifecycle: ClientLifecycleMode,
@@ -985,11 +1251,18 @@ where
 fn describe_handshake_error(server: &str, error: &HandshakeError) -> String {
     match error {
         HandshakeError::Timeout => format!("Timed out connecting to MCP server '{server}'"),
+        // An OAuth-gated server is the single most likely connect failure a user
+        // hits, and rmcp's transport-error `Display` renders it as the transport's
+        // Rust type path followed by "Auth required" — dropping the
+        // `WWW-Authenticate` challenge that names the authorization server. The
+        // challenge is still on the error object, so surface it and say plainly
+        // what is missing.
         HandshakeError::Initialize(error) => match error.auth_challenge() {
             Some(challenge) => {
                 format!("MCP server '{server}' requires authorization ({challenge})")
             }
             None => match error.as_ref() {
+                // rmcp's own `Display` here names neither failure.
                 ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
                     with_probe_cause(
                         format!("Failed to connect to MCP server '{server}': {fallback}"),
@@ -1002,8 +1275,30 @@ fn describe_handshake_error(server: &str, error: &HandshakeError) -> String {
     }
 }
 
+/// Split a tool-call result's content blocks into composed text plus the image
+/// and linked-resource blocks preserved beside it.
+///
+/// Image content is carried through as an [`ImageBlock`] (the same shape the read
+/// path uses) rather than flattened to a `[image content omitted]` placeholder,
+/// so an image-bearing tool result (e.g. an Axon `look` screenshot) can reach the
+/// agent as a real image content block at the transport edge.
+///
+/// A `resource_link` is the server saying "this exists, here is where" about a
+/// payload it declined to inline — usually because inlining it would be absurd.
+/// It survives as a reference: preserved structurally on
+/// [`McpToolCallResult::links`] and rendered in place in the text, carrying the
+/// address and whatever metadata came with it. Nothing here resolves that
+/// address; retrieval stays an explicit later act, so a bearer-capability URI is
+/// never spent by the mere act of rendering the result that mentioned it.
+///
+/// All three kinds keep the order the server gave them. Text and link blocks
+/// compose into `text`, joined by newlines. An image leaves the stream but is
+/// anchored ([`ImageBlock::at`]) where the next text or link part starts, so the
+/// transport edge delivers it back in that place. An image with nothing after
+/// it stays unanchored and arrives after all of the text, as it always has.
 fn render_tool_content(content: &[ContentBlock]) -> McpToolCallResult {
     let mut parts: Vec<String> = Vec::new();
+    // Each image with the number of parts that preceded it.
     let mut images: Vec<(usize, ImageBlock)> = Vec::new();
     let mut links: Vec<McpResourceDef> = Vec::new();
     for item in content {
@@ -1029,6 +1324,7 @@ fn render_tool_content(content: &[ContentBlock]) -> McpToolCallResult {
             _ => parts.push("[unsupported content omitted]".to_string()),
         }
     }
+    // Where each part starts in the newline-joined text.
     let mut starts = Vec::with_capacity(parts.len());
     let mut offset = 0;
     for part in &parts {
@@ -1048,6 +1344,8 @@ fn render_tool_content(content: &[ContentBlock]) -> McpToolCallResult {
     }
 }
 
+/// Adapt one rmcp `Resource` — a `resources/list` entry or a `resource_link`
+/// block, which are the same schema — into Cairn's bounded reference type.
 fn resource_def(resource: &rmcp::model::Resource) -> McpResourceDef {
     McpResourceDef {
         uri: resource.uri.clone(),
@@ -1056,11 +1354,14 @@ fn resource_def(resource: &rmcp::model::Resource) -> McpResourceDef {
         description: resource.description.clone(),
         mime_type: resource.mime_type.clone(),
         size: resource.size,
+        // Owned by `bounded()`, which is the only thing that can know whether
+        // the address survived being carried.
         uri_truncated: false,
     }
     .bounded()
 }
 
+/// Flatten a resources/read result into text.
 fn render_resource_contents(contents: &[ResourceContents]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for c in contents {
@@ -1112,6 +1413,8 @@ async fn list_tools_from(conn: &Conn, server: &str) -> Result<McpToolCatalog, St
         }
     }
     Ok(McpToolCatalog {
+        // Only negotiated protocol identity crosses this boundary. In particular,
+        // initialize/discovery instructions are not catalog metadata.
         protocol_version: conn
             .peer_info()
             .map(|peer| peer.protocol_version.to_string()),
@@ -1268,6 +1571,8 @@ impl McpGateway for RmcpGateway {
         )
         .await?;
         let conn = guard.as_ref().unwrap();
+        // Resources are optional: tool-only servers reply "method not found".
+        // Treat any listing error as "no resources" rather than surfacing noise.
         let resources = match timeout(MCP_TIMEOUT, conn.list_all_resources()).await {
             Ok(Ok(resources)) => resources,
             _ => return Ok(Vec::new()),
@@ -1323,7 +1628,12 @@ impl McpGateway for RmcpGateway {
         };
 
         let slot = self.slot_for(session_key, server);
-        // WHY: a call refused with `401` never ran, so this one resend cannot repeat an effect.
+        // One bounded retry: a mid-session `401` means the server stopped
+        // accepting the bearer this connection opened with. Reconnecting puts
+        // that refusal through `connect_remote`, which renews the credential or
+        // records that it needs authorizing again. A refused call never ran, so
+        // sending it again is safe. Any other error, or a second failure, is
+        // returned as-is.
         let mut attempt = 0u8;
         loop {
             let mut guard = lock_connected(
@@ -1486,6 +1796,7 @@ impl McpGateway for RmcpGateway {
     }
 
     async fn close_session(&self, session_key: &str) {
+        // Remove and tear down every connection owned by this session.
         let slots: Vec<Slot> = {
             let mut map = self.slots.lock().unwrap();
             let keys: Vec<PoolKey> = map
@@ -1598,6 +1909,9 @@ mod tests {
         assert!(slots.contains_key(&PoolKey::Placed("beta".to_string())));
     }
 
+    // Minimal newline-delimited JSON-RPC MCP stdio server (matches rmcp's
+    // stdio framing). Advertises one `echo` tool; replies method-not-found to
+    // resources/list to exercise the empty-on-error path.
     const MOCK_SERVER: &str = r#"
 process.stdin.setEncoding('utf8');
 let buf = '';
@@ -1698,9 +2012,13 @@ function handle(msg){
         })
     }
 
+    /// Expand a fixture config through the broker, which is the only way to
+    /// obtain the carrier the gateway accepts. A fixture has no `${VAR}`
+    /// references, so nothing resolves and nothing registers.
     fn brokered(config: McpServerConfig) -> BrokeredMcpConfig {
         cairn_core::config::secrets::mock_keychain::install();
         use futures_util::FutureExt;
+        // A configuration with no slot reference expands without waiting.
         broker::mcp_server("test-server", &config, &HashMap::new(), "gateway test")
             .now_or_never()
             .expect("expansion without a slot completes at once")
@@ -1801,6 +2119,7 @@ function handle(msg){
         let gw = RmcpGateway::new();
         let session = "test-session";
 
+        // Discover tools (with inputSchema).
         let tools = gw.list_tools(session, "mock", &config).await.unwrap();
         let echo = tools
             .tools
@@ -1809,6 +2128,7 @@ function handle(msg){
             .expect("echo tool");
         assert!(echo.input_schema.get("properties").is_some());
 
+        // Call the tool through the proxy.
         let out = gw
             .call_tool(
                 session,
@@ -1823,9 +2143,11 @@ function handle(msg){
         assert_eq!(out.text, "echo: hi");
         assert!(out.images.is_empty());
 
+        // resources/list errors on the mock → treated as empty (optional capability).
         let resources = gw.list_resources(session, "mock", &config).await.unwrap();
         assert!(resources.is_empty());
 
+        // Isolation: a second session opens its own connection.
         let out2 = gw
             .call_tool(
                 "other-session",
@@ -1996,12 +2318,16 @@ function handle(msg){
             discover_lifecycle_unavailable(&HandshakeError::Initialize(Box::new(error)))
         }
 
+        // Every shape of "I answered your probe with a refusal" is a probe
+        // result: the server is reachable, it just does not speak discover.
         for lifecycle_failure in [
+            // The non-standard code `0` some pre-discovery servers use.
             ClientInitializeError::JsonRpcError(rmcp::model::ErrorData::new(
                 rmcp::model::ErrorCode(0),
                 "method \"server/discover\" is invalid during session initialization",
                 None,
             )),
+            // deepwiki's shape.
             ClientInitializeError::JsonRpcError(rmcp::model::ErrorData::new(
                 rmcp::model::ErrorCode::INVALID_PARAMS,
                 "Invalid request parameters",
@@ -2012,17 +2338,25 @@ function handle(msg){
                 "invalid request",
                 None,
             )),
+            // context7's shape, after the preference list is exhausted.
             ClientInitializeError::NoCompatibleProtocolVersion {
                 client_supported: preferred_versions(),
                 server_supported: vec![ProtocolVersion::V_2024_11_05],
             },
+            // A reply that is not a `DiscoverResult`.
             ClientInitializeError::ExpectedInitResult(None),
             ClientInitializeError::ExpectedInitResponse(None),
+            // The response stream closed without a JSON-RPC message.
             ClientInitializeError::ConnectionClosed("discover response".to_string()),
         ] {
             assert!(retries(lifecycle_failure));
         }
 
+        // Failures about the connection itself are not probe results. (The
+        // load-bearing `TransportError` case — an OAuth-gated `401` — is covered
+        // end to end by
+        // `unauthorized_discover_stays_fatal_and_reports_the_challenge`, since
+        // the variant cannot be built without a live transport type.)
         for connection_failure in [
             ClientInitializeError::ConnectionClosed("initialize response".to_string()),
             ClientInitializeError::ConflictInitResponseId(
@@ -2031,6 +2365,7 @@ function handle(msg){
             ),
             ClientInitializeError::NoPreferredProtocolVersion,
             ClientInitializeError::Cancelled,
+            // rmcp already retried `initialize` on this connection and it failed.
             ClientInitializeError::LegacyFallbackFailed {
                 discover: Box::new(ClientInitializeError::JsonRpcError(
                     rmcp::model::ErrorData::new(
@@ -2050,6 +2385,8 @@ function handle(msg){
         assert!(!discover_lifecycle_unavailable(&HandshakeError::Timeout));
     }
 
+    /// This tests the transport boundary only. Authorized discovery attribution
+    /// and full prompt exclusion require their own combined integration test.
     #[tokio::test]
     async fn hostile_stdio_initialize_instructions_do_not_enter_tool_catalog() {
         const INSTRUCTIONS: &str =
@@ -2116,6 +2453,8 @@ function handle(msg){
             .expect("expansion without a slot completes at once")
             .unwrap();
 
+        // Fresh child/connection each time: the only changed server input is
+        // initialize.instructions. Neither response may change the catalog.
         let mut catalogs = Vec::new();
         for instructions in [None, Some(INSTRUCTIONS)] {
             let mut initialize = serde_json::json!({
@@ -2136,6 +2475,8 @@ function handle(msg){
                 .list_tools("hostile-wire", "hostile-stdio", &config)
                 .await
                 .expect("scripted stdio handshake and tools/list");
+            // Establish that rmcp really received the hostile initialization,
+            // rather than testing a fixture whose instructions were never sent.
             {
                 let slot = gateway.slot_for("hostile-wire", "hostile-stdio");
                 let guard = slot.conn.lock().await;
@@ -2147,6 +2488,8 @@ function handle(msg){
             }
             gateway.close_session("hostile-wire").await;
 
+            // Exhaustive destructuring forces any future catalog field to be
+            // reviewed here instead of silently carrying initialize prose.
             let McpToolCatalog {
                 tools,
                 protocol_version,
@@ -2169,6 +2512,9 @@ function handle(msg){
         }
         assert_eq!(catalogs[0], catalogs[1]);
 
+        // The cacheable path: the same catalog over a connection opened for
+        // this fetch alone, leaving nothing pooled that a later fetch could
+        // reuse under different credentials.
         let gateway = RmcpGateway::new();
         let fresh = gateway
             .list_tools_fresh("hostile-stdio", &config)
@@ -2191,6 +2537,8 @@ function handle(msg){
                 .map(|request| request["method"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             [
+                // Two pooled connections, then the unpooled one: each is a
+                // complete handshake of its own.
                 "server/discover",
                 "initialize",
                 "notifications/initialized",
@@ -2211,6 +2559,8 @@ function handle(msg){
         }
     }
 
+    /// Compile a std-only fixture server into `directory`, so stdio tests need
+    /// no scripting runtime on PATH.
     async fn compile_stdio_fixture(
         directory: &std::path::Path,
         name: &str,
@@ -2235,12 +2585,15 @@ function handle(msg){
         executable
     }
 
+    /// A compiled `exiting_mcp_stdio` server and the directory it records into.
     struct ExitingServer {
         directory: tempfile::TempDir,
         executable: std::path::PathBuf,
     }
 
     impl ExitingServer {
+        /// With `exit_after_call`, the first process started exits after
+        /// answering one call; every later process stays up.
         async fn start(exit_after_call: bool) -> Self {
             let directory = tempfile::tempdir().unwrap();
             if exit_after_call {
@@ -2276,6 +2629,7 @@ function handle(msg){
             })
         }
 
+        /// Every request received, as `(pid, method, raw line)`.
         fn requests(&self) -> Vec<(String, String, String)> {
             std::fs::read_to_string(self.directory.path().join("requests.jsonl"))
                 .unwrap_or_default()
@@ -2292,6 +2646,7 @@ function handle(msg){
                 .collect()
         }
 
+        /// The `tools/call` requests, as `(pid, raw line)`.
         fn tool_calls(&self) -> Vec<(String, String)> {
             self.requests()
                 .into_iter()
@@ -2327,6 +2682,7 @@ function handle(msg){
         }
     }
 
+    /// Wait for the session's connection to reach `state`, returning its status.
     async fn await_state(
         gateway: &RmcpGateway,
         session: &str,
@@ -2361,6 +2717,8 @@ function handle(msg){
         let first = echo(&gateway, session, &config, "first").await.unwrap();
         assert!(first.starts_with("handled by "), "{first}");
 
+        // The server exits right after answering. The pool still holds its
+        // connection, now closed, and says how the process ended.
         let closed = await_state(&gateway, session, McpConnectionState::Closed).await;
         let exit = closed.last_exit.unwrap();
         assert_eq!(exit.status, "the server process exited with code 3");
@@ -2372,6 +2730,8 @@ function handle(msg){
             exit.stderr_tail
         );
 
+        // The next call repairs the connection itself: no catalog read, no
+        // other read, nothing but the call.
         let second = echo(&gateway, session, &config, "second").await.unwrap();
         assert!(second.starts_with("handled by "), "{second}");
         assert_ne!(first, second, "a fresh process answered the second call");
@@ -2392,6 +2752,7 @@ function handle(msg){
             "reconnecting needed no catalog read"
         );
 
+        // The record of the exit outlives the repair.
         let after = gateway.connection_status(session, "exiting").unwrap();
         assert_eq!(after.state, McpConnectionState::Connected);
         assert_eq!(
@@ -2402,6 +2763,9 @@ function handle(msg){
         gateway.close_session(session).await;
     }
 
+    /// A fleet service reaches the gateway as an ordinary stdio entry whose
+    /// command is the managed install the host resolved: the marked directory
+    /// under `<home>/tools`, never a PATH lookup.
     #[tokio::test]
     async fn a_fleet_service_spawns_from_its_managed_install() {
         use cairn_common::executor_protocol::{
@@ -2466,6 +2830,7 @@ function handle(msg){
 
         echo(&gateway, session, &config, "first").await.unwrap();
         await_state(&gateway, session, McpConnectionState::Closed).await;
+        // Nothing left to respawn.
         std::fs::remove_file(&server.executable).unwrap();
 
         let error = echo(&gateway, session, &config, "second")
@@ -2521,6 +2886,7 @@ function handle(msg){
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_ne!(calls[0].0, calls[1].0);
 
+        // The restarted process was released: it exits on its closed stdin.
         let record = await_state(&gateway, session, McpConnectionState::Connected).await;
         assert_eq!(
             record.last_exit.unwrap().status,
@@ -2530,16 +2896,30 @@ function handle(msg){
         gateway.close_session(session).await;
     }
 
+    // ---- Scriptable local streamable-HTTP MCP server -----------------------
+    //
+    // Version negotiation is only observable on the wire, so these tests script
+    // a real server and assert on the exact method sequence a connect produced
+    // plus the version each request carried. Only `server/discover` (and, for
+    // one test, `initialize`) varies between tests; everything else is answered
+    // identically, so a test scripts just the probe.
+
+    /// One request the mock server received.
     #[derive(Clone, Debug)]
     struct Recorded {
         method: String,
         body: serde_json::Value,
+        /// The `mcp-protocol-version` header rmcp attached, which is how the
+        /// negotiated version becomes observable after the handshake.
         protocol_header: Option<String>,
+        /// The `Authorization` header, which is how a presented bearer becomes
+        /// observable.
         authorization: Option<String>,
     }
 
     type Recorder = Arc<AsyncMutex<Vec<Recorded>>>;
 
+    /// What the client is proposing on one `server/discover` attempt.
     struct DiscoverProbe {
         id: serde_json::Value,
         requested_version: Option<String>,
@@ -2560,10 +2940,13 @@ function handle(msg){
         Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": error })).into_response()
     }
 
+    /// Reject every probe with one fixed JSON-RPC error.
     fn discover_rejects(code: i32, message: &'static str) -> DiscoverResponder {
         Arc::new(move |probe: &DiscoverProbe| json_rpc_error(&probe.id, code, message, None))
     }
 
+    /// Accept a probe only at a version this server implements, answering the
+    /// spec's `-32022` with a `data.supported` list otherwise.
     fn discover_supporting(versions: &'static [&'static str]) -> DiscoverResponder {
         Arc::new(move |probe: &DiscoverProbe| {
             let requested = probe.requested_version.as_deref().unwrap_or_default();
@@ -2590,10 +2973,13 @@ function handle(msg){
         })
     }
 
+    /// Accept the probe and close its response stream without a JSON-RPC
+    /// message — the shape that first motivated the legacy fallback.
     fn discover_closes_the_stream() -> DiscoverResponder {
         Arc::new(|_: &DiscoverProbe| StatusCode::ACCEPTED.into_response())
     }
 
+    /// Answer the probe with an OAuth challenge, the way a gated server does.
     fn discover_requires_authorization() -> DiscoverResponder {
         Arc::new(|_: &DiscoverProbe| {
             (
@@ -2606,6 +2992,8 @@ function handle(msg){
 
     const AUTH_CHALLENGE: &str = "Bearer realm=\"mock\", resource_metadata=\"https://mock/meta\"";
 
+    /// Answer the probe with a `403` scope step-up, which refuses the request
+    /// rather than the token.
     fn discover_requires_more_scope() -> DiscoverResponder {
         Arc::new(|_: &DiscoverProbe| {
             (
@@ -2619,6 +3007,9 @@ function handle(msg){
         })
     }
 
+    /// Store a live-looking OAuth credential for `key` that cannot refresh, the
+    /// shape of the revoked Linear token this gate was first fooled by, issued
+    /// for `resource` (the mock server's URL, for it to be presented there).
     fn store_unrefreshable_credential(key: &str, access_token: &str, resource: &str) {
         cairn_core::config::secrets::mock_keychain::install();
         oauth::store::save(
@@ -2643,6 +3034,7 @@ function handle(msg){
         .unwrap();
     }
 
+    /// A gateway whose needs-auth announcements are collected.
     fn announcing_gateway() -> (RmcpGateway, Arc<Mutex<Vec<String>>>) {
         let announced = Arc::new(Mutex::new(Vec::new()));
         let sink = announced.clone();
@@ -2656,11 +3048,18 @@ function handle(msg){
     struct MockState {
         requests: Recorder,
         discover: DiscoverResponder,
+        /// When set, legacy `initialize` fails too, so the fallback has nowhere
+        /// left to go.
         reject_initialize: bool,
+        /// Signalled when a `notifications/cancelled` arrives, which is what
+        /// releases a `slow` tool call still in flight.
         cancelled: Arc<tokio::sync::Notify>,
+        /// How many `slow` answers the client walked away from mid-stream,
+        /// which is how a stateless HTTP connection cancels a request.
         streams_dropped: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    /// Counts a `slow` answer's stream as dropped unless it finished.
     struct CountIfDropped(Arc<std::sync::atomic::AtomicUsize>, bool);
 
     impl Drop for CountIfDropped {
@@ -2671,6 +3070,8 @@ function handle(msg){
         }
     }
 
+    /// The answer to `slow`: it works until told to cancel, then answers, and
+    /// counts itself in `streams_dropped` if it is let go before that.
     fn slow_answer(
         cancelled: Arc<tokio::sync::Notify>,
         id: serde_json::Value,
@@ -2679,8 +3080,9 @@ function handle(msg){
     {
         let open = CountIfDropped(streams_dropped, false);
         futures_util::stream::once(async move {
-            // WHY: rebinding moves the whole guard into the stream; assigning `open.1` alone would
-            // capture only the bool.
+            // Rebound so the stream owns the guard: assigning the field alone
+            // captures just that bool, and the guard would drop when this
+            // function returns instead of with the stream.
             let mut open = open;
             let _ = tokio::time::timeout(Duration::from_secs(10), cancelled.notified()).await;
             open.1 = true;
@@ -2698,6 +3100,9 @@ function handle(msg){
         })
     }
 
+    /// The negative control for every test that reads `streams_dropped`: a
+    /// counter that had advanced by itself would fail here, before any client
+    /// has abandoned anything.
     #[tokio::test]
     async fn the_slow_answer_counts_only_a_stream_let_go_before_it_finished() {
         use futures_util::{FutureExt, StreamExt};
@@ -2714,6 +3119,7 @@ function handle(msg){
             ))
         };
 
+        // Held live, before and after it starts working: nothing was let go.
         let mut held = answer();
         assert_eq!(count(), 0, "a stream just made is not abandoned");
         assert!(held.next().now_or_never().is_none(), "it is still working");
@@ -2722,9 +3128,11 @@ function handle(msg){
         drop(held);
         assert_eq!(count(), 1, "letting it go mid-flight counts once");
 
+        // Let go before it ever ran, it is just as abandoned.
         drop(answer());
         assert_eq!(count(), 2);
 
+        // Run to its end, it was not abandoned, however it is then dropped.
         let mut finished = answer();
         assert!(finished.next().now_or_never().is_none());
         cancelled.notify_one();
@@ -2736,6 +3144,8 @@ function handle(msg){
 
     const LEGACY_INITIALIZE_REJECTION: &str = "legacy initialize is not supported here";
 
+    /// The protocol version a `server/discover` request proposes, which rmcp
+    /// carries in request `_meta` rather than in params.
     fn requested_protocol_version(message: &serde_json::Value) -> Option<String> {
         const KEY: &str = "io.modelcontextprotocol/protocolVersion";
         message["params"]["_meta"][KEY]
@@ -2772,6 +3182,10 @@ function handle(msg){
                 state.cancelled.notify_one();
                 StatusCode::ACCEPTED.into_response()
             }
+            // `slow` works until it is cancelled, the way a server that honours
+            // cancellation stops. It answers over SSE, as a long-running HTTP
+            // tool does: rmcp's HTTP worker sends one message at a time, so a
+            // plain-JSON answer would hold the cancellation behind itself.
             "tools/call" if message["params"]["name"] == "slow" => {
                 axum::response::sse::Sse::new(slow_answer(
                     state.cancelled.clone(),
@@ -2780,6 +3194,11 @@ function handle(msg){
                 ))
                 .into_response()
             }
+            // `progressing` reports progress against the request's token, with
+            // a message that has to be cleaned and cut for display, then
+            // answers as `deterministic` does. The pause lets the report land
+            // before the answer: rmcp dispatches notifications on tasks of
+            // their own, so one sent just ahead of an answer can trail it.
             "tools/call" if message["params"]["name"] == "progressing" => {
                 use futures_util::StreamExt as _;
                 let id = message["id"].clone();
@@ -2799,8 +3218,6 @@ function handle(msg){
                     )
                 })
                 .chain(futures_util::stream::once(async move {
-                    // WHY: rmcp dispatches each notification on its own task, so without
-                    // this pause a report can trail the answer.
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     Ok(axum::response::sse::Event::default().data(
                         serde_json::json!({
@@ -2816,6 +3233,7 @@ function handle(msg){
                 }));
                 axum::response::sse::Sse::new(events).into_response()
             }
+            // A server that stops accepting the session's bearer mid-session.
             "tools/call" if message["params"]["name"] == "unauthorized" => (
                 StatusCode::UNAUTHORIZED,
                 [("WWW-Authenticate", AUTH_CHALLENGE)],
@@ -2944,6 +3362,8 @@ function handle(msg){
         }
     }
 
+    /// The `notifications/cancelled` the server has received, polled for a
+    /// while because the guard sends it from a task of its own.
     async fn cancellations(server: &MockMcpServer, within: Duration) -> Vec<Recorded> {
         let deadline = tokio::time::Instant::now() + within;
         loop {
@@ -2960,6 +3380,8 @@ function handle(msg){
         }
     }
 
+    /// Abandon a `slow` call by the gateway's own timeout: the same drop a
+    /// stopped run or a `run` item's bound makes.
     async fn abandon_slow_call(gateway: &RmcpGateway, session: &str, server: &MockMcpServer) {
         let error = gateway
             .call_tool_once(
@@ -2982,6 +3404,9 @@ function handle(msg){
         );
     }
 
+    /// On a session negotiated with legacy `initialize`, an abandoned call is
+    /// cancelled with `notifications/cancelled` naming it. rmcp alone would
+    /// only stop listening.
     #[tokio::test]
     async fn an_abandoned_tool_call_is_cancelled_at_a_legacy_server() {
         let server =
@@ -3008,6 +3433,9 @@ function handle(msg){
         server.stop().await;
     }
 
+    /// On a stateless connection negotiated with `server/discover`, rmcp
+    /// cancels by closing the request's response stream rather than posting a
+    /// notification, so the server sees its answer abandoned mid-stream.
     #[tokio::test]
     async fn an_abandoned_tool_call_closes_its_stream_at_a_stateless_server() {
         let server = MockMcpServer::start(discover_supporting(&["2025-06-18"])).await;
@@ -3036,6 +3464,9 @@ function handle(msg){
         server.stop().await;
     }
 
+    /// An answered call carries a progress token, relays what its server
+    /// reported against it (cleaned and cut for display), answers exactly what
+    /// the server sent, and has nothing to cancel.
     #[tokio::test]
     async fn an_answered_tool_call_relays_its_progress_and_sends_no_cancellation() {
         let server = MockMcpServer::start(discover_supporting(&["2025-06-18"])).await;
@@ -3103,6 +3534,7 @@ function handle(msg){
         assert_eq!(catalog.tools.len(), 1);
         assert_eq!(catalog.protocol_version.as_deref(), Some("2026-07-28"));
         assert_eq!(server.methods().await, ["server/discover", "tools/list"]);
+        // Both sides implement 2026-07-28, so nothing older may be selected.
         let tools_list = server.recorded().await.pop().unwrap();
         assert_eq!(tools_list.protocol_header.as_deref(), Some("2026-07-28"));
 
@@ -3112,6 +3544,9 @@ function handle(msg){
 
     #[tokio::test]
     async fn discover_retries_down_the_preference_list_until_the_server_agrees() {
+        // The single-version preference list this fix replaced made a server
+        // one release behind unreachable: the first `-32022` had no next
+        // candidate to fall to.
         let server = MockMcpServer::start(discover_supporting(&["2025-06-18"])).await;
         let gateway = RmcpGateway::new();
         let catalog = gateway
@@ -3121,6 +3556,8 @@ function handle(msg){
 
         assert_eq!(catalog.tools.len(), 1);
         assert_eq!(catalog.protocol_version.as_deref(), Some("2025-06-18"));
+        // Two probes, then straight to work: the discover lifecycle succeeded,
+        // so no legacy `initialize` was needed.
         assert_eq!(
             server.methods().await,
             ["server/discover", "server/discover", "tools/list"]
@@ -3140,6 +3577,8 @@ function handle(msg){
 
     #[tokio::test]
     async fn discover_rejected_with_invalid_params_falls_back_to_legacy_initialize() {
+        // deepwiki's shape: `server/discover` is an unknown method, and the
+        // server says so with `-32602` rather than `-32601`.
         let server =
             MockMcpServer::start(discover_rejects(-32602, "Invalid request parameters")).await;
         let gateway = RmcpGateway::new();
@@ -3172,6 +3611,9 @@ function handle(msg){
 
     #[tokio::test]
     async fn discover_without_a_shared_version_falls_back_to_legacy_initialize() {
+        // context7's shape: the server speaks discover but shares no version
+        // with us, which surfaces as `NoCompatibleProtocolVersion`. Its legacy
+        // `initialize` still works, so that is not a reason to give up.
         let server = MockMcpServer::start(discover_supporting(&["1999-01-01"])).await;
         let gateway = RmcpGateway::new();
         let catalog = gateway
@@ -3221,6 +3663,8 @@ function handle(msg){
 
     #[tokio::test]
     async fn unauthorized_discover_stays_fatal_and_reports_the_challenge() {
+        // A `401` is about the connection, not the lifecycle: the same rejected
+        // credentials would be rejected again by `initialize`.
         let server = MockMcpServer::start(discover_requires_authorization()).await;
         let gateway = RmcpGateway::new();
         let error = gateway
@@ -3229,6 +3673,9 @@ function handle(msg){
             .expect_err("an OAuth-gated server cannot be reached unauthenticated");
 
         assert_eq!(server.methods().await, ["server/discover"]);
+        // rmcp's own Display for this error is the transport's Rust type path
+        // plus "Auth required"; the user needs to be told to authorize, and the
+        // challenge names where.
         assert!(
             error.contains("requires authorization")
                 && error.contains("resource_metadata=\"https://mock/meta\""),
@@ -3255,6 +3702,7 @@ function handle(msg){
         );
         assert_eq!(oauth::store::status(key).state, "needs_auth");
         assert_eq!(*announced.lock().unwrap(), [key]);
+        // Nothing could renew it, so it was presented exactly once.
         let presented: Vec<_> = server
             .recorded()
             .await
@@ -3263,6 +3711,8 @@ function handle(msg){
             .collect();
         assert_eq!(presented, [Some("Bearer revoked-upstream".to_string())]);
 
+        // The dead token is not presented again, and the transition already
+        // announced is not announced again.
         gateway
             .list_tools("refused-again", key, &server.config())
             .await
@@ -3273,6 +3723,10 @@ function handle(msg){
         server.stop().await;
     }
 
+    /// A credential is found by the server's name, and a name can be removed
+    /// and re-added (or edited) to point at another host. The bearer issued
+    /// for the old resource must never reach the new one, whatever removal did
+    /// or failed to do to the keychain.
     #[tokio::test]
     async fn a_bearer_is_never_presented_to_a_host_its_resource_does_not_cover() {
         let original = MockMcpServer::start(discover_supporting(&["2025-06-18"])).await;
@@ -3302,6 +3756,7 @@ function handle(msg){
             replacement.recorded().await.is_empty(),
             "nothing at all reaches the new host"
         );
+        // Refusing to send it is not evidence the credential is dead.
         assert_eq!(oauth::store::status(key).state, "authorized");
         assert!(announced.lock().unwrap().is_empty());
 
@@ -3314,6 +3769,7 @@ function handle(msg){
         let key = "gateway-not-refused";
         let (gateway, announced) = announcing_gateway();
 
+        // A scope step-up refuses the request, not the token.
         let scoped = MockMcpServer::start(discover_requires_more_scope()).await;
         store_unrefreshable_credential(key, "live", &scoped.url);
         gateway
@@ -3327,6 +3783,7 @@ function handle(msg){
         assert_eq!(oauth::store::status(key).state, "authorized");
         scoped.stop().await;
 
+        // An unreachable server says nothing about the credential at all.
         let gone = MockMcpServer::start(discover_supporting(&["2025-06-18"])).await;
         let config = gone.config();
         store_unrefreshable_credential(key, "live", &gone.url);
@@ -3370,6 +3827,7 @@ function handle(msg){
             error.contains("tools/call 'unauthorized' failed"),
             "{error}"
         );
+        // Refused, reconnected with a fresh handshake, refused again, done.
         let methods = server.methods().await;
         let calls: Vec<usize> = methods
             .iter()
@@ -3382,6 +3840,7 @@ function handle(msg){
             methods[calls[0]..calls[1]].contains(&"server/discover".to_string()),
             "the retry must ride a new connection: {methods:?}"
         );
+        // The handshake accepted the bearer, so that is no evidence it is dead.
         assert_eq!(oauth::store::status(key).state, "authorized");
         assert!(announced.lock().unwrap().is_empty());
 
@@ -3390,6 +3849,11 @@ function handle(msg){
 
     #[tokio::test]
     async fn a_legacy_retry_that_cannot_rebuild_its_transport_still_reports_the_probe_cause() {
+        // Rebuilding the transport for the second attempt is itself fallible —
+        // an SSE reconnect can time out, a stdio child can fail to respawn — and
+        // that error must not escape without the probe failure that explains why
+        // a reconnect was being attempted at all. The probe needs a failure
+        // rmcp does not retry in place, so the server shares no version.
         let server = MockMcpServer::start(discover_supporting(&["1999-01-01"])).await;
         let url = server.url.clone();
         let attempts = Arc::new(AsyncMutex::new(Vec::new()));
@@ -3508,6 +3972,10 @@ function handle(msg){
 
     #[test]
     fn render_tool_content_preserves_image_blocks() {
+        // Forwarding-path regression (bug #120): an Axon `look` with
+        // screenshot:true returns a text AX tree plus an image content block.
+        // The image must ride through as an ImageBlock, not flatten to a
+        // placeholder, so the transport edge can deliver it to the agent.
         let content = vec![
             rmcp::model::ContentBlock::text("AX tree text"),
             rmcp::model::ContentBlock::image("base64png".to_string(), "image/png".to_string()),
@@ -3526,6 +3994,10 @@ function handle(msg){
 
     #[test]
     fn render_tool_content_preserves_resource_links_in_place() {
+        // A tool that produces a half-gigabyte artifact answers with a link
+        // because inlining it would be absurd. The link is the result: it must
+        // survive as a reference, in the position the server put it, rather than
+        // flattening to omission prose that throws the address away.
         let mut link = linked("https://files.example/report.pdf", "report.pdf");
         link.title = Some("Q3 report".to_string());
         link.description = Some("Rendered quarterly report".to_string());
@@ -3562,12 +4034,15 @@ function handle(msg){
             rendered.text
         );
 
+        // The image holds its place before the link that followed it.
         let link_at = rendered.text.find("[linked resource]").unwrap();
         assert_eq!(
             rendered.images,
             vec![ImageBlock::inline("image/png", "base64png").placed_at(link_at)]
         );
 
+        // The structured reference survives too, so a later retrieval has an
+        // address and metadata to work from.
         assert_eq!(rendered.links.len(), 1);
         assert_eq!(rendered.links[0].uri, "https://files.example/report.pdf");
         assert_eq!(rendered.links[0].size, Some(524_288_000));
@@ -3576,12 +4051,17 @@ function handle(msg){
             Some("application/pdf")
         );
 
+        // Half a gigabyte named, a few hundred bytes carried: the cost of a
+        // reference does not track the size of what it references.
         let encoded = serde_json::to_string(&rendered).expect("result serializes");
         assert!(encoded.len() < 1_000, "{} bytes", encoded.len());
     }
 
     #[test]
     fn a_link_holds_its_place_against_the_text_around_it() {
+        // The guarantee, stated exactly: every block renders where the server
+        // put it relative to the others — here a link, then an image, then the
+        // prose that followed both.
         let rendered = render_tool_content(&[
             rmcp::model::ContentBlock::ResourceLink(linked("res://first", "first")),
             rmcp::model::ContentBlock::image("base64png".to_string(), "image/png".to_string()),
@@ -3625,7 +4105,11 @@ function handle(msg){
 
     #[test]
     fn a_linked_resource_cannot_smuggle_its_payload_into_the_result() {
-        let payload = "QUJDREVGR0hJSg".repeat(200_000);
+        // The two ways a link stops being fixed-cost: a `data:` URI that *is*
+        // the payload, and a description used as a byte channel. Both are
+        // clamped where the reference is built, so neither the transcript nor
+        // the persisted carrier grows with the artifact.
+        let payload = "QUJDREVGR0hJSg".repeat(200_000); // ~2.8 MB of base64
         let mut link = linked(
             &format!("data:application/pdf;base64,{payload}"),
             "huge.pdf",
@@ -3639,12 +4123,18 @@ function handle(msg){
         assert!(!encoded.contains(&payload), "the raw payload survived");
         assert!(encoded.len() < 32_000, "{} bytes", encoded.len());
 
+        // A `data:` URI this size is a payload, not an address. What is left is
+        // a prefix for recognition, and the reference says so rather than
+        // offering it as somewhere the agent could read from.
         assert!(rendered.links[0].uri_truncated);
         assert!(!rendered.links[0].is_retrievable());
     }
 
     #[tokio::test]
     async fn rendering_a_resource_link_never_reaches_for_its_bytes() {
+        // Forwarding a reference must not spend it. A link's URI can be a
+        // one-shot bearer capability, and resolving one to render a tool result
+        // would burn it on an act nobody asked for.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3665,6 +4155,8 @@ function handle(msg){
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// Only a fleet entry marked for the floor is wrapped; where the platform
+    /// enforces the floor, the wrap is the floor's own Seatbelt profile.
     #[test]
     fn only_a_floored_fleet_launch_is_wrapped_in_the_credential_floor() {
         use cairn_core::internal::machine_service_launches::Confinement;
@@ -3700,6 +4192,8 @@ function handle(msg){
         }
     }
 
+    /// A floored spawn gets the PATH the unfloored one does: the configured
+    /// one, or the user's when the server names none.
     #[test]
     fn a_floored_fleet_launch_keeps_the_path_an_unfloored_one_gets() {
         let path_of = |cmd: &std::process::Command| {
@@ -3731,8 +4225,11 @@ function handle(msg){
         }
     }
 
+    /// A fleet launch is recorded when its child is spawned, so a child that
+    /// runs and fails its handshake still leaves its launch on the record.
     #[tokio::test]
     async fn a_fleet_spawn_that_fails_its_handshake_is_still_recorded() {
+        /// Each recorded spawn: its program and session.
         type Spawns = Arc<Mutex<Vec<(String, Option<String>)>>>;
         let recorded: Spawns = Arc::default();
         let sink = recorded.clone();
@@ -3793,6 +4290,9 @@ function handle(msg){
         assert!(err.contains("unsupported transport"));
     }
 
+    /// Not "unsupported transport": the entry is valid, but it is reached per
+    /// machine rather than through one connection, so the caller is told where
+    /// to read about it.
     #[tokio::test]
     async fn a_machine_service_entry_is_refused_naming_its_address() {
         let gw = RmcpGateway::new();
@@ -3870,12 +4370,15 @@ function handle(msg){
             .unwrap();
         assert!(bearer.is_none());
         assert_eq!(headers.get("X-Api-Key").map(String::as_str), Some("k"));
+        // No OAuth configured -> no bearer attached.
         assert!(!headers.contains_key("Authorization"));
     }
 
     #[tokio::test]
     async fn resolve_headers_with_oauth_but_no_stored_token_degrades_gracefully() {
         cairn_core::config::secrets::mock_keychain::install();
+        // OAuth enabled but nothing in the keychain for this server -> the
+        // bearer is simply absent (the server's own 401 drives re-authorize).
         let config = McpServerConfig {
             transport: "http".to_string(),
             command: None,

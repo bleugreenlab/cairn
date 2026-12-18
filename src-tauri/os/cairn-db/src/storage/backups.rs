@@ -1,8 +1,13 @@
+//! The backup scheduler's records: this instance's stable id and one row per
+//! backup pass (`backup_runs`). Timestamps are epoch milliseconds.
+
 use super::{DbError, DbResult, LocalDb, RowExt};
 use crate::turso::Value;
 
+/// How long finished pass rows are kept.
 pub const RUN_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
+/// What a pass backs up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BackupStream {
     Db,
@@ -74,6 +79,7 @@ impl BackupOutcome {
     }
 }
 
+/// One pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupRun {
     pub id: i64,
@@ -93,6 +99,7 @@ pub struct BackupRun {
     pub pruned: Option<i64>,
 }
 
+/// How a pass ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunFinish {
     pub outcome: BackupOutcome,
@@ -150,6 +157,9 @@ fn run_from(row: &crate::turso::Row) -> DbResult<BackupRun> {
     })
 }
 
+/// This instance's backup id, minted on first call. The singleton's primary
+/// key makes the mint safe against a racing first call: both insert-or-ignore
+/// the same row, and both read the winner.
 pub async fn instance_id(db: &LocalDb, now_ms: i64) -> DbResult<String> {
     let candidate = uuid::Uuid::new_v4().to_string();
     db.execute(
@@ -166,6 +176,8 @@ pub async fn instance_id(db: &LocalDb, now_ms: i64) -> DbResult<String> {
     .await
 }
 
+/// Give a restored copy a new instance id, so it backs up under its own
+/// namespace beside the original instead of into it.
 pub async fn fork_instance(db: &LocalDb, now_ms: i64) -> DbResult<String> {
     let fresh = uuid::Uuid::new_v4().to_string();
     db.execute("DELETE FROM backup_instance", ()).await?;
@@ -242,6 +254,7 @@ pub async fn finish_run(db: &LocalDb, id: i64, finish: &RunFinish, now_ms: i64) 
     Ok(())
 }
 
+/// Mark every pass still `running` as `interrupted`: at boot, none can be.
 pub async fn interrupt_running(db: &LocalDb, now_ms: i64) -> DbResult<u64> {
     db.execute(
         "UPDATE backup_runs SET outcome = 'interrupted', finished_at = ?1, \
@@ -252,6 +265,7 @@ pub async fn interrupt_running(db: &LocalDb, now_ms: i64) -> DbResult<u64> {
     .await
 }
 
+/// Delete finished passes older than [`RUN_RETENTION_MS`].
 pub async fn prune_runs(db: &LocalDb, now_ms: i64) -> DbResult<u64> {
     db.execute(
         "DELETE FROM backup_runs WHERE outcome != 'running' AND started_at < ?1",
@@ -269,6 +283,7 @@ pub async fn get_run(db: &LocalDb, id: i64) -> DbResult<Option<BackupRun>> {
     .await
 }
 
+/// The newest passes, newest first.
 pub async fn recent_runs(db: &LocalDb, limit: i64) -> DbResult<Vec<BackupRun>> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM backup_runs ORDER BY id DESC LIMIT ?1"),
@@ -278,6 +293,8 @@ pub async fn recent_runs(db: &LocalDb, limit: i64) -> DbResult<Vec<BackupRun>> {
     .await
 }
 
+/// The newest pass of `stream` on `subject` whose outcome is one of
+/// `outcomes`.
 pub async fn latest_run(
     db: &LocalDb,
     stream: BackupStream,
@@ -305,6 +322,8 @@ pub async fn latest_run(
     .await
 }
 
+/// How many failed or interrupted passes of `stream` on `subject` started
+/// after `since_ms`.
 pub async fn failures_since(
     db: &LocalDb,
     stream: BackupStream,
@@ -322,6 +341,7 @@ pub async fn failures_since(
     Ok(count.max(0) as u32)
 }
 
+/// Every `(stream, subject)` that has a pass.
 pub async fn subjects(db: &LocalDb) -> DbResult<Vec<(BackupStream, String)>> {
     let rows = db
         .query_all(

@@ -1,3 +1,5 @@
+//! Standalone std-only child for the gateway's wire regression. Compiled by that
+//! test rather than registered as a Cargo binary or requiring a scripting runtime.
 use std::io::{BufRead, Write};
 
 fn main() {
@@ -16,7 +18,8 @@ fn main() {
         if line.contains("\"notifications/initialized\"") {
             continue;
         }
-        // WHY: rmcp's client emits numeric request ids; fail closed if that changes.
+        // rmcp's client emits numeric request ids. Fail closed if that changes;
+        // this is a scripted test peer, not a general JSON-RPC implementation.
         let tail = line
             .split_once("\"id\":")
             .expect("numeric request id")

@@ -58,6 +58,7 @@ fn built_from(writer: PackWriter) -> Vec<u8> {
     writer.finish(manifest()).unwrap().0
 }
 
+/// A pack with the rows `a`, `b`, `c` under one key.
 fn small_pack() -> Vec<u8> {
     let mut writer = writer();
     for (rowid, value) in ["a", "b", "c"].iter().enumerate() {
@@ -68,6 +69,7 @@ fn small_pack() -> Vec<u8> {
     built_from(writer)
 }
 
+/// The pack with its manifest and index rewritten, keeping the frames.
 fn rewrite(
     bytes: &[u8],
     edit_manifest: impl FnOnce(&mut Manifest),
@@ -166,6 +168,7 @@ async fn unresolved_blob_base64_expansion_cannot_exceed_the_frame_bound() {
         .unwrap();
     assert_eq!(unresolved["reconstruction"], "undecodable");
     let rowid = unresolved["rowid"].as_i64().unwrap();
+    // The stored blob fits the input bound, but its lossless base64 form does not.
     let blob = vec![0u8; FRAME_RAW_BYTES * 3 / 4 + 1];
     assert!(blob.len() < FRAME_RAW_BYTES);
     unresolved["stored"]["data_blob"] = encode::json_value(&turso::Value::Blob(blob.clone()));
@@ -226,6 +229,8 @@ fn rows_after_skips_frames_wholly_below_the_cursor() {
         .rows_after(Section::ToolInvocations, "run", after_first_frame)
         .collect::<Result<_, _>>()
         .unwrap();
+    // Only the second frame inflates, and its rows at or below the cursor are
+    // the caller's to drop.
     assert_eq!(rows.len(), FRAME_ROWS);
     assert_eq!(rows[0]["rowid"], FRAME_ROWS as i64);
 }
@@ -376,6 +381,8 @@ async fn a_pack_states_every_section_and_counts_what_it_read() {
     }
 }
 
+/// The stored form of an event round-trips through the pack: blob columns of a
+/// sidecar row decode back to bytes by their declared type.
 #[tokio::test]
 async fn a_blob_column_decodes_back_from_its_declared_type() {
     let db = crate::storage::migrated_test_db("pack-blob-column.db").await;
@@ -414,6 +421,7 @@ async fn a_pack_decodes_from_the_store_directory_alone() {
         )
     };
 
+    // Nothing from here on has a database: the directory and the hash suffice.
     let store = FileContentStore::open_existing(&root);
     let bytes = store.get(&hash).await.unwrap().unwrap();
     let pack = HistoryPack::open(bytes).unwrap();
@@ -447,6 +455,7 @@ async fn a_pack_decodes_from_the_store_directory_alone() {
 async fn publish_refuses_a_store_that_does_not_hold_what_it_took() {
     use async_trait::async_trait;
 
+    /// Takes anything and hands back something else.
     struct Lying;
     #[async_trait]
     impl ContentStore for Lying {
@@ -554,6 +563,8 @@ async fn publish_writes_the_catalog_and_changes_no_hot_row() {
     assert_eq!(entry.kind, ScopeKind::Execution);
     assert_eq!(entry.owner_id, "exec-1");
     assert_eq!(entry.through_generation, None);
+    // The fixture's degraded and undecodable rows keep their stored form; no
+    // read in it is git-addressed, so none is unverified or legacy.
     assert_eq!(
         built.manifest.reconstruction,
         Some(super::ReconstructionTally {
@@ -601,6 +612,7 @@ async fn publish_writes_the_catalog_and_changes_no_hot_row() {
         "the execution's own sessions are mapped to it"
     );
 
+    // Packing again replaces the catalog rows rather than adding to them.
     let again = publish_for_test(&db, "exec-1").await;
     assert_eq!(again.content_hash, built.content_hash);
     assert_eq!(
@@ -638,8 +650,8 @@ async fn assert_evicted_republication(evict_during_publish: bool) {
 
     if evict_during_publish {
         db.execute("DELETE FROM events", ()).await.unwrap();
-        // WHY: evicts after the early check and the run mappings but before the final
-        // catalog write, so the commit guard is what must refuse the replacement.
+        // Evict after the early check and run mappings, before the final
+        // catalog write. The SQL commit guard must refuse the replacement.
         db.execute_script(
             "CREATE TRIGGER evict_during_publish AFTER INSERT ON history_tier_runs
              WHEN NEW.run_id = 'run-1'
@@ -656,6 +668,8 @@ async fn assert_evicted_republication(evict_during_publish: bool) {
     assert_eq!(empty.stats.event_rows(), 0);
     assert_ne!(empty.content_hash, original.content_hash);
 
+    // Both an empty rebuild and an otherwise idempotent re-publication must
+    // leave the authoritative catalog untouched once eviction is marked.
     for built in [&empty, &original] {
         let error = catalog::publish(
             &db,
@@ -739,8 +753,8 @@ async fn publish_run_mapping_write_refuses_an_eviction_during_store_read_back() 
 
         async fn get(&self, hash: &str) -> Result<Option<Vec<u8>>, ContentStoreError> {
             let bytes = self.inner.get(hash).await?;
-            // WHY: publication has passed its early guard but written no mappings, so
-            // committing eviction here leaves the mapping guard to refuse.
+            // Publication has passed its early guard, but has not written any
+            // mappings. Committing eviction here exercises the mapping SQL guard.
             evict_all(self.db).await;
             Ok(bytes)
         }
@@ -843,6 +857,10 @@ async fn publish_run_mapping_write_refuses_an_eviction_during_store_read_back() 
     );
 }
 
+/// The scope migration on a catalog that already holds packs, as a dev
+/// instance's does: every row becomes an execution scope with its facts and
+/// eviction marker intact, run mappings keep their scope, orphans included,
+/// and each catalogued execution's sessions are mapped to it.
 #[tokio::test]
 async fn the_scope_migration_keeps_a_populated_catalog() {
     use crate::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
@@ -853,8 +871,8 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
         .unwrap();
     let before: Vec<_> = TURSO_MIGRATIONS
         .iter()
-        // WHY: these migrations alter the table the scope migration rebuilds, so they
-        // replay after it, as on every real database.
+        // The reconstruction and eviction columns are added to the table this
+        // rebuilds, so they follow it here as they do on every real database.
         .filter(|migration| {
             ![
                 "history_tier_scopes",
@@ -967,6 +985,7 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
         "the kind CHECK admits only the two scopes"
     );
 
+    // The migrated catalog serves reads by its mappings.
     db.mark_history_evicted();
     let page = crate::storage::events::history::HistoryReader::new(&db)
         .run_events(
@@ -980,6 +999,10 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
     );
 }
 
+/// One run or session belongs to one live scope. Once a thread range is
+/// catalogued, and above all once it is evicted, no other publication can
+/// take its runs or sessions: repointing them would send their reads hot to
+/// rows eviction deleted.
 #[tokio::test]
 async fn a_publication_cannot_take_another_scopes_runs_or_sessions() {
     use crate::storage::events::history::{EventFilter, HistoryReader, PackRef, Provenance};
@@ -1062,6 +1085,7 @@ async fn a_publication_cannot_take_another_scopes_runs_or_sessions() {
     );
     assert_eq!(fingerprint(&page.rows), fingerprint(&hot.rows));
 
+    // A session claimed with no run in common is refused the same way.
     let built = pack_unit(&db, &range(2, &["sess-1"], &[])).await.unwrap();
     let error = catalog::publish(
         &db,
@@ -1085,6 +1109,7 @@ async fn a_publication_cannot_take_another_scopes_runs_or_sessions() {
         "{error}"
     );
 
+    // An orphan mapping, whose scope has no catalog row, is not a claim.
     db.execute(
         "INSERT INTO history_tier_runs(run_id, scope_id) VALUES('run-2', 'gone/1-1')",
         (),
@@ -1106,6 +1131,7 @@ async fn a_publication_cannot_take_another_scopes_runs_or_sessions() {
     );
 }
 
+/// The mapping guard seeks each held mapping by its key, at a full chunk.
 #[tokio::test]
 async fn the_mapping_guard_seeks_each_id_at_a_full_chunk() {
     let db = crate::storage::migrated_test_db("pack-mapping-plan.db").await;

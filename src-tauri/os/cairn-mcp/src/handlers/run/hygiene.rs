@@ -1,10 +1,21 @@
+//! Working-directory hygiene: path normalization, `cd`-command advisory notes,
+//! and branch-checkout tracked-change verification.
+
+/// Extract the target path from a command that begins with `cd`.
+///
+/// Returns `None` when the command does not start with `cd ` or when no usable
+/// path argument can be extracted (e.g., `cd` with no argument, or `cd -`).
+/// Handles quoted paths (`cd "/path"`, `cd '/path'`) and paths followed by
+/// `&&`, `;`, or other shell operators (`cd /path && git status`).
 fn extract_cd_target(command: &str) -> Option<String> {
     let trimmed = command.trim();
+    // Must start with `cd ` — not a longer command like `cdda` or `cdiff`.
     let rest = trimmed.strip_prefix("cd ")?;
     let rest = rest.trim_start();
     if rest.is_empty() || rest.starts_with('&') || rest.starts_with(';') {
-        return None;
+        return None; // `cd` with no path argument
     }
+    // Handle quoted paths: the cd target is inside the quotes.
     if let Some(inner) = rest.strip_prefix('"') {
         let end = inner.find('"')?;
         return Some(inner[..end].to_string());
@@ -13,6 +24,8 @@ fn extract_cd_target(command: &str) -> Option<String> {
         let end = inner.find('\'')?;
         return Some(inner[..end].to_string());
     }
+    // Unquoted: the path is the first whitespace-delimited token. Strip a
+    // trailing `;` that separates the cd from a subsequent command.
     let path = rest.split_whitespace().next()?;
     let path = path.trim_end_matches(';');
     if path == "-" || path.is_empty() {
@@ -21,6 +34,7 @@ fn extract_cd_target(command: &str) -> Option<String> {
     Some(path.to_string())
 }
 
+/// Expand a leading `~` to the home directory.
 pub(super) fn expand_tilde(path: &str) -> String {
     if path == "~" {
         std::env::var("HOME").unwrap_or_else(|_| "~".to_string())
@@ -32,6 +46,10 @@ pub(super) fn expand_tilde(path: &str) -> String {
     }
 }
 
+/// Lexically normalize a path: expand `~`, make absolute relative to `cwd`, and
+/// resolve `.` and `..` components without touching the filesystem. This is a
+/// pure string operation — no canonicalize, no symlink resolution — so it works
+/// for paths that may not exist yet and stays consistent across comparisons.
 pub(super) fn normalize_path(path: &str, cwd: &str) -> String {
     let expanded = expand_tilde(path);
     let p = std::path::Path::new(&expanded);
@@ -49,13 +67,15 @@ pub(super) fn normalize_path(path: &str, cwd: &str) -> String {
                     normalized.pop();
                 }
             }
-            Component::CurDir => {}
+            Component::CurDir => {} // skip `.`
             other => normalized.push(other.as_os_str()),
         }
     }
     normalized.to_string_lossy().to_string()
 }
 
+/// Scan resolved command headers for `cd` commands and produce advisory notes.
+/// Notes are deduplicated per batch.
 pub(super) fn check_cd_commands<'a, I>(headers: I, cwd: &str, repo_root: Option<&str>) -> String
 where
     I: IntoIterator<Item = &'a str>,

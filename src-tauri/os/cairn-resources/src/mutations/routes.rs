@@ -44,7 +44,7 @@ pub(super) fn definition(
         &FactRegistry::default(),
     )?;
     let text = serde_yaml::to_string(&route).map_err(|e| e.to_string())?;
-    Ok((cairn_core::models::slugify(&route.name), text, route))
+    Ok((cairn_core::config::slugify(&route.name), text, route))
 }
 async fn validate_references(
     o: &Orchestrator,

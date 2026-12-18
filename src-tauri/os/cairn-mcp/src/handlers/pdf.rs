@@ -1,3 +1,18 @@
+//! Typed PDF extraction.
+//!
+//! Two callers, one extractor:
+//!
+//! - A **local** `file:` PDF is an ordinary file read (`read/file.rs`). It is
+//!   gated, resolved and read exactly like any other `file:` target, and only
+//!   its finished bytes pass through [`file_text_bytes`] to become text. There
+//!   is deliberately no PDF-specific path to disk here: a second one would need
+//!   its own copy of the protected-path, deny-read and logical-root checks.
+//! - A **remote** `.pdf` URL routes here from [`super::web`], and the active
+//!   `pdf` slot's provider ([`cairn_core::web_providers`]) decides how it becomes
+//!   text. **Local** (the zero-config default) downloads the bytes and
+//!   extracts them in-process through [`cairn_web`]; a pack's `providers/pdf.yaml` MCP binding
+//!   instead hands the URL to a tool on the pack's MCP server.
+
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -7,6 +22,7 @@ use cairn_packs::provider::{Adapter, Slot};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::web_providers::{self, McpOutcome, Resolved, LIBRARY_LOCATION};
 
+/// Whether a URL's path ends in `.pdf` (ignoring any query).
 pub(crate) fn is_pdf_url(url: &str) -> bool {
     url.split('?')
         .next()
@@ -15,12 +31,15 @@ pub(crate) fn is_pdf_url(url: &str) -> bool {
         .ends_with(".pdf")
 }
 
+/// Whether a file path names a PDF, by extension.
 pub(crate) fn is_pdf_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
+/// The bytes a file read renders for a file it has already read: a PDF's
+/// extracted text, or the bytes unchanged for any other file.
 pub(crate) fn file_text_bytes<'a>(path: &Path, bytes: &'a [u8]) -> Result<Cow<'a, [u8]>, String> {
     if !is_pdf_path(path) {
         return Ok(Cow::Borrowed(bytes));
@@ -30,6 +49,9 @@ pub(crate) fn file_text_bytes<'a>(path: &Path, bytes: &'a [u8]) -> Result<Cow<'a
         .map_err(|error| format!("Failed to extract text from PDF: {error}"))
 }
 
+/// Extract a remote PDF URL to text via the `pdf` slot's provider: the
+/// built-in local extractor unless the scalar names an installed pack, whose
+/// MCP binding then answers. Nothing here names a provider.
 pub(crate) async fn read_pdf_url_markdown(
     orch: &Orchestrator,
     url: &str,
@@ -48,6 +70,8 @@ pub(crate) async fn read_pdf_url_markdown(
     }
 }
 
+/// A pack's PDF provider: a required option left blank is guidance, then its
+/// MCP binding runs. The parser admits no other adapter for this slot.
 async fn pack_pdf(
     orch: &Orchestrator,
     active: &web_providers::Active,
@@ -84,6 +108,8 @@ async fn pack_pdf(
     }
 }
 
+/// A minimal, well-formed one-page PDF whose page shows `text` in Helvetica.
+/// The xref offsets are exact so extractors parse it as a real document.
 #[cfg(test)]
 pub(crate) fn text_pdf(text: &str) -> Vec<u8> {
     let content = format!("BT /F1 12 Tf 72 712 Td ({text}) Tj ET");

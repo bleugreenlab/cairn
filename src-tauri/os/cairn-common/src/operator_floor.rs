@@ -257,12 +257,6 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         Evidence::Any,
         "Lists the labels of slots granted to the storage backend without unsealing a value",
     ),
-    fixed(
-        "storage_backend_slot_request",
-        OperatorCredential,
-        Evidence::Any,
-        "Files a card asking for the storage backend's credential; it grants nothing, and storing a value on the card is verified there",
-    ),
     OperatorFloor {
         command: "storage_backend_save",
         rule: FloorRule::InForce,
@@ -1086,11 +1080,7 @@ mod tests {
             assert_eq!(floor_for(command, &json!({})), Some(LocalUserVerification));
             assert!(!local_verification_refusal(command).starts_with(command));
         }
-        for command in [
-            "storage_settings_status",
-            "storage_backend_slots",
-            "storage_backend_slot_request",
-        ] {
+        for command in ["storage_settings_status", "storage_backend_slots"] {
             assert_eq!(floor_for(command, &json!({})), Some(OperatorCredential));
         }
     }

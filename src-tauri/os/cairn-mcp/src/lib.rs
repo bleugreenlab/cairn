@@ -1,3 +1,5 @@
+//! Implements the engine's callback surface contract.
+
 use cairn_core::internal::callback::dispatch_types::DispatchOutput;
 use cairn_core::internal::callback::port::CallbackPort;
 use cairn_core::internal::callback::types::McpCallbackRequest;

@@ -349,65 +349,6 @@ pub(crate) async fn already_filled(
     Ok(same.then_some(filled.row.request_id))
 }
 
-// WHY: A slot bound elsewhere is refused, never rebound: a live backend may
-// be signing with it.
-pub(crate) async fn filled_for_settings(
-    orch: &Orchestrator,
-    target: &SecretSlotTarget,
-) -> Result<Option<String>, String> {
-    let spec = &target.slot;
-    let Some(filled) = filled(orch, &spec.scope, &spec.name).await? else {
-        return Ok(None);
-    };
-    let audience = spec
-        .audience
-        .as_deref()
-        .map(HttpOrigin::parse)
-        .transpose()?;
-    if filled.consumer == SlotConsumer::StorageBackend && filled.audience == audience {
-        return Ok(Some(filled.row.request_id));
-    }
-    Err(format!(
-        "A slot named {} already exists for another origin",
-        spec.name
-    ))
-}
-
-pub(crate) fn settings_request(request: &OperatorRequest) -> bool {
-    !request.requesters.is_empty()
-        && request
-            .requesters
-            .iter()
-            .all(cairn_common::requests::is_settings_contribution)
-}
-
-fn pinned_binding(
-    request: &OperatorRequest,
-    spec: &SecretSlotSpec,
-    binding: &SecretSlotBinding,
-) -> Result<(), String> {
-    if !settings_request(request) {
-        return Ok(());
-    }
-    let frozen = spec.audience.as_deref().unwrap_or_default();
-    let same_origin = match (
-        binding.audience.as_deref().map(HttpOrigin::parse),
-        HttpOrigin::parse(frozen),
-    ) {
-        (Some(Ok(given)), Ok(frozen)) => given == frozen,
-        _ => false,
-    };
-    if binding.scope == SlotScope::Workspace
-        && binding.consumer == SlotConsumerSpec::StorageBackend
-        && same_origin
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "This credential is bound to {frozen} by Settings → Storage; nothing was stored"
-    ))
-}
-
 fn spec_of(request: &OperatorRequest) -> Result<SecretSlotTarget, String> {
     let contribution = request
         .requesters
@@ -543,21 +484,14 @@ fn supplied_fields(
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     let mut fields = Vec::with_capacity(spec.fields.len());
     for field in &spec.fields {
-        match input
+        let value = input
             .values
             .get(&field.name)
             .filter(|value| !value.trim().is_empty())
-        {
-            Some(value) => fields.push((field.name.clone(), value.clone())),
-            None if field.optional => {}
-            None => return Err(format!("{} has no value", field.label)),
-        }
+            .ok_or_else(|| format!("{} has no value", field.label))?;
+        fields.push((field.name.clone(), value.clone()));
     }
-    if input
-        .values
-        .keys()
-        .any(|name| !spec.fields.iter().any(|field| field.name == *name))
-    {
+    if input.values.len() != spec.fields.len() {
         return Err("The supply names a field the card does not".into());
     }
     if input.source == SlotSource::File && input.source_path.is_none() {
@@ -599,7 +533,6 @@ pub async fn prepare_supply_with_key(
     .ok_or(super::FACTS_REPLACED)?;
     let target = spec_of(&request)?;
     let spec = &target.slot;
-    pinned_binding(&request, spec, &input.binding)?;
     supplied_fields(spec, input)?;
     let (consumer, audience, _) = bind(orch, &input.binding, &spec.name).await?;
     let terms = SupplyTerms::new(
@@ -681,7 +614,6 @@ pub async fn supply(
     if request.state != RequestState::Open {
         return Err("Only an open secret_slot request can be supplied".into());
     }
-    pinned_binding(&request, &spec_of(&request)?.slot, &input.binding)?;
     // The card's version against the facts standing at the press, under the
     // same rule as an acceptance (`super::accept`).
     let adapter = super::consumer(orch, RequestKind::SecretSlot).await?;
@@ -1160,7 +1092,6 @@ impl super::registry::RequestConsumer for SecretSlotConsumer {
                     suggested_import: target.suggested_import,
                     spec,
                     mcp,
-                    binding_fixed: settings_request(&request),
                 })
                 .map_err(|error| error.to_string())?
             }
@@ -1223,8 +1154,6 @@ impl super::registry::RequestConsumer for SecretSlotConsumer {
         Err("secret_slot has nothing to dispatch".into())
     }
 }
-
-pub mod storage_settings;
 
 #[cfg(test)]
 mod tests;

@@ -1,18 +1,39 @@
+//! A job's work head: the turn its status describes.
+//!
+//! The job's own pointer, `jobs.current_turn_id`, is the authority. Turn
+//! timestamps are whole seconds and `sequence` restarts on every session, so
+//! across a session rotation the newest row by `created_at, sequence` can be an
+//! ancestor of the head. Every launch points the job at the turn it creates,
+//! including one it then cancels `launch_refused` before any process received
+//! it; such a turn is an audit row, not work, so the head is found by stepping
+//! back through its explicit predecessors past those rows.
+
 use std::collections::HashSet;
 
 use crate::storage::{DbError, DbResult, QueryConn, RowExt, StatementCache, TrackedConnection};
 use crate::turso::params;
 
+/// How many turns the walk from the job's pointer may visit. Refused launches
+/// chain through each other's pointers, so this is generous; past it the read
+/// fails visibly instead of describing an arbitrary turn.
 pub const WORK_HEAD_WALK_LIMIT: usize = 256;
 
+/// The turn a job's status derives from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkHead {
     pub id: String,
     pub state: String,
     pub end_reason: Option<String>,
+    /// When the turn ended, or last moved if it never recorded an end.
     pub ended: Option<i64>,
 }
 
+/// `job_id`'s work head, or `None` when it has no turn a process received.
+///
+/// From a non-NULL pointer the walk stays within the job and visits each turn
+/// once: a pointer or predecessor naming a missing turn or another job's, a
+/// cycle, or a chain past [`WORK_HEAD_WALK_LIMIT`] is an error. Only a job whose
+/// pointer was never set falls back to the newest row by timestamp.
 pub async fn work_head_turn_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -20,6 +41,8 @@ pub async fn work_head_turn_conn(
     work_head_turn(&StatementCache::new(conn), job_id).await
 }
 
+/// [`work_head_turn_conn`], reading through statements prepared once for a
+/// pass over many jobs.
 pub async fn work_head_turn(
     cache: &StatementCache<'_>,
     job_id: &str,
@@ -84,30 +107,43 @@ pub async fn work_head_turn(
     )))
 }
 
+/// The statuses of a job at rest after work: what the cut predicate judges. A
+/// running or blocked job's head is still moving, or still owed something.
 pub fn rests_after_work(status: &str) -> bool {
     matches!(status, "complete" | "idle" | "failed" | "cancelled")
 }
 
+/// One turn cut off mid-work and not continued by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutTurn {
     pub turn_id: String,
     pub ended_at: i64,
     pub end_reason: cairn_domain::TurnEndReason,
+    /// How long its provider had been silent when it was cut, from the
+    /// watchdog lease that cut it; `None` when no lease records it.
     pub silent_secs: Option<i64>,
 }
 
+/// The consecutive cut turns a job's work head ends on, newest first. Never
+/// empty: the first is the work head itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutTurns {
     pub turns: Vec<CutTurn>,
+    /// The head's run ended on a terminal Codex retry (cairn/9150): its stored
+    /// explanation, not the cut's generic one, is what happened.
     pub retry_terminal: Option<cairn_domain::CodexRetryTerminal>,
 }
 
 impl CutTurns {
+    /// The work head: the cut nothing continued.
     pub fn head(&self) -> &CutTurn {
         &self.turns[0]
     }
 }
 
+/// How far back past the head the run of cuts is read. Each cut after the
+/// first is a continuation Cairn started that was cut too, so a long run is
+/// already a pattern; the sentence only counts it.
 const CUT_RUN_LIMIT: usize = 8;
 
 fn cut_reason(state: &str, end_reason: Option<&str>) -> Option<cairn_domain::TurnEndReason> {
@@ -120,6 +156,11 @@ fn cut_reason(state: &str, end_reason: Option<&str>) -> Option<cairn_domain::Tur
         .filter(cairn_domain::TurnEndReason::truncates_work)
 }
 
+/// The cut turns `job_id` rests on, whatever its status: its work head is
+/// `interrupted` with an end reason that truncates work (the watchdog, a
+/// runner outage, a provider interrupt), so nothing continued it (a successor
+/// would have become the head). The same set the status derivation treats as
+/// settling the job on that turn.
 pub async fn cut_turns_at_head_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -154,6 +195,7 @@ pub async fn cut_turns_at_head_conn(
             ));
         }
     }
+    // The head by pointer leads; the turns ordered before it extend the run.
     let start = recent
         .iter()
         .position(|(id, ..)| *id == head.id)
@@ -182,6 +224,9 @@ pub async fn cut_turns_at_head_conn(
         if turns.is_empty() {
             head_run = run_id.clone();
         }
+        // Only the watchdog's cut follows a silence it measured; a runner
+        // outage or a provider interrupt is not one, whatever lease the run
+        // holds.
         let silent_secs = match (&end_reason, run_id.as_deref(), started_at) {
             (cairn_domain::TurnEndReason::WatchdogRecovery, Some(run_id), Some(started_at)) => {
                 silence_before_cut(conn, run_id, &turn_id, started_at, ended_at).await?
@@ -218,6 +263,9 @@ pub async fn cut_turns_at_head_conn(
     }))
 }
 
+/// [`cut_turns_at_head_conn`] for a job at rest ([`rests_after_work`]): the
+/// cut a reader is told about. A job still running or blocked has not ended on
+/// its cut yet.
 pub async fn ended_on_cut_turns_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -235,6 +283,12 @@ pub async fn ended_on_cut_turns_conn(
     cut_turns_at_head_conn(conn, job_id).await
 }
 
+/// Seconds the provider had been silent when the watchdog cut `turn_id`: its
+/// end less the last provider progress the lease that cut it recorded. A
+/// Claude or Antigravity lease names the Cairn turn. A Codex lease names its
+/// own, so it is the run's latest ended lease armed and expired within this
+/// turn's own span: a lease from an earlier turn on the same run is never
+/// this cut's. No such lease, no number: a guess would read as a measurement.
 async fn silence_before_cut(
     conn: &TrackedConnection,
     run_id: &str,
@@ -261,6 +315,8 @@ async fn silence_before_cut(
     Ok((progress > 0 && silent >= 0).then_some(silent))
 }
 
+/// A job whose pointer was never set: its newest turn that is not an unserved
+/// launch, by timestamp.
 async fn legacy_work_head(cache: &StatementCache<'_>, job_id: &str) -> DbResult<Option<WorkHead>> {
     let Some(row) = cache
         .first(

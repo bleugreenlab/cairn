@@ -1,9 +1,16 @@
+//! Durable effect outbox for crash-safe DAG advancement.
+//!
+//! Provides functions to drain pending outbox entries and mark them as
+//! done/failed. Done entries are deleted a day later by the retention evictor
+//! (`storage::retention`, rule `DoneOutbox`).
+
 use std::future::Future;
 use std::sync::Arc;
 
 use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 
+/// A pending outbox entry ready for processing.
 #[derive(Debug, Clone)]
 pub struct OutboxEntry {
     pub id: String,
@@ -58,6 +65,7 @@ pub async fn drain_pending_async(db: &LocalDb) -> DbResult<Vec<OutboxEntry>> {
     .await
 }
 
+/// Mark an outbox entry as successfully processed.
 pub fn mark_done(db: Arc<LocalDb>, id: &str) {
     let id = id.to_string();
     if let Err(error) =
@@ -90,6 +98,7 @@ async fn mark_done_conn(conn: &TrackedConnection, id: &str) -> DbResult<()> {
     Ok(())
 }
 
+/// Mark an outbox entry as failed with an error message.
 pub fn mark_failed(db: Arc<LocalDb>, id: &str, error: &str) {
     let id = id.to_string();
     let error = error.to_string();
@@ -125,6 +134,8 @@ async fn mark_failed_conn(conn: &TrackedConnection, id: &str, error: &str) -> Db
     Ok(())
 }
 
+/// Record a failed chain's outstanding rows before its in-session retry.
+/// The deadline is Unix seconds; ordinary pending rows retain a NULL deadline.
 pub async fn schedule_retry_async(
     db: &LocalDb,
     ids: &[String],
@@ -152,6 +163,8 @@ pub async fn schedule_retry_async(
     .await
 }
 
+/// Persist restart debt for a failed chain that had no outbox row.
+/// A fresh row avoids borrowing an advance parked on a reservation.
 pub async fn ensure_retry_row_async(
     db: &LocalDb,
     execution_id: &str,
@@ -206,6 +219,7 @@ pub async fn mark_done_by_key_async(db: &LocalDb, kind: &str, dedupe_key: &str) 
     .await
 }
 
+/// Insert a pending outbox entry with a payload.
 pub fn insert_pending_with_payload(
     db: Arc<LocalDb>,
     kind: &str,

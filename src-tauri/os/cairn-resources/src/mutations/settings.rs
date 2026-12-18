@@ -323,11 +323,8 @@ pub(super) async fn apply_settings_patch(
         authorize_settings_sections(orch, request, obj.iter()).await?;
     }
 
-    let (result, needs_ready) = orch
-        .with_embedding_settings_fence(!dry_run && obj.contains_key("embeddingModel"), || {
-            write_settings_sections(orch, obj, payload, expected_revision.as_deref(), dry_run)
-        })
-        .await;
+    let (result, needs_ready) =
+        write_settings_sections(orch, obj, payload, expected_revision.as_deref(), dry_run);
     if needs_ready && !dry_run {
         orch.ensure_build_services_ready();
     }
@@ -357,7 +354,7 @@ fn write_settings_sections(
             let update: UpdateSettings = serde_json::from_value(payload.clone())
                 .map_err(|error| format!("invalid settings preferences: {error}"))?;
             if !dry_run {
-                orch.update_settings_under_fence(update)?;
+                orch.update_settings(update)?;
             }
             summary.push("app preferences".to_string());
         }

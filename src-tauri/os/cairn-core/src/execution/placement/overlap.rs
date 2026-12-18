@@ -887,20 +887,11 @@ pub async fn work(
     lease: &Lease,
     deadline: Deadline,
 ) -> Result<(bool, String, jobs::Retry), String> {
-    let embedder = orch.embedder();
-    let generation = embedder.generation();
-    let space = embedder.space();
-    if space.is_none() && orch.embedding_selection().is_none() {
-        return skip(orch, lease, "embedding_model_not_set").await;
-    }
     work_in_space(
         orch,
         lease,
         deadline,
-        space.as_ref().map(|space| space.key(Corpus::Resources)),
-        space
-            .as_ref()
-            .map(|space| (generation, space.provider.as_str())),
+        orch.embedder().active(Corpus::Resources),
     )
     .await
 }
@@ -909,7 +900,6 @@ async fn work_in_space(
     lease: &Lease,
     deadline: Deadline,
     space: Option<VectorKey>,
-    committed: Option<(u64, &str)>,
 ) -> Result<(bool, String, jobs::Retry), String> {
     let source = routing::owning_db_for_project(&orch.db, &lease.project_id)
         .await
@@ -951,14 +941,6 @@ async fn work_in_space(
     payload_patch(orch, lease, pending_provenance).await?;
     let Some((uri, text)) = subject_resource(&source, &subject).await? else {
         return skip(orch, lease, "subject_gone").await;
-    };
-    let embedder = orch.embedder();
-    let guard = async || match committed {
-        Some((generation, _)) => embedder.guard_generation(generation).await,
-        None => Ok(None),
-    };
-    let Ok(vectors_guard) = guard().await else {
-        return defer(orch, lease, "embedding_space_changed", 60).await;
     };
     let Some(embedded) = stored_subject_vector(orch, &uri, &text, space.as_ref()).await? else {
         let now = orch.services.clock.now();
@@ -1016,10 +998,6 @@ async fn work_in_space(
     warn_uncalibrated(&embedded.model, embedded.dims);
     let floor = calibrated_floor(&embedded.model, embedded.dims).unwrap_or(0.0);
     let context = context_version(&embedded.model, embedded.dims);
-    let context = match committed {
-        Some((_, provider)) => hash(&json!((provider, &context)).to_string()),
-        None => context,
-    };
     let candidates = nearest(candidates, &vectors, vector);
     let active: std::collections::BTreeMap<_, _> = candidates
         .iter()
@@ -1061,7 +1039,6 @@ async fn work_in_space(
         patch["overlaps"] = json!([]);
     }
     payload_patch(orch, lease, patch).await?;
-    drop(vectors_guard);
     let mut tasks = Vec::new();
     for (rank, candidate) in candidates.iter().take(jobs::MAX_COMPARISONS).enumerate() {
         tasks.push(cairn_common::task::spawn(decide(
@@ -1082,9 +1059,6 @@ async fn work_in_space(
     let mut unavailable = false;
     for (candidate, task) in candidates.iter().zip(tasks) {
         let evidence = task.await.map_err(|e| e.to_string())??;
-        let Ok(_guard) = guard().await else {
-            return defer(orch, lease, "embedding_space_changed", 60).await;
-        };
         if evidence["result"] == "unavailable" {
             unavailable = true;
         } else if evidence["result"] != "slice_expired" {
@@ -1102,9 +1076,6 @@ async fn work_in_space(
         payload_patch(orch, lease, json!({"incomplete_reason":"deadline"})).await?;
         return Ok((false, lease.progress.clone(), jobs::Retry::SliceExpired));
     }
-    let Ok(_guard) = guard().await else {
-        return defer(orch, lease, "embedding_space_changed", 60).await;
-    };
     complete(orch, lease).await?;
     Ok((true, "{}".into(), jobs::Retry::Prompt))
 }
@@ -1519,9 +1490,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        work_in_space(orch, &lease, budget(), stub(), None)
-            .await
-            .unwrap();
+        work_in_space(orch, &lease, budget(), stub()).await.unwrap();
         orch.db
             .local
             .query_one(
@@ -1662,9 +1631,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        work_in_space(&orch, &l, budget(), stub(), None)
-            .await
-            .unwrap();
+        work_in_space(&orch, &l, budget(), stub()).await.unwrap();
         assert_eq!(
             db.query_one(
                 "SELECT content FROM comments WHERE issue_id='i2'",
@@ -1696,9 +1663,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        work_in_space(&orch, &l, budget(), stub(), None)
-            .await
-            .unwrap();
+        work_in_space(&orch, &l, budget(), stub()).await.unwrap();
         assert_eq!(
             db.query_one(
                 "SELECT COUNT(*) FROM comments WHERE issue_id='i2'",
@@ -1731,9 +1696,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        work_in_space(&orch, &l, budget(), stub(), None)
-            .await
-            .unwrap();
+        work_in_space(&orch, &l, budget(), stub()).await.unwrap();
         assert_eq!(
             db.query_one(
                 "SELECT generation FROM queue_placement_jobs WHERE id='insert3'",

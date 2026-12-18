@@ -1,14 +1,54 @@
+//! Wakes owed to a child thread's parent (tenet 1510), one row per cause in
+//! `parent_wakes`.
+//!
+//! A child thread reports to its parent, not to the operator. When a cause
+//! that would be an operator notification (a question, a failed turn) arises
+//! on a job whose reporting line is a parent
+//! ([`crate::lineage::reporting_line_conn`]), the notification setter owes the
+//! parent a wake instead ([`owe`]), in the cause's own transaction, so the
+//! cause can never be stored with nobody told. Delivery is core's: the gate
+//! sweep pass claims what is due ([`claim_due`]), appends one message to the
+//! parent, and records [`delivered`] or [`delivery_failed`]; a failed attempt
+//! is retried on a later pass (15 s, 30 s, 60 s, then every 120 s). A wake
+//! still owed [`FALLBACK_AFTER_SECS`] after it fell due is the operator's
+//! after all: `notifications::parent_wake_fell_back` writes the entry it stood
+//! in for, with the child named.
+//!
+//! A wake is owed once per cause: a delivered one is never delivered again
+//! unless its cause resolved and arose again (a failure handed back after a
+//! successor). A pass that dies between the message and [`delivered`] leaves
+//! the wake claimed for [`CLAIM_SECS`]; the next pass then delivers it again,
+//! the one way a parent can be told twice.
+//!
+//! The operator's own acts on a child are owed here too (cairn/9064), each in
+//! the transaction that records the act: his messages to it
+//! ([`operator_messaged`], one passive line per sitting), his Stop of its
+//! session ([`operator_stopped`]) and his closing it ([`operator_closed`]),
+//! both of which wake the parent. They never fall back to the operator, who
+//! did them himself. Viewing a child is no act and owes nothing.
+
 use super::StatusWritten;
 use crate::storage::{DbResult, RowExt, TrackedConnection};
 use crate::turso::params;
 
+/// The operator's messages to a child in one sitting.
 pub const KIND_OPERATOR_MESSAGE: &str = "operator_message";
+/// The operator's Stop of a child's session.
 pub const KIND_OPERATOR_STOP: &str = "operator_stop";
+/// The operator's closing of a child.
 pub const KIND_OPERATOR_CLOSE: &str = "operator_close";
 
+/// A sitting is the operator's messages to one child, each sent within this
+/// long of the one before; its line falls due once he has been quiet on the
+/// child this long.
 pub const SITTING_GAP_SECS: i64 = 600;
+/// No sitting runs longer than this from its first message: a message after it
+/// starts the next one, so a long conversation is told hourly, not only at
+/// its end.
 pub const SITTING_MAX_SECS: i64 = 3600;
 
+/// Whether `kind` is one of the operator's own acts, which is told to the
+/// parent or to nobody, never back to him.
 pub fn is_operator_act(kind: &str) -> bool {
     matches!(
         kind,
@@ -16,6 +56,7 @@ pub fn is_operator_act(kind: &str) -> bool {
     )
 }
 
+/// A sitting as its wake's `detail_json` records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sitting {
     pub count: i64,
@@ -54,6 +95,13 @@ async fn thread_project(conn: &TrackedConnection, thread_id: &str) -> DbResult<O
     rows.next().await?.map(|row| row.text(0)).transpose()
 }
 
+/// The operator's message `message_id` (a `queued_messages` or `messages`
+/// id) reached job `job_id` at `at`. When the job reports to a parent (a
+/// child's session or a task beneath it), the message joins the child's open
+/// sitting, pushing its line back to [`SITTING_GAP_SECS`] from now, or opens
+/// one keyed by this message. A sitting a delivering pass has claimed, one
+/// waiting on a retry, one whose gap has passed, or one begun
+/// [`SITTING_MAX_SECS`] ago is not joined: the message opens the next.
 pub async fn operator_messaged(
     conn: &TrackedConnection,
     job_id: &str,
@@ -139,6 +187,10 @@ pub async fn operator_messaged(
     .await
 }
 
+/// The operator pressed Stop on job `job_id` at `at`. When it is a child
+/// thread's session, its parent is owed one wake for the turn the Stop met; a
+/// second press on the same turn owes nothing more. A Stop of a task beneath
+/// the child is the child's to report, not the operator's act on the child.
 pub async fn operator_stopped(
     conn: &TrackedConnection,
     job_id: &str,
@@ -183,6 +235,9 @@ pub async fn operator_stopped(
     .await
 }
 
+/// The operator closed thread `thread_id` at `at`, in the transaction that
+/// closes it. When it is a child, its parent is owed one wake. A child closed
+/// because its parent closed owes nothing: the parent's own closing did it.
 pub async fn operator_closed(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -227,6 +282,8 @@ pub async fn operator_closed(
     .await
 }
 
+/// Thread `thread_id` reopened at `at`: a close not yet told is no longer
+/// owed, and one told is closed, so closing it again is told again.
 pub async fn reopened(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -242,13 +299,18 @@ pub async fn reopened(
     Ok(StatusWritten::from_rows(changed))
 }
 
+/// How long a wake may stay undelivered after it fell due before it falls
+/// back to the operator: ten minutes, which spans six retries.
 pub const FALLBACK_AFTER_SECS: i64 = 600;
 
+/// How long a delivering pass holds a wake before another pass may try it.
 pub const CLAIM_SECS: i64 = 60;
 
+/// The retry delay after a failed attempt, by the attempts made before it.
 const RETRY_DELAY_SQL: &str =
     "CASE attempts WHEN 0 THEN 15 WHEN 1 THEN 30 WHEN 2 THEN 60 ELSE 120 END";
 
+/// A cause owed to a parent, as [`owe`] stores it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Owed<'a> {
     pub kind: &'a str,
@@ -261,9 +323,14 @@ pub(super) struct Owed<'a> {
     pub at: i64,
     pub background: bool,
     pub detail_json: &'a str,
+    /// Deliverable from: now, or the deadline of the recovery that owes a
+    /// failed turn its successor.
     pub due_at: i64,
 }
 
+/// Owe the parent a wake for a cause. The same cause owed again is a no-op,
+/// except that it brings a wake not yet due forward (a recovery that gave up
+/// before its deadline) and owes again one its cause had settled.
 pub(super) async fn owe(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<StatusWritten> {
     let changed = conn
         .execute(
@@ -294,11 +361,16 @@ pub(super) async fn owe(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<S
         .await?;
     let written = StatusWritten::from_rows(changed);
     if written.changed {
+        // The gate sweep delivers it; nudge it once the cause commits.
         conn.on_commit(crate::admission_hint::evidence_changed);
     }
     Ok(written)
 }
 
+/// Owe the parent a wake for a cause a thread move handed to it (cairn/8965):
+/// whatever the cause's wake was before (owed to the old parent, delivered,
+/// settled or fallen back), it is now owed to `owed.parent_thread_id`, due
+/// now, as if the cause had arisen under this parent.
 pub(super) async fn handed_to(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<()> {
     conn.execute(
         "INSERT INTO parent_wakes(
@@ -329,6 +401,8 @@ pub(super) async fn handed_to(conn: &TrackedConnection, owed: &Owed<'_>) -> DbRe
     Ok(())
 }
 
+/// A thread move made the operator the reader of `kind`/`source_id`: the
+/// parent it was owed to is owed nothing more.
 pub(super) async fn handed_to_operator(
     conn: &TrackedConnection,
     kind: &str,
@@ -344,6 +418,9 @@ pub(super) async fn handed_to_operator(
     Ok(())
 }
 
+/// Job `job_id` started a successor turn at `at`: its failures are resolved.
+/// One not yet told is no longer owed, and one told is closed, so the same
+/// cause arising again is told again.
 pub(super) async fn failures_settled(
     conn: &TrackedConnection,
     job_id: &str,
@@ -359,6 +436,8 @@ pub(super) async fn failures_settled(
     Ok(StatusWritten::from_rows(changed))
 }
 
+/// Job `job_id` ended: nothing automatic continues it, so every failure wake
+/// waiting on a recovery's deadline is due now.
 pub(super) async fn failures_due(
     conn: &TrackedConnection,
     job_id: &str,
@@ -378,6 +457,8 @@ pub(super) async fn failures_due(
     Ok(written)
 }
 
+/// Question `prompt_id` was answered, handled, made moot or withdrawn at
+/// `at`: a wake not yet delivered for it is no longer owed.
 pub(super) async fn question_settled(
     conn: &TrackedConnection,
     prompt_id: &str,
@@ -393,6 +474,7 @@ pub(super) async fn question_settled(
     Ok(StatusWritten::from_rows(changed))
 }
 
+/// A wake a pass has claimed to deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueWake {
     pub kind: String,
@@ -408,11 +490,13 @@ pub struct DueWake {
 }
 
 impl DueWake {
+    /// When it stops being retried and falls back to the operator.
     pub fn fallback_at(&self) -> i64 {
         self.due_at + FALLBACK_AFTER_SECS
     }
 }
 
+/// Whether any wake is due by `now`, so a pass knows to write.
 pub async fn any_due(conn: &TrackedConnection, now: i64) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -423,6 +507,8 @@ pub async fn any_due(conn: &TrackedConnection, now: i64) -> DbResult<bool> {
     Ok(rows.next().await?.is_some())
 }
 
+/// Claim every wake due by `now` for [`CLAIM_SECS`], so a concurrent pass
+/// leaves it alone while this one delivers.
 pub async fn claim_due(conn: &TrackedConnection, now: i64) -> DbResult<Vec<DueWake>> {
     let mut rows = conn
         .query(
@@ -451,6 +537,7 @@ pub async fn claim_due(conn: &TrackedConnection, now: i64) -> DbResult<Vec<DueWa
     Ok(due)
 }
 
+/// The parent has the wake for `kind`/`source_id`, delivered at `now`.
 pub async fn delivered(
     conn: &TrackedConnection,
     kind: &str,
@@ -467,6 +554,8 @@ pub async fn delivered(
     Ok(StatusWritten::from_rows(changed))
 }
 
+/// The cause resolved before the wake was delivered (a question already
+/// answered when the pass reached it): nothing is owed.
 pub async fn settled(
     conn: &TrackedConnection,
     kind: &str,
@@ -483,6 +572,8 @@ pub async fn settled(
     Ok(StatusWritten::from_rows(changed))
 }
 
+/// An attempt at `now` failed with `error`: retry after the next delay, but
+/// never past the fallback, where the next pass gives it to the operator.
 pub async fn delivery_failed(
     conn: &TrackedConnection,
     kind: &str,
@@ -504,6 +595,7 @@ pub async fn delivery_failed(
     Ok(StatusWritten::from_rows(changed))
 }
 
+/// What a fallen-back wake carries to the operator's entry.
 pub(super) struct FellBack {
     pub project_id: String,
     pub job_id: String,
@@ -513,6 +605,7 @@ pub(super) struct FellBack {
     pub detail_json: String,
 }
 
+/// Mark a still-owed wake fallen back at `now`; `None` when it is not owed.
 pub(super) async fn fall_back(
     conn: &TrackedConnection,
     kind: &str,
@@ -540,6 +633,7 @@ pub(super) async fn fall_back(
     }))
 }
 
+/// The soonest attempt after `now` still owed: the sweep loop's sleep bound.
 pub async fn next_due_after(conn: &TrackedConnection, now: i64) -> DbResult<Option<i64>> {
     let mut rows = conn
         .query(

@@ -4,7 +4,8 @@ use std::{
     time::Duration,
 };
 
-// WHY: tokio's clock, so paused-time tests and every router deadline share one clock.
+// Tokio's clock, so the schedule, every deadline the router keeps and the
+// tests that drive them all agree on one clock and paused time is honoured.
 use tokio::time::Instant;
 
 use cairn_core::models::{ChannelInboundCapabilities, MessageClassPolicy};
@@ -32,17 +33,55 @@ use cairn_core::internal::{
 use cairn_core::routes::{ChannelSubmission, RouteFact};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
+/// The longest a router sleeps with nothing announced and nothing due.
+///
+/// A sweep runs when an input it reads moves or when something it owes falls
+/// due; this is the net under both. A safety-net sweep runs every step exactly
+/// as an unconditional sweep would, so a write site that forgets to announce
+/// itself costs at most this long, and says so in the log. Equal to
+/// [`GATE_SOURCE_RECONCILE`], so the gate sources' own horizon is reached by it.
 const SWEEP_SAFETY_NET: Duration = Duration::from_secs(60);
+/// The pace of the paths that retry with no backoff of their own: a send held
+/// back while the provider is unavailable, a domain action that failed and
+/// released its lease, a cleanup that failed, and presence the provider infers
+/// without announcing. It is the cadence these paths had when every sweep ran
+/// on a five-second timer, kept rather than changed here.
 const UNPACED_RETRY: Duration = Duration::from_secs(5);
+/// How long a domain-action lease is held. A lease another router holds is
+/// retried once it can have expired.
 const ACTION_LEASE: Duration = Duration::from_secs(60);
 const BACKLOG_SEAL_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// One sweep DELIVERS at most this many gates, so a burst of new asks cannot
+/// monopolize the outbound path; a sweep that stops here with work left is
+/// due again at once, so the rest go out after the floor.
+///
+/// It is deliberately not a bound on the query. A claimed gate still matches the
+/// loaders' predicates forever -- an unanswered prompt stays unanswered once its
+/// node has moved on -- so a `LIMIT` would decide admission by `created_at`
+/// ordering, and that column is second-precision: a sealed backlog sharing one
+/// second with a newly raised ask could fill the window on every sweep and the
+/// live ask would never be offered at all. Admission is by identity instead.
 const SWEEP_LIMIT: usize = 100;
+/// The minimum rest between two sweeps, whatever woke them.
+///
+/// The safety net alone cannot spin once its missed ticks coalesce, but every
+/// other wake is an external event: a beacon that flaps, a burst of ledger
+/// writes, a deadline that keeps falling due, would otherwise be able to drive
+/// sweeps as fast as they complete. A floor well under any deadline costs a
+/// live wake almost nothing and makes "this loop cannot become a busy loop" a
+/// property of the schedule rather than a property of every caller that might
+/// one day notify it.
 const SWEEP_FLOOR: Duration = Duration::from_secs(1);
 const ATTENTION_GRACE: Duration = Duration::from_secs(3 * 60);
 const RETRY_BASE: Duration = Duration::from_secs(5);
 const RETRY_CAP: Duration = Duration::from_secs(5 * 60);
+/// How often the iMessage router asks the Messages database for read receipts,
+/// and only while an operator message it sent is still unread.
 const RECEIPT_POLL_INTERVAL: Duration = Duration::from_secs(120);
+/// How long after sending an operator message a read receipt is looked for.
 const RECEIPT_WINDOW_MS: i64 = 72 * 60 * 60 * 1000;
+/// How long an undirected Discord route waits for its subject's structural
+/// surface to be created before its firing is recorded as failed.
 const SURFACE_WAIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,8 +133,15 @@ struct StoredQuestion {
     multi_select: bool,
 }
 
-// WHY: Discord keys by canonical `discord:<guild>/<channel>`; iMessage and Telegram keep the bare
-// handle or chat id their stored rows use.
+/// The conversation a directed route's gate is keyed and sent under.
+///
+/// Discord takes the canonical `discord:<guild>/<channel>` address: its provider
+/// refuses anything else, and the guild is part of the identity. iMessage stays
+/// a bare handle because `IMessageProvider` hands the string to `imsg send --to`
+/// and matches chats by normalized handle, neither of which understands the
+/// `imessage:` prefix. Telegram's provider accepts either form, but its directed
+/// route rows were delivered under the bare chat id; switching the key shape
+/// would miss each such row and re-notify every still-observed fact once.
 fn route_conversation(
     address: Option<&cairn_core::channels::ConversationAddress>,
 ) -> Option<String> {
@@ -106,6 +152,16 @@ fn route_conversation(
     })
 }
 
+/// Who a route's outbound speaks for, which decides whether it waits on the
+/// operator's presence. A subscription delivery and an undirected notice are
+/// Cairn reaching for the operator's attention, so tenet 1054's grace defers
+/// them while the operator is at the desktop. A route that names its
+/// conversation (an acknowledgement answering a message the operator just
+/// wrote there) is a reply to the operator, and holding it for minutes reads
+/// as Cairn not answering.
+/// The bindings eligible for `message_class` at any of `addresses`, the
+/// addresses of one thread ([`cairn_core::threads::aliases::thread_addresses`]),
+/// each conversation once.
 fn eligible_at_any(
     bindings: &ledger::BindingIndex,
     addresses: &[String],
@@ -153,6 +209,8 @@ fn channel_command(text: &str) -> Option<ChannelCommand> {
     let token = words.next()?;
     let slash_command = token.strip_prefix('/');
     let name = slash_command.unwrap_or(token);
+    // Preserve the existing bare iMessage shortcuts. Help remains slash-only so
+    // ordinary conversation containing that word is not captured.
     if slash_command.is_none() && name.eq_ignore_ascii_case("help") {
         return None;
     }
@@ -175,6 +233,8 @@ fn ambient_help(project: &str) -> String {
     )
 }
 
+/// The `/help` answer outside an ambient conversation: the one command, and
+/// where unaddressed text goes.
 fn channel_help(default_project: Option<&str>) -> String {
     let fallback = match default_project {
         Some(project) => format!("the oldest open thread of {project}"),
@@ -190,12 +250,20 @@ fn route_binding_target(binding_ref: &str) -> Option<&str> {
     binding_ref[start..].split(":event:").next()
 }
 
+/// One explicit addressee at the head of a message in an ambient conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AmbientAddress {
+    /// `@name`: a thread by name, or an issue by number, in the conversation's
+    /// project -- the vocabulary `BindingTarget::selector` writes.
     Selector(String),
+    /// `<#id>`: a Discord channel mention, resolved through its binding.
     Channel(String),
 }
 
+/// The explicit addresses a message in an ambient conversation opens with -- a
+/// leading run of `@name` selectors and Discord channel mentions `<#id>` -- and
+/// the text after them. A mention later in the text is a reference, not an
+/// address, and Discord's `@everyone`/`@here` address no thread.
 fn parse_ambient_addresses(text: &str) -> (Vec<AmbientAddress>, &str) {
     let mut addresses = Vec::new();
     let mut rest = text.trim_start();
@@ -225,6 +293,11 @@ fn parse_ambient_addresses(text: &str) -> (Vec<AmbientAddress>, &str) {
     (addresses, rest)
 }
 
+/// The canonical form of an arriving conversation address. A provider builds
+/// the address from what it received (iMessage from the raw sender handle, so
+/// `+15551234567` or a mixed-case email); records and facts carry the one form
+/// `ConversationAddress` writes, so a route filtering on a conversation matches
+/// every way the same sender can arrive.
 fn canonical_inbound_conversation(conversation: &str) -> String {
     conversation
         .parse::<cairn_core::channels::ConversationAddress>()
@@ -232,39 +305,62 @@ fn canonical_inbound_conversation(conversation: &str) -> String {
         .unwrap_or_else(|_| conversation.to_string())
 }
 
+/// Whether a message is a channel command rather than free text: those go to
+/// the command branches and never become a `channel_message`.
 fn is_channel_command(text: &str) -> bool {
     channel_command(text).is_some()
         || starts_with_known_slash_command(text)
         || text.trim_start().starts_with('/')
 }
 
+/// What `resolve_bare` does with free text no command or ask claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FreeTextFallback {
+    /// Route it as unaddressed text: to the sender of the latest operator
+    /// message on this transport within 24 h, else to the default project's
+    /// oldest open thread.
     Unaddressed,
+    /// Never: an ambient conversation's free text is the route engine's, and
+    /// reaching the fallback from there is a router bug.
     Never,
 }
 
 tokio::task_local! {
+    /// The provider id of the inbound message [`ChannelRouter::handle_inbound`]
+    /// is handling. Every `channel_inbound` row written while handling it is
+    /// that message, so each records it as `message_guid` without the id being
+    /// threaded through every resolution step in between.
     static INBOUND_MESSAGE_GUID: Option<String>;
 }
 
+/// The provider id of the inbound message being handled, if it carried one.
 fn inbound_message_guid() -> Option<String> {
     INBOUND_MESSAGE_GUID.try_with(Clone::clone).ok().flatten()
 }
 
+/// One admitted inbound message, as its `channel_inbound` row and its
+/// `channel_message` fact record it.
 struct AdmittedMessage<'a> {
     conversation: &'a str,
     sender: &'a str,
+    /// What the sender wrote, without any header the router added on delivery.
     text: &'a str,
+    /// The binding that resolved the target; `None` when no binding did.
     binding_kind: Option<BindingKind>,
+    /// The target delivered into, or the project root for unaddressed ambient
+    /// text.
     target_uri: String,
     project_key: String,
     addressed: bool,
+    /// The ledger record a reply answered.
     reply_of: Option<String>,
+    /// Why the message reached its target, when a rule beyond its binding
+    /// decided it.
     addressed_by: Option<ledger::InboundAddress>,
 }
 
 impl AmbientAddress {
+    /// The address as the operator typed it.
     fn token(&self) -> String {
         match self {
             Self::Selector(name) => format!("@{name}"),
@@ -273,6 +369,10 @@ impl AmbientAddress {
     }
 }
 
+/// Whether a sent outbound row is an ask that unaddressed text can answer. An
+/// agent's message and a message to the operator ask nothing: only a reply
+/// attributed to them by guid reaches their sender, so they never stand as the
+/// one active ask bare text resolves against.
 fn is_answerable_ask(record: &ledger::OutboundRecord) -> bool {
     !matches!(
         record.kind.as_str(),
@@ -280,6 +380,9 @@ fn is_answerable_ask(record: &ledger::OutboundRecord) -> bool {
     )
 }
 
+/// The issue or thread a home or reference gates under. Anything beneath a
+/// thread gates under that thread, and a child's under the child's own
+/// address, never its parent's.
 fn routed_gate_target(uri: &str) -> Option<String> {
     let resource = parse_uri(uri)?;
     if let Some((project, home, _)) = cairn_uri::thread_home_path(&resource) {
@@ -292,11 +395,21 @@ fn routed_gate_target(uri: &str) -> Option<String> {
     ))
 }
 
+/// Why a sweep is running. It rides in the sweep's log line because a
+/// recurrence has to be legible without a profiler: a loop running hot on its
+/// signal or its gate inputs is a write source that has started flapping, one
+/// running hot on deadlines is a retry that is not backing off, and those have
+/// different fixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SweepReason {
+    /// [`SWEEP_SAFETY_NET`] elapsed: every step runs.
     SafetyNet,
+    /// The router's own wake: a ledger announcement, a presence change, or one
+    /// of its own tasks changing what it owes.
     Signal,
+    /// A gate source's input tables advanced.
     GateInputs,
+    /// Something the router owes fell due.
     Deadline,
 }
 
@@ -311,9 +424,28 @@ impl SweepReason {
     }
 }
 
+/// The sweep loop's clock: it sleeps until an input moves, a deadline falls
+/// due, or the safety net elapses, then rests the floor.
+///
+/// The safety net's period is a floor on REST, not a schedule to catch up to.
+/// `tokio::time::interval` defaults to `MissedTickBehavior::Burst`, which means
+/// precisely the opposite: a sweep that overruns its period leaves a deadline
+/// ready for every period it covered, so it is followed by one sweep per period
+/// with no sleep between them. Under the load that made the sweep slow in the
+/// first place that condition never clears, and each provider's loop becomes a
+/// permanently ready worker — which is what a rebuilt runner sitting at 500% CPU
+/// across three enabled channels actually was (CAIRN-4208).
+///
+/// `Delay` coalesces those missed deadlines into ONE sweep and starts the next
+/// period when the overrunning sweep finishes. `Skip` also coalesces, but aligns
+/// to the original grid, so a sweep finishing just before a boundary is followed
+/// immediately by the next one; under overload that is the case that matters,
+/// and rest is what overload needs.
 struct SweepSchedule {
     safety_net: tokio::time::Interval,
     signal: Arc<tokio::sync::Notify>,
+    /// `None` once the generations' sender is gone, so a closed channel cannot
+    /// read as a wake that is always ready.
     gate_inputs: Option<tokio::sync::watch::Receiver<()>>,
     finished: Option<Instant>,
 }
@@ -324,7 +456,6 @@ impl SweepSchedule {
         gate_inputs: tokio::sync::watch::Receiver<()>,
     ) -> Self {
         let mut safety_net = tokio::time::interval(SWEEP_SAFETY_NET);
-        // WHY: an overrunning sweep is followed by one sweep, not one per missed period.
         safety_net.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Self {
             safety_net,
@@ -334,6 +465,8 @@ impl SweepSchedule {
         }
     }
 
+    /// Waits for the next sweep and reports what woke it. `due` is when the
+    /// previous sweep said it next owes something.
     async fn next(&mut self, due: Option<Instant>) -> SweepReason {
         let gate_inputs = async {
             match self.gate_inputs.as_mut() {
@@ -347,8 +480,14 @@ impl SweepSchedule {
                 None => std::future::pending().await,
             }
         };
-        // WHY: biased, because the safety net's first tick is ready at once and must not trail a
-        // signal sweep as a second full sweep.
+        // Biased so that when several wakes are ready the safety net wins. Its
+        // first tick is ready at once, and a session is usually announced
+        // before its loop starts, so the first call has two ready wakes.
+        // Unbiased, a quarter of sessions sweep for the signal first and then
+        // run the net's tick as a second FULL sweep a floor later, re-reading
+        // everything and acting on writes nothing announced. No wake is lost
+        // to the order: a ready one stays ready for the next call, and work a
+        // sweep owes is due by its deadline whatever woke it.
         let reason = tokio::select! {
             biased;
             _ = self.safety_net.tick() => SweepReason::SafetyNet,
@@ -367,20 +506,34 @@ impl SweepSchedule {
         reason
     }
 
+    /// Records that a sweep has finished, which is what the floor is measured
+    /// from. A sweep's own duration is never charged against the floor.
     fn finished(&mut self) {
         self.finished = Some(Instant::now());
     }
 }
 
+/// What one sweep is to do, decided before it reads anything.
+///
+/// Each step runs only when one of its inputs was announced since the last
+/// sweep or something it owes is due. A `full` sweep runs every step regardless
+/// — the safety net, the first sweep of a session, and every caller of
+/// [`ChannelRouter::sweep`] — which is what bounds a write that announced
+/// nothing.
 #[derive(Debug, Clone, Copy)]
 struct SweepPlan {
     full: bool,
+    /// A full sweep that is not the session's first: work it finds that no
+    /// announcement or deadline accounted for is reported, because a write site
+    /// that forgets to announce itself is otherwise a silent minute of delay.
     reportable: bool,
     now: Now,
     presence_moved: bool,
     binding_moved: bool,
     outbound_moved: bool,
     ask_action_moved: bool,
+    /// The last message pass stopped at [`SWEEP_LIMIT`] with rows left, which
+    /// are `pending` and so have no retry schedule to fall due.
     message_backlog: bool,
 }
 
@@ -390,21 +543,39 @@ impl SweepPlan {
     }
 }
 
+/// What one router owes between sweeps, beyond the in-memory sets it already
+/// keeps (deferred asks, unsent gates, held routes).
 #[derive(Default)]
 struct SweepState {
+    /// The announcement epochs the last sweep satisfied, recorded before it
+    /// read anything.
     epochs: Option<cairn_core::channels::WakeEpochs>,
+    /// The earliest retry of an agent or operator message.
     message_retry_at: Option<Instant>,
+    /// The message pass left rows for the next sweep.
     message_backlog: bool,
-    // WHY: a route is never in the live gate set, so its owed send is tracked here rather than in
-    // `unsent`.
+    /// The earliest retry of a pending route whose send was held back. A route
+    /// is never in the live gate set, so its debt cannot live in `unsent`,
+    /// which is pruned against that set; it is recovery that resends it.
     route_retry_at: Option<Instant>,
+    /// When a domain action is next worth leasing: a failure's retry, or a
+    /// lease another router holds running out.
     action_retry_at: Option<Instant>,
+    /// When a failed cleanup is retried.
     cleanup_retry_at: Option<Instant>,
+    /// When presence may have changed with nothing to announce it.
     presence_recheck_at: Option<Instant>,
+    /// When a gate source that lagged its inputs may be replaced.
     source_due_at: Option<Instant>,
+    /// The last sweep stopped at [`SWEEP_LIMIT`] with work left.
     backlog: bool,
+    /// The live set the close pass last compared against.
     close_live: Option<HashSet<String>>,
+    /// The close pass is owed whatever the live set says: a question went out
+    /// since it last ran, or it was skipped on an incomplete snapshot.
     close_owed: bool,
+    /// The read-receipt query last found nothing unread, and no operator
+    /// message has been sent since.
     receipts_clean: bool,
 }
 
@@ -415,6 +586,9 @@ fn earliest(slot: &mut Option<Instant>, at: Instant) {
 }
 
 tokio::task_local! {
+    /// What the current sweep acted on, by row or gate. Task-local so that
+    /// only the sweep task records, and a route submission delivered by the
+    /// inbox task concurrently is never mistaken for safety-net work.
     static SWEEP_ACTS: std::cell::RefCell<Vec<String>>;
 }
 
@@ -428,6 +602,7 @@ fn take_acts() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Per-step timings for one sweep, logged at debug.
 struct SweepTrace {
     last: Instant,
     steps: Vec<(&'static str, Duration)>,
@@ -464,8 +639,13 @@ impl SweepTrace {
     }
 }
 
+/// How often one router writes its sweep summary at info.
 const SWEEP_TALLY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// One router's sweeps over the current hour: how many, what woke them, how
+/// many ran every step, and the time spent in each step. Written at info once
+/// the hour closes, so the production log carries the sweep rate and its cost
+/// without a line per sweep.
 struct SweepTally {
     started: Instant,
     sweeps: u64,
@@ -485,6 +665,7 @@ impl SweepTally {
         }
     }
 
+    /// Counts one sweep, returning the summary when it closes the interval.
     fn record(&mut self, reason: SweepReason, full: bool, trace: &SweepTrace) -> Option<String> {
         self.sweeps += 1;
         self.full += u64::from(full);
@@ -523,6 +704,10 @@ impl SweepTally {
 struct ReviewGates {
     gates: Vec<Gate>,
     expired_dangling: usize,
+    /// Undelivered review pushes this load examined, whatever became of them.
+    /// Logged beside the refresh duration so the backlog's size and the sweep's
+    /// cost are readable together: a duration that climbs while this stays flat
+    /// means the loader started paying for something other than the backlog.
     scanned: usize,
 }
 
@@ -594,6 +779,15 @@ impl Gate {
         self.initiated_by.is_presence_aware()
     }
 
+    /// Whether the operator's attention surfaces should skip this ask because a
+    /// live agent watcher is already answerable for it (CAIRN-4732).
+    ///
+    /// `route` gates are excluded by an explicit term rather than by relying on
+    /// their ask key being absent. An operator-configured route sink is a
+    /// destination the operator chose for themselves, so no question of
+    /// answerability applies to it, and saying so here means a later change that
+    /// gives route gates a key cannot silently start withholding them. An agent
+    /// `message` carries no ask at all, so the same reasoning excludes it.
     fn held_by_agent(&self) -> bool {
         !matches!(self.kind, "route" | agent_message::KIND) && self.held_since.is_some()
     }
@@ -618,6 +812,7 @@ impl Gate {
     }
 }
 
+/// One rendering's identity: a gate's, or the ledger row that records it.
 fn delivery_key(provider: &str, conversation: &str, kind: &str, binding_ref: &str) -> String {
     format!("{provider}\u{0}{conversation}\u{0}{kind}\u{0}{binding_ref}")
 }
@@ -646,12 +841,25 @@ struct DeferredAttention {
     deadline: Instant,
 }
 
+/// A gate a sweep offers to [`ChannelRouter::deliver_or_defer`].
 struct Offer {
     gate: Gate,
+    /// Whether something announced or scheduled this offer. Only a full sweep
+    /// offers a gate that nothing did, and delivering one is reported.
     announced: bool,
 }
 
-// WHY: paused tokio time does not move chrono's wall clock, so `Now` carries both readings.
+/// One reading of the two clocks a delivery decision compares against: tokio's,
+/// which paces the router's own waits and attention deadlines, and the wall
+/// clock, in which the ledger writes and checks a failed send's retry schedule
+/// (`next_attempt_at`).
+///
+/// A decision takes the pair as an argument rather than reading the wall clock
+/// where it compares, so the due check, the ledger claim that re-checks it, and
+/// the schedule a failure writes all stand on one reading. A test that pauses
+/// tokio's clock can then hold this one still too; otherwise real time passing
+/// on a loaded host makes a send due that the test means to be inside its
+/// backoff.
 #[derive(Debug, Clone, Copy)]
 struct Now {
     instant: Instant,
@@ -659,6 +867,9 @@ struct Now {
 }
 
 impl Now {
+    /// The two clocks read together. This and [`Now::advanced_to`] are the only
+    /// ways to get a `Now`: pairing an instant read earlier with a wall clock
+    /// read later would put the wall reading ahead by the instant's age.
     fn read() -> Self {
         Self {
             instant: Instant::now(),
@@ -666,6 +877,10 @@ impl Now {
         }
     }
 
+    /// This reading carried forward to a later `instant` on tokio's clock, so a
+    /// step after a slow call (a presence lookup, a send) keeps to the wall time
+    /// its decision was made against. A reading never moves back: an `instant`
+    /// before this one leaves it as it is.
     fn advanced_to(self, instant: Instant) -> Self {
         let instant = instant.max(self.instant);
         let elapsed = instant.saturating_duration_since(self.instant);
@@ -677,12 +892,15 @@ impl Now {
         }
     }
 
+    /// The instant a wall-clock time in epoch milliseconds falls at, or this
+    /// one if it has passed.
     fn instant_at(self, at_ms: i64) -> Instant {
         let wait = at_ms.saturating_sub(self.epoch_ms).max(0) as u64;
         self.instant + Duration::from_millis(wait)
     }
 }
 
+/// The wall clock in epoch milliseconds, as a [`Now`] reads it.
 fn wall_epoch_ms() -> i64 {
     #[cfg(test)]
     if let Some((instant, epoch_ms)) = PINNED_WALL_CLOCK.get() {
@@ -694,35 +912,56 @@ fn wall_epoch_ms() -> i64 {
 
 #[cfg(test)]
 thread_local! {
+    /// A wall clock that runs on tokio's: the epoch milliseconds it read at an
+    /// instant. Paused tokio time cannot move `chrono::Utc::now()`, so a test
+    /// that needs [`Now`]'s wall reading to advance with
+    /// `tokio::time::advance` pins it here.
     static PINNED_WALL_CLOCK: std::cell::Cell<Option<(Instant, i64)>> =
         const { std::cell::Cell::new(None) };
 }
 
+/// The instant a wall-clock time in epoch milliseconds falls at, or now if it
+/// has passed. Ledger schedules are wall-clock; the router waits on tokio's.
 fn instant_at_epoch_ms(at_ms: i64) -> Instant {
     Now::read().instant_at(at_ms)
 }
 
+/// What a route submission's gate is keyed and sent under.
 enum RouteConversation {
+    /// Deliver under this conversation. `None` is the provider's configured
+    /// default conversation, which only single-conversation providers have.
     Deliver(Option<String>),
+    /// The subject's Discord surface is being created; its structural binding
+    /// becomes the conversation once the reconciler installs it.
     Awaiting(String),
+    /// No conversation exists or can be made; the firing fails with this reason.
     Unaddressable(String),
 }
 
+/// An undirected Discord route waiting for its subject's structural surface.
 struct HeldRoute {
     submission: ChannelSubmission,
     target: String,
     deadline: Instant,
 }
 
+/// The issue or thread a route's fact is about. On Discord that subject's
+/// structural conversation is where an undirected route lands. An attention
+/// fact names a resource under its issue or thread (the issue itself, or a
+/// node or artifact beneath it).
 fn route_subject(fact: &RouteFact) -> Option<BindingTarget> {
     let uri = fact.fields.get("detailUri")?.as_str()?;
     let parsed = parse_uri(uri)?;
     if let Some((project, home, _)) = cairn_uri::thread_home_path(&parsed) {
+        // A child thread's attention has no structural conversation of its
+        // own: it reports to its parent, not to an operator channel.
         return Some(BindingTarget::Thread {
             project,
             name: home.top_level()?.to_string(),
         });
     }
+    // A thread address that is neither has no issue number, so it routes
+    // nowhere.
     Some(BindingTarget::Issue {
         project: parsed.project()?.to_string(),
         number: parsed.issue_number()?,
@@ -737,8 +976,9 @@ fn cancel_resolved_attention(
     if !snapshot_complete {
         return Vec::new();
     }
-    // WHY: a route has no domain row, so its absence from the live gate set is not evidence that it
-    // resolved.
+    // A route has no domain row to resolve and is never in the live gate set,
+    // so its absence there says nothing; its deferral ends only on presence or
+    // its deadline.
     let settles = |binding: &String, attention: &DeferredAttention| {
         attention.gate.kind != "route" && !live.contains(binding)
     };
@@ -761,6 +1001,13 @@ struct StoredOption {
     description: Option<String>,
 }
 
+/// The gate identities this session has already claimed.
+///
+/// The ledger is the durable authority; this is the session's cache of it, so a
+/// sweep decides what is new by identity instead of re-issuing a fence write for
+/// every gate it has already sealed. Without it, a workspace carrying a large
+/// permanently-open backlog would pay one no-op write per gate every five
+/// seconds, forever.
 #[derive(Default)]
 struct ClaimSet(Mutex<HashSet<String>>);
 
@@ -780,6 +1027,9 @@ impl ClaimSet {
     }
 }
 
+/// Equality is over every field, `held_since` included: a holder going away
+/// changes where an ask may go, so a load that differs only there is a
+/// different gate set and must be routed again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Gate {
     kind: &'static str,
@@ -790,33 +1040,80 @@ struct Gate {
     ask: OutboundAsk,
     conversation: Option<String>,
     target_uri: Option<String>,
-    // WHY: built with the push creator's own builder; a drifted second derivation would make every
-    // ask look unheld.
+    /// The `attention_pushes` key this ask is filed under, when it has one.
+    ///
+    /// Built with the SAME builder the push creator uses rather than with a
+    /// second derivation that happens to agree. If the two strings ever diverge
+    /// the answerability lookup finds nothing, every ask looks unheld, and the
+    /// whole feature fails open to the old behaviour with nothing to notice it
+    /// -- which is why `router_ask_keys_match_the_push_creator` asserts the two
+    /// directly rather than trusting the shapes to stay aligned.
+    ///
+    /// `None` for a gate that names no ask: an operator-inbound poll, or a route
+    /// submission. A thread's own ask DOES get a key, and no push is ever filed
+    /// under it -- the creator pushes only for an issue-scoped ask, and excludes
+    /// the asking node besides -- so it resolves as unheld and reaches the
+    /// operator, which is the case this whole feature turns on.
     ask_key: Option<String>,
+    /// When a live agent watcher was told about this ask, if one holds it.
+    /// Stamped once per gate-source snapshot by [`stamp_agent_holders`].
     held_since: Option<i64>,
+    /// The provider message id a send natively replies to: an agent message's
+    /// `reply_to_guid`, carried onto every attempt including retries.
     reply_to: Option<String>,
 }
 
+/// The shortest interval between two recomputations of one gate source while
+/// its inputs keep moving.
+///
+/// The three gate loads ([`GateKind`]) depend only on the DATABASE: the open
+/// questions, the pending permissions, and the review backlog are facts about
+/// the workspace, and a provider only decides what to do with them
+/// (CAIRN-4208). Their input tables are narrow, but `attention_pushes` is not:
+/// every push and every delivery of every kind writes it. So a source is
+/// stale only once its inputs have moved AND it is older than this floor, or
+/// than its own last computation if that took longer, which keeps a slow
+/// recompute on a starved host to at most half of one worker -- the rule
+/// `CadencedCache` applies to the sidebar rollups. A router that reads a
+/// source still held back by the floor sets a deadline for when it may be
+/// replaced, so the advance is served late rather than lost.
 const GATE_SOURCE_FLOOR: Duration = Duration::from_secs(2);
 
+/// A gate source older than this is recomputed whatever its inputs say.
+///
+/// The input generations are only as complete as the `db-change` frames that
+/// advance them. This bounds what a write site that forgets to announce itself
+/// can cost to a minute of delay, and keeps the review loader's retirement
+/// moving on a quiet workspace.
 const GATE_SOURCE_RECONCILE: Duration = Duration::from_secs(60);
 
+/// One kind's gates as of one input generation, plus the diagnostic counts the
+/// refresh log carries.
 #[derive(Clone)]
 struct GateSourceSnapshot {
+    /// The kind's input generation when this load STARTED. A write racing the
+    /// load leaves the published snapshot behind the counter, so it is
+    /// recomputed once the floor allows rather than lost.
     generation: u64,
+    /// When this load finished, on tokio's clock so tests can pause it.
     computed_at: tokio::time::Instant,
+    /// What this load cost, which raises the floor when it exceeds it.
     duration: Duration,
     gates: Arc<Vec<Gate>>,
     backlog: usize,
     expired: usize,
 }
 
+/// Why a published gate source must be replaced, or `None` to keep it.
 fn gate_source_staleness(
     snapshot: &GateSourceSnapshot,
     observed: u64,
     now: tokio::time::Instant,
 ) -> Option<&'static str> {
     let age = now.saturating_duration_since(snapshot.computed_at);
+    // The horizon is raised to the last load's own duration for the same reason
+    // the floor is: a load slower than the horizon would otherwise recompute on
+    // every sweep.
     if age >= GATE_SOURCE_RECONCILE.max(snapshot.duration) {
         return Some("reconcile-horizon");
     }
@@ -826,6 +1123,8 @@ fn gate_source_staleness(
     None
 }
 
+/// Process-wide, so the sharing is between PROVIDERS and not merely between one
+/// provider's own sweeps.
 fn gate_sources() -> &'static GenerationCache<GateSourceSnapshot> {
     static SOURCES: std::sync::OnceLock<GenerationCache<GateSourceSnapshot>> =
         std::sync::OnceLock::new();
@@ -848,6 +1147,13 @@ async fn load_source_gates(
     Ok((gates, backlog, expired))
 }
 
+/// Ask the one answerability predicate about a whole gate load at once.
+///
+/// Here rather than inside each loader for two reasons. It keeps the loaders'
+/// admission shape intact -- they select the candidate population, this filters
+/// it, which is the CAIRN-4480 lesson about gate-shaped queries. And it sits
+/// inside `shared_gates`, so however many providers observe one input
+/// generation, the predicate runs once for all of them.
 async fn stamp_agent_holders(db: &LocalDb, gates: &mut [Gate]) -> Result<(), String> {
     let keys: Vec<&str> = gates
         .iter()
@@ -873,8 +1179,10 @@ async fn stamp_agent_holders(db: &LocalDb, gates: &mut [Gate]) -> Result<(), Str
     Ok(())
 }
 
-// WHY: keyed by database instance as well as path; a handle reopened at the same path is a
-// different database.
+/// The cache key for one kind's source on one database. It carries the
+/// database's INSTANCE as well as its path: a handle reopened at the same path
+/// is a different database, and a key that could not tell the two apart would
+/// hand the new one the old one's gates.
 fn gate_source_key(db: &LocalDb, kind: GateKind) -> String {
     format!(
         "{}|{}|{}",
@@ -884,12 +1192,32 @@ fn gate_source_key(db: &LocalDb, kind: GateKind) -> String {
     )
 }
 
+/// How many times each gate source has been computed, by cache key. The cache
+/// is a process-wide static, so a test reads its own key rather than counters
+/// every other test in the process also moves.
 #[cfg(test)]
 fn gate_source_computes() -> &'static Mutex<HashMap<String, u64>> {
     static COMPUTES: std::sync::OnceLock<Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
     COMPUTES.get_or_init(Default::default)
 }
 
+/// One kind's gates for one database, computed once per input generation for
+/// the whole process however many providers ask for them.
+///
+/// The freshness rule is "no staler than when this reader asked, give or take
+/// the floor", not "newer than anything": a reader that joins a flight already
+/// running accepts that flight's snapshot, and a reader whose kind's inputs have
+/// advanced past what is published asks for a new one once
+/// [`GATE_SOURCE_FLOOR`] allows. Sharing therefore engages exactly when it is
+/// needed — under load, where sweeps are long and overlap, three providers
+/// collapse into one computation — and costs nothing at idle, where each sweep
+/// is a hit.
+///
+/// Staleness follows the kind's own input tables ([`GateInputGenerations`]),
+/// not the database's global mutation counter. That counter moved on every
+/// write in the workspace, including the review loader's own retirements and
+/// the channel ledger's per-sweep bookkeeping, so the review backlog was
+/// recomputed on nearly every sweep.
 async fn shared_gates(
     db: &LocalDb,
     inputs: &GateInputGenerations,
@@ -898,8 +1226,12 @@ async fn shared_gates(
     let key = gate_source_key(db, kind);
     let observed = inputs.generation(kind);
     let now = tokio::time::Instant::now();
-    // WHY: decide and advance under one lock, so providers observing one advance cause one
-    // recomputation.
+    // Deciding and advancing under one lock is the point: N providers observing
+    // the same advance must produce ONE recomputation, where N unconditional
+    // invalidations would each reject the readers already computing.
+    // The snapshot being replaced, so an equal load can republish its gates
+    // under the same allocation: routing is keyed by that identity, and a
+    // recompute that found nothing new must not cost every router a re-route.
     let previous = Mutex::new(None);
     let reason = gate_sources().invalidate_stale_because(&key, |snapshot| {
         let reason = gate_source_staleness(snapshot, observed, now);
@@ -911,6 +1243,8 @@ async fn shared_gates(
     let failure = Mutex::new(None);
     let snapshot = gate_sources()
         .get_or_compute(&key, || async {
+            // Read the generation BEFORE the load, so a write racing this
+            // snapshot forces one follow-up refresh instead of being lost.
             let generation = inputs.generation(kind);
             let started = tokio::time::Instant::now();
             #[cfg(test)]
@@ -939,6 +1273,9 @@ async fn shared_gates(
                         gates.len(),
                         duration.as_millis()
                     );
+                    // Nothing announced an input, yet the gates moved: a write
+                    // to one of this kind's input tables emitted no frame, and
+                    // every router waited out the horizon to see it.
                     if changed && reason == Some("reconcile-horizon") {
                         log::warn!(
                             "channel safety net found a changed {} gate source with no announced input; a write to one of its input tables emitted no db-change frame",
@@ -970,7 +1307,13 @@ async fn shared_gates(
     })
 }
 
-// WHY: held so that the identity-compared allocations cannot be freed and reused.
+/// One router's routing of the gate sources, for one database.
+///
+/// Routing is a function of the source snapshots and the binding ledger, so it
+/// is keyed by exactly those: the identity of each source's published gates and
+/// of the router's binding index. Both keep their allocation across a reload
+/// that found nothing new, so identity changes exactly when content does. The
+/// snapshot holds both, so neither allocation can be freed and reused.
 struct GateSnapshot {
     sources: Vec<Arc<Vec<Gate>>>,
     bindings: Arc<ledger::BindingIndex>,
@@ -999,18 +1342,40 @@ pub struct ChannelRouter {
     claims: ClaimSet,
     deferred_attention: Mutex<HashMap<String, DeferredAttention>>,
     gate_snapshots: Mutex<HashMap<std::path::PathBuf, GateSnapshot>>,
-    // WHY: routing-cache hits skip claimed gates and delivery writes do not invalidate the cache,
-    // so owed sends are offered from here.
+    /// Delivery keys this router has claimed whose ledger row still owes a
+    /// send: a failed attempt waiting out its backoff, or a send skipped while
+    /// the provider was unavailable.
+    ///
+    /// A routing-cache hit offers only unclaimed and deferred gates, and the
+    /// cache now lives as long as the gate sources, which a delivery write does
+    /// not move. Without this a failed send would wait for the next source
+    /// recompute, up to the reconcile horizon, instead of its own backoff. Each
+    /// sweep that offers one of these reads its ledger row, and a final state
+    /// (sent, resolved, expired, or out of attempts) removes it.
+    ///
+    /// Each carries when its row is next worth offering: its scheduled retry,
+    /// or [`UNPACED_RETRY`] for a send held back by an unavailable provider or
+    /// by another sweep's attempt. A sweep that is not full offers it only then.
     unsent: Mutex<HashMap<String, Instant>>,
+    /// Keyed by binding ref, so a fact re-submitted while its surface is still
+    /// being created waits once.
     held_routes: Mutex<HashMap<String, HeldRoute>>,
+    /// When this router last asked its provider for operator-message read
+    /// receipts.
     receipts_polled_at: Mutex<Option<Instant>>,
+    /// Operator messages whose receipt lookup failure was already logged, so a
+    /// standing failure logs once per message rather than every poll.
     receipt_failures_logged: Mutex<HashSet<String>>,
+    /// This router's registration for ledger and presence announcements.
     wake: cairn_core::channels::RouterWake,
+    /// The provider's bindings as of the binding epoch they were read at.
     bindings: Mutex<Option<(u64, Arc<ledger::BindingIndex>)>>,
     sweep_state: Mutex<SweepState>,
     sweep_tally: Mutex<SweepTally>,
+    /// Every sweep's reason, for tests that drive the real loop.
     #[cfg(test)]
     sweep_log: Mutex<Vec<SweepReason>>,
+    /// What the safety net reported finding unannounced.
     #[cfg(test)]
     unannounced: Mutex<Vec<String>>,
 }
@@ -1121,10 +1486,18 @@ impl ChannelRouter {
         self.sweep_state.lock().expect("sweep state poisoned")
     }
 
+    /// The provider's binding index, read once per announced binding change.
+    ///
+    /// `reload` reads it regardless, which is what a full sweep does to bound a
+    /// binding write that announced nothing. A reload equal to what is held
+    /// keeps the held allocation, so routing keyed by its identity stands.
+    /// The second value says whether a held index was REPLACED.
     async fn binding_index(
         &self,
         reload: bool,
     ) -> Result<(Arc<ledger::BindingIndex>, bool), String> {
+        // Read before the load: a write landing during it leaves the epoch
+        // ahead of what this records, and the next call reads again.
         let epoch = self.wake.epochs().binding;
         if !reload {
             let held = self
@@ -1268,6 +1641,14 @@ impl ChannelRouter {
         }
     }
 
+    /// The conversation a route submission's gate is keyed and sent under.
+    ///
+    /// A directed sink names its own. An undirected sink takes the provider's
+    /// default conversation, which iMessage and Telegram have and Discord does
+    /// not: a Discord router's destination is its guild, and a guild is never a
+    /// conversation. There an undirected route belongs to the structural
+    /// conversation of its fact's subject (the issue's thread, the Cairn
+    /// thread's channel), where a binding-routed gate for that target lands.
     async fn route_gate_conversation(
         &self,
         submission: &ChannelSubmission,
@@ -1298,6 +1679,8 @@ impl ChannelRouter {
         }
     }
 
+    /// The target's structural conversation in the configured guild, as the
+    /// surface reconciler bound it: a canonical `discord:<guild>/<channel>`.
     async fn discord_structural_conversation(
         &self,
         db: &LocalDb,
@@ -1334,10 +1717,14 @@ impl ChannelRouter {
             .map_err(|_| "Discord router destination must be a guild ID".to_string())
     }
 
+    /// Re-resolve every route waiting on a Discord surface: send those whose
+    /// structural binding has landed, and fail those that outwaited
+    /// [`SURFACE_WAIT`], so a sink that never resolves still leaves a firing.
     async fn retry_held_routes(&self, presence: OperatorPresence, mut now: Now) {
         let held = std::mem::take(&mut *self.held_routes.lock().expect("held route set poisoned"));
         for (binding_ref, route) in held {
             let resolved = self.route_gate_conversation(&route.submission).await;
+            // Each route is decided after the sends of the ones before it.
             now = now.advanced_to(Instant::now());
             let failure = match resolved {
                 Ok(RouteConversation::Deliver(_)) => {
@@ -1385,6 +1772,10 @@ impl ChannelRouter {
         }
     }
 
+    /// Retire a pending undirected Discord route keyed by the guild id. Every
+    /// such row predates structural route delivery and could never send; it is
+    /// history, so it fails representably rather than being re-sent or left to
+    /// stall recovery.
     async fn retire_guild_keyed_route(
         &self,
         record: &ledger::OutboundRecord,
@@ -1398,8 +1789,11 @@ impl ChannelRouter {
         cairn_core::routes::record_channel_outcome(&self.orch, submission, Err(reason.into())).await
     }
 
-    // WHY: one binding can own rows under two conversation keys (a Discord route's bare channel id
-    // and its canonical address), so match the key.
+    /// The route intent a gate wrote, read back under the same conversation it
+    /// was keyed by. One binding can own rows under more than one conversation
+    /// string (a directed Discord route recorded under its bare channel id before
+    /// it carried the canonical address), and the binding alone would pick one
+    /// of them arbitrarily.
     async fn route_intent(
         &self,
         conversation: &str,
@@ -1425,6 +1819,8 @@ impl ChannelRouter {
         self.recover_routes(pending, presence, now).await
     }
 
+    /// Offer every pending route in `pending` again, deferring each for what is
+    /// left of its attention grace.
     async fn recover_routes(
         &self,
         pending: Vec<ledger::OutboundRecord>,
@@ -1443,8 +1839,10 @@ impl ChannelRouter {
             let initiated_by = route_initiator(&submission);
             let conversation = match route_conversation(submission.destination.as_ref()) {
                 Some(conversation) => Some(conversation),
-                // WHY: recover an undirected Discord row under the conversation it was submitted
-                // to; the row is the delivery's identity.
+                // An undirected Discord row is keyed by the structural
+                // conversation resolved when it was submitted. The row is the
+                // delivery's identity, so recovery sends it there rather than
+                // re-resolving the subject.
                 None if self.provider_id == "discord" => {
                     if record
                         .conversation
@@ -1478,7 +1876,12 @@ impl ChannelRouter {
                 .clone()
                 .unwrap_or_else(|| self.destination.clone());
             if record.conversation != conversation {
-                // WHY: adopt the key the send addresses, so a re-fire does not deliver twice.
+                // Recorded under an earlier key for the same destination (a
+                // directed Discord route keyed by its bare channel id). The send
+                // below goes out under this row's id, so the row adopts the key
+                // its delivery addresses; otherwise a re-fire would miss it and
+                // deliver the fact again. A row already holding that key is the
+                // delivery, and this one is retired unsent.
                 if self
                     .route_intent(&conversation, &record.binding_ref)
                     .await?
@@ -1495,6 +1898,7 @@ impl ChannelRouter {
                 ledger::adopt_pending_conversation(self.ledger(), &record.id, &conversation)
                     .await?;
             }
+            // Each route is decided after the sends of the ones before it.
             now = now.advanced_to(Instant::now());
             let elapsed_ms = now.epoch_ms.saturating_sub(record.created_at).max(0) as u64;
             let remaining = ATTENTION_GRACE.saturating_sub(Duration::from_millis(elapsed_ms));
@@ -1544,6 +1948,15 @@ impl ChannelRouter {
         Ok(())
     }
 
+    /// Deliver one ledgered agent message, or message to the operator, through
+    /// the ordinary outbound path, so its claim, retry backoff, `last_error`,
+    /// and attempt cap are the same as every other intent's. Reports whether it
+    /// went on the wire.
+    ///
+    /// A message to the operator whose `operator_messages` row is gone is
+    /// expired, never sent: its sender is known only through that row, and
+    /// without it the text would reach his phone under the bare `[Cairn]`
+    /// header, an agent's words in Cairn's name.
     async fn deliver_agent_message(&self, record: ledger::OutboundRecord) -> Result<bool, String> {
         let (kind, sender_home) = if record.kind == operator_message::KIND {
             let message = match operator_message::message_id(&record.binding_ref) {
@@ -1591,10 +2004,15 @@ impl ChannelRouter {
             held_since: None,
             reply_to: record.reply_to_guid,
         };
+        // An agent gate is not presence aware, so `deliver_or_defer` never
+        // consults the presence passed here: the message is never deferred into
+        // `deferred_attention`, and so can never be expired by presence
+        // cancellation either.
         self.deliver_or_defer(gate, OperatorPresence::Away, Now::read())
             .await
     }
 
+    /// The inbox hand-off for a freshly enqueued agent message.
     async fn submit_agent_message(&self, intent_id: &str) -> Result<(), String> {
         let Some(record) = ledger::get_by_id(self.ledger(), intent_id).await? else {
             return Err(format!("agent message intent {intent_id} is not ledgered"));
@@ -1612,6 +2030,10 @@ impl ChannelRouter {
         self.deliver_agent_message(record).await.map(|_| ())
     }
 
+    /// Deliver every agent message this provider owes an attempt: rows the inbox
+    /// hand-off never reached (a restart, or no router at enqueue time) and
+    /// failed rows whose retry is due. Racing the inbox is safe because
+    /// `begin_delivery` / `begin_retry_delivery` admit exactly one sender.
     async fn deliver_pending_agent_messages(&self) -> Result<(), String> {
         let now = chrono::Utc::now().timestamp_millis();
         let mut due = Vec::new();
@@ -1643,6 +2065,10 @@ impl ChannelRouter {
                 Err(error) => log::warn!("channel agent message {id} delivery failed: {error}"),
             }
         }
+        // What this pass left waiting on its backoff is due no earlier than
+        // the earliest schedule. A failure during the pass is already in
+        // there; one held back by an unavailable provider was set lower by
+        // `send_claimed` and is kept.
         let retry = ledger::next_message_retry_at(self.ledger(), self.provider_id, MAX_ATTEMPTS)
             .await?
             .map(instant_at_epoch_ms);
@@ -1685,13 +2111,35 @@ impl ChannelRouter {
         Ok(false)
     }
 
-    // WHY: `channel_outbound` is private-lineage; a team replica does not carry it.
+    /// Every delivery intent lives in the private database. Channel state is tied
+    /// to this runner's provider process and personal messaging account, so
+    /// `channel_outbound` is private-lineage and a team replica does not carry it
+    /// at all -- reaching across every open database for a ledger row is how one
+    /// un-migrated replica used to abort inbound routing for all of them.
     fn ledger(&self) -> &LocalDb {
         &self.orch.db.local
     }
 
-    // WHY: seal by gate identity, not time, because `created_at` has second precision; a partial
-    // seal must fail rather than let a sweep text the remainder.
+    /// Draws the line between the backlog and the live asks this session will
+    /// carry, before the first sweep can deliver anything.
+    ///
+    /// The line is drawn by IDENTITY, not by time. Every gate that already exists
+    /// is fenced into the ledger and then expired, so the ordinary delivery fence
+    /// -- the thing that already made delivery once-only -- is what suppresses the
+    /// backlog. A clock cannot do this job: `created_at` is second-precision at
+    /// the source, so a watermark taken at startup cannot tell an ask raised in
+    /// the moment before it from one raised in the moment after.
+    ///
+    /// Every gate kind is fenced regardless of the route flags, so turning a route
+    /// on later cannot dump its accumulated backlog onto the operator's phone.
+    /// This is a safety PREREQUISITE, not best-effort work, so it reports failure
+    /// rather than logging and letting a sweep proceed. A snapshot that fenced
+    /// half a backlog and then hit a transient ledger error leaves the remainder
+    /// looking live, and the first successful sweep would text all of it -- the
+    /// original incident, reproduced. The caller retries until this succeeds.
+    ///
+    /// Retrying is safe: sealing is a single `INSERT OR IGNORE`, so a second pass
+    /// completes a partial first one without touching already-owed work.
     async fn draw_the_session_line(&self, boundary: SessionBoundary) -> Result<(), String> {
         if boundary == SessionBoundary::Resumed {
             return Ok(());
@@ -1711,7 +2159,11 @@ impl ChannelRouter {
         Ok(())
     }
 
-    // WHY: bindings recorded before the thread cutover can carry numeric addresses.
+    /// Resolve a thread or issue URI to its target, mapping a number a thread
+    /// migration vacated onto that thread. A binding or route recorded before
+    /// the cutover can still carry a numeric address, and the canonical alias
+    /// resolver is the single place that knows which numbers a thread now
+    /// answers to.
     async fn resolve_target(&self, uri: &str) -> Result<BindingTarget, String> {
         let target = BindingTarget::parse(uri)?;
         let BindingTarget::Issue { project, .. } = &target else {
@@ -1737,6 +2189,12 @@ impl ChannelRouter {
         })
     }
 
+    /// Deliver operator text into a target's session. A thread takes the same
+    /// append the desktop composer takes — the message becomes visible in the
+    /// thread and its session is steered, warm or cold. An issue node takes the
+    /// ordinary queue-at-send job path.
+    /// Deliver `text` into the thread with id `thread_id` as this channel's
+    /// sender.
     async fn append_to_thread(
         &self,
         db: &LocalDb,
@@ -1793,6 +2251,11 @@ impl ChannelRouter {
         }
     }
 
+    /// Deliver a person's message into `target`, then record it as an admitted
+    /// `channel_message`. The fact follows the delivery, so it records a
+    /// message that reached its target; `delivered`, when given, is what the
+    /// target receives in place of `text` (the text under a header naming where
+    /// it came from), while the fact records `text` alone.
     #[allow(clippy::too_many_arguments)]
     async fn deliver_inbound(
         &self,
@@ -1807,6 +2270,8 @@ impl ChannelRouter {
     ) -> Result<(), String> {
         self.route_to_target(target, delivered.unwrap_or(text))
             .await?;
+        // A structural channel delivers even a command to its thread, as it
+        // always has, but a command is never a `channel_message`.
         if is_channel_command(text) {
             return Ok(());
         }
@@ -1825,6 +2290,12 @@ impl ChannelRouter {
         Ok(())
     }
 
+    /// Record an admitted message in `channel_inbound` and mint its
+    /// `channel_message` fact. Two local inserts and nothing else: no route is
+    /// awaited here, so a slow or hanging route never holds the inbound loop.
+    /// Failures are logged rather than returned, because the message itself has
+    /// already been delivered (or, for unaddressed ambient text, is now the
+    /// route engine's to act on). Returns the inbound id it recorded.
     async fn admit_message(&self, message: AdmittedMessage<'_>) -> Option<String> {
         let conversation = canonical_inbound_conversation(message.conversation);
         let message = AdmittedMessage {
@@ -1902,6 +2373,8 @@ impl ChannelRouter {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("no project with key {}", message.project_key))?;
+        // The conversation's own binding names it: an ambient conversation's
+        // target is its project root even when the message went to a thread.
         let provider = self
             .provider_id
             .parse::<cairn_core::channels::ConversationProvider>()
@@ -1982,6 +2455,8 @@ impl ChannelRouter {
                 fact: RouteFact {
                     source: "channel_message".into(),
                     identity: format!("channel-message:{id}"),
+                    // The registry marks this source untrusted, so the log
+                    // composes the summary from label fields instead.
                     summary: None,
                     fields,
                     origin,
@@ -1991,6 +2466,7 @@ impl ChannelRouter {
                 record_id: Some(id.to_string()),
                 project_id: Some(&project_id),
                 presence: cairn_core::routes::log::operator_presence().await,
+                // A person wrote this; no job caused it.
                 actor_job_id: None,
             },
         )
@@ -1998,6 +2474,8 @@ impl ChannelRouter {
         .map(|_| ())
     }
 
+    /// The binding a reply's conversation resolves through, for its fact: a
+    /// Discord conversation's structural or ambient binding, or none.
     async fn reply_binding_kind(&self, conversation: &str) -> Result<Option<BindingKind>, String> {
         if self.provider_id != "discord" {
             return Ok(None);
@@ -2015,6 +2493,10 @@ impl ChannelRouter {
         )
     }
 
+    /// A message in a project's ambient conversation. Commands keep their
+    /// meaning; a leading `@thread` or `<#channel>` delivers it there
+    /// deterministically; anything else is recorded as an unaddressed
+    /// `channel_message` for routes to act on, and nothing more happens here.
     async fn handle_ambient(
         &self,
         conversation: &str,
@@ -2075,6 +2557,8 @@ impl ChannelRouter {
                 )
                 .await;
         }
+        // The thread reads where the message came from by name, and the
+        // conversation's resource on its own line to read or answer it there.
         let provider = cairn_core::channels::ConversationProvider::Discord;
         let project_uri = cairn_uri::build_project_uri(&cairn_uri::canonical_project(project));
         let ambient = Some(BindingKind::Ambient.as_str());
@@ -2117,6 +2601,8 @@ impl ChannelRouter {
         Ok(())
     }
 
+    /// Resolve one leading address of an ambient message, or `None` when it
+    /// names nothing.
     async fn resolve_ambient_address(
         &self,
         conversation: &str,
@@ -2206,7 +2692,8 @@ impl ChannelRouter {
         Ok(())
     }
 
-    // WHY: a gate missing from a routed snapshot is only a hint; confirm its domain row resolved.
+    /// A gate disappearing from a routed snapshot is only a hint. Confirm the
+    /// owning domain row resolved before converting owed delivery into `expired`.
     async fn gate_is_resolved(&self, gate: &Gate) -> Result<bool, String> {
         for db in self.orch.db.all_dbs().await {
             let resolved = match gate.kind {
@@ -2246,6 +2733,9 @@ impl ChannelRouter {
         Ok(false)
     }
 
+    /// Claims every gate open in one database right now, across every kind
+    /// regardless of the route flags, so turning a route on later cannot dump its
+    /// accumulated backlog onto the phone.
     async fn fence_existing_gates(&self, db: &LocalDb) -> Result<(usize, usize), String> {
         let mut gates = load_questions(db).await?;
         gates.extend(load_permissions(db).await?);
@@ -2269,6 +2759,9 @@ impl ChannelRouter {
         Ok((fenced, reviews.expired_dangling))
     }
 
+    /// Claims a gate for this channel. Returns the new intent's id the first time
+    /// the channel sees a gate, and `None` once an earlier sweep or an earlier
+    /// session has already claimed it.
     async fn claim(&self, gate: &Gate) -> Result<Option<String>, String> {
         claim_gate_for_provider(
             &self.claims,
@@ -2291,10 +2784,13 @@ impl ChannelRouter {
         }
     }
 
+    /// One sweep of every step, whatever moved: what the safety net runs.
     pub async fn sweep(&self) {
         self.sweep_for(SweepReason::SafetyNet).await;
     }
 
+    /// One sweep for `reason`. Returns when the router next owes something,
+    /// which is the deadline its schedule sleeps to.
     async fn sweep_for(&self, reason: SweepReason) -> Option<Instant> {
         if self.destination.trim().is_empty() {
             return None;
@@ -2307,8 +2803,9 @@ impl ChannelRouter {
             .await
     }
 
-    // WHY: record the epochs before any step reads, so a write landing mid-sweep earns the next
-    // sweep.
+    /// What this sweep is to do. The epochs are recorded here, before any
+    /// step reads, so a write that lands mid-sweep is still ahead of them and
+    /// earns the next sweep.
     fn plan(&self, reason: SweepReason) -> SweepPlan {
         let epochs = self.wake.epochs();
         let now = Now::read();
@@ -2362,8 +2859,9 @@ impl ChannelRouter {
         if plan.full || announced {
             self.state().action_retry_at = None;
             take_acts();
-            // WHY: boxed, because proving the spawned sweep `Send` overflows the trait solver's
-            // recursion limit.
+            // Type-erased: the domain resolvers this reaches make the sweep's
+            // future deep enough that proving the spawned task `Send` overflows
+            // the trait solver's recursion limit. A boxed `dyn` proves it here.
             let actions: std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>,
             > = Box::pin(self.sweep_pending_domain_actions());
@@ -2411,6 +2909,10 @@ impl ChannelRouter {
         due
     }
 
+    /// Reports what a full sweep did in a step no announcement or deadline
+    /// would have run. That is a write site that forgot to announce itself, and
+    /// the only thing that otherwise reveals one is a minute of unexplained
+    /// delay.
     fn report_unannounced(&self, plan: &SweepPlan, step: &'static str, announced: bool) {
         let acts = take_acts();
         if plan.reportable && !announced && !acts.is_empty() {
@@ -2423,6 +2925,9 @@ impl ChannelRouter {
         }
     }
 
+    /// The earliest thing this router owes, from the state it already holds.
+    /// Also decides when presence must be looked at again with nothing to
+    /// announce a change, which matters only while presence-aware work waits.
     fn next_due(&self) -> Option<Instant> {
         let now = Instant::now();
         let mut due = None;
@@ -2493,6 +2998,13 @@ impl ChannelRouter {
         due
     }
 
+    /// Ask the provider for read receipts on the operator messages it sent in
+    /// the last three days that are still unread, at most once per
+    /// [`RECEIPT_POLL_INTERVAL`] and only while there are some. A failed
+    /// lookup is inert: it touches no delivery state and logs once per message.
+    ///
+    /// Once the query finds nothing unread it is not asked again until this
+    /// router sends an operator message (or a full sweep looks anyway).
     async fn sweep_operator_receipts(&self, full: bool) -> Result<(), String> {
         if self.provider_id != "imessage" {
             return Ok(());
@@ -2559,6 +3071,9 @@ impl ChannelRouter {
             let Some(lease) =
                 ledger::try_lease_ask_action(self.ledger(), &action_ref, now, lease_ms).await?
             else {
+                // Another worker holds it. An abandoned lease is this router's
+                // to take when it runs out, so that is when to look again; a
+                // lease that cannot be read is assumed freshly taken.
                 let expires = ledger::ask_action_lease_until(self.ledger(), &action_ref)
                     .await?
                     .map(instant_at_epoch_ms)
@@ -2569,8 +3084,9 @@ impl ChannelRouter {
             };
             record_act(|| format!("{kind} action {action_ref}"));
 
-            // WHY: read the winning answer before the effect, because parking a refusal withdraws
-            // it.
+            // Read before the effect runs: parking a refusal withdraws the
+            // winning answer, and the conversation that sent it still has to be
+            // told what became of it.
             let winner = ledger::resolution_for_action(self.ledger(), &action_ref)
                 .await?
                 .ok_or_else(|| format!("{kind} action has no provenance: {action_ref}"))?;
@@ -2632,6 +3148,13 @@ impl ChannelRouter {
                     )
                     .await?;
                 }
+                // What a failure means is the ledger's to say. A refusal the
+                // domain will give again is gated on an operator acting rather
+                // than on time: re-attempting it re-derives the same refusal
+                // from the same stored answer, which is how four permanently
+                // unapprovable actions produced ~112,000 'will retry' lines in a
+                // day (CAIRN-4364). One line at park time, then silence until a
+                // new answer claims the vacated gate.
                 Err(error) => {
                     match ledger::record_ask_action_failure(
                         self.ledger(),
@@ -2654,6 +3177,8 @@ impl ChannelRouter {
                                 Instant::now() + UNPACED_RETRY,
                             );
                         }
+                        // Another worker owns this attempt's outcome; saying
+                        // anything here would be a second voice on one event.
                         ledger::AskActionFailure::Stale => {}
                     }
                 }
@@ -2662,6 +3187,13 @@ impl ChannelRouter {
         Ok(())
     }
 
+    /// Tells the conversation that answered a gate that its answer was withdrawn
+    /// and the request is waiting for an operator.
+    ///
+    /// Parking is otherwise silent, and a channel reply is the surface that would
+    /// learn nothing: the ledger accepted the answer, and only the domain knew it
+    /// could not be applied. A sweep running on a different provider says
+    /// nothing rather than addressing a conversation it does not own.
     async fn report_operator_pending(&self, winner: &ledger::AskResolution, refusal: &str) {
         if winner.winner_provider != self.provider_id
             || winner.winner_conversation.trim().is_empty()
@@ -2716,11 +3248,13 @@ impl ChannelRouter {
         Ok(())
     }
 
+    /// Every gate step, whatever moved.
     #[cfg(test)]
     async fn sweep_live_gates(&self) -> Result<(), String> {
         self.sweep_live_gates_at(Now::read()).await
     }
 
+    /// Every gate step, whatever moved, decided against `now`.
     #[cfg(test)]
     async fn sweep_live_gates_at(&self, now: Now) -> Result<(), String> {
         let plan = SweepPlan {
@@ -2775,8 +3309,10 @@ impl ChannelRouter {
             .iter()
             .map(|gate| gate.delivery_key(self.provider_id, &self.destination))
             .collect();
-        // WHY: prune the owed set only when every database loaded; a database that failed still
-        // owns its retries.
+        // A gate that left every source owes nothing more. The owed set spans
+        // every database this router sweeps, so it is pruned only against the
+        // union of their live gates, and only when every one of them loaded: a
+        // database that failed this sweep still owns its retries.
         if snapshot_complete {
             self.unsent
                 .lock()
@@ -2784,6 +3320,8 @@ impl ChannelRouter {
                 .retain(|key, _| live.contains(key));
         }
 
+        // A held route waits for its Discord surface: a binding landing, a
+        // presence change, or its own deadline is what can move it.
         let (held_work, held_due) = {
             let held = self.held_routes.lock().expect("held route set poisoned");
             (
@@ -2793,6 +3331,8 @@ impl ChannelRouter {
         };
         let held_announced = plan.binding_moved || plan.presence_moved || plan.due(held_due);
         let retry_held = held_work && (plan.full || held_announced);
+        // A pending route is recovered when one is written, when presence
+        // moves, or when a deferred one's grace runs out.
         let route_grace_due = self
             .deferred_attention
             .lock()
@@ -2805,13 +3345,17 @@ impl ChannelRouter {
         let recovery_announced =
             plan.outbound_moved || plan.presence_moved || route_grace_due || route_retry_due;
         let pending_routes = if plan.full || recovery_announced {
+            // Recovery re-offers every pending route, so it settles every held
+            // retry; one that is held back again sets it anew.
             self.state().route_retry_at = None;
             Some(ledger::list_pending_routes(self.ledger(), self.provider_id).await?)
         } else {
             None
         };
-        // WHY: presence is asked only when presence-aware work is offered; for iMessage it is an
-        // executor round trip.
+        // Held and pending routes are presence-aware work outside the gates,
+        // so they need the operator's real presence as much as a live ask does.
+        // Nothing presence-aware being offered means presence is not asked,
+        // which for iMessage is an executor round trip.
         let presence = if retry_held
             || pending_routes
                 .as_ref()
@@ -2884,6 +3428,10 @@ impl ChannelRouter {
                 delivered += 1;
             }
         }
+        // The close pass retracts sent questions whose gate has left the live
+        // set, so it has something to do only when that set moved, when a
+        // question went out since it last looked, or when it last could not
+        // look because a database failed to load.
         let close = {
             let mut state = self.state();
             if !snapshot_complete {
@@ -2907,6 +3455,11 @@ impl ChannelRouter {
         Ok(())
     }
 
+    /// Retract every sent question whose rendering is no longer live.
+    ///
+    /// Compared by delivery key, the identity `live` is built from: a bare
+    /// binding ref never equals one, which is how every sent question used to
+    /// be retracted on the sweep after it went out.
     async fn close_departed_questions(&self, live: &HashSet<String>) -> Result<(), String> {
         for record in ledger::list_sent_questions(self.ledger(), self.provider_id).await? {
             let key = delivery_key(
@@ -2924,12 +3477,28 @@ impl ChannelRouter {
         Ok(())
     }
 
+    /// Turn each gate into the renderings this provider will actually deliver.
+    ///
+    /// This is where an ask held by a live agent watcher is withheld from the
+    /// operator (CAIRN-4732), because this is the only place that knows whether
+    /// a rendering is going to an ATTENTION surface -- the operator's pocket --
+    /// or to a STRUCTURAL one. The distinction is the whole rule: an issue's own
+    /// Discord thread is the ask's place and keeps carrying it fully answerable,
+    /// while a single-conversation provider's default destination and a `follow`
+    /// binding are the operator's pocket and do not.
+    ///
+    /// Withholding never strands an ask. It stays answerable in-app, its
+    /// watcher's push is the delivery, and if that watcher dies or the operator
+    /// mutes the child the very next sweep finds it unheld and sends it.
     async fn route_gates(
         &self,
         db: &LocalDb,
         bindings: &ledger::BindingIndex,
         gates: Vec<Gate>,
     ) -> Result<Vec<Gate>, String> {
+        // By ASK, not by rendering. One prompt carrying three questions produces
+        // three gates under one key, and that is one thing being held from the
+        // operator, not three.
         let mut held: HashMap<&str, i64> = HashMap::new();
         for gate in gates.iter().filter(|gate| gate.held_by_agent()) {
             let (Some(key), Some(since)) = (gate.ask_key.as_deref(), gate.held_since) else {
@@ -2946,10 +3515,13 @@ impl ChannelRouter {
         );
 
         let mut routed = Vec::new();
-        // WHY: look bindings up by `thread_addresses`, so a renamed thread keeps one conversation.
+        // A thread's bindings are the thread's at whichever of its addresses
+        // they were made (tenet 1517), so a rename never splits a conversation.
         let mut addresses_of: HashMap<String, Vec<String>> = HashMap::new();
         for gate in gates {
             let Some(target_uri) = gate.target_uri.as_deref() else {
+                // No target means the provider's default conversation, which IS
+                // the operator's pocket.
                 if !gate.held_by_agent() {
                     routed.push(gate);
                 }
@@ -2965,8 +3537,9 @@ impl ChannelRouter {
             if bindings.is_empty() {
                 if self.provider_id == "discord" {
                     self.ensure_discord_surface(db, target_uri).await?;
-                    // WHY: a guild id is never a deliverable conversation; wait for the
-                    // reconciler's structural binding.
+                    // Surface reconciliation installs the structural binding. Until
+                    // then this event remains unclaimed and is retried by the next
+                    // sweep; a guild ID is never a deliverable conversation.
                     continue;
                 }
                 if !gate.held_by_agent() {
@@ -2978,6 +3551,11 @@ impl ChannelRouter {
                 bindings
                     .into_iter()
                     .filter(|binding| {
+                        // A structural surface is the ask's own home and keeps
+                        // carrying it; a `follow` binding is the operator's
+                        // pocket reached by another route. Deleting this one
+                        // term is all it takes to quiet Discord issue threads
+                        // too, if the operator ever wants that.
                         !gate.held_by_agent()
                             || binding.binding_kind
                                 == cairn_core::channels::bindings::BindingKind::Structural.as_str()
@@ -2992,6 +3570,18 @@ impl ChannelRouter {
         Ok(routed)
     }
 
+    /// Returns `(work, live)`: `work` is the gates to offer this sweep; `live`
+    /// is the complete cached identity set used for cleanup. A source that has
+    /// not been recomputed is the same allocation it was, so an idle sweep is
+    /// query-free while preserving a full live set for fencing and resolution
+    /// cleanup.
+    ///
+    /// A gate already claimed is offered again only when something it waits on
+    /// is due: a deferred ask's presence or grace, an unsent one's retry. A full
+    /// sweep offers every one, marking those nothing accounted for.
+    ///
+    /// A source still held back by [`GATE_SOURCE_FLOOR`] behind its inputs
+    /// sets `source_due_at`, so the advance it has not yet served is not lost.
     async fn load_routed_gates(
         &self,
         db: &LocalDb,
@@ -3012,6 +3602,9 @@ impl ChannelRouter {
         if self.route.notify {
             kinds.push(GateKind::Review);
         }
+        // A hit costs no database read: each source is the published snapshot
+        // unless its own inputs moved past the floor or it reached the
+        // reconcile horizon.
         let mut sources = Vec::with_capacity(kinds.len());
         for kind in kinds {
             let snapshot = shared_gates(db, self.orch.gate_inputs(), kind).await?;
@@ -3050,6 +3643,7 @@ impl ChannelRouter {
                     } else if let Some(attention) = deferred.get(&key) {
                         plan.presence_moved || attention.deadline <= plan.now.instant
                     } else {
+                        // Claimed and owing nothing: not this sweep's work.
                         *unsent.get(&key)? <= plan.now.instant
                     };
                     (plan.full || announced).then(|| Offer {
@@ -3076,6 +3670,10 @@ impl ChannelRouter {
         }
         let routed = self.route_gates(db, bindings, gates).await?;
         trace.add("routing", started.elapsed());
+        // `backlog` is the undelivered review rows this refresh read. It is here
+        // next to the duration because the pair is the diagnostic: this refresh
+        // costs what the BACKLOG costs, and a duration that grows while the
+        // backlog does not means it has started paying for the workspace again.
         log::info!(
             "channel gate refresh reason=sources dbs=1 backlog={} pushes={} gates={} expired={} duration_ms={}",
             review_backlog,
@@ -3106,6 +3704,8 @@ impl ChannelRouter {
         Ok((work, routed))
     }
 
+    /// The gates this router routes for `db` right now, with its bindings read
+    /// afresh: the live set a full sweep would see.
     #[cfg(test)]
     async fn routed_now(&self, db: &LocalDb) -> Vec<Gate> {
         let (bindings, _) = self.binding_index(true).await.unwrap();
@@ -3126,6 +3726,9 @@ impl ChannelRouter {
         live
     }
 
+    /// Ensure the structural Discord surface for an issue or thread target exists
+    /// or is being created. False when the target has none to give: it is not an
+    /// issue or thread, is unknown, or has finished.
     async fn ensure_discord_surface(&self, db: &LocalDb, target_uri: &str) -> Result<bool, String> {
         match parse_uri(target_uri) {
             Some(CairnResource::Issue { project, number }) => {
@@ -3140,6 +3743,7 @@ impl ChannelRouter {
                 let Some((project, home)) = cairn_uri::thread_root(&resource) else {
                     return Ok(false);
                 };
+                // Only a top-level thread has a Discord surface.
                 if home.top_level().is_none() {
                     return Ok(false);
                 }
@@ -3272,7 +3876,9 @@ impl ChannelRouter {
                 {
                     self.send_claimed(record.id, gate, true, now).await
                 }
-                // WHY: a failure without a schedule is an ambiguous send and must never be re-sent.
+                // Waiting out its backoff. A failure with no schedule is an
+                // ambiguous outcome that is deliberately never re-sent, so it
+                // owes nothing.
                 "failed" if record.attempts < MAX_ATTEMPTS => {
                     self.owe(
                         gate.kind,
@@ -3311,6 +3917,10 @@ impl ChannelRouter {
         self.send_claimed(id, gate, false, now).await
     }
 
+    /// Record whether a claimed delivery still owes a send, and when it is
+    /// next worth offering. A gate's debt lives in `unsent`; an agent or
+    /// operator message is offered from its ledger row instead, so its debt is
+    /// only the time its sweep next runs.
     fn owe(&self, kind: &str, delivery_key: String, at: Option<Instant>) {
         if matches!(kind, agent_message::KIND | operator_message::KIND) {
             if let Some(at) = at {
@@ -3335,6 +3945,13 @@ impl ChannelRouter {
         }
     }
 
+    /// Reports whether this call put something on the wire, so a sweep's batch
+    /// bounds sends rather than gates examined.
+    ///
+    /// `now` is the reading the caller decided this send against. The claim
+    /// re-checks a retry's schedule, and a failure writes the next one, on that
+    /// reading carried forward, never on a fresh wall-clock read: a fresh read
+    /// could disagree with the decision.
     async fn send_claimed(
         &self,
         id: String,
@@ -3345,6 +3962,11 @@ impl ChannelRouter {
         let delivery_key = gate.delivery_key(self.provider_id, &self.destination);
         let kind = gate.kind;
         let now = now.advanced_to(Instant::now());
+        // An outage spends nothing: an unavailable provider is never called, so a
+        // message cannot exhaust its attempts unseen while the provider is down.
+        // A degraded provider is running and is called, and its failures spend.
+        // Nothing announces the provider coming back, so it is looked at again
+        // on the unpaced cadence.
         if matches!(
             self.provider.health(),
             cairn_core::channels::ChannelHealth::Unavailable { .. }
@@ -3358,6 +3980,8 @@ impl ChannelRouter {
             ledger::begin_delivery(self.ledger(), &id, now.epoch_ms).await?
         };
         if !claimed {
+            // Another sweep holds the attempt, or the row has moved on. The next
+            // offer reads the row and settles it either way.
             self.owe(kind, delivery_key, Some(now.instant + UNPACED_RETRY));
             return Ok(false);
         }
@@ -3407,9 +4031,11 @@ impl ChannelRouter {
                 self.owe(kind, delivery_key, None);
                 let mut state = self.state();
                 if kind == "question" {
+                    // A question on the wire is what the close pass retracts.
                     state.close_owed = true;
                 }
                 if kind == operator_message::KIND {
+                    // And an operator message is what read receipts are for.
                     state.receipts_clean = false;
                 }
             }
@@ -3498,10 +4124,15 @@ impl ChannelRouter {
             .as_ref()
             .is_some_and(|record| matches!(record.kind.as_str(), "question" | "review"))
             || channel_command(text).is_some()
+            // Any slash command is a channel control, a retired one included:
+            // it is answered with help and never reaches a thread or an ask.
             || text.trim_start().starts_with('/')
         {
             InboundCapability::Answers
         } else if bound.is_none() {
+            // A reply to a message the ledger does not know is routed as bare
+            // text, so it is admitted as bare text: an outstanding ask it
+            // would claim needs that ask's capability.
             let unresolved = ledger::list_unresolved(self.ledger(), self.provider_id)
                 .await?
                 .into_iter()
@@ -3682,6 +4313,11 @@ impl ChannelRouter {
         }
     }
 
+    /// The operator's text for a message he was sent: delivered to its sender
+    /// (a thread steered through its own append, an issue node through its
+    /// job), headed by how it got there, and recorded as the answer. A native
+    /// reply is headed as a reply; unaddressed text routed by recency says so,
+    /// since it may not be about the message at all.
     async fn deliver_operator_reply(
         &self,
         record: ledger::OutboundRecord,
@@ -3699,6 +4335,7 @@ impl ChannelRouter {
         let project_key = parse_uri(&message.sender_home)
             .and_then(|home| home.project().map(cairn_uri::canonical_project))
             .ok_or_else(|| format!("operator message {id} has no sender to answer"))?;
+        // The answer goes to the job that asked, not to its issue's root.
         let header = match addressed_by {
             ledger::InboundAddress::RecentOperatorMessage { .. } => {
                 cairn_core::operator::messages::AnswerHeader::Inferred {
@@ -3756,6 +4393,8 @@ impl ChannelRouter {
         {
             if record.kind == "route" {
                 let Some(target_uri) = route_binding_target(&record.binding_ref) else {
+                    // A route's acknowledgement in an ambient conversation names
+                    // no target; a reply to it is a fresh ambient message.
                     if let Some(project) =
                         ledger::ambient_project(self.ledger(), self.provider_id, conversation)
                             .await?
@@ -3785,6 +4424,11 @@ impl ChannelRouter {
                     )
                     .await;
             }
+            // A reply to an agent's message goes back to whoever spoke. A thread
+            // (or a thread's task) answers as its thread; an issue node or task
+            // has no transcript of its own to receive into, so the reply reaches
+            // the issue's root job via `route_to_target` -- a reply to a
+            // sub-node's message lands on its issue, by design.
             if record.kind == agent_message::KIND {
                 let target_uri = agent_message::sender_home(&record.binding_ref)
                     .and_then(routed_gate_target)
@@ -3821,6 +4465,8 @@ impl ChannelRouter {
             }
             return self.resolve_record(record, sender, text).await;
         }
+        // A reply to a message the ledger does not know names nothing, so it
+        // is routed as the unaddressed text it effectively is.
         self.resolve_bare(conversation, sender, text).await
     }
 
@@ -3872,6 +4518,8 @@ impl ChannelRouter {
                 )
                 .await;
         }
+        // Before the ask matcher, so an outstanding ask never takes a command
+        // as its answer.
         if text.trim_start().starts_with('/') {
             return self
                 .send_notice(
@@ -3913,6 +4561,11 @@ impl ChannelRouter {
         self.resolve_unaddressed(conversation, sender, text).await
     }
 
+    /// Free text with no reply-to that no ask claimed. It goes to the thread
+    /// whose operator message is the latest sent into this conversation on
+    /// this transport within 24 hours, answering that message; failing that, to
+    /// the default project's oldest open thread; failing that, nowhere, by
+    /// name. No thread is created or reopened to take it.
     async fn resolve_unaddressed(
         &self,
         conversation: &str,
@@ -3957,6 +4610,9 @@ impl ChannelRouter {
             );
             return self.send_notice(conversation, &notice).await;
         };
+        // By the id just selected, never its name again: a rename and a
+        // younger thread taking the old name in between would otherwise
+        // receive the text.
         let db = self.orch.db.for_project(&project.key).await;
         self.append_to_thread(&db, &thread.thread_id, text).await?;
         self.admit_message(AdmittedMessage {
@@ -4112,6 +4768,8 @@ impl ChannelRouter {
         Ok(())
     }
 
+    /// Record an inbound message the router refused. The conversation it
+    /// arrived in is kept so the conversation's resource can show the refusal.
     async fn store_rejected(
         &self,
         guid: Option<&str>,
@@ -4245,18 +4903,25 @@ pub fn spawn(
                     }
                 }
             }
+            // A submission can leave a deadline the sweep has not seen: a
+            // route deferred for the operator's attention, a held Discord
+            // route, a failed send's retry. One cheap sweep picks it up.
             route_router.wake.signal();
         }
     });
     let sweep = router.clone();
     let sweep_task = cairn_common::task::spawn(async move {
-        // WHY: sealing the backlog is a precondition of sweeping; a failure parks the sweep.
+        // The channel is a live tap: this session carries the asks raised from
+        // here on, and the backlog that predates it belongs to the app, not the
+        // phone. Sealing it off COMPLETELY is a precondition for sweeping at all,
+        // so a failure parks the sweep rather than letting it text the backlog.
         while let Err(error) = sweep.draw_the_session_line(boundary).await {
             cairn_core::channels::set_router_blocker(provider_id, Some(error.clone()));
             log::warn!(
                 "channel cannot seal the pre-session backlog, so it is not sweeping yet: {error}"
             );
-            // WHY: a retry re-snapshots the whole backlog, so it is paced separately from sweeps.
+            // A retry must resnapshot the complete backlog to preserve the safety
+            // boundary. Pace that expensive work separately from ordinary sweeps.
             tokio::time::sleep(BACKLOG_SEAL_RETRY_INTERVAL).await;
         }
         cairn_core::channels::set_router_blocker(provider_id, None);
@@ -4274,6 +4939,8 @@ pub fn spawn(
     vec![sweep_task, inbound_task, route_task]
 }
 
+/// The sweep task's loop: sleep until something is announced or falls due, or
+/// the safety net elapses; sweep; rest the floor. Never returns.
 async fn run_sweeps(router: &ChannelRouter) {
     let mut schedule =
         SweepSchedule::new(router.wake.notify(), router.orch.gate_inputs().subscribe());
@@ -4283,6 +4950,9 @@ async fn run_sweeps(router: &ChannelRouter) {
         let started = Instant::now();
         due = router.sweep_for(reason).await;
         schedule.finished();
+        // A sweep's duration next to what woke it is the pair that makes a
+        // recurrence diagnosable from the log alone: whether the loop is being
+        // driven hard, by which provider, and by what.
         log::info!(
             "channel sweep provider={} reason={} duration_ms={}",
             router.provider_id,
@@ -4292,7 +4962,9 @@ async fn run_sweeps(router: &ChannelRouter) {
     }
 }
 
-// WHY: no `LIMIT`: `created_at` has second precision, so ordering cannot decide admission.
+/// Every question gate currently open, newest first. Deliberately unlimited: a
+/// `LIMIT` here would decide admission by `created_at` ordering, which cannot
+/// separate gates raised within the same second. The router bounds DELIVERIES.
 const QUESTION_GATES_SQL: &str = "SELECT p.id, p.questions, COALESCE(p.job_id, r.job_id),
                      COALESCE(j.node_name, j.uri_segment, 'agent'), p.uri_segment
                 FROM prompts p
@@ -4315,6 +4987,10 @@ async fn load_questions(db: &LocalDb) -> Result<Vec<Gate>, String> {
                 let job_id = row.opt_text(2)?;
                 let context = format!("[Cairn · {}]", row.text(3)?);
                 let segment = row.opt_text(4)?;
+                // The push creator's own derivation: the question's URI beneath
+                // the asking job's home, which nests a sub-agent task's under
+                // its parent node. One rule for every job shape is what makes
+                // the ask key match the push by construction.
                 let question_uri = match (job_id.as_deref(), segment.as_deref()) {
                     (Some(job_id), Some(segment)) => {
                         cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id)
@@ -4327,6 +5003,8 @@ async fn load_questions(db: &LocalDb) -> Result<Vec<Gate>, String> {
                     }
                     _ => None,
                 };
+                // Every gate from one prompt renders one option of one ask, and
+                // the watchers were told about it once, under one key.
                 let ask_key = question_uri.as_deref().map(|uri| format!("question:{uri}"));
                 let target_uri = question_uri.as_deref().and_then(routed_gate_target);
                 let questions: Vec<StoredQuestion> = serde_json::from_str(&questions_json)
@@ -4370,6 +5048,8 @@ async fn load_questions(db: &LocalDb) -> Result<Vec<Gate>, String> {
     .map_err(|e| e.to_string())
 }
 
+// This lists cards the operator can answer, including independent queue asks,
+// not jobs whose turns are waiting on an answer.
 const PERMISSION_GATES_SQL: &str = concat!(
     "SELECT pr.id, pr.tool_name, pr.tool_input,
             COALESCE(pr.job_id, r.job_id),
@@ -4400,8 +5080,11 @@ async fn load_permissions(db: &LocalDb) -> Result<Vec<Gate>, String> {
                 let input = row.text(2)?;
                 let job_id = row.opt_text(3)?;
                 let segment = row.opt_text(5)?;
-                // WHY: the push creator's builders, including its nesting of a sub-agent task under
-                // the parent node, so the keys cannot drift.
+                // The push creator's builders, as in `load_questions` and for
+                // the same reason. A sub-agent task nests its permission under
+                // the parent node so the URI resolves (issue #143); reproducing
+                // that choice here rather than inferring it from the home URI is
+                // what keeps the two derivations from drifting apart.
                 let uri = match (
                     row.opt_text(6)?,
                     row.opt_i64(7)?,
@@ -4478,7 +5161,38 @@ fn permission_ask_body(tool: &str, tool_input: &str, permission_uri: Option<&str
     sections.join("\n\n")
 }
 
-// WHY: a range, not `LIKE`, because this planner does not turn `LIKE` into an index range.
+/// The outstanding review OBLIGATIONS, which is not the same as the undelivered
+/// review queue.
+///
+/// Named so the regression test can plan it. This statement reads ONE table: the
+/// issue each push is about is recovered from the push's own canonical URI by
+/// [`review_subject`], not by asking the database to rediscover it. See
+/// [`load_review_issue_titles`] for what that replaced and why.
+///
+/// The population is `retired_at IS NULL` and deliberately NOT
+/// `delivered_event_id IS NULL`. Delivery is a fact about the watcher's queue --
+/// a live parent drains its review push seconds after it is raised -- whereas
+/// retirement is the obligation itself ending. Scoping to undelivered rows meant
+/// that once a parent drained a review, the router could never see it again: if
+/// that parent then completed, failed, or its thread closed with the review
+/// still unresolved, nothing would ever reach the operator and the ask was
+/// silently stranded. That was invisible while every review was texted
+/// immediately, and became reachable the moment held asks began to be withheld.
+///
+/// The wider population is only affordable because this loader RETIRES what it
+/// proves resolved, delivered rows included ([`RetirementScope::IncludingDelivered`]).
+/// Nothing else ever retires a delivered row, so without that the set would grow
+/// with the workspace's whole review history and every provider would re-resolve
+/// it every five seconds.
+///
+/// The prefix is a RANGE, not a `LIKE`. This planner does not turn `LIKE` into
+/// an index range, so `LIKE 'review:%'` walked every push of every kind (157k
+/// rows on the 11-09 workspace for 6k review rows). `;` is the character after
+/// `:`, so `[review:, review;)` is exactly the prefix, and it seeks
+/// `idx_attention_pushes_key` (0233). Retired review rows are still visited as
+/// index entries, which is bounded by review history rather than by the table.
+/// The `ORDER BY` stays: newest-first is what keeps one gate per key, and the
+/// sorter now sees only review rows.
 const REVIEW_BACKLOG_SQL: &str = "SELECT ap.id, ap.recipient, ap.content_ref, ap.\"key\",
                       ap.wake, ap.boundary, ap.created_at, ap.delivered_event_id,
                       ap.generation
@@ -4487,12 +5201,20 @@ const REVIEW_BACKLOG_SQL: &str = "SELECT ap.id, ap.recipient, ap.content_ref, ap
                 AND ap.\"key\" >= 'review:' AND ap.\"key\" < 'review;'
               ORDER BY ap.created_at DESC, ap.id DESC";
 
+/// The issue a review push is about, read out of the push's own content ref.
+///
+/// This is the same `(project key, issue number)` pair
+/// [`cairn_core::internal::orchestrator::attention_push`] derives to decide the push's
+/// liveness, from the same canonical URI through the same parser, so the two
+/// halves of one sweep cannot disagree about which issue a push names.
 fn review_subject(content_ref: &str) -> Option<(String, i32)> {
     let parsed = parse_uri(content_ref)?;
     let project = parsed.project().map(cairn_uri::canonical_project)?;
     Some((project, parsed.issue_number()?))
 }
 
+/// The statement behind [`load_review_issue_titles`], built for a given batch
+/// size. Split out so the regression test can plan the shape the loader runs.
 fn review_issue_titles_sql(numbers: usize, keys: usize) -> String {
     format!(
         "SELECT p.key, i.number, i.title
@@ -4503,6 +5225,21 @@ fn review_issue_titles_sql(numbers: usize, keys: usize) -> String {
     )
 }
 
+/// Titles for the issues a review backlog names, in one batched statement.
+///
+/// Shaped like the first step of `attention_push::resolve_subjects`, for the
+/// same reason: the numbers drive `idx_issues_number` (migration 0195), so the
+/// work is proportional to the BACKLOG rather than to the workspace. Keying by
+/// the `(project, number)` pair is what keeps a number that exists in several
+/// projects from cross-resolving.
+///
+/// The loader used to ask SQL to recover the issue instead, by joining every
+/// undelivered push against every project and every issue under `lower(...)
+/// LIKE ...` predicates no index can serve. That is a cross product of the
+/// workspace re-executed by every provider's five-second sweep; on an
+/// installation with a few hundred queued reviews and a few thousand issues it
+/// held three cores permanently and churned gigabytes through the allocator
+/// building the concatenated strings it compared (CAIRN-4194).
 async fn load_review_issue_titles(
     db: &LocalDb,
     subjects: &[(String, i32)],
@@ -4550,6 +5287,10 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
         Boundary, Push, RetirementScope, Wake,
     };
 
+    // One statement for the whole backlog. Liveness is NOT decided here. It comes
+    // from `attention_push::resolve_verdict_refs`, which is the one place that
+    // predicate lives — this query used to carry its own copy as correlated
+    // EXISTS arms, and two copies of a delivery predicate drift apart silently.
     let rows: Vec<Push> = db
         .read(|conn| {
             Box::pin(async move {
@@ -4574,12 +5315,15 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
         .await
         .map_err(|error| error.to_string())?;
 
+    // The issues those refs name, in one batched lookup keyed by the pair.
     let subjects: Vec<(String, i32)> = rows
         .iter()
         .filter_map(|row| review_subject(&row.content_ref))
         .collect();
     let titles = load_review_issue_titles(db, &subjects).await?;
 
+    // Expire what does not resolve, then resolve liveness for everything that
+    // survives in ONE batched call rather than a query per push.
     let mut result = ReviewGates {
         scanned: rows.len(),
         ..Default::default()
@@ -4600,7 +5344,11 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
                 row.id,
                 row.key
             );
-            // WHY: retire, not delete, a delivered dangling row, because dismissal is pending-only.
+            // Dismissal is a pending-only act, so a delivered dangling row has to
+            // be RETIRED instead of deleted. Leaving it alone is not an option
+            // now that the population is every unretired review: a lost subject
+            // would turn each delivered watcher row into permanent sweep work,
+            // which is the unbounded-history shape this loader exists to avoid.
             if row.delivered_event_id.is_some() {
                 dangling.push(row);
             } else {
@@ -4615,6 +5363,10 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
         resolvable.push((row, project, number, title));
     }
 
+    // A subject that no longer exists cannot have an outstanding obligation, so
+    // this is a resolution the loader PROVED rather than an absence of evidence
+    // -- the same conclusion the pending branch above expresses by deleting the
+    // row outright, recorded instead of discarded.
     if !dangling.is_empty() {
         let gone = vec![
             cairn_core::internal::orchestrator::attention_push::Verdict::Terminal(
@@ -4641,6 +5393,10 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
             .await
             .map_err(|error| error.to_string())?;
 
+    // Retire what this pass PROVED resolved, delivered rows included. Nothing
+    // else retires a delivered row, so without this the obligation population
+    // would grow with the workspace's whole review history and every provider
+    // would re-resolve all of it every five seconds (CAIRN-4207's shape).
     let observed: Vec<Push> = resolvable
         .iter()
         .map(|(row, _, _, _)| row.clone())
@@ -4654,6 +5410,9 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
     .await
     .map_err(|error| error.to_string())?;
 
+    // One gate per ASK, not per row. An issue with two watchers has two push
+    // rows under one `review:` key, and they are one review to deliver and one
+    // ask to report as held.
     let mut seen: HashSet<String> = HashSet::new();
     for ((row, project, number, title), verdict) in resolvable.into_iter().zip(verdicts) {
         if !verdict.is_live() || !seen.insert(row.key.clone()) {
@@ -4664,6 +5423,8 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
             target_uri: Some(format!("cairn://p/{project}/{number}")),
             kind: "review",
             initiated_by: OutboundInitiator::CairnPush,
+            // A review gate is read straight out of the push table, so its
+            // binding ref already IS the key and no derivation can drift.
             ask_key: Some(row.key.clone()),
             held_since: None,
             binding_ref: row.key,
@@ -4678,6 +5439,11 @@ async fn load_reviews(db: &LocalDb) -> Result<ReviewGates, String> {
     Ok(result)
 }
 
+/// Claims a gate for delivery. Returns the new intent's id the first time the
+/// channel sees the gate, and `None` once an earlier sweep -- or the snapshot
+/// that sealed off the backlog when this session opened -- already claimed it.
+/// This claim is the channel's whole once-only guarantee, and the only thing
+/// that decides whether a gate is backlog or live.
 #[cfg(test)]
 async fn claim_gate(
     claims: &ClaimSet,
@@ -4718,10 +5484,16 @@ async fn claim_gate_for_provider(
         },
     )
     .await?;
+    // Claimed either way: a gate the ledger already fenced in an earlier session
+    // is just as much this session's business to leave alone.
     claims.claim(&delivery_key);
     Ok(inserted.then_some(id))
 }
 
+/// A prompt lives in whichever database holds its project, so the questions
+/// that decide when a multi-question ask is complete, and how its answers read,
+/// are searched across all of them. This is the one lookup on the reply path
+/// that is NOT private-ledger state.
 async fn prompt_questions(
     orch: &Orchestrator,
     prompt_id: &str,
@@ -4742,7 +5514,9 @@ async fn prompt_questions(
     Err(format!("prompt not found: {prompt_id}"))
 }
 
-// WHY: winners claimed before answers were stored by index hold legacy typed text.
+/// A claimed winner read back for its domain action: the resolution it stored
+/// and its rendering. A winner claimed before answers were stored by index is
+/// legacy typed text and goes back through the typed-input parser.
 async fn stored_prompt_answers(
     orch: &Orchestrator,
     prompt_id: &str,
@@ -4754,6 +5528,9 @@ async fn stored_prompt_answers(
     Ok((resolution.render(&questions), resolution))
 }
 
+/// The prompt's answers once one conversation has staged a reply to every
+/// question (each question goes out as its own message bound to
+/// `prompt:index`), or `None` while some are still unanswered.
 fn complete_staged_answers(
     question_count: usize,
     staged: Vec<(usize, String)>,
@@ -4774,6 +5551,10 @@ fn complete_staged_answers(
     cairn_core::models::question::PromptAnswers::new(question_count, answers).map(Some)
 }
 
+/// What one question's channel message shows as the answer it received: that
+/// question's own answer from the stored prompt answers. Any other stored value
+/// (a permission's `allow`, an answer from before answers were indexed) is
+/// shown verbatim.
 fn question_message_answer(kind: &str, binding_ref: &str, stored: &str) -> String {
     let index = (kind == "question")
         .then(|| binding_ref.rsplit_once(':'))
@@ -4896,6 +5677,8 @@ mod tests {
         assert!(summary.contains("cairn://p/thread-project/design/permissions/permit-1"));
     }
 
+    /// One issue carrying an ask from each job shape that can raise one: a
+    /// top-level node, and a sub-agent task beneath it.
     async fn seed_ask_shapes(db: &LocalDb) {
         db.execute_batch(
             "INSERT INTO workspaces (id, name, created_at, updated_at)
@@ -4941,6 +5724,18 @@ mod tests {
             .unwrap_or_else(|| panic!("{binding_ref} carried no ask key"))
     }
 
+    /// The router derives an ask's push key; the push creator derives the push.
+    /// Nothing forces those two strings to agree, and if they ever stop agreeing
+    /// the answerability lookup matches nothing, every ask reads as unheld, and
+    /// the feature silently reverts to texting the operator about everything --
+    /// while every other test in this file still passes. So assert the exact
+    /// strings, against the creator's own builders, for every job shape.
+    ///
+    /// The task shapes are why this is not a formality: a sub-agent task's
+    /// question and permission both NEST under the parent node
+    /// (`.../{node}/task/{task}/questions/{q}`, `.../permissions/{p}`), and a
+    /// key built from the task's own segment alone would name a node that does
+    /// not exist, so no push could ever match it.
     #[tokio::test]
     async fn router_ask_keys_match_the_push_creator() {
         let db = migrated_test_db("channel-router-ask-key-parity.db").await;
@@ -4980,6 +5775,9 @@ mod tests {
         );
     }
 
+    /// A thread's own ask is the case the operator must always hear about. It
+    /// gets a key like any other, and no push is ever filed under it, so it
+    /// resolves as unheld by absence rather than by a special case.
     #[tokio::test]
     async fn a_threads_own_ask_is_held_by_nobody() {
         let db = migrated_test_db("channel-router-thread-own-ask.db").await;
@@ -5006,6 +5804,8 @@ mod tests {
         );
     }
 
+    /// Tell `recipient` about the node question, the way `push_to_issue_watchers`
+    /// does when an issue has a parent thread or a coordinating job.
     async fn tell_watcher(db: &LocalDb, recipient: &str) -> String {
         cairn_core::internal::orchestrator::attention_push::push(
             db,
@@ -5020,6 +5820,10 @@ mod tests {
         .0
     }
 
+    /// A committed write announced the way its production write path announces
+    /// it, then the gate-source floor elapsed. The sources follow their input
+    /// tables' `db-change` frames, so a raw test write is invisible to them
+    /// until it is announced. Needs a paused clock.
     async fn announce(router: &ChannelRouter, table: &str) {
         router.orch.notifier.emit_change(table);
         tokio::time::advance(GATE_SOURCE_FLOOR).await;
@@ -5033,6 +5837,12 @@ mod tests {
             .any(|gate| gate.ask_key.as_deref() == Some(NODE_QUESTION_KEY))
     }
 
+    /// The rule this issue exists for, and every way out of it.
+    ///
+    /// An ask reaches the operator's pocket only while no live agent watcher is
+    /// answerable for it. Withholding never strands anything: the moment the
+    /// holder dies, or the operator mutes the child by hand, the next sweep
+    /// finds the ask unheld and sends it.
     #[tokio::test(start_paused = true)]
     async fn the_operator_hears_a_child_ask_only_when_no_live_agent_holds_it() {
         let (orch, db) = route_test_orchestrator("channel-router-held-ask.db").await;
@@ -5051,7 +5861,10 @@ mod tests {
             "a live watcher was told, so its in-app attention IS the delivery"
         );
 
-        // WHY: drain the holder's push first; the died-watcher case arrives in this state.
+        // Drain it, the way a live parent does within seconds of being told. The
+        // holder is unchanged -- being told is what made it the holder -- but
+        // this is the state the died-watcher case actually arrives in, so a test
+        // that skipped it would not exercise the production failure.
         cairn_core::internal::orchestrator::attention_push::stamp_delivered(
             &db,
             &[push_id],
@@ -5074,6 +5887,16 @@ mod tests {
         );
     }
 
+    /// The same died-watcher guarantee for REVIEWS, which reach the router
+    /// through the push table rather than through a live domain row and so are
+    /// the only ask kind that could lose its candidacy by being delivered.
+    ///
+    /// A question stays loadable while `prompts.response IS NULL` whatever
+    /// happens to any push. A review's only trace IS the push, so scoping the
+    /// backlog to undelivered rows meant a drained review vanished from the
+    /// router entirely: withheld while the parent was alive, then invisible
+    /// forever once it died. That is the stranding this whole rule forbids, and
+    /// it is unreachable without stamping the push delivered first.
     #[tokio::test(start_paused = true)]
     async fn a_drained_review_still_reaches_the_operator_when_its_watcher_dies() {
         let (orch, db) = route_test_orchestrator("channel-router-drained-review.db").await;
@@ -5098,6 +5921,9 @@ mod tests {
         .await
         .unwrap();
 
+        // iMessage's default policy excludes notify, so a review would never be
+        // loaded at all; this is the policy an operator who wants review
+        // notices runs.
         let router = ChannelRouter::new_for_provider(
             orch,
             Arc::new(RecordingProvider::new()),
@@ -5143,6 +5969,13 @@ mod tests {
         );
     }
 
+    /// A subject that goes away must take its delivered rows with it.
+    ///
+    /// The population is now every unretired review, so anything that stays in it
+    /// forever is permanent work on a five-second sweep. A dangling PENDING row
+    /// is deleted, as it always was; a delivered one cannot be (dismissal is a
+    /// pending-only act) and has to be retired instead, or losing one issue
+    /// leaves a row per watcher being re-read for the life of the workspace.
     #[tokio::test]
     async fn a_delivered_review_whose_subject_vanishes_leaves_the_sweep() {
         let db = migrated_test_db("channel-router-dangling-review.db").await;
@@ -5167,6 +6000,7 @@ mod tests {
 
         assert_eq!(review_backlog_len(&db).await, 1);
 
+        // The subject stops resolving, the way a deleted issue does.
         db.execute("UPDATE issues SET number=9999 WHERE id='i'", ())
             .await
             .unwrap();
@@ -5180,6 +6014,7 @@ mod tests {
         );
     }
 
+    /// How many rows the review sweep would carry on its next pass.
     async fn review_backlog_len(db: &LocalDb) -> usize {
         db.read(|conn| {
             Box::pin(async move {
@@ -5195,6 +6030,9 @@ mod tests {
         .unwrap()
     }
 
+    /// Muting a child is the thread role's explicit hand-off gesture: it means
+    /// "this one is in the user's hands", so it has to flip delivery and not
+    /// only wakes.
     #[tokio::test(start_paused = true)]
     async fn muting_a_child_hands_its_asks_back_to_the_operator() {
         let (orch, db) = route_test_orchestrator("channel-router-muted-child.db").await;
@@ -5219,6 +6057,11 @@ mod tests {
         );
     }
 
+    /// Withholding is about the operator's ATTENTION, not about the ask. Per the
+    /// CAIRN-4006 dual-post ruling an issue's own Discord thread is the ask's
+    /// own place rather than the operator's pocket, so it keeps carrying a
+    /// child's ask -- fully answerable in situ -- at the same moment iMessage is
+    /// being spared it.
     #[tokio::test]
     async fn a_structural_surface_carries_the_ask_the_operator_is_spared() {
         let (orch, db) = route_test_orchestrator("channel-router-structural-held.db").await;
@@ -5264,6 +6107,11 @@ mod tests {
         assert!(carried[0].conversation.is_some());
     }
 
+    /// Tenet 1517: a thread renamed with a live Discord binding keeps its one
+    /// conversation both ways. Inbound text addressed by the old name reaches
+    /// the thread; an outbound gate addressed by either name goes to the bound
+    /// conversation; and ensuring the thread's surface under its new name finds
+    /// the existing one rather than creating a second remote channel.
     #[tokio::test]
     async fn a_renamed_thread_keeps_its_discord_conversation_in_both_directions() {
         let (orch, db) = route_test_orchestrator("channel-router-renamed-binding.db").await;
@@ -5377,6 +6225,9 @@ mod tests {
         );
     }
 
+    /// An operator-configured route sink is a destination the operator chose, so
+    /// no question of agent answerability applies to it. Guarded by an explicit
+    /// term rather than by route gates happening to carry no ask key.
     #[tokio::test]
     async fn a_route_submission_is_never_withheld() {
         let held_ask = Gate {
@@ -5403,6 +6254,7 @@ mod tests {
         assert!(question.held_by_agent());
     }
 
+    /// The rendered plan for a statement, one node per line.
     async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<Value>) -> String {
         let sql = format!("EXPLAIN QUERY PLAN {sql}");
         db.read(move |conn| {
@@ -5420,12 +6272,28 @@ mod tests {
         .unwrap()
     }
 
+    /// Whether `plan` seeks table alias `alias` through an index whose name
+    /// starts with `index`. A covering seek is the same access path with the
+    /// table lookup elided, so `USING COVERING INDEX` counts; which spelling a
+    /// planner prints is its choice, not the property these tests pin.
     fn seeks_by(plan: &str, alias: &str, index: &str) -> bool {
         ["USING INDEX", "USING COVERING INDEX"]
             .iter()
             .any(|using| plan.contains(&format!("SEARCH {alias} {using} {index}")))
     }
 
+    /// Every channel provider re-reads the review backlog on a five-second
+    /// sweep, so what that read costs has to follow the BACKLOG. It used to
+    /// follow the workspace: the loader asked SQL to recover each push's issue by
+    /// joining every undelivered push against every project and every issue under
+    /// `lower(...) LIKE ...` predicates no index can serve, and a rebuilt runner
+    /// with a few hundred queued reviews and a few thousand issues sat at three
+    /// cores permanently (CAIRN-4194).
+    ///
+    /// The plan is what pins this, because the regression is invisible to every
+    /// cheaper seam: the old shape was also two statements, in two read
+    /// transactions, returning one row per push. Only its plan said that reading
+    /// a backlog meant walking the workspace.
     #[tokio::test]
     async fn review_backlog_statements_never_walk_the_workspace() {
         let db = migrated_test_db("channel-router-review-plan.db").await;
@@ -5436,6 +6304,9 @@ mod tests {
             "the backlog statement reads the push table alone; a plan that reaches \
              the workspace is the cross product coming back:\n{backlog}"
         );
+        // Reading the push table alone is not enough: it holds every push of
+        // every kind, 157k rows for 6k review rows on the 11-09 workspace, and
+        // `LIKE 'review:%'` walked all of them.
         assert!(
             seeks_by(&backlog, "ap", "idx_attention_pushes_key"),
             "the review prefix is a range over the key index (0233):\n{backlog}"
@@ -5445,7 +6316,9 @@ mod tests {
             "a scan here is every push the workspace ever recorded:\n{backlog}"
         );
 
-        // WHY: plan at the live population's width; a one-value `IN` list takes a different plan.
+        // At the live review population's width, not at one: an `IN` list of a
+        // single value is the cardinality at which this planner picks a
+        // different path from the one it picks in production.
         const WIDTH: usize = 400;
         let mut binds: Vec<Value> = (0..WIDTH as i64).map(Value::Integer).collect();
         binds.push(Value::Text("cairn".into()));
@@ -5455,8 +6328,17 @@ mod tests {
             "the batched lookup is driven by the backlog's issue numbers \
              (migration 0195), not by a scan:\n{titles}"
         );
+        // The merge-request, artifact and answerability statements the same
+        // load runs are planned at this width beside their definitions in
+        // `cairn_attention::push`.
     }
 
+    /// A review population shaped like the live workspace's on 11-09: every row
+    /// unretired and delivered, on open issues. Issues `1..=live` are live asks,
+    /// half with an open PR and half with an unconfirmed plan; the rest have
+    /// neither, so they read `Suspended`. Keys `1..=doubled` carry a second
+    /// watcher's row, which is still one gate. The watchers have finished, so
+    /// nothing is held and every live ask reaches the operator.
     async fn seed_review_population(db: &LocalDb, issues: usize, live: usize, doubled: usize) {
         let mut script = String::from(
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1);
@@ -5511,6 +6393,15 @@ mod tests {
         db.execute_batch(&script).await.unwrap();
     }
 
+    /// What a steady-state review load costs is a constant number of
+    /// statements, whatever the size of the population it carries.
+    ///
+    /// Each step is one batched statement over the whole backlog: the backlog,
+    /// the issue titles, the subject issues, their merge requests, their
+    /// artifacts, the pushes filed under the live keys, and those pushes'
+    /// recipients. Nothing is retired, because every row is on an open issue,
+    /// and nothing is held, because every watcher has finished. A statement per
+    /// push, or per issue, shows up here as thousands.
     #[tokio::test]
     async fn a_steady_review_load_costs_a_fixed_number_of_statements() {
         let db = migrated_test_db("channel-router-review-population.db").await;
@@ -5536,6 +6427,16 @@ mod tests {
         );
     }
 
+    /// The review source recomputes when a table it reads moves, and not when
+    /// anything else does. Before this it was keyed to the database's global
+    /// mutation counter, which every write advances, so on the 11-08 production
+    /// log it recomputed a 3,000-row backlog on nearly every sweep.
+    ///
+    /// Driven through three providers' real sweeps. Those sweeps are
+    /// themselves the unrelated production writer that mattered: each delivery
+    /// writes the channel ledger, and those writes used to buy the next sweep a
+    /// recompute. The review push goes through its production caller,
+    /// `evaluate_review_readiness`, which mints and announces it.
     #[tokio::test(start_paused = true)]
     async fn the_review_source_recomputes_only_when_its_inputs_move() {
         use cairn_core::channels::{set_operator_presence_mode, OperatorPresenceMode};
@@ -5551,6 +6452,8 @@ mod tests {
                 .copied()
                 .unwrap_or(0)
         };
+        // One recording provider behind all three routers, so the message ids
+        // it mints stay unique on the shared channel.
         let provider = Arc::new(RecordingProvider::new());
         let providers: Vec<_> = (0..3)
             .map(|n| {
@@ -5582,11 +6485,15 @@ mod tests {
                 provider.sweep_live_gates().await.unwrap();
             }
         };
+        // Away, so no notice is held back for presence and every sweep sends.
         set_operator_presence_mode(OperatorPresenceMode::Idle);
 
         sweep().await;
         assert_eq!(computes(), 1, "three providers share the first load");
 
+        // (a) Sweeps delivering the backlog, a hundred notices per provider per
+        // sweep, plus one raw write that moves the global counter the source
+        // used to follow. None of it is an input.
         let global = db.mutation_generation();
         db.execute("UPDATE workspaces SET name = 'W2'", ())
             .await
@@ -5603,6 +6510,7 @@ mod tests {
         );
         assert_eq!(computes(), 1, "unrelated writes recompute nothing");
 
+        // (b) A review raised through its production caller.
         cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(
             &orch,
             "issue-201",
@@ -5616,6 +6524,7 @@ mod tests {
             "one recompute, shared by all three providers"
         );
 
+        // (c) Nothing moves for a minute: one reconcile.
         tokio::time::advance(GATE_SOURCE_RECONCILE).await;
         sweep().await;
         assert_eq!(computes(), 3, "the reconcile horizon recomputes once");
@@ -5649,6 +6558,8 @@ mod tests {
             None,
             "unmoved inputs keep a source until the reconcile horizon"
         );
+        // A load slower than the floor raises it to its own duration, so a
+        // starved host spends at most half its time recomputing.
         let slow = Duration::from_secs(10);
         assert_eq!(
             gate_source_staleness(&snapshot(Duration::from_secs(9), slow), 5, now),
@@ -5662,6 +6573,7 @@ mod tests {
             gate_source_staleness(&snapshot(GATE_SOURCE_RECONCILE, quick), 4, now),
             Some("reconcile-horizon")
         );
+        // A load slower than the horizon waits out its own duration first.
         let glacial = Duration::from_secs(90);
         assert_eq!(
             gate_source_staleness(&snapshot(GATE_SOURCE_RECONCILE, glacial), 4, now),
@@ -5673,6 +6585,8 @@ mod tests {
         );
     }
 
+    /// The hourly summary closes once an hour has passed, counts every sweep
+    /// in it by reason, and starts the next hour empty.
     #[tokio::test(start_paused = true)]
     async fn the_sweep_summary_closes_once_an_hour() {
         let mut tally = SweepTally::new();
@@ -5687,6 +6601,8 @@ mod tests {
         assert!(tally.record(SweepReason::Signal, false, &trace).is_none());
     }
 
+    /// A schedule with its own wake and its own gate inputs, so no other test's
+    /// announcements reach it.
     fn isolated_schedule() -> (
         SweepSchedule,
         Arc<tokio::sync::Notify>,
@@ -5698,11 +6614,26 @@ mod tests {
         (schedule, signal, inputs)
     }
 
+    /// A sweep that overruns the safety net is followed by ONE sweep, not by
+    /// one for every period it covered.
+    ///
+    /// This is the difference between a slow sweep and a saturated core. With
+    /// tokio's default `Burst`, a sweep four periods long leaves four deadlines
+    /// ready at once, so the loop runs four more sweeps back to back with no
+    /// sleep at all — and while the condition that made the sweep slow
+    /// persists, it never sleeps again. Three enabled providers is then three
+    /// permanently ready workers, which is what a rebuilt runner sitting at
+    /// 500% CPU was (CAIRN-4208).
+    ///
+    /// Paused time is what makes this assertable: the property is about WHEN the
+    /// loop is allowed to run, so it is measured on the clock rather than
+    /// inferred from a duration.
     #[tokio::test(start_paused = true)]
     async fn a_sweep_that_overruns_the_safety_net_is_followed_by_one_sweep() {
         let (mut schedule, _signal, _inputs) = isolated_schedule();
         assert_eq!(schedule.next(None).await, SweepReason::SafetyNet);
 
+        // A sweep four periods long.
         tokio::time::advance(SWEEP_SAFETY_NET * 4).await;
         let overran = Instant::now();
         schedule.finished();
@@ -5726,6 +6657,8 @@ mod tests {
         );
     }
 
+    /// A session's first sweep is the safety net's even when it was announced
+    /// before the loop started, and the announcement is the next sweep's.
     #[tokio::test(start_paused = true)]
     async fn the_first_sweep_is_the_safety_net_even_when_announced() {
         let (mut schedule, signal, _inputs) = isolated_schedule();
@@ -5735,6 +6668,9 @@ mod tests {
         assert_eq!(schedule.next(None).await, SweepReason::Signal);
     }
 
+    /// Every wake but the safety net is an external event, so the floor holds
+    /// for each: a source that flaps can advance a sweep, but it cannot spin the
+    /// loop, and a burst of announcements is one sweep, not one per announcement.
     #[tokio::test(start_paused = true)]
     async fn a_burst_of_wakes_buys_one_sweep_each_and_cannot_spin() {
         let (mut schedule, signal, inputs) = isolated_schedule();
@@ -5762,6 +6698,8 @@ mod tests {
             "four of each wake are one sweep each"
         );
 
+        // A deadline that is already due rests the floor too, which is what
+        // keeps a sweep that keeps leaving work behind to one a second.
         let started = Instant::now();
         assert_eq!(
             schedule.next(Some(Instant::now())).await,
@@ -5770,10 +6708,13 @@ mod tests {
         assert!(started.elapsed() >= SWEEP_FLOOR);
         schedule.finished();
 
+        // And with nothing announced or due the loop sleeps out the net.
         let started = Instant::now();
         assert_eq!(schedule.next(None).await, SweepReason::SafetyNet);
         assert!(started.elapsed() >= SWEEP_SAFETY_NET - SWEEP_FLOOR * 4);
     }
+
+    // ── The real loop under paused time ──
 
     fn spawn_sweeps(router: &Arc<ChannelRouter>) -> tokio::task::JoinHandle<()> {
         let router = router.clone();
@@ -5786,10 +6727,13 @@ mod tests {
         }
     }
 
+    /// Lets the loop run until it sleeps again. Paused time auto-advances only
+    /// when nothing is runnable, so a short sleep settles the sweep in flight.
     async fn settle() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    /// Advances paused time in small steps until `done`, failing past `within`.
     async fn within(what: &str, within: Duration, mut done: impl FnMut() -> bool) -> Duration {
         let started = Instant::now();
         while !done() {
@@ -5814,6 +6758,10 @@ mod tests {
             .count()
     }
 
+    /// An idle router reads nothing between safety nets. It used to sweep every
+    /// five seconds whether or not anything had moved: eleven of those periods
+    /// now pass with no sweep, no gate-source compute and no statement at all,
+    /// and the safety net still runs once a minute.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn an_idle_router_reads_nothing_until_the_safety_net() {
@@ -5853,6 +6801,10 @@ mod tests {
         looping.abort();
     }
 
+    /// A question raised just after a source was computed waits out only the
+    /// gate-source floor: the advance wakes the router, the source is still
+    /// inside its floor, and the router sets a deadline for when it may be
+    /// replaced rather than dropping the advance.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_new_question_is_delivered_within_the_gate_source_floor() {
@@ -5888,6 +6840,8 @@ mod tests {
         looping.abort();
     }
 
+    /// An agent message and a route left pending each wake their router through
+    /// the ledger write that records them, within the floor.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn ledger_writes_wake_their_router_within_the_floor() {
@@ -5953,6 +6907,9 @@ mod tests {
         looping.abort();
     }
 
+    /// Tenet 1054: a deferred ask ends on presence or on its deadline, and both
+    /// now wake the router. Presence first: the operator leaving sends it
+    /// within the floor, long before its grace.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_deferred_ask_goes_out_when_the_operator_leaves() {
@@ -5982,6 +6939,8 @@ mod tests {
         looping.abort();
     }
 
+    /// And the deadline: with the operator present throughout, the ask goes
+    /// out when its grace runs out, woken by that deadline.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_deferred_ask_goes_out_at_its_grace_deadline() {
@@ -5993,7 +6952,7 @@ mod tests {
         let router = Arc::new(router);
         let looping = spawn_sweeps(&router);
         settle().await;
-        // WHY: off the safety net's grid, so the deadline is what sends it.
+        // Off the safety net's grid, so the deadline is what sends it.
         tokio::time::sleep(Duration::from_secs(7)).await;
         seed_prompt(&db, "prompt-1", 100).await;
         router.orch.notifier.emit_change("prompts");
@@ -6012,6 +6971,10 @@ mod tests {
         looping.abort();
     }
 
+    /// A send held back by an unavailable provider keeps the pace it had on the
+    /// old five-second timer: nothing announces the provider coming back, so
+    /// the router looks again on [`UNPACED_RETRY`] while it owes the send, and
+    /// not at all once it does not.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn an_unavailable_provider_is_retried_on_the_unpaced_cadence() {
@@ -6050,6 +7013,11 @@ mod tests {
         looping.abort();
     }
 
+    /// Tenets 894 and 895: an ask withheld because a live watcher holds it goes
+    /// to the operator once that watcher dies or is muted, and neither waits for
+    /// the safety net. The holder's change is a frame on a gate-source input,
+    /// which wakes the router; the recompute finds `held_since` cleared, which
+    /// makes the gate set unequal and routing run again.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_held_ask_is_released_without_the_safety_net() {
@@ -6105,6 +7073,9 @@ mod tests {
         set_operator_presence_mode(OperatorPresenceMode::Auto);
     }
 
+    /// A recompute that finds what was already published republishes the same
+    /// allocation, so routing, keyed by its identity, does not run again. A
+    /// change to `held_since` alone is a change.
     #[tokio::test(start_paused = true)]
     async fn an_equal_recompute_keeps_its_gates_and_a_holder_change_does_not() {
         let db = migrated_test_db("channel-router-equal-recompute.db").await;
@@ -6138,6 +7109,8 @@ mod tests {
         assert!(held.gates.iter().any(|gate| gate.held_since.is_some()));
     }
 
+    /// An announcement is made after its write commits: a router woken by it
+    /// reads the row the write made.
     #[tokio::test]
     async fn a_woken_router_reads_the_write_that_woke_it() {
         let db = Arc::new(migrated_test_db("channel-router-announce-after-commit.db").await);
@@ -6163,6 +7136,8 @@ mod tests {
         assert_eq!(reader.await.unwrap(), 1);
     }
 
+    /// A sweep records the epochs it satisfies before it reads, so a write
+    /// landing while it runs leaves them behind and is swept next time.
     #[tokio::test]
     async fn a_write_during_a_sweep_earns_the_next_sweep() {
         let (orch, db) = route_test_orchestrator("channel-router-epoch-before-read.db").await;
@@ -6171,12 +7146,15 @@ mod tests {
         router.plan(SweepReason::SafetyNet);
         let during = router.plan(SweepReason::Signal);
         assert!(!during.outbound_moved);
+        // The write lands after the sweep planned and before it would finish.
         enqueue_agent_message(&db, "discord:1/2", "cairn://p/cairn/general").await;
         let next = router.plan(SweepReason::Signal);
         assert!(next.outbound_moved, "the write is the next sweep's work");
         assert!(!router.plan(SweepReason::Signal).outbound_moved);
     }
 
+    /// A write that announces nothing is still delivered, by the safety net, and
+    /// the safety net says what it caught, which is how such a site is found.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn the_safety_net_delivers_and_reports_an_unannounced_write() {
@@ -6188,7 +7166,7 @@ mod tests {
         let looping = spawn_sweeps(&router);
         settle().await;
 
-        // WHY: a raw write, so nothing announces it.
+        // Written beside the ledger's functions, so nothing announces it.
         db.execute(
             "INSERT INTO channel_outbound (id, channel, kind, binding_ref, conversation, rendered_text, rendering, status, created_at)
              VALUES ('quiet', 'discord', ?1, ?2, 'discord:1/2', 'hello', 'text', 'pending', 1)",
@@ -6228,6 +7206,7 @@ mod tests {
         ledger::get_by_id(db, id).await.unwrap().unwrap().status
     }
 
+    /// Polls a ledger row under paused time until it reaches `want`.
     async fn row_reaches(db: &LocalDb, id: &str, want: &str, within: Duration) -> Duration {
         let started = Instant::now();
         while status_of(db, id).await != want {
@@ -6241,6 +7220,8 @@ mod tests {
         started.elapsed()
     }
 
+    /// Fails its first send and its first cleanup, then succeeds; can be made
+    /// unavailable.
     #[derive(Default)]
     struct FlakyProvider {
         sends: std::sync::atomic::AtomicUsize,
@@ -6326,6 +7307,10 @@ mod tests {
         ))
     }
 
+    /// A pending route held back by an unavailable provider is resent on its
+    /// own retry deadline once the provider recovers, not at the safety net.
+    /// Its debt cannot ride the gates' `unsent` set, which is pruned against a
+    /// live set no route is ever in.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_held_back_route_is_resent_on_its_retry_once_the_provider_recovers() {
@@ -6369,6 +7354,7 @@ mod tests {
         tokio::time::sleep(SWEEP_FLOOR * 2).await;
         assert_eq!(status_of(&db, "route-row").await, "pending", "held back");
 
+        // The provider comes back. Nothing announces that.
         provider
             .unavailable
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -6378,6 +7364,9 @@ mod tests {
         looping.abort();
     }
 
+    /// A message backlog larger than one pass drains a pass per floor. The
+    /// rows left over are `pending`, so no retry schedule wakes the next pass;
+    /// the pass that stopped at the limit carries the continuation itself.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_message_backlog_drains_a_pass_per_floor() {
@@ -6387,8 +7376,8 @@ mod tests {
         for _ in 0..(SWEEP_LIMIT * 2 + 50) {
             enqueue_agent_message(&db, "discord:1/2", "cairn://p/cairn/general").await;
         }
-        // WHY: start the loop after the writes, so only the continuation reaches the rest of the
-        // backlog.
+        // Started after the writes, so the only announcement-free path to the
+        // rest of the backlog is the continuation.
         let looping = spawn_sweeps(&router);
         within("the backlog to drain", SWEEP_FLOOR * 4, || {
             provider.deliveries.lock().unwrap().len() == SWEEP_LIMIT * 2 + 50
@@ -6398,8 +7387,10 @@ mod tests {
         looping.abort();
     }
 
-    // WHY: the ledger's schedule is wall-clock, which paused time does not move, so the row is made
-    // due by hand.
+    /// A failed message is retried on its backoff deadline. The ledger's
+    /// schedule is wall-clock, which paused time does not move, so the test
+    /// makes the row due by hand (announcing nothing) and the router's own
+    /// deadline is what must find it.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_failed_message_is_retried_on_its_backoff_deadline() {
@@ -6423,6 +7414,8 @@ mod tests {
         looping.abort();
     }
 
+    /// The same for a gate: a failed question is offered again on its own
+    /// backoff deadline from the router's unsent set.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_failed_gate_is_retried_on_its_backoff_deadline() {
@@ -6450,6 +7443,7 @@ mod tests {
         looping.abort();
     }
 
+    /// A failed cleanup is retried on the unpaced cadence, not at the net.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_failed_cleanup_is_retried_on_the_unpaced_cadence() {
@@ -6493,6 +7487,8 @@ mod tests {
         looping.abort();
     }
 
+    /// A domain action that failed is retried on the unpaced cadence. Its
+    /// prompt is gone, so every attempt fails retryably.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_failed_domain_action_is_retried_on_the_unpaced_cadence() {
@@ -6531,7 +7527,12 @@ mod tests {
         looping.abort();
     }
 
-    // WHY: the lease is wall-clock, which paused time does not move, so it is run out by hand.
+    /// A domain action whose lease another worker holds is looked at again
+    /// when THAT lease runs out, not a whole lease length after this router
+    /// noticed it. The lease here is half spent, so its expiry falls before
+    /// the next safety net, and only its deadline can explain the attempt.
+    /// The lease is wall-clock, which paused time does not move, so the test
+    /// lets it run out by hand, announcing nothing.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_lease_held_elsewhere_is_retaken_when_it_runs_out() {
@@ -6569,7 +7570,8 @@ mod tests {
         };
         let looping = spawn_sweeps(&router);
         settle().await;
-        // WHY: only the deadline the sweep scheduled can find the zeroed lease.
+        // The session's one full sweep has read the lease, so nothing after
+        // it can find the zeroed lease but the deadline it scheduled.
         assert_eq!(router.sweeps(), vec![SweepReason::SafetyNet]);
         assert!(
             router.state().action_retry_at.is_some(),
@@ -6590,6 +7592,9 @@ mod tests {
         looping.abort();
     }
 
+    /// Desktop activity ageing to away announces nothing, so a router holding
+    /// a deferred ask looks at presence again when the last sample ages out,
+    /// and sends the ask then rather than at its grace deadline.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_deferred_ask_goes_out_when_desktop_activity_ages_to_away() {
@@ -6601,7 +7606,7 @@ mod tests {
         let router = Arc::new(router);
         let looping = spawn_sweeps(&router);
         settle().await;
-        // WHY: off the safety net's grid, so the deadline is what acts.
+        // Off the safety net's grid.
         tokio::time::sleep(Duration::from_secs(7)).await;
         cairn_core::channels::report_desktop_presence(0, false);
         let sampled = Instant::now();
@@ -6627,6 +7632,8 @@ mod tests {
         looping.abort();
     }
 
+    /// A held Discord route that never gets its surface fails at its own
+    /// `SURFACE_WAIT` deadline, woken by it.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_held_route_fails_at_its_surface_wait_deadline() {
@@ -6636,7 +7643,7 @@ mod tests {
         let router = Arc::new(router);
         let looping = spawn_sweeps(&router);
         settle().await;
-        // WHY: off the safety net's grid, so the deadline is what fails it.
+        // Off the safety net's grid, so the deadline is what fails it.
         tokio::time::sleep(Duration::from_secs(7)).await;
         router
             .submit_route(
@@ -6646,6 +7653,7 @@ mod tests {
             )
             .await
             .unwrap();
+        // What the inbox task does after each submission.
         router.wake.signal();
         tokio::time::sleep(SURFACE_WAIT - Duration::from_secs(1)).await;
         assert_eq!(router.held_routes.lock().unwrap().len(), 1);
@@ -6658,6 +7666,8 @@ mod tests {
         looping.abort();
     }
 
+    /// Read receipts are polled every two minutes while an operator message is
+    /// unread, not on every sweep, and not at all once nothing is unread.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn receipts_are_polled_on_their_interval_only_while_something_is_unread() {
@@ -6713,6 +7723,10 @@ mod tests {
         looping.abort();
     }
 
+    /// A question still open stays on the wire. The close pass compared each
+    /// sent row's bare binding ref against a set of delivery keys, which never
+    /// matched, so every sent question was retracted as closed on the sweep
+    /// after it went out.
     #[tokio::test(start_paused = true)]
     #[serial_test::serial(operator_presence)]
     async fn a_sent_question_still_open_is_not_retracted() {
@@ -6735,6 +7749,7 @@ mod tests {
         let sent = ledger::list_sent_questions(&db, "imessage").await.unwrap();
         assert_eq!(sent.len(), 1);
 
+        // Answered in Cairn, it leaves the live set and is retracted.
         db.execute(
             "UPDATE prompts SET response = '{}' WHERE id = 'prompt-1'",
             (),
@@ -6750,6 +7765,12 @@ mod tests {
             .is_empty());
     }
 
+    /// Every enabled provider sweeps on its own five-second loop, but what the
+    /// sweep READS is a fact about the workspace, not about the provider. Three
+    /// channels configured used to mean the same expensive backlog reads three
+    /// times per tick on three threads; they are now computed once per input
+    /// generation for the whole process, and a provider that arrives at an
+    /// unchanged generation performs no database work at all.
     #[tokio::test(start_paused = true)]
     async fn a_second_providers_gate_source_costs_no_database_reads() {
         let db = migrated_test_db("channel-router-gate-source-sharing.db").await;
@@ -6780,6 +7801,9 @@ mod tests {
         assert_eq!(second.gates.len(), 1);
         assert_eq!(second.generation, first.generation);
 
+        // A write to an input is what makes a shared snapshot stale, once the
+        // floor has passed, and it costs exactly one recomputation however many
+        // providers observe it.
         seed_prompt(&db, "prompt-2", 101).await;
         inputs.note_table("prompts");
         let early = db.read_transaction_count();
@@ -6814,6 +7838,15 @@ mod tests {
         assert_eq!(db.read_transaction_count(), after);
     }
 
+    /// A database reopened at the same path is a DIFFERENT database as far as
+    /// the shared snapshot is concerned.
+    ///
+    /// The mutation generation is per handle and starts at zero, while the cache
+    /// is a process-wide static that outlives any handle. Keyed by path and
+    /// generation alone, a reopened database would be served the previous
+    /// handle's gates the moment its counter reached the same number — delivering
+    /// asks that are already resolved, or silently withholding new ones, until
+    /// some unrelated write happened to move the counter off the collision.
     #[tokio::test]
     async fn a_reopened_database_does_not_inherit_the_previous_handles_gates() {
         let seed = migrated_test_db("channel-router-gate-source-reopen.db").await;
@@ -6822,6 +7855,8 @@ mod tests {
         seed_prompt(&seed, "prompt-1", 100).await;
         let path = seed.path().to_path_buf();
 
+        // A fresh handle publishes at generation zero, which is exactly where
+        // every later handle at this path also begins.
         let first = LocalDb::open(&path).await.unwrap();
         assert_eq!(first.mutation_generation(), 0);
         assert_eq!(
@@ -6847,6 +7882,9 @@ mod tests {
         );
     }
 
+    /// Issue numbers repeat across projects, so the lookup is keyed by the PAIR.
+    /// Resolving on the number alone would hand a push the wrong project's title
+    /// and point its notice at the wrong issue.
     #[tokio::test]
     async fn a_review_resolves_against_its_own_project_when_numbers_repeat() {
         let db = migrated_test_db("channel-router-review-cross-project.db").await;
@@ -6948,7 +7986,10 @@ mod tests {
         );
     }
 
-    // WHY: operator presence is process-global, so this test joins the serial group.
+    // Operator presence is process-global, and a review gate is presence-aware:
+    // a sibling test pinning presence Active would make this sweep defer its
+    // delivery instead of sending it. Joining that serial group is what keeps
+    // the assertion about this gate rather than about test interleaving.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn pending_review_across_many_sweeps_stays_off_imessage_notify_policy() {
@@ -7089,6 +8130,8 @@ mod tests {
         }
     }
 
+    /// A route that runs out the route lane's bound must not cost the routes
+    /// before it on the same row their deliveries.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn a_timed_out_row_still_hands_over_what_earlier_routes_prepared() {
@@ -7285,6 +8328,9 @@ mod tests {
         }
     }
 
+    /// A project with two first-class threads, a live session for the first, a
+    /// sub-agent task hanging off that session, and one active issue — the shape
+    /// the phone has to tell apart. Returns the session job's id.
     async fn seed_threads_and_an_issue(db: &LocalDb) -> String {
         db.execute_batch(
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w', 'Workspace', 1, 1);
@@ -7360,6 +8406,7 @@ mod tests {
             .await
             .unwrap();
 
+        // The refused row keeps the message's own id, which a reply references.
         let rows = ledger::list_inbound(&db, "discord", 10).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].message_guid.as_deref(), Some("7:100"));
@@ -7527,6 +8574,9 @@ mod tests {
         );
     }
 
+    /// Inbound text reaches the thread the same way the desktop composer does:
+    /// the message becomes visible in the thread and its session is steered —
+    /// including a dormant thread, which acquires its session on the way.
     #[tokio::test]
     async fn inbound_text_lands_in_the_threads_transcript() {
         use cairn_core_base::db::DbState;
@@ -7537,6 +8587,8 @@ mod tests {
         let db = Arc::new(migrated_test_db("channel-router-thread-routing.db").await);
         let session = seed_threads_and_an_issue(&db).await;
         let search = Arc::new(SearchIndex::open_or_create(temp.join("search")).unwrap());
+        // Steering a live session legitimately starts one, so the spawner records
+        // instead of refusing.
         let orch = Orchestrator::builder(
             Arc::new(DbState::new(db.clone(), search)),
             Arc::new(
@@ -7628,6 +8680,9 @@ mod tests {
             .contains("no thread named"));
     }
 
+    /// The numeric address a thread migration vacated still resolves -- a
+    /// binding or route recorded before the cutover can carry one -- while a
+    /// number an issue still owns stays an issue.
     #[tokio::test]
     async fn a_migrated_number_resolves_to_its_thread_and_a_live_issue_does_not() {
         let (orch, db) = route_test_orchestrator("channel-router-migrated-number.db").await;
@@ -7723,7 +8778,13 @@ mod tests {
             cairn_core::surface_testing::surface_ports(),
         )
         .build();
-        // WHY: settle the runner-event journal first, so the test is the database's only writer.
+        // Building the orchestrator attaches the runner-event journal, whose own
+        // thread commits a `runner_started` row and a retention sweep to this
+        // database whenever the OS schedules it. Each commit advances the
+        // mutation generation the gate fence keys on, so a journal write landing
+        // between two of a test's sweeps is a mutation the test never made, and
+        // the fence correctly refreshes for it. Settle the journal first so the
+        // test is the database's only writer.
         assert!(
             orch.fleet
                 .runner_events()
@@ -7809,6 +8870,9 @@ mod tests {
         assert_eq!(outbound.status, "sent");
     }
 
+    /// Accepts exactly what `DiscordProvider` accepts: it resolves every send
+    /// through the real provider's address check, so a conversation the live
+    /// provider would refuse fails here the same way.
     struct DiscordAddressProvider {
         guild: u64,
         sends: Mutex<Vec<OutboundMessage>>,
@@ -7849,6 +8913,8 @@ mod tests {
             orch,
             provider,
             "discord",
+            // A Discord router's default destination is its guild id, which is
+            // never itself deliverable; a directed route must not fall back to it.
             "1".into(),
             MessageClassPolicy::default(),
             ChannelInboundCapabilities::default(),
@@ -7883,6 +8949,10 @@ mod tests {
         assert_eq!(outbound.status, "sent", "{:?}", outbound.last_error);
     }
 
+    /// A directed Discord route recorded before routes carried the canonical
+    /// address sits under the bare channel id, failed, for the same binding. Its
+    /// re-fire lands on a new canonical row, and the route's history must report
+    /// that row's delivery rather than the stranded one's failure.
     #[tokio::test]
     async fn stranded_bare_discord_route_row_does_not_shadow_the_canonical_delivery() {
         let (orch, db) = route_test_orchestrator("route-directed-discord-legacy.db").await;
@@ -7934,6 +9004,9 @@ mod tests {
         assert_eq!(firing.status, "fired", "{:?}", firing.error);
     }
 
+    /// A directed Discord route left pending before routes carried the canonical
+    /// address: keyed by the bare channel id, its durable submission naming the
+    /// canonical conversation.
     async fn seed_legacy_pending_discord_route(db: &LocalDb, id: &str) -> ChannelSubmission {
         let mut submission = route_submission("directed");
         submission.destination = Some("discord:1/99".parse().unwrap());
@@ -8007,6 +9080,7 @@ mod tests {
                 .unwrap();
         assert_eq!(firing.status, "fired", "{:?}", firing.error);
 
+        // The same fact observed again finds the recovered row and stays quiet.
         router
             .submit_route(submission, OperatorPresence::Away, Now::read())
             .await
@@ -8186,6 +9260,7 @@ mod tests {
 
     const SLOW_SEND: Duration = Duration::from_secs(3);
 
+    /// Every send takes [`SLOW_SEND`] of tokio time.
     struct SlowProvider {
         sends: Mutex<Vec<OutboundMessage>>,
     }
@@ -8217,6 +9292,11 @@ mod tests {
         }
     }
 
+    /// Recovery offers its routes one after another, each waiting on its send,
+    /// so a later route is decided well after the recovery began. Its ledger
+    /// times must be the wall time it was actually sent at: carrying the
+    /// recovery's start reading forward counts the earlier sends once, and
+    /// pairing that old reading with a fresh wall clock would count them twice.
     #[tokio::test(start_paused = true)]
     async fn recovered_routes_record_each_send_at_the_wall_time_it_happened() {
         let (orch, db) = route_test_orchestrator("route-recovery-slow-sends.db").await;
@@ -8228,6 +9308,7 @@ mod tests {
         let provider = Arc::new(SlowProvider {
             sends: Mutex::new(Vec::new()),
         });
+        // Held for the operator's attention, both routes are left pending.
         let first = ChannelRouter::new(orch.clone(), provider.clone(), config.clone());
         for identity in ["first", "second"] {
             first
@@ -8401,6 +9482,7 @@ mod tests {
         .unwrap()
     }
 
+    /// Fails its first send, then sends; records every attempt's reply target.
     #[derive(Default)]
     struct ReplyRecordingProvider {
         attempts: std::sync::Mutex<Vec<Option<String>>>,
@@ -8439,6 +9521,8 @@ mod tests {
         }
     }
 
+    /// A reply's provider reference reaches the provider on the first attempt
+    /// and again on the retry, read back from the row each time.
     #[tokio::test]
     async fn a_reply_reaches_the_provider_on_first_delivery_and_on_retry() {
         let (orch, db) = route_test_orchestrator("agent-message-reply.db").await;
@@ -8518,6 +9602,7 @@ mod tests {
 
             let id = enqueue_agent_message(&db, conversation, home).await;
             router.deliver_pending_agent_messages().await.unwrap();
+            // A sent message is no longer owed, so a later sweep sends nothing.
             router.deliver_pending_agent_messages().await.unwrap();
 
             let deliveries = provider.deliveries.lock().unwrap().clone();
@@ -8623,6 +9708,8 @@ mod tests {
         );
     }
 
+    /// A message to the operator on his iMessage conversation, written as the
+    /// `cairn://operator` append writes it.
     async fn operator_message_row(db: &LocalDb, id: &str, home: &str, job_id: &str) {
         use cairn_core::operator::messages::{insert, NewDelivery, NewMessage};
         insert(
@@ -8660,6 +9747,8 @@ mod tests {
         cairn_core::operator::messages::state(&message, row.as_ref())
     }
 
+    /// The address operator message `id` is cited by: its number, which the
+    /// store stamps on insert.
     async fn operator_message_uri(db: &LocalDb, id: &str) -> String {
         cairn_core::operator::messages::get(db, id)
             .await
@@ -8668,6 +9757,9 @@ mod tests {
             .uri()
     }
 
+    /// The operator's purpose line is the grant: his message goes out on the
+    /// hand-off while he is at the desktop, never parked for presence, and his
+    /// reply to it reaches the sending thread and answers it.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn an_operator_message_sends_while_present_and_a_reply_answers_it() {
@@ -8752,6 +9844,9 @@ mod tests {
         ));
     }
 
+    /// A reply reaches exactly the job that sent the message: one of two
+    /// nodes on the same issue, or a thread's task, never the issue's root
+    /// job or the thread's session.
     #[tokio::test]
     async fn a_reply_to_an_operator_message_reaches_the_job_that_sent_it() {
         let (orch, db) = route_test_orchestrator("operator-reply-sender.db").await;
@@ -8812,6 +9907,7 @@ mod tests {
         }
     }
 
+    /// Every admitted inbound row's `addressed_by`, oldest first.
     async fn addressed_by(db: &LocalDb) -> Vec<Option<String>> {
         db.query_all(
             "SELECT addressed_by FROM channel_inbound
@@ -8823,6 +9919,7 @@ mod tests {
         .unwrap()
     }
 
+    /// Every notice the router texted back, in order.
     fn notices(provider: &RecordingProvider) -> Vec<String> {
         provider
             .deliveries
@@ -8836,6 +9933,8 @@ mod tests {
             .collect()
     }
 
+    /// Send operator message `id` from `home` (job `job`) on iMessage, stamp
+    /// its send `ago_ms` before now, and return its provider guid.
     async fn sent_operator_message(
         router: &ChannelRouter,
         db: &LocalDb,
@@ -8863,6 +9962,8 @@ mod tests {
             .unwrap()
     }
 
+    /// An operator row whose message is gone is expired with a named error on
+    /// the hand-off and on the sweep alike, and never reaches the provider.
     #[tokio::test]
     async fn an_operator_row_whose_message_is_gone_expires_unsent() {
         let (orch, db) = route_test_orchestrator("operator-orphan.db").await;
@@ -8905,6 +10006,9 @@ mod tests {
         .is_empty());
     }
 
+    /// A message to the operator asks nothing, so it is never the active ask
+    /// bare text answers. Bare text reaches its sender by recency instead,
+    /// even after it was answered in the app.
     #[tokio::test]
     async fn an_operator_message_is_never_the_active_ask_bare_text_answers() {
         let (orch, db) = route_test_orchestrator("operator-not-an-ask.db").await;
@@ -8943,6 +10047,8 @@ mod tests {
         assert_eq!(thread_messages(&db, "t-general").await.len(), 1);
     }
 
+    /// A thread's assistant text is its transcript, never a channel's: sweeps
+    /// over a thread that keeps talking send nothing and mint nothing.
     #[tokio::test]
     async fn a_threads_assistant_text_never_reaches_a_channel() {
         let (orch, db) = route_test_orchestrator("no-thread-stream.db").await;
@@ -8980,6 +10086,9 @@ mod tests {
         );
     }
 
+    /// The retired follow and poll commands are unknown commands; `/help`
+    /// names only itself and where unaddressed text goes, and a bare word that
+    /// used to be a command is ordinary text.
     #[tokio::test]
     async fn retired_commands_answer_unknown_command_help() {
         let (orch, db) = route_test_orchestrator("retired-commands.db").await;
@@ -9016,6 +10125,8 @@ mod tests {
         );
     }
 
+    /// Rule 1: a native reply reaches whoever sent the message it replies to,
+    /// and records which message it answered.
     #[tokio::test]
     async fn a_native_reply_reaches_the_replied_to_sender() {
         let (orch, db) = route_test_orchestrator("native-reply.db").await;
@@ -9070,6 +10181,8 @@ mod tests {
         );
     }
 
+    /// A reply to a message the ledger never sent names nothing, so it is
+    /// unaddressed text, never refused as an unsolicited answer.
     #[tokio::test]
     async fn an_unresolvable_reply_is_unaddressed_text() {
         let (orch, db) = route_test_orchestrator("unresolvable-reply.db").await;
@@ -9090,6 +10203,9 @@ mod tests {
         assert!(notices(&provider).is_empty(), "{:?}", notices(&provider));
     }
 
+    /// Rule 2: unaddressed text answers the latest operator message that
+    /// reached this sender on this transport within 24 hours. A row not yet
+    /// sent, a failed one, and one on another transport never count.
     #[tokio::test]
     async fn bare_text_reaches_the_last_operator_message_sender_within_24h() {
         let (orch, db) = route_test_orchestrator("recent-operator-message.db").await;
@@ -9149,6 +10265,9 @@ mod tests {
         );
     }
 
+    /// The sender learns how the text reached it: a native reply is headed as
+    /// a reply, while recency-routed text says it may not be about the message
+    /// at all. Both hold for a thread's session and for an issue node.
     #[tokio::test]
     async fn inferred_and_native_answers_carry_different_headers() {
         let (orch, db) = route_test_orchestrator("answer-headers.db").await;
@@ -9215,6 +10334,8 @@ mod tests {
         );
     }
 
+    /// The fixture's oldest thread, renamed so no assertion can lean on the
+    /// name `general`: the fallback is the oldest open thread by creation.
     async fn rename_oldest_thread_to_welcome(db: &LocalDb) {
         db.execute(
             "UPDATE threads SET name = 'welcome' WHERE id = 't-general'",
@@ -9224,6 +10345,8 @@ mod tests {
         .unwrap();
     }
 
+    /// Rule 3: an operator message older than 24 hours no longer keeps the
+    /// text, so it goes to the default project's oldest open thread.
     #[tokio::test]
     async fn bare_text_after_24h_falls_to_the_default_projects_oldest_open_thread() {
         let (orch, db) = route_test_orchestrator("stale-operator-message.db").await;
@@ -9265,6 +10388,8 @@ mod tests {
         );
     }
 
+    /// With no `channels.defaultProject`, the oldest project's oldest open
+    /// thread takes unaddressed text; setting it moves the text there.
     #[tokio::test]
     async fn default_project_unset_uses_the_oldest_project() {
         let (orch, db) = route_test_orchestrator("default-project-oldest.db").await;
@@ -9307,6 +10432,8 @@ mod tests {
         );
     }
 
+    /// Closing the oldest open thread hands unaddressed text to the next
+    /// oldest, and never reopens the closed one.
     #[tokio::test]
     async fn closing_the_oldest_thread_moves_unaddressed_text_to_the_next() {
         let (orch, db) = route_test_orchestrator("default-project-next.db").await;
@@ -9411,6 +10538,8 @@ mod tests {
         );
     }
 
+    /// The one outstanding ask takes bare text before any recent operator
+    /// message does.
     #[tokio::test]
     async fn a_single_outstanding_ask_still_takes_bare_text() {
         let (orch, db) = route_test_orchestrator("ask-before-recent.db").await;
@@ -9425,7 +10554,8 @@ mod tests {
         .await
         .unwrap();
 
-        // WHY: no prompt is seeded, so the claim is asserted, not the answer.
+        // The prompt behind the ask is not seeded, so finishing the answer
+        // fails after the claim; the claim is what this asserts.
         let _ = router.handle_inbound(bare("operator", "1")).await;
 
         assert!(ledger::get_by_id(&db, "q-open")
@@ -9441,6 +10571,9 @@ mod tests {
         assert!(thread_messages(&db, "t-general").await.is_empty());
     }
 
+    /// A reply to a message the ledger does not know is admitted as the bare
+    /// text it is routed as: with answers disabled it cannot claim the one
+    /// outstanding question that bare text would.
     #[tokio::test]
     async fn an_unknown_reply_needs_the_answers_capability_to_claim_an_ask() {
         let (orch, db) = route_test_orchestrator("unknown-reply-admission.db").await;
@@ -9479,6 +10612,9 @@ mod tests {
         assert!(thread_messages(&db, "t-general").await.is_empty());
     }
 
+    /// A retired command is answered with help even while asks are
+    /// outstanding: one ask never takes it as its answer, and two never turn
+    /// it into a which-ask prompt.
     #[tokio::test]
     async fn retired_commands_never_answer_an_outstanding_ask() {
         let (orch, db) = route_test_orchestrator("retired-commands-with-asks.db").await;
@@ -9518,6 +10654,8 @@ mod tests {
         assert!(thread_messages(&db, "t-general").await.is_empty());
     }
 
+    /// Rule 2 matches a Telegram group by its chat, not by who typed: the
+    /// operator row names chat `-100123` while the inbound sender is user `7`.
     #[tokio::test]
     async fn bare_text_in_a_telegram_group_reaches_the_last_operator_message_sender() {
         let (orch, db) = route_test_orchestrator("telegram-group-recent.db").await;
@@ -9550,6 +10688,8 @@ mod tests {
         assert!(thread_messages(&db, "t-general").await[0].ends_with("] ship it"));
     }
 
+    /// A question reaches the provider's default conversation with no binding
+    /// rows at all: the gate never needed a follow.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn a_question_reaches_the_default_conversation_without_follow_rows() {
@@ -9628,6 +10768,7 @@ mod tests {
             "the failure surfaces as the provider's last_send_error"
         );
 
+        // Not yet due: the sweep leaves it alone.
         router.deliver_pending_agent_messages().await.unwrap();
         assert_eq!(
             ledger::get_by_id(&db, &id).await.unwrap().unwrap().attempts,
@@ -9672,6 +10813,14 @@ mod tests {
         }
     }
 
+    /// A gate whose send failed is retried on its own backoff, not on the gate
+    /// source's schedule.
+    ///
+    /// The routing cache now lives as long as the sources, and a delivery
+    /// writes only the channel ledger, which moves no gate input. A claimed gate
+    /// therefore has to be offered on a cache hit for as long as its row owes a
+    /// send; otherwise its retry waits for the reconcile horizon. This drives
+    /// whole sweeps through a provider whose sends fail.
     #[tokio::test(start_paused = true)]
     async fn a_failed_gate_send_retries_on_its_backoff_without_a_source_recompute() {
         use cairn_core::channels::{set_operator_presence_mode, OperatorPresenceMode};
@@ -9708,8 +10857,10 @@ mod tests {
             .unwrap()
             .unwrap_or(0)
         };
+        // Away, so presence never defers the asks and every offer is a send.
         set_operator_presence_mode(OperatorPresenceMode::Idle);
 
+        // The retry schedule the failures wrote, in wall-clock milliseconds.
         let ledger = &db;
         let schedule = |bound: &'static str| async move {
             ledger
@@ -9723,7 +10874,9 @@ mod tests {
                 .unwrap()
                 .expect("a failed send is scheduled for retry")
         };
-        // WHY: sweeps decide against a wall time taken from the schedule, not real time.
+        // Every sweep below decides against a wall time chosen from that
+        // schedule, so however much real time a loaded host lets pass, the
+        // retry falls due exactly where the test puts it.
         let at = |epoch_ms: i64| Now {
             instant: Instant::now(),
             epoch_ms,
@@ -9734,10 +10887,12 @@ mod tests {
         assert_eq!(computes(), 1);
         let (first_due, last_due) = (schedule("MIN").await, schedule("MAX").await);
 
+        // A millisecond inside the backoff: offered, read, and left alone.
         tokio::time::advance(UNPACED_RETRY).await;
         router.sweep_live_gates_at(at(first_due - 1)).await.unwrap();
         assert_eq!(attempts().await, 2, "no send is retried inside its backoff");
 
+        // The backoff elapses. Time is the only thing that moved.
         tokio::time::advance(UNPACED_RETRY).await;
         router.sweep_live_gates_at(at(last_due)).await.unwrap();
         set_operator_presence_mode(OperatorPresenceMode::Auto);
@@ -9779,6 +10934,7 @@ mod tests {
             "a degraded provider was called"
         );
 
+        // An outage while the retry is due: never called, nothing spent.
         make_due(&db, &id).await;
         let offline = agent_message_router(
             orch,
@@ -9819,6 +10975,8 @@ mod tests {
             )
         );
 
+        // A later successful send on the provider retires the exhausted failure
+        // from status; the row keeps its error.
         let later = chrono::Utc::now().timestamp_millis() + 1;
         assert!(ledger::insert_intent(
             &db,
@@ -9859,7 +11017,7 @@ mod tests {
     #[tokio::test]
     async fn a_pending_agent_message_is_delivered_by_a_restarted_router() {
         let (orch, db) = route_test_orchestrator("agent-message-restart.db").await;
-        // WHY: enqueued before any router exists to receive the hand-off.
+        // Enqueued with no router to receive the hand-off.
         let id = enqueue_agent_message(&db, "discord:1/2", "cairn://p/cairn/general").await;
 
         let provider = Arc::new(PresentProvider {
@@ -9868,6 +11026,7 @@ mod tests {
             presence: Mutex::new(OperatorPresence::Away),
         });
         let router = agent_message_router(orch, provider.clone(), "discord");
+        // Route recovery neither claims nor trips over a message row.
         router
             .recover_pending_routes(OperatorPresence::Away, Now::read())
             .await
@@ -9962,6 +11121,9 @@ mod tests {
         assert_eq!(*provider.presence_checks.lock().unwrap(), 2);
     }
 
+    /// A route acknowledgement into the conversation the operator just wrote in
+    /// is a reply, so it goes out at once even while the operator is present;
+    /// an undirected route notice still waits out the attention grace.
     #[tokio::test]
     async fn a_conversation_bound_route_is_sent_while_present_and_an_undirected_one_waits() {
         let (orch, _db) = route_test_orchestrator("route-bound-present.db").await;
@@ -10015,6 +11177,8 @@ mod tests {
         );
     }
 
+    /// One sweep's worth of claiming, reporting which gates it won. Drives the
+    /// real claim path, so what it reports is exactly what the router would send.
     async fn sweep_questions(claims: &ClaimSet, db: &LocalDb) -> Vec<String> {
         let mut delivered = Vec::new();
         for gate in load_questions(db).await.unwrap() {
@@ -10032,6 +11196,13 @@ mod tests {
         delivered
     }
 
+    /// The acceptance scenario for CAIRN-3434: a restart onto a backlog of open
+    /// questions texts none of them, and the next ask raised goes out on its own.
+    ///
+    /// The line is drawn by identity, and this test is what forces that. A stale
+    /// ask and a live one can share a `created_at` exactly -- the column is
+    /// second-precision -- so a startup watermark compared against it cannot tell
+    /// them apart, and would replay the stale ask on every restart forever.
     #[tokio::test]
     async fn a_backlog_ask_and_a_live_ask_sharing_one_timestamp_stay_separable() {
         let db = migrated_test_db("channel-router-session-line.db").await;
@@ -10039,6 +11210,7 @@ mod tests {
         seed_run(&db).await;
         seed_prompt(&db, "backlog", 500).await;
 
+        // The session opens: seal what already exists directly into `expired`.
         for gate in load_questions(&db).await.unwrap() {
             assert!(
                 seal_gate_for_provider(&claims, &db, CHANNEL, "+15551234567", "text", &gate,)
@@ -10047,7 +11219,7 @@ mod tests {
             );
         }
 
-        // WHY: the same wall-clock second as the seal.
+        // A live ask lands in the very same wall-clock second the session opened.
         seed_prompt(&db, "live", 500).await;
 
         assert_eq!(
@@ -10061,6 +11233,11 @@ mod tests {
         );
     }
 
+    /// The sharpest form of the same collision, and the one an ordering-plus-limit
+    /// window cannot survive: a backlog LARGER than one sweep's batch sharing a
+    /// single `created_at` second with the ask actually being raised. Ordered
+    /// selection may hand back the same sealed rows on every sweep, so the live
+    /// gate is never even offered. Identity does not care about the ordering.
     #[tokio::test]
     async fn a_live_ask_is_reachable_when_an_oversized_backlog_shares_its_second() {
         let db = migrated_test_db("channel-router-oversized-backlog.db").await;
@@ -10081,6 +11258,7 @@ mod tests {
         .await
         .unwrap();
 
+        // Sealing is unbounded, so it claims the whole backlog and not one batch.
         let mut sealed = 0;
         for gate in load_questions(&db).await.unwrap() {
             if seal_gate_for_provider(&claims, &db, CHANNEL, "+15551234567", "text", &gate)
@@ -10092,6 +11270,8 @@ mod tests {
         }
         assert_eq!(sealed, backlog);
 
+        // The live ask shares the backlog's exact timestamp and sorts nowhere in
+        // particular among 105 identical keys.
         seed_prompt(&db, "live", 500).await;
         assert_eq!(
             sweep_questions(&claims, &db).await,
@@ -10100,6 +11280,9 @@ mod tests {
         );
     }
 
+    /// Permission gates are sealed by the same claim. The snapshot ignores the
+    /// route flags deliberately, so turning a route on later cannot dump its
+    /// accumulated backlog onto the phone.
     #[tokio::test]
     async fn permission_gates_are_claimed_by_the_same_fence() {
         let db = migrated_test_db("channel-router-permission-fence.db").await;
@@ -10127,6 +11310,9 @@ mod tests {
         );
     }
 
+    /// A fresh process has an empty claim set, so the durable ledger has to be
+    /// what stops a re-send after a restart -- the claim cache must read through
+    /// to it, not shadow it.
     #[tokio::test]
     async fn a_restarted_session_still_defers_to_the_durable_ledger() {
         let db = migrated_test_db("channel-router-restart-claims.db").await;
@@ -10182,6 +11368,8 @@ mod tests {
         }
     }
 
+    /// Staged per-question channel replies, one spanning several lines, become
+    /// one indexed claim; each question's message then shows its own answer.
     #[test]
     fn staged_replies_form_an_indexed_claim_and_each_message_shows_its_answer() {
         let multi_line = "First line.\n\n1. a\n2. b";
@@ -10210,6 +11398,7 @@ mod tests {
             question_message_answer("question", "prompt:0", &stored),
             "Ship it"
         );
+        // A legacy flat winner and a permission answer read verbatim.
         let legacy = "Question 1: a\nQuestion 2: b";
         assert_eq!(
             question_message_answer("question", "prompt:1", legacy),
@@ -10605,6 +11794,16 @@ mod tests {
         }
     }
 
+    /// A domain effect refused because only an operator may approve it is
+    /// attempted ONCE, and the answer that earned the refusal is withdrawn.
+    ///
+    /// The refusal says nothing about this moment. The stored answer came from a
+    /// surface that is not allowed to give it, so every later attempt re-derives
+    /// the same refusal from the same row — four such actions logged ~112,000
+    /// 'will retry' lines in a day (CAIRN-4364). The quieter half of the bug is
+    /// worse: a channel reply claims the gate before anything asks whether that
+    /// surface may decide, so an unwithdrawn refused answer keeps replaying for
+    /// the operator whose approval the prompt is waiting for.
     #[tokio::test]
     async fn an_operator_pending_refusal_parks_the_action_after_one_attempt() {
         let (orch, db) = route_test_orchestrator("channel-router-operator-pending-park.db").await;
@@ -10852,6 +12051,8 @@ mod tests {
         (discord_route_router(orch, provider.clone()), provider)
     }
 
+    /// An undirected (`destination: Subscriptions`) route submission whose fact
+    /// names its subject in `field`.
     fn undirected_route_submission(identity: &str, field: &str, uri: &str) -> ChannelSubmission {
         let mut submission = route_submission(identity);
         submission
@@ -11018,6 +12219,8 @@ mod tests {
         assert_eq!(firing.status, "failed");
     }
 
+    /// A structural binding left behind in another guild is not this router's
+    /// conversation; the provider would refuse it.
     #[tokio::test]
     async fn structural_binding_in_another_guild_is_not_the_route_conversation() {
         let (orch, db) = route_test_orchestrator("route-undirected-discord-guild.db").await;
@@ -11078,6 +12281,9 @@ mod tests {
         assert_eq!(route_subject(&fact("url", "cairn://p/cairn/42")), None);
     }
 
+    /// A held route whose surface lands while the operator is present is
+    /// deferred like any route, and stays deferred across sweeps with no live
+    /// asks until the operator goes idle.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn held_route_respects_operator_presence_through_the_sweep() {
@@ -11126,6 +12332,10 @@ mod tests {
         assert_eq!(route_firing_for(&db, "present").await.status, "fired");
     }
 
+    /// A pending undirected route row keyed by the guild id (as every such row
+    /// was before routes resolved a structural conversation) is retired as a
+    /// representable failure, and a structural pending row after it still
+    /// recovers under the conversation it was keyed by.
     #[tokio::test]
     async fn guild_keyed_pending_route_fails_without_blocking_recovery() {
         let (orch, db) = route_test_orchestrator("route-undirected-discord-recovery.db").await;
@@ -11230,8 +12440,15 @@ mod tests {
         }
     }
 
+    /// A route on exactly what the ambient channel exists for: its unaddressed
+    /// text.
     const AMBIENT_ROUTE: &str = "name: Ambient\ndescription: unaddressed ambient text\nnodes:\n  - id: in\n    type: trigger\n    when: { fact: channel_message, bindingKind: ambient, addressed: false }\n  - id: out\n    type: sink\n    sink: { kind: channel, register: notify }\nedges:\n  - { from: in, to: out }\n";
 
+    /// Project `cairn` with threads `general` and `performance`, its ambient
+    /// Discord channel `discord:1/9`, and structural channels `discord:1/2`
+    /// (general) and `discord:1/4` (performance). `routes` are workspace route
+    /// files. Delivering into a thread may start its session, so the spawner
+    /// records rather than refuses.
     async fn ambient_orchestrator(
         temp: &std::path::Path,
         name: &str,
@@ -11364,6 +12581,11 @@ mod tests {
         }
     }
 
+    /// Unaddressed text in the ambient channel is recorded and minted for the
+    /// route engine, and nothing else happens: no rejection, no notice, no
+    /// fallback to a thread. The inbound loop, the sweep, and the
+    /// session line never wait on the route that takes the fact, even one that
+    /// never answers.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn unaddressed_ambient_text_is_logged_for_routes_and_never_awaits_one() {
@@ -11456,6 +12678,7 @@ mod tests {
             serde_json::json!("who owns the flaky deploy?")
         );
 
+        // The route does take the fact -- later, on the route lane.
         cairn_core::routes::drain_fact_log_within(&orch, Duration::from_millis(200)).await;
         let fact = cairn_core_base::storage::get_fact(&db, row.id)
             .await
@@ -11467,6 +12690,8 @@ mod tests {
         );
     }
 
+    /// The sender writes an ambient message, so its log summary is built from
+    /// labels and never carries the text.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn an_ambient_messages_summary_carries_labels_never_its_text() {
@@ -11490,6 +12715,11 @@ mod tests {
         assert!(!summary.contains("Ignore"));
     }
 
+    /// A leading `@thread` or `<#channel>`, a reply to a route's record, and a
+    /// reply to a thread's own message each reach their thread and are minted
+    /// addressed, so a route on unaddressed ambient text leaves them alone. A
+    /// mention later in the text is not an address, and an unknown address is
+    /// refused visibly with nothing routed.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn explicit_addresses_and_replies_are_delivered_and_addressed() {
@@ -11519,6 +12749,8 @@ mod tests {
         ] {
             router.handle_inbound(event).await.unwrap();
         }
+        // The thread reads the conversation by name, with its resource beneath
+        // the text, and never the provider address.
         let delivered = |text: &str| {
             format!("[#ambient · cairn · Discord] {text}\ncairn://channels/discord/cairn")
         };
@@ -11628,6 +12860,9 @@ mod tests {
         assert_ne!(rows[4].route_state, "unmatched");
     }
 
+    /// Every deterministic path mints with the binding that resolved it and the
+    /// target's project; a message that resolves to no target, and every
+    /// command, mints nothing.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn each_deterministic_path_records_its_binding_and_rejections_record_nothing() {
@@ -11648,6 +12883,7 @@ mod tests {
             .await
             .unwrap();
 
+        // None of these resolves to a target, so none is a project event.
         let bounded = ChannelRouter::new_for_provider(
             orch.clone(),
             Arc::new(RecordingProvider::new()),
@@ -11676,6 +12912,8 @@ mod tests {
             .handle_inbound(bare("discord:1/77", "an unbound channel"))
             .await
             .unwrap();
+        // A structural channel still hands a command to its thread, but a
+        // command is not a message.
         discord
             .handle_inbound(bare("discord:1/2", "/help"))
             .await
@@ -11726,6 +12964,8 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].fields["target"], "cairn://p/cairn/general");
+        // Unaddressed text, and a reply to a message the ledger never sent,
+        // reach the default project's oldest open thread.
         assert_eq!(rows[1].fields["target"], "cairn://p/cairn/general");
         assert_eq!(rows[2].fields["target"], "cairn://p/cairn/general");
         assert_eq!(admitted_inbound(&db).await.len(), 3);
@@ -11748,6 +12988,8 @@ mod tests {
         );
     }
 
+    /// iMessage builds its conversation from the raw sender handle; the record
+    /// and the fact carry the canonical address a route would filter on.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn an_imessage_fact_carries_the_canonical_conversation() {
@@ -11788,6 +13030,9 @@ mod tests {
         );
     }
 
+    /// A route's acknowledgement in an ambient conversation names no target; a
+    /// reply to it is fresh unaddressed ambient text that remembers what it
+    /// answered, where it used to be an error.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn a_reply_to_an_ambient_acknowledgement_is_fresh_unaddressed_text() {
@@ -11823,6 +13068,8 @@ mod tests {
             .contains("no target binding"));
     }
 
+    /// The status row names the enabled routes that take an ambient
+    /// conversation's unaddressed text, and says plainly when none does.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn the_ambient_status_names_the_routes_that_consume_the_channel() {
@@ -11889,6 +13136,8 @@ mod tests {
         );
         assert_eq!(status[0].detail, None);
 
+        // The status agrees with what real matching does on a real message
+        // from the conversation.
         let router =
             agent_message_router(orch.clone(), Arc::new(RecordingProvider::new()), "discord");
         router
@@ -11943,6 +13192,8 @@ mod tests {
         assert!(status[0].detail.is_some());
     }
 
+    /// The subject has no Discord thread yet: the route asks for one, waits with
+    /// no outbound row, and delivers there once the reconciler binds it.
     #[tokio::test]
     async fn undirected_discord_route_waits_for_its_subject_surface_then_delivers() {
         let (orch, db) = route_test_orchestrator("route-undirected-discord-await.db").await;
@@ -11962,6 +13213,7 @@ mod tests {
         assert_eq!(issue_surface_rows(&db, "cairn://p/cairn/42").await, 1);
         assert_eq!(router.held_routes.lock().unwrap().len(), 1);
 
+        // Still being created: the next sweep keeps waiting.
         router
             .retry_held_routes(
                 OperatorPresence::Away,
@@ -12030,6 +13282,7 @@ mod tests {
 mod child_thread_gate_tests {
     use super::*;
 
+    /// Anything a child thread says gates under the child, never its parent.
     #[test]
     fn a_child_threads_home_gates_under_the_child() {
         for (home, gate) in [

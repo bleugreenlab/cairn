@@ -1096,31 +1096,6 @@ fn a_settled_batch_shows_its_last_progress_and_none_without_a_report() {
     assert!(item_progress("no-writer-request", Some(&row_with(None, 1)), false, 0).is_empty());
 }
 
-#[test]
-fn a_metered_item_shows_its_latest_values_and_never_its_series() {
-    let row = row_with(
-        Some(
-            serde_json::json!([{
-                "item": 0, "live": true, "receivedAtMs": 9_990_000,
-                "snapshot": {"phase": "train", "metrics": {"loss": 0.37561, "ex_s": 5.2},
-                             "writtenAtUnixMs": 5_000, "sampledAtUnixMs": 7_000},
-                "series": {"originUnixMs": 0, "seq": 2, "stride": 1, "t": [0, 5],
-                           "n": [null, null], "y": {"loss": [0.9, 0.37561]}}
-            }])
-            .to_string(),
-        ),
-        1,
-    );
-    let facts = item_progress("no-writer-request", Some(&row), false, 10_000_000);
-    let line = progress_line(&facts[0], true);
-    assert_eq!(
-        line,
-        "- Progress: train · ex_s 5.2 · loss 0.3756, written 12s ago"
-    );
-    let fact = serde_json::to_value(&facts[0]).unwrap();
-    assert!(!fact.to_string().contains("series"), "{fact}");
-}
-
 #[cfg(test)]
 #[tokio::test]
 async fn a_settled_batch_page_carries_its_stored_last_progress() {

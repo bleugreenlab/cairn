@@ -1,5 +1,13 @@
-// WHY: the parser lives in storage, not runs, so the storage search index reads events without an
-// upward edge into the runs module.
+//! Canonical `events`-table column projection and its `Row -> Event` parser.
+//!
+//! Single source of truth for the event-column contract: every
+//! `SELECT ... FROM events` that maps to an [`Event`] builds its column list from
+//! [`EVENT_COLUMNS`] and reads each row with [`event_from_row`], so an
+//! events-column change cannot silently drift across duplicate copies. Both live
+//! in `storage` — the parser produces a `models::Event` from a `Row` with no DB
+//! access — so the read path (including the storage search index) can reach them
+//! without an upward edge into the runs module. `runs::queries` re-exports them for its
+//! own SQL and for the rest of the crate.
 
 use turso::Row;
 
@@ -11,14 +19,17 @@ pub const EVENT_COLUMNS: &str = "id, run_id, session_id, sequence, timestamp, ev
     output_tokens, turn_id, thinking_tokens, storage_mode, content_commit, content_render_sha,
     data_blob, codec, content_change_id, cost_usd";
 
-// WHY: keep in lockstep with EVENT_COLUMNS: this is the index of any column a caller appends after
-// the projection, so a column added there without bumping this reads the wrong index.
+/// Number of columns `EVENT_COLUMNS` projects, and therefore the zero-based
+/// index of any extra column appended after it (e.g. `SELECT {EVENT_COLUMNS},
+/// rowid` puts `rowid` here). Keep in lockstep with `EVENT_COLUMNS`: adding a
+/// column there without bumping this read a trailing column at the wrong index.
 pub const EVENT_COLUMN_COUNT: usize = 22;
 
 pub fn event_from_row(row: &Row) -> DbResult<Event> {
     event_from_row_at(row, 0)
 }
 
+/// Decode the canonical event projection following a caller's metadata prefix.
 pub fn event_from_row_at(row: &Row, offset: usize) -> DbResult<Event> {
     Ok(Event {
         id: row.text(offset)?,
@@ -47,14 +58,45 @@ pub fn event_from_row_at(row: &Row, offset: usize) -> DbResult<Event> {
     })
 }
 
-// WHY: Turso substitutes idx_events_home_prose only while a query's WHERE text implies the index
-// predicate, so every reader repeats this text verbatim; prose_shape_matches_its_index pins the two
-// spellings together. The CASE cannot become an AND chain: Turso's AND does not short-circuit, so
-// json_type would meet an unparseable body, and on the index's write path that refuses the insert.
+/// The shape of an event whose stored body is prose: the predicate of the
+/// partial index `idx_events_home_prose` (migration `0225_home_prose_index`),
+/// written against an `e` alias.
+///
+/// Turso substitutes a partial index only while the query's WHERE terms imply
+/// the index's, so every query that walks the index repeats this text verbatim.
+/// A rewording on either side keeps every result correct while silently
+/// dropping the query back to opening and parsing each row's JSON only to
+/// discover the row was never a candidate. `prose_shape_matches_its_index`
+/// holds the two spellings together. Project Home's transcript and the catch-up
+/// attention line both read through it.
+///
+/// An archived (`zstd`) row qualifies on its envelope alone, because its prose
+/// lives in a compressed blob SQL cannot open. Readers decompress through
+/// [`super::reconstruct_events`] and drop the empties afterwards, so the
+/// predicate is generous rather than wrong.
+///
+/// The `CASE` is load-bearing and cannot be flattened into an `AND` chain.
+/// Turso's JSON functions raise `malformed JSON` instead of returning NULL, and
+/// its `AND` evaluates both sides rather than short-circuiting, so a guard
+/// written as `json_valid(data) AND json_type(data, ...)` still reaches
+/// `json_type` with the body that cannot be parsed. `CASE` is the one form that
+/// does short-circuit. Because an index predicate runs on the WRITE path, the
+/// difference is not a failed read but an event the database refuses to store.
 pub const PROSE_SHAPE: &str = "((CASE WHEN json_valid(e.data) AND (e.storage_mode IS NULL OR e.storage_mode='full') THEN json_type(e.data,'$.content')='text' AND trim(json_extract(e.data,'$.content'))<>'' ELSE 0 END) OR (e.storage_mode='zstd' AND e.data_blob IS NOT NULL AND e.codec IS NOT NULL))";
 
+/// The model Claude's CLI names on a message it wrote itself (an API error,
+/// an interrupted turn) rather than one a model produced.
 const SYNTHETIC_MODEL: &str = "<synthetic>";
 
+/// The model the provider says served an event, read from the event's full
+/// JSON body: the value the transcript seam stores in `events.reported_model`,
+/// and what a session's context meter names when its job selected no model.
+///
+/// Providers report it in different places (Claude's assistant message and
+/// init, an OpenAI-compatible response, a Codex turn), so each known spot is
+/// tried in order. Claude's `<synthetic>` names no model and is skipped.
+/// An archived event's `data` is only an envelope; read it through
+/// [`super::reconstruct_events`] first.
 pub fn reported_model(data: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(data).ok()?;
     [
@@ -91,6 +133,13 @@ mod tests {
         assert_eq!(reported_model("not json"), None);
     }
 
+    /// The index predicate and the query predicate are one fact spelled twice.
+    ///
+    /// Turso substitutes a partial index only while the query's WHERE terms
+    /// imply the index's, and it reports nothing when they stop matching: every
+    /// reader keeps returning exactly the same rows, having gone back to
+    /// reading the whole corpus to produce them. Nothing but this equality
+    /// catches a reworded predicate on either side.
     #[test]
     fn prose_shape_matches_its_index() {
         let migration = include_str!("../../../../../turso_migrations/0225_home_prose_index.sql");

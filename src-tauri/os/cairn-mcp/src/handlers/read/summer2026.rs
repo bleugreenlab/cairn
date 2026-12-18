@@ -1,3 +1,27 @@
+//! The single-file grep segment of [`ReadComposition::Summer2026`]: the read
+//! composition of the June and July 2026 builds that archived the first
+//! gitcoord reads, before `a27231e2a737` (`head_limit` counts matches) and
+//! `cb585de35f50` (the path as a heading) changed it in August (cairn/6792).
+//!
+//! A frozen decoder for rows those builds archived, reached only from
+//! archival reconstruction when the current composition does not reproduce a
+//! row's recorded sha. The search itself is shared
+//! ([`search::collect_single_file_grep`]); what is frozen here is what those
+//! builds did with its lines:
+//!
+//! - a content row carries its path on every line, `name:N:text` for a match
+//!   and `name:N-text` for context, with `--` between context groups;
+//! - `offset` and `head_limit` slice output LINES, context and separators
+//!   included;
+//! - the header's match count is read back off the sliced body by the regexes
+//!   of that era, which is what the archived bytes were rendered from, so they
+//!   are kept exactly, misreadings and all.
+//!
+//! The fair-share estimate of the same era lives with the composer, in
+//! `storage::render`. Delete this module with `ReadComposition::Summer2026`.
+//!
+//! [`ReadComposition::Summer2026`]: cairn_core_base::storage::render::ReadComposition::Summer2026
+
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -7,6 +31,9 @@ use cairn_symbols::search_util::{order_grep_lines, render_grep_lines, GrepLine};
 use crate::handlers::read::error_segment;
 use crate::handlers::search::{self, GrepPayload};
 
+/// The grep segment the Summer 2026 builds produced for one archived file,
+/// with `payload.output_mode` already resolved. A failed search is the same
+/// error segment it was then.
 pub(crate) fn grep_segment(
     uri: String,
     bytes: &[u8],
@@ -23,6 +50,7 @@ pub(crate) fn grep_segment(
     let context_requested = before > 0 || after > 0;
     let rendered = match output_mode {
         "content" => prefixed_rows(lines, show_line_numbers, context_requested),
+        // The row modes rendered then exactly as they do now.
         _ => render_grep_lines(
             lines,
             output_mode,
@@ -49,6 +77,7 @@ pub(crate) fn grep_segment(
     ReadSegment::text(body, meta)
 }
 
+/// Content rows with the path on each one.
 fn prefixed_rows(mut lines: Vec<GrepLine>, show_line_numbers: bool, context: bool) -> String {
     order_grep_lines(&mut lines);
     let mut rendered: Vec<String> = Vec::with_capacity(lines.len());
@@ -78,6 +107,7 @@ fn prefixed_rows(mut lines: Vec<GrepLine>, show_line_numbers: bool, context: boo
     rendered.join("\n")
 }
 
+/// The empty-result message, then `offset`/`head_limit` over output lines.
 fn slice_output_lines(
     output: String,
     pattern: &str,
@@ -99,8 +129,8 @@ fn slice_output_lines(
     kept.join("\n")
 }
 
-// WHY: frozen to reproduce archived bytes; the era's count regexes are kept
-// exactly, misreadings included, and must not be fixed.
+/// `(match_count, file_count)` read off a sliced body in the shape its output
+/// mode wrote; `match_count` is `None` under `files_with_matches`.
 fn body_counts(body: &str, output_mode: &str, pattern: &str) -> (Option<usize>, usize) {
     if body == search::grep_no_matches_body(pattern, None) {
         return match output_mode {
@@ -131,6 +161,9 @@ fn body_counts(body: &str, output_mode: &str, pattern: &str) -> (Option<usize>, 
     }
 }
 
+/// Matches and files in a content body. The path is taken non-greedily up to
+/// the first `:<digits>:` (match) or `:<digits>-` (context), and a path-less
+/// `N:` row is a match with no file.
 fn content_counts(body: &str) -> (usize, usize) {
     static MATCH_RE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"^(.*?):\d+:").unwrap());

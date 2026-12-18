@@ -49,11 +49,13 @@ use crate::backends::custom::CustomProviderConfig;
 use crate::backends::launch::admit_route;
 use crate::backends::Admitted;
 use crate::credentials::{ApiProvider, ProviderAuth};
-use crate::embeddings::embedder::{Corpus, EmbedSource, FacetEmbedder, Once, SelectedEmbedOffer};
-use crate::embeddings::{Embed, EmbedSpace, Trigger};
+use crate::embeddings::embedder::{EmbedSource, FacetEmbedder, Once, SelectedEmbedOffer};
+use crate::embeddings::Embed;
 
-/// A synthetic setup request never waits for a deployment to load.
-const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long the selected offer, as the catalog resolves it, is trusted. The
+/// door asks for it on every call and every search reads it; the catalog
+/// behind it is rebuilt from settings and provider records each time.
+const OFFER_TTL: Duration = Duration::from_secs(10);
 
 /// How long a search query's resolved route (endpoint, served name and
 /// credential) is trusted before it is resolved again, so a rotated token or a
@@ -63,13 +65,13 @@ const QUERY_ROUTE_TTL: Duration = Duration::from_secs(300);
 /// One value resolved for one key (the embedding selection), resolved again
 /// when the key changes, when it ages past its TTL, or when [`Self::call`]
 /// finds the place it names gone.
-struct Resolved<R> {
+pub(crate) struct Resolved<R> {
     ttl: Duration,
     entry: Mutex<Option<(String, Instant, Arc<R>)>>,
 }
 
 impl<R> Resolved<R> {
-    fn new(ttl: Duration) -> Self {
+    pub(crate) fn new(ttl: Duration) -> Self {
         Self {
             ttl,
             entry: Mutex::new(None),
@@ -95,12 +97,24 @@ impl<R> Resolved<R> {
         value
     }
 
+    /// The value for `key`, resolving it when none is held.
+    pub(crate) fn get<E>(
+        &self,
+        key: &str,
+        resolve: impl FnOnce() -> Result<R, E>,
+    ) -> Result<Arc<R>, E> {
+        match self.current(key) {
+            Some(value) => Ok(value),
+            None => Ok(self.store(key, resolve()?)),
+        }
+    }
+
     /// `send` on the value for `key`. When it fails as `lost` says the place
     /// the value named is gone (a refused connection, a withdrawn endpoint, a
     /// rejected credential), the value is dropped, resolved once more and
     /// sent on again; a value resolved for this very call is not resolved
     /// twice.
-    fn call<T, E>(
+    pub(crate) fn call<T, E>(
         &self,
         key: &str,
         resolve: impl Fn() -> Result<R, E>,
@@ -125,14 +139,6 @@ impl<R> Resolved<R> {
     }
 }
 
-#[derive(Clone)]
-struct WorkspaceOffer {
-    requested: String,
-    selection: String,
-    offer: SelectedEmbedOffer,
-    space: EmbedSpace,
-}
-
 /// Where a search query is embedded: the route, the name the engine is sent,
 /// what the offer declares, and the name its vectors are labelled with.
 pub(crate) struct QueryRoute {
@@ -144,32 +150,14 @@ pub(crate) struct QueryRoute {
 
 /// What the embedding door keeps between calls.
 pub(crate) struct EmbedCaches {
-    active: Mutex<Option<WorkspaceOffer>>,
-    activation_error: Mutex<Option<(u64, String)>>,
-    probes: Mutex<std::collections::HashSet<u64>>,
+    offer: Resolved<Option<SelectedEmbedOffer>>,
     query_route: Resolved<QueryRoute>,
-}
-
-struct PendingWorkspaceProbe<'a> {
-    revisions: &'a Mutex<std::collections::HashSet<u64>>,
-    revision: u64,
-}
-
-impl Drop for PendingWorkspaceProbe<'_> {
-    fn drop(&mut self) {
-        self.revisions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.revision);
-    }
 }
 
 impl Default for EmbedCaches {
     fn default() -> Self {
         Self {
-            active: Mutex::default(),
-            activation_error: Mutex::default(),
-            probes: Mutex::default(),
+            offer: Resolved::new(OFFER_TTL),
             query_route: Resolved::new(QUERY_ROUTE_TTL),
         }
     }
@@ -191,6 +179,23 @@ fn route_lost(failure: &Once) -> bool {
                 }
         ))
     )
+}
+
+/// The embedding model an unset `embeddingModel` means: the Cairn gateway's
+/// Cohere Embed v4.
+pub fn default_embedding_selection() -> String {
+    format!("{CAIRN_GATEWAY_KEY}/{CAIRN_GATEWAY_EMBED_MODEL}")
+}
+
+/// The embedding model this workspace has selected, and whether the operator
+/// chose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedSelection {
+    /// As the picker saves it, `provider/model`.
+    pub value: String,
+    /// Set explicitly, rather than the default an unset setting means.
+    /// Choosing a model is consent to embed history with it.
+    pub explicit: bool,
 }
 
 /// Whether texts are what is searched or what searches, as the embed door
@@ -299,58 +304,58 @@ struct WorkspaceEmbedSource {
 }
 
 impl EmbedSource for WorkspaceEmbedSource {
-    fn space_state(&self) -> Option<&crate::embeddings::SpaceState> {
-        Some(&self.orch.embed_space)
+    fn selection(&self) -> String {
+        self.orch.embedding_selection().value
     }
 
-    fn selection(&self) -> Option<String> {
-        self.orch
-            .active_workspace_offer()
-            .map(|active| active.selection)
-    }
-
+    /// The gateway is called with this device's Cairn token; an install
+    /// without one has embedding off, which is not an outage. Any other
+    /// provider is configured when the selection resolves to an offer: the
+    /// catalog only lists a provider this workspace can reach.
     fn configured(&self) -> bool {
-        self.orch.active_workspace_offer().is_some()
+        let selection = self.selection();
+        if selection.split('/').next() == Some(CAIRN_GATEWAY_KEY) {
+            return self.orch.embed_token().is_some();
+        }
+        self.offer().is_some()
     }
 
     fn offer(&self) -> Option<SelectedEmbedOffer> {
-        self.orch
-            .active_workspace_offer()
-            .map(|active| active.offer)
+        let selection = self.selection();
+        let resolved = self
+            .orch
+            .embed_caches
+            .offer
+            .get(&selection, || Ok::<_, ()>(self.resolve_offer(&selection)))
+            .ok()?;
+        (*resolved).clone()
     }
 
-    fn space(&self) -> Option<EmbedSpace> {
+    fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError> {
         self.orch
-            .active_workspace_offer()
-            .map(|active| active.space)
+            .embed_blocking(&ModelScope::default(), &self.selection(), request)
     }
 
-    fn embed(
-        &self,
-        selection: &str,
-        request: &EmbedRequest,
-        cancel: &AtomicBool,
-    ) -> Result<Embeddings, EmbedError> {
+    fn embed_once(&self, request: &EmbedRequest, within: Duration) -> Result<Embeddings, Once> {
         self.orch
-            .embed_cancellable(
-                &ModelScope::default(),
-                selection,
-                request,
-                &Requirements::default(),
-                Some(cancel),
-            )
-            .map(|(reply, _)| reply)
+            .embed_query_once(&self.selection(), request, within)
     }
+}
 
-    fn embed_once(
-        &self,
-        selection: &str,
-        request: &EmbedRequest,
-        within: Duration,
-        cancel: &AtomicBool,
-    ) -> Result<Embeddings, Once> {
-        self.orch
-            .embed_query_once(selection, request, within, cancel)
+impl WorkspaceEmbedSource {
+    fn resolve_offer(&self, selection: &str) -> Option<SelectedEmbedOffer> {
+        let catalog = self.orch.catalog(&ModelScope::default()).ok()?;
+        let probe = EmbedRequest {
+            texts: Vec::new(),
+            purpose: Purpose::Document,
+            width: Width::Native,
+        };
+        let (offer, capabilities) = catalog.embedding_offer(Some(selection), &probe).ok()?;
+        Some(SelectedEmbedOffer {
+            provider: offer.provider,
+            model: offer.model,
+            capabilities,
+        })
     }
 }
 
@@ -431,321 +436,28 @@ fn cairn_gateway_provider() -> CatalogProvider {
 }
 
 impl Orchestrator {
-    /// The requested workspace embedding model. An absent or blank setting is off.
-    pub fn embedding_selection(&self) -> Option<String> {
-        self.get_settings()
-            .embedding_model
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
-
-    fn active_workspace_offer(&self) -> Option<WorkspaceOffer> {
-        let requested = self.embedding_selection()?;
-        self.embed_caches
-            .active
-            .lock()
-            .ok()?
-            .as_ref()
-            .filter(|active| active.requested == requested)
-            .cloned()
-    }
-
-    pub(crate) fn pause_workspace_embeddings(&self) {
-        *self
-            .embed_caches
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .embed_caches
-            .activation_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.embed_gate.reset();
-        self.embed_space.retire();
-    }
-
-    pub(crate) fn retry_workspace_embedding_for(&self, provider: &str) {
-        if self.active_workspace_offer().is_some() {
-            return;
-        }
-        let Some(selection) = self.embedding_selection() else {
-            return;
-        };
-        // Provider-qualified choices get only their own host's readiness
-        // events. Bare IDs may themselves contain a slash; an explicit
-        // reselection remains available for those legacy settings.
-        if !selection.starts_with(&format!("{provider}/")) {
-            return;
-        }
-        let orch = self.clone();
-        self.spawn_detached(async move {
-            if let Err(error) = orch
-                .activate_requested_embedding(Trigger::SettingsChange)
-                .await
-            {
-                log::debug!("embedding setup after provider refresh: {error}");
-            }
-        });
-    }
-
-    pub(crate) async fn activate_requested_embedding(
-        &self,
-        trigger: Trigger,
-    ) -> Result<(), String> {
-        let (selection, revision, _probe) = {
-            let _transition = self.embed_space.lock.lock().await;
-            let Some(selection) = self.embedding_selection() else {
-                return Ok(());
-            };
-            if self.active_workspace_offer().is_some() {
-                return Ok(());
-            }
-            let revision = cairn_config::settings::embedding_intent_revision(&self.config_dir)?;
-            let revisions = &self.embed_caches.probes;
-            if !revisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(revision)
-            {
-                return Ok(());
-            }
-            (
-                selection,
-                revision,
-                PendingWorkspaceProbe {
-                    revisions,
-                    revision,
-                },
-            )
-        };
-        let verified = async {
-            let recorded = crate::embeddings::space::recorded_space(&self.db.local)
-                .await
-                .map_err(|error| error.to_string())?;
-            let orch = self.clone();
-            // A legacy bare model ID that already has a recorded provider
-            // must not resolve to another provider if the original disappeared.
-            let requested = recorded
-                .as_ref()
-                .filter(|space| space.model == selection)
-                .map_or_else(
-                    || selection.clone(),
-                    |space| format!("{}/{}", space.provider, space.model),
-                );
-            tokio::task::spawn_blocking(move || {
-                orch.verify_workspace_offer(&requested, recorded.as_ref())
-            })
-            .await
-            .map_err(|error| error.to_string())?
-        }
-        .await;
-        let _transition = self.embed_space.lock.lock().await;
-        if cairn_config::settings::embedding_intent_revision(&self.config_dir)? != revision
-            || self.embedding_selection().as_deref() != Some(selection.as_str())
-        {
-            return Ok(());
-        }
-        let outcome = match verified {
-            Ok(mut active) => {
-                active.requested = selection;
-                self.publish_workspace_offer(active, trigger).await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = &outcome {
-            *self
-                .embed_caches
-                .activation_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((revision, error.clone()));
-        }
-        outcome
-    }
-
-    /// Complete one durable managed setup operation. The callback compares the
-    /// operation ID, exact offer, and captured intent revision in the setup
-    /// owner's record and marks it complete in the same settings transaction.
-    /// Managed setup fills an unset selection. Clear a prior manual choice
-    /// before capturing intent. False means the operation is no longer eligible.
-    pub async fn activate_managed_embedding(
-        &self,
-        exact_offer: &str,
-        operation_id: &str,
-        revision: u64,
-        complete_operation: impl FnOnce(
-            &mut serde_yaml::Mapping,
-            &str,
-            &str,
-            u64,
-        ) -> Result<bool, String>,
-    ) -> Result<bool, String> {
-        if cairn_config::settings::embedding_intent_revision(&self.config_dir)? != revision
-            || self.embedding_selection().is_some()
-        {
-            return Ok(false);
-        }
-        let orch = self.clone();
-        let requested = exact_offer.to_string();
-        let active =
-            tokio::task::spawn_blocking(move || orch.verify_workspace_offer(&requested, None))
-                .await
-                .map_err(|error| error.to_string())??;
-        if active.selection != exact_offer {
-            return Err(format!(
-                "managed setup offer {exact_offer} resolved to {}",
-                active.selection
-            ));
-        }
-        let _transition = self.embed_space.lock.lock().await;
-        let committed = cairn_config::settings::commit_managed_embedding(
-            &self.config_dir,
-            exact_offer,
-            revision,
-            |root| complete_operation(root, operation_id, exact_offer, revision),
-        )?;
-        if committed {
-            let outcome = self
-                .publish_workspace_offer(active, Trigger::SettingsChange)
-                .await;
-            if let Err(error) = &outcome {
-                *self
-                    .embed_caches
-                    .activation_error
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((revision + 1, error.clone()));
-            }
-            let _ = self.services.emitter.emit(
-                "config-changed",
-                serde_json::json!({"entity_type": "settings"}),
-            );
-            outcome?;
-        }
-        Ok(committed)
-    }
-
-    async fn publish_workspace_offer(
-        &self,
-        active: WorkspaceOffer,
-        trigger: Trigger,
-    ) -> Result<(), String> {
-        let keeper = self.space_keeper();
-        keeper
-            .reconcile_locked(active.space.clone(), trigger)
-            .await
-            .map_err(|error| error.to_string())?;
-        *self
-            .embed_caches
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active);
-        *self
-            .embed_caches
-            .activation_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        if let Some(vibes) = &self.vibe_state {
-            match crate::embeddings::vibe_recompute::load_stored_axes(keeper.db()).await {
-                Ok(sets) => sets.into_iter().for_each(|set| vibes.insert(set)),
-                Err(error) => log::warn!("loading embedding axes failed: {error}"),
-            }
-        }
-        keeper.wake_sweeps();
-        Ok(())
-    }
-
-    fn verify_workspace_offer(
-        &self,
-        selection: &str,
-        recorded: Option<&EmbedSpace>,
-    ) -> Result<WorkspaceOffer, String> {
-        let scope = ModelScope::default();
-        let catalog = self.catalog(&scope).map_err(|error| error.to_string())?;
-        let mut request = EmbedRequest {
-            texts: vec!["Cairn embedding setup verification".into()],
-            purpose: Purpose::Document,
-            width: Corpus::Turns.width(),
-        };
-        let (selected, capabilities) =
-            catalog
-                .embedding_offer(Some(selection), &request)
-                .map_err(|error| match error {
-                    EmbedError::NoOffer(refusal) => refusal
-                        .detail
-                        .unwrap_or_else(|| "The selected embedding model is not offered".into()),
-                    error => error.to_string(),
-                })?;
-        let exact = format!("{}/{}", selected.provider, selected.model);
-        let mut space = EmbedSpace {
-            provider: selected.provider.clone(),
-            model: selected.model.clone(),
-            turn_dims: Corpus::Turns.width().on(&capabilities),
-            resource_dims: Corpus::Resources.width().on(&capabilities),
-        };
-        if let Some(held) = recorded.filter(|held| {
-            held.provider == space.provider
-                && held.model == space.model
-                && held.turn_dims.is_some()
-                && held.resource_dims.is_some()
-                && space
-                    .turn_dims
-                    .is_none_or(|width| held.turn_dims == Some(width))
-                && space
-                    .resource_dims
-                    .is_none_or(|width| held.resource_dims == Some(width))
-        }) {
-            space = held.clone();
-        } else {
-            let route = self
-                .resolve_query_route(&exact, &request)
-                .map_err(|why| match why {
-                    Once::NotReady(reason) => reason,
-                    Once::Failed(error) => error.to_string(),
-                })?;
-            let probe = |request: &EmbedRequest| {
-                cairn_models::embed::embed_once(
-                    self.models_runtime.complete.as_ref(),
-                    EmbedCall {
-                        route: &route.route,
-                        model: &route.sent,
-                        capabilities: &route.capabilities,
-                        request,
-                        timeout: ACTIVATION_TIMEOUT,
-                        cancel: None,
-                    },
-                )
-                .map(|reply| reply.dims)
-                .map_err(|error| error.to_string())
-            };
-            space.turn_dims = Some(probe(&request)?);
-            if Corpus::Turns.width().on(&capabilities).is_some()
-                && Corpus::Turns.width().on(&capabilities)
-                    == Corpus::Resources.width().on(&capabilities)
-            {
-                space.resource_dims = space.turn_dims;
-            } else {
-                request.width = Corpus::Resources.width();
-                space.resource_dims = Some(probe(&request)?);
-            }
-        }
-        Ok(WorkspaceOffer {
-            requested: selection.to_owned(),
-            selection: exact,
-            offer: SelectedEmbedOffer {
-                provider: selected.provider,
-                model: selected.model,
-                capabilities,
+    /// The `embeddingModel` setting, or the gateway default it means unset.
+    pub fn embedding_selection(&self) -> EmbedSelection {
+        match self.get_settings().embedding_model {
+            Some(value) if !value.trim().is_empty() => EmbedSelection {
+                value: value.trim().to_string(),
+                explicit: true,
             },
-            space,
-        })
+            _ => EmbedSelection {
+                value: default_embedding_selection(),
+                explicit: false,
+            },
+        }
     }
 
-    /// Choosing an embedding model puts history in scope. Device registration
-    /// and account sign-in are independent of this choice.
+    /// Whether history that predates this install may be embedded: the
+    /// operator chose a model, or connected an account. Every install
+    /// registers an anonymous device token, so a usable token alone says
+    /// nothing about consent. The turn sweep's full scope, its deferred
+    /// retries, the resource sweep and the status counts all ask this.
     pub fn history_consented(&self) -> bool {
-        self.embedding_selection().is_some()
+        self.embedding_selection().explicit
+            || self.account_manager.get_jwt().ok().flatten().is_some()
     }
 
     #[cfg(test)]
@@ -797,9 +509,13 @@ impl Orchestrator {
     pub async fn embedding_status(&self) -> crate::embeddings::status::EmbeddingStatus {
         let selection = self.embedding_selection();
         let keeper = self.space_keeper();
-        crate::embeddings::status::embedding_status(&keeper, selection.as_deref(), |selection| {
-            self.embedding_unavailable_reason(selection)
-        })
+        crate::embeddings::status::embedding_status(
+            &keeper,
+            &selection.value,
+            selection.explicit,
+            self.history_consented(),
+            |health| self.embedding_unavailable_reason(&selection.value, health.configured),
+        )
         .await
     }
 
@@ -822,24 +538,25 @@ impl Orchestrator {
         Ok(self.embedding_status().await)
     }
 
-    /// Report the last activation result, without rediscovering on status reads.
-    fn embedding_unavailable_reason(&self, selection: &str) -> Option<String> {
-        if let Ok(revision) = cairn_config::settings::embedding_intent_revision(&self.config_dir) {
-            if let Some((_, reason)) = self
-                .embed_caches
-                .activation_error
-                .lock()
-                .ok()
-                .and_then(|failure| failure.clone())
-                .filter(|(failed_at, _)| *failed_at == revision)
-            {
-                return Some(reason);
-            }
-        }
+    /// Why `selection` cannot be embedded with: the gateway's missing token,
+    /// or why the catalog has no offer for it.
+    fn embedding_unavailable_reason(&self, selection: &str, configured: bool) -> String {
         if selection.split('/').next() == Some(CAIRN_GATEWAY_KEY) && self.embed_token().is_none() {
-            return Some("no Cairn token on this device; sign in to Cairn, or let it reach Cairn's API to register".to_string());
+            return "no Cairn token on this device; sign in to Cairn, or let it reach Cairn's API to register".to_string();
         }
-        None
+        let probe = EmbedRequest {
+            texts: Vec::new(),
+            purpose: Purpose::Document,
+            width: Width::Native,
+        };
+        match self.catalog(&ModelScope::default()) {
+            Err(error) => format!("the model catalog is unavailable: {error}"),
+            Ok(catalog) => match catalog.embedding_offer(Some(selection), &probe) {
+                Err(error) => error.to_string(),
+                Ok(_) if !configured => format!("{selection} is not configured on this device"),
+                Ok(_) => format!("{selection} does not resolve to an embedding offer"),
+            },
+        }
     }
 
     /// The door Cairn's own consumers embed through: the selected model,
@@ -930,11 +647,9 @@ impl Orchestrator {
         model: &str,
         request: &EmbedRequest,
         within: Duration,
-        cancel: &AtomicBool,
     ) -> Result<Embeddings, Once> {
-        let generation = self.embed_space.generation();
         self.embed_caches.query_route.call(
-            &format!("{generation}:{model}"),
+            model,
             || self.resolve_query_route(model, request),
             |route| {
                 cairn_models::embed::embed_once(
@@ -945,7 +660,7 @@ impl Orchestrator {
                         capabilities: &route.capabilities,
                         request,
                         timeout: within,
-                        cancel: Some(cancel),
+                        cancel: None,
                     },
                 )
                 .map(|mut embeddings| {
@@ -1268,8 +983,6 @@ impl Orchestrator {
 pub mod testing {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
-    #[cfg(test)]
-    use std::time::Duration;
 
     use cairn_models::interface::complete::{
         Complete, CompletionCall, CompletionError, CompletionReply,
@@ -1279,6 +992,7 @@ pub mod testing {
     use crate::credentials::{
         CustomEmbeddingModel, CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth,
     };
+    use crate::orchestrator::models::ModelRuntime;
     use crate::orchestrator::Orchestrator;
 
     /// A query route held by the embed source is resolved once and reused;
@@ -1338,8 +1052,6 @@ pub mod testing {
     pub struct Scripted {
         replies: Mutex<VecDeque<Value>>,
         pub(super) requests: Mutex<Vec<(&'static str, Value)>>,
-        #[cfg(test)]
-        next_reply: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     impl Scripted {
@@ -1349,13 +1061,6 @@ pub mod testing {
                 replies: Mutex::new(replies.into()),
                 ..Self::default()
             }
-        }
-
-        #[cfg(test)]
-        pub(super) fn hold_next_reply(&self) -> std::sync::mpsc::Sender<()> {
-            let (release, held) = std::sync::mpsc::channel();
-            *self.next_reply.lock().unwrap() = Some(held);
-            release
         }
 
         /// Every request body, in order.
@@ -1394,28 +1099,15 @@ pub mod testing {
                 .lock()
                 .unwrap()
                 .push((call.wire.family(), call.body));
-            #[cfg(test)]
-            {
-                let held = self.next_reply.lock().unwrap().take();
-                if let Some(held) = held {
-                    let _ = held.recv_timeout(Duration::from_secs(10));
-                }
-            }
             let reply = self
                 .replies
                 .lock()
                 .unwrap()
                 .pop_front()
                 .expect("a request the script did not expect");
-            if call.wire.family() == "gateway-embed" {
-                Ok(CompletionReply::GatewayEmbed(
-                    serde_json::from_value(reply).unwrap(),
-                ))
-            } else {
-                Ok(CompletionReply::Embeddings(
-                    serde_json::from_value(reply).unwrap(),
-                ))
-            }
+            Ok(CompletionReply::Embeddings(
+                serde_json::from_value(reply).unwrap(),
+            ))
         }
     }
 
@@ -1432,7 +1124,7 @@ pub mod testing {
     ) -> (Orchestrator, Arc<Scripted>, String) {
         let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let scripted = Arc::new(Scripted::answering(replies));
-        orch.models_runtime = crate::orchestrator::models::ModelRuntime {
+        orch.models_runtime = ModelRuntime {
             complete: scripted.clone(),
             ..orch.models_runtime.clone()
         };
@@ -1877,15 +1569,14 @@ pub(crate) mod tests {
     async fn the_selection_is_the_setting_and_choosing_one_is_consent() {
         use crate::models::UpdateSettings;
         let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-        assert_eq!(orch.embedding_selection(), None);
+        assert_eq!(
+            orch.embedding_selection(),
+            super::EmbedSelection {
+                value: "cairn/cohere-embed-v4".into(),
+                explicit: false,
+            }
+        );
         assert!(!orch.history_consented(), "no account, no choice");
-
-        orch.store_settings_unchecked_for_test(UpdateSettings {
-            embedding_model: Some(Some(" \t ".into())),
-            ..Default::default()
-        });
-        assert_eq!(orch.embedding_selection(), None);
-        assert!(!orch.embedder().ready());
 
         orch.store_settings_unchecked_for_test(UpdateSettings {
             embedding_model: Some(Some(" ollama/nomic-embed-text ".into())),
@@ -1893,7 +1584,10 @@ pub(crate) mod tests {
         });
         assert_eq!(
             orch.embedding_selection(),
-            Some("ollama/nomic-embed-text".into())
+            super::EmbedSelection {
+                value: "ollama/nomic-embed-text".into(),
+                explicit: true,
+            }
         );
         assert!(orch.history_consented());
 
@@ -1902,305 +1596,18 @@ pub(crate) mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(orch.embedding_selection(), None);
+        assert!(!orch.embedding_selection().explicit);
         assert!(!orch.history_consented());
     }
 
+    /// The 10-22 outage's lesson, pinned: an install whose vectors were all
+    /// made by the gateway upgrades without re-embedding anything. The space
+    /// is taken from the real path (the gateway's catalog offer, resolved for
+    /// the unset setting), not a stub, so a drift between the migration's
+    /// literals and the gateway's constants fails here rather than purging an
+    /// operator's vectors on first start.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_width_probe_does_not_replace_the_recorded_space() {
-        use crate::embeddings::space::recorded_space;
-        use crate::models::UpdateSettings;
-        use cairn_core_base::storage::RowExt;
-        let (orch, server, key) = workspace_with_hub_of(8, vec![hub_reply(1)]).await;
-        orch.db.local.execute(
-            "UPDATE embedding_state
-             SET provider = 'prior', model = 'm', turn_dims = 4, resource_dims = 4, turn_walk_head = 99
-             WHERE id = 1",
-            (),
-        ).await.unwrap();
-        orch.db.local
-            .execute_script(
-                "INSERT INTO vibe_axes(model, dims, axes, counts, created_at)
-                   VALUES ('axis:v1:5:prior:m:4', 4, '[1,0,0,0]', '[3,3]', 1);
-                 INSERT INTO runs(id, created_at, updated_at) VALUES ('color-run', 1, 1);
-                 INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at)
-                   VALUES ('colored-event', 'color-run', 1, 1, 'assistant', '{}', 1);
-                 INSERT INTO event_vibes(event_id, css_color, phase, friction, model, created_at, revision)
-                   VALUES ('colored-event', '#123456', 0.25, 0.5, 'm', 1, 7);",
-            )
-            .await
-            .unwrap();
-        let retained = || async {
-            orch.db
-                .local
-                .query_one(
-                    "SELECT axes, counts, css_color, revision, turn_walk_head
-                       FROM vibe_axes, event_vibes, embedding_state
-                      WHERE vibe_axes.model = 'axis:v1:5:prior:m:4'
-                        AND event_id = 'colored-event' AND embedding_state.id = 1",
-                    (),
-                    |row| {
-                        Ok((
-                            row.text(0)?,
-                            row.text(1)?,
-                            row.text(2)?,
-                            row.i64(3)?,
-                            row.i64(4)?,
-                        ))
-                    },
-                )
-                .await
-                .unwrap()
-        };
-        let history = retained().await;
-        assert_eq!(
-            history,
-            ("[1,0,0,0]".into(), "[3,3]".into(), "#123456".into(), 7, 99)
-        );
-        assert!(orch.embedding_selection().is_none());
-        orch.space_keeper()
-            .reconcile(super::Trigger::Startup)
-            .await
-            .unwrap();
-        assert_eq!(retained().await, history);
-
-        let prior = recorded_space(&orch.db.local).await.unwrap();
-        orch.store_settings_unchecked_for_test(UpdateSettings {
-            embedding_model: Some(Some(format!("{key}/{HUB_MODEL}"))),
-            ..Default::default()
-        });
-        assert!(orch
-            .activate_requested_embedding(super::Trigger::SettingsChange)
-            .await
-            .is_err());
-        assert_eq!(orch.embedder().space(), None);
-        assert_eq!(recorded_space(&orch.db.local).await.unwrap(), prior);
-        assert_eq!(server.bodies().len(), 1);
-        assert!(matches!(
-            orch.embedding_status().await.state,
-            crate::embeddings::status::EmbeddingState::Unavailable { .. }
-        ));
-        for _ in 0..2 {
-            orch.space_keeper()
-                .reconcile(super::Trigger::Sweep)
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            server.bodies().len(),
-            1,
-            "sweeps do not re-probe a failed choice"
-        );
-        assert_eq!(retained().await, history);
-
-        orch.update_settings(UpdateSettings {
-            embedding_model: Some(None),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(orch.embedding_selection().is_none());
-        orch.space_keeper()
-            .reconcile(super::Trigger::Sweep)
-            .await
-            .unwrap();
-        assert_eq!(retained().await, history);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_verified_width_change_replaces_the_space_for_the_same_offer() {
-        use crate::embeddings::space::recorded_space;
-        use crate::models::UpdateSettings;
-
-        let (orch, server, key) = workspace_with_hub(vec![hub_reply(1)]).await;
-        let db = &orch.db.local;
-        db.execute(
-            "UPDATE embedding_state
-             SET provider = ?1, model = ?2, turn_dims = 8, resource_dims = 8, turn_walk_head = 99
-             WHERE id = 1",
-            (key.as_str(), HUB_MODEL),
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO resource_embeddings (uri, embedding, model, dims, created_at, updated_at)
-             VALUES ('cairn://p/prj/1', zeroblob(32), ?1, 8, 1, 1)",
-            (HUB_MODEL,),
-        )
-        .await
-        .unwrap();
-
-        orch.store_settings_unchecked_for_test(UpdateSettings {
-            embedding_model: Some(Some(format!("{key}/{HUB_MODEL}"))),
-            ..Default::default()
-        });
-        orch.activate_requested_embedding(super::Trigger::SettingsChange)
-            .await
-            .unwrap();
-        let active = orch.embedder().space().unwrap();
-        assert_eq!(active.turn_dims, Some(4));
-        assert_eq!(active.resource_dims, Some(4));
-        assert_eq!(recorded_space(db).await.unwrap(), Some(active));
-        assert_eq!(
-            crate::embeddings::space::tests::count(
-                db,
-                "SELECT COUNT(*) FROM resource_embeddings WHERE dims = 8",
-            )
-            .await,
-            0
-        );
-        assert_eq!(
-            crate::embeddings::space::tests::count(
-                db,
-                "SELECT COUNT(*) FROM embedding_state WHERE turn_walk_head IS NOT NULL",
-            )
-            .await,
-            0
-        );
-        assert_eq!(server.bodies().len(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn managed_activation_commits_once_and_a_clear_retires_old_intent_after_restart() {
-        use crate::models::UpdateSettings;
-        let (orch, server, key) = workspace_with_hub(vec![hub_reply(1)]).await;
-        let exact = format!("{key}/{HUB_MODEL}");
-        let before = cairn_config::settings::embedding_intent_revision(&orch.config_dir).unwrap();
-        orch.with_embedding_settings_fence(true, || {
-            orch.update_settings_under_fence(UpdateSettings {
-                embedding_model: Some(None),
-                ..Default::default()
-            })
-        })
-        .await
-        .unwrap();
-        let builder = crate::orchestrator::OrchestratorBuilder::new(
-            orch.db.clone(),
-            orch.services.clone(),
-            orch.config_dir.clone(),
-            crate::surface_testing::surface_ports(),
-        )
-        .subscriptions(Arc::new(cairn_models::subscription::Unsubscribed));
-        let config_dir = orch.config_dir.clone();
-        drop(orch);
-        let credentials = crate::credentials::store::load_credential_store(&config_dir)
-            .expect("read persisted credentials")
-            .expect("the custom provider persisted its credentials");
-        let mut orch = builder.credential_store(Some(credentials)).build();
-        orch.models_runtime = crate::orchestrator::models::ModelRuntime {
-            complete: server.clone(),
-            ..orch.models_runtime.clone()
-        };
-        orch.refresh_provider_model_catalog_blocking(&key);
-        assert!(orch.embedding_selection().is_none());
-
-        assert!(!orch
-            .activate_managed_embedding(&exact, "stale", before, |_, _, _, _| {
-                panic!("stale setup cannot touch the durable record")
-            })
-            .await
-            .unwrap());
-        assert!(server.bodies().is_empty());
-
-        let current = cairn_config::settings::embedding_intent_revision(&orch.config_dir).unwrap();
-        assert!(orch
-            .activate_managed_embedding(&exact, "current", current, |root, id, offer, seen| {
-                assert_eq!((id, offer, seen), ("current", exact.as_str(), current));
-                root.insert("testSetupCompleted".into(), true.into());
-                Ok(true)
-            })
-            .await
-            .unwrap());
-        assert_eq!(orch.embedding_selection().as_deref(), Some(exact.as_str()));
-        assert_eq!(orch.embedder().space().unwrap().provider, key);
-        assert!(!orch
-            .activate_managed_embedding(&exact, "current", current, |_, _, _, _| {
-                panic!("duplicate setup cannot touch the durable record")
-            })
-            .await
-            .unwrap());
-        assert_eq!(server.bodies().len(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn managed_reconcile_failure_keeps_the_prior_space_and_can_retry() {
-        use crate::embeddings::space::recorded_space;
-        use crate::embeddings::status::EmbeddingState;
-        let (orch, _, key) = workspace_with_hub(vec![hub_reply(1), hub_reply(1)]).await;
-        let db = &orch.db.local;
-        db.execute_script(
-            "UPDATE embedding_state SET provider = 'prior', model = 'm', turn_dims = 4,
-                 resource_dims = 4, turn_walk_head = 99 WHERE id = 1;
-             CREATE TRIGGER deny_embedding_switch BEFORE UPDATE OF provider ON embedding_state
-             BEGIN SELECT RAISE(ABORT, 'fixture reconciliation failure'); END;",
-        )
-        .await
-        .unwrap();
-        let prior = recorded_space(db).await.unwrap();
-        let exact = format!("{key}/{HUB_MODEL}");
-        let revision = cairn_config::settings::embedding_intent_revision(&orch.config_dir).unwrap();
-        let error = orch
-            .activate_managed_embedding(&exact, "operation", revision, |root, _, _, _| {
-                root.insert("testSetupCompleted".into(), true.into());
-                Ok(true)
-            })
-            .await
-            .unwrap_err();
-        assert!(error.contains("fixture reconciliation failure"), "{error}");
-        let status = orch.embedding_status().await;
-        assert_eq!(status.selection.as_deref(), Some(exact.as_str()));
-        assert_eq!(status.space, None);
-        assert!(matches!(status.state, EmbeddingState::Unavailable { .. }));
-        assert_eq!(recorded_space(db).await.unwrap(), prior);
-
-        db.execute("DROP TRIGGER deny_embedding_switch", ())
-            .await
-            .unwrap();
-        orch.activate_requested_embedding(super::Trigger::Startup)
-            .await
-            .unwrap();
-        assert_eq!(orch.embedder().space().unwrap().provider, key);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn manual_clear_wins_while_a_managed_probe_is_in_flight() {
-        use crate::embeddings::space::recorded_space;
-        use crate::models::UpdateSettings;
-        let (orch, server, key) = workspace_with_hub(vec![hub_reply(1)]).await;
-        let release = server.hold_next_reply();
-        let revision = cairn_config::settings::embedding_intent_revision(&orch.config_dir).unwrap();
-        let candidate = format!("{key}/{HUB_MODEL}");
-        let managed = {
-            let orch = orch.clone();
-            cairn_common::task::spawn(async move {
-                orch.activate_managed_embedding(&candidate, "operation", revision, |_, _, _, _| {
-                    panic!("a superseded operation must not touch settings")
-                })
-                .await
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while server.bodies().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        orch.update_settings(UpdateSettings {
-            embedding_model: Some(None),
-            ..Default::default()
-        })
-        .unwrap();
-        release.send(()).unwrap();
-        assert!(!managed.await.unwrap().unwrap());
-        assert_eq!(recorded_space(&orch.db.local).await.unwrap(), None);
-        assert_eq!(orch.embedding_selection(), None);
-        assert_eq!(orch.embedder().space(), None);
-    }
-
-    /// Migration labels existing vectors; it does not select their provider.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn migrated_gateway_vectors_stay_inaccessible_and_intact_without_selection() {
+    async fn an_upgraded_gateway_install_reconciles_unchanged_and_keeps_every_vector() {
         use crate::embeddings::space::recorded_space;
         use crate::embeddings::{EmbedSpace, Reconciled, Trigger};
         use cairn_core_base::storage::{
@@ -2260,7 +1667,7 @@ pub(crate) mod tests {
         let db_state = Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search));
         let services =
             Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
-        let mut orch = crate::orchestrator::OrchestratorBuilder::new(
+        let orch = crate::orchestrator::OrchestratorBuilder::new(
             db_state,
             services,
             config_dir,
@@ -2268,16 +1675,6 @@ pub(crate) mod tests {
         )
         .subscriptions(Arc::new(cairn_models::subscription::Unsubscribed))
         .build();
-        let scripted = Arc::new(Scripted::answering(vec![json!({
-            "embeddings": [vec![0.5; 1536]],
-            "model": CAIRN_GATEWAY_EMBED_MODEL,
-            "dims": 1536,
-            "input_tokens": 2,
-        })]));
-        orch.models_runtime = crate::orchestrator::models::ModelRuntime {
-            complete: scripted.clone(),
-            ..orch.models_runtime.clone()
-        };
         orch.anon_device_manager
             .store_token_for_test("header.payload.sig")
             .await;
@@ -2288,7 +1685,7 @@ pub(crate) mod tests {
             turn_dims: Some(1536),
             resource_dims: Some(1536),
         };
-        assert_eq!(orch.embedder().space(), None);
+        assert_eq!(orch.embedder().space(), Some(gateway.clone()));
         let local = orch.db.local.clone();
         assert_eq!(recorded_space(&local).await.unwrap(), Some(gateway));
 
@@ -2305,46 +1702,16 @@ pub(crate) mod tests {
                 .unwrap()
         };
         assert_eq!(counts().await, (2, 1, 1));
+        // `Unchanged` is returned before any purge or purge log can happen, so
+        // it is the whole proof here. The test binary's captured log is shared
+        // by every test in the process and cannot be attributed to this one.
         let keeper = orch.space_keeper();
         for trigger in [Trigger::Startup, Trigger::Sweep] {
             assert_eq!(
                 keeper.reconcile(trigger).await.unwrap(),
-                Reconciled::Unresolved
+                Reconciled::Unchanged
             );
         }
-        let mut sweep = crate::embeddings::turns::TurnSweep::new(keeper);
-        for _ in 0..2 {
-            sweep.step(orch.history_consented()).await;
-        }
-        let workspace = orch.embedder();
-        assert!(matches!(
-            workspace
-                .embed_query(
-                    super::Corpus::Turns,
-                    "old history".into(),
-                    std::time::Duration::from_secs(1)
-                )
-                .await,
-            Err(crate::embeddings::EmbedFailure::Unconfigured)
-        ));
-        assert!(
-            scripted.bodies().is_empty(),
-            "workspace work made no gateway request"
-        );
         assert_eq!(counts().await, (2, 1, 1), "nothing re-embeds");
-
-        let named = format!("{CAIRN_GATEWAY_KEY}/{CAIRN_GATEWAY_EMBED_MODEL}");
-        let reply = orch
-            .embed_named(None, door(Some(&named), 1, None))
-            .await
-            .unwrap();
-        assert_eq!(reply.dims, 1536);
-        assert_eq!(scripted.requests.lock().unwrap()[0].0, "gateway-embed");
-        assert_eq!(scripted.bodies().len(), 1);
-        assert_eq!(
-            orch.embedding_selection(),
-            None,
-            "the named door does not select a workspace model"
-        );
     }
 }

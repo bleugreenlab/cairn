@@ -1,3 +1,23 @@
+//! Byte attribution of the MVCC logical log (cairn/8726): which tables, rows,
+//! columns and transaction shapes wrote `cairn.db-log`.
+//!
+//! Reads the sidecar as plain bytes (`O_RDONLY`), never opens the database,
+//! takes no lock and writes nothing beside it. `storage::log_census` is the
+//! decoder; docs/database.md "Which tables write the log" is the procedure,
+//! and `scripts/db-log-census.ts` (`bun run db:log-census`) the usual entry.
+//!
+//!   decode --log <file> [--schema <rows.json>]... [--schema-stdin] [--out <report.json>]
+//!       decode a saved copy of a sidecar once
+//!   follow --log <live sidecar> --duration <s> [--poll-ms 250] [--schema <rows.json>]...
+//!          [--schema-stdin] [--out <report.json>]
+//!       follow the live sidecar across folds for <s> seconds
+//!
+//! A schema file is a JSON array of `[type, name, tbl_name, rootpage]` rows
+//! from `sqlite_schema`, oldest first. `--schema-stdin` reads one more
+//! snapshot from stdin once decoding ends, so objects created during a
+//! follow resolve: the wrapper sends it after the window closes.
+//! The report is JSON, on stdout unless `--out` is given.
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -6,7 +26,9 @@ use cairn_db::storage::log_census::{
 };
 use serde_json::json;
 
+/// Rowids reported per table.
 const TOP_ROWS: usize = 10;
+/// Tables reported per interval.
 const INTERVAL_TABLES: usize = 10;
 
 fn now_ms() -> u64 {
@@ -82,6 +104,7 @@ fn read_schema(text: &str, from: &str) -> Result<Vec<SchemaRow>, String> {
     })
 }
 
+/// An interval with its object ids rolled up to table names.
 fn interval_json(interval: &Interval, schema: &SchemaMap) -> serde_json::Value {
     let mut tables: std::collections::BTreeMap<String, u64> = Default::default();
     for (id, bytes) in &interval.object_bytes {

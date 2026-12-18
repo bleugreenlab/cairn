@@ -223,7 +223,6 @@ pub fn spawn_embed_worker(
 ) {
     cairn_common::task::spawn(async move {
         let mut engine = PositionEngine::new(PositionConfig::default());
-        let mut engine_generation = embedder.generation();
         let mut idle = interval(Duration::from_secs(IDLE_CHECK_SECS));
         idle.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -232,10 +231,8 @@ pub fn spawn_embed_worker(
                 maybe_first = rx.recv() => {
                     let Some(first) = maybe_first else {
                         // Channel closed: final flush of all in-memory state.
-                        if let Ok(_guard) = embedder.guard_generation(engine_generation).await {
-                            let active = embedder.active(Corpus::Resources);
-                            apply_flush(&dbs.local, engine.drain_all(), active.as_ref()).await;
-                        }
+                        let active = embedder.active(Corpus::Resources);
+                        apply_flush(&dbs.local, engine.drain_all(), active.as_ref()).await;
                         break;
                     };
                     let mut batch = vec![first];
@@ -259,7 +256,6 @@ pub fn spawn_embed_worker(
                     // does not matter.
                     let (background, batch): (Vec<_>, Vec<_>) =
                         batch.into_iter().partition(EmbedJob::is_background);
-                    let generation = embedder.generation();
                     if !background.is_empty() {
                         let (embedder, dbs, vibe_state, emitter) =
                             (embedder.clone(), dbs.clone(), vibe_state.clone(), emitter.clone());
@@ -271,7 +267,7 @@ pub fn spawn_embed_worker(
                                 vibe_state.as_deref(),
                                 &emitter,
                                 &mut unused,
-                                (Lane::Background, generation),
+                                Lane::Background,
                                 background,
                             )
                             .await;
@@ -279,17 +275,13 @@ pub fn spawn_embed_worker(
                     }
                     let batch_size = batch.len();
                     if batch_size > 0 {
-                        if generation != engine_generation {
-                            engine = PositionEngine::new(PositionConfig::default());
-                            engine_generation = generation;
-                        }
                         process_batch(
                             embedder.as_ref(),
                             &dbs,
                             vibe_state.as_deref(),
                             &emitter,
                             &mut engine,
-                            (Lane::Interactive, generation),
+                            Lane::Interactive,
                             batch,
                         )
                             .instrument(
@@ -298,19 +290,14 @@ pub fn spawn_embed_worker(
                             .await;
                     }
                     if closed {
-                        if let Ok(_guard) = embedder.guard_generation(engine_generation).await {
-                            let active = embedder.active(Corpus::Resources);
-                            apply_flush(&dbs.local, engine.drain_all(), active.as_ref()).await;
-                        }
+                        let active = embedder.active(Corpus::Resources);
+                        apply_flush(&dbs.local, engine.drain_all(), active.as_ref()).await;
                         break;
                     }
                 }
                 _ = idle.tick() => {
                     // Finalize idle sessions/owners, then upsert summary
                     // centroids for still-active owners on this coarse cadence.
-                    let Ok(_guard) = embedder.guard_generation(engine_generation).await else {
-                        continue;
-                    };
                     let active = embedder.active(Corpus::Resources);
                     apply_flush(
                         &dbs.local,
@@ -382,7 +369,7 @@ async fn process_batch(
     vibe_state: Option<&VibeState>,
     emitter: &Arc<dyn EventEmitter>,
     engine: &mut PositionEngine,
-    (lane, generation): (Lane, u64),
+    lane: Lane,
     batch: Vec<EmbedJob>,
 ) {
     let db = dbs.local.as_ref();
@@ -393,17 +380,6 @@ async fn process_batch(
         match job {
             EmbedJob::ResetSpace => *engine = PositionEngine::new(PositionConfig::default()),
             EmbedJob::ResourceDelete { uri } => {
-                for index in (0..targets.len()).rev() {
-                    let cancelled = match &targets[index] {
-                        EmbedTarget::Resource { uri: pending } => pending == &uri,
-                        EmbedTarget::Issue { request } => request.uri == uri,
-                        EmbedTarget::Event { .. } => false,
-                    };
-                    if cancelled {
-                        targets.remove(index);
-                        texts.remove(index);
-                    }
-                }
                 if let Err(e) = queries::delete_resource_embedding_async(db, &uri).await {
                     log::warn!("Failed to delete resource embedding for {}: {}", uri, e);
                 }
@@ -444,19 +420,13 @@ async fn process_batch(
         }
     }
 
-    if texts.is_empty() || embedder.generation() != generation {
+    if texts.is_empty() {
         return;
     }
 
     let source_texts = texts.clone();
     match embedder
-        .embed_at(
-            generation,
-            lane,
-            Corpus::Resources,
-            Purpose::Document,
-            texts,
-        )
+        .embed(lane, Corpus::Resources, Purpose::Document, texts)
         .await
     {
         Ok(Embedded {
@@ -464,23 +434,20 @@ async fn process_batch(
             model,
             dims,
         }) => {
-            let Ok(_guard) = embedder.guard_generation(generation).await else {
-                return;
-            };
             engine.note_space(&model, dims);
-            let key = embedder.space().map(|space| VectorKey {
-                model: super::vibes::axis_key(&space.provider, &model, Some(dims)),
+            let key = VectorKey {
+                model: model.clone(),
                 dims: Some(dims),
-            });
+            };
             for ((target, vector), text) in
                 targets.iter().zip(vectors.iter()).zip(source_texts.iter())
             {
                 match target {
                     EmbedTarget::Event { event_id, position } => {
                         if should_color(position) {
-                            if let (Some(vibe_state), Some(key)) = (vibe_state, &key) {
+                            if let Some(vibe_state) = vibe_state {
                                 if let Some(assignment) =
-                                    vibe_state.assign_one(event_id, key, vector)
+                                    vibe_state.assign_one(event_id, &key, vector)
                                 {
                                     match persist_event_vibe_for_event(
                                         dbs,
@@ -595,7 +562,7 @@ async fn process_batch(
         }
         // Not configured: colors stay neutral, vectors unwritten, and no
         // position is built (nothing to fold).
-        Err(EmbedFailure::Unconfigured | EmbedFailure::Superseded) => {}
+        Err(EmbedFailure::Unconfigured) => {}
         // The gate has logged the outage once; this batch is dropped.
         Err(
             failure @ (EmbedFailure::Paused { .. }
@@ -851,13 +818,7 @@ mod tests {
         // event, and a blank event that would otherwise refuse the batch.
         let artifact = "é".repeat(130_000);
         let event = "x".repeat(50_000);
-        let removed = "cairn://skills/deleted";
-        queries::upsert_resource_embedding_async(&local, removed, &[], "cohere-embed-v4", 0)
-            .await
-            .unwrap();
         let batch = vec![
-            EmbedJob::resource(removed, "no longer exists".into()),
-            EmbedJob::resource(removed, String::new()),
             EmbedJob::Resource {
                 uri: "cairn://p/proj/1/1/builder/artifact".into(),
                 text: artifact,
@@ -880,7 +841,7 @@ mod tests {
             None,
             &emitter,
             &mut engine,
-            (Lane::Interactive, embedder.generation()),
+            Lane::Interactive,
             batch,
         )
         .await;
@@ -888,15 +849,7 @@ mod tests {
         let sent = source.sent();
         assert_eq!(sent.len(), 1);
         let texts = &sent[0].texts;
-        assert_eq!(
-            texts.len(),
-            2,
-            "blank events and deleted resources are not sent"
-        );
-        assert!(queries::get_resource_embedding_async(&local, removed)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(texts.len(), 2, "the blank event is not sent");
         assert_eq!(texts[0], "é".repeat(EMBED_TEXT_BUDGET / 2));
         assert_eq!(texts[1].len(), EMBED_TEXT_BUDGET);
         assert!(texts.iter().all(|text| text.len() <= EMBED_TEXT_BUDGET));

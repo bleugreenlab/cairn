@@ -585,10 +585,6 @@ pub(crate) const EXECUTION_OUTPUT_CONTRACT: ResourceContract = ResourceContract 
             key: "max",
             values: "<bytes>, 1 to 1048576 (default 1048576): the most bytes a from read returns",
         },
-        ProjectionSpec {
-            key: "series",
-            values: "true (format=json only, batch items): add series {axis (step|elapsed), unit?, decimated, stride, seq, originUnixMs, x, metrics {key: [value|null]}, latest {x, values}}, the item's downsampled metric history from its progress file, in any state; absent when the item reported no metrics",
-        },
     ],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

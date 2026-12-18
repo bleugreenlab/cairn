@@ -1,3 +1,5 @@
+//! Shared PTY and persisted terminal host logic for Cairn hosts.
+
 use cairn_common::executor_protocol::{
     PersistentCellState, ResidencyFailureKind, ResidencyFence, ResidencyHolder, ResidencyOperation,
     ResidencyResult, ResidentProcessStatus,
@@ -35,9 +37,15 @@ pub(crate) fn emit_terminal_change(orch: &Orchestrator, action: &str) {
     );
 }
 
+/// Why a runner-local terminal ended at startup. Rendered as the clause of its
+/// exit wake, so it is lowercase with no full stop.
 const RUNNER_RESTART_EXIT_REASON: &str =
     "the runner restarted and this terminal did not survive it";
 
+/// Durable running rows are attachable only while their session exists in this
+/// host. A new host starts with an empty PtyState, so settle runner-local orphans
+/// as exited and fence executor-backed orphans into recovery before any terminal
+/// query can advertise them.
 pub async fn prepare_terminal_recovery(orch: &Orchestrator) -> Result<u64, String> {
     let sessions: HashSet<String> = orch
         .pty_state
@@ -86,6 +94,11 @@ pub async fn prepare_terminal_recovery(orch: &Orchestrator) -> Result<u64, Strin
                         )
                         .await?;
                 }
+                // The moment of loss is stamped as this boot. It is an upper bound:
+                // the old runner stopped heartbeating earlier, and reconciliation
+                // lowers it to the residency's last heartbeat once an executor
+                // advertises the environment. One that never does keeps this
+                // bound, and the terminal's clock stays frozen here either way.
                 for id in resident_orphans {
                     updated += conn.execute(
                     "UPDATE job_terminals SET status = 'recovering', lost_at = COALESCE(lost_at, ?2)
@@ -172,6 +185,13 @@ async fn delete_closing_terminal(db: &LocalDb, terminal: &RecoverableTerminal) -
     .await
 }
 
+/// Reconcile durable recovery/close intents against the fleet's complete
+/// advertised fence. A recovering terminal whose exact fence an executor
+/// advertises is probed: a survivor is re-adopted, and only a proven loss
+/// permits a restart (or settlement under `restart: never`). One whose fence
+/// can provably never match again settles at once.
+/// Every other waits out the owner-recovery window, because an executor that
+/// has not re-advertised yet may still bring the process back.
 pub async fn reconcile_terminal_lifecycle(orch: &Orchestrator) -> Result<u64, String> {
     reconcile_terminal_lifecycle_with(orch, terminal_owner_recovery_window_elapsed()).await
 }
@@ -193,6 +213,8 @@ pub(crate) async fn reconcile_terminal_lifecycle_with(
         .map_err(|error| error.to_string())?;
     let snapshot = orch.fleet.snapshot();
     let mut changed = 0;
+    // A later issue reopen must not strand capture metadata for a terminal
+    // whose exit was already proven. This retries output only, never job stops.
     let captures = orch
         .db
         .local
@@ -295,6 +317,9 @@ pub(crate) async fn reconcile_terminal_lifecycle_with(
     Ok(changed)
 }
 
+/// Lower a recovering row's moment of loss to the residency's last heartbeat,
+/// which is the last renewal the old runner sent and so when Cairn really lost
+/// sight of the process. Never raises it.
 async fn lower_lost_at_to_heartbeat(
     db: &LocalDb,
     terminal_id: &str,
@@ -313,6 +338,12 @@ async fn lower_lost_at_to_heartbeat(
     .map(|_| ())
 }
 
+/// Whether a recovering terminal's fence can provably never match again: its
+/// holder is advertised under a newer epoch of the same incarnation, or under
+/// another incarnation altogether, and the executor confirms it by refusing
+/// the terminal's own fence. Nothing else counts. A process merely absent, a
+/// lease nothing advertises, or an executor that has not re-advertised yet all
+/// keep the full window, because an unanswered question is not a verdict.
 async fn superseded_fence_loss(
     orch: &Orchestrator,
     row: &RecoverableTerminal,
@@ -372,38 +403,57 @@ pub fn schedule_terminal_lifecycle_recovery(orch: Orchestrator) {
     });
 }
 
+/// Why Cairn knows a running terminal's process no longer exists even though no
+/// exit for it ever arrived.
+///
+/// Every variant is something an executor stated about the environment the
+/// terminal was bound to. None is inferred from silence: a process that has
+/// printed nothing for an hour is still `Running` in its executor's state and
+/// is never one of these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProcessLoss {
+    /// The environment's cell is at a newer epoch under the same incarnation.
+    /// An epoch advances only when an executor re-adopts the cell after it
+    /// restarted or leases it afresh, and no process survives either.
     EpochAdvanced {
         executor: String,
         from: u64,
         to: u64,
     },
-    EnvironmentReplaced {
-        executor: String,
-    },
+    /// The owner's environment exists under another incarnation: the one this
+    /// process ran in was released and replaced.
+    EnvironmentReplaced { executor: String },
+    /// The cell holds a newer generation of the process at this key.
     GenerationSuperseded {
         executor: String,
         from: u64,
         to: u64,
     },
-    ProcessAbsent {
-        executor: String,
-    },
+    /// The cell no longer lists the process at all.
+    ProcessAbsent { executor: String },
+    /// The executor retired the environment the process ran in, for the
+    /// reason it recorded on the residency. The process may not have exited,
+    /// but nothing reaches it any more: the residency takes no renewal, input
+    /// or exit report.
     EnvironmentRetired {
         executor: String,
         diagnostic: String,
     },
+    /// The executor says the process is no longer running, but that exit never
+    /// reached the terminal.
     ExitUndelivered {
         executor: String,
         exit_code: Option<i32>,
     },
-    LeaseGone {
-        executor: Option<String>,
-    },
+    /// The environment is held nowhere: the executor that held it answered
+    /// that it no longer does (`Some`), or no connected executor advertises it
+    /// and no route records one as holding it (`None`).
+    LeaseGone { executor: Option<String> },
 }
 
 impl ProcessLoss {
+    /// The typed reason recorded on the terminal and carried by its exit wake,
+    /// a `waitFor` on its exit, and a read of it.
     pub(crate) fn reason(&self) -> String {
         match self {
             Self::EpochAdvanced { executor, from, to } => format!(
@@ -453,6 +503,8 @@ impl ProcessLoss {
         }
     }
 
+    /// The exit status to record. Only an executor that reported the exit
+    /// itself knows one; every other loss has no status to give.
     pub(crate) fn exit_code(&self) -> Option<i32> {
         match self {
             Self::ExitUndelivered { exit_code, .. } => *exit_code,
@@ -473,16 +525,24 @@ impl ProcessLoss {
     }
 }
 
+/// What a set of advertised cells says about one running terminal's process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TerminalLiveness {
+    /// The executor holding the terminal's environment reports it running.
     Alive,
+    /// Nothing here can answer, or the answer belongs to another path: the
+    /// executor is away, the advertisement predates the process, or recovery
+    /// owns the death. The terminal stays running.
     Unknown,
+    /// The advertisement contradicts the terminal being alive.
     Lost(ProcessLoss),
 }
 
+/// A running terminal's complete binding to the executor process behind it.
 #[derive(Debug, Clone)]
 pub(crate) struct ResidentTerminalBinding {
     pub(crate) id: String,
+    /// Also the executor's process key for this terminal.
     pub(crate) session_id: String,
     pub(crate) holder: String,
     pub(crate) incarnation_id: String,
@@ -496,6 +556,18 @@ fn cell_executor_name(cell: &PersistentCellState) -> String {
         .unwrap_or_else(|| cell.executor_id.clone())
 }
 
+/// Judge one running terminal against a set of advertised cells.
+///
+/// The cells may be the fleet's cached snapshot, which can predate the
+/// terminal's own start, so a `Lost` verdict from them is a suspicion that
+/// [`reconcile_running_terminal_liveness`] confirms against fresh evidence
+/// before acting. Judged against the cell a fenced probe just returned, the
+/// same verdict is that evidence.
+///
+/// `holder_routed` says whether the fleet still records some executor as
+/// holding the terminal's environment. A route outlives its executor's link, so
+/// a recorded route with no advertised cell is a machine that is away and may
+/// return with the process intact.
 pub(crate) fn judge_terminal_process(
     terminal: &ResidentTerminalBinding,
     cells: &[PersistentCellState],
@@ -514,6 +586,9 @@ pub(crate) fn judge_terminal_process(
         *incarnation == terminal.incarnation_id && cell.cell_epoch == terminal.cell_epoch
     }) {
         let executor = cell_executor_name(cell);
+        // A retirement ends every process in the environment, and says why
+        // better than anything the process's own record still shows. Only an
+        // exit the executor already recorded is more specific.
         let retired = |executor: String| {
             cell.residency
                 .as_ref()
@@ -538,12 +613,18 @@ pub(crate) fn judge_terminal_process(
             });
         }
         if process.generation < terminal.process_generation {
+            // An advertisement older than the start that bound this generation.
             return TerminalLiveness::Unknown;
         }
         return match &process.status {
             ResidentProcessStatus::Starting | ResidentProcessStatus::Running { .. } => {
                 retired(executor).unwrap_or(TerminalLiveness::Alive)
             }
+            // A death the executor attributes to losing itself, inside the
+            // epoch the terminal is fenced to, reaches the terminal's own
+            // handler, which hands it to recovery to be started again.
+            // Settling it here would take that restart away, unless the
+            // environment it would restart in was retired.
             ResidentProcessStatus::Exited {
                 executor_lost: true,
                 ..
@@ -588,15 +669,24 @@ pub(crate) fn judge_terminal_process(
     TerminalLiveness::Unknown
 }
 
+/// Confirm a suspected loss from the executor's answer to a fenced renewal sent
+/// after the suspicion arose.
+///
+/// The answer is authoritative and causally fresh: the executor reads its own
+/// current state under the fence, so it reflects every start it has already
+/// acknowledged. A renewal is what the terminal's heartbeat sends anyway, and
+/// it changes nothing about a residency that is not active, so asking cannot
+/// revive an environment awaiting reclaim.
 pub(crate) fn confirm_suspected_loss(
     terminal: &ResidentTerminalBinding,
     suspected: &ProcessLoss,
     answer: &ResidencyResult,
 ) -> Option<ProcessLoss> {
     match answer {
+        // The fence still matches: judge the process in the cell as it is now.
         ResidencyResult::State { cell } => {
-            // WHY: an executor's state answer omits its machine name, so the suspected one is
-            // kept and the verdict still says where the process was.
+            // An executor's own answer does not name the machine; the fleet
+            // stamps that on advertisements, like the one behind the suspicion.
             let mut cell = cell.clone();
             if cell.executor_display_name.is_none() && cell.executor_id.is_empty() {
                 cell.executor_display_name = suspected.executor().map(ToOwned::to_owned);
@@ -606,6 +696,8 @@ pub(crate) fn confirm_suspected_loss(
                 TerminalLiveness::Alive | TerminalLiveness::Unknown => None,
             }
         }
+        // The executor holds this environment under a newer epoch or another
+        // incarnation, so nothing from the terminal's own can still run.
         ResidencyResult::Failed {
             kind: ResidencyFailureKind::StaleEpoch,
             ..
@@ -617,6 +709,8 @@ pub(crate) fn confirm_suspected_loss(
                 executor: other.executor().unwrap_or("unknown").to_string(),
             },
         }),
+        // The executor the fleet routed to holds no such environment at all.
+        // A retirement already seen keeps its cause: the husk was swept.
         ResidencyResult::Failed {
             kind: ResidencyFailureKind::NotFound,
             ..
@@ -626,14 +720,30 @@ pub(crate) fn confirm_suspected_loss(
                 executor: suspected.executor().map(ToOwned::to_owned),
             },
         }),
+        // A retired residency refuses renewal as no longer active, which is
+        // the retirement the suspicion read, still in force.
         ResidencyResult::Failed {
             kind: ResidencyFailureKind::InvalidState,
             ..
         } if matches!(suspected, ProcessLoss::EnvironmentRetired { .. }) => Some(suspected.clone()),
+        // Unreachable, not active, refused for admission: none of these says
+        // anything about whether the process runs.
         _ => None,
     }
 }
 
+/// The fresh evidence a lease that nothing advertises must wait for.
+///
+/// A loss with an advertised cell is confirmed by probing that cell's executor.
+/// A lease no connected executor advertises and no route records cannot be
+/// probed, because there is nowhere to send the probe, and the cached snapshot
+/// that shows its absence may predate the terminal's start. So the absence must
+/// survive [`Self::FRESH_SNAPSHOTS`] further snapshots from every connected
+/// executor. An executor keeps at most one outbound snapshot, superseded rather
+/// than queued and taken by its single writer only when sent, so the first
+/// snapshot to arrive after the suspicion may be one that was already waiting,
+/// but the second was built after the first had been sent, and therefore after
+/// the start response that preceded the suspicion.
 #[derive(Debug, Default)]
 pub(crate) struct ProcessLossWatch {
     unroutable_since: HashMap<String, HashMap<String, SnapshotReceipt>>,
@@ -642,6 +752,9 @@ pub(crate) struct ProcessLossWatch {
 impl ProcessLossWatch {
     const FRESH_SNAPSHOTS: u64 = 2;
 
+    /// Record that `terminal_id`'s lease looks gone with nowhere to probe, and
+    /// answer whether every connected executor has since delivered enough
+    /// fresh snapshots for that absence to be true.
     pub(crate) fn unroutable_loss_confirmed(
         &mut self,
         terminal_id: &str,
@@ -658,6 +771,8 @@ impl ProcessLossWatch {
                     Some(then) if then.generation == now.generation => {
                         now.received.saturating_sub(then.received)
                     }
+                    // A link opened since the suspicion: everything it
+                    // delivered postdates it.
                     _ => now.received,
                 };
                 delivered >= Self::FRESH_SNAPSHOTS
@@ -705,6 +820,23 @@ async fn running_resident_terminals(db: &LocalDb) -> DbResult<Vec<ResidentTermin
     .await
 }
 
+/// Settle every running executor-backed terminal whose process its executor has
+/// shown to be gone.
+///
+/// A terminal's exit normally arrives as a process event fenced to the exact
+/// cell epoch the terminal started in. Some deaths never produce such an event:
+/// an executor that restarts reports its lost processes only under the cell's
+/// new epoch, and an environment released or replaced underneath a terminal
+/// reports nothing for it at all. Without this pass those rows stayed `running`
+/// indefinitely, and a `waitFor` on their exit never resolved.
+///
+/// The fleet's cached snapshot only raises a suspicion, because it can predate
+/// the terminal's start. A suspicion is acted on only once fresh evidence
+/// confirms it: a fenced probe of the executor that advertises the environment,
+/// or, where nothing advertises it, absence that persists through snapshots
+/// provably built after the suspicion ([`ProcessLossWatch`]).
+///
+/// Returns how many terminals this pass settled.
 pub(crate) async fn reconcile_running_terminal_liveness(
     orch: &Orchestrator,
     watch: &mut ProcessLossWatch,
@@ -720,6 +852,8 @@ pub(crate) async fn reconcile_running_terminal_liveness(
     let mut settled = 0;
     for terminal in terminals {
         let holder = ResidencyHolder::parse_storage_key(&terminal.holder);
+        // A holder this build cannot parse is one it cannot look up a route
+        // for, so it is treated as routed: unknown, never lost.
         let holder_routed = holder
             .as_ref()
             .is_none_or(|holder| orch.fleet.residency_route_executor(holder).is_some());
@@ -861,6 +995,8 @@ mod tests {
         );
     }
 
+    /// The moment of loss is stamped once: a second delivery of the same death
+    /// does not move the clock.
     #[tokio::test]
     async fn fencing_into_recovery_stamps_the_moment_of_loss_once() {
         let db = Arc::new(seeded_lease_db("terminal-host-lost-at.db").await);
@@ -894,6 +1030,7 @@ mod tests {
         );
         assert!(first > 5);
 
+        // An advertised heartbeat only ever lowers it.
         lower_lost_at_to_heartbeat(&db, "running", 9_000)
             .await
             .unwrap();
@@ -904,6 +1041,10 @@ mod tests {
         assert_eq!(lost_at(db.clone()).await, Some(3));
     }
 
+    /// The transition that makes recovery reachable at all. Before this, a
+    /// terminal whose executor went away was finalized as exited, so the
+    /// reconcile loop — which acts only on `recovering` rows — never saw it and
+    /// the restart had to be asked for by hand.
     #[tokio::test]
     async fn an_executor_loss_fences_a_running_terminal_into_recovery() {
         let db = Arc::new(seeded_lease_db("terminal-host-mark-recovering.db").await);
@@ -914,18 +1055,26 @@ mod tests {
                 .unwrap(),
             TerminalRecovery::Fenced
         );
+        // A second delivery of the same death moves nothing — but it must say
+        // that recovery already holds the terminal, not merely that this call
+        // changed no row. The caller releases the environment on the second
+        // answer and retains it on the first, so collapsing them costs the
+        // pending restart the cell it was going to start in.
         assert_eq!(
             mark_terminal_recovering(db.clone(), "s-running".into())
                 .await
                 .unwrap(),
             TerminalRecovery::AlreadyRecovering
         );
+        // A terminal that already ended is not dragged back into recovery, and
+        // is reported as something recovery does not hold.
         assert_eq!(
             mark_terminal_recovering(db.clone(), "s-exited".into())
                 .await
                 .unwrap(),
             TerminalRecovery::NotRecoverable
         );
+        // A session with no row at all is likewise nothing to recover.
         assert_eq!(
             mark_terminal_recovering(db.clone(), "s-absent".into())
                 .await
@@ -942,6 +1091,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "recovering");
+        // The environment binding survives: it is what the restart starts into,
+        // and clearing it here would leave recovery with nowhere to go.
         assert_eq!(holder, Some("lease-running".to_string()));
     }
 
@@ -962,6 +1113,11 @@ mod tests {
         assert_eq!(terminals[2].created_at, 10);
     }
 
+    /// This listing is what draws the facet strip, so a terminal missing from it
+    /// is a terminal the user cannot reach. A thread's job has no issue and no
+    /// execution, and joining them inwards dropped every thread-owned terminal:
+    /// the operator's thread terminal ran, accepted typing, and had no chip
+    /// (CAIRN-3841).
     #[tokio::test]
     async fn a_threads_running_terminal_is_listed_and_names_its_thread() {
         let db = active_terminal_db().await;
@@ -976,11 +1132,13 @@ mod tests {
         assert_eq!(thread.slug.as_deref(), Some("thread-term"));
         assert_eq!(thread.project_key, "p");
         assert_eq!(thread.project_id, "p");
+        // No issue coordinate to report, and the thread named instead of it.
         assert_eq!(thread.issue_id, None);
         assert_eq!(thread.issue_number, None);
         assert_eq!(thread.exec_seq, None);
         assert_eq!(thread.thread_name.as_deref(), Some("thread-ux"));
 
+        // An issue node's terminal keeps its own coordinate and claims no thread.
         let node = terminals
             .iter()
             .find(|terminal| terminal.id == "job-terminal")
@@ -989,6 +1147,9 @@ mod tests {
         assert_eq!(node.thread_name, None);
     }
 
+    /// Resolution teardown keeps a terminal whose retention or capture could
+    /// not be recorded pending, and the lifecycle sweep retries it without
+    /// stopping work the issue reopened.
     #[tokio::test]
     async fn completed_producers_keep_pending_terminal_and_batch_cleanup_retryable() {
         use cairn_core::issues::status::SettlementOutcome;
@@ -1032,6 +1193,8 @@ mod tests {
             cairn_core::surface_testing::surface_ports(),
         )
         .build();
+        // The fixture resolved the issue by raw SQL, so it records the owed
+        // cleanup the resolve write would have.
         orch.db
             .local
             .write(|conn| {
@@ -1114,6 +1277,7 @@ mod tests {
             output.is_capturing(),
             "retry never fabricates an exit or output barrier"
         );
+        // Model an authoritative exit arriving between settlement attempts.
         orch.db
             .local
             .execute(
@@ -1212,6 +1376,9 @@ mod tests {
     }
 }
 
+/// Start the owner-loss clock for leases retained by executors across this host's
+/// restart. Cleanup waits the full heartbeat plus reclaim window regardless of
+/// when the terminal process itself exited.
 pub fn schedule_exited_terminal_lease_recovery(orch: Orchestrator) {
     let started = start_owner_recovery_clock();
     cairn_common::task::spawn(async move {
@@ -1280,6 +1447,13 @@ pub struct ActiveTerminal {
     exec_seq: Option<i32>,
     project_key: String,
     created_at: i64,
+    /// The thread this terminal's job belongs to, when its owner is a thread
+    /// rather than an issue node. A thread has no issue, so `issue_number` is
+    /// then `None` and there is no issue coordinate to route or label by; this
+    /// names where the terminal lives instead. It takes precedence over the
+    /// other coordinates rather than being a fallback for their absence: a
+    /// thread's *task* runs in a synthetic delegation execution and so still
+    /// reports an `exec_seq`.
     thread_name: Option<String>,
 }
 
@@ -1340,6 +1514,17 @@ pub async fn create_pty(
     .await
 }
 
+/// Deliver what an operator typed or pasted into the terminal pane.
+///
+/// This is command delivery into the same job residence an agent's append targets,
+/// so it takes the same alignment-aware path: pressing Enter after a logical write
+/// must execute against the new content, not against whatever the shell's checkout
+/// held when it spawned. The cost lands per delivered line rather than per
+/// keystroke, because the delimiter predicate gates it.
+///
+/// `submit: false` — the pane sends exactly what the user produced, including the
+/// `\r` an Enter key emits, and appending a newline here would submit a line the
+/// user had not finished.
 pub async fn write_pty(
     orch: &Orchestrator,
     session_id: String,
@@ -1575,6 +1760,8 @@ pub async fn get_job_terminals(db: &DbState, job_id: String) -> Result<Vec<JobTe
         .collect())
 }
 
+/// The session and status of the terminal a close names, or `None` when it is
+/// already gone.
 async fn terminal_close_session(
     db: Arc<LocalDb>,
     terminal_id: String,
@@ -1588,6 +1775,12 @@ async fn terminal_close_session(
     .map_err(|error| error.to_string())
 }
 
+/// Close a terminal tab: take the terminal off every live surface and remove it.
+///
+/// An exited terminal has nothing left to stop or release, so it is removed
+/// directly. A live one is fenced as `closing` first, then stopped, released and
+/// deleted; when its environment cannot be reached now, the lifecycle reconcile
+/// loop finishes that ordering later.
 pub async fn close_job_terminal(orch: &Orchestrator, terminal_id: String) -> Result<(), String> {
     let Some((session_id, status)) =
         terminal_close_session(orch.db.local.clone(), terminal_id.clone()).await?
@@ -1632,6 +1825,11 @@ pub async fn close_job_terminal(orch: &Orchestrator, terminal_id: String) -> Res
 pub async fn get_running_terminals(db: &DbState) -> Result<Vec<ActiveTerminal>, String> {
     db.local.read(|conn| Box::pin(async move {
         let mut all = Vec::new();
+        // Owner-aware in the same shape as `home_uri_for_job_conn`: a thread's
+        // job has no issue and no execution, so joining them inwards silently
+        // dropped every thread-owned terminal from this listing. That listing is
+        // what draws the facet strip, so a thread terminal ran with no chip to
+        // reach it by (CAIRN-3841).
         let mut rows = conn.query("SELECT jt.id, jt.session_id, jt.command, jt.job_id, j.issue_id, i.number, COALESCE(i.project_id, j.project_id), jt.slug, j.node_name, e.seq, p.key, jt.created_at, t.name FROM job_terminals jt JOIN jobs j ON j.id = jt.job_id LEFT JOIN issues i ON i.id = j.issue_id LEFT JOIN jobs parent ON parent.id = j.parent_job_id LEFT JOIN threads t ON t.id = COALESCE(j.thread_id, parent.thread_id) JOIN projects p ON p.id = COALESCE(i.project_id, j.project_id) LEFT JOIN executions e ON e.id = j.execution_id WHERE jt.status = 'running' AND jt.job_id IS NOT NULL ORDER BY jt.created_at DESC", ()).await?;
         while let Some(row) = rows.next().await? {
             all.push((row.i64(11)?, ActiveTerminal { id: row.text(0)?, session_id: row.text(1)?, command: row.text(2)?, job_id: row.opt_text(3)?, issue_id: row.opt_text(4)?, issue_number: row.opt_i64(5)?.map(|v| v as i32), project_id: row.text(6)?, slug: row.opt_text(7)?, node_name: row.opt_text(8)?, exec_seq: row.opt_i64(9)?.map(|v| v as i32), project_key: row.text(10)?, created_at: row.i64(11)?, thread_name: row.opt_text(12)? }));

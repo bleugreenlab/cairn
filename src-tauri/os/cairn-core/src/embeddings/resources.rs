@@ -558,7 +558,6 @@ async fn settle_page(
         .collect()
     };
 
-    let guard = keeper.guard(generation).await.ok_or(PageFailure::Gate)?;
     let mut settled = Settled::default();
     let mut missing: Vec<ResourceTarget> = Vec::new();
     for target in targets {
@@ -603,21 +602,13 @@ async fn settle_page(
         }
     }
 
-    drop(guard);
-    let embed = |texts: Vec<String>| async move {
-        if keeper.generation() != generation {
-            return Err(EmbedFailure::Superseded);
-        }
-        keeper
-            .embedder()
-            .embed_at(
-                generation,
-                Lane::Background,
-                Corpus::Resources,
-                Purpose::Document,
-                texts,
-            )
-            .await
+    let embed = |texts: Vec<String>| {
+        keeper.embedder().embed(
+            Lane::Background,
+            Corpus::Resources,
+            Purpose::Document,
+            texts,
+        )
     };
     for chunk in chunks(&missing) {
         let texts: Vec<String> = chunk.iter().map(|target| target.text.clone()).collect();
@@ -668,7 +659,6 @@ async fn store(
     embedded: &Embedded,
     settled: &mut Settled,
 ) -> Result<(), PageFailure> {
-    let _guard = keeper.guard(generation).await.ok_or(PageFailure::Gate)?;
     for (target, embedding) in targets.iter().zip(embedded.vectors.iter()) {
         queries::upsert_resource_embedding_for_text_async(
             keeper.db(),
@@ -758,7 +748,6 @@ impl ResourceSweep {
                 Step::Idle
             };
         }
-        let generation = self.keeper.generation();
         let Some(key) = embedder.active(Corpus::Resources) else {
             return Step::Idle;
         };
@@ -766,6 +755,7 @@ impl ResourceSweep {
             return Step::Wait(RETRY_SECS);
         };
         let since = (!consented).then_some(boundary);
+        let generation = self.keeper.generation();
 
         if self
             .walk

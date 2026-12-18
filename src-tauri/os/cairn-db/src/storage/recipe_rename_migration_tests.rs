@@ -1,3 +1,7 @@
+//! The `recipe_build_chore` migration (tenet 1526) relabels stored recipe ids:
+//! an execution by whether its snapshot ran a planner, everything else by the
+//! plain mapping, with no id left meaning both recipes.
+
 use super::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 
 fn snapshot(id: &str, name: &str, planner: bool) -> String {
@@ -147,6 +151,9 @@ async fn executions_are_relabelled_by_what_they_ran_and_the_rest_by_the_mapping(
         .await,
         ["chore -", "- build", "- host-1"]
     );
+    // Both old ids on one key: the old `build` moves out first. A row whose
+    // destination is held is retired where no recipe reads it, never left
+    // under an id the new recipes answer to; nothing is dropped.
     assert_eq!(
         texts(
             &db,
@@ -161,6 +168,8 @@ async fn executions_are_relabelled_by_what_they_ran_and_the_rest_by_the_mapping(
         ]
     );
 
+    // The ledger applies it once: a second run changes nothing, though the
+    // plain mapping alone would carry `build` on to `chore`.
     assert!(migrate(&db).await.is_empty());
     assert_eq!(texts(&db, relabelled).await, after);
     assert_eq!(

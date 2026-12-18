@@ -1,3 +1,19 @@
+//! The one JSON encoding of a stored row, shared by the project export and the
+//! history pack.
+//!
+//! An `events` row leaves the database as JSON in two places: the export's
+//! `tables/events.jsonl` and a history pack's `events` section. Both build the
+//! object here, in two halves that match when each half's inputs exist:
+//! [`event_columns_object`] runs while the row is in hand (inside the page's
+//! read), and [`finish_event_object`] once reconstruction has decided what the
+//! row's `data` is (after the read has released). The same stored row therefore
+//! encodes to the same bytes in either place, which is what lets a pack row be
+//! checked against an export row and a pack-sourced read against a hot one.
+//!
+//! [`stored_value`] is the typed inverse of [`json_value`], driven by the
+//! column's declared type: a `BLOB` column was written as base64 text and
+//! decodes back to bytes.
+
 use base64::Engine;
 use serde_json::{json, Map, Value as Json};
 use turso::Value;
@@ -5,8 +21,13 @@ use turso::Value;
 use crate::models::Event;
 use crate::storage::events::Reconstruction;
 
+/// The two `events` columns whose exported value is decided by reconstruction
+/// rather than read from the row: `data` becomes the reconstructed text and
+/// `data_blob` is null.
 pub const RECONSTRUCTED_COLUMNS: [&str; 2] = ["data", "data_blob"];
 
+/// One stored value as JSON. A blob is base64 text; a non-finite real, which
+/// JSON cannot carry, is null.
 pub fn json_value(value: &Value) -> Json {
     match value {
         Value::Null => Json::Null,
@@ -19,6 +40,11 @@ pub fn json_value(value: &Value) -> Json {
     }
 }
 
+/// The stored value a [`json_value`] encoding came from, given the column's
+/// declared type. A `BLOB` column's base64 text decodes back to bytes (text
+/// that is not base64 stays text, which is what the column would have held had
+/// it been written as text). A number is an integer when it was one and a real
+/// otherwise, so a real holding a whole number stays real.
 pub fn stored_value(value: &Json, decl_type: &str) -> Value {
     match value {
         Json::Null => Value::Null,
@@ -38,6 +64,9 @@ pub fn stored_value(value: &Json, decl_type: &str) -> Value {
     }
 }
 
+/// A fetched `events` row as its output object, every column but
+/// [`RECONSTRUCTED_COLUMNS`], keyed by column name. `values` is index-aligned
+/// with `columns`.
 pub fn event_columns_object(columns: &[String], values: &[Value]) -> Map<String, Json> {
     let mut object = Map::with_capacity(columns.len() + 4);
     for (name, value) in columns.iter().zip(values) {
@@ -48,6 +77,20 @@ pub fn event_columns_object(columns: &[String], values: &[Value]) -> Map<String,
     object
 }
 
+/// Complete an [`event_columns_object`] with what reconstruction made of the
+/// row: `data` is the reconstructed text, `data_blob` is null, `reconstruction`
+/// labels the outcome, and a row reconstruction could not resolve also carries
+/// `unresolved: true` and its archival columns exactly as `stored`, so whatever
+/// the reader could not resolve stays in the record for someone who can.
+///
+/// A withheld row carries no stored form: the label wins over the outcome
+/// underneath it, so a quarantined credential is never copied out.
+///
+/// A restored git-coordinate read that did not verify under the current
+/// composition also carries `verification` ([`verification_label`]) beside the
+/// `restored` label: its data is complete, which is what `restored` tells a
+/// reader that knows nothing more, and a decoder that predates the key ignores
+/// it rather than refusing the pack.
 pub fn finish_event_object(
     object: &mut Map<String, Json>,
     stored: &Event,
@@ -72,9 +115,11 @@ pub fn finish_event_object(
     }
 }
 
-// WHY: every restored read shares `restored`: a decoder refuses a label it
-// does not know, so a new label would make this build's packs unreadable to
-// the build before it.
+/// The `reconstruction` label [`finish_event_object`] writes for an outcome.
+///
+/// Every restored read shares `restored`, however it verified: a pack decoder
+/// refuses a label it does not know, so a new label would make every pack
+/// written by this build unreadable to the build before it.
 pub fn outcome_label(outcome: Reconstruction) -> &'static str {
     match outcome {
         Reconstruction::Stored => "stored_plain",
@@ -87,6 +132,8 @@ pub fn outcome_label(outcome: Reconstruction) -> &'static str {
     }
 }
 
+/// The `verification` label of a restored read that did not verify under the
+/// current composition, or `None` for every other outcome.
 pub fn verification_label(outcome: Reconstruction) -> Option<&'static str> {
     match outcome {
         Reconstruction::RestoredLegacy => Some("restored_legacy"),
@@ -95,6 +142,10 @@ pub fn verification_label(outcome: Reconstruction) -> Option<&'static str> {
     }
 }
 
+/// The outcome an [`outcome_label`] and optional [`verification_label`] name.
+///
+/// An unknown `verification` on a restored row comes from a newer build, and
+/// the row is still restored, so it decodes as [`Reconstruction::Restored`].
 pub fn outcome_from_labels(label: &str, verification: Option<&str>) -> Option<Reconstruction> {
     Some(match (label, verification) {
         ("stored_plain", _) => Reconstruction::Stored,
@@ -114,6 +165,7 @@ pub fn outcome_from_labels(label: &str, verification: Option<&str>) -> Option<Re
     })
 }
 
+/// The archival columns of an unresolved row exactly as stored.
 pub fn stored_form(event: &Event) -> Json {
     json!({
         "storage_mode": event.storage_mode,
@@ -142,6 +194,7 @@ mod tests {
         ];
         for (value, decl) in cases {
             let encoded = json_value(&value);
+            // Through text, as a pack line carries it.
             let reparsed: Json = serde_json::from_str(&encoded.to_string()).unwrap();
             assert_eq!(stored_value(&reparsed, decl), value, "{decl} {encoded}");
         }
@@ -178,6 +231,9 @@ mod tests {
         }
     }
 
+    /// The build before this one knows only the five labels, so the two new
+    /// outcomes must reach it as `restored`; and a verification this build does
+    /// not know reads as restored rather than refusing the pack.
     #[test]
     fn new_outcomes_stay_readable_to_older_and_newer_decoders() {
         assert_eq!(outcome_label(Reconstruction::RestoredLegacy), "restored");

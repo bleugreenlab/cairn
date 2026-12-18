@@ -134,8 +134,6 @@ impl<'de> Deserialize<'de> for SlotScope {
 pub struct SlotField {
     pub name: String,
     pub label: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub optional: bool,
 }
 
 /// Which consumer a filing names. The bound form, with the consumer's
@@ -318,10 +316,6 @@ pub struct SecretSlotFacts {
     pub next_generation: u64,
     #[serde(default)]
     pub mcp: Option<SlotMcpFacts>,
-    /// The operator filed this card from Settings → Storage, so its scope,
-    /// consumer and audience are the spec's and a supply binds nothing else.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub binding_fixed: bool,
 }
 
 /// The prompt the desktop's Touch ID check shows, built natively from the
@@ -704,8 +698,7 @@ mod tests {
             target(&payload).slot.fields[0],
             SlotField {
                 name: "accessKeyId".into(),
-                label: "accessKeyId".into(),
-                optional: false,
+                label: "accessKeyId".into()
             }
         );
         // An omitted scope.
@@ -847,7 +840,6 @@ mod tests {
             .map(|i| SlotField {
                 name: format!("f{i}"),
                 label: "F".into(),
-                optional: false,
             })
             .collect();
         assert!(many.validate().is_err());

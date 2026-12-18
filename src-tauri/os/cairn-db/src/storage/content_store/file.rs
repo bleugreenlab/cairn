@@ -1,3 +1,31 @@
+//! The private database's content store: content-addressed objects in a
+//! directory on the local filesystem.
+//!
+//! This is where the private database's heavy archival bytes live once they
+//! leave `cairn.db`: the framed per-execution range packs and the system-prompt
+//! and system-init segment blobs, each a file named by the sha256 of its bytes.
+//! It is the private counterpart of the team's brokered store, and archival and
+//! reconstruction reach both through the one [`ContentStore`] trait.
+//!
+//! # Layout
+//!
+//! ```text
+//! <root>/CAIRN-ARCHIVE          marker, written when the store creates <root>
+//! <root>/objects/ab/abcdef...   one object per sha256, fanned out by its first byte
+//! <root>/tmp/<random>           in-flight writes, renamed into objects/
+//! ```
+//!
+//! # Offline
+//!
+//! A root without its marker, or one that cannot be read, is offline: every
+//! `get` and `put` returns [`ContentStoreError::Offline`] naming the root, and
+//! readers degrade to their labeled stubs. The store creates the root (and its
+//! marker) only when it opens, and only when the root is absent and its parent
+//! exists. A configured volume that is not mounted therefore reads as offline
+//! instead of being silently replaced by an empty directory, and a root that
+//! goes away while the process runs stays offline rather than being recreated
+//! empty under the objects that point into it.
+
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,20 +35,34 @@ use async_trait::async_trait;
 
 use super::{content_hash, ContentStore, ContentStoreError};
 
+/// The marker file whose presence makes a root an archive.
 pub const ARCHIVE_MARKER: &str = "CAIRN-ARCHIVE";
 
+/// The marker's content: the layout format this store reads and writes.
 const MARKER_CONTENT: &str = "cairn content archive\nformat 1\n";
 
 const OBJECTS_DIR: &str = "objects";
 const TMP_DIR: &str = "tmp";
 
+/// A content-addressed store over a filesystem directory. Every filesystem
+/// call runs on the blocking pool.
 pub struct FileContentStore {
     root: PathBuf,
+    /// Opened with [`Self::open_read_only`]: every `put` is refused.
     read_only: bool,
+    /// Hashes whose object already failed its integrity check, so a corrupt
+    /// object read in a loop logs once.
     warned: Mutex<HashSet<String>>,
 }
 
 impl FileContentStore {
+    /// Open the store at `root`, creating it when it is absent and its parent
+    /// exists, and clearing writes a crash left in `tmp/`. Never fails: a root
+    /// that cannot be used opens offline, and [`Self::status`] says why.
+    ///
+    /// Create only where no archive has been before: a database that already
+    /// points into an archive opens it with [`Self::open_existing`], so a
+    /// missing archive reads as offline instead of as an empty one.
     pub fn open(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         if let Err(error) = create_if_absent(&root) {
@@ -29,6 +71,8 @@ impl FileContentStore {
         Self::open_existing(root)
     }
 
+    /// Open the store at `root` without ever creating it: an absent root is
+    /// offline.
     pub fn open_existing(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         if online(&root).is_ok() {
@@ -41,6 +85,10 @@ impl FileContentStore {
         }
     }
 
+    /// Open the store at `root` to read it beside the process that owns it, as
+    /// a rehearsal on a database clone reads the live archive. Never creates the
+    /// root, never touches `tmp/` (the owner may be mid-write there), and
+    /// refuses every `put`.
     pub fn open_read_only(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -53,6 +101,7 @@ impl FileContentStore {
         &self.root
     }
 
+    /// `Ok` when the root carries its marker and can be read.
     pub fn status(&self) -> Result<(), ContentStoreError> {
         online(&self.root)
     }
@@ -129,8 +178,9 @@ fn create_if_absent(root: &Path) -> std::io::Result<()> {
     let Some(parent) = root.parent().filter(|parent| parent.is_dir()) else {
         return Ok(());
     };
-    // WHY: a root without its marker reads as offline for good, so the marker is written
-    // before the root is renamed into place.
+    // Build the root beside its final name and rename it into place, so a crash
+    // never leaves a root without its marker (which would read as offline
+    // forever).
     let staging = parent.join(format!(
         ".{}.creating-{}",
         root.file_name()
@@ -150,6 +200,7 @@ fn create_if_absent(root: &Path) -> std::io::Result<()> {
             sync_dir(parent);
             Ok(())
         }
+        // Another opener won the race; its root is as good as ours.
         Err(_) if online(root).is_ok() => {
             let _ = std::fs::remove_dir_all(&staging);
             Ok(())
@@ -179,6 +230,8 @@ fn clear_tmp(root: &Path) {
     }
 }
 
+/// The object path for `hash`. A key is a lowercase hex digest, which is also
+/// what keeps it from naming anything outside `objects/`.
 fn object_path(root: &Path, hash: &str) -> Result<PathBuf, ContentStoreError> {
     let well_formed = hash.len() >= 4
         && hash
@@ -218,6 +271,8 @@ fn put_blocking(root: &Path, hash: &str, bytes: &[u8]) -> Result<(), ContentStor
 
 fn put_object(root: &Path, hash: &str, bytes: &[u8]) -> Result<(), ContentStoreError> {
     let path = object_path(root, hash)?;
+    // An object that cannot verify could never be read back: refuse it here
+    // rather than store bytes under a key they do not hash to.
     if content_hash(bytes) != hash {
         return Err(ContentStoreError::Io(format!(
             "archive put for {hash}: the bytes do not hash to their key"
@@ -244,8 +299,8 @@ fn put_object(root: &Path, hash: &str, bytes: &[u8]) -> Result<(), ContentStoreE
     }
     match std::fs::rename(&tmp, &path) {
         Ok(()) => {}
-        // WHY: a concurrent put may already have installed this object; when the rename
-        // fails and a verified object is in place, it holds the same bytes.
+        // A concurrent put of the same object landed first (a rename onto an
+        // existing file fails on Windows). Its bytes are ours.
         Err(_) if verified_at(&path, hash) => {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -258,8 +313,8 @@ fn put_object(root: &Path, hash: &str, bytes: &[u8]) -> Result<(), ContentStoreE
     Ok(())
 }
 
-// WHY: std::fs cannot open a directory on Windows to sync it, so there the rename is
-// left unsynced.
+/// Make a rename durable. Directories cannot be opened for sync on Windows,
+/// where the rename is already durable once it returns.
 fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(handle) = std::fs::File::open(dir) {
@@ -318,6 +373,7 @@ mod tests {
         std::fs::write(&object, b"tampered").unwrap();
         assert_eq!(store.get(&hash).await.unwrap(), None);
         assert_eq!(store.get(&hash).await.unwrap(), None);
+        // A re-put repairs it.
         store.put(&hash, b"payload").await.unwrap();
         assert_eq!(store.get(&hash).await.unwrap().unwrap(), b"payload");
     }
@@ -447,6 +503,7 @@ mod tests {
     }
 }
 
+/// Cache-only format, intentionally not an archive marker.
 pub const CACHE_MARKER: &str = "CAIRN-CONTENT-CACHE";
 const CACHE_FORMAT: &[u8] = b"cairn disposable content cache\nformat 1\n";
 const CACHE_LOCK: &str = "cache.lock";
@@ -457,10 +514,10 @@ pub struct CacheEntry {
     pub modified: std::time::SystemTime,
 }
 
+/// Exclusive maintenance capability. Methods are blocking: callers must retain
+/// this value through blocking-pool completion, including when cancelled.
 pub struct CacheContentStore {
     root: PathBuf,
-    // WHY: dropping this releases the lock, so a caller keeps the store until the blocking
-    // work it spawned finishes, even when cancelled.
     _lock: std::fs::File,
 }
 
@@ -490,6 +547,7 @@ fn regular(path: &Path) -> Result<std::fs::Metadata, ContentStoreError> {
 }
 
 impl CacheContentStore {
+    /// Never adopts an existing directory. Lock precedes tmp cleanup.
     pub fn open(root: PathBuf) -> Result<Self, ContentStoreError> {
         let root = if root.is_absolute() {
             root
@@ -535,8 +593,6 @@ impl CacheContentStore {
         }
         let store = Self { root, _lock: lock };
         store.validate()?;
-        // WHY: tmp/ can hold another opener's in-flight writes, so it is swept only under the
-        // lock.
         for entry in std::fs::read_dir(store.root.join(TMP_DIR)).map_err(|_| cache_error())? {
             let entry = entry.map_err(|_| cache_error())?;
             if entry.file_type().map_err(|_| cache_error())?.is_file() {

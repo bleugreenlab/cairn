@@ -1,3 +1,5 @@
+//! Artifact query operations.
+
 use crate::turso::params;
 use serde_json::Value;
 
@@ -31,6 +33,10 @@ pub fn artifact_from_row(row: &crate::turso::Row) -> Result<Artifact, DbError> {
     })
 }
 
+/// The chain and version job `job_id`'s parked resume gate waits on, when its
+/// producer's `write` is parked on one ([`crate::pending_artifact_gate_sql!`]).
+/// At most one is: establishing a resume-gate wait refuses a second for the
+/// same job (`durable_suspend::insert_as`).
 pub async fn pending_resume_gate_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
@@ -56,6 +62,8 @@ pub async fn pending_resume_gate_conn(
     }
 }
 
+/// Whether job `job_id` has stopped on its own resume gate and waits on its
+/// gate owner ([`crate::parked_on_resume_gate_sql!`]).
 pub async fn parked_on_resume_gate_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
@@ -102,8 +110,12 @@ pub async fn list(db: &LocalDb, job_id: &str) -> Result<Vec<Artifact>, String> {
     .map_err(|e| db_error("Failed to list artifacts", e))
 }
 
-// WHY: version counts per output name, so ordering across names by version would
-// let a patched living doc outrank a fresh terminal output; order by write recency.
+/// The job's most recently written artifact, across all output names. `version`
+/// is scoped per `(job_id, output_name)`, so ordering by version would compare
+/// version numbers across unrelated names (a ctx-self living doc patched to v3
+/// would outrank a freshly created terminal output at v1). Order by write
+/// recency instead: `created_at` (seconds) with `rowid` as the monotonic
+/// insertion-order tiebreaker for same-second writes.
 pub async fn get_latest(db: &LocalDb, job_id: &str) -> Result<Option<Artifact>, String> {
     let job_id = job_id.to_string();
     db.query_opt(
@@ -121,6 +133,12 @@ pub async fn get_latest(db: &LocalDb, job_id: &str) -> Result<Option<Artifact>, 
     .map_err(|e| db_error("Failed to get latest artifact", e))
 }
 
+/// The latest version within a single name's chain. Unlike [`get_latest`]
+/// (which orders across names by write recency), `version` is scoped per
+/// `(job_id, output_name)`, so within one name the highest version is the
+/// newest — order by `version DESC`. This mirrors the resource-layer
+/// `get_named_artifact_for_job` and lets the frontend address a named artifact
+/// (`.../{node}/board`, `/plan`) even when it is not the node's latest output.
 pub async fn get_named(
     db: &LocalDb,
     job_id: &str,
@@ -186,6 +204,12 @@ pub async fn list_for_issue(db: &LocalDb, issue_id: &str) -> Result<Vec<Artifact
     .map_err(|e| db_error("Failed to list artifacts for issue", e))
 }
 
+/// The latest artifact per (job, output name) for every job a thread owns:
+/// whatever its tasks returned, and its session's history from before a thread
+/// kept no artifacts.
+///
+/// The issue-scoped sibling above is the same query under the other owner
+/// column; a thread's jobs carry no `issue_id`, so it could never see them.
 pub async fn list_for_thread(db: &LocalDb, thread_id: &str) -> Result<Vec<Artifact>, String> {
     let thread_id = thread_id.to_string();
     db.query_all(
@@ -213,6 +237,18 @@ pub async fn list_for_thread(db: &LocalDb, thread_id: &str) -> Result<Vec<Artifa
     .map_err(|e| db_error("Failed to list artifacts for thread", e))
 }
 
+/// Raw stored `data` JSON of a node-less call's CONTRACTED return artifact.
+///
+/// The return artifact IS an ephemeral call's completion contract, so the two
+/// result-delivery seams — the synchronous `?wait` behind the harness `agent()`
+/// await (`resources::node::terminal_call_body`) and the replay journal
+/// (`orchestrator::lifecycle::maybe_journal_call_result`) — must read the artifact
+/// the call was contracted to write, keyed on
+/// `output_name = output_contract.artifact_name()`, NOT just any artifact the run
+/// happened to produce. A call that wrote some other named artifact but never its
+/// `return` must resolve to failure, not that unrelated row (CAIRN-2677). Falls
+/// back to the latest artifact overall ONLY when the job carries no
+/// `output_contract` (a legacy/non-call case that never named one).
 pub async fn contracted_return_artifact_data(db: &LocalDb, job_id: &str) -> Option<String> {
     let required_name = db
         .query_opt_text(
@@ -289,6 +325,10 @@ mod latest_recency_tests {
 
     #[tokio::test]
     async fn latest_is_most_recent_name_not_highest_version() {
+        // A coordinator-shaped job: a ctx-self `board` patched to v2, then a
+        // terminal `create-pr` written later at v1. `version` is per-name, so the
+        // board outranks create-pr by version number; recency ordering must still
+        // return the newly written create-pr.
         let db = crate::storage::migrated_test_db("latest-recency-name.db").await;
         seed_job(&db).await;
         insert_artifact(&db, "board-1", "board", 1, 10).await;
@@ -302,6 +342,8 @@ mod latest_recency_tests {
 
     #[tokio::test]
     async fn rowid_breaks_same_timestamp_ties_by_insertion_order() {
+        // Same-second writes: created_at ties, so the monotonic `rowid` tiebreaker
+        // must pick the last-inserted row (the create-pr), not the highest version.
         let db = crate::storage::migrated_test_db("latest-recency-tie.db").await;
         seed_job(&db).await;
         insert_artifact(&db, "board-1", "board", 1, 5).await;
@@ -314,6 +356,9 @@ mod latest_recency_tests {
 
     #[tokio::test]
     async fn get_named_returns_requested_name_not_recency_winner() {
+        // Two names present: a `board` patched to v2, then a `create-pr` written
+        // later. `get_latest` returns create-pr by recency; `get_named` must
+        // return the requested name's latest version regardless of recency.
         let db = crate::storage::migrated_test_db("get-named.db").await;
         seed_job(&db).await;
         insert_artifact(&db, "board-1", "board", 1, 10).await;
@@ -337,6 +382,8 @@ mod latest_recency_tests {
         assert!(get_named(&db, "j", "missing").await.unwrap().is_none());
     }
 
+    /// Persist a node-less call's default `return` output contract on job `j` and
+    /// return the contracted artifact name.
     async fn set_return_contract(db: &LocalDb) -> String {
         let contract = crate::models::DelegatedOutputContract {
             schema_type: crate::models::OutputSchema::Preset("return".to_string()),
@@ -356,6 +403,7 @@ mod latest_recency_tests {
 
     #[tokio::test]
     async fn contracted_read_returns_the_return_artifact() {
+        // A call under its return contract that wrote `return` resolves with it.
         let db = crate::storage::migrated_test_db("contracted-return.db").await;
         seed_job(&db).await;
         let name = set_return_contract(&db).await;
@@ -368,6 +416,9 @@ mod latest_recency_tests {
 
     #[tokio::test]
     async fn contracted_read_ignores_a_non_return_artifact() {
+        // A call under its return contract that wrote a DIFFERENT named artifact
+        // (e.g. `plan`) but never `return` must resolve to failure (None here),
+        // not that unrelated row — the review gap this closes (CAIRN-2677).
         let db = crate::storage::migrated_test_db("contracted-non-return.db").await;
         seed_job(&db).await;
         set_return_contract(&db).await;
@@ -377,6 +428,7 @@ mod latest_recency_tests {
 
     #[tokio::test]
     async fn contracted_read_falls_back_when_job_has_no_contract() {
+        // A job with no persisted output_contract falls back to any artifact.
         let db = crate::storage::migrated_test_db("contracted-fallback.db").await;
         seed_job(&db).await;
         insert_artifact(&db, "a1", "answer", 1, 1).await;
@@ -388,6 +440,8 @@ mod latest_recency_tests {
 
     #[tokio::test]
     async fn single_name_chain_returns_highest_version() {
+        // The common single-artifact node is unaffected: recency ordering returns
+        // the latest version of the only name, exactly as version-ordering did.
         let db = crate::storage::migrated_test_db("latest-recency-single.db").await;
         seed_job(&db).await;
         insert_artifact(&db, "plan-1", "plan", 1, 10).await;
@@ -399,6 +453,9 @@ mod latest_recency_tests {
         assert_eq!(latest.version, 3);
     }
 
+    /// A thread's artifacts are reachable by the thread, not by an issue: its
+    /// jobs carry no `issue_id`, so the issue-scoped listing could never see the
+    /// session's history or what its tasks returned.
     #[tokio::test]
     async fn thread_listing_returns_the_latest_per_name_for_every_job_the_thread_owns() {
         let db = crate::storage::migrated_test_db("artifacts-for-thread.db").await;

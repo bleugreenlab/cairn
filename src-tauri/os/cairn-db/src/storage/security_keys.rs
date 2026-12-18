@@ -1,3 +1,25 @@
+//! The protected registry of security keys enrolled for operator approvals.
+//!
+//! One row per enrolled credential, scoped to this desktop installation and its
+//! operator credential ([`SecurityKeyScope`]); every lookup and mutation names
+//! that scope. A row holds the raw credential id, which for a nonresident key
+//! can wrap private-key material, and the canonical COSE public key. Neither
+//! leaves this module except through [`ProtectedSecurityKey`], which has no
+//! serialization and a redacted `Debug`; the listing type
+//! [`SecurityKeySummary`] carries no material at all. The tables are refused to
+//! every generic read ([`super::PROTECTED_TABLES`]).
+//!
+//! Storage verifies no cryptography. [`activate_conn`] records that the caller
+//! verified a possession assertion; [`advance_counter_conn`] applies the
+//! counter rule to a counter the caller read from an assertion it verified.
+//! What storage does enforce, in code and again by trigger: a key moves only
+//! pending -> active -> revoked, a revoked key never changes and is never
+//! deleted, its material never changes, a raw credential is enrolled at most
+//! once per scope (so a revoked one can never return), and the counter's
+//! high-water mark never decreases. Enrollment and revocation are journaled
+//! with their principal and appearance in the same transaction as the state
+//! change, and both require a fresh, undelegated device-owner verification.
+
 use cairn_common::identity::{
     AppearanceSnapshot, PrincipalPosition, PrincipalRef, VerificationMethod, VerificationStatus,
 };
@@ -15,6 +37,10 @@ const LABEL_MAX_CHARS: usize = 64;
 const CREDENTIAL_ID_MAX_BYTES: usize = 1023;
 const ATTESTATION_FORMAT_MAX_BYTES: usize = 32;
 
+/// The opaque registry reference: `security-key:sk_<32 lowercase hex>` for a
+/// FIDO2 key, `mac-key:mk_<32 lowercase hex>` for a Mac Secure Enclave key.
+/// A typed record id as Cairn's credential references admit one. Random,
+/// never derived from the credential, so it reveals nothing about the key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct SecurityKeyId(String);
@@ -45,16 +71,21 @@ impl SecurityKeyId {
         &self.0
     }
 
+    /// Whether this names a Mac Secure Enclave key rather than a FIDO2 key.
     pub fn is_mac_key(&self) -> bool {
         self.0.starts_with(MAC_ID_PREFIX)
     }
 
+    /// A Mac key's bare record id, `mk_<32 hex>`: the form on the wire between
+    /// the runner and the desktop, and the one its signatures cover
+    /// (`mac_key::assertion_message`). `None` for a FIDO2 key.
     pub fn mac_record_id(&self) -> Option<&str> {
         self.0
             .strip_prefix("mac-key:")
             .filter(|_| self.is_mac_key())
     }
 
+    /// The registry reference for a Mac key's bare record id.
     pub fn from_mac_record_id(record: &str) -> Option<Self> {
         Self::parse(&format!("mac-key:{record}")).filter(Self::is_mac_key)
     }
@@ -66,6 +97,8 @@ impl std::fmt::Display for SecurityKeyId {
     }
 }
 
+/// Why a value was refused before it reached the database. Names the field,
+/// never the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum SecurityKeyInputError {
     #[error("security key installation id must be 1..=200 bytes of printable text")]
@@ -89,6 +122,8 @@ fn printable(text: &str, max_bytes: usize) -> bool {
         && !text.chars().any(char::is_control)
 }
 
+/// The local installation and desktop operator credential a key is enrolled
+/// under. Rows of one scope are invisible to every other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityKeyScope {
     installation_id: String,
@@ -122,6 +157,7 @@ impl SecurityKeyScope {
     }
 }
 
+/// The operator's display name for a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct SecurityKeyLabel(String);
@@ -143,6 +179,9 @@ impl SecurityKeyLabel {
     }
 }
 
+/// A credential as enrollment produced it: the raw credential id and the
+/// public key, validated by the shared canonical COSE decoder to be of the
+/// algorithm it claims. Its `Debug` names only the algorithm.
 #[derive(Clone)]
 pub struct CredentialMaterial {
     credential_id: Vec<u8>,
@@ -182,6 +221,9 @@ impl std::fmt::Debug for CredentialMaterial {
     }
 }
 
+/// The attestation enrollment returned, captured as evidence and never
+/// verified: it says what the authenticator claimed, not that the claim is
+/// genuine hardware.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnverifiedAttestation {
     format: String,
@@ -211,11 +253,14 @@ impl UnverifiedAttestation {
     }
 }
 
+/// A key to record as pending, before its possession is established.
 #[derive(Debug, Clone)]
 pub struct NewSecurityKey {
     pub scope: SecurityKeyScope,
     pub label: SecurityKeyLabel,
     pub material: CredentialMaterial,
+    /// The signature counter in the registration's authenticator data; the
+    /// initial high-water mark (0: the key reported none).
     pub registration_counter: u32,
     pub attestation: UnverifiedAttestation,
     pub created_at_ms: i64,
@@ -267,6 +312,8 @@ fn parse_algorithm(text: &str) -> DbResult<KeyAlgorithm> {
     }
 }
 
+/// The registry's one value for a FIDO2 key's `kind`, so a listing reader
+/// never mistakes a Mac key for a USB key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum Fido2Kind {
     #[default]
@@ -274,6 +321,8 @@ pub enum Fido2Kind {
     Fido2,
 }
 
+/// A FIDO2 key as the settings list shows it: no credential id, public key or
+/// counter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SecurityKeySummary {
     pub kind: Fido2Kind,
@@ -281,8 +330,12 @@ pub struct SecurityKeySummary {
     pub label: SecurityKeyLabel,
     pub state: SecurityKeyState,
     pub algorithm: KeyAlgorithm,
+    /// The attestation statement format the key returned, captured unverified.
     pub attestation_format: String,
+    /// The authenticator model the key claimed, as a UUID; unverified.
     pub aaguid: String,
+    /// Whether an attestation certificate chain was captured (its digest is
+    /// kept; the chain was never checked).
     pub attestation_chain_captured: bool,
     pub created_at_ms: i64,
     pub activated_at_ms: Option<i64>,
@@ -290,13 +343,18 @@ pub struct SecurityKeySummary {
     pub last_used_at_ms: Option<i64>,
 }
 
+/// A key as the runner's verifier needs it. Holds the raw credential id; not
+/// serializable, and its `Debug` names no material.
 #[derive(Clone)]
 pub struct ProtectedSecurityKey {
     pub id: SecurityKeyId,
     pub state: SecurityKeyState,
     pub credential_id: Vec<u8>,
+    /// Decoded from the stored COSE key on every read; a row whose key does not
+    /// decode, or disagrees with its algorithm column, is an error.
     pub public_key: PublicKey,
     pub rp_id: String,
+    /// The highest nonzero signature counter accepted; 0 when none was seen.
     pub sign_count: u32,
 }
 
@@ -413,12 +471,17 @@ pub(super) async fn all<T>(
     Ok(out)
 }
 
+/// What [`insert_pending`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingInsert {
     Inserted(SecurityKeyId),
+    /// The credential is already enrolled in this scope, in any state; a
+    /// revoked credential is never enrolled again.
     DuplicateCredential,
 }
 
+/// Record a freshly registered key as pending. It authorizes nothing until
+/// [`activate_conn`].
 pub async fn insert_pending(db: &LocalDb, key: &NewSecurityKey) -> DbResult<PendingInsert> {
     let key = key.clone();
     db.write(move |conn| {
@@ -477,6 +540,9 @@ pub async fn insert_pending_conn(
     Ok(PendingInsert::Inserted(id))
 }
 
+/// Delete a key that never became active (an abandoned or failed enrollment).
+/// `false` when no pending key of that id is in the scope; an active or
+/// revoked key is never deleted.
 pub async fn discard_pending(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -492,6 +558,8 @@ pub async fn discard_pending(
     Ok(changed == 1)
 }
 
+/// The verification a FIDO2 key's enrollment or removal needs: a fresh
+/// device-owner check where no Mac key is active, or this Mac's key.
 const FIDO2_MANAGEMENT: &[VerificationMethod] = &[
     VerificationMethod::DeviceOwnerAuthentication,
     VerificationMethod::MacSecureEnclaveUserPresence,
@@ -533,11 +601,14 @@ pub(super) fn to_json<T: Serialize>(value: &T) -> DbResult<String> {
     serde_json::to_string(value).map_err(|e| DbError::internal(e.to_string()))
 }
 
+/// An act the journal records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecurityKeyAct {
     Enrolled,
     Revoked,
+    /// A first Mac key enrolled on a device-owner check alone, with no
+    /// security key to vouch for it; announced to the operator.
     MacKeyEnrolledUnvouched,
     ForcedRemovalRequested,
     ForcedRemovalCancelled,
@@ -571,8 +642,13 @@ impl SecurityKeyAct {
     }
 }
 
+/// How many of the newest journal entries one management read returns. The
+/// journal itself keeps every entry; this bounds only the read.
 pub const JOURNAL_READ_BOUND: i64 = 100;
 
+/// One journal entry as key management reads it: the stored row's id, the
+/// key's opaque registry reference, the act and when it was recorded. The
+/// row's principal and appearance never leave storage through it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SecurityKeyEvent {
     pub id: String,
@@ -593,6 +669,7 @@ pub(super) fn event(row: &Row) -> DbResult<SecurityKeyEvent> {
     })
 }
 
+/// Journal an act and return the entry exactly as stored.
 pub(super) async fn journal_conn(
     conn: &TrackedConnection,
     id: &SecurityKeyId,
@@ -623,6 +700,7 @@ pub(super) async fn journal_conn(
     Ok(entry)
 }
 
+/// The journal entry of one act on one key in the scope.
 async fn event_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -648,6 +726,8 @@ async fn event_conn(
     .await
 }
 
+/// The state and counter of one key in a scope, read inside the caller's
+/// transaction.
 async fn state_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -669,17 +749,29 @@ async fn state_conn(
     Ok(Some((SecurityKeyState::parse(&state)?, count)))
 }
 
+/// Whether a nonzero `observed` counter is acceptable over `high_water`.
 fn counter_admits(observed: u32, high_water: u32) -> bool {
     observed == 0 || observed > high_water
 }
 
+/// What [`activate_conn`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Activation {
+    /// With the enrollment's journal entry.
     Activated(SecurityKeyEvent),
+    /// No pending key of that id in the scope: absent, already active, or
+    /// revoked (which never becomes active again).
     NotPending,
+    /// The possession assertion's nonzero counter was not above the
+    /// registration's.
     CounterNotAbove { high_water: u32 },
 }
 
+/// Make a pending key active and journal its enrollment, in the caller's
+/// transaction. The caller has verified a fresh possession assertion by this
+/// key; `possession_counter` is that assertion's signature counter. Storage
+/// checks no signature: it applies the state change, the counter rule and the
+/// attribution, which must be the operator's fresh device-owner verification.
 pub async fn activate_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -726,13 +818,20 @@ pub async fn activate_conn(
     Ok(Activation::Activated(entry))
 }
 
+/// What [`revoke_conn`] did. Both revoked outcomes carry the removal's
+/// journal entry: this call's, or the earlier one that already revoked it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Revocation {
     Revoked(SecurityKeyEvent),
     AlreadyRevoked(SecurityKeyEvent),
+    /// No active key of that id in the scope (absent or still pending; a
+    /// pending key is discarded, not revoked).
     NotActive,
 }
 
+/// Revoke an active key and journal it, in the caller's transaction. Works
+/// whether or not the key is connected: it ends the registry record, and does
+/// not claim to erase anything from the authenticator.
 pub async fn revoke_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -777,14 +876,26 @@ pub async fn revoke_conn(
     Ok(Revocation::Revoked(entry))
 }
 
+/// What [`advance_counter_conn`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CounterAdvance {
+    /// The nonzero counter was above the high-water mark, which is now it.
     Advanced { previous: u32, now: u32 },
+    /// The key reported 0, meaning it keeps no counter. The high-water mark is
+    /// unchanged and replay rests on the single-use challenge.
     NoCounter,
+    /// A nonzero counter at or below the high-water mark: a replayed or cloned
+    /// assertion, refused.
     NotAbove { high_water: u32 },
+    /// No active key of that id in the scope.
     NotActive,
 }
 
+/// Apply one verified assertion's counter to a key, in the caller's
+/// transaction (the one that consumes its ceremony). Every admitted outcome
+/// writes the key's row, stamping `last_used_at_ms`, so a revocation or a
+/// second use committing concurrently conflicts with this transaction instead
+/// of both committing over a stale read.
 pub async fn advance_counter_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -827,6 +938,9 @@ pub async fn advance_counter_conn(
     })
 }
 
+/// What key management reads, in one snapshot: every FIDO2 key and every Mac
+/// key in the scope, oldest first with revoked tombstones included, and the
+/// scope's newest [`JOURNAL_READ_BOUND`] journal entries, newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SecurityKeyRegistry {
     pub keys: Vec<SecurityKeySummary>,
@@ -834,6 +948,8 @@ pub struct SecurityKeyRegistry {
     pub journal: Vec<SecurityKeyEvent>,
 }
 
+/// Settles a forced removal that has come due first, so the listing never
+/// shows a key the runner's clock has already removed.
 pub async fn registry(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<SecurityKeyRegistry> {
     let scope = scope.clone();
     db.write(move |conn| {
@@ -852,9 +968,14 @@ pub async fn registry(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<Securi
             )
             .await?;
             let mac_keys = super::mac_keys::summaries_conn(conn, &scope).await?;
+            // The journal has no scope of its own: an entry belongs to the
+            // scope of the key it names.
             let journal = all(
                 conn,
                 &format!(
+                    // Newest inserted first, as `mac_keys::journal_of_conn`
+                    // explains; across keys this is insertion order, not a
+                    // claim about which concurrent act committed first.
                     "SELECT {EVENT_COLUMNS} FROM security_key_events e \
                      JOIN security_keys k ON k.id=e.key_id \
                      WHERE k.installation_id=?1 AND k.credential_scope=?2 \
@@ -877,6 +998,7 @@ pub async fn registry(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<Securi
     .await
 }
 
+/// One key's summary, in the caller's transaction.
 pub async fn summary_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -894,6 +1016,8 @@ pub async fn summary_conn(
     .await
 }
 
+/// The scope's active FIDO2 keys: the allow-list a ceremony offers. Mac keys
+/// are never on it.
 pub async fn active_keys(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -923,6 +1047,8 @@ pub async fn active_keys_conn(
     .await
 }
 
+/// The key in the scope enrolled with this raw credential id, in any state, so
+/// the caller refuses a revoked or pending one by name.
 pub async fn protected_by_credential(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -953,6 +1079,7 @@ pub async fn protected_by_credential_conn(
     .await
 }
 
+/// The key in the scope with this registry id, in any state.
 pub async fn protected_conn(
     conn: &TrackedConnection,
     scope: &SecurityKeyScope,
@@ -1106,6 +1233,11 @@ mod tests {
         .unwrap()
     }
 
+    /// The whole lifecycle and its counter rule: a key activates once under a
+    /// device-owner attribution, journaled atomically; zero never moves the
+    /// high-water mark and nonzero must exceed it (jumps allowed); a revoked
+    /// key is a tombstone no function or direct statement can revive, rewrite
+    /// or delete.
     #[tokio::test]
     async fn a_key_moves_forward_only_and_its_counter_never_falls() {
         let db = migrated_test_db("security_keys_lifecycle").await;
@@ -1198,6 +1330,7 @@ mod tests {
             (removal.act, removal.at_ms),
             (SecurityKeyAct::Revoked, 3_000)
         );
+        // A repeated removal answers with the stored entry of the first.
         assert_eq!(
             revoke(&db, &scope, &id).await,
             Revocation::AlreadyRevoked(removal)
@@ -1225,6 +1358,9 @@ mod tests {
         assert!(listed[0].attestation_chain_captured);
     }
 
+    /// A raw credential is enrolled once per scope, in any state, so a revoked
+    /// credential cannot be re-inserted and reactivated; another scope neither
+    /// sees nor can change the first scope's keys.
     #[tokio::test]
     async fn keys_are_unique_per_scope_and_invisible_across_scopes() {
         let db = migrated_test_db("security_keys_scope").await;
@@ -1279,6 +1415,9 @@ mod tests {
         assert!(discard_pending(&db, &other, &elsewhere).await.unwrap());
     }
 
+    /// Management's journal read returns only the scope's entries, newest
+    /// first and capped, each exactly as journaled and naming no principal,
+    /// appearance or credential.
     #[tokio::test]
     async fn the_journal_read_is_scoped_bounded_and_redacted() {
         let db = migrated_test_db("security_keys_journal_read").await;
@@ -1339,6 +1478,8 @@ mod tests {
             assert!(!text.contains(secret), "{secret}");
         }
 
+        // Past the bound, only the newest entries are read. Raw rows keep the
+        // fixture to one transaction; the read does not inspect attribution.
         db.write(|conn| {
             Box::pin(async move {
                 for n in 0..JOURNAL_READ_BOUND {
@@ -1380,6 +1521,9 @@ mod tests {
         assert_eq!(journal.last().unwrap().id, "bulk-0");
     }
 
+    /// No ad hoc read (the path `cairn://db?sql=`, wake conditions and search
+    /// SQL take) reaches a protected table, however the name is spelled; the
+    /// product's own reads still do.
     #[tokio::test]
     async fn ad_hoc_reads_never_reach_the_registry() {
         let db = migrated_test_db("security_keys_ad_hoc").await;

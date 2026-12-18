@@ -1,3 +1,18 @@
+//! Reading one statement's `EXPLAIN` bytecode for the ways it walks a wide row.
+//!
+//! Plain `EXPLAIN`, never `EXPLAIN QUERY PLAN`: the pinned engine's query plan
+//! omits trigger and foreign-key-action subprograms entirely, which is how
+//! cairn/5907's trigger bodies scanned 272,699 rows behind a passing plan pin.
+//! The bytecode lists every subprogram after the main program, each starting
+//! again at address 0 and ending in a `Halt` whose p4 reads `trigger` or `fk
+//! action`.
+//!
+//! The engine's comment column names what each instruction touches, so the
+//! classifier needs little from the schema: `OpenRead` reads `table=<t>, …` or
+//! `index=<i>, …` (a foreign-key check writes `=<i>, …`), `Column` reads
+//! `r[n]=<t>.<col>`, and only `OpenWrite`, whose comment is `root=N; iDb=0`,
+//! has to be resolved by root page.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::storage::DbResult;
@@ -5,8 +20,10 @@ use crate::turso::{Connection, Row, Value};
 
 use super::registry::WideRowTable;
 
+/// How many instructions an excerpt may carry.
 const EXCERPT_LINES: usize = 12;
 
+/// One row of an `EXPLAIN` listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instr {
     pub addr: i64,
@@ -33,6 +50,7 @@ impl Instr {
         })
     }
 
+    /// `addr opcode p1 p2 p3 comment`, as an excerpt shows it.
     pub fn render(&self) -> String {
         let line = format!(
             "{:>3} {} {} {} {} {}",
@@ -59,12 +77,14 @@ fn text(row: &Row, idx: usize) -> DbResult<String> {
     })
 }
 
+/// A statement's bytecode, split into its main program and its subprograms.
 #[derive(Debug, Clone, Default)]
 pub struct Listing {
     programs: Vec<Vec<Instr>>,
 }
 
 impl Listing {
+    /// Split a listing wherever the address restarts at 0.
     pub fn new(instrs: impl IntoIterator<Item = Instr>) -> Self {
         let mut programs: Vec<Vec<Instr>> = Vec::new();
         for instr in instrs {
@@ -80,14 +100,17 @@ impl Listing {
         self.programs.first().map_or(&[], Vec::as_slice)
     }
 
+    /// Trigger bodies and foreign-key actions, in the order the engine lists them.
     pub fn subprograms(&self) -> &[Vec<Instr>] {
         self.programs.get(1..).unwrap_or(&[])
     }
 
+    /// Every instruction of every program.
     pub fn instrs(&self) -> impl Iterator<Item = &Instr> {
         self.programs.iter().flatten()
     }
 
+    /// The whole listing, one `opcode comment` per line, for an assertion message.
     pub fn render(&self) -> String {
         let mut out = String::new();
         for (index, program) in self.programs.iter().enumerate() {
@@ -103,7 +126,8 @@ impl Listing {
     }
 }
 
-// WHY: the pinned engine compiles `?` without a bound value, so EXPLAIN binds nothing.
+/// `EXPLAIN <sql>` on `conn`. Placeholders need no binding: the engine compiles
+/// `?` without values.
 pub async fn explain(conn: &Connection, sql: &str) -> DbResult<Listing> {
     let mut rows = conn.query(format!("EXPLAIN {sql}"), ()).await?;
     let mut instrs = Vec::new();
@@ -113,6 +137,7 @@ pub async fn explain(conn: &Connection, sql: &str) -> DbResult<Listing> {
     Ok(Listing::new(instrs))
 }
 
+/// What an `OpenRead` or `OpenWrite` cursor is positioned over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Object {
     Table(String),
@@ -120,12 +145,14 @@ pub enum Object {
 }
 
 impl Object {
+    /// The table whose rows this object reaches.
     pub fn table(&self) -> &str {
         match self {
             Self::Table(table) | Self::Index { table, .. } => table,
         }
     }
 
+    /// The object's own name: its table's, or its index's.
     pub fn name(&self) -> &str {
         match self {
             Self::Table(name) | Self::Index { name, .. } => name,
@@ -133,22 +160,34 @@ impl Object {
     }
 }
 
+/// Where a wide table's columns sit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WideLayout {
+    /// Column names by position, as `PRAGMA table_info` numbers them, which is
+    /// the position a `Column` instruction's p2 reads.
     pub columns: Vec<String>,
+    /// The position of the first blob column: a read at or past it walks the
+    /// row's overflow chain.
     pub first_blob: usize,
 }
 
+/// The little of the schema the classifier cannot read from the bytecode.
 #[derive(Debug, Clone, Default)]
 pub struct SchemaView {
     by_root: HashMap<i64, Object>,
     index_table: HashMap<String, String>,
+    /// Each unique index and its key column count, for an `OpenWrite` cursor,
+    /// whose p4 does not describe its key the way an `OpenRead`'s does.
     unique: HashMap<String, Option<usize>>,
+    /// Each unique index's key columns by name, in key order: what an address
+    /// step's declared key is compared with ([`point_lookup`]).
     unique_columns: HashMap<String, Vec<String>>,
     wide: HashMap<String, WideLayout>,
 }
 
 impl SchemaView {
+    /// Read the view from `conn`: every table and index from `sqlite_master`,
+    /// and the column layout of each `registry` table the database has.
     pub async fn load(conn: &Connection, registry: &[WideRowTable]) -> DbResult<Self> {
         let mut view = Self::default();
         let mut rows = conn
@@ -227,10 +266,12 @@ impl SchemaView {
         Ok(view)
     }
 
+    /// The layout of `table`, when it is a registered wide table here.
     pub fn wide(&self, table: &str) -> Option<&WideLayout> {
         self.wide.get(table)
     }
 
+    /// What sits at root page `root` of this database.
     pub fn object_at_root(&self, root: i64) -> Option<&Object> {
         self.by_root.get(&root)
     }
@@ -241,26 +282,49 @@ fn is_unique_index_sql(sql: &str) -> bool {
     words.next().as_deref() == Some("CREATE") && words.next().as_deref() == Some("UNIQUE")
 }
 
+/// How an address step's statement reaches its row ([`point_lookup`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyForm {
+    /// An equality on every column of the declared key: one index entry, or
+    /// one rowid.
     Point,
+    /// The highest entry under every column of the declared key but the last:
+    /// the head of a chain whose last key column counts versions. One reverse
+    /// seek that reads one entry and never steps.
     ChainHead,
+    /// An edge alias selects the highest entry under an indexed prefix, with
+    /// rowid as the final tiebreaker. Unlike a canonical version chain, the
+    /// ordering columns themselves need not be unique.
     EdgeLatest { index: &'static str },
 }
 
+/// The verdict on one address step's statement: how its row is reached, and
+/// every shape that keeps it from being one fetch through the declared key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PointLookup {
+    /// The unique index the statement seeks, or `rowid`.
     pub via: Option<String>,
+    /// How many independently bounded seeks the statement issues.
     pub seeks: usize,
+    /// Each shape that disqualifies the statement, in bytecode order.
     pub problems: Vec<String>,
 }
 
 impl PointLookup {
+    /// Whether the statement is one fetch through the declared key.
     pub fn holds(&self) -> bool {
         self.problems.is_empty() && self.via.is_some()
     }
 }
 
+/// Whether `listing` (one address step's statement) reaches one row of `table`
+/// through `unique_key` and nothing else: every cursor is on `table`, an index
+/// cursor makes a point seek on a unique index whose columns are the key (or,
+/// for [`KeyForm::ChainHead`], one reverse seek on it), a table cursor is
+/// positioned by rowid, and nothing walks, range-seeks or sorts.
+///
+/// `rowid_alias` names the table's `INTEGER PRIMARY KEY` column, if it has
+/// one, so a key on that column is met by a rowid fetch.
 pub fn point_lookup(
     listing: &Listing,
     schema: &SchemaView,
@@ -371,6 +435,8 @@ pub fn point_lookup(
                 } else {
                     instr.p3
                 };
+                // A rowid an index cursor produced is that index's fetch; a
+                // rowid from a parameter is a key of its own.
                 if rowid_regs.contains(&reg) {
                     continue;
                 }
@@ -392,15 +458,19 @@ pub fn point_lookup(
     out
 }
 
-// WHY: the pinned engine compiles `ORDER BY <last> DESC LIMIT 1` over a key prefix as a
-// reverse seek with a limiter set to 1, whose exit lands past the step back, so one
-// entry is read.
+/// A chain head: a reverse seek (`SeekLE`/`SeekLT`) on every key column but
+/// the last, as `ORDER BY <last> DESC LIMIT 1` compiles, read exactly once.
+/// The program carries one limit, a `DecrJumpZero` whose register was set to
+/// 1, and that limit's exit lands past this cursor's step back, so the walk
+/// ends after the first entry it reads.
 fn is_chain_head_seek(program: &[Instr], at: usize, columns: usize) -> bool {
     let seek = &program[at];
     let prefix = matches!(seek_key_len(&seek.comment), Some(keys) if keys + 1 == columns);
     if !matches!(seek.opcode.as_str(), "SeekLE" | "SeekLT") || !prefix {
         return false;
     }
+    // The limiter must guard this cursor's own reverse step, not a
+    // different branch of a compound statement.
     let branch = &program[at + 1..];
     let Some(step) = branch
         .iter()
@@ -424,10 +494,20 @@ fn is_chain_head_seek(program: &[Instr], at: usize, columns: usize) -> bool {
     set_to_one && !set_otherwise
 }
 
+/// The rules, in the order a reader should care about them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Rule {
+    /// A wide table walked in full: by its own cursor, or through one of its
+    /// indexes while fetching each row. Whatever columns are read, every row's
+    /// first page is paid for, which is what 5864's first statement cost.
     WideScan,
+    /// A trigger body or foreign-key action walking a real table. A trigger
+    /// body is part of the statement that fires it, so it must be keyed to the
+    /// row that fired it (docs/database.md).
     TriggerScan,
+    /// An index or rowid range over a wide table that reads a column at or past
+    /// the first blob. Report-only: a bounded window over `events.data` is real
+    /// work, and bytecode cannot show the range's size (5876's shape).
     RangePastBlob,
 }
 
@@ -440,6 +520,7 @@ impl Rule {
         }
     }
 
+    /// Whether a finding under this rule fails a run that has not allowlisted it.
     pub const fn gating(self) -> bool {
         !matches!(self, Self::RangePastBlob)
     }
@@ -451,16 +532,21 @@ impl std::fmt::Display for Rule {
     }
 }
 
+/// One flagged shape in one statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub rule: Rule,
     pub table: String,
+    /// The column read past the blob, for `range-past-blob`.
     pub column: Option<String>,
+    /// The index the walk or seek goes through, when it goes through one.
     pub index: Option<String>,
+    /// The flagged instructions with two either side, at most twelve lines.
     pub excerpt: String,
 }
 
 impl Finding {
+    /// `rule on table[.column]`.
     pub fn subject(&self) -> String {
         match &self.column {
             Some(column) => format!("{} on {}.{column}", self.rule, self.table),
@@ -469,18 +555,29 @@ impl Finding {
     }
 }
 
+/// A range over an index, from a seek the loop steps away from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeSeek {
     pub index: String,
     pub table: String,
 }
 
+/// The classifier's verdict on one listing.
 #[derive(Debug, Clone, Default)]
 pub struct Classified {
     pub findings: Vec<Finding>,
+    /// Every table the statement opens, directly or through an index, in any
+    /// program. What the runner's staleness check calls "seen".
     pub tables: BTreeSet<String>,
+    /// Every index the statement reads through, in any program: one a `Rewind`,
+    /// `Last` or `Seek*` positions a cursor on. An index a write only maintains
+    /// is not here, so an index no sighted statement names has no reader.
     pub indexes: BTreeSet<String>,
+    /// Every stepped seek through an index that is not a point read, on any
+    /// table, wide or not.
     pub range_seeks: Vec<RangeSeek>,
+    /// An `Open` the schema view could not resolve. The caller refreshes the
+    /// view and classifies again; a second miss stands.
     pub unresolved: bool,
 }
 
@@ -497,6 +594,7 @@ impl Classified {
     }
 }
 
+/// Apply every rule to every program of `listing`.
 pub fn classify(listing: &Listing, schema: &SchemaView) -> Classified {
     let mut out = Classified::default();
     for (index, program) in listing.programs.iter().enumerate() {
@@ -510,15 +608,18 @@ pub fn classify(listing: &Listing, schema: &SchemaView) -> Classified {
 #[derive(Debug, Clone)]
 struct Cursor {
     object: Object,
+    /// The key columns an index cursor's `k(N, …)` declares, less the rowid.
     key_columns: Option<usize>,
 }
 
+/// One instruction that moves an index cursor's walk onto a table row.
 struct Fetch {
     from: i64,
     into: i64,
     into_table: Option<String>,
 }
 
+/// One `Column` or `ColumnRange` read of a table cursor.
 struct ColumnRead {
     at: usize,
     cursor: i64,
@@ -533,8 +634,8 @@ fn classify_program(
     schema: &SchemaView,
     out: &mut Classified,
 ) {
-    // WHY: the pinned engine reuses cursor numbers within one program, so a cursor's
-    // binding is the one in force where its instruction sits.
+    // Cursor numbers are per program and may be reused within one, so the
+    // binding is the one in force where each instruction sits.
     let mut cursors: HashMap<i64, Cursor> = HashMap::new();
     let mut walks: Vec<(usize, i64, Object)> = Vec::new();
     let mut seeks: Vec<(usize, i64, Object, bool)> = Vec::new();
@@ -642,8 +743,8 @@ fn classify_program(
             .any(|fetch| fetch.from == from && fetch.into_table.as_deref() == Some(table))
     };
 
-    // WHY: the pinned engine compiles `max(rowid)` as a Rewind or Last the loop never
-    // steps, which reads one row.
+    // A `Rewind` or `Last` the loop never steps from reads one row, which is
+    // how `max(rowid)` compiles; only a stepped cursor walks the table.
     for (at, cursor, object) in walks.iter().filter(|(_, cursor, _)| steps.contains(cursor)) {
         let table = object.table();
         let index = index_name(object);
@@ -729,9 +830,11 @@ fn index_name(object: &Object) -> Option<String> {
     }
 }
 
-// WHY: the pinned engine compiles `max(rowid)` as a Prev behind a Goto that nothing
-// targets. p2 can also hold a register, so this over-counts jumps, which errs toward
-// reporting.
+/// Whether control can reach `program[at]`: it does not sit straight after an
+/// unconditional `Goto`, or something jumps to it. `max(rowid)` compiles a
+/// `Prev` behind a `Goto` that nothing targets, so its loop never steps. p2 is
+/// a register or a column number for many opcodes, so this over-counts jumps,
+/// which errs toward reporting.
 fn is_reachable(program: &[Instr], at: usize) -> bool {
     let after_goto = at > 0 && program[at - 1].opcode == "Goto";
     let addr = program[at].addr;
@@ -741,8 +844,8 @@ fn is_reachable(program: &[Instr], at: usize) -> bool {
         })
 }
 
-// WHY: the pinned engine compiles `max(rowid)` with an IsNull ahead of the step back,
-// and a rowid is never NULL.
+/// An `IsNull` on a register a `RowId` loaded never jumps: a rowid is never
+/// NULL. The engine compiles `max(rowid)` with one ahead of a step back.
 fn is_rowid_null_test(program: &[Instr], instr: &Instr) -> bool {
     instr.opcode == "IsNull"
         && program
@@ -750,7 +853,7 @@ fn is_rowid_null_test(program: &[Instr], instr: &Instr) -> bool {
             .any(|load| load.opcode == "RowId" && load.p2 == instr.p1)
 }
 
-// WHY: the pinned engine names a subprogram's kind in the p4 of the Halt that ends it.
+/// `trigger` or `fk action`, from the `Halt` that ends a subprogram.
 fn subprogram_kind(program: &[Instr]) -> &str {
     program
         .iter()
@@ -759,8 +862,8 @@ fn subprogram_kind(program: &[Instr]) -> &str {
         .map_or("unnamed", |halt| halt.p4.as_str())
 }
 
-// WHY: the pinned engine names the object in an OpenRead's comment, but an OpenWrite's
-// comment is `root=N; iDb=0`, so an OpenWrite resolves by root page.
+/// What an `OpenRead`/`OpenWrite` opens: from its comment when it names the
+/// object, else from its root page.
 fn resolve_open(instr: &Instr, schema: &SchemaView) -> Option<Object> {
     let comment = instr.comment.trim();
     if let Some(rest) = comment.strip_prefix("table=") {
@@ -785,12 +888,14 @@ fn first_field(rest: &str) -> String {
         .to_string()
 }
 
+/// `k(N, …)` → the key's columns less the trailing rowid.
 fn key_columns(p4: &str) -> Option<usize> {
     let inner = p4.strip_prefix("k(")?;
     let count: usize = inner.split([',', ')']).next()?.trim().parse().ok()?;
     count.checked_sub(1)
 }
 
+/// `key=[a..b]` → how many registers the seek key spans.
 fn seek_key_len(comment: &str) -> Option<usize> {
     let range = comment.split("key=[").nth(1)?.split(']').next()?;
     let (start, end) = range.split_once("..")?;
@@ -798,8 +903,10 @@ fn seek_key_len(comment: &str) -> Option<usize> {
     end.checked_sub(start).map(|span| span + 1)
 }
 
-// WHY: the pinned engine compiles an equality on every key column as SeekGE then IdxGT
-// over the same registers.
+/// A seek is a point read, not a range, when it positions on the whole key of
+/// a unique index and the loop ends at the first key past it: `SeekGE` then
+/// `IdxGT` over the same registers, which is how an equality on every key
+/// column compiles. Anything else, including a rowid range, is a range.
 fn is_point_seek(cursor: &Cursor, program: &[Instr], at: usize, schema: &SchemaView) -> bool {
     let Object::Index { name, .. } = &cursor.object else {
         return false;

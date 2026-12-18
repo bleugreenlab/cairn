@@ -184,13 +184,11 @@ pub(crate) async fn tell(
             }
         }
     }
-    for requester in request.requesters.iter().filter(|requester| {
-        requester.active
-            && !requester.run_id.trim().is_empty()
-            && !answered_runs
-                .iter()
-                .any(|run| cairn_common::requests::same_run(run, &requester.run_id))
-    }) {
+    for requester in request
+        .requesters
+        .iter()
+        .filter(|requester| requester.active && !answered_runs.contains(&requester.run_id))
+    {
         let key = format!("not-started:{attempt_id}:{}", requester.id);
         if let Err(error) =
             super::delivery::notify_filer(orch, &requester.run_id, &key, &text).await

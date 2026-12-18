@@ -21,22 +21,6 @@ pub(crate) const RESOLVE_UNIX_ABI: i32 = 9;
 
 pub(crate) const ABSTRACT_SCOPE_ABI: i32 = 6;
 
-pub(crate) const GLOB_WRITE_GRANTS_REFUSED: &str = "a policy with glob write grants cannot run under Landlock, which grants whole existing directory trees and cannot match a path pattern";
-
-const BRANCH_PREVIEW_REFUSED: &str = "a branch-preview policy withholds the operator's home, which Landlock cannot enforce; previews run on macOS";
-
-fn unenforceable(policy: &SandboxPolicy) -> Option<&'static str> {
-    if matches!(policy.reach.reads, ReadScope::Withholding { .. })
-        || matches!(policy.reach.network, NetworkScope::Loopback { .. })
-    {
-        Some(BRANCH_PREVIEW_REFUSED)
-    } else if !policy.writable_regex.is_empty() {
-        Some(GLOB_WRITE_GRANTS_REFUSED)
-    } else {
-        None
-    }
-}
-
 fn handled_rights() -> BitFlags<AccessFs> {
     AccessFs::from_write(TARGET_ABI)
 }
@@ -127,13 +111,8 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         ),
         NetworkScope::Loopback { .. } => "loopback refused-on-linux".to_string(),
     };
-    let write_globs = if policy.writable_regex.is_empty() {
-        "none".to_string()
-    } else {
-        format!("refused-on-linux[{}]", policy.writable_regex.len())
-    };
     format!(
-        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={}",
+        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={}",
         version.map_or_else(|| "none".to_string(), |v| v.to_string()),
         if abstract_scoped { "AbstractUnixSocket" } else { "" },
         is_available(),
@@ -178,14 +157,19 @@ fn install_pre_exec_given(
     if let Some(reason) = unavailable {
         return Err(crate::fence_unavailable_error(&reason));
     }
-    if let Some(reason) = unenforceable(policy) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
-    }
     let runtime_mask = match user_runtime::host() {
         user_runtime::RuntimeMask::Masked(mask) => Some(mask.clone()),
         _ => None,
     };
     let (writable, resolvable) = rule_paths(policy);
+    if matches!(policy.reach.reads, ReadScope::Withholding { .. })
+        || matches!(policy.reach.network, NetworkScope::Loopback { .. })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a branch-preview policy withholds the operator's home, which Landlock cannot enforce; previews run on macOS",
+        ));
+    }
     let readable = match &policy.reach.reads {
         ReadScope::Broad => None,
         ReadScope::Allowlist { roots } => Some(roots.clone()),
@@ -342,52 +326,6 @@ mod tests {
         assert_eq!(refused.raw_os_error(), None);
         let message = refused.to_string();
         assert!(message.contains("no Landlock (ABI none)"), "{message}");
-    }
-
-    #[test]
-    fn a_policy_with_glob_write_grants_is_refused_unsupported() {
-        let policy = SandboxPolicy::for_service(
-            Path::new("/svc/state"),
-            &["/w/**/target/**".to_string()],
-            Vec::new(),
-        );
-        let mut command = std::process::Command::new("/bin/true");
-        let refused = install_pre_exec_given(&mut command, &policy, None)
-            .expect_err("a glob grant Landlock cannot express is refused");
-        assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(refused.raw_os_error(), None);
-        assert!(
-            refused.to_string().contains(GLOB_WRITE_GRANTS_REFUSED),
-            "{refused}"
-        );
-        assert_eq!(
-            crate::glob_write_grants_unenforceable(),
-            Some(GLOB_WRITE_GRANTS_REFUSED)
-        );
-    }
-
-    #[test]
-    fn a_service_policy_without_glob_grants_installs() {
-        let policy = SandboxPolicy::for_service(Path::new("/svc/state"), &[], Vec::new());
-        let mut command = std::process::Command::new("/bin/true");
-        install_pre_exec_given(&mut command, &policy, None).unwrap();
-    }
-
-    #[test]
-    fn enforcement_description_names_the_glob_write_refusal() {
-        let globbed = SandboxPolicy::for_service(
-            Path::new("/svc/state"),
-            &["/w/**/target/**".to_string()],
-            Vec::new(),
-        );
-        let described = enforcement_description(&globbed);
-        assert!(
-            described.contains("write-globs=refused-on-linux[1]"),
-            "{described}"
-        );
-        let plain = SandboxPolicy::for_service(Path::new("/svc/state"), &[], Vec::new());
-        let described = enforcement_description(&plain);
-        assert!(described.contains("write-globs=none"), "{described}");
     }
 
     #[test]

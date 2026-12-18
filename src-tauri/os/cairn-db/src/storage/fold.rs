@@ -1,10 +1,21 @@
+//! Folding the logical log by the shared rule.
+//!
+//! Every [`LocalDb`] disables the engine's own checkpoint, so a pass that
+//! writes in bulk folds the log itself: between batches it checks the log's
+//! size and folds once it passes the pass's threshold. A fold that cannot run
+//! now is skipped and counted, never waited on, so the pass keeps moving and a
+//! later check folds.
+
 use std::time::{Duration, Instant};
 
 use crate::storage::{CheckpointReport, DbResult, DrainBudget, LocalDb};
 
+/// The folds a pass made, and the largest logical log it saw.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FoldTally {
     pub folds: usize,
+    /// Folds that were due while an earlier attempt was still in the engine
+    /// or a declared maintenance read was open.
     pub skipped: usize,
     pub failed: usize,
     pub max: Duration,
@@ -12,6 +23,7 @@ pub struct FoldTally {
 }
 
 impl FoldTally {
+    /// Note the log's size without folding.
     pub fn observe(&mut self, db: &LocalDb) -> u64 {
         let log_bytes = db.logical_log_bytes();
         self.log_peak_bytes = self.log_peak_bytes.max(log_bytes);
@@ -19,6 +31,10 @@ impl FoldTally {
     }
 }
 
+/// Fold the logical log if it is past `fold_at_log_bytes`, no earlier attempt
+/// is still in the engine, and no declared maintenance read (the integrity
+/// sweep) is open. While either is, the fold is skipped and counted rather
+/// than waited on: the pass keeps moving and a later check folds.
 pub async fn fold_if_due(db: &LocalDb, fold_at_log_bytes: u64, tally: &mut FoldTally, pass: &str) {
     if tally.observe(db) < fold_at_log_bytes {
         return;
@@ -34,6 +50,9 @@ pub async fn fold_if_due(db: &LocalDb, fold_at_log_bytes: u64, tally: &mut FoldT
     record_fold(tally, outcome, started.elapsed(), pass);
 }
 
+/// Count one checkpoint call. A report naming a maintenance read is a skip,
+/// not a fold: the read registered after the pre-check above, or while this
+/// call waited for the checkpoint lock, and the checkpoint did not drain.
 fn record_fold(
     tally: &mut FoldTally,
     outcome: DbResult<CheckpointReport>,
@@ -91,6 +110,9 @@ mod tests {
         }
     }
 
+    /// A checkpoint that returns naming the integrity sweep, because the sweep
+    /// registered after the pre-check, is counted as a skip rather than a
+    /// failed fold.
     #[test]
     fn a_checkpoint_turned_away_by_a_maintenance_read_counts_as_a_skip() {
         let mut tally = FoldTally::default();
