@@ -1,11 +1,3 @@
-//! A node job's model: chosen once, at the job's own launch, and stored.
-//!
-//! Selection waits until the node launches because supply moves hourly and a
-//! constrained node (a reviewer) must read the model its upstream node
-//! actually stored. The stored record is the job's answer for the rest of its
-//! life: a resumed, continued or retried job reads it back and is never
-//! re-selected.
-
 use super::*;
 use crate::execution::model_selection::{
     effective_allotment, ResolvedConstraints, SelectionRecord, SelectionRefusal, SelectionSubject,
@@ -15,16 +7,6 @@ use cairn_config::allotment::NodeConstraints;
 use cairn_models::supply::CapacityRefusal;
 use cairn_models::types::catalog::VerbKind;
 
-/// Choose and store this job's model, unless it already has one.
-///
-/// Runs before the session is prepared (a node's cold start, and every
-/// resume), so the session row is opened on the chosen provider. A job that
-/// carries a model already (a launch pin written at job creation, an
-/// operator's edit) or a stored selection keeps it. A recipe node selects
-/// within its node's allotment under its constraints; a job outside any
-/// recipe node (a thread's session job) selects within its agent's. A refusal
-/// refuses the launch: [`SelectionRefusal::NoSupply`] holds it, and anything
-/// else fails it with the refusal's text.
 pub(super) fn select_job_model(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -44,29 +26,17 @@ pub(super) fn select_job_model(
     Ok(())
 }
 
-/// What a launch would store as its model. A pin stores its record beside the
-/// model it already carries; a selection writes the chosen model too.
 enum Choice {
     Pinned(SelectionRecord),
     Selected(SelectionRecord),
 }
 
-/// What `job_id`'s launch would run on and whether it would wait, asked
-/// without storing anything.
 #[derive(Debug, Default)]
 pub(crate) struct LaunchProbe {
-    /// The backend the launch runs on: its stored selection's, else the one
-    /// selection would choose now. `None` when neither answers.
     pub backend: Option<String>,
-    /// Why the launch would wait for supply, or `None` when it would launch
-    /// (or fail, which is its launch's to report).
     pub supply: Option<CapacityRefusal>,
 }
 
-/// Ask what `job_id`'s launch would run on and whether it would wait for
-/// supply if it launched now. Nothing is stored: this is how a held launch
-/// asks whether its time has come, and how pacing learns which backend a
-/// launch that has not selected yet would draw on.
 pub(crate) fn probe_launch(orch: &Orchestrator, job_id: &str) -> Result<LaunchProbe, String> {
     let owning_db = run_db({
         let dbs = orch.db.clone();
@@ -82,8 +52,6 @@ pub(crate) fn probe_launch(orch: &Orchestrator, job_id: &str) -> Result<LaunchPr
         job_id.to_string(),
         "Job not found",
     ))?;
-    // A stored selection is the job's answer for life, and `choose_job_model`
-    // answers nothing for it.
     if let Some(record) = orch.job_selection(job_id)? {
         return Ok(LaunchProbe {
             backend: Some(record.chosen.backend.as_str().to_string()),
@@ -128,8 +96,6 @@ fn choose_job_model(
         job_id: Some(job.id.clone()),
     };
 
-    // A pin is the job's choice: it stores a record like any other, so a
-    // constraint naming this job reads what it actually runs on.
     if let Some(pin) = pinned(
         job.model.as_deref(),
         agent.and_then(|agent| agent.selection.as_ref()),
@@ -153,10 +119,6 @@ fn choose_job_model(
     }
 }
 
-/// The model a job is pinned to: its launch fact, which wins (CAIRN-3798),
-/// else its snapshot agent's selection (the composer's or the snapshot
-/// editor's pin). The agent's selection supplies the provider when it names
-/// the same model.
 pub(crate) fn pinned(
     job_model: Option<&str>,
     agent: Option<&ModelSelection>,
@@ -191,9 +153,6 @@ fn load_snapshot(
     })
 }
 
-/// A job outside any recipe node selects once, at its first launch, within
-/// its agent's allotment. One that has already run on a provider stays
-/// there: choosing now would move a live conversation to another provider.
 fn select_host_model(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -227,10 +186,6 @@ fn select_host_model(
     .map_err(|refusal| refusal.context(format!("{agent_id} cannot launch")))
 }
 
-/// The provider of the session `job_id` is prepared to fork, when its current
-/// session forks another job's (a `session: fork` task) and has not started.
-/// A rotation successor also names a parent session, but continues its own
-/// job's conversation rather than forking one.
 fn forked_provider(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<Option<String>, String> {
     let job_id = job_id.to_string();
     run_db({
@@ -262,7 +217,6 @@ fn forked_provider(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<Option<Stri
     })
 }
 
-/// Whether any session of `job_id` has been confirmed by a provider.
 fn has_run_on_a_provider(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     let job_id = job_id.to_string();
     run_db({
@@ -287,8 +241,6 @@ fn has_run_on_a_provider(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool,
     })
 }
 
-/// A recipe node selects within its node's allotment, else its agent's, under
-/// the node's constraints.
 fn select_node_model(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -323,10 +275,6 @@ fn select_node_model(
     .map_err(|refusal| refusal.context(format!("{label} cannot launch")))
 }
 
-/// The stored selections a node's constraints name, refusing a reference
-/// whose node has not launched: a constraint is a statement about a choice
-/// already made, and every node (a pinned one too) stores its choice when it
-/// launches.
 fn resolve_constraints(
     orch: &Orchestrator,
     execution_id: &str,
@@ -361,16 +309,11 @@ fn resolve_constraints(
                 "{name} names '{upstream}', which has not launched yet; a constraint reads the choice its node stores when it launches"
             )
         })?;
-        // The stored provenance names the upstream node as the recipe shows
-        // it, not by its id.
         *slot = Some((upstream, record));
     }
     Ok(resolved)
 }
 
-/// Write the chosen model and its record onto the job, and move a session
-/// that has never started onto the chosen provider in the same transaction,
-/// so the session row never names a provider its process will not run on.
 fn store_node_model(
     owning_db: &Arc<LocalDb>,
     job_id: &str,
@@ -439,7 +382,6 @@ pub(super) mod tests {
         }
     }
 
-    /// lg, md and sm bands over `rungs`.
     fn ladder(rungs: &[(&str, &str)]) -> ModelsConfig {
         ModelsConfig {
             pools: vec![band("lg"), band("md"), band("sm")],
@@ -451,9 +393,6 @@ pub(super) mod tests {
         }
     }
 
-    /// md and lg each hold one Anthropic and one OpenAI model, and Claude
-    /// leads the provider order, so an unconstrained node picks Anthropic and
-    /// a reviewer must not.
     pub(in crate::execution::jobs) fn two_makers() -> ModelsConfig {
         ladder(&[
             ("claude/haiku", "sm"),
@@ -464,8 +403,6 @@ pub(super) mod tests {
         ])
     }
 
-    /// Codex's sol alone at the top, so an unconstrained node picks it over
-    /// the provider order.
     pub(in crate::execution::jobs) fn codex_on_top() -> ModelsConfig {
         ladder(&[
             ("claude/haiku", "sm"),
@@ -475,7 +412,6 @@ pub(super) mod tests {
         ])
     }
 
-    /// A Codex model as discovery lists it, with a three-level effort scale.
     fn chat(id: &str) -> DiscoveredModel {
         let mut model = claude_models().remove(0);
         model.id = id.into();
@@ -513,9 +449,6 @@ pub(super) mod tests {
         })
     }
 
-    /// `orch` selects within `models` on Claude and Codex, with no accounts, so
-    /// every candidate costs the same and provider order (the catalog's:
-    /// Claude, then Codex) decides.
     pub(in crate::execution::jobs) fn serve_claude_and_codex(
         orch: &Orchestrator,
         models: ModelsConfig,
@@ -540,12 +473,8 @@ pub(super) mod tests {
         }
     }
 
-    /// One recipe node of a test execution: its id, its own allotment, and
-    /// the upstream node its constraints name.
     type NodeSpec<'a> = (&'a str, Option<&'a [&'a str]>, Option<&'a str>);
 
-    /// A workspace selecting within `models` on Claude and Codex, and one
-    /// execution whose recipe has a job per node.
     async fn execution(
         models: ModelsConfig,
         nodes: &[NodeSpec<'_>],
@@ -565,8 +494,6 @@ pub(super) mod tests {
                     let agent = if upstream.is_some() { "review" } else { "build" };
                     agent_node(id, agent, *models, *upstream)
                 }).collect::<Vec<_>>(),
-                // A constraint names an upstream node, so each constrained
-                // node follows the one it names.
                 "edges": nodes.iter().filter_map(|(id, _, upstream)| {
                     let upstream = (*upstream)?;
                     Some(serde_json::json!({
@@ -626,17 +553,11 @@ pub(super) mod tests {
             .expect("a launched node stores its selection"))
     }
 
-    /// A record as the preview and the launch both see it, apart from the
-    /// work it was stored for.
     fn unsubjected(mut record: SelectionRecord) -> SelectionRecord {
         record.subject = Default::default();
         record
     }
 
-    /// The create reply's "would pick now" is each step's launch: a step
-    /// previews exactly what its own launch then stores, a constrained step
-    /// previews against its upstream's predicted pick and then its stored one,
-    /// a single-model step is exact, and a pin is reported as pinned.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_preview_predicts_what_each_steps_launch_stores() {
         let exact: &[&str] = &["claude/sonnet"];
@@ -671,7 +592,6 @@ pub(super) mod tests {
         let review = step(&before, "review");
         let predicted_review = review.record().cloned().unwrap();
 
-        // The builder launches on exactly what it previewed.
         let launched = launch(&orch, &db, "builder-1").unwrap();
         assert_eq!(
             unsubjected(builder.record().cloned().unwrap()),
@@ -682,9 +602,6 @@ pub(super) mod tests {
             unsubjected(launch(&orch, &db, "exact").unwrap())
         );
 
-        // Launched, the builder reports its stored choice (model and effort,
-        // never the account), and the reviewer now reads that rather than a
-        // prediction.
         let after = preview().await;
         let review = step(&after, "review").record().cloned().unwrap();
         assert_eq!(review, predicted_review);
@@ -703,7 +620,6 @@ pub(super) mod tests {
         assert_eq!(stored.subject.job_id.as_deref(), Some("builder-1"));
         assert_eq!(job(&db, "builder-1").model.as_deref(), Some("opus"));
 
-        // The ladder moves: a node launching now would take sol.
         orch.update_settings(UpdateSettings {
             models: Some(ladder(&[
                 ("claude/opus", "md"),
@@ -718,13 +634,11 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(model_ref(&now.chosen), "codex/gpt-5.6-sol");
 
-        // Resumed: the job keeps its launch fact and its record.
         select_job_model(&orch, &db, &job(&db, "builder-1")).unwrap();
         assert_eq!(
             orch.job_selection("builder-1").unwrap().as_ref(),
             Some(&stored)
         );
-        // The stored record alone is enough, even with the launch fact gone.
         db.execute("UPDATE jobs SET model = NULL WHERE id = 'builder-1'", ())
             .await
             .unwrap();
@@ -733,7 +647,6 @@ pub(super) mod tests {
             orch.job_selection("builder-1").unwrap().as_ref(),
             Some(&stored)
         );
-        // Every turn's agent runs on the stored choice and its effort.
         let agent = load_agent_config(&orch, &job(&db, "builder-1"))
             .unwrap()
             .unwrap();
@@ -744,9 +657,6 @@ pub(super) mod tests {
         assert_eq!(agent.extras.as_ref(), Some(&stored.extras));
     }
 
-    /// A `session: fork` task selects only where the session it forks lives,
-    /// and is refused, naming its allotment and that provider, when its
-    /// allotment has nothing there.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_forking_task_selects_on_its_forked_sessions_provider() {
         let codex_only: &[&str] = &["codex/gpt-5.6-sol"];
@@ -788,8 +698,6 @@ pub(super) mod tests {
             .unwrap();
         }
 
-        // Unrestricted, [sm, md, lg] takes Codex's sol; the fork keeps it on
-        // Claude, where the parent's session lives, in the top band it has.
         let forked = launch(&orch, &db, "task-fork").unwrap();
         assert_eq!(model_ref(&forked.chosen), "claude/opus");
 
@@ -817,7 +725,6 @@ pub(super) mod tests {
         )
         .await;
 
-        // Before its builder launches there is no choice to read.
         launch(&orch, &db, "review-same").unwrap_err();
         assert_eq!(orch.job_selection("review-same").unwrap(), None);
 
@@ -830,22 +737,17 @@ pub(super) mod tests {
             "claude/opus"
         );
 
-        // The builder's band, another maker.
         let same = launch(&orch, &db, "review-same").unwrap();
         assert_eq!(model_ref(&same.chosen), "codex/gpt-5.6-terra");
         assert_eq!(same.band.as_deref(), Some("md"));
         assert!(same.relaxations.is_empty(), "{:?}", same.relaxations);
 
-        // md holds only the builder's maker here: up to lg first.
         let up = launch(&orch, &db, "review-up").unwrap();
         assert_eq!(model_ref(&up.chosen), "codex/gpt-5.6-sol");
 
-        // Nothing above lg: down to md.
         let down = launch(&orch, &db, "review-down").unwrap();
         assert_eq!(model_ref(&down.chosen), "codex/gpt-5.6-terra");
 
-        // A pinned builder stores its pin as its choice, so its reviewer has
-        // one to read: the band of the pin's ladder entry, its maker.
         db.execute(
             "UPDATE jobs SET model = 'opus' WHERE id = 'builder-pinned'",
             (),
@@ -860,8 +762,6 @@ pub(super) mod tests {
         let reads_pin = launch(&orch, &db, "review-pinned").unwrap();
         assert_eq!(model_ref(&reads_pin.chosen), "codex/gpt-5.6-sol");
 
-        // Every band holds only Anthropic: the maker rule gives way rather
-        // than refusing the launch, and the stored line says so.
         let open = launch(&orch, &db, "review-none").unwrap();
         assert_eq!(model_ref(&open.chosen), "claude/opus");
         assert_eq!(job(&db, "review-none").model.as_deref(), Some("opus"));

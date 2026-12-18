@@ -1,96 +1,3 @@
-//! The private ordinary-session lane's budget: what it admits against, what it
-//! does when the head of its queue cannot fit, and how surfaces read that back.
-//!
-//! ## Memory is the brake
-//!
-//! Agent CLIs are long-lived, network-bound processes whose real cost to the
-//! host is resident memory. So every promotion pass measures the host with the
-//! warm GC's own probe and admits the next queued session only while
-//! `available - in_flight - estimate` stays at or above the reserve the warm GC
-//! keeps (`max(2 GiB, 10% of RAM)`, [`memory_reserve`]). Using the GC's reserve
-//! rather than a separate floor matters: a lower admission floor would make
-//! every admission past it cause the next GC sweep to evict a warm process.
-//!
-//! There is deliberately no CPU brake here. Sessions spend their time waiting
-//! on the network; CPU pressure belongs to build children on executors, and
-//! braking sessions on it would make an interactive resume wait on build load.
-//!
-//! `private_dedicated_process_capacity` survives only as an explicit operator
-//! ceiling. It is never a default, and it is read per pass, so changing it takes
-//! effect without a restart.
-//!
-//! ## A blocked head makes room
-//!
-//! A warm idle process and a durably parked one (a session self-suspended on an
-//! `agent_waits` row) both stay resident and keep their `active` unit: a park
-//! is resumable by design, and its memory is real and measured as such. Neither
-//! is GC-protected, so queued demand can reclaim them. When the head is blocked
-//! and nothing in the lane is mid-spawn (so the probe is not about to change
-//! underneath the decision), the promoter asks the warm GC for room on the
-//! head's behalf: enough memory for the head's estimate, or the one least
-//! relevant warm process holding a unit in the lane under an explicit ceiling.
-//! The evicted process's release re-triggers promotion, and an evicted park
-//! resumes later through the same queue.
-//!
-//! ## Boot ramp
-//!
-//! A restart resumes every session the old process was serving at once: the
-//! watchdog reconcile and the owned-wait reconcile each hand the queue a wave of
-//! launches within seconds, and memory, the only brake above, has room for all
-//! of them. What the host cannot absorb is their warm-up. A Claude process is
-//! expensive between its spawn and its first output (that interval grew from
-//! under a second to 12-22 s in a 20-resume wave), and enough of them at once
-//! convoys the runtime every UI command waits on.
-//!
-//! So for [`BOOT_RAMP_HORIZON`] after boot the promoter keeps at most
-//! [`BOOT_RAMP_WINDOW`] spawns warming. A spawn warms from its lease until its
-//! process's first output, its launch ending (its admission row leaving
-//! `leased`/`starting`/`active`), or [`BOOT_RAMP_WARMING_TIMEOUT`]; a backend
-//! that does not report first output stops warming once its process registers.
-//! Each release promotes again, so the window refills at the pace warm-up
-//! actually takes rather than on a clock. Launches the window holds stay
-//! durably `queued`, which is what the reaper and every surface already read.
-//!
-//! This is a warm-up window, not a resident-session cap. It never counts a
-//! process past its first output, it ends with the horizon, and memory remains
-//! the only bound on how many sessions are resident. Urgent work (an operator
-//! waiting on the launch) is never held, though it counts as warming. The
-//! window and horizon are constants: a knob an operator had to set to recover
-//! from a convoy would be situational state.
-//!
-//! ## One pass per lane, and starts beside it
-//!
-//! Promotion is triggered from many places (an enqueue, a release, a finalize,
-//! the pipe floor recovering, the process sweep), each of which used to start
-//! a pass of its own. Passes on one lane all claim through the lane's one
-//! cursor row, so parallel passes only conflict and park writers. Every pass
-//! therefore enters the lane's [`LaneSingleFlight`] first: a trigger that finds
-//! a pass running marks it to run once more and returns at once, and the
-//! running pass checks that mark under the same lock it ends under, so a
-//! trigger is never lost between the queue draining and the pass ending.
-//! However many triggers land during a pass, exactly one more pass runs.
-//!
-//! A pass covers claims only: the lease, reading the leased launch's prepared
-//! payload, and the boot ramp's warming registration. Each leased start then
-//! runs on a thread of its own, because a start can take minutes (a managed
-//! CLI's first install, a transcript repair, a provider handshake) and the
-//! next queued launch must not wait behind it. A start promotes its lane again
-//! once it settles, whether it registered a process, failed, or handed its
-//! lease back to the queue. That pass admits what the settled start leaves
-//! room for, and it is what reconsiders a blocked head whose eviction was
-//! skipped while the start was in flight.
-//!
-//! The single-flight bounds how many claimers a lane has. It is not what keeps
-//! a launch from starting twice. That is the lease itself (a row leaves
-//! `queued` once, in one write transaction, and on a live boot nothing but the
-//! start's own pipe-floor handback returns a `leased` or `starting` row to the
-//! queue), the lease generation every later transition is fenced on, and the
-//! per-job launch lock, under which a start withdraws when its session already
-//! has a process or another run holds the job's launch claim. A start in
-//! flight stays charged against host memory through its `leased`/`starting`
-//! row (an unmeasured claim at [`DEFAULT_SPAWN_RSS`]), which is what bounds how
-//! many run at once once the boot ramp is over.
-
 use super::{run_db, run_db_borrowed};
 use crate::agent_process::gc::SpawnRoom;
 use crate::orchestrator::Orchestrator;
@@ -105,35 +12,19 @@ use std::time::{Duration, Instant};
 
 pub(crate) const WORKSPACE: &str = "private-runtime";
 
-/// How long a memory-blocked lane waits before asking the GC for room again.
-/// Eviction kills are asynchronous, so the probe can still read low right after
-/// one; without this a second pass would evict again for the same shortfall.
-/// Matches the process sweep interval, which re-measures and retries.
 const MEMORY_EVICTION_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// How long after boot the promoter bounds spawn warm-up. See the module doc.
 pub const BOOT_RAMP_HORIZON: Duration = Duration::from_secs(10 * 60);
-/// How many spawns may be warming at once while the boot ramp is on.
 pub(crate) const BOOT_RAMP_WINDOW: u32 = 4;
-/// A spawn with no output this long after its lease stops counting as warming,
-/// so one wedged process cannot hold the window shut.
 pub(crate) const BOOT_RAMP_WARMING_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// What one promotion pass admitted against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrivateLaneBudget {
-    /// Explicit operator ceiling on resident units; `None` means memory alone.
     pub ceiling: Option<u32>,
-    /// Measured host envelope; `None` when the host cannot be measured, which
-    /// admits on memory (unmeasured is unpressured).
     pub memory: Option<HostMemoryEnvelope>,
     pub measured_at: i64,
 }
 
-/// Sessions one private lane runs at once, processes and shared-server
-/// threads alike. Far above any count of dedicated processes a host sustains,
-/// so only sessions sharing servers, which cost no process each, ever meet
-/// it.
 pub const PRIVATE_LANE_STREAMS: u32 = 128;
 
 impl PrivateLaneBudget {
@@ -145,8 +36,6 @@ impl PrivateLaneBudget {
     }
 }
 
-/// The host's system memory through the warm GC's probe when warm retention is
-/// on, so both measure the same way; the orchestrator's host probe otherwise.
 fn host_memory(orch: &Orchestrator) -> Option<crate::agent_process::memory::SystemMemory> {
     match orch.warm_gc.as_ref() {
         Some(gc) => gc.system_memory(),
@@ -154,9 +43,6 @@ fn host_memory(orch: &Orchestrator) -> Option<crate::agent_process::memory::Syst
     }
 }
 
-/// The host memory envelope every process lane on this runner admits against,
-/// measured now: ordinary sessions and ephemeral calls share it, so the host
-/// has one budget and one reserve. `None` when the host cannot be measured.
 pub(crate) fn host_memory_envelope(orch: &Orchestrator) -> Option<HostMemoryEnvelope> {
     host_memory(orch).map(|system| HostMemoryEnvelope {
         available_bytes: system.available,
@@ -165,8 +51,6 @@ pub(crate) fn host_memory_envelope(orch: &Orchestrator) -> Option<HostMemoryEnve
     })
 }
 
-/// Measure the budget for one promotion pass: the operator's optional ceiling
-/// and the host memory envelope, with the moment it was measured.
 pub(crate) fn private_lane_budget(orch: &Orchestrator) -> PrivateLaneBudget {
     PrivateLaneBudget {
         ceiling: orch.get_settings().private_dedicated_process_capacity,
@@ -181,73 +65,42 @@ struct LaneDecision {
     shortfall: Option<LaneShortfall>,
 }
 
-/// One spawn the boot ramp counts as warming.
 struct WarmingSpawn {
     lane: String,
     request_id: String,
     leased_at: Instant,
-    /// Its backend reports the process's first output (Claude's reader does).
-    /// Otherwise the spawn stops warming once its process registers.
     reports_first_output: bool,
 }
 
-/// This boot's warm-up window. In memory only: the ramp is per boot, and a
-/// restart starts a new one.
 #[derive(Default)]
 struct BootRamp {
-    /// Keyed by run id.
     warming: HashMap<String, WarmingSpawn>,
-    /// Queue heads the ramp held, with when it first held each.
     held_since: HashMap<String, Instant>,
     held: u64,
     longest_hold: Duration,
     ended: bool,
 }
 
-/// The last decision each of this host's process lanes made: the private
-/// ordinary-session lanes and the ephemeral-call lanes that share their memory
-/// envelope. Surfaces read this rather than probing, so what they display is
-/// what was decided.
 #[derive(Default)]
 pub struct PrivateLaneLedger {
-    /// Keyed by `(workspace, lane)`: a lane name alone is ambiguous, since
-    /// `claude-cli` is a lane of both the ordinary-session workspace and the
-    /// call workspace.
     decisions: Mutex<HashMap<(String, String), LaneDecision>>,
     memory_evictions: Mutex<HashMap<String, Instant>>,
     boot_ramp: Mutex<BootRamp>,
-    /// Serializes, across every pass on every private lane, a ramp pass's
-    /// window read, the lease it decides, and the warming registration that
-    /// lease implies. Without it, concurrent passes (a restart's enqueue burst
-    /// fires one each) all read the same count and lease past the window.
-    /// Nothing else runs under it: not the start, and not an eviction.
     ramp_admission: Mutex<()>,
-    /// Which lanes have a promotion pass running, and how many leased starts
-    /// are in flight. See [`LaneSingleFlight`].
     passes: LaneSingleFlight,
-    /// Whether the ramp section was free each time a blocked head asked the
-    /// warm GC for room.
     #[cfg(test)]
     room_requests: Mutex<Vec<bool>>,
 }
 
-/// At most one promotion pass per `(workspace, lane)` at a time, with every
-/// trigger that arrives during a pass folded into one more run of it. Also
-/// counts the leased starts that run beside the passes, so a test can wait
-/// for a lane to settle.
 #[derive(Default)]
 pub(crate) struct LaneSingleFlight {
     flights: Mutex<Flights>,
-    /// Signalled whenever a pass ends or a start settles.
     ended: Condvar,
 }
 
 #[derive(Default)]
 struct Flights {
-    /// A lane is present while a pass on it runs; its value is whether a
-    /// trigger arrived since the pass last checked.
     running: HashMap<(String, String), bool>,
-    /// Leased starts running on threads of their own.
     starts: usize,
 }
 
@@ -258,8 +111,6 @@ impl LaneSingleFlight {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Start a pass on the lane, or, when one is already running, mark it to
-    /// run again and return `None`: the running pass covers this trigger.
     pub(crate) fn enter(&self, workspace: &str, lane: &str) -> Option<LanePass<'_>> {
         let key = (workspace.to_string(), lane.to_string());
         let mut flights = self.lock();
@@ -275,10 +126,6 @@ impl LaneSingleFlight {
         })
     }
 
-    /// Wait until no pass runs on any lane and no leased start is in flight,
-    /// or `limit` passes. A settling start promotes again before it stops
-    /// counting, so the two never both read idle between a start and the pass
-    /// it triggers.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn wait_idle(&self, limit: Duration) {
         let flights = self.lock();
@@ -288,8 +135,6 @@ impl LaneSingleFlight {
     }
 }
 
-/// One leased start running beside the lane's passes. Dropping it (including
-/// by unwinding) stops counting the start.
 pub(crate) struct StartInFlight(Arc<PrivateLaneLedger>);
 
 impl Drop for StartInFlight {
@@ -302,8 +147,6 @@ impl Drop for StartInFlight {
     }
 }
 
-/// A running promotion pass. Dropping it ends the pass, so one that unwinds or
-/// returns early never leaves its lane marked running.
 pub(crate) struct LanePass<'a> {
     flight: &'a LaneSingleFlight,
     key: (String, String),
@@ -311,10 +154,6 @@ pub(crate) struct LanePass<'a> {
 }
 
 impl LanePass<'_> {
-    /// Called when the pass has drained what it can. `true` when a trigger
-    /// arrived meanwhile: the mark is cleared and the caller runs once more.
-    /// `false` ends the pass, under the same lock as the check, so a trigger
-    /// either lands before it (and is served) or finds no pass and starts one.
     pub(crate) fn again(&mut self) -> bool {
         let mut flights = self.flight.lock();
         if let Some(rerun) = flights.running.get_mut(&self.key) {
@@ -341,21 +180,15 @@ impl Drop for LanePass<'_> {
 }
 
 impl PrivateLaneLedger {
-    /// Enter the lane's single-flight promotion. See [`LaneSingleFlight::enter`].
     pub(crate) fn enter_pass(&self, workspace: &str, lane: &str) -> Option<LanePass<'_>> {
         self.passes.enter(workspace, lane)
     }
 
-    /// Count one leased start in flight until the returned guard drops. Taken
-    /// by the pass that leased it, before the start's thread exists, so a
-    /// waiter never sees the pass end with the start not yet counted.
     pub(crate) fn start_in_flight(self: &Arc<Self>) -> StartInFlight {
         self.passes.lock().starts += 1;
         StartInFlight(self.clone())
     }
 
-    /// Wait for every running promotion pass to end and every leased start to
-    /// settle, so a test that drives promotion sees its whole outcome.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn wait_for_passes(&self) {
         self.passes.wait_idle(Duration::from_secs(30));
@@ -367,15 +200,11 @@ impl PrivateLaneLedger {
         self.room_requests.lock().unwrap().push(free);
     }
 
-    /// Whether the ramp section was free at each request for room, in order.
     #[cfg(test)]
     pub(crate) fn room_requests(&self) -> Vec<bool> {
         self.room_requests.lock().unwrap().clone()
     }
 
-    /// Hold the ramp's admission critical section. The caller drops it before
-    /// starting the leased launch, so a slow spawn never serializes the lane,
-    /// and before asking the warm GC for room, which leases nothing.
     pub(crate) fn lock_ramp_admission(&self) -> std::sync::MutexGuard<'_, ()> {
         self.ramp_admission
             .lock()
@@ -386,8 +215,6 @@ impl PrivateLaneLedger {
         self.boot_ramp.lock().ok()
     }
 
-    /// The window as it stands: how many spawns are warming against how many
-    /// may.
     pub(crate) fn spawn_window(&self) -> SpawnWindow {
         SpawnWindow {
             warming: self.ramp().map_or(0, |ramp| ramp.warming.len() as u64),
@@ -395,7 +222,6 @@ impl PrivateLaneLedger {
         }
     }
 
-    /// Count `run_id`'s spawn as warming from its lease.
     pub(crate) fn begin_warming(&self, run_id: &str, lane: &str, request_id: &str, urgent: bool) {
         let Some(mut ramp) = self.ramp() else {
             return;
@@ -423,8 +249,6 @@ impl PrivateLaneLedger {
         event.emit();
     }
 
-    /// `run_id`'s backend will report its process's first output, so it keeps
-    /// warming past registration until it does.
     pub(crate) fn expect_first_output(&self, run_id: &str) {
         if let Some(spawn) = self
             .ramp()
@@ -435,9 +259,6 @@ impl PrivateLaneLedger {
         }
     }
 
-    /// Stop counting `run_id` as warming, recording why (`first_output`,
-    /// `active`, `ended` or `timeout`). Returns its lane, for the caller to
-    /// promote what the freed slot admits, or `None` if it was not warming.
     pub(crate) fn release_warming(&self, run_id: &str, mode: &str) -> Option<String> {
         let spawn = self.ramp()?.warming.remove(run_id)?;
         let mut event = ResumeTimingEvent::new("boot_ramp_release").elapsed(spawn.leased_at);
@@ -447,8 +268,6 @@ impl PrivateLaneLedger {
         Some(spawn.lane)
     }
 
-    /// Its process registered: a spawn whose backend reports no first output
-    /// has nothing further to wait for.
     fn release_unless_awaiting_output(&self, run_id: &str) {
         let awaiting = self.ramp().is_some_and(|ramp| {
             ramp.warming
@@ -468,7 +287,6 @@ impl PrivateLaneLedger {
         }
     }
 
-    /// Warming spawns as `(run_id, request_id, leased_at)`.
     fn warming_spawns(&self) -> Vec<(String, String, Instant)> {
         self.ramp().map_or_else(Vec::new, |ramp| {
             ramp.warming
@@ -478,7 +296,6 @@ impl PrivateLaneLedger {
         })
     }
 
-    /// Close the ramp once, logging what it did.
     fn end_boot_ramp(&self) {
         let Some(mut ramp) = self.ramp() else {
             return;
@@ -538,7 +355,6 @@ impl PrivateLaneLedger {
             .cloned()
     }
 
-    /// Claim the lane's memory-eviction slot unless one was used recently.
     fn claim_memory_eviction(&self, lane: &str, now: Instant) -> bool {
         let Ok(mut evictions) = self.memory_evictions.lock() else {
             return false;
@@ -554,7 +370,6 @@ impl PrivateLaneLedger {
     }
 }
 
-/// Whether this boot is still inside its ramp horizon.
 pub fn boot_ramp_active(orch: &Orchestrator) -> bool {
     chrono::Utc::now().timestamp()
         < orch
@@ -562,10 +377,6 @@ pub fn boot_ramp_active(orch: &Orchestrator) -> bool {
             .saturating_add(BOOT_RAMP_HORIZON.as_secs() as i64)
 }
 
-/// The spawn window this promotion pass leases against, or `None` once the
-/// boot ramp is over. Spawns that stopped warming without saying so (their
-/// launch ended, or they timed out) are released first, so the window reads
-/// only spawns that are still warming.
 pub(super) fn boot_ramp_window(orch: &Orchestrator) -> Option<SpawnWindow> {
     if !boot_ramp_active(orch) {
         orch.private_lanes.end_boot_ramp();
@@ -581,7 +392,6 @@ pub(super) fn boot_ramp_window(orch: &Orchestrator) -> Option<SpawnWindow> {
             orch.private_lanes.release_warming(&run_id, "timeout");
             continue;
         }
-        // An unreadable row proves nothing; the timeout still bounds it.
         let launch_live = run_db({
             let db = orch.db.local.clone();
             async move {
@@ -602,8 +412,6 @@ pub(super) fn boot_ramp_window(orch: &Orchestrator) -> Option<SpawnWindow> {
     Some(orch.private_lanes.spawn_window())
 }
 
-/// Settle a warming spawn once its start returns: its slot frees at once if
-/// the start left no process that will report first output.
 pub(super) fn settle_warming_start(
     orch: &Orchestrator,
     run_id: &str,
@@ -617,27 +425,20 @@ pub(super) fn settle_warming_start(
     }
 }
 
-/// Record that the ramp is holding `head_request_id`, for the end-of-ramp log.
 pub(super) fn note_ramp_hold(orch: &Orchestrator, head_request_id: &str) {
     orch.private_lanes.note_ramp_hold(head_request_id);
 }
 
-/// `run_id`'s backend reports its process's first output; the ramp keeps it
-/// warming until then.
 pub fn spawn_reports_first_output(orch: &Orchestrator, run_id: &str) {
     orch.private_lanes.expect_first_output(run_id);
 }
 
-/// `run_id`'s process produced its first output: it is no longer warming, and
-/// its slot admits the next background launch.
 pub fn spawn_produced_first_output(orch: &Orchestrator, run_id: &str) {
     if let Some(lane) = orch.private_lanes.release_warming(run_id, "first_output") {
         super::ordinary_admission::promote_private_lane(orch, &lane);
     }
 }
 
-/// Ask the warm GC for room on behalf of a blocked queue head. The caller has
-/// established that nothing in the lane is mid-spawn.
 pub(super) fn make_room_for_head(orch: &Orchestrator, lane: &str, shortfall: &LaneShortfall) {
     #[cfg(test)]
     orch.private_lanes.note_room_request();
@@ -666,17 +467,11 @@ pub(super) fn make_room_for_head(orch: &Orchestrator, lane: &str, shortfall: &La
             };
             orch.evict_one_warm_unit(&holders).into_iter().collect()
         }
-        // Evicting frees memory or a unit, never a warm-up slot or readiness.
-        // Nor, as far as anything has measured, pipe capacity: no eviction is
-        // credited with relieving the fresh-pipe floor until an experiment
-        // shows idle sessions hold the budget (cairn/6023).
         LaneShortfall::Streams { .. }
         | LaneShortfall::Ramp { .. }
         | LaneShortfall::StartupRecovery
         | LaneShortfall::PipeHealth { .. }
         | LaneShortfall::MemoryUnmeasured { .. }
-        // A launch that cannot reach its model gains nothing from room: an
-        // outage must never cost a warm process.
         | LaneShortfall::HostOffline { .. } => Vec::new(),
     };
     if !evicted.is_empty() {
@@ -687,8 +482,6 @@ pub(super) fn make_room_for_head(orch: &Orchestrator, lane: &str, shortfall: &La
     }
 }
 
-/// Runs holding an `active` unit in `lane`: the only processes whose eviction
-/// frees a unit the head can use.
 fn lane_unit_holders(orch: &Orchestrator, lane: &str) -> Result<HashSet<String>, String> {
     let db = orch.db.local.clone();
     let lane = lane.to_string();
@@ -708,8 +501,6 @@ fn lane_unit_holders(orch: &Orchestrator, lane: &str) -> Result<HashSet<String>,
     })
 }
 
-/// Every private lane holding a non-terminal admission row, with the budget
-/// its promoter last decided against and its current occupancy.
 pub async fn private_lane_budgets(
     orch: &Orchestrator,
 ) -> cairn_core_base::storage::DbResult<Vec<LaneBudget>> {
@@ -732,8 +523,6 @@ pub async fn private_lane_budgets_from(
     let boot_ramp = (chrono::Utc::now().timestamp()
         < boot_at.saturating_add(BOOT_RAMP_HORIZON.as_secs() as i64))
     .then(|| ledger.spawn_window());
-    // Memory is one host, so every lane's headroom nets out spawns in flight on
-    // all of them, ephemeral calls included, as the lease does.
     let host_in_flight =
         cairn_core_base::storage::host_in_flight_bytes(db, DEFAULT_SPAWN_RSS).await?;
     Ok(occupancy
@@ -745,8 +534,6 @@ pub async fn private_lane_budgets_from(
         .collect())
 }
 
-/// One lane's occupancy joined with the decision its promoter last recorded.
-/// `current_ceiling` stands in for the bound when no pass has decided yet.
 fn lane_budget(
     lane: cairn_core_base::storage::LaneOccupancy,
     decision: Option<LaneDecision>,
@@ -768,8 +555,6 @@ fn lane_budget(
             .as_ref()
             .map(|decision| decision.budget.measured_at),
         per_process_bytes: lane.typical_claim_bytes.unwrap_or(unmeasured),
-        // A recorded shortfall describes a head; with nothing queued there is
-        // no head left to describe.
         shortfall: decision
             .and_then(|decision| decision.shortfall)
             .filter(|_| lane.queued > 0),
@@ -780,22 +565,12 @@ fn lane_budget(
     }
 }
 
-/// An ephemeral-call lane's occupancy and the last decision its promoter
-/// recorded. The call promoter records only a lease or a hold, never an empty
-/// queue, so a recorded decision with no shortfall is an admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallLaneBudget {
-    /// `ceiling` is the count bound the last lease applied: the fan-out cap on
-    /// a measured host, the unmeasured-host bound otherwise. `shortfall` is
-    /// why the head was held, while it still waits.
     pub budget: LaneBudget,
-    /// The last pass leased the lane's head.
     pub admitted: bool,
 }
 
-/// Every ephemeral-call lane holding a non-terminal admission row, with the
-/// last decision its promoter recorded. Read from the ledger the lease writes,
-/// never a fresh probe, and never part of the provider snapshot.
 pub(crate) async fn call_lane_budgets_from(
     db: &cairn_core_base::storage::LocalDb,
     ledger: &PrivateLaneLedger,
@@ -829,8 +604,6 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// One lane's budget in one line, shared by every surface that displays it so
-/// they all describe the same decision in the same words.
 pub fn describe_lane(budget: &LaneBudget, now: i64) -> String {
     let bound = match budget.ceiling {
         Some(ceiling) => format!(", operator ceiling {ceiling}"),
@@ -839,11 +612,8 @@ pub fn describe_lane(budget: &LaneBudget, now: i64) -> String {
     lane_line(&budget.lane, &bound, budget, now)
 }
 
-/// An ephemeral-call lane's budget in the same shape as [`describe_lane`],
-/// named apart from the ordinary-session lane that shares its lane name.
 pub fn describe_call_lane(budget: &LaneBudget, now: i64) -> String {
     let bound = match (budget.measured_at, budget.ceiling, budget.memory) {
-        // No pass has decided yet, so the bound it would apply is not known.
         (None, _, _) => String::new(),
         (Some(_), Some(cap), Some(_)) => format!(", fan-out cap {cap}"),
         (Some(_), Some(bound), None) => format!(", at most {bound} while memory is unmeasured"),
@@ -897,7 +667,6 @@ fn lane_line(name: &str, bound: &str, budget: &LaneBudget, now: i64) -> String {
     line
 }
 
-/// Why a lane's queue head is waiting, as a clause.
 pub fn describe_shortfall(shortfall: &LaneShortfall) -> String {
     match shortfall {
         LaneShortfall::Memory {
@@ -951,7 +720,6 @@ pub fn describe_shortfall(shortfall: &LaneShortfall) -> String {
     }
 }
 
-/// The named wait of a launch held for this machine's network.
 pub(crate) fn describe_network_wait(since_unix_s: i64) -> String {
     let since = chrono::DateTime::from_timestamp(since_unix_s, 0)
         .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
@@ -959,8 +727,6 @@ pub(crate) fn describe_network_wait(since_unix_s: i64) -> String {
     format!("it is waiting for this machine's network, which has had no connection since {since}")
 }
 
-/// Render a job's in-flight ordinary launch from its admission projection, or
-/// `None` when the launch is not waiting on admission.
 pub(crate) fn render_launch_line(
     projection: &cairn_core_base::storage::ProviderAdmissionRecord,
 ) -> Option<String> {
@@ -999,7 +765,6 @@ pub(crate) fn render_launch_line(
     }
 }
 
-/// The launch line for `job_id`, if its latest launch is in ordinary admission.
 pub async fn describe_job_launch(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let published = crate::runtime_admission::published_provider_admission(orch)
         .await
@@ -1017,14 +782,7 @@ pub async fn describe_job_launch(orch: &Orchestrator, job_id: &str) -> Option<St
     render_launch_line(projection)
 }
 
-/// Promote every private lane that holds admission rows. The process sweep runs
-/// this so memory freed by anything other than an agent session (a finished
-/// build, a closed browser) still wakes the queue, and so each lane's recorded
-/// budget stays fresh for the surfaces that read it.
 pub fn promote_private_lanes_blocking(orch: &Orchestrator) {
-    // Successors owed to starts this machine's outage cut off enter admission
-    // first, so a debt whose launch failed for a passing reason is retried on
-    // this pass and its row is promoted below.
     super::ordinary_admission::launch_owed_successors(orch);
     let db = orch.db.local.clone();
     let lanes = match run_db(async move {
@@ -1049,18 +807,11 @@ pub fn promote_private_lanes_blocking(orch: &Orchestrator) {
     }
 }
 
-/// [`promote_private_lanes_blocking`] in the background. A finished ephemeral
-/// call frees memory, and ordinary sessions are first to it.
 pub(crate) fn promote_private_lanes(orch: &Orchestrator) {
     let promoter = orch.clone();
     orch.spawn_blocking_detached(move || promote_private_lanes_blocking(&promoter));
 }
 
-/// Cancel every queued ordinary request whose run already reached a terminal
-/// status or no longer exists. Settlement withdraws the row in the same write,
-/// so this backstops rows left by an older build and team runs, whose run lives
-/// in a replica the local admission row cannot share a transaction with.
-/// Returns how many rows were withdrawn.
 pub fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usize {
     let queued = match run_db_borrowed(async {
         cairn_core_base::storage::list_queued_ordinary_launches(&orch.db.local)
@@ -1075,7 +826,6 @@ pub fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usize {
     };
     let mut withdrawn = 0;
     for launch in queued {
-        // An unreachable owning database proves nothing about the run.
         if run_settled(orch, &launch.run_id) != Some(true) {
             continue;
         }
@@ -1119,8 +869,6 @@ pub fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usize {
     withdrawn
 }
 
-/// Whether `run_id` has reached a terminal status or no longer exists. `None`
-/// when its owning database cannot be read, which proves nothing either way.
 pub(super) fn run_settled(orch: &Orchestrator, run_id: &str) -> Option<bool> {
     let status = run_db_borrowed(async {
         let owning = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
@@ -1146,7 +894,6 @@ mod tests {
         for _ in 0..10 {
             assert!(flight.enter("w", "lane").is_none());
         }
-        // Another lane, and the same lane name in another workspace, run beside it.
         let other = flight.enter("w", "other").expect("lanes are independent");
         let call = flight
             .enter("calls", "lane")
@@ -1169,9 +916,6 @@ mod tests {
         assert!(flight.enter("w", "lane").is_some());
     }
 
-    /// A trigger racing the pass's final check is never lost: either the pass
-    /// sees its mark and runs again, or the trigger finds no pass and runs
-    /// its own. Every trigger's work is covered by a pass that starts after it.
     #[test]
     fn a_trigger_racing_the_end_of_a_pass_is_never_lost() {
         use std::sync::atomic::{AtomicUsize, Ordering};

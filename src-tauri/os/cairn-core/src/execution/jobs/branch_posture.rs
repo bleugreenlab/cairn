@@ -1,51 +1,23 @@
-//! Whether a job is on the branch its turns and commits belong on.
-//!
-//! A recipe node's job exists, and already owns a session, from the moment its
-//! execution creates it. Its branch exists only once [`super::prepare_job`] has
-//! run its start. Between the two, the job's write coordinate
-//! (`runs::branch::resolve_job_rev`) falls through to its base branch,
-//! which for most work is the project's default. Only an execution filed with
-//! `branch: base` declares the base as its target. So "no branch" means one of
-//! two very different things, and this module is the one place that tells them
-//! apart. The resume funnel asks it before opening a turn and the commit gate
-//! asks it before sealing, so the two cannot disagree about where a job's work
-//! lands.
-
 use cairn_db::turso::params;
 
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Where a job's work lands, as its own row and its execution declare it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BranchPosture {
-    /// A thread's own work. A thread owns no branch, and its commits are
-    /// refused by [`crate::threads::commit_refusal_for_job`], not here.
     Thread,
-    /// The execution was filed with `branch: base`: it works on its base
-    /// branch by declaration, with no branch of its own.
     DeclaredBase,
-    /// The job carries a branch: minted at its start, inherited from an
-    /// upstream node, or copied from the job that delegated it.
     Own {
         branch: String,
-        /// The branch is the project's default branch.
         is_default: bool,
     },
-    /// No branch of its own and no declaration that it should have none. Its
-    /// reads and writes fall through to `base_branch`.
     Unminted {
         base_branch: String,
-        /// The job is a recipe node, whose branch only its start creates.
         recipe_node: bool,
-        /// The job has ever had a run. `prepare_job` inserts a node's first
-        /// run, so a node with none has never been through its start.
         has_run: bool,
     },
 }
 
 impl BranchPosture {
-    /// Why a `commit_msg` from this job may not seal, or `None` when it may.
-    /// `node` names the job in the refusal.
     pub(crate) fn commit_refusal(&self, node: &str) -> Option<String> {
         match self {
             BranchPosture::Thread | BranchPosture::DeclaredBase => None,
@@ -83,13 +55,10 @@ impl BranchPosture {
     }
 }
 
-/// `job_id`'s posture, or `None` when no such job exists.
 pub(crate) async fn branch_posture(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Option<BranchPosture>, String> {
-    // An unreadable or pre-target snapshot ran under the only behaviour there
-    // was, `new`, matching `ExecutionSnapshot::branch_target`'s serde default.
     db.query_opt(
         "SELECT j.branch,
                 COALESCE(j.base_branch, p.default_branch, 'main'),
@@ -134,11 +103,6 @@ pub(crate) async fn branch_posture(
     .map_err(|error| format!("could not read job {job_id}'s branch: {error}"))
 }
 
-/// Why `job_id` may not take a turn yet: it is a recipe node that has not been
-/// through its start, so it has no branch. `None` when it may.
-///
-/// Fails closed: a posture that cannot be read refuses, because the turn it
-/// would admit is one whose commits land on the base.
 pub(crate) async fn unstarted_node_refusal(
     db: &LocalDb,
     job_id: &str,
@@ -203,8 +167,6 @@ mod tests {
         branch_posture(db, job).await.unwrap().expect("seeded job")
     }
 
-    /// The two meanings of "no branch" are told apart by the execution's
-    /// declaration, not by the job row alone.
     #[tokio::test]
     async fn a_missing_branch_is_unminted_unless_the_execution_declared_base() {
         let db = seed("branch-posture-kinds.db").await;
@@ -240,8 +202,6 @@ mod tests {
         assert!(branch_posture(&db, "ghost").await.unwrap().is_none());
     }
 
-    /// cairn/7323: a NULL-branch job's commit is refused by name, before
-    /// anything is written; a declared-base job and a started node still commit.
     #[tokio::test]
     async fn only_a_job_on_its_own_branch_or_a_declared_base_may_commit() {
         let db = seed("branch-posture-commit.db").await;
@@ -271,8 +231,6 @@ mod tests {
         assert_eq!(posture(&db, "started").await.commit_refusal(node), None);
     }
 
-    /// Only an unstarted recipe node is refused a turn: a branchless call, a
-    /// declared-base node, and a node that has already run take turns as before.
     #[tokio::test]
     async fn only_an_unstarted_recipe_node_is_refused_a_turn() {
         let db = seed("branch-posture-turn.db").await;
@@ -280,8 +238,6 @@ mod tests {
             .await
             .unwrap()
             .expect("a node that never started takes no turn");
-        // A node that has run is past its start; whether it may commit is the
-        // commit gate's question, not this one's.
         for job in [
             "started",
             "ran-branchless",
