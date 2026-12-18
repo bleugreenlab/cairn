@@ -1096,6 +1096,7 @@ checks:
     - scripts/db-census-clone.c
     - scripts/db-census-window.ts
     - scripts/lib/fence-violation-stream.sudoers-command
+    - src-tauri/build-assets.json
     - src-tauri/packs/axon/services/**
     - src-tauri/packs/core/recipes/**
     - src-tauri/resources/schemas/**
@@ -1156,6 +1157,7 @@ checks:
     - examples/llm-host/**
     # The check builds the whole public mirror, so any published crate or any
     # file MIRROR_ASSETS (scripts/mirror-os.ts) carries can break it.
+    - src-tauri/build-assets.json
     - src-tauri/os/**
     - fixtures/approvals/**
     - fixtures/pq/**

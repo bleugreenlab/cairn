@@ -1,0 +1,25 @@
+{
+  "assets": [
+    {
+      "crate": "cairn-toks",
+      "target": "aarch64-apple-darwin",
+      "assetName": "toks-0.3.2-macos-arm64.tar.gz",
+      "url": "https://github.com/actual-computer/toks/releases/download/v0.3.2/toks-0.3.2-macos-arm64.tar.gz",
+      "sha256": "410f4981ba76a1b473640d0fcd9bb63b457b841abf4c0f2027826badc61fe82b"
+    },
+    {
+      "crate": "cairn-toks",
+      "target": "x86_64-unknown-linux-gnu",
+      "assetName": "toks-0.3.2-linux-x86_64.tar.gz",
+      "url": "https://github.com/actual-computer/toks/releases/download/v0.3.2/toks-0.3.2-linux-x86_64.tar.gz",
+      "sha256": "e0780282bd8caabcee355e12404d2d3ead3ed5a52442fb73eb88ee2ba4b23b76"
+    },
+    {
+      "crate": "cairn-toks",
+      "target": "aarch64-unknown-linux-gnu",
+      "assetName": "toks-0.3.2-linux-arm64.tar.gz",
+      "url": "https://github.com/actual-computer/toks/releases/download/v0.3.2/toks-0.3.2-linux-arm64.tar.gz",
+      "sha256": "d273392667d6d80f66cf61a61e3129a7dfca16176b0be990752a0d08e4fd2fb8"
+    }
+  ]
+}
