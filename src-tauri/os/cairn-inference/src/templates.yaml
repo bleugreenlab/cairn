@@ -135,7 +135,9 @@
     linked to the pinned snapshot, so the served name is one folder name
     (the repository's name without its owner), and on a base path of the
     deployment's own, never the account's ~/.omlx, whose settings pin that
-    model. oMLX loads a pinned model at startup and answers /health 503
+    model. oMLX 0.8.6 expects model settings version 4 and still reads
+    Cairn's version 3 file with a warning, retaining the pin, default model
+    and context limit. The optional TLS listener is not enabled. oMLX loads a pinned model at startup and answers /health 503
     until it has, so a deployment's healthPath is /health: /v1/models
     answers before any model is loaded. A load that does not fit answers
     507 and leaves the server answering with nothing loaded, which the
@@ -155,18 +157,15 @@
     wired model can strand that memory until a reboot, oMLX issue 2184).
     Thinking is on by default
     and chosen per request (chat_template_kwargs {thinking_mode: chat}
-    turns it off); reasoning arrives as reasoning_content, and usage adds
+    turns it off). Passing chat_template itself in chat_template_kwargs
+    returns 400. Reasoning arrives as reasoning_content, and usage adds
     timings such as time_to_first_token. It takes 8 concurrent requests
-    unless the profile passes --max-concurrent-requests. For DeepSeek V4.1
-    Flash, 0.8.5 carries the operator's decode and MTP-depth changes
-    (#5395, #5525, #5527), the indexer batching (#5549), the 2-bit expert
-    decoding (#5555), the batched DSpark drafter (#5651) and faster MTP
-    on answers that copy the prompt (#5766, #5779); upstream measured, on
-    an M5 Ultra with the oQ2e build, 46% more decode than 0.8.4 rewriting
-    a file and 24% more with 16 requests at 4K. It also streams an oQh
-    build's experts (#5671) and spends 1.29 GiB less on prefill (#5695).
-    0.8.5's experimental Transformers engine runs only when oMLX's own
-    settings turn it on, which a deployment's base path never does. The
+    unless the profile passes --max-concurrent-requests. oMLX 0.8.6 adds
+    Mistral 5 NemoChonk support, oQh v2 trellis weights, shared prefill for
+    concurrent requests, and faster DeepSeek V4.1 DSpark and DFlash decoding.
+    DFlash drafts load in 4-bit by default when DFlash is enabled; Cairn's
+    generated model settings do not enable it. The experimental Transformers
+    engine stays off unless enabled in oMLX's own settings. The
     tuned figures in cairn://p/cairn/models/attachments/25 came from the
     tuned branch, not a release, so a profile's own verification is what
     states its speed. The tuned branch's V41_* variables have no upstream equivalent and upstream reads
