@@ -1,13 +1,3 @@
-//! Whether a long read stays out of the checkpoint's way, measured on a copy of
-//! a real database.
-//!
-//! A unit test can show that a reader holds no connection between its pages;
-//! only a production-sized history shows that each page is short enough. The
-//! env-gated probes that use this (the digest probe in cairn-core's
-//! `resources::thread_seed` and the export probe in `projects::export`) run
-//! their read while a side task checkpoints every second, as `db_maintenance`
-//! would under pressure, and a writer keeps the log growing.
-
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -15,16 +5,12 @@ use std::time::{Duration, Instant};
 
 use super::{CheckpointReport, DrainBudget, LocalDb};
 
-/// The forced-checkpoint ceiling the log must stay under.
 pub const LOG_CEILING_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The oldest holder a pass may report.
 pub const OLDEST_HOLDER_LIMIT: Duration = Duration::from_secs(5);
 
-/// What the checkpoint saw while the work ran.
 #[derive(Debug)]
 pub struct PressureReport {
-    /// The fold of the backlog a copy carried in, made before measuring.
     pub prefold: Option<CheckpointReport>,
     pub passes: Vec<CheckpointReport>,
     pub max_log_bytes: u64,
@@ -32,8 +18,6 @@ pub struct PressureReport {
 }
 
 impl PressureReport {
-    /// Every pass drained, none reported a holder older than
-    /// [`OLDEST_HOLDER_LIMIT`], and the log stayed under the ceiling.
     pub fn assert_stayed_out_of_the_way(&self) {
         assert!(
             !self.passes.is_empty(),
@@ -83,13 +67,10 @@ impl std::fmt::Display for PressureReport {
     }
 }
 
-/// Run `work` while a writer appends rows and a checkpoint pass runs every
-/// second. Needs a multi-threaded runtime so the three make progress together.
 pub async fn under_checkpoint_pressure<T>(
     db: Arc<LocalDb>,
     work: impl Future<Output = T>,
 ) -> (T, PressureReport) {
-    // DDL needs an exclusive transaction under MVCC.
     db.exclusive(|conn| {
         Box::pin(async move {
             conn.execute(
@@ -103,10 +84,6 @@ pub async fn under_checkpoint_pressure<T>(
     })
     .await
     .expect("creating the probe's write table");
-    // A copy carries whatever log the live database had, which can be
-    // gigabytes when checkpoints have been failing. Fold it first, as the
-    // startup fold would, so the measurement starts where a healthy instance
-    // does and the ceiling assertion measures the work rather than the copy.
     let prefold = if db.logical_log_bytes() >= LOG_CEILING_BYTES / 16 {
         let fold = db
             .checkpoint(

@@ -10,16 +10,6 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 
 static BRIDGE_RUNTIME: OnceLock<Handle> = OnceLock::new();
 
-/// The text a panic carried, recovered from the payload a caught unwind hands
-/// back.
-///
-/// A panic's message is the whole of what it tells you, and it lives only in
-/// this box: the standard hook prints it to stderr, which a packaged app does
-/// not keep. Every `join()`/`catch_unwind()` site that discards the payload
-/// reports that some thread "panicked" and nothing about why — an assertion
-/// deep in the database engine and a `None` unwrapped in our own code arrive at
-/// the reader identically. Recovering the string costs two downcasts and is the
-/// difference between a diagnosable failure and a mystery.
 pub fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&'static str>() {
         (*message).to_string()
@@ -30,14 +20,6 @@ pub fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Name the runtime that plain threads bridge through for the life of the
-/// process, so a call from one needs no thread and no runtime of its own.
-///
-/// The first installation wins. `Handle::block_on` cannot drive a current-thread
-/// runtime's timers or IO, so a handle to one is refused and the process keeps
-/// the scoped path, which is slower but correct. The runtime must have its time
-/// and IO drivers enabled and outlive the callers that matter: once it has shut
-/// down, a bridged timer panics, which [`run_db_blocking`] reports as an error.
 pub fn install_bridge_runtime(handle: Handle) {
     if handle.runtime_flavor() != RuntimeFlavor::MultiThread {
         log::error!("Database bridge refused a runtime that is not multi-thread");
@@ -46,37 +28,6 @@ pub fn install_bridge_runtime(handle: Handle) {
     let _ = BRIDGE_RUNTIME.set(handle);
 }
 
-/// Run an async DB operation to completion from synchronous code.
-///
-/// This is the one sync-to-async database bridge. Domain wrappers (such as
-/// `run_advancement_db`) delegate here rather than spawning and joining a
-/// thread of their own. Where the future runs depends on the calling thread:
-///
-/// - **A thread of a multi-thread runtime** (a worker, a `spawn_blocking`
-///   thread, a bridged future that reached a sync facade): on this thread,
-///   inside `block_in_place` (through `runtime_regions::hand_off_and_block`,
-///   so the stall watchdog stops counting the thread as a worker). Parking a
-///   worker with its core idles the runtime
-///   one worker short for the whole call, and enough of them at once starve the
-///   runner until open write transactions stop reaching their commits.
-///   `block_in_place` hands the core to a replacement first, so the park costs
-///   one thread instead of one runtime.
-/// - **A plain thread, once [`install_bridge_runtime`] has run** (a backend's
-///   stdout reader): on this thread, under the installed runtime.
-/// - **Inside a current-thread runtime, or a plain thread with nothing
-///   installed** (a nested `#[tokio::test]`, desktop Tauri commands): on a fresh
-///   scoped thread with its own current-thread runtime. `block_on` panics inside
-///   a current-thread runtime, and `block_in_place` cannot hand off its core.
-///
-/// The first two spawn nothing, which matters because the reader threads call
-/// this for every line a session prints. They do share the caller's stack,
-/// thread-locals and task-locals with the future, which the scoped path does
-/// not, and a timer in the future fires only when one of the runtime's workers
-/// turns the driver, so a starved runtime delays it. The scoped path keeps the
-/// future's timers on its private runtime.
-///
-/// A panic in the future comes back as `Err` on every path, carrying its
-/// message, so it never unwinds through the caller.
 pub fn run_db_blocking<T, F, Fut>(make_future: F) -> Result<T, String>
 where
     T: Send,
@@ -92,8 +43,6 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<T, String>>,
 {
-    // Keep both the future and its result type out of the runtime machinery.
-    // Only the factory crosses threads; it borrows the slot until the driver returns.
     let mut result = None;
     let slot = &mut result;
     drive(
@@ -215,10 +164,6 @@ mod tests {
         assert_ne!(ran_on, thread::current().id());
     }
 
-    /// The reader threads' hot path. A future that ran on the caller cannot
-    /// have needed a thread, and a task it spawned running on a worker of the
-    /// installed runtime shows that it found that runtime rather than building
-    /// one. Its timer has to fire too, which only those workers can do.
     #[test]
     fn a_plain_thread_runs_the_future_on_itself_under_the_installed_runtime() {
         let runtime = runner_runtime();
@@ -238,8 +183,6 @@ mod tests {
         }
     }
 
-    /// A sync facade reached from inside a bridged future bridges again, now
-    /// with the installed runtime entered on this thread.
     #[test]
     fn a_nested_bridge_stays_on_the_plain_thread() {
         let runtime = runner_runtime();
@@ -254,8 +197,6 @@ mod tests {
         assert_eq!(inner_ran_on, thread::current().id());
     }
 
-    /// Nothing joins a thread on this path, so the panic has to be stopped
-    /// here or it would unwind a reader thread and end its session's stream.
     #[test]
     fn a_panic_under_the_installed_runtime_comes_back_as_an_error() {
         let runtime = runner_runtime();
@@ -282,9 +223,6 @@ mod tests {
         assert!(BRIDGE_RUNTIME.get().is_none());
     }
 
-    /// The same call from a runtime worker spawns nothing either, and what the
-    /// future spawns belongs to the worker's runtime, not one that dies with
-    /// the call.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_worker_runs_the_future_on_itself_and_its_spawns_outlive_the_call() {
         let (caller, ran_on, spawned) = tokio::spawn(async {
@@ -305,8 +243,6 @@ mod tests {
         assert_eq!(spawned.await.unwrap(), 29);
     }
 
-    /// Stopped short of the task, whose join would otherwise report the panic
-    /// and lose the message, and short of the worker.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_panic_on_a_worker_comes_back_as_an_error() {
         let out = tokio::spawn(async {
@@ -323,8 +259,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn works_inside_spawn_blocking() {
-        // Trigger dispatch reaches the sync facades from spawn_blocking
-        // threads; block_in_place must tolerate a non-worker runtime thread.
         let out = tokio::task::spawn_blocking(|| run_db_blocking(|| async { Ok::<_, String>(17) }))
             .await
             .unwrap();
@@ -352,9 +286,6 @@ mod tests {
         );
     }
 
-    /// With one worker, a plain spawn-and-join from a runtime task would park
-    /// the only worker thread with its core, and no timer or other task would
-    /// run until the call returned. The handoff keeps the runtime running.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_call_from_a_worker_leaves_the_runtime_running() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -371,8 +302,6 @@ mod tests {
                 }
             }
         });
-        // Spawned, not awaited in the test body: the body runs inside
-        // `block_on`, not on the worker this needs to occupy.
         let ticked_during_call = tokio::spawn(async move {
             run_db_blocking(move || async move {
                 let before = ticks.load(Ordering::SeqCst);
@@ -392,8 +321,6 @@ mod tests {
 
     #[tokio::test]
     async fn works_on_current_thread_runtime() {
-        // block_in_place would panic here; the flavor guard must route the
-        // scoped path (safe: the future runs on its own thread + runtime).
         let out = run_db_blocking(|| async { Ok::<_, String>(13) });
         assert_eq!(out, Ok(13));
 
@@ -401,8 +328,6 @@ mod tests {
         assert_ne!(ran_on, thread::current().id());
     }
 
-    /// A current-thread runtime stays on the scoped path even with a runtime
-    /// installed: `block_on` from inside it would panic.
     #[tokio::test]
     async fn a_current_thread_runtime_ignores_the_installed_runtime() {
         let runtime = runner_runtime();
@@ -412,7 +337,6 @@ mod tests {
         })
         .unwrap();
         assert_ne!(ran_on, thread::current().id());
-        // Dropping a runtime blocks, which a runtime worker may not do.
         runtime.shutdown_background();
     }
 }

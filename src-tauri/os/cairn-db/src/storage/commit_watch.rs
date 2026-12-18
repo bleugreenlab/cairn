@@ -1,18 +1,3 @@
-//! A transaction's COMMIT, polled again on a fixed cadence while it is
-//! pending, and timed.
-//!
-//! A commit waits inside the engine: behind another transaction's commit it
-//! read from (a commit dependency), or parked behind the group-commit leader.
-//! Either way it returns `Pending` and relies on the engine to wake it. If that
-//! wake never comes, nothing polls the commit again: the caller holds its
-//! connection and every transaction that read the commit's rows waits behind
-//! it. Polling again on a tick turns such a lost wakeup into a delay of at most
-//! one tick. It is always safe, because polling a pending commit only asks the
-//! engine whether it can make progress.
-//!
-//! The watch also records which poll the commit returned on, which is what
-//! tells a lost wakeup from a genuine wait when a slow one is reported.
-
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
@@ -25,10 +10,7 @@ use tokio::time::{interval_at, Instant, Interval, MissedTickBehavior};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CommitWatchBounds {
-    /// How long a pending commit waits for the engine before it is polled
-    /// again anyway.
     pub repoll_every: Duration,
-    /// How long a commit may be pending before it is reported.
     pub slow_after: Duration,
 }
 
@@ -39,18 +21,11 @@ impl CommitWatchBounds {
     };
 }
 
-/// The poll a commit returned on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReturnedOn {
-    /// The first poll: the commit never waited.
     FirstPoll,
-    /// A poll the engine asked for by waking the commit.
     EngineWake,
-    /// A poll only the re-poll tick asked for. The engine had not woken the
-    /// commit, so without the tick it would still be pending.
     Repoll,
-    /// A poll neither asked for, such as one another future in the same task
-    /// caused.
     OtherWake,
 }
 
@@ -67,17 +42,13 @@ impl fmt::Display for ReturnedOn {
     }
 }
 
-/// What one watched commit did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CommitWatch {
     pub elapsed: Duration,
-    /// Polls the tick caused.
     pub repolls: u32,
     pub returned_on: ReturnedOn,
 }
 
-/// The waker the commit sees: it notes that the engine asked for a poll, then
-/// wakes the task.
 struct EngineWaker {
     woke: AtomicBool,
     task: Mutex<Waker>,
@@ -102,12 +73,6 @@ impl Wake for EngineWaker {
     }
 }
 
-/// Drive `commit` to completion, polling it again every
-/// `bounds.repoll_every` while it is pending. `on_slow` runs once, on the first
-/// poll at or past `bounds.slow_after`, with the time pending and the re-polls
-/// so far.
-///
-/// A commit that is ready on its first poll costs one allocation and no timer.
 pub(super) async fn watch_commit<T>(
     commit: impl Future<Output = T>,
     bounds: CommitWatchBounds,
@@ -169,7 +134,6 @@ pub(super) async fn watch_commit<T>(
         if tick.is_none() {
             let mut fresh = interval_at(started + bounds.repoll_every, bounds.repoll_every);
             fresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            // Registers the timer; the first tick is in the future.
             let _ = fresh.poll_tick(cx);
             tick = Some(fresh);
         }
@@ -193,8 +157,6 @@ mod tests {
 
     const BOUNDS: CommitWatchBounds = CommitWatchBounds::PRODUCTION;
 
-    /// Pending on its first poll without keeping the waker it was handed,
-    /// then ready: a commit whose wakeup was lost.
     fn never_woken() -> impl Future<Output = u8> {
         let mut polled = false;
         poll_fn(move |_cx| {
@@ -209,9 +171,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_commit_the_engine_never_wakes_returns_on_a_repoll() {
-        // Unwatched, it never finishes: nothing polls it a second time. (Not
-        // `tokio::time::timeout`, which polls its future again at the deadline
-        // and so is itself a re-poll.)
         let unwatched = tokio::spawn(never_woken());
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(!unwatched.is_finished());

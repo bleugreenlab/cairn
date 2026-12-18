@@ -1,24 +1,3 @@
-//! The pinned engine's null-safe comparisons (`IS`, `IS NOT`) against NULL
-//! operands, in the shapes Cairn's queries use them.
-//!
-//! A NULL `successor_turn_id` was once reported as matching
-//! `pr.successor_turn_id IS t.id` in boot recovery's permission query
-//! (cairn/9646). The report did not reproduce: the same revision, with the
-//! same seeded rows, evaluated `IS` and `=` identically in every one of 160
-//! runs across two machines, and nothing in the reduction below misbehaves.
-//! Each variation therefore asserts the SQLite answer and guards it: a
-//! failure after an engine bump is a regression in the engine, not a test to
-//! update.
-//!
-//! Every variation runs on four stores: the production configuration (MVCC
-//! journal, through [`LocalDb`]) and the engine's default WAL journal, each
-//! with and without an index on the NULL-holding column.
-//!
-//! The rows mirror the reported case. Job `ja`'s current turn is the pending
-//! successor `succ`, minted from `pred`. Two authority cards were answered on
-//! `pred`: `owner`, whose answer minted `succ` and names it, and `inline`,
-//! answered inline, whose `successor_turn_id` is NULL.
-
 use turso::Value;
 
 use super::LocalDb;
@@ -47,8 +26,6 @@ const SCHEMA: &str = "
 const SUCCESSOR_INDEX: &str =
     "CREATE INDEX idx_pr_successor ON permission_requests(successor_turn_id);";
 
-/// The reported query's shape: four joins, the null-safe binding inside an
-/// `OR` arm beside a JSON predicate, `{select}` and `{binding}` substituted.
 const RECOVERY_SHAPE: &str = "SELECT {select}
      FROM jobs j JOIN turns t ON t.id = j.current_turn_id
      JOIN permission_requests pr ON pr.job_id = j.id
@@ -68,7 +45,6 @@ enum Store {
 }
 
 impl Store {
-    /// The first column of every row `sql` returns, as text (`NULL` for NULL).
     async fn first_column(&self, sql: &str, params: Vec<Value>) -> Vec<String> {
         fn cell(value: Value) -> String {
             match value {
@@ -98,7 +74,6 @@ impl Store {
     }
 }
 
-/// The four stores, each seeded with [`SCHEMA`], labelled for failures.
 async fn stores() -> Vec<(String, Store, tempfile::TempDir)> {
     let mut out = Vec::new();
     for indexed in [false, true] {
@@ -145,14 +120,6 @@ fn text(value: &str) -> Value {
     Value::Text(value.to_string())
 }
 
-/// SQLite's answer, and so the one under test: `NULL IS t.id` is false when
-/// `t.id` is not NULL, so of the two cards on the successor's predecessor only
-/// `owner`, whose `successor_turn_id` names the successor, is recovered. The
-/// card answered inline, with a NULL `successor_turn_id`, is not.
-///
-/// The reported failure returned `inline` too. When this fails after an engine
-/// bump, the engine misevaluates `IS` against a NULL column again: report it
-/// to the turso fork thread with the failing store and variation.
 #[tokio::test]
 async fn the_engine_does_not_match_a_null_column_is_a_joined_column() {
     for (store, db, _dir) in stores().await {
@@ -176,12 +143,10 @@ async fn the_engine_does_not_match_a_null_column_is_a_joined_column() {
     }
 }
 
-/// Every shape the reduction tried, each with SQLite's answer.
 #[tokio::test]
 async fn null_safe_comparisons_keep_sqlite_semantics_across_shapes() {
     let select = "pr.id";
     let cases: Vec<(&str, String, Vec<Value>, &[&str])> = vec![
-        // The binding outside the OR: a bare conjunct.
         (
             "bare AND, no OR",
             "SELECT pr.id FROM jobs j JOIN turns t ON t.id = j.current_turn_id
@@ -204,7 +169,6 @@ async fn null_safe_comparisons_keep_sqlite_semantics_across_shapes() {
             vec![],
             &["inline"],
         ),
-        // Join order held with CROSS JOIN, permission requests outermost.
         (
             "CROSS JOIN, pr outermost",
             "SELECT pr.id FROM permission_requests pr CROSS JOIN jobs j CROSS JOIN turns t
@@ -243,8 +207,6 @@ async fn null_safe_comparisons_keep_sqlite_semantics_across_shapes() {
             vec![],
             &["pred"],
         ),
-        // Correlated, with NULL on both sides: `pred` has no predecessor and
-        // `inline` no successor, so NULL IS NULL matches them.
         (
             "correlated EXISTS, NULL against NULL",
             "SELECT t.id FROM turns t WHERE EXISTS
@@ -265,8 +227,6 @@ async fn null_safe_comparisons_keep_sqlite_semantics_across_shapes() {
             vec![],
             &["succ"],
         ),
-        // A single-table compare-and-swap guard: NULL column, non-NULL bound
-        // parameter, and the reverse.
         (
             "single table, col IS ?1 (value)",
             "SELECT id FROM permission_requests WHERE successor_turn_id IS ?1 ORDER BY id"
@@ -295,7 +255,6 @@ async fn null_safe_comparisons_keep_sqlite_semantics_across_shapes() {
             vec![Value::Null],
             &["owner"],
         ),
-        // The same guard with a join present.
         (
             "joined, col IS ?1 (value)",
             "SELECT pr.id FROM permission_requests pr JOIN jobs j ON j.id = pr.job_id
@@ -341,8 +300,6 @@ async fn null_safe_comparisons_keep_sqlite_semantics_across_shapes() {
             vec![],
             &["owner"],
         ),
-        // condition_sql's shape: a JSON value, missing or JSON null, against
-        // a literal.
         (
             "json_extract of a missing or null key IS 'lit'",
             "SELECT id FROM permission_requests
@@ -359,7 +316,6 @@ async fn null_safe_comparisons_keep_sqlite_semantics_across_shapes() {
             vec![],
             &["inline", "owner"],
         ),
-        // IS evaluated as a value in the select list rather than a filter.
         (
             "IS as a selected value",
             "SELECT pr.id || ':' || (pr.successor_turn_id IS t.id)

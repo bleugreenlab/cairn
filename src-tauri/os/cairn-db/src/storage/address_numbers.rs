@@ -1,41 +1,14 @@
-//! The short numbers that address check requests, check observations,
-//! messages, operator messages, operator requests and run batches.
-//!
-//! Each of those rows keeps its UUID or hex storage id as its primary key and
-//! protocol correlation value, and takes a `number` in its insert's own
-//! statement (the `address_counters` triggers). The number is the only id a
-//! canonical address renders. A legacy address naming the storage id still
-//! resolves to the same row, and its reply names the mapping on one
-//! `Adjusted:` line ([`legacy_adjustment`]).
-//!
-//! On the private store each number is UNIQUE within its scope, so a writer
-//! that would repeat one fails rather than aliasing two rows. A team replica
-//! keeps non-unique indexes, because two runners writing one replica before a
-//! pull can mint the same number; there [`id_for_number`] refuses the
-//! ambiguity instead.
-//!
-//! A writer whose transaction runs long draws its number first with
-//! [`reserve`] and inserts the row carrying it, so the trigger never fires
-//! inside that transaction.
-
 use cairn_common::adjustment::Adjustment;
 
 use super::{LocalDb, RowExt};
 
-/// A resource kind addressed by a short number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Numbered {
-    /// `cairn://p/{project}/check-requests/{n}`, numbered per project.
     CheckRequest,
-    /// `cairn://p/{project}/check-observations/{n}`, numbered per project.
     CheckObservation,
-    /// `cairn://p/{project}/messages/{n}`, numbered per database.
     Message,
-    /// `cairn://operator/messages/{n}`, numbered per install.
     OperatorMessage,
-    /// `cairn://requests/{n}`, numbered per install.
     OperatorRequest,
-    /// `.../batches/{n}`, numbered per calling job (node or task).
     RunBatch,
 }
 
@@ -58,7 +31,6 @@ impl Numbered {
         }
     }
 
-    /// The `address_counters.kind` this kind counts under.
     fn counter_kind(self) -> &'static str {
         match self {
             Self::CheckRequest => "check_request",
@@ -70,8 +42,6 @@ impl Numbered {
         }
     }
 
-    /// The column a number is unique within, or `None` for one count per
-    /// database.
     fn scope_column(self) -> Option<&'static str> {
         match self {
             Self::CheckRequest | Self::CheckObservation => Some("project_id"),
@@ -80,7 +50,6 @@ impl Numbered {
         }
     }
 
-    /// The key step a number resolves through (`address_lookup`).
     fn by_number(self) -> &'static super::address_lookup::KeyStep {
         use super::address_lookup as steps;
         match self {
@@ -93,7 +62,6 @@ impl Numbered {
         }
     }
 
-    /// What the kind is called in a reply.
     pub fn noun(self) -> &'static str {
         match self {
             Self::CheckRequest => "check request",
@@ -106,8 +74,6 @@ impl Numbered {
     }
 }
 
-/// The number an address segment spells: plain ASCII digits, no sign, no
-/// leading zero, at least 1.
 pub fn parse_number(segment: &str) -> Option<u64> {
     let digits = !segment.is_empty()
         && segment.len() <= 19
@@ -116,8 +82,6 @@ pub fn parse_number(segment: &str) -> Option<u64> {
     digits.then(|| segment.parse().ok()).flatten()
 }
 
-/// One addressed row: its storage id, its number, and whether the address
-/// named it by the legacy storage id rather than the number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub id: String,
@@ -131,15 +95,8 @@ fn scope_clause(kind: Numbered) -> String {
         .unwrap_or_default()
 }
 
-/// The most storage ids an ambiguity refusal names.
 const AMBIGUOUS_SHOWN: usize = 5;
 
-/// The storage id of the row a number names within `scope`.
-///
-/// Two runners on one team replica can mint the same number before a pull.
-/// A number that names more than one row is refused, naming each row's
-/// storage id (which still addresses it), so an address never silently opens
-/// a row other than the one its reply was about.
 pub async fn id_for_number(
     db: &LocalDb,
     kind: Numbered,
@@ -188,20 +145,6 @@ pub async fn id_for_number(
     ))
 }
 
-/// Draw the next number of `scope` (the empty string for a kind counted per
-/// database) in its own short transaction, for a writer that then inserts its
-/// row with that number set, which the insert trigger leaves alone.
-///
-/// The trigger bumps the scope's one counter row inside the insert's own
-/// transaction, and Turso raises a write-write conflict eagerly: a long
-/// transaction holding that row fails every other writer of the scope until it
-/// commits, and itself fails whenever another writer committed a bump after its
-/// snapshot began, re-running its whole body each time. A fresh check
-/// observation writes its whole test manifest in one transaction, and under
-/// concurrent lanes that exhausted its retries and threw the verdict away.
-/// Drawn here, the counter is held for two statements. A transaction that fails
-/// after drawing leaves a gap, which numbering already allows: a counter never
-/// moves back.
 pub async fn reserve(db: &LocalDb, kind: Numbered, scope: &str) -> super::DbResult<u64> {
     let counter = kind.counter_kind();
     let scope_value = scope.to_string();
@@ -243,8 +186,6 @@ pub async fn reserve(db: &LocalDb, kind: Numbered, scope: &str) -> super::DbResu
         .map_err(|error| super::DbError::Row(format!("{} counter {last}: {error}", kind.noun())))
 }
 
-/// The highest allocated number in this counter's scope, even after rows are
-/// deleted. Reservations can leave gaps, so this is not proof a row existed.
 pub async fn allocated_max(db: &LocalDb, kind: Numbered, scope: &str) -> Result<u64, String> {
     let last = db
         .query_opt(
@@ -258,8 +199,6 @@ pub async fn allocated_max(db: &LocalDb, kind: Numbered, scope: &str) -> Result<
     u64::try_from(last).map_err(|error| format!("{} counter {last}: {error}", kind.noun()))
 }
 
-/// The number a stored row took, or `None` when no row has that id (in
-/// `scope`, for a scoped kind).
 pub async fn number_of(
     db: &LocalDb,
     kind: Numbered,
@@ -267,8 +206,6 @@ pub async fn number_of(
     id: &str,
 ) -> Result<Option<u64>, String> {
     let map = |row: &turso::Row| row.opt_i64(0);
-    // A storage id is unique on its own; the scope only narrows a lookup that
-    // must stay inside one project or job.
     let result = match (kind.scope_column(), scope) {
         (Some(_), Some(scope)) => {
             let sql = format!(
@@ -298,8 +235,6 @@ pub async fn number_of(
         .map_err(|error| format!("read the number of {} {id}: {error}", kind.noun()))
 }
 
-/// Resolve an address segment: a number within `scope`, or a legacy storage
-/// id. `None` when neither names a row.
 pub async fn resolve(
     db: &LocalDb,
     kind: Numbered,
@@ -324,8 +259,6 @@ pub async fn resolve(
         }))
 }
 
-/// The one line a reply carries when its address named a row by the legacy
-/// storage id: the address as given, and the numbered address it is cited by.
 pub fn legacy_adjustment(received: &str, canonical: &str) -> Adjustment {
     Adjustment::new(
         "address",
@@ -335,8 +268,6 @@ pub fn legacy_adjustment(received: &str, canonical: &str) -> Adjustment {
     )
 }
 
-/// `body` with the legacy mapping on its first line when `resolved` came from
-/// a storage id, unchanged otherwise.
 pub fn with_legacy_line(
     resolved: &Resolved,
     received: &str,
@@ -443,7 +374,6 @@ mod tests {
                 legacy: true
             })
         );
-        // Each project counts its own; a number or id from another is not found.
         assert_eq!(
             resolve(&db, Numbered::CheckRequest, Some("q"), "1")
                 .await
@@ -463,7 +393,6 @@ mod tests {
                 .unwrap(),
             None
         );
-        // Unscoped, a storage id still names its row: what a filing reads back.
         assert_eq!(
             number_of(&db, Numbered::CheckRequest, None, uuid)
                 .await
@@ -490,10 +419,6 @@ mod tests {
         );
         assert_eq!(body.matches("Adjusted:").count(), 1);
 
-        // The run ledger writes with `INSERT OR IGNORE`, and an outer conflict
-        // policy overrides every one inside a trigger: the counter must still
-        // move, so each batch of a job takes its own number, and a repeated
-        // insert of one batch takes none.
         for id in ["b1", "b2", "b1", "b3"] {
             db.execute(
                 "INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
@@ -513,7 +438,6 @@ mod tests {
             );
         }
 
-        // The private store refuses a row that repeats its scope's number.
         let repeated = db
             .execute(
                 "INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
@@ -523,9 +447,6 @@ mod tests {
             .await;
         assert!(repeated.is_err(), "a repeated run batch number was stored");
 
-        // A number two rows share (a team replica's race, whose indexes are
-        // not unique) is refused, naming both, never resolved to either; each
-        // still opens by its storage id.
         db.execute_script(
             "DROP INDEX idx_run_batch_requests_number;
              CREATE INDEX idx_run_batch_requests_number ON run_batch_requests(job_id, number);
@@ -552,9 +473,6 @@ mod tests {
         );
     }
 
-    /// Writers racing on one scope from several threads each take their own
-    /// number, whether the insert trigger mints it or the writer drew it with
-    /// [`reserve`], and none of them fails for it.
     #[test]
     fn racing_writers_each_take_their_own_number() {
         const WRITERS: usize = 6;

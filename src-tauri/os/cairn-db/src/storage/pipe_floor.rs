@@ -1,12 +1,6 @@
-//! The fresh-pipe floor's engagements and the idle sessions released while one
-//! was open (cairn/6440). Private, per-install: the rows describe this
-//! install's hosts.
-
 use super::{DbResult, LocalDb, RowExt};
 use crate::turso::params;
 
-/// What the floor knew when it engaged. Every write carries it, so the open
-/// and the clearance land in either order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeFloorEngagementOpen {
     pub id: String,
@@ -18,7 +12,6 @@ pub struct PipeFloorEngagementOpen {
     pub opening_assessment: String,
 }
 
-/// The bounded release experiment's state on one engagement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reclamation {
     Pending,
@@ -137,8 +130,6 @@ fn open_params(
     )
 }
 
-/// Record an engagement. A repeat, or one that lands after its clearance,
-/// changes nothing.
 pub async fn open_engagement(db: &LocalDb, open: &PipeFloorEngagementOpen) -> DbResult<()> {
     db.execute(
         format!("{INSERT_OPEN} ON CONFLICT(id) DO NOTHING"),
@@ -148,8 +139,6 @@ pub async fn open_engagement(db: &LocalDb, open: &PipeFloorEngagementOpen) -> Db
     Ok(())
 }
 
-/// Record how an engagement cleared, creating its row if the open has not
-/// landed yet.
 pub async fn clear_engagement(
     db: &LocalDb,
     open: &PipeFloorEngagementOpen,
@@ -232,7 +221,6 @@ pub async fn insert_release(db: &LocalDb, release: &PipeFloorRelease) -> DbResul
     Ok(())
 }
 
-/// The host's most recent engagement and its releases in order.
 pub async fn latest_engagement(
     db: &LocalDb,
     host: &str,
@@ -263,9 +251,6 @@ pub async fn latest_engagement(
     Ok(Some((latest, releases)))
 }
 
-/// The engagement whose `not_recovered` verdict disabled reclamation on this
-/// host for this build, if one has. Another build's verdict does not count:
-/// the next lever is a code change, and it deserves a fresh verdict.
 pub async fn reclamation_disabled_by(
     db: &LocalDb,
     host: &str,
@@ -323,7 +308,6 @@ mod tests {
     async fn an_engagement_round_trips_with_its_releases_in_either_write_order() {
         let db = migrated_test_db("pipe-floor-round-trip").await;
         let first = open("e1", "b1", 10);
-        // The clearance can land before the open; the open then changes nothing.
         clear_engagement(&db, &first, 50, "measured recovery")
             .await
             .unwrap();

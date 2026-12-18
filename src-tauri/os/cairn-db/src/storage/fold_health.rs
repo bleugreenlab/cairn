@@ -1,52 +1,13 @@
-//! Whether the process's checkpoint folds are keeping up: the one record of
-//! fold health, and the one predicate that says folds keep failing.
-//!
-//! Every fold in the process goes through `LocalDb::checkpoint`: the
-//! checkpoint cadence, the retention evictor, the archival, backfill and
-//! startup folds. That is where [`FoldStreak`] is kept, so it counts all of
-//! them, whoever asked.
-//!
-//! It is observe-only. Nothing that schedules a fold reads it: the checkpoint
-//! cadence's backoff and the evictor's fold windows are their own measured
-//! policies (tenet 1260, cairn/4167), and a second opinion here would only
-//! fight them. It feeds each cadence's journal row, the
-//! `database_folds_failing` / `database_folds_recovered` event pair, and
-//! `/health`'s degraded marking (see `docs/database.md`, "Folds that keep
-//! failing are recorded, not acted on").
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::local_db::{CheckpointReport, DrainHolder, HolderKind, Site, WritePathSnapshot};
 
-/// How many folds the log needed must fail in a row, with no fold of any
-/// size succeeding between them, before folds count as failing.
-///
-/// Fitted by replaying every fold the runner logged from 12-05 to 12-11 from
-/// both cadences (`cairn-transport/testdata/fold-timeline-2026-12-05..11.tsv`,
-/// cairn/9080). The longest runs were 9 on 12-08 and 12-11, the two days the
-/// log grew for half an hour or more with nothing folding it, and 5 on 12-09,
-/// 4 on 12-05 and at most 2 on any other day. 12-05 failed 14 retention folds
-/// but a checkpoint fold succeeded between every few of them, so its log was
-/// recovering by itself and this deliberately does not fire there. Eight
-/// leaves three folds of margin over the busiest ordinary day.
 pub const FOLDS_FAILING_STREAK: u32 = 8;
 
-/// How big the logical log must be, for [`FOLDS_FAILING_LOG_FOR`], before
-/// folds count as failing whatever the streak says.
-///
-/// In the same replay the log stayed at or past 2 GiB, with no fold
-/// succeeding, for 8.6 minutes on 12-08 and 20.7 on 12-11, and for at most
-/// 0.1 minutes on any other day: 12-06, 12-07, 12-09 and 12-10 all reached
-/// 1.2 to 4.3 GiB, but a fold took each straight back down.
 pub const FOLDS_FAILING_LOG_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// How long the log must stay at or past [`FOLDS_FAILING_LOG_BYTES`], with no
-/// fold succeeding, before folds count as failing. Five minutes catches 12-11
-/// at 19:45 UTC, before its count reaches [`FOLDS_FAILING_STREAK`], and is
-/// fifty times the longest any ordinary day of the replay spent there.
 pub const FOLDS_FAILING_LOG_FOR: Duration = Duration::from_secs(5 * 60);
 
-/// How many holder sites a run's tally names; any more count as `other`.
 const HOLDER_SITES_KEPT: usize = 16;
 
 pub(crate) fn now_unix_ms() -> u64 {
@@ -55,20 +16,15 @@ pub(crate) fn now_unix_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// What blocked one failed fold, as the tracker tallies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FoldBlocker {
-    /// The drain expired with this holder the oldest still open.
     Holder {
         site: String,
         kind: HolderKind,
         ad_hoc: bool,
         age_ms: u64,
     },
-    /// The drain finished and the engine still refused, or no connection
-    /// could be had for the fold.
     Engine,
-    /// An earlier attempt was still running in the engine.
     InEngine,
 }
 
@@ -82,7 +38,6 @@ impl FoldBlocker {
         }
     }
 
-    /// What blocked the failed pass `report` describes.
     pub(crate) fn of_report(report: &CheckpointReport) -> Self {
         if report.in_engine {
             Self::InEngine
@@ -98,16 +53,12 @@ impl FoldBlocker {
     }
 }
 
-/// One holder site's share of the failed folds in a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HolderTally {
-    /// `file:line` of the oldest holder a drain expired on.
     pub site: String,
     pub kind: HolderKind,
     pub ad_hoc: bool,
-    /// Failed folds this site was the oldest holder of.
     pub count: u32,
-    /// The oldest it was seen at any of them.
     pub max_age_ms: u64,
 }
 
@@ -123,63 +74,37 @@ impl HolderTally {
     }
 }
 
-/// A folds-failing episode opening or closing, latched by [`FoldStreak`] at
-/// the moment it happens, with the readings of that moment. The write-path
-/// watch drains these and journals them; because the tracker latches them
-/// under its own lock, an episode that opens and closes between two looks
-/// still yields both, each stamped with its own fold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FoldEdge {
-    /// The predicate first held, by `clause`, at `at_ms`.
     Failing {
         clause: FoldsFailingClause,
         at_ms: u64,
         snapshot: FoldHealthSnapshot,
     },
-    /// The first fold to succeed after the episode opened, at `at_ms`.
     Recovered {
         at_ms: u64,
         failing_for_ms: u64,
-        /// Required failures from the run's first to that success.
         folds_failed_during: u64,
         peak_log_bytes: u64,
         log_bytes_after: u64,
-        /// The run's holder tally as it stood at that success.
         holders: Vec<HolderTally>,
     },
 }
 
-/// An open episode, as the tracker keeps it.
 #[derive(Debug)]
 struct OpenEpisode {
     since_ms: u64,
-    /// Required failures over the process's life before this run began.
     failures_before: u64,
     peak_log_bytes: u64,
 }
 
-/// Edges kept for the watch to drain. Episodes are rare and paired; the
-/// bound only stops a database nobody watches (a clone, a test) from
-/// growing without end.
 const EDGES_KEPT: usize = 64;
 
-/// The run of failed folds since the last fold that succeeded, the clock on
-/// how long the log has been too big, and the episode those open. Updated
-/// once per fold by `LocalDb::checkpoint`; the size clock advances when
-/// `LocalDb` looks.
-///
-/// Only a fold the log needed counts against the streak: one of a log at or
-/// past `FOLD_AT_LOG_BYTES`. A failure under it is harmless, a retention pass
-/// bounding its own pages' cost (cairn/6324), and counting it would let one
-/// long ad hoc read in a pass of eight small folds open an episode. A fold
-/// that succeeds, of any size, ends the run and any episode.
 #[derive(Debug, Default)]
 pub struct FoldStreak {
     streak: u32,
     failing_since_ms: Option<u64>,
-    /// When the streak reached [`FOLDS_FAILING_STREAK`].
     streak_reached_at_ms: Option<u64>,
-    /// Required failures over the life of the process.
     required_failures_total: u64,
     success_seq: u64,
     last_success_at_ms: Option<u64>,
@@ -189,19 +114,13 @@ pub struct FoldStreak {
     engine_failures: u32,
     in_engine_failures: u32,
     log_over_since_ms: Option<u64>,
-    /// The last log size the tracker was told of.
     last_log_bytes: u64,
     episode: Option<OpenEpisode>,
     edges: std::collections::VecDeque<FoldEdge>,
 }
 
 impl FoldStreak {
-    /// A fold folded: the run is over, and so is any episode, which closes
-    /// here with this fold's time and the run as it stood. Returns the streak
-    /// after it, zero.
     pub fn folded(&mut self, now_ms: u64, log_bytes_after: u64) -> u32 {
-        // A size clause that crossed since the last look still opens its
-        // episode, backdated, before this fold closes it.
         self.latch(now_ms);
         if let Some(episode) = self.episode.take() {
             let holders = self.snapshot(self.last_log_bytes).holders;
@@ -231,8 +150,6 @@ impl FoldStreak {
         0
     }
 
-    /// A fold of a log `log_bytes` long failed. Counted only when
-    /// `required`; returns the streak after.
     pub fn failed(
         &mut self,
         now_ms: u64,
@@ -240,8 +157,6 @@ impl FoldStreak {
         log_bytes: u64,
         blocker: FoldBlocker,
     ) -> u32 {
-        // A size deadline that passed since the last look opened the episode
-        // first, so settle it before this failure can reach the count.
         self.latch(now_ms);
         self.last_log_bytes = log_bytes;
         if !required {
@@ -283,9 +198,6 @@ impl FoldStreak {
         self.streak
     }
 
-    /// Advance the size clock to a reading of the log. A declared maintenance
-    /// read holds it at zero: a fold skipped for one is a skip by design, and
-    /// the sweep that holds it is cairn/6659's to bound.
     pub fn observe_log(&mut self, now_ms: u64, log_bytes: u64, maintenance_read_open: bool) {
         self.last_log_bytes = log_bytes;
         if maintenance_read_open || log_bytes < FOLDS_FAILING_LOG_BYTES {
@@ -296,7 +208,6 @@ impl FoldStreak {
         self.latch(now_ms);
     }
 
-    /// The episode edges latched since the last call, oldest first.
     pub fn take_edges(&mut self) -> Vec<FoldEdge> {
         self.edges.drain(..).collect()
     }
@@ -305,21 +216,14 @@ impl FoldStreak {
         self.streak
     }
 
-    /// Advances on every fold that succeeds; a log size read before the
-    /// current value describes a log that fold has since truncated.
     pub fn success_seq(&self) -> u64 {
         self.success_seq
     }
 
-    /// The last log size the tracker was told of.
     pub fn last_log_bytes(&self) -> u64 {
         self.last_log_bytes
     }
 
-    /// Open an episode the moment the predicate first holds, or keep an open
-    /// one's peak. An open episode stays open until a fold succeeds, even if
-    /// the predicate goes false meanwhile (a maintenance read pausing the
-    /// size clock).
     fn latch(&mut self, now_ms: u64) {
         if let Some(episode) = &mut self.episode {
             episode.peak_log_bytes = episode.peak_log_bytes.max(self.last_log_bytes);
@@ -375,13 +279,9 @@ impl FoldStreak {
     }
 }
 
-/// Which clause of [`FoldHealthSnapshot::failing`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoldsFailingClause {
-    /// [`FOLDS_FAILING_STREAK`] folds the log needed failed in a row.
     ConsecutiveFailures,
-    /// The log has stayed at or past [`FOLDS_FAILING_LOG_BYTES`] for
-    /// [`FOLDS_FAILING_LOG_FOR`] with no fold succeeding.
     LogSize,
 }
 
@@ -394,29 +294,18 @@ impl FoldsFailingClause {
     }
 }
 
-/// What `LocalDb::fold_health` saw.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FoldHealthSnapshot {
-    /// Folds the log needed that failed since the last fold that succeeded.
     pub fold_streak: u32,
-    /// When the first of them failed.
     pub failing_since_ms: Option<u64>,
-    /// When the streak reached [`FOLDS_FAILING_STREAK`].
     pub streak_reached_at_ms: Option<u64>,
-    /// Required failures over the life of the process.
     pub required_failures_total: u64,
-    /// Advances on every fold that succeeds.
     pub success_seq: u64,
-    /// When a fold last succeeded; `None` if none has since boot.
     pub last_fold_succeeded_at_ms: Option<u64>,
     pub last_success_log_bytes_after: Option<u64>,
     pub logical_log_bytes: u64,
-    /// Since when the log has been at or past [`FOLDS_FAILING_LOG_BYTES`]
-    /// with no fold succeeding and no maintenance read open.
     pub log_over_since_ms: Option<u64>,
-    /// The run's oldest holders, most frequent first.
     pub holders: Vec<HolderTally>,
-    /// Failures whose holder fell outside the sites kept.
     pub other_holders: u32,
     pub engine_failures: u32,
     pub in_engine_failures: u32,
@@ -425,8 +314,6 @@ pub struct FoldHealthSnapshot {
 const MIB: u64 = 1024 * 1024;
 
 impl FoldHealthSnapshot {
-    /// Whether folds are failing, and by which clause. The one definition:
-    /// the event pair and `/health` both ask this.
     pub fn failing(&self, now_ms: u64) -> Option<FoldsFailingClause> {
         if self.fold_streak >= FOLDS_FAILING_STREAK {
             Some(FoldsFailingClause::ConsecutiveFailures)
@@ -439,8 +326,6 @@ impl FoldHealthSnapshot {
         }
     }
 
-    /// When `clause` first held, for stamping the event with the moment of
-    /// the fact rather than the tick that saw it.
     pub fn clause_held_since_ms(&self, clause: FoldsFailingClause) -> Option<u64> {
         match clause {
             FoldsFailingClause::ConsecutiveFailures => {
@@ -452,14 +337,11 @@ impl FoldHealthSnapshot {
         }
     }
 
-    /// The operator-facing cause shared by health, events and executor state.
     pub fn failing_sentence(&self, now_ms: u64) -> Option<String> {
         self.failing(now_ms)
             .map(|_| format!("database log not folding: {}", self.describe(now_ms)))
     }
 
-    /// e.g. `9 folds in a row failed over 23 min; log 1974 MiB, over 2048 MiB
-    /// for 6 min; holders recompute.rs:2606 ×8, read.rs:992 ×1 (ad hoc)`.
     pub fn describe(&self, now_ms: u64) -> String {
         let minutes = |since: u64| now_ms.saturating_sub(since) / 60_000;
         let run = match self.failing_since_ms {
@@ -510,9 +392,6 @@ impl FoldHealthSnapshot {
     }
 }
 
-/// Why the runner reports itself degraded, if it does: a stuck write path,
-/// or else folds that keep failing. The one reason `/health` and
-/// `cairn://executors` both show, so they cannot disagree.
 pub fn degraded_reason(
     write_path: &WritePathSnapshot,
     folds: &FoldHealthSnapshot,
@@ -662,9 +541,6 @@ mod tests {
             .collect()
     }
 
-    /// The Kth failure followed by a success, with nobody looking between
-    /// them, still yields both edges: the opening at the Kth failure and the
-    /// close at that success.
     #[test]
     fn an_episode_that_opens_and_closes_between_looks_yields_both_edges() {
         let mut streak = FoldStreak::default();
@@ -701,10 +577,6 @@ mod tests {
         assert!(streak.take_edges().is_empty());
     }
 
-    /// With an episode open: another failure, two successes and a failure
-    /// after them, all before the next look. The episode closes at the first
-    /// success, counting the failure before it and naming its holder, and
-    /// neither the second success nor the later failure touches it.
     #[test]
     fn an_open_episode_closes_at_the_first_success_however_the_looks_land() {
         let mut streak = FoldStreak::default();
@@ -738,9 +610,6 @@ mod tests {
         assert_eq!(streak.streak(), 1);
     }
 
-    /// K−1 failures with the size clock running, then the Kth failure after
-    /// the size deadline with no look between: the episode opened at the
-    /// size crossing, which came first, not at the later count.
     #[test]
     fn a_size_deadline_passed_before_the_kth_failure_names_the_size_crossing() {
         let for_ms = FOLDS_FAILING_LOG_FOR.as_millis() as u64;
@@ -760,8 +629,6 @@ mod tests {
         ));
     }
 
-    /// A size crossing nobody looked at before a fold succeeded still opens
-    /// its episode, backdated to the crossing, and the fold closes it.
     #[test]
     fn a_size_crossing_between_looks_opens_before_the_fold_closes_it() {
         let for_ms = FOLDS_FAILING_LOG_FOR.as_millis() as u64;

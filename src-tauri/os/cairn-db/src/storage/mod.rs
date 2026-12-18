@@ -180,10 +180,6 @@ pub use events::{
     RECONSTRUCT_BATCH_ROWS,
 };
 
-/// A freshly migrated, temp-backed test database named `name`, with `.db`
-/// added when `name` lacks it (`LocalDb::open` admits only `.db` paths).
-/// Exposed under `test-utils` (not just `cfg(test)`) so cairn-core's
-/// cross-crate test modules keep resolving `crate::storage::migrated_test_db`.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn migrated_test_db(name: &str) -> LocalDb {
     let temp = tempfile::tempdir().unwrap();
@@ -196,19 +192,11 @@ pub async fn migrated_test_db(name: &str) -> LocalDb {
     LocalDb::open_migrated_for_test(path).await.unwrap()
 }
 
-/// The project row `'project'` in the migrated store's `default` workspace, for
-/// fixtures whose jobs, runs or threads reference one. Pooled connections
-/// enforce foreign keys, so a fixture seeds the parents its rows name.
 #[cfg(any(test, feature = "test-utils"))]
 pub const TEST_PROJECT_SQL: &str =
     "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
    VALUES ('project', 'default', 'Project', 'project', '/tmp/project', 1, 1);";
 
-/// Tables whose rows must be read through an owning service, not by general
-/// agent-facing reads. Every ad hoc read refuses a statement naming one
-/// ([`LocalDb::read_ad_hoc`], the path `cairn://db?sql=`, wake conditions and
-/// search SQL take), and the `cairn://db/<table>` row engine refuses the table.
-/// Only their storage module reads them.
 pub const PROTECTED_TABLES: &[&str] = &[
     "security_keys",
     "security_key_events",
@@ -220,7 +208,6 @@ pub const PROTECTED_TABLES: &[&str] = &[
     "js_cell_state",
 ];
 
-/// Explain a refusal consistently for SQL and direct row reads.
 pub fn protected_table_reason(table: &str) -> &'static str {
     match table {
         "js_cell_state" | "js_cell_state_owners" => {
@@ -230,10 +217,6 @@ pub fn protected_table_reason(table: &str) -> &'static str {
     }
 }
 
-/// The protected table `sql` names, if any. A case-insensitive substring
-/// match over the whole text, literals and quoted identifiers included, so no
-/// spelling SQLite accepts for a table name slips past; a statement merely
-/// mentioning the name is refused too, which costs nothing.
 pub fn names_protected_table(sql: &str) -> Option<&'static str> {
     let sql = sql.to_ascii_lowercase();
     PROTECTED_TABLES
@@ -242,26 +225,12 @@ pub fn names_protected_table(sql: &str) -> Option<&'static str> {
         .find(|table| sql.contains(table))
 }
 
-/// A row limit as a SQL `LIMIT` binding. `None` binds `-1`, which SQLite and
-/// Turso read as no limit, so an absent limit is unbounded rather than a
-/// large finite number; a limit past `i64::MAX` is no limit either.
 pub fn sql_limit(limit: Option<usize>) -> i64 {
     limit
         .and_then(|limit| i64::try_from(limit).ok())
         .unwrap_or(-1)
 }
 
-/// Runs every racer at once, each on its own OS thread, released together from
-/// one barrier, and returns their results in racer order. A racer's panic
-/// resumes on the caller, so an assertion inside a racer fails the test.
-///
-/// This is the harness for a test that races database writers: an async racer
-/// calls `block_on` on a shared multi-thread runtime ([`race_runtime`]) from
-/// inside its closure. Racers spawned as tasks or joined as futures on one test
-/// runtime are not enough, because their transactions mostly do not overlap:
-/// tests written that way stayed green with the guard they claim to test
-/// removed (docs/database.md, "Write skew"). Call it from a plain `#[test]`;
-/// `block_on` panics inside an async test.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn race_on_threads<T, F>(racers: impl IntoIterator<Item = F>) -> Vec<T>
 where
@@ -292,8 +261,6 @@ where
     })
 }
 
-/// The multi-thread runtime a [`race_on_threads`] test sets up on and whose
-/// `block_on` its racers drive their futures with.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn race_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -303,10 +270,6 @@ pub fn race_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// The `EXPLAIN QUERY PLAN` detail lines for `sql` bound with `binds`, one step
-/// per line. Turso plans without statistics, and a weaker access path still
-/// returns the right rows, so only an assertion on this text witnesses a plan
-/// regression.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<turso::Value>) -> String {
     let sql = format!("EXPLAIN QUERY PLAN {sql}");
@@ -326,12 +289,6 @@ pub async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<turso::Value>) -> St
     .unwrap()
 }
 
-/// Whether `plan` (one [`query_plan`] step, or all of them) orders or groups
-/// rows by materializing them first: a `USE SORTER FOR ORDER BY` / `GROUP BY`
-/// step, or a temp b-tree (`USE TEMP B-TREE FOR ORDER BY`, the heap sort newer
-/// Turso picks for an ORDER BY with a LIMIT, and `UNION`/`INTERSECT`/`EXCEPT
-/// USING TEMP B-TREE`). Engines spell a sort differently, so a guard matching
-/// one spelling passes on the other; every sort guard asks this instead.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn plan_has_sort(plan: &str) -> bool {
     plan.contains("SORTER") || plan.contains("TEMP B-TREE")
