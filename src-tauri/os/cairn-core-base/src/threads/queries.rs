@@ -31,7 +31,6 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
     })
 }
 
-/// A thread row's address home: `name`, or `parent/name` for a child.
 pub fn home_of(thread: &Thread) -> cairn_uri::ThreadHome {
     cairn_db::lineage::thread_home(thread.name.clone(), thread.parent_name.clone())
 }
@@ -55,13 +54,6 @@ pub async fn get(db: &LocalDb, id: &str) -> Result<Option<Thread>, CairnError> {
     .map_err(CairnError::from)
 }
 
-/// Every thread in a project, closed ones included.
-///
-/// Deliberately unfiltered: this is the lookup that resolves a thread by name
-/// for a rename, a reopen, or a delete, and a closed thread that could not be
-/// found could never be reopened. Surfaces that enumerate threads for ATTENTION
-/// — the sidebar, the `cairn://p/<project>/threads` collection, the injected
-/// Project Threads block — apply the active predicate themselves.
 pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<Thread>, CairnError> {
     let project_id = project_id.to_string();
     db.read(|conn| {
@@ -80,7 +72,6 @@ pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<Thread>, CairnEr
     .map_err(CairnError::from)
 }
 
-/// The project's thread at `home`, closed ones included (see [`list`]).
 pub async fn by_home(
     db: &LocalDb,
     project_id: &str,

@@ -1,11 +1,3 @@
-//! What a thread is told about whom it reports to (tenet 1510): a child's
-//! "Reporting to your parent" section, which its seed carries every turn, and
-//! the line a thread promoted to the top level is told once. One home, so the
-//! seed and the steer a move sends cannot drift apart.
-
-/// A child thread's reporting section: its address, its parent's, and the two
-/// charters, in place of the operator-directed instructions a top-level thread
-/// follows.
 pub fn child_section(
     child_uri: &str,
     parent_uri: &str,
@@ -28,8 +20,6 @@ pub fn child_section(
     )
 }
 
-/// What a thread promoted to the top level is told: it reports to the
-/// operator now, as every top-level thread does.
 pub fn top_level_section() -> &'static str {
     "\n## Reporting to the operator\n\n\
      You are a top-level thread now: you report to the operator, not to a parent.\n\n\

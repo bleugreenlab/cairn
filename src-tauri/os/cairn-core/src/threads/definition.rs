@@ -2,8 +2,6 @@ use crate::routes::TriggerClause;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A thread keeps no artifacts: its authored record is its database's
-/// `intent` and `journal` (`cairn://skills/thread-db`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadDefinition {
@@ -61,8 +59,6 @@ mod tests {
         assert!(resolve_thread_definition(Some(r#"{"agent":"","triggers":[]}"#)).is_err());
     }
 
-    /// Any clause the fact registry accepts is a standing trigger; the registry
-    /// is what refuses one.
     #[test]
     fn accepts_any_registry_clause_and_rejects_unknown_fields() {
         for triggers in [

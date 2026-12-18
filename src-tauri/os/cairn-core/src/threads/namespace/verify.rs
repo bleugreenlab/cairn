@@ -1,4 +1,3 @@
-//! Checks the printed program without consulting the resolver.
 use cairn_db::storage::{DbError, DbResult};
 use turso_ast::*;
 use turso_parser::parser::Parser;

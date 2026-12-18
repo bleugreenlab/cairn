@@ -1,43 +1,12 @@
-//! Durable state for rolling thread-session compaction (CAIRN-3388).
-//!
-//! Three mechanical records, and nothing authored:
-//!
-//! - a **mark** is eligibility. A child issue reaching a terminal status means
-//!   the parent turns that discussed it may be replaced by a table-of-contents
-//!   line; it never rewrites anything by itself.
-//! - a **generation** is one composed compaction, with the two byte counts its
-//!   trigger compared so the threshold can be calibrated from what happened. It
-//!   counts as *applied* only once the job has left the session it was composed
-//!   from, because rotation is the only thing that moves that pointer — so a
-//!   rotation that never landed leaves the next attempt exactly as armed as the
-//!   first, with its marks still eligible.
-//! - an **entry** is one chapter of the generated table of contents, carried
-//!   forward across generations so a chapter keeps one stable overview and
-//!   address for the life of the thread.
-//!
-//! The thread's authored record lives in its own store (`intent`, `journal`)
-//! and is never copied here.
-//! Generation and authorship stay separable on purpose: two stores of "where
-//! things stand" is the drift the design exists to avoid.
-
 use cairn_db::turso::params;
 
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// What made a compaction fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionTrigger {
-    /// The prompt cache expired, so the next turn pays a write regardless and
-    /// the session is being rebuilt either way.
     Expiry,
-    /// The live session filled enough of the model's context window, while the
-    /// cache was still warm, that it has to give something up.
     Capacity,
-    /// An operator forced a digest resume.
     Manual,
-    /// The session's first provider launch created a conversation under its
-    /// id but never confirmed it, so the provider refuses that id again and
-    /// the thread continues on a fresh session.
     UnconfirmedStart,
 }
 
@@ -52,7 +21,6 @@ impl CompactionTrigger {
     }
 }
 
-/// A child issue whose terminal transition made its parent turns compactable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildMark {
     pub child_issue_id: String,
@@ -62,12 +30,9 @@ pub struct ChildMark {
     pub marked_at: i64,
 }
 
-/// Where a table-of-contents entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntrySource {
-    /// A child issue: it has a beginning, an end, a subject, and a URI.
     Child,
-    /// Conversation between children, bounded at user-turn boundaries.
     Interstitial,
 }
 
@@ -88,13 +53,6 @@ impl EntrySource {
     }
 }
 
-/// One chapter of the generated table of contents.
-///
-/// `start_block`/`end_block` are indices into the job's chronological turn-block
-/// sequence, which is what both the transcript renderer and the chapter's
-/// re-read address use. Turn ids ride along for forensics but cannot be the key:
-/// `turns.sequence` restarts at 1 in every rotated session, and a thread
-/// accumulates many.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TocEntry {
     pub source: EntrySource,
@@ -108,60 +66,36 @@ pub struct TocEntry {
 }
 
 impl TocEntry {
-    /// The identity used to carry an entry forward without duplicating it: the
-    /// address it re-reads plus the range it stands in for.
     pub fn dedupe_key(&self) -> (&str, i64, i64) {
         (&self.content_uri, self.start_block, self.end_block)
     }
 }
 
-/// Everything one applied compaction records.
 #[derive(Debug, Clone)]
 pub struct AppliedCompaction {
     pub trigger: CompactionTrigger,
-    /// The session that was live when this seed was composed. The generation is
-    /// pending until the job leaves it.
     pub source_session_id: String,
     pub entries: Vec<TocEntry>,
-    /// What the rebuilt prompt weighs. The rotation's cache write is paid on
-    /// this, so it is the number a later calibration prices against; the two
-    /// below both describe the dropped range and cannot answer that alone.
     pub seed_bytes: i64,
     pub source_bytes: i64,
     pub candidate_bytes: i64,
     pub compacted_through_block: Option<i64>,
     pub recency_start_block: i64,
-    /// The marks this generation consumed, by child issue id.
     pub consumed_child_issue_ids: Vec<String>,
     pub minted_eras: Vec<EraMint>,
-    /// What the seed's record sections weighed. Stored in the column
-    /// `arc_bytes`, named for the artifact the record replaced: the table syncs
-    /// to team replicas, where a column rename is not safe.
     pub record_bytes: i64,
-    /// What each record section weighed, stored as `record_sections_json`, so a
-    /// calibration can see which section a heavy record spends its bytes on.
     pub record_sections: RecordSections,
-    /// What native resume would have re-sent instead, when the trigger measured
-    /// it. Only an expiry compaction prices against the prefix, so the others
-    /// store NULL rather than a reading nobody took.
     pub prefix_bytes: Option<i64>,
     pub eras_through_seq: Option<i64>,
-    /// The installed replacement revision of the active history this seed was
-    /// composed from. Stamped on the generation and on every era it mints, so a
-    /// later composition can tell which cached spans predate a replacement.
     pub history_revision: i64,
 }
 
-/// The newest applied table of contents and the history revision it was
-/// composed against.
 #[derive(Debug, Clone, Default)]
 pub struct AppliedToc {
     pub entries: Vec<TocEntry>,
     pub history_revision: i64,
 }
 
-/// The bytes each section of a seed's thread record weighed, headings
-/// included. They sum to the record's `record_bytes`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RecordSections {
     pub intent: i64,
@@ -183,11 +117,6 @@ pub struct EraMint {
     pub children: Vec<ChildMark>,
 }
 
-/// Record that `mark`'s child reached a terminal status under `job_id`.
-///
-/// Idempotent by (job, child): the terminal fact is delivered to every watcher
-/// and can be re-delivered after a restart, and a mark already consumed by a
-/// generation must never be resurrected by a duplicate.
 pub async fn mark_child_terminal(db: &LocalDb, job_id: &str, mark: &ChildMark) -> DbResult<()> {
     db.execute(
         "INSERT INTO thread_compaction_marks (
@@ -207,12 +136,6 @@ pub async fn mark_child_terminal(db: &LocalDb, job_id: &str, mark: &ChildMark) -
     .map(|_| ())
 }
 
-/// The marks no *applied* generation has consumed, oldest first.
-///
-/// A mark consumed by a generation that is still pending — composed against the
-/// session the job is still on, so its rotation never landed — counts as
-/// unconsumed. Without that, a failed rotation would silently disarm the size
-/// trigger and leave the thread carrying its whole live prefix until expiry.
 pub async fn unconsumed_marks(
     db: &LocalDb,
     job_id: &str,
@@ -240,7 +163,6 @@ pub async fn unconsumed_marks(
     .await
 }
 
-/// The newest *applied* generation number for a job, or `None` when it has none.
 pub async fn latest_applied_generation(
     db: &LocalDb,
     job_id: &str,
@@ -254,11 +176,6 @@ pub async fn latest_applied_generation(
     .await
 }
 
-/// The table of contents as of the newest applied generation, in position order.
-///
-/// A pending generation contributes nothing: its seed never reached an agent, so
-/// treating its chapters as already compacted would drop those turns from the
-/// next seed without anything ever having summarized them.
 pub async fn applied_entries(
     db: &LocalDb,
     job_id: &str,
@@ -306,16 +223,6 @@ pub async fn applied_entries(
     })
 }
 
-/// Persist one composed compaction: its generation row, its whole table of
-/// contents, and the consumption of the marks it folded in — in one transaction.
-///
-/// Returns the generation number. Called *before* the session rotates, because
-/// the seed must be recorded by the time it can reach an agent. A rotation that
-/// then fails leaves this generation pending, and a retry from the same session
-/// supersedes it in place: the pending row and its entries are dropped and its
-/// marks released before the new generation is written, so retrying converges on
-/// one generation per rotation instead of accumulating an abandoned one each
-/// time.
 pub async fn persist_generation(
     db: &LocalDb,
     job_id: &str,
@@ -328,8 +235,6 @@ pub async fn persist_generation(
         let job_id = job_id.clone();
         let applied = applied.clone();
         Box::pin(async move {
-            // Supersede any pending generation composed from this same session:
-            // release its marks first, then drop it and its entries.
             conn.execute(
                 "UPDATE thread_compaction_marks SET consumed_generation = NULL
                  WHERE job_id = ?1 AND consumed_generation IN (
@@ -450,9 +355,6 @@ pub async fn persist_generation(
                 .await?;
             }
 
-            // Entries are transient fold boundaries for only the newest generation.
-            // Eras carry settled history generation-independently, so retaining a
-            // full copied list per generation would recreate quadratic storage.
             conn.execute(
                 "DELETE FROM thread_compaction_entries WHERE job_id = ?1 AND generation <> ?2",
                 params![job_id.as_str(), generation],
@@ -513,9 +415,6 @@ mod tests {
         }
     }
 
-    /// The session a compaction is composed from. Rotation is what makes the
-    /// generation applied, so "before" and "after" are just which session id a
-    /// read is made against.
     const BEFORE: &str = "sess-1";
     const AFTER: &str = "sess-2";
 
@@ -545,8 +444,6 @@ mod tests {
         }
     }
 
-    /// The two calibration readings land on the generation row: what native
-    /// resume would have re-sent, and where the record's bytes went.
     #[tokio::test]
     async fn a_generation_records_its_prefix_and_record_sections() {
         let db = cairn_core_base::storage::migrated_test_db("thread-generation-sections.db").await;
@@ -572,10 +469,6 @@ mod tests {
 
     #[tokio::test]
     async fn re_marking_a_child_is_a_no_op() {
-        // The terminal fact reaches every watcher and survives a restart, so the
-        // same child can be finalized against the same thread repeatedly. The
-        // second delivery must not duplicate the mark or rewrite its first
-        // observation.
         let db = cairn_core_base::storage::migrated_test_db("thread-mark-idempotent.db").await;
         seed_job(&db).await;
 
@@ -619,8 +512,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Read as of the successor session: rotation landed, so the generation
-        // is applied and its mark is spent.
         let remaining = unconsumed_marks(&db, "j", AFTER).await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].child_issue_id, "c2");
@@ -628,9 +519,6 @@ mod tests {
 
     #[tokio::test]
     async fn re_marking_a_consumed_child_does_not_resurrect_it() {
-        // A child that is finalized twice — once before a compaction and once
-        // after — must not re-enter the queue, or the same range would be
-        // compacted again in the next generation.
         let db = cairn_core_base::storage::migrated_test_db("thread-mark-no-resurrect.db").await;
         seed_job(&db).await;
         mark_child_terminal(&db, "j", &mark("c1", 100))
@@ -671,8 +559,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // The second compaction is composed from the session the first rotated
-        // into, and rotates again.
         let mut second_compaction = applied(
             vec![
                 entry("cairn://p/prj/c1", 0, 3),
@@ -704,13 +590,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_generation_whose_rotation_never_landed_leaves_the_retry_fully_armed() {
-        // Persistence happens before rotation, so a rotation failure leaves a
-        // generation composed from a session the job is STILL on. Nothing about
-        // the next decision may have moved: the marks must still be eligible
-        // (or the size trigger can never select again, and the thread carries
-        // its whole live prefix until the one-hour expiry), and the chapters
-        // must not count as compacted (or those turns would vanish from the
-        // next seed without anything having summarized them).
         let db = cairn_core_base::storage::migrated_test_db("thread-pending-generation.db").await;
         seed_job(&db).await;
         mark_child_terminal(&db, "j", &mark("c1", 100))
@@ -728,7 +607,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Still on the same session: the compaction never took effect.
         assert_eq!(
             unconsumed_marks(&db, "j", BEFORE).await.unwrap().len(),
             1,
@@ -747,8 +625,6 @@ mod tests {
             None
         );
 
-        // The retry supersedes the pending generation in place rather than
-        // stacking another one behind it.
         persist_generation(
             &db,
             "j",
@@ -774,8 +650,6 @@ mod tests {
             "an abandoned generation was left behind"
         );
 
-        // Once the retry's rotation lands, it applies exactly as a first-time
-        // compaction would have.
         assert!(unconsumed_marks(&db, "j", AFTER).await.unwrap().is_empty());
         assert_eq!(
             applied_entries(&db, "j", AFTER)

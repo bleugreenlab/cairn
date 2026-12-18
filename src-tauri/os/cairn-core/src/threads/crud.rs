@@ -1,5 +1,3 @@
-//! Persistence operations for first-class threads.
-
 use crate::error::CairnError;
 use crate::models::{CreateThread, Thread, UpdateThread};
 use cairn_common::ids;
@@ -10,17 +8,12 @@ use cairn_core_base::threads::queries::{get, get_conn, home_of, list_children_co
 use cairn_db::turso::params;
 use cairn_uri::thread_name::validate_thread_name;
 
-/// The refusal for a child thread whose parent is closed.
 pub(crate) fn closed_parent_refusal(parent: &str) -> String {
     format!(
         "thread '{parent}' is closed, so it takes no child threads: reopen it first. A child thread works inside its parent's charter, and closing a parent closes its children."
     )
 }
 
-/// Bump a parent's hierarchy revision inside a structural write beneath it,
-/// so two such writes conflict on the parent row instead of each validating
-/// against a parent the other is changing (tenet 1510; `docs/database.md`,
-/// write skew).
 pub(super) async fn touch_hierarchy_conn(
     conn: &cairn_db::storage::TrackedConnection,
     parent_id: &str,
@@ -33,28 +26,18 @@ pub(super) async fn touch_hierarchy_conn(
     Ok(())
 }
 
-/// Who made a thread edit. The operator closing a child thread is its parent's
-/// to know (tenet 1510); the same close by an agent, the parent itself
-/// included, is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadEditor {
-    /// The verified operator: the desktop's own edit, or a resource write
-    /// with the desktop operator's origin.
     Operator,
-    /// Anyone else: an agent's resource write, or Cairn itself.
     Agent,
 }
 
-/// Update a thread, seat its explicit model, and apply any provider change.
-/// Crossing providers closes the old session; Continue starts its successor.
 pub async fn update_with_lifecycle(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
     mut input: UpdateThread,
     editor: ThreadEditor,
 ) -> Result<ThreadUpdate, CairnError> {
-    // Resolved before anything is written, so a refused model leaves the
-    // thread's other fields unedited too.
     if let Some(requested) = input.model.take() {
         input.model = Some(
             resolve_thread_model(
@@ -69,9 +52,6 @@ pub async fn update_with_lifecycle(
     }
     let selection = input.model.clone();
     let outcome = update_by(db, input, editor).await?;
-    // Closing a thread closes its node's scratch everywhere and removes its
-    // jobs' residences on the runner; reopening it later starts fresh ones.
-    // Children closed with their parent get the same teardown, each.
     if outcome.thread.status == crate::models::ThreadStatus::Closed
         && outcome.previous.status != crate::models::ThreadStatus::Closed
     {
@@ -86,8 +66,6 @@ pub async fn update_with_lifecycle(
                 .await;
         }
     }
-    // Reopening is the reversal a held delivery (a rebuild firing a closed
-    // thread could not take) waits for.
     if outcome.thread.status.is_active() && !outcome.previous.status.is_active() {
         crate::routes::rearm_held_wakes(
             orch,
@@ -101,8 +79,6 @@ pub async fn update_with_lifecycle(
             .ok_or_else(|| {
                 CairnError::Internal("thread has no session job after model edit".into())
             })?;
-        // Seat the full pair before rotating so both the successor session and
-        // its later Continue launch resolve the explicit provider.
         crate::execution::jobs::seat_job_selection(orch, &session_job_id, &selection)
             .await
             .map_err(CairnError::Internal)?;
@@ -119,7 +95,6 @@ pub async fn update_with_lifecycle(
     Ok(outcome)
 }
 
-/// The thread's current session job.
 async fn session_job_id(db: &LocalDb, thread_id: &str) -> Result<Option<String>, CairnError> {
     let thread_id = thread_id.to_string();
     Ok(db
@@ -143,12 +118,6 @@ async fn session_job_id(db: &LocalDb, thread_id: &str) -> Result<Option<String>,
         .await?)
 }
 
-/// A thread model edit as the catalog resolves it
-/// ([`crate::execution::provider_change::resolve_model_edit`]), narrowed by
-/// `provider` when the model is bare.
-///
-/// A provider the model name cannot identify must be named explicitly.
-/// Creation and edits use the same admission and host-snapshot pin.
 pub async fn resolve_thread_model(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -185,32 +154,8 @@ pub(crate) fn resolve_model_for_project(
     Ok(resolved)
 }
 
-/// The shape the server allocates when a create arrives with no name.
-///
-/// A placeholder is an address, not a description. The `-` keeps it clear of
-/// the purely-numeric refusal in [`validate_thread_name`], and `thread` is not
-/// a reserved project segment (`threads` is), so an allocated name is routable
-/// from the moment it is minted.
 const PLACEHOLDER_PREFIX: &str = "thread-";
 
-/// Spend the project's next thread address and return it.
-///
-/// The counter is durable (`projects.next_thread_number`) rather than derived
-/// from the names currently in the table, and that is the whole point. Renaming
-/// off the placeholder is this feature's designed path, not an edge case: a
-/// derived maximum would see `thread-1` go free within a minute of being handed
-/// out and reissue it, so a route or a history entry captured at creation would
-/// later open an unrelated conversation. An address that has been handed out
-/// stays spent. This is `projects.next_issue_number`'s mechanism and reasoning,
-/// reused rather than re-invented.
-///
-/// A committed allocation is spent even if the thread is later renamed or
-/// deleted; a rolled-back one is not, because the counter moves in the caller's
-/// transaction alongside the row it names.
-///
-/// The scan is a guard, not the source: an explicit create may take `thread-7`
-/// by name at any time, and stepping over what is actually present keeps that
-/// from turning into a hard collision later.
 async fn allocate_placeholder_name(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -236,8 +181,6 @@ async fn allocate_placeholder_name(
         .await?;
     while let Some(row) = rows.next().await? {
         let name = row.text(0)?;
-        // Only the exact `thread-<digits>` shape is a placeholder, so a thread
-        // deliberately named `thread-safety` never moves the counter.
         let suffix = match name.strip_prefix(PLACEHOLDER_PREFIX) {
             Some(suffix) if suffix.bytes().all(|byte| byte.is_ascii_digit()) => suffix,
             _ => continue,
@@ -255,17 +198,6 @@ async fn allocate_placeholder_name(
     Ok(format!("{PLACEHOLDER_PREFIX}{next}"))
 }
 
-/// Admit an explicit creation-time model before allocating any thread state.
-/// Host-facing creation resolves it through the same catalog as edits; trusted
-/// imports and fixtures use the persistence primitive.
-///
-/// Creation and edits can carry a provider the model's name does not
-/// imply: the selection is seated as
-/// its agent's pin ([`crate::execution::jobs::seat_job_selection`]), which
-/// every later turn resolves the provider from. Such a selection must name its
-/// provider; one that reached it only because the catalog resolved a bare
-/// name is refused, so a Gemini model is never placed on Antigravity, or
-/// anywhere else, by its spelling (tenet 1472).
 pub async fn create_with_admission(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -292,24 +224,13 @@ pub async fn create_with_admission(
     .await
 }
 
-/// What a birth needs beyond the thread's own fields.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Birth {
-    /// The thread's id, when the caller fixes it so a retried birth reopens
-    /// the same private store; minted otherwise.
     pub id: Option<String>,
-    /// Refuse a name that is another thread's former address instead of
-    /// taking it: a requested thread was shown to the operator as a new
-    /// address, never as a takeover (tenet 1527).
     pub refuse_former_address: bool,
-    /// The host execution that pins an explicit provider, installed in the
-    /// birth transaction.
     pub host: Option<crate::execution::jobs::PreparedHost>,
 }
 
-/// The host a new thread's explicit selection needs, when its model's name
-/// does not imply the provider: seated as its agent's pin, which every later
-/// turn resolves the provider from.
 pub(crate) async fn prepare_host(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -335,9 +256,6 @@ pub(crate) async fn prepare_host(
         })
 }
 
-/// Whether a creation request named `backend` itself, as its selection's
-/// provider or as a `backend/model` qualifier, rather than leaving the catalog
-/// to find it from a bare name.
 fn names_provider(provider: Option<&str>, requested: &str, backend: &str) -> bool {
     provider == Some(backend)
         || requested
@@ -350,7 +268,6 @@ pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnEr
     create_prepared(db, input, Birth::default()).await
 }
 
-/// The checks a creation passes before any state exists.
 pub(crate) fn validate_create(input: &CreateThread) -> Result<(), CairnError> {
     if let Some(name) = input.name.as_deref() {
         if input.parent_thread_id.is_some() {
@@ -371,10 +288,6 @@ pub(crate) fn validate_create(input: &CreateThread) -> Result<(), CairnError> {
     Ok(())
 }
 
-/// A thread's starter record (`intent`, `journal`) is app-owned SQL, so its
-/// database is part of birth rather than lazy user state: installed before the
-/// birth transaction establishes the first session. Opening an existing store
-/// is idempotent, so a birth retried under the same id reuses it.
 pub(crate) async fn prepare_store(
     db: &LocalDb,
     id: &str,
@@ -384,8 +297,6 @@ pub(crate) async fn prepare_store(
         .map_err(CairnError::Internal)
 }
 
-/// Remove the store of a birth whose transaction did not commit; it confers
-/// no address, so it belongs to nothing.
 pub(crate) async fn discard_store(id: &str, store_path: &std::path::Path) {
     if let Err(cleanup_error) = cairn_core_base::threads::store::remove_path(store_path).await {
         tracing::error!(thread_id = %id, %cleanup_error, "failed to remove database for rolled-back thread creation");
@@ -421,11 +332,6 @@ pub(crate) async fn create_prepared(
     }
 }
 
-/// The one thread birth, inside the caller's transaction: the row, its name
-/// and parent checks, its address, its session, and the model pin, together
-/// or not at all. Direct creation and an accepted `create_thread` request
-/// both land here; the request composes its settled report into the same
-/// transaction.
 pub(crate) async fn birth_conn(
     conn: &cairn_db::storage::TrackedConnection,
     input: &CreateThread,
@@ -433,10 +339,6 @@ pub(crate) async fn birth_conn(
     now: i64,
     birth: &Birth,
 ) -> DbResult<Thread> {
-    // Resolving the name inside the transaction is what makes a
-    // placeholder durable rather than optimistic: the counter moves,
-    // the row is inserted, and its session is established together,
-    // or none of it happened.
     let allocated = input.name.is_none();
     let name = match input.name.clone() {
         Some(name) => name,
@@ -480,8 +382,6 @@ pub(crate) async fn birth_conn(
                         )));
         }
     }
-    // A name that is another thread's former address is taken
-    // under the same rule as a rename takes it (tenet 1517).
     super::aliases::claim_name_conn(
         conn,
         &input.project_id,
@@ -509,10 +409,6 @@ pub(crate) async fn birth_conn(
     .map_err(|error| {
         let message = error.to_string().to_ascii_lowercase();
         if message.contains("unique") && allocated {
-            // The scan above and the unique index disagreed, which
-            // no ordinary retry produces. Say so distinctly rather
-            // than reporting a name the caller never chose, and
-            // never paper over it with a random suffix.
             DbError::Row(format!(
                 "allocated thread placeholder collided with an existing name: {name}"
             ))
@@ -529,10 +425,6 @@ pub(crate) async fn birth_conn(
     let thread = get_conn(conn, id)
         .await?
         .ok_or_else(|| DbError::Row("created thread was not found".into()))?;
-    // The session is part of the creation contract: composed into
-    // this same transaction so the row and its session commit or
-    // roll back together — a durable named thread with no job
-    // would be deaf, and its taken name would make a retry fail.
     let job_id = super::ensure_thread_session_conn(conn, id, input.model.as_ref()).await?;
     if let Some(host) = &birth.host {
         crate::execution::jobs::install_prepared_host_conn(conn, host, &job_id, &input.project_id)
@@ -541,42 +433,16 @@ pub(crate) async fn birth_conn(
     Ok(thread)
 }
 
-/// The one write that edits a thread: its name, jurisdiction, definition,
-/// lifecycle status, and session model.
-///
-/// Both entry points land here — the desktop `update_thread` command and the
-/// agent-facing `write cairn://p/<project>/<name>` patch — so closing and
-/// reopening a thread has a single implementation and the two surfaces cannot
-/// reach different end states.
-///
-/// Metadata, definition, and session establishment commit as one transaction.
-/// That matters in both directions: a name collision rolls the definition write
-/// back rather than leaving a thread describing an agent it never adopted, and a
-/// definition that lands is guaranteed to have had its derived trigger index
-/// rebuilt before this returns.
 #[derive(Debug, Clone)]
 pub struct ThreadUpdate {
     pub thread: Thread,
     pub previous: Thread,
-    /// Child threads this update closed with their parent (tenet 1510), each
-    /// as it stood before and after, so the caller runs the same teardown and
-    /// announcements for each as for the parent.
     pub closed_children: Vec<(Thread, Thread)>,
-    /// The former address of another thread this rename took (tenet 1517),
-    /// so the reply can say whose it was.
     pub took_former_address: Option<super::aliases::TakenAddress>,
-    /// Every child thread, closed ones included, whose address this update
-    /// moved by renaming its parent, each as it stood before and after. Only
-    /// derived addresses move: ids, sessions and stores are untouched, and no
-    /// stored link is rewritten (cairn/8654 owns that policy).
     pub renamed_children: Vec<(Thread, Thread)>,
 }
 
 impl ThreadUpdate {
-    /// The `db-change` payloads this update announces, one per thread it
-    /// touched: the thread itself, then each child whose address moved or that
-    /// closed with it. A child that did both is announced once, with the
-    /// address move, which is what an open pane on it needs to follow.
     pub fn db_changes(&self) -> Vec<serde_json::Value> {
         let mut changes = vec![crate::notify::thread_update_db_change(
             &self.previous,
@@ -598,15 +464,10 @@ impl ThreadUpdate {
     }
 }
 
-/// [`update_by`] as an agent: a close tells no parent.
 pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, CairnError> {
     update_by(db, input, ThreadEditor::Agent).await
 }
 
-/// The edit, made by `editor`. When the operator closes a child thread, the
-/// wake its parent is owed is written in the closing transaction
-/// (`cairn_db::stored_status::parent_wakes::operator_closed`); reopening a
-/// thread settles any such wake, so closing it again is told again.
 pub async fn update_by(
     db: &LocalDb,
     input: UpdateThread,
@@ -624,8 +485,6 @@ pub async fn update_by(
     let input_jurisdiction = input.jurisdiction;
     let input_definition = input.definition;
     let input_status = input.status;
-    // Host-facing model edits seat the provider/model snapshot pin separately;
-    // this persistence primitive does not infer a provider from a model string.
     let _ = &input.model;
     db.write(|conn| {
         let id = id.clone();
@@ -633,10 +492,6 @@ pub async fn update_by(
         let input_jurisdiction = input_jurisdiction.clone();
         let input_definition = input_definition.clone();
         Box::pin(async move {
-            // The predecessor and update share one serialized write transaction.
-            // Rename notifications use this exact row as their old address, so a
-            // read outside the transaction could make overlapping renames both
-            // claim the same stale predecessor and strand name-addressed panes.
             let previous = get_conn(conn, &id)
                 .await?
                 .ok_or_else(|| DbError::Row("thread not found".into()))?;
@@ -645,8 +500,6 @@ pub async fn update_by(
                 input_jurisdiction.unwrap_or_else(|| previous.jurisdiction.clone());
             let definition = input_definition.unwrap_or_else(|| previous.definition.clone());
             let status = input_status.unwrap_or(previous.status);
-            // Closing is dormancy, not deletion: the session can reopen, so its
-            // durable thread database deliberately survives this transition.
             let reopening = status.is_active() && !previous.status.is_active();
             let closing = !status.is_active() && previous.status.is_active();
             if let Some(parent_id) = previous.parent_thread_id.as_deref() {
@@ -668,10 +521,6 @@ pub async fn update_by(
             } else if reopening || closing {
                 touch_hierarchy_conn(conn, &id).await?;
             }
-            // A top-level rename moves every child's derived address. Each
-            // child's row is read before and after, inside this transaction,
-            // so the announced old address is exactly the one that stopped
-            // resolving.
             let renamed_child_rows = if previous.parent_thread_id.is_none() && name != previous.name
             {
                 list_children_conn(conn, &id).await?
@@ -679,9 +528,6 @@ pub async fn update_by(
                 Vec::new()
             };
 
-            // A rename leaves the old home resolving to this thread (tenet
-            // 1517), in this transaction, and clears the new name of any
-            // alias first: this thread's own (renaming back) or another's.
             let renamed = name != previous.name;
             let parent = previous.parent_thread_id.as_deref();
             let took_former_address = if renamed {
@@ -724,8 +570,6 @@ pub async fn update_by(
             if status.is_active() && (definition_written || reopening) {
                 super::ensure_thread_session_conn(conn, &id, None).await?;
             }
-            // What the parent is owed never decides the close or reopen
-            // itself: a ledger failure is logged and the edit stands.
             let now = chrono::Utc::now().timestamp();
             if closing && editor == ThreadEditor::Operator {
                 if let Err(error) =
@@ -741,9 +585,6 @@ pub async fn update_by(
                     log::warn!("thread {id} reopened: could not settle its parent's close wake: {error}");
                 }
             }
-            // Closing a parent closes its open children in the same
-            // transaction; reopening it leaves them closed until each is
-            // reopened on its own.
             let mut closed_children = Vec::new();
             if closing && previous.parent_thread_id.is_none() {
                 let mut rows = conn
@@ -772,8 +613,6 @@ pub async fn update_by(
                     closed_children.push((before, after));
                 }
             }
-            // A closed thread's delegations end with it, its closed children's
-            // too; reopening revives none of them.
             if closing {
                 crate::authorization::buckets::lapse_for_closed_thread_conn(conn, &id, now).await?;
                 for (child, _) in &closed_children {
@@ -806,13 +645,6 @@ pub async fn update_by(
     .map_err(CairnError::from)
 }
 
-/// Delete the direct thread-owned rows explicitly because Turso does not execute
-/// runtime ON DELETE cascades.
-///
-/// `emitter` announces the tenets the deletion removed; the caller announces
-/// the thread itself. Returns whether endorsements were released, for the
-/// caller to settle the queue after commit, and the parent's forwards of a
-/// deleted child's questions, closed as moot here, for the caller to deliver.
 pub async fn delete(
     db: &LocalDb,
     emitter: &dyn cairn_core_base::services::EventEmitter,
@@ -823,18 +655,12 @@ pub async fn delete(
     let id = id.to_string();
     let device_id = device_id.to_string();
     let now = chrono::Utc::now().timestamp();
-    // A parent's child threads go with it, and the whole owned subtree is one
-    // transaction: a refusal anywhere in it (a tenet carrying a verdict) leaves
-    // every thread and record in place, and a child is never orphaned.
     let (deleted, released_tenets, released_endorsements, forwards) = db
         .write(|conn| {
             let id = id.clone();
             let device_id = device_id.clone();
             let process_state = process_state.clone();
             Box::pin(async move {
-                // The same structural write a child's create or close makes, so
-                // a child created concurrently conflicts with this delete rather
-                // than landing beneath a parent this transaction removes.
                 let parent = conn
                     .query(
                         "SELECT parent_thread_id FROM threads WHERE id = ?1",
@@ -847,8 +673,6 @@ pub async fn delete(
                     .transpose()?
                     .flatten();
                 touch_hierarchy_conn(conn, parent.as_deref().unwrap_or(&id)).await?;
-                // Before its rows go, so each mooted forward can still name
-                // the question it forwarded.
                 let forwards = if parent.is_some() {
                     crate::authorization::prompts::moot_forwards_of_deleted_thread_conn(
                         conn,
@@ -871,7 +695,6 @@ pub async fn delete(
                     deleted.push(row.text(0)?);
                 }
                 drop(rows);
-                // Children before the parent, whose row they reference.
                 deleted.push(id);
                 let mut released_tenets = Vec::new();
                 let mut released_endorsements = false;
@@ -897,16 +720,12 @@ pub async fn delete(
     Ok((released_endorsements, forwards))
 }
 
-/// Delete one thread's row and the rows it owns, inside the caller's
-/// transaction. Returns the tenets it released and whether endorsements were.
 async fn delete_thread_rows_conn(
     conn: &cairn_db::storage::TrackedConnection,
     id: &str,
     now: i64,
     device_id: &str,
 ) -> DbResult<(crate::tenets::ReleasedTenets, bool)> {
-    // First, so a thread whose tenets carry verdicts is refused before
-    // anything else it owns is touched.
     let released_tenets = crate::tenets::release_deleted_thread_conn(conn, id).await?;
     let released_endorsements = cairn_core_base::issues::endorsement::release_for_thread(
         conn,
@@ -921,8 +740,6 @@ async fn delete_thread_rows_conn(
         params![id],
     )
     .await?;
-    // Its children leave the thread's focus count, so a start
-    // held on it can no longer be held by it.
     crate::execution::gates::sweep::notify_gate_evidence_changed();
     conn.execute("DELETE FROM comments WHERE thread_id = ?1", params![id])
         .await?;
@@ -949,15 +766,11 @@ async fn delete_thread_rows_conn(
         params![id],
     )
     .await?;
-    // A deleted thread's former addresses resolve to nothing, as its current
-    // one does; so do the former addresses of children under it.
     conn.execute(
         "DELETE FROM thread_address_aliases WHERE thread_id = ?1 OR parent_thread_id = ?1",
         params![id],
     )
     .await?;
-    // Its move journal goes with it. Other threads' rows naming it as a former
-    // or new parent keep that plain id, so their history stays readable.
     conn.execute("DELETE FROM thread_moves WHERE thread_id = ?1", params![id])
         .await?;
     conn.execute("DELETE FROM threads WHERE id = ?1", params![id])
@@ -1040,10 +853,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Tenet 1517: a renamed thread's former address, and a renamed parent's
-    /// former address with a child beneath it, resolve to the thread at its
-    /// current home and say so. A chain of renames is one row per former
-    /// address, each naming the thread, and renaming back retires that row.
     #[tokio::test]
     async fn a_renamed_threads_former_addresses_resolve_to_it_without_a_chain() {
         use cairn_db::lineage::AliasKind;
@@ -1126,10 +935,6 @@ mod tests {
         assert!(resolved(&db, &ThreadHome::top("never")).await.is_none());
     }
 
-    /// Tenet 1517's two mitigations: taking another thread's former address
-    /// is refused while a channel still delivers to it, naming the binding and
-    /// whose address it was, and otherwise retires the alias and says whose it
-    /// was. A live name is still refused, instructively.
     #[tokio::test]
     async fn taking_a_former_address_retires_it_and_is_refused_while_a_channel_delivers_to_it() {
         use cairn_uri::ThreadHome;
@@ -1191,9 +996,6 @@ mod tests {
         assert!(collision.contains("already exists"), "{collision}");
     }
 
-    /// Child threads (tenet 1510): a name is unique among a parent's
-    /// children and among top-level threads, independently; the typed home
-    /// resolves each to its own row; and one level deep is enforced.
     #[tokio::test]
     async fn child_threads_are_named_per_parent_and_one_level_deep() {
         let db = db("thread-children-names.db").await;
@@ -1224,7 +1026,6 @@ mod tests {
             Some(under_harness.id)
         );
         assert_eq!(resolve(&db, &nested("latency")).await, None);
-        // A child's leaf alone never resolves to the child.
         assert_eq!(
             resolve(&db, &cairn_uri::ThreadHome::top("execution:latency")).await,
             None
@@ -1259,9 +1060,6 @@ mod tests {
         assert!(elsewhere.contains("parent's project"), "{elsewhere}");
     }
 
-    /// Closing a parent closes its children in the same write; reopening the
-    /// parent leaves them closed; a child cannot reopen, or be created, under
-    /// a closed parent; deleting a parent deletes its children.
     #[tokio::test]
     async fn a_parent_closes_and_deletes_its_children_with_it() {
         let db = db("thread-children-lifecycle.db").await;
@@ -1345,9 +1143,6 @@ mod tests {
         }
     }
 
-    /// A parent's deletion is one transaction over its owned subtree: when the
-    /// parent is refused (its tenets carry the operator's verdicts), its
-    /// children and their records are untouched.
     #[tokio::test]
     async fn a_refused_parent_deletion_leaves_its_children_and_their_records() {
         let db = db("thread-children-refused-delete.db").await;
@@ -1394,9 +1189,6 @@ mod tests {
         assert_eq!(messages.as_deref(), Some("child-message"));
     }
 
-    /// A child created while its parent is being deleted either lands before
-    /// the delete (and goes with the parent) or is refused; the subtree is
-    /// never partly deleted and no child is left without its parent.
     #[tokio::test]
     async fn a_child_created_during_its_parents_deletion_is_never_orphaned() {
         let db = db("thread-children-delete-race.db").await;
@@ -1447,8 +1239,6 @@ mod tests {
         }
     }
 
-    /// A create as the launch surface sends it: an opening and a model, and no
-    /// claim about what the topic is called.
     fn unnamed(project_id: &str) -> CreateThread {
         CreateThread {
             parent_thread_id: None,
@@ -1498,15 +1288,9 @@ mod tests {
             )
             .await
             .unwrap();
-        // A fresh store passes the import guard (0002 runs on an empty table)
-        // and is born with an unwritten intent row, an empty journal and no
-        // headlines.
         assert_eq!(shape, (0, 1, 0, 0, 4));
     }
 
-    /// An absent name is the server's cue to allocate, and allocation counts
-    /// within one project only — a `thread-1` in another project is a different
-    /// address, not a taken one.
     #[tokio::test]
     async fn an_absent_name_allocates_a_project_scoped_placeholder() {
         let db = db("thread-placeholder-allocation.db").await;
@@ -1520,8 +1304,6 @@ mod tests {
             "thread-1"
         );
 
-        // An explicit name is still taken verbatim, still validated, and still
-        // collides with itself.
         assert_eq!(
             create(&db, input("project-a", "roadmap"))
                 .await
@@ -1535,9 +1317,6 @@ mod tests {
             .unwrap_err();
     }
 
-    /// Allocation is max-plus-one over the exact `thread-<n>` shape. A high
-    /// suffix already in the project advances it, and names that merely start
-    /// with `thread-` are somebody's chosen name rather than counters.
     #[tokio::test]
     async fn allocation_advances_past_the_highest_placeholder_and_ignores_lookalikes() {
         let db = db("thread-placeholder-max.db").await;
@@ -1556,13 +1335,6 @@ mod tests {
         );
     }
 
-    /// An address stays spent after the thread holding it stops using it.
-    ///
-    /// Renaming is this feature's designed path rather than an edge case — every
-    /// thread leaves its placeholder inside its first turn — so an allocator
-    /// reading only live names would put `thread-1` back in circulation within a
-    /// minute of handing it out, and the route captured at creation would later
-    /// open somebody else's conversation.
     #[tokio::test]
     async fn a_vacated_placeholder_is_never_reissued() {
         let db = db("thread-placeholder-durability.db").await;
@@ -1607,11 +1379,6 @@ mod tests {
         );
     }
 
-    /// Many launches at once must produce many distinct addresses. Reading the
-    /// counter, bumping it, and inserting share one transaction, so a loser
-    /// re-runs the whole decision instead of committing a name a winner already
-    /// took — and each thread still gets exactly the one session creation
-    /// promises.
     #[tokio::test]
     async fn concurrent_unnamed_creates_allocate_a_contiguous_unique_run() {
         let db = std::sync::Arc::new(db("thread-placeholder-concurrent.db").await);
@@ -1664,8 +1431,6 @@ mod tests {
         let db = db("thread-create-atomicity.db").await;
         seed_project(&db, "project-a").await;
 
-        // Force the composed session INSERT to fail by hiding its table
-        // (DDL needs the exclusive transaction path).
         db.exclusive(|conn| {
             Box::pin(async move {
                 conn.execute("ALTER TABLE sessions RENAME TO sessions_hidden", ())
@@ -1683,8 +1448,6 @@ mod tests {
             .unwrap();
         assert_eq!(leftover, 0, "a failed create must leave no thread row");
 
-        // The name is free again: restore the table and the same create lands
-        // thread, job, and session together.
         db.exclusive(|conn| {
             Box::pin(async move {
                 conn.execute("ALTER TABLE sessions_hidden RENAME TO sessions", ())
@@ -1706,9 +1469,6 @@ mod tests {
         assert_eq!(sessions, 1, "retry creates thread and session together");
     }
 
-    /// An allocated name is spent only if the whole creation commits. A session
-    /// that fails takes the suffix down with the row, so the retry is not left
-    /// stepping over a number nothing holds.
     #[tokio::test]
     async fn a_rolled_back_create_does_not_consume_the_allocated_suffix() {
         let db = db("thread-placeholder-rollback.db").await;
@@ -1778,10 +1538,6 @@ mod tests {
         assert!(create(&db, input("project-b", "roadmap")).await.is_ok());
     }
 
-    /// Reopening is when routing comes back, so it is when the session and its
-    /// derived trigger index are rebuilt. A definition edited while the thread
-    /// was closed would otherwise leave a reopened thread deaf to its own
-    /// triggers until something unrelated happened to prompt it.
     #[tokio::test]
     async fn reopening_rebuilds_the_derived_trigger_index_from_the_stored_definition() {
         let db = db("thread-reopen-triggers.db").await;
@@ -1847,9 +1603,6 @@ mod tests {
             "gpt-5.6-sol".into(),
         ));
         let thread = create(&db, create_input).await.unwrap();
-        // Address the session job by its shape, not by "some job of this thread":
-        // descendants carry the thread's id too, so an unfiltered match is only
-        // unambiguous while the thread has never spawned anything.
         let stamped: (Option<String>, String) = db
             .query_one(
                 format!(
@@ -1866,8 +1619,6 @@ mod tests {
         assert_eq!(stamped, (Some("gpt-5.6-sol".into()), "codex".into()));
     }
 
-    /// A thread model edit stores the offer as the catalog spells it, and
-    /// refuses one the session job's model name could not carry.
     #[tokio::test]
     async fn a_thread_model_edit_is_resolved_through_the_catalog() {
         use crate::models::{Model, ModelSelection};
@@ -1930,7 +1681,6 @@ mod tests {
             .unwrap();
         assert_eq!(session_model().await.as_deref(), Some(Model::OPUS));
 
-        // An explicit qualifier carries the provider even when the native name does not.
         update_with_lifecycle(
             &orch,
             db,
@@ -1939,8 +1689,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // The agent-facing patch names no provider, so a bare id two
-        // providers offer is refused naming each.
         resolve_thread_model(
             &orch,
             db,
@@ -1963,17 +1711,11 @@ mod tests {
         );
     }
 
-    /// Changing a live thread's model lands on the same column creation writes,
-    /// so a thread has one model fact rather than a creation-time one and a
-    /// later one that can disagree. Every other field survives the change.
     #[tokio::test]
     async fn update_leaves_the_session_job_model_to_the_provider_change_transition() {
         let db = db("thread-update-model.db").await;
         seed_project(&db, "project-a").await;
         let thread = create(&db, input("project-a", "roadmap")).await.unwrap();
-        // A task the session spawned carries the thread's id as well; the model
-        // change must address the session by its shape, never "a job of this
-        // thread".
         db.execute_script(format!(
             "INSERT INTO jobs(id, thread_id, parent_job_id, project_id, node_name, uri_segment,
                               status, model, created_at, updated_at)

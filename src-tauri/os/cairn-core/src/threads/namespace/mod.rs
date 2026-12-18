@@ -1,6 +1,3 @@
-//! Thread-local SQL over the shared database. No production resource reaches
-//! this boundary until the file-backed thread stores have been migrated.
-
 use cairn_db::storage::{DbError, DbResult, TrackedConnection};
 use cairn_db::turso::params;
 
@@ -112,8 +109,6 @@ async fn allocate_object(
 }
 
 async fn retire_object(conn: &TrackedConnection, thread_id: &str, object: &Object) -> DbResult<()> {
-    // DROP TABLE removes its indexes and triggers; DROP VIEW removes its
-    // INSTEAD OF triggers. A view which merely reads the target is not attached.
     conn.execute(
         "DELETE FROM thread_objects WHERE thread_id = ?1 AND (n = ?2 OR of_table = ?2)",
         params![thread_id, object.n],
@@ -231,9 +226,6 @@ fn sql_text(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Share the set of admitted capabilities, not decisions about which AST
-/// nodes use them. Neither walker may route a caller-defined function into
-/// the common database connection.
 fn pure_function(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -395,9 +387,7 @@ const SCHEMA_BUDGET: Duration = Duration::from_secs(2);
 const DDL_WINDOW: Duration = Duration::from_secs(60);
 const DDL_LIMIT: usize = 32;
 
-/// Entry point for trusted hosts that have already selected a thread owner.
-/// Keep one of these with the shared app database handle so DDL admission is
-/// not reset when another resource for the same thread is opened.
+// WHY: retain this executor with the shared database so opening a resource does not reset DDL admission.
 pub struct ThreadSql<'a> {
     db: &'a LocalDb,
     ddl: Mutex<HashMap<String, VecDeque<(Instant, usize)>>>,
@@ -444,7 +434,6 @@ impl<'a> ThreadSql<'a> {
         }
     }
 
-    /// Bind an authority already resolved by the caller to a thread owner.
     pub fn reader<'scope>(&'scope self, owner: &'scope str) -> ThreadReader<'scope, 'a> {
         ThreadReader {
             namespace: self,
@@ -459,7 +448,6 @@ impl<'a> ThreadSql<'a> {
         }
     }
 
-    /// Reads run on the same snapshot as registry and catalog resolution.
     async fn read(
         &self,
         thread_id: &str,
@@ -480,8 +468,6 @@ impl<'a> ThreadSql<'a> {
             .map_err(public_error)
     }
 
-    /// Each parameter vector belongs to one parsed statement. Any refusal or
-    /// engine error rolls back the whole batch, including registry allocation.
     async fn write(
         &self,
         thread_id: &str,
@@ -543,7 +529,6 @@ impl<'a> ThreadSql<'a> {
 type Batch = Vec<(Stmt, Vec<Value>)>;
 
 fn parse_batch(sql: &str, params: Vec<Vec<Value>>) -> DbResult<Batch> {
-    // Retired-ruling guidance is a refusal only, not an admission check.
     crate::resource_support::sql_policy::refuse_retired_rulings(sql).map_err(DbError::internal)?;
     let mut statements = Vec::new();
     let mut end = 0;

@@ -88,7 +88,6 @@ async fn thread_sql_and_page_calls_are_confined_but_app_joins_cross_threads() {
             .rows,
         vec![vec![Value::Integer(21)]]
     );
-    // Forward references must bind to the CTE, not the app's issues table.
     for read in [
         "WITH first AS (SELECT * FROM issues), issues AS (SELECT 21 AS id)
          SELECT id FROM first",

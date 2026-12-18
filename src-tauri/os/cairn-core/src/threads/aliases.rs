@@ -1,35 +1,16 @@
-//! A thread's former addresses (tenet 1517).
-//!
-//! A rename (and, later, a move) leaves the thread's old home in
-//! `thread_address_aliases`, written in the same transaction as the rename, so
-//! every stored copy of the old address keeps reaching the thread. The one
-//! resolver, `cairn_db::lineage::resolve_thread_home_conn`, reads it; nothing
-//! else does, and authority never consults it. An alias lasts until another
-//! thread takes the name: taking it deletes the alias in that transaction,
-//! refused while a channel binding or Discord surface still delivers to the
-//! address, and the reply says whose former address it was.
-//!
-//! [`canonical_target`] is the batch layer's half: a read or write item aimed
-//! at a former address is carried out at the current one, and the reply
-//! carries one `Adjusted:` line naming both.
-
 use cairn_core_base::storage::{DbError, DbResult, RowExt};
 use cairn_db::lineage::AliasKind;
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 use cairn_uri::ThreadHome;
 
-/// A former address a thread took over from the thread it used to name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakenAddress {
-    /// The address taken, as a URI.
     pub address: String,
-    /// The current address of the thread it was the former address of.
     pub former_of: String,
 }
 
 impl TakenAddress {
-    /// What the reply that took the name says about it.
     pub fn notice(&self) -> String {
         format!(
             "{} was the former address of {}; links written to it before now reach this thread instead",
@@ -38,8 +19,6 @@ impl TakenAddress {
     }
 }
 
-/// The URI of `name` in a scope: top-level in the project, or a child of
-/// `parent_thread_id`.
 async fn scope_uri_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -75,7 +54,6 @@ async fn scope_uri_conn(
     }
 }
 
-/// The alias row `name` holds in a scope: its id and the thread it names.
 pub(crate) async fn alias_in_scope_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -106,8 +84,6 @@ pub(crate) async fn alias_in_scope_conn(
     }
 }
 
-/// Everything that still delivers to `address` or beneath it: channel
-/// bindings and Discord surfaces, each described for the refusal.
 async fn deliveries_to_conn(conn: &TrackedConnection, address: &str) -> DbResult<Vec<String>> {
     const NAMES: &str = "(lower(target_uri) = lower(?1)
         OR lower(substr(target_uri, 1, length(?1) + 1)) = lower(?1) || '/')";
@@ -150,14 +126,6 @@ async fn deliveries_to_conn(conn: &TrackedConnection, address: &str) -> DbResult
     Ok(found)
 }
 
-/// Clear `name` in a scope for `taker_id`, inside the caller's transaction,
-/// before the taker's row takes it.
-///
-/// The taker's own former address is simply deleted: renaming back is not a
-/// takeover. Another thread's is deleted too, and returned so the reply can
-/// say whose it was, unless a channel binding or Discord surface still
-/// delivers to it: taking it then would silently send that channel's messages
-/// to the taker, so the write is refused, naming each and the remedy.
 pub(crate) async fn claim_name_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -197,8 +165,6 @@ pub(crate) async fn claim_name_conn(
     Ok(taken)
 }
 
-/// Record `name` in a scope as a former address of `thread_id`, inside the
-/// transaction that moved the thread off it.
 pub(crate) async fn record_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -225,14 +191,6 @@ pub(crate) async fn record_conn(
     Ok(())
 }
 
-/// Every address that names the thread `target` names, `target` itself first:
-/// its current address and each former one, its own and its parent's former
-/// addresses with its leaf beneath them. Anything that is not a thread root,
-/// or names no thread, is only itself.
-///
-/// A channel binding or Discord surface keeps the address it was made at, so
-/// matching one against this set matches by thread identity while the stored
-/// string stays as written, which is what a takeover check reads.
 pub async fn thread_addresses(db: &cairn_core_base::storage::LocalDb, target: &str) -> Vec<String> {
     let mut addresses = vec![target.to_string()];
     let Some((project, home)) = cairn_uri::parse_uri(target)
@@ -310,9 +268,6 @@ async fn addresses_conn(
         .collect())
 }
 
-/// Whose former address `name` would be taken from if a new thread took it in
-/// a scope, for the reply of a create. The create's own transaction is what
-/// refuses or deletes it; this only words the notice.
 pub async fn former_holder(
     db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
@@ -345,8 +300,6 @@ pub async fn former_holder(
     .flatten()
 }
 
-/// The `Adjusted:` line for an item carried out at a thread's current address
-/// instead of the former one it named.
 pub fn alias_adjustment(
     old: &str,
     new: &str,
@@ -373,12 +326,6 @@ pub fn alias_adjustment(
     )
 }
 
-/// `target` carried to its thread's current address when it names a thread,
-/// or anything beneath one, by a former address; `None` otherwise.
-///
-/// The address is read by the grammar (`cairn_uri::thread_home_path`) and
-/// resolved by the one resolver; only the home prefix the grammar read is
-/// swapped, and the result is re-read to prove it now names the current home.
 pub async fn canonical_target(
     db: &cairn_core_base::db::DbState,
     target: &str,
@@ -428,9 +375,6 @@ pub async fn canonical_target(
 mod tests {
     use crate::models::{CreateThread, UpdateThread};
 
-    /// The tenet 1484 readings for cairn/8654, exactly as `docs/uri-scheme.md`
-    /// gives them with `:T`, `:start` and `:end` bound: requests carried out
-    /// through a former address, and agent-facing thread-not-found failures.
     const ALIAS_HITS: &str = "SELECT date(ti.ts,'unixepoch') day, a.kind, count(*) hits
         FROM thread_address_aliases a
         JOIN projects p ON p.id = a.project_id

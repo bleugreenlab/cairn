@@ -1,11 +1,3 @@
-//! Thread-database rows as search documents.
-//!
-//! The index lives in `cairn-db`, which cannot open a thread's store, so it
-//! reads them through [`ThreadRowSource`], implemented here over the cached
-//! stores and registered on the index at startup. Writes reach the index
-//! through the main database's outbox, which [`super::db_store::apply_write`]
-//! fills after each commit.
-
 use cairn_db::storage::{ThreadRowDoc, ThreadRowSource, THREAD_ROWS_OUTBOX_TABLE};
 use cairn_db::turso::Value;
 
@@ -15,10 +7,8 @@ use crate::resource_support::sql_rows::pk_segment;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_core_base::threads::db_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
 
-/// Keys per `IN (...)` read of a table.
 const KEY_CHUNK: usize = 500;
 
-/// Reads thread stores for the search index.
 pub struct ThreadStoreRows;
 
 async fn store(thread_id: &str) -> DbResult<Option<std::sync::Arc<LocalDb>>> {
@@ -46,8 +36,6 @@ impl ThreadRowSource for ThreadStoreRows {
             .await?;
         let mut tables = Vec::with_capacity(names.len());
         for name in names {
-            // Only rows with an address are hits: a table needs a
-            // single-column primary key for a row URI to resolve.
             if load_shape(&db, &name)
                 .await?
                 .is_some_and(|shape| shape.primary_key().is_some())
@@ -77,8 +65,6 @@ impl ThreadRowSource for ThreadStoreRows {
             .column("ts")
             .or_else(|| shape.column("created_at"))
             .map(|column| column.name.clone());
-        // The key, the time column, then every other column; the body keeps
-        // whichever of those hold text.
         let mut columns = vec![pk.name.clone()];
         columns.extend(time.clone());
         columns.extend(
@@ -150,9 +136,6 @@ impl ThreadRowSource for ThreadStoreRows {
     }
 }
 
-/// A `ts` or `created_at` value as epoch seconds: an integer in seconds or
-/// milliseconds (thread tables are written by agent SQL, which stamps either),
-/// or RFC 3339 / SQLite `YYYY-MM-DD HH:MM:SS` text.
 fn parse_time(value: &Value) -> Option<i64> {
     use cairn_db::storage::epoch_seconds;
     match value {
@@ -179,15 +162,12 @@ fn parse_time(value: &Value) -> Option<i64> {
     }
 }
 
-/// What a committed thread-database write asks the index to do, as outbox
-/// `(source_id, op)` pairs.
 #[derive(Debug, Default)]
 pub(super) struct RowIndexing {
     entries: Vec<(String, &'static str)>,
 }
 
 impl RowIndexing {
-    /// One named row changed.
     pub(super) fn row(&mut self, thread_id: &str, table: &str, key: &str, deleted: bool) {
         self.push(
             format!("{thread_id}:{table}:{key}"),
@@ -195,13 +175,10 @@ impl RowIndexing {
         );
     }
 
-    /// Rows of `table` changed that the write cannot name.
     pub(super) fn table(&mut self, thread_id: &str, table: &str) {
         self.push(format!("{thread_id}:{table}"), "resync");
     }
 
-    /// Anything in the thread may have changed (DDL, or SQL whose table could
-    /// not be read).
     pub(super) fn thread(&mut self, thread_id: &str) {
         self.push(thread_id.to_string(), "resync");
     }
@@ -211,9 +188,6 @@ impl RowIndexing {
         self.entries.push((source_id, op));
     }
 
-    /// Queue the entries in the main database. The thread write has already
-    /// committed, so a failure here is logged, not returned: the next rebuild
-    /// (or the row's next write) brings the index back.
     pub(super) async fn enqueue(self, outbox: &LocalDb) {
         if self.entries.is_empty() {
             return;

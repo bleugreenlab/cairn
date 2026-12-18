@@ -1,5 +1,3 @@
-//! Background, one-way upgrades from mechanical era fallbacks to generated summaries.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,9 +24,6 @@ pub fn sender_slot() -> EraSummarySender {
     Arc::new(Mutex::new(None))
 }
 
-/// Best-effort, non-blocking ingress used after an era has been persisted.
-/// A full queue is intentionally harmless: the next process startup sweep
-/// discovers every fallback row again.
 pub fn enqueue(sender: &EraSummarySender, job_id: impl Into<String>, seq: i32) -> bool {
     let Ok(slot) = sender.lock() else {
         return false;
@@ -103,10 +98,6 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
     if era.summary_status != "fallback" {
         return Ok(());
     }
-    // The era's block span indexes the history it was folded from. Once a
-    // replacement has been installed since, those positions may name moved or
-    // superseded turns, so the mechanical fallback stays rather than a
-    // generated summary of whatever now occupies the span.
     let current_revision =
         cairn_core_base::storage::message_replacements::installed_history(&db, &job.job_id)
             .await
@@ -174,15 +165,6 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
     Ok(())
 }
 
-/// Upgrade a fallback era to its generated summary, and snapshot the summary
-/// as a tenet evidence event owned by `device`. Reports whether this call
-/// upgraded the era; a lost compare-and-swap records nothing.
-///
-/// The event belongs in the project's routed database, where the tenets it is
-/// judged against live. `thread_eras` is private, so an era only ever persists
-/// where its thread's project routes to the private database and the two
-/// handles are the same; the event then commits with the upgrade. Should they
-/// ever differ, the event follows the upgrade's commit instead.
 pub(crate) async fn record_generated_summary(
     db: &Arc<cairn_core_base::storage::LocalDb>,
     project_db: &Arc<cairn_core_base::storage::LocalDb>,
@@ -253,7 +235,6 @@ pub(crate) async fn record_generated_summary(
     Ok(changed == 1)
 }
 
-/// An era bound (epoch seconds) as a UTC timestamp the model can read.
 fn span_time(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
         || seconds.to_string(),

@@ -1,28 +1,3 @@
-//! Moving a thread in the tree (tenet 1510): a top-level thread adopted under
-//! a parent, a child promoted to the top level, or a child reparented.
-//!
-//! A move changes only the thread's `parent_thread_id` (and its `name`, when
-//! the patch renames it too). Its id, session, private database, issues,
-//! tasks, pages, services and wakes are keyed by id and stay where they are.
-//! Everything that reads the tree reads the live edge (the reporting line,
-//! headline exclusion, the project-wide notice audience, Project Threads), so those follow in
-//! the same transaction. What a move must hand over is what was stored
-//! against the old reader:
-//!
-//! - the headline cursor: the new reader's starts where the old reader's
-//!   stood, clamped to the thread's newest headline, and the old row retires;
-//! - each open question the thread's session or tasks asked: its operator
-//!   entry or its parent's wake now belongs to the new reader
-//!   (`stored_status::notifications::question_handed_over`), and a forward of
-//!   it the old parent opened closes as moot;
-//! - the old address, which stays a `moved` alias (tenet 1517).
-//!
-//! All of that, and one `thread_moves` row, commit together. The notices
-//! (the moved thread's steer, and a message to each parent involved) are sent
-//! after commit by [`deliver_move_notices`], which the gate sweep pass also
-//! runs for any move whose notices a restart cut off, and which sends them at
-//! most once.
-
 use crate::error::CairnError;
 use crate::models::Thread;
 use crate::orchestrator::Orchestrator;
@@ -31,14 +6,6 @@ use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
-/// Tenet 1484 across a move: the reader a headline of thread `?1` published
-/// at `?2` (its `ts`, `%Y-%m-%dT%H:%M:%SZ`) counted toward. The latest move at
-/// or before it names the reader it moved to; with none, the first later
-/// move names the reader it moved from; with no moves at all, the thread's
-/// current parent does. NULL is the operator. The headline is in the
-/// thread's own store and this reads the project database, so a report binds
-/// each headline's `ts` in turn. `docs/thread-db` and the thread-db skill
-/// carry this query verbatim.
 pub const HEADLINE_READER_AT_SQL: &str = "SELECT CASE
     WHEN EXISTS (SELECT 1 FROM thread_moves WHERE thread_id = ?1 AND at <= unixepoch(?2))
       THEN (SELECT to_parent_id FROM thread_moves WHERE thread_id = ?1 AND at <= unixepoch(?2)
@@ -49,16 +16,9 @@ pub const HEADLINE_READER_AT_SQL: &str = "SELECT CASE
     ELSE (SELECT parent_thread_id FROM threads WHERE id = ?1)
   END";
 
-/// Who asks for a move. The dispatch decides which this is from the request;
-/// what each may do is decided here, inside the move's transaction, against
-/// the live tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveActor {
-    /// The verified desktop operator: adopts, promotes and reparents any
-    /// thread.
     Operator,
-    /// A thread acting through its session or a task it spawned: promotes,
-    /// or moves to another top-level parent, only its own child.
     Thread(String),
 }
 
@@ -71,8 +31,6 @@ impl MoveActor {
     }
 }
 
-/// A move: thread `id` to beneath `parent`, or to the top level when `parent`
-/// is `None`, optionally under a new leaf `name`.
 #[derive(Debug, Clone)]
 pub struct MoveThread {
     pub id: String,
@@ -81,7 +39,6 @@ pub struct MoveThread {
     pub actor: MoveActor,
 }
 
-/// A reader of a thread's headlines and questions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reader {
@@ -90,7 +47,6 @@ pub enum Reader {
 }
 
 impl Reader {
-    /// How a notice names it.
     pub fn label(&self) -> &str {
         match self {
             Reader::Operator => "the operator",
@@ -106,53 +62,36 @@ impl Reader {
     }
 }
 
-/// One open question a move handed to the new reader.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandedQuestion {
-    /// Its address at the thread's new home.
     pub uri: String,
-    /// Its address at the old home, which is what the old reader was told.
     #[serde(default)]
     pub old_uri: String,
-    /// The old reader had already been told of it (its entry was open, or the
-    /// wake had reached the old parent): a message cannot be recalled, so the
-    /// old reader's notice names it, at the address that message carried.
     pub told_old_reader: bool,
-    /// The old parent had forwarded it to the operator, and the move closed
-    /// that forward: the new reader must forward it again if it needs him.
     #[serde(default)]
     pub forwarded: bool,
 }
 
-/// `n` with the noun in its number: "1 open question", "2 open questions".
 fn counted(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// What a move handed over, as its notices say it. Stored on the
-/// `thread_moves` row in the move's transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handover {
     pub old_uri: String,
     pub new_uri: String,
     pub from: Reader,
     pub to: Reader,
-    /// Who moved it, as a notice names them.
     pub moved_by: String,
     pub questions: Vec<HandedQuestion>,
-    /// The old parent's forwards of those questions, closed as moot.
     pub mooted_forwards: Vec<String>,
-    /// Where the new reader's headline cursor starts, if the old reader had
-    /// read any.
     pub cursor: Option<i64>,
 }
 
-/// A committed move.
 pub struct ThreadMove {
     pub move_id: String,
     pub previous: Thread,
     pub thread: Thread,
-    /// The parent it left and the parent it joined, as they stand after it.
     pub parents: Vec<Thread>,
     pub took_former_address: Option<super::aliases::TakenAddress>,
     pub handover: Handover,
@@ -160,8 +99,6 @@ pub struct ThreadMove {
 }
 
 impl ThreadMove {
-    /// The `db-change` payloads the move announces: the thread, whose address
-    /// moved, and each parent whose children changed.
     pub fn db_changes(&self) -> Vec<serde_json::Value> {
         let mut changes = vec![crate::notify::thread_update_db_change(
             &self.previous,
@@ -173,8 +110,6 @@ impl ThreadMove {
         changes
     }
 
-    /// The write's reply: where the thread went, whom it reports to, and what
-    /// was handed over.
     pub fn summary(&self) -> String {
         let handover = &self.handover;
         let mut out = format!(
@@ -223,8 +158,6 @@ impl ThreadMove {
 }
 
 impl ThreadMove {
-    /// What a preview of this move says: where it would land, whom it would
-    /// report to, and how many open questions would go with it.
     fn preview(&self) -> String {
         let handover = &self.handover;
         let mut out = format!(
@@ -243,17 +176,11 @@ impl ThreadMove {
     }
 }
 
-/// Threads whose next move fails inside its transaction, after every write.
 #[cfg(any(test, feature = "test-utils"))]
 pub static FAIL_BEFORE_COMMIT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-/// Threads whose next move commits and stops before sending its notices, as
-/// a restart at that point would.
 #[cfg(any(test, feature = "test-utils"))]
 pub static SKIP_NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Move a thread, hand over what its old reader held, and tell everyone
-/// involved. Refused, with nothing changed, only when the move cannot be
-/// carried out (tenet 1463); each refusal says what would let it.
 pub async fn move_thread(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -275,8 +202,6 @@ pub async fn move_thread(
     let skip_notices = SKIP_NOTICES.lock().unwrap().contains(&input.id);
     #[cfg(not(any(test, feature = "test-utils")))]
     let skip_notices = false;
-    // The notices first, so the parent a thread joined is told it has a new
-    // child before that child's questions wake it one by one.
     if !skip_notices {
         deliver_move_notices(orch, db, &committed.move_id).await;
     }
@@ -287,9 +212,6 @@ pub async fn move_thread(
     Ok(committed)
 }
 
-/// What [`move_thread`] would do, found by running its transaction and rolling
-/// it back: the refusal the move would meet, or where the thread would land and
-/// whom it would report to. Nothing is written and nobody is told.
 pub async fn preview_move(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -308,7 +230,6 @@ pub async fn preview_move(
             Box::pin(async move {
                 let moved = move_conn(conn, &input, newest, now, &process_state).await?;
                 *preview.lock().unwrap() = Some(moved.preview());
-                // An error is what rolls the transaction back.
                 Err::<(), _>(DbError::Row("a preview never commits".into()))
             })
         })
@@ -323,8 +244,6 @@ pub async fn preview_move(
     }
 }
 
-/// A requested name must be valid where the thread would land, before the
-/// transaction opens.
 fn validate_requested_name(input: &MoveThread) -> Result<(), CairnError> {
     if let Some(name) = input.name.as_deref() {
         match input.parent {
@@ -336,8 +255,6 @@ fn validate_requested_name(input: &MoveThread) -> Result<(), CairnError> {
     Ok(())
 }
 
-/// The newest headline id in the thread's database. Ids only grow, so this
-/// bounds any cursor a move carries: it never claims a line written after it.
 async fn newest_headline(thread_id: &str) -> i64 {
     match cairn_core_base::threads::store::open_existing(thread_id).await {
         Ok(Some(store)) => store
@@ -367,7 +284,6 @@ async fn reader_conn(conn: &TrackedConnection, parent: Option<&str>) -> DbResult
     })
 }
 
-/// The refusal for a move its actor may not make, or `None` when it may.
 fn authority_refusal(
     actor: &MoveActor,
     thread: &Thread,
@@ -447,8 +363,6 @@ async fn move_conn(
                 super::crud::closed_parent_refusal(&parent.name)
             )));
         }
-        // One level deep (tenet 1510): a thread with children, closed ones
-        // included, cannot become a child.
         let mut rows = conn
             .query(
                 "SELECT id, status FROM threads WHERE parent_thread_id = ?1 ORDER BY id",
@@ -487,8 +401,6 @@ async fn move_conn(
         ))
     })?;
 
-    // Every structural write beneath a parent bumps it, so a concurrent
-    // create, close or move under either parent conflicts with this one.
     for touched in [
         previous.parent_thread_id.as_deref(),
         target,
@@ -620,10 +532,6 @@ async fn move_conn(
     })
 }
 
-/// Hand the thread's headline cursor from its old reader (`from`, `None` the
-/// operator) to its new one: the new reader's starts where the old reader's
-/// stood (never moving back from one it already has), clamped to `newest`,
-/// and the old reader's row retires. Where the cursor starts, if it does.
 async fn hand_cursor_conn(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -689,8 +597,6 @@ async fn hand_cursor_conn(
     Ok(Some(through))
 }
 
-/// Hand every open question the thread's session or its tasks asked to the
-/// new reader, and close as moot each forward the old parent opened of one.
 async fn hand_questions_conn(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -722,8 +628,6 @@ async fn hand_questions_conn(
     let mut handed = Vec::new();
     let mut mooted = crate::authorization::prompts::MootedForwards::default();
     for (prompt_id, job_id, segment) in open {
-        // An issue's job beneath the thread is the operator's, whatever the
-        // thread's place: only the thread's own session and tasks move.
         let owned = cairn_db::lineage::owning_thread_conn(conn, &job_id)
             .await?
             .is_some_and(|owner| owner.thread_id == thread_id);
@@ -769,11 +673,6 @@ async fn hand_questions_conn(
     Ok((handed, mooted))
 }
 
-/// Send a move's notices, once: the moved thread's steer, and a message to
-/// the parent it left and the parent it joined. The operator, as either
-/// reader, has the write's reply and his entries. Claimed before sending, so
-/// the move's own call and a sweep never both send; a move whose notices
-/// were already sent is a no-op.
 pub async fn deliver_move_notices(orch: &Orchestrator, db: &LocalDb, move_id: &str) {
     let now = chrono::Utc::now().timestamp();
     let id = move_id.to_string();
@@ -837,8 +736,6 @@ pub async fn deliver_move_notices(orch: &Orchestrator, db: &LocalDb, move_id: &s
     use crate::messages::delivery::{append_thread_message, ThreadSender};
     use crate::messages::reporters::THREAD_MOVES;
     for (recipient, content) in notices {
-        // A closed thread takes no messages; its seed says where it is when
-        // it reopens.
         if !super::thread_is_active(db, &recipient)
             .await
             .unwrap_or(false)
@@ -863,8 +760,6 @@ pub async fn deliver_move_notices(orch: &Orchestrator, db: &LocalDb, move_id: &s
     }
 }
 
-/// Deliver the notices of every move a restart cut off before they were
-/// sent. Run by the gate sweep pass.
 pub async fn deliver_pending_move_notices(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         let pending = db
@@ -892,7 +787,6 @@ fn question_lines(questions: &[HandedQuestion]) -> String {
         .collect()
 }
 
-/// The moved thread's steer: its new address and whom it reports to.
 fn moved_notice(handover: &Handover, section: &str) -> String {
     let mut out = format!(
         "You were moved by {}: your address is now {} (it was {}, which still reaches you). You report to {} from now on.\n",
@@ -912,7 +806,6 @@ fn moved_notice(handover: &Handover, section: &str) -> String {
     out
 }
 
-/// The parent the thread left: what is no longer its to answer.
 fn left_notice(handover: &Handover) -> String {
     let mut out = format!(
         "{} moved to {} (moved by {}) and reports to {} now, not to you. You will get no more of its headlines.\n",
@@ -927,8 +820,6 @@ fn left_notice(handover: &Handover) -> String {
             handover.to.label(),
             question_lines(&handover.questions)
         ));
-        // Named at the address the message the old parent holds carried, so
-        // it can match the two.
         let told: Vec<_> = handover
             .questions
             .iter()
@@ -947,14 +838,9 @@ fn left_notice(handover: &Handover) -> String {
             )),
         }
     }
-    // A forward this parent opened of one of them is closed, and that
-    // closure reaches it through the ordinary resolution of its question, so
-    // it is not repeated here.
     out
 }
 
-/// The parent the thread joined: that it reports here now, and what that
-/// makes this parent's to check. `charter` is the moved thread's own.
 fn joined_notice(handover: &Handover, charter: Option<&str>) -> String {
     let mut out = format!(
         "{} is now your child thread (it was {}, moved by {}). It reports to you: its headlines and questions come here, not to {}.",
@@ -963,8 +849,6 @@ fn joined_notice(handover: &Handover, charter: Option<&str>) -> String {
         handover.moved_by,
         handover.from.label()
     );
-    // A move does not check that the charter fits: it was written under
-    // another reader, so the check is handed to this one.
     let written_under = match &handover.from {
         Reader::Operator => "as a top-level thread".to_string(),
         Reader::Thread { uri, .. } => format!("under {uri}"),

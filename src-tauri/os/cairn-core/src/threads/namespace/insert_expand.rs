@@ -1,4 +1,3 @@
-//! Expand a logical starter INSERT on the caller's write transaction.
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -19,10 +18,6 @@ pub(super) struct InsertResult {
     pub(super) rows: Vec<Vec<Value>>,
 }
 
-/// The resolver has scoped all expressions and kept the target logical. Its
-/// parameter nodes retain their original SQLite slot numbers. The enclosing
-/// transaction must propagate every error from this call, including errors
-/// after an earlier generated INSERT succeeded.
 pub(super) async fn execute(
     conn: &TrackedConnection,
     stmt: Stmt,
@@ -50,8 +45,6 @@ pub(super) async fn execute(
         vec![Vec::new()]
     };
 
-    // Prepare even when the source is empty so invalid RETURNING expressions
-    // are never silently ignored.
     let mut result = InsertResult::default();
     let mut inserts = HashMap::new();
     for (mask, shape) in plan.shapes {
@@ -68,8 +61,6 @@ pub(super) async fn execute(
             }
             Some(value) => integer_id(value)?,
         };
-        // Generated row values start after the original parameter slots, so
-        // the checked SQL (including nested implicit labels) is not rewritten.
         let mut values = params.to_vec();
         values.push(Value::Integer(id));
         values.extend(provided.iter().map(|&i| row[i].clone()));
@@ -100,7 +91,6 @@ struct InsertShape {
     provided: Vec<usize>,
 }
 
-/// Render and verify all generated statements before handing any to the engine.
 pub(super) fn prepare(
     stmt: Stmt,
     tenant: &str,
@@ -160,8 +150,6 @@ pub(super) fn prepare(
 
     let mut defaults = Vec::new();
     let source = if let Some(mut select) = select {
-        // DEFAULT has no value in a standalone query. Materialize the other
-        // cells in the one source, then omit each defaulted column on write.
         if let (true, OneSelect::Values(rows)) = (
             select.body.compounds.is_empty()
                 && select.order_by.is_empty()
@@ -348,8 +336,7 @@ fn row_values(row: &cairn_db::turso::Row) -> DbResult<Vec<Value>> {
         .collect()
 }
 
-// Materialization discards SQLite's INTEGER PRIMARY KEY affinity. Restore it
-// before binding the id into a composite key, which otherwise accepts non-integers.
+// WHY: materialization loses INTEGER PRIMARY KEY affinity; the backing composite key accepts non-integer IDs.
 fn integer_id(value: &Value) -> DbResult<i64> {
     fn from_real(real: f64) -> Option<i64> {
         let integer = real as i64;
@@ -390,8 +377,7 @@ async fn allocate_id(
         Some(max) if max < i64::MAX => return Ok(max + 1),
         _ => {}
     }
-    // Like Turso's rowid allocator at INT64_MAX, probe the lower positive half
-    // of the key space rather than overflowing or assuming the table is full.
+    // WHY: Turso probes the lower positive half of the rowid space at INT64_MAX.
     let sql = format!("SELECT 1 FROM {projection} WHERE id = ?1");
     let sql = verify(&sql, Mode::Read, tenant, objects)?;
     for _ in 0..100 {
@@ -512,9 +498,6 @@ mod tests {
             Value::Text("don't interpolate '?7'".into())
         );
 
-        // This is the AST the parent hands to the expander: source relations
-        // have already been rewritten to their guarded legacy projection.
-        // The CTE's implicit column name includes the original bind slot.
         let updated = run(
             &db,
             r#"WITH words AS (SELECT ?4||'')

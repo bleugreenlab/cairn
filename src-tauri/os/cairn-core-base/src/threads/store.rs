@@ -1,4 +1,3 @@
-//! Thread database files, migrations and cached connections.
 use super::db_schema::{quote_identifier, USER_TABLE_PREDICATE};
 use crate::storage::{db_set_paths, LocalDb, MigrationRunner, RowExt};
 use std::{
@@ -10,10 +9,6 @@ use std::{
 use tokio::sync::RwLock;
 
 static CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<LocalDb>>>> = OnceLock::new();
-/// Stores whose rulings the boot import has turned into tenets this process.
-/// Thread migration 0002 drops `_cairn_rulings`; a store still holding rows
-/// that are not in this set keeps 0002 pending, so a failed or skipped import
-/// never destroys a ruling it did not copy.
 static IMPORTED: OnceLock<std::sync::RwLock<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(any(test, feature = "test-utils"))]
 static TEST_PATHS: OnceLock<std::sync::Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
@@ -76,9 +71,6 @@ pub async fn open_existing(thread_id: &str) -> Result<Option<Arc<LocalDb>>, Stri
     open_path(path).await.map(Some)
 }
 
-/// A thread's store if this process has already opened it, without opening
-/// one: a first open replays the store's log, which a read on a request path
-/// must never pay (`headlines::warm_stores` pays it at boot).
 pub async fn open_cached(thread_id: &str) -> Option<Arc<LocalDb>> {
     validate_thread_id(thread_id).ok()?;
     cache().read().await.get(&store_path(thread_id)).cloned()
@@ -88,16 +80,12 @@ pub async fn open_path(path: PathBuf) -> Result<Arc<LocalDb>, String> {
     if let Some(db) = cache().read().await.get(&path).cloned() {
         return Ok(db);
     }
-    // A first open creates the file and runs its migrations. Two of those
-    // racing on one path would each open the file and each apply 0001, so
-    // first opens are serialized and the cache re-checked under the lock.
+    // WHY: concurrent first opens could each apply the same migration.
     static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _opening = OPENING.lock().await;
     if let Some(db) = cache().read().await.get(&path).cloned() {
         return Ok(db);
     }
-    // Every thread migration is known here, including one the guard below may
-    // hold back, so only a store a newer build migrated is refused.
     let db = Arc::new(
         LocalDb::open_lineage(&path, super::db_schema::THREAD_MIGRATIONS)
             .await
@@ -140,13 +128,9 @@ pub async fn open_path(path: PathBuf) -> Result<Arc<LocalDb>, String> {
 
 const THREAD_DB_SKILL_REFS: &str = "[\"cairn://skills/thread-db\"]";
 
-/// A thread's own table that held an app-known name, moved aside so the
-/// starter record could take the name.
 struct ClaimedName {
     name: &'static str,
     moved_to: String,
-    /// The thread's own indexes and triggers that moved with it, as
-    /// `index `x``: what a service query or trigger body breaks on.
     objects: Vec<String>,
 }
 
@@ -165,13 +149,6 @@ impl ClaimedName {
     }
 }
 
-/// Before the migration that introduces an app-known table runs, move a
-/// thread's own table of that name to `<name>_own` (`_own_2`, … when that is
-/// taken). Rows, indexes and triggers go with it. Each name is keyed to its own
-/// migration: once that migration is applied the name is Cairn's and is never
-/// touched again, so a rename happens at most once per name, and a name a
-/// later migration introduces is still claimed on a store that ran the earlier
-/// ones.
 async fn claim_app_table_names(db: &LocalDb) -> crate::storage::DbResult<Vec<ClaimedName>> {
     async fn named(db: &LocalDb, name: &str, table_only: bool) -> crate::storage::DbResult<bool> {
         let sql = if table_only {
@@ -239,9 +216,6 @@ fn imported() -> &'static std::sync::RwLock<HashSet<PathBuf>> {
     IMPORTED.get_or_init(|| std::sync::RwLock::new(HashSet::new()))
 }
 
-/// Record that the store at `path` has had its rulings imported as tenets, so
-/// its next open may apply thread migration 0002. A store already open in this
-/// process keeps the schema it opened with until the next process.
 pub fn mark_rulings_imported(path: &Path) {
     imported()
         .write()
@@ -256,9 +230,6 @@ fn rulings_imported(path: &Path) -> bool {
         .contains(path)
 }
 
-/// How many rulings the store at `path` holds that thread migration 0002 would
-/// destroy uncopied: `Some(n)` while 0002 is unapplied, `_cairn_rulings` has
-/// rows, and this process has not imported them; `None` when 0002 may run.
 async fn unimported_rulings(db: &LocalDb, path: &Path) -> crate::storage::DbResult<Option<i64>> {
     if rulings_imported(path) {
         return Ok(None);
@@ -267,7 +238,6 @@ async fn unimported_rulings(db: &LocalDb, path: &Path) -> crate::storage::DbResu
     Ok((!state.rulings_dropped && state.ruling_count > 0).then_some(state.ruling_count))
 }
 
-/// One row of a pre-tenet thread's `_cairn_rulings`, as the importer reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyRulingRow {
     pub id: i64,
@@ -280,19 +250,12 @@ pub struct LegacyRulingRow {
     pub updated_at: i64,
 }
 
-/// What a thread store holds that bears on the ruling import.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LegacyStore {
-    /// `_cairn_rulings` still exists.
     pub rulings_table: bool,
     pub ruling_count: i64,
-    /// Every ruling row, oldest id first. Empty unless asked for.
     pub rulings: Vec<LegacyRulingRow>,
-    /// A pre-cutover arc import copied the arc's embedded rulings into
-    /// `_cairn_rulings`. A marker written after the cutover copied only open
-    /// questions and does not count.
     pub arc_rulings_copied: bool,
-    /// Thread migration 0002 has run.
     pub rulings_dropped: bool,
 }
 
@@ -322,8 +285,6 @@ async fn read_legacy_state(db: &LocalDb, with_rows: bool) -> crate::storage::DbR
                 state.rulings_dropped = rows.next().await?.is_some();
             }
             if table_exists(conn, "_cairn_arc_imports").await? {
-                // Before thread migration 0003 the column does not exist, and
-                // every marker is a pre-cutover one that copied rulings.
                 let mut columns = conn
                     .query(
                         "SELECT 1 FROM pragma_table_info('_cairn_arc_imports') WHERE name = 'rulings_copied'",
@@ -380,12 +341,6 @@ async fn read_legacy_state(db: &LocalDb, with_rows: bool) -> crate::storage::DbR
     .await
 }
 
-/// Read what the thread store at `path` holds for the ruling import, without
-/// creating, migrating, or caching it. `None` when no store file exists.
-///
-/// A store already open in this process is read through its cached handle;
-/// otherwise the file is opened raw and the handle dropped before returning,
-/// so the guarded open in [`open_path`] is still the first to cache it.
 pub async fn inspect_legacy(path: &Path) -> Result<Option<LegacyStore>, String> {
     if !path.is_file() {
         return Ok(None);
@@ -400,8 +355,6 @@ pub async fn inspect_legacy(path: &Path) -> Result<Option<LegacyStore>, String> 
     Ok(Some(state))
 }
 
-/// Stage a thread store at the app schema as of `through` (inclusive),
-/// uncached, the way an older build left it on disk.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn stage_store_for_test(path: &Path, through: &str) -> LocalDb {
     if let Some(parent) = path.parent() {
@@ -538,9 +491,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Every registered thread migration's version, in order, less `held`. The
-    /// guard tests compare against this rather than a literal list so a new
-    /// thread migration does not read as a guard regression.
     fn every_version_but(held: &[&str]) -> Vec<String> {
         crate::threads::db_schema::THREAD_MIGRATIONS
             .iter()
@@ -559,7 +509,6 @@ mod tests {
         drop(staged);
 
         let db = open_path(path.clone()).await.unwrap();
-        // Only 0002 is held; the migrations after it still apply.
         assert_eq!(
             applied_versions(&db).await,
             every_version_but(&[crate::threads::db_schema::RULINGS_TO_TENETS])
@@ -612,7 +561,6 @@ mod tests {
                 .unwrap()
                 .arc_rulings_copied
         );
-        // 0003 keeps an existing marker's meaning.
         drop(open_path(old.clone()).await.unwrap());
         assert!(
             inspect_legacy(&old)
@@ -781,7 +729,6 @@ mod tests {
             Some(0)
         );
 
-        // A second open, as the next process makes it, changes nothing.
         drop(db);
         cache().write().await.remove(&path);
         let again = open_path(path).await.unwrap();
@@ -838,7 +785,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(notices.len(), 1, "{notices:?}");
-        // `intent` and `journal` were Cairn's already and stay put.
         assert_eq!(
             db.query_opt_text("SELECT note FROM journal WHERE kind = 'decision'", ())
                 .await
@@ -895,7 +841,6 @@ mod tests {
             .await
             .unwrap_err();
 
-        // Rows are addressed by line: a refused insert may still spend an id.
         db.execute(
             "UPDATE headlines SET until = '2099-11-11 08:00:00' WHERE line = 'Line 2'",
             (),
@@ -911,7 +856,6 @@ mod tests {
         .unwrap_err()
         .to_string();
 
-        // Retiring one is a patch of `until`, and makes room.
         let retired = db
             .execute(
                 "UPDATE headlines SET until = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE line = 'Line 2'",

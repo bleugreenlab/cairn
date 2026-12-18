@@ -1,75 +1,49 @@
-//! A thread's record as its seed reads it: the `intent` row and the `journal`
-//! in the thread's own store (thread migration 0005), its live `headlines`
-//! (0006), and the tenets the thread proposed. `cairn://skills/thread-db` is how a thread keeps it.
-
 use cairn_db::turso::params;
 
 use crate::tenets::TenetView;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The journal kinds that stay open until a `resolution` retires them.
 pub(crate) const OPEN_KINDS: &[&str] = &["watch", "question", "queue"];
 
-/// How many open rows the seed reads; past this it renders a pointer.
 pub(crate) const OPEN_ROWS_READ: usize = 40;
 
-/// How many of the newest other entries the seed reads.
 pub(crate) const RECENT_ROWS_READ: usize = 12;
 
-/// How many live headlines the seed reads. The insert cap holds a thread to
-/// this many; renewing retired lines can pass it, and those are counted.
 pub(crate) const HEADLINES_READ: usize = 10;
 
-/// The `intent` singleton.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Intent {
     pub current_intent: String,
     pub working: String,
 }
 
-/// One `journal` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalRow {
     pub id: i64,
     pub ts: String,
     pub kind: String,
     pub note: String,
-    /// The row's refs, as stored: a JSON array of URIs.
     pub refs: Vec<String>,
 }
 
-/// One live `headlines` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadlineRow {
     pub id: i64,
     pub line: String,
     pub link: String,
-    /// Seconds until `until`, as the store's clock read it.
     pub seconds_left: i64,
 }
 
-/// What a thread's seed renders from its record.
 #[derive(Debug, Clone)]
 pub struct ThreadRecord {
     pub intent: Intent,
-    /// Unresolved `watch`, `question` and `queue` rows, newest first, at most
-    /// [`OPEN_ROWS_READ`].
     pub journal_open: Vec<JournalRow>,
-    /// Every unresolved row, including any past the read.
     pub open_total: usize,
-    /// The newest entries of the other kinds, at most [`RECENT_ROWS_READ`].
     pub journal_recent: Vec<JournalRow>,
-    /// Live headlines, newest first, at most [`HEADLINES_READ`].
     pub headlines: Vec<HeadlineRow>,
-    /// Every live headline, including any past the read.
     pub headlines_live: usize,
-    /// Who reads the thread's headlines (the operator, or a child's parent)
-    /// and how far it has read them.
     pub headline_reader: super::headlines::ReaderCursor,
-    /// When the record was read, epoch seconds: what the cursor's age is
-    /// measured against.
     pub read_at: i64,
-    /// Every tenet the thread proposed, oldest first.
     pub tenets: Vec<TenetView>,
     pub thread_id: String,
     pub project_id: String,
@@ -77,7 +51,6 @@ pub struct ThreadRecord {
     pub thread_name: String,
 }
 
-/// Read the record of the thread that owns `job_id`.
 pub async fn load(db: &LocalDb, job_id: &str) -> Result<ThreadRecord, String> {
     let owner = record_owner(db, job_id).await?;
     let store = cairn_core_base::threads::store::open(&owner.thread_id).await?;
@@ -159,8 +132,6 @@ async fn read_store(
     Ok((intent, open, open_total, recent))
 }
 
-/// The store's live headlines, newest first, and how many are live in all.
-/// Liveness is read against the store's own clock, as the insert cap is.
 pub async fn read_headlines(store: &LocalDb) -> Result<(Vec<HeadlineRow>, usize), String> {
     const LIVE: &str = "until > strftime('%Y-%m-%dT%H:%M:%SZ','now')";
     let rows = store
@@ -198,8 +169,6 @@ fn journal_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult
         ts: row.text(1)?,
         kind: row.text(2)?,
         note: row.text(3)?,
-        // The CHECK holds refs to a JSON array; a non-string entry is shown as
-        // the JSON it is.
         refs: serde_json::from_str::<Vec<serde_json::Value>>(&refs)
             .unwrap_or_default()
             .into_iter()

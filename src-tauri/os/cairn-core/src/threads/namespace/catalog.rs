@@ -1,7 +1,3 @@
-//! Logical catalog snapshots. Call only on the trusted transaction that loaded
-//! the owned object registry. The returned query contains data, not engine
-//! catalog references or executable schema SQL.
-
 use cairn_db::storage::{DbError, DbResult, TrackedConnection};
 use cairn_db::turso::{params, Value};
 use turso_ast::{
@@ -44,7 +40,6 @@ fn literal(value: Value) -> DbResult<Expr> {
             ));
         }
         Value::Integer(n) => Literal::Numeric(n.to_string()),
-        // AST string literals include their SQL delimiters.
         Value::Text(s) if !s.contains('\0') => {
             Literal::String(format!("'{}'", s.replace('\'', "''")))
         }
@@ -71,8 +66,6 @@ fn project(columns: &[&str], rows: Rows) -> DbResult<Select> {
     Ok(Select {
         with: None,
         body: SelectBody {
-            // A zero-row header gives even empty results their legacy names.
-            // A single VALUES branch avoids the SQL compound-arm limit.
             select: OneSelect::Select {
                 distinctness: None,
                 columns: columns
@@ -123,8 +116,7 @@ struct StarterEntry {
 }
 
 fn starter_entries() -> DbResult<Vec<StarterEntry>> {
-    // The legacy migrations define the logical DDL. Never reverse-print the
-    // shared starter triggers: their predicates refer to the app database.
+    // WHY: shared starter trigger definitions refer to the app schema, not the logical catalog.
     let mut entries: Vec<StarterEntry> = Vec::new();
     for migration in THREAD_MIGRATIONS.iter().filter(|migration| {
         [THREAD_RECORD, HEADLINES, GRANT_WRITES, HEADLINE_RETIRE].contains(&migration.version())
@@ -164,8 +156,6 @@ fn starter_entries() -> DbResult<Vec<StarterEntry>> {
 }
 
 fn schema_row(kind: ObjectKind, name: &str, table: &str, sql: Option<String>) -> Vec<Value> {
-    // rootpage is an address in the shared database, not a logical identity.
-    // This projection has no backing pages of its own.
     vec![
         text(kind.as_str()),
         text(name),
@@ -186,9 +176,6 @@ fn owner<'a>(object: &Object, objects: &'a [Object]) -> DbResult<&'a Object> {
         .ok_or_else(invalid)
 }
 
-/// `render` reverses identifiers by role on an already parsed, single DDL
-/// statement. A missing registry reference is an error, not a reason to print
-/// the physical identifier or to rewrite a coincidentally matching alias.
 pub(super) async fn schema(
     conn: &TrackedConnection,
     objects: &[Object],
@@ -296,9 +283,7 @@ pub(super) async fn sequence(conn: &TrackedConnection, objects: &[Object]) -> Db
             .iter()
             .filter(|object| object.kind == ObjectKind::Table)
         {
-            // Turso mirrors its MVCC AUTOINCREMENT watermark here. Neither
-            // MAX(id), the registry allocator, nor the backing table is the
-            // SQLite compatibility surface.
+            // WHY: Turso exposes the MVCC AUTOINCREMENT watermark through this compatibility surface.
             let mut rows = conn
                 .query(
                     "SELECT seq FROM main.sqlite_sequence WHERE name = ?1",
@@ -374,8 +359,7 @@ async fn engine_shape(
         EnginePragma::IndexList => ("index_list", INDEX_LIST),
         EnginePragma::IndexInfo => ("index_info", INDEX_INFO),
     };
-    // Direct PRAGMA has no bind slot in this position. Only a registry-derived
-    // or starter physical name (including an engine-derived index) reaches it.
+    // WHY: direct PRAGMA cannot bind this argument; only a resolved physical name may reach it.
     let ident = physical.replace('"', "\"\"");
     let mut rows = conn
         .query(format!("PRAGMA main.{name}(\"{ident}\")"), ())
@@ -428,7 +412,7 @@ async fn indexes(
         let (logical, implicit) = match table {
             Table::Starter(starter) => {
                 if autoindex_suffix(physical, &table_physical).is_some() {
-                    continue; // The shared composite key does not exist logically.
+                    continue;
                 }
                 let Some(entry) = starter_indexes.iter().find(|entry| {
                     entry.kind == ObjectKind::Index
@@ -436,7 +420,7 @@ async fn indexes(
                         && entry.name == *physical
                 }) else {
                     continue;
-                }; // Not part of the public starter schema.
+                };
                 (entry.name.clone(), false)
             }
             Table::Owned(table) => {
@@ -542,7 +526,6 @@ pub(super) async fn pragma(
                             matches!(&row[1], Value::Text(actual) if actual == name)
                         }).ok_or_else(invalid)?.clone();
                                 row[0] = Value::Integer(i64::try_from(cid).map_err(|_| invalid())?);
-                                // INTEGER PRIMARY KEY aliases rowid in the legacy shape.
                                 if *name == "id" {
                                     row[3] = Value::Integer(0);
                                     row[5] = Value::Integer(1);
@@ -607,8 +590,6 @@ async fn index_info(conn: &TrackedConnection, objects: &[Object], name: &str) ->
     };
     let mut rows = engine_shape(conn, EnginePragma::IndexInfo, &index.physical).await?;
     if let Table::Starter(starter) = table {
-        // The physical indexes all lead on thread_id; the logical definitions
-        // contain only legacy columns, with their original ordinals.
         rows.retain(|row| !matches!(&row[2], Value::Text(name) if name == "thread_id"));
         for (seq, row) in rows.iter_mut().enumerate() {
             let Value::Text(name) = &row[2] else {

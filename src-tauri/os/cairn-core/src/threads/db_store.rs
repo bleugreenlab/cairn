@@ -1,5 +1,3 @@
-//! Durable, app-hosted SQL storage owned by threads.
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -14,7 +12,6 @@ use cairn_core_base::threads::store::{
     open, open_path, sanitize_error, store_path, validate_thread_id,
 };
 
-/// What a structured statement does to one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
     Insert,
@@ -34,36 +31,22 @@ impl RowAction {
     }
 }
 
-/// How a structured statement's row is addressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowKey {
-    /// The caller names the key (an update or delete by URI).
     Known(String),
-    /// An insert whose statement ends in `RETURNING <pk>`; the first value of
-    /// its first returned row is the key, generated or not.
     Returned,
-    /// The table has no single-column primary key, so the row has no URI.
     Unaddressed,
-    /// A collection patch or delete scoped by `where=`: any number of rows,
-    /// none named, and matching none is an answer (a count of 0), not a
-    /// refusal.
     Matched,
 }
 
-/// The row (or, for [`RowKey::Matched`], the rows) a structured statement
-/// touches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowTarget {
     pub table: String,
     pub action: RowAction,
     pub key: RowKey,
-    /// The row's index in a bulk append's `rows`, which a failure names.
     pub position: Option<usize>,
 }
 
-/// One statement of a thread-database write, with its bound values. A
-/// statement with a `row` is a structured row write; one without is SQL the
-/// caller supplied.
 #[derive(Debug, Clone)]
 pub struct WriteStatement {
     pub sql: String,
@@ -71,7 +54,6 @@ pub struct WriteStatement {
     pub row: Option<RowTarget>,
 }
 
-/// The grant and writer recorded atomically with each structured statement.
 #[derive(Debug, Clone)]
 pub struct GrantAttribution {
     pub grant_id: String,
@@ -80,21 +62,16 @@ pub struct GrantAttribution {
     pub run_id: Option<String>,
 }
 
-/// Whose store a write lands in, named both ways: by id for the store and by
-/// project and name for the URIs and events it reports.
 #[derive(Debug, Clone)]
 pub struct WriteScope {
     pub thread_id: String,
     pub project_id: String,
-    /// The canonical project slug, as it appears in `cairn://p/<project>`.
     pub project: String,
-    /// The thread's home, for addresses and messages.
     pub home: cairn_uri::ThreadHome,
     pub attribution: Option<GrantAttribution>,
 }
 
 impl WriteScope {
-    /// `cairn://p/<project>/<thread>/db`.
     pub fn db_root(&self) -> String {
         format!(
             "{}/db",
@@ -103,9 +80,6 @@ impl WriteScope {
     }
 }
 
-/// One table-level effect of a committed write, as its `db-change` reports it.
-/// `table` is `None` when a SQL statement could not be attributed, which a
-/// consumer reads as "any table in this thread".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowChange {
     pub table: Option<String>,
@@ -116,26 +90,12 @@ pub struct RowChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteOutcome {
     pub changed: u64,
-    /// What the write's `db-change` events announced. A single-row structured
-    /// write: one entry naming the row. Several structured rows of one table
-    /// and action (a bulk append), a `where=`-scoped write, and SQL: one entry
-    /// per distinct (table, action), without a row.
     pub changes: Vec<RowChange>,
-    /// Each structured statement's row URI, in statement order; `None` for a
-    /// row without one (a keyless table's, or a `where=`-scoped write's).
     pub rows: Vec<Option<String>>,
 }
 
-/// The `table` every thread-database `db-change` carries. It is a pseudo-table
-/// on purpose: the app's invalidators key on real table names, and a thread
-/// table called `issues` must never trip the issue list's.
 pub const THREAD_DB_CHANGE_TABLE: &str = "thread_db";
 
-/// The single write path into a thread's database. Structured row writes and
-/// SQL writes alike are policed here, statement by statement, run as one
-/// transaction, and announced after commit: one `db-change` per effect, a
-/// wake notice naming the rows the write could name, and the search outbox
-/// entries (in `outbox`, the main database) that bring the index current.
 pub async fn apply_write(
     scope: &WriteScope,
     statements: Vec<WriteStatement>,
@@ -152,9 +112,7 @@ pub async fn apply_write(
             Some("CREATE" | "DROP" | "ALTER")
         )
     });
-    // Turso requires schema changes to run outside its concurrent transaction
-    // mode. The resource still owns transaction control: callers cannot submit
-    // BEGIN/COMMIT, and a mixed DDL/DML batch remains one atomic transaction.
+    // WHY: Turso refuses DDL in concurrent write mode.
     let failure: FailureSlot = Arc::default();
     let executed = if changes_schema {
         let statements = statements.clone();
@@ -199,8 +157,6 @@ pub async fn apply_write(
         }
     };
 
-    // Structured writes name their rows. SQL names at most a table, and DDL
-    // can reshape anything, so those resync what they may have touched.
     let mut indexing = super::search_rows::RowIndexing::default();
     if changes_schema {
         indexing.thread(&scope.thread_id);
@@ -227,9 +183,6 @@ pub async fn apply_write(
     indexing.enqueue(outbox).await;
 
     let root = scope.db_root();
-    // Rows of one (table, action) written by several structured statements (a
-    // bulk append) announce once, for the table: a page re-reads a table, not
-    // a row, and a thousand events would each re-read it.
     let structured_rows = |table: &str, action: RowAction| {
         statements
             .iter()
@@ -248,9 +201,6 @@ pub async fn apply_write(
                     _ => None,
                 };
                 let uri = key.map(|key| cairn_uri::build_db_row_uri(&root, &target.table, &key));
-                // A structured update or delete of one named row that matched
-                // nothing changed nothing; it is refused rather than reported
-                // or announced. A `where=`-scoped one reports its count.
                 if result.changed == 0
                     && target.action != RowAction::Insert
                     && target.key != RowKey::Matched
@@ -302,9 +252,6 @@ pub async fn apply_write(
             }),
         );
     }
-    // The merged headlines read every thread's `headlines` table, so a write
-    // that could have touched it (or SQL that could not be attributed) moves
-    // the project's merged view too.
     if changes.iter().any(|change| {
         change
             .table
@@ -320,8 +267,6 @@ pub async fn apply_write(
                 "threadId": scope.thread_id,
             }),
         );
-        // An insert, renewal or retirement can move the thread's earliest
-        // live `until`, which the expiry announcement is armed on.
         super::headlines::rearm_thread(&scope.thread_id, &scope.project_id).await;
     }
     let row_uris: Vec<String> = rows.iter().flatten().cloned().collect();
@@ -333,9 +278,6 @@ pub async fn apply_write(
     })
 }
 
-/// A statement that writes nothing a consumer could observe, so it earns no
-/// `db-change`: a SELECT or EXPLAIN carried in a write batch, or a schema
-/// PRAGMA (the policy admits only read-only ones).
 fn is_read_statement(sql: &str) -> bool {
     matches!(
         sql_policy::sql_tokens(sql).first().map(String::as_str),
@@ -343,9 +285,6 @@ fn is_read_statement(sql: &str) -> bool {
     )
 }
 
-/// Run the write policy over every statement of a write: the check
-/// [`apply_write`] makes before it opens a transaction, exposed so a dry run
-/// refuses exactly what the real write would.
 pub fn police(statements: &[WriteStatement]) -> Result<(), String> {
     if statements.is_empty() {
         return Err("SQL write is empty".to_string());
@@ -359,9 +298,6 @@ pub fn police(statements: &[WriteStatement]) -> Result<(), String> {
         })
 }
 
-/// Refuse a statement whose values do not match its placeholders. Turso binds
-/// a missing value as NULL, so `UPDATE t SET why = ? WHERE id = ?` sent with one
-/// value would compare `id = NULL`, change nothing, and report success.
 fn check_parameter_count(
     index: usize,
     statement_count: usize,
@@ -388,8 +324,6 @@ fn check_parameter_count(
     ))
 }
 
-/// Mint the database that belongs to a newly-created thread and install every
-/// current app-owned migration before its session can observe the thread.
 pub(crate) async fn initialize_for_creation(
     thread_id: &str,
     main_db_path: &Path,
@@ -416,7 +350,6 @@ pub(crate) async fn initialize_for_creation(
 
 struct StatementResult {
     changed: u64,
-    /// The key a `RETURNING` insert reported, as URI segment text.
     returned_key: Option<String>,
 }
 
@@ -425,9 +358,6 @@ struct Executed {
     per_statement: Vec<StatementResult>,
 }
 
-/// The statement an attempt failed at, and the engine's words, kept apart from
-/// the `DbError` the transaction rolls back on so the reply can be written
-/// once the schema can be read again.
 struct StatementFailure {
     index: usize,
     position: Option<usize>,
@@ -435,7 +365,6 @@ struct StatementFailure {
 }
 
 impl StatementFailure {
-    /// `rows[N] failed` for a bulk append's row, `statement N failed` otherwise.
     fn label(&self) -> String {
         match self.position {
             Some(position) => format!("rows[{position}] failed"),
@@ -457,8 +386,6 @@ async fn execute_statements(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = failed;
     };
-    // A retried attempt starts clean, so only the last attempt's failure is
-    // reported.
     record(None);
     let mut executed = Executed {
         changed: 0,
@@ -513,8 +440,6 @@ async fn execute_statements(
                 (RowKey::Known(key), _) | (RowKey::Returned, Some(key)) => Some(key.clone()),
                 _ => None,
             };
-            // One record per statement, including each row of a bulk append.
-            // This insert is deliberately absent from the public write outcome.
             conn.execute(
                 "INSERT INTO _cairn_grant_writes
                  (grant_id, issue, node, run_id, table_name, action, row_key, changed)
@@ -538,10 +463,6 @@ async fn execute_statements(
     Ok(executed)
 }
 
-/// The refusal for a statement the engine failed: where it failed, what to
-/// fix when the schema can say, and the engine's own words. The fix is
-/// derived from the live schema after the failure, never predicted from the
-/// statement's text.
 async fn explain_failure(
     db: &LocalDb,
     scope: &WriteScope,
@@ -573,8 +494,6 @@ async fn failure_fix(
         let shape = db_rows::load_shape(db, &table.or_else(target)?)
             .await
             .ok()??;
-        // `no such column` may name another table's column in an expression;
-        // the hint is given only when this table really lacks it.
         return shape
             .column(&column)
             .is_none()
@@ -603,7 +522,6 @@ async fn failure_fix(
     None
 }
 
-/// The identifier that starts `text`, unquoted.
 fn leading_identifier(text: &str) -> Option<String> {
     let word: String = text
         .trim_start()
@@ -614,8 +532,6 @@ fn leading_identifier(text: &str) -> Option<String> {
     (!word.is_empty()).then(|| word.to_string())
 }
 
-/// `(table, column)` from the engine's `table T has no column named C` or
-/// `no such column: [T.]C`; the table is `None` when the message names none.
 fn missing_column(engine: &str) -> Option<(Option<String>, String)> {
     const NAMED: &str = " has no column named ";
     if let Some(at) = engine.find(NAMED) {
@@ -634,7 +550,6 @@ fn missing_column(engine: &str) -> Option<(Option<String>, String)> {
     })
 }
 
-/// The table the engine's `no such table: T` names, without a `main.` schema.
 fn missing_table(engine: &str) -> Option<String> {
     const NO_SUCH: &str = "no such table: ";
     let at = engine.find(NO_SUCH)?;
@@ -645,8 +560,6 @@ fn missing_table(engine: &str) -> Option<String> {
     })
 }
 
-/// Split SQL a caller supplied into statements, refusing an empty write. The
-/// per-statement policy runs inside [`apply_write`] (and [`police`]).
 pub fn split_write_sql(sql: &str) -> Result<Vec<String>, String> {
     let statements = sql_policy::split_statements(sql);
     if statements.is_empty() {
@@ -655,12 +568,7 @@ pub fn split_write_sql(sql: &str) -> Result<Vec<String>, String> {
     Ok(statements)
 }
 
-/// The write policy for one statement, whoever composed it. Identifiers are
-/// matched in every SQLite quoting form, so a generated statement (which
-/// always quotes) is held to the same rule as hand-written SQL.
 fn validate_write_statement(statement: &str) -> Result<(), String> {
-    // Before the app-contract DDL check, so `DROP TABLE _cairn_rulings` is told
-    // where rulings went rather than that the table's shape is Cairn's.
     sql_policy::refuse_retired_rulings(statement)?;
     let identifiers = sql_policy::sql_identifiers(statement);
     let tokens = sql_policy::sql_tokens(statement);
@@ -680,8 +588,6 @@ fn validate_write_statement(statement: &str) -> Result<(), String> {
         let prefixed = identifiers
             .into_iter()
             .find(|identifier| identifier.to_ascii_lowercase().starts_with("_cairn_"));
-        // The friendly names are matched only where a statement reshapes them,
-        // never as any word: a column called `intent` is the thread's business.
         let known = || {
             ddl_reshaped_names(statement).into_iter().find(|name| {
                 name.eq_ignore_ascii_case("cairn_schema_migrations")
@@ -697,10 +603,6 @@ fn validate_write_statement(statement: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The names a CREATE, DROP or ALTER statement reshapes: the table, view,
-/// index or trigger it names; the table an index or trigger is created ON; and
-/// the name an ALTER renames to. A schema-qualified `main.x` contributes both
-/// words, which is harmless to a membership test.
 fn ddl_reshaped_names(statement: &str) -> Vec<String> {
     let words = sql_policy::sql_identifiers(statement);
     let upper = |index: usize| words.get(index).map(|word| word.to_ascii_uppercase());
@@ -744,8 +646,6 @@ fn ddl_reshaped_names(statement: &str) -> Vec<String> {
     names
 }
 
-/// [`split_write_sql`] then the per-statement policy: the whole check on SQL
-/// text, for tests and callers that hold no statements yet.
 #[cfg(test)]
 fn validate_write_sql(sql: &str) -> Result<Vec<String>, String> {
     let statements = split_write_sql(sql)?;
@@ -755,12 +655,6 @@ fn validate_write_sql(sql: &str) -> Result<Vec<String>, String> {
     Ok(statements)
 }
 
-/// The starter tables' CHECK rules, as `(table, SQL the engine reports, what
-/// the rule asks of a row)`. The engine names a broken CHECK by its
-/// expression, which tells a writer the rule but not the column's allowed
-/// values or what to do instead. A rule is explained only for a statement on
-/// its own table: a thread's own table may carry a CHECK that reads alike and
-/// means something else, and that is said as the expression it is.
 const STARTER_CHECKS: &[(&str, &str, &str)] = &[
     (
         "journal",
@@ -811,10 +705,6 @@ const STARTER_CHECKS: &[(&str, &str, &str)] = &[
 
 const CHECK_FAILED: &str = "CHECK constraint failed: ";
 
-/// The fix for a row the engine refused for a broken CHECK on `table`, said as
-/// the column, the rule and its allowed values when it is a starter table's
-/// rule, and as the table's own expression otherwise. `None` for any other
-/// failure. The write is one transaction, so nothing of it was applied.
 pub(super) fn check_failure_fix(engine: &str, table: Option<&str>) -> Option<String> {
     let at = engine.find(CHECK_FAILED)?;
     let expression = engine[at + CHECK_FAILED.len()..].trim();
@@ -887,8 +777,6 @@ mod tests {
         ] {
             validate_write_statement(sql).unwrap_err();
         }
-        // One statement each: a trigger body's `;` is the splitter's concern,
-        // not this policy's.
         for sql in [
             "INSERT INTO journal(kind, note) VALUES ('event', 'x')",
             "UPDATE intent SET working = 'x' WHERE id = 1",
@@ -916,7 +804,6 @@ mod tests {
                 "{sql}: {error}"
             );
         }
-        // A string literal that merely mentions the table is data, not a reference.
         assert!(validate_write_sql("INSERT INTO notes(body) VALUES ('_cairn_rulings')").is_ok());
     }
 
@@ -993,7 +880,6 @@ mod tests {
             assert_eq!(record.6, if index == 1 { "2" } else { "1" });
             assert_eq!(record.7, 1);
         }
-        // A later failed row rolls back both earlier rows and their records.
         assert!(apply(
             vec![
                 statement(3, RowAction::Insert, ""),
@@ -1024,7 +910,6 @@ mod tests {
                 .unwrap(),
             Some(3)
         );
-        // An audit failure must also prevent the user's row from committing.
         db.execute_script("CREATE TRIGGER reject_audit BEFORE INSERT ON _cairn_grant_writes BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END").await.unwrap();
         assert!(
             apply(vec![statement(5, RowAction::Insert, "")], Some(attribution))

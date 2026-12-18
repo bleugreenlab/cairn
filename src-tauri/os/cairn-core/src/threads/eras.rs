@@ -1,25 +1,7 @@
-//! Persisted era fetch for the `cairn:~/eras` resource family (CAIRN-4302).
-//!
-//! An era is minted and summarized at thread-compaction FOLD time and
-//! persisted once, generation-independently -- never recomputed here. This
-//! module is read-only: it fetches exactly what fold-time minting already
-//! wrote. Minting, folding, and the background summary upgrade live with
-//! thread compaction, not here.
-//!
-//! `range_uri` is deliberately absent from [`ThreadEra`]: a thread renames
-//! (CAIRN-3759), so a URI baked at mint time would go stale exactly the way
-//! CAIRN-3916 eliminated for baked home snapshots. `start_block`/`end_block`
-//! fully identify the span; callers derive the live `.../chat?offset=&limit=`
-//! address from the thread's current coordinates at render time.
-
 use cairn_db::turso::params;
 
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// A persisted, generation-independent era: a contiguous span of a thread's
-/// turn blocks, folded once. Identity and span are immutable; only
-/// `summary`/`summary_status`/`summary_model`/`summarized_at` may be upgraded
-/// once, from a mechanical fallback to a generated paragraph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadEra {
     pub seq: i32,
@@ -33,13 +15,9 @@ pub struct ThreadEra {
     pub minted_generation: i64,
     pub created_at: i64,
     pub summarized_at: Option<i64>,
-    /// The installed replacement revision of the history this era was folded
-    /// from. An era older than the job's current revision may span superseded
-    /// turns; seed composition decides per era whether it is still reusable.
     pub history_revision: i64,
 }
 
-/// A child issue an era's folded span resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EraChild {
     pub child_issue_id: String,
@@ -69,7 +47,6 @@ fn era_from_row(row: &cairn_db::turso::Row) -> DbResult<ThreadEra> {
     })
 }
 
-/// Every persisted era for a job, newest sequence first.
 pub async fn list_eras(
     db: &LocalDb,
     job_id: &str,
@@ -84,7 +61,6 @@ pub async fn list_eras(
     .await
 }
 
-/// Total era count for a job, for pagination framing.
 pub async fn count_eras(db: &LocalDb, job_id: &str) -> DbResult<i64> {
     Ok(db
         .query_opt_i64(
@@ -95,7 +71,6 @@ pub async fn count_eras(db: &LocalDb, job_id: &str) -> DbResult<i64> {
         .unwrap_or(0))
 }
 
-/// One era by its 1-based sequence within a job.
 pub async fn get_era(db: &LocalDb, job_id: &str, seq: i32) -> DbResult<Option<ThreadEra>> {
     db.query_opt(
         format!("{ERA_SELECT} WHERE job_id = ?1 AND seq = ?2"),
@@ -105,7 +80,6 @@ pub async fn get_era(db: &LocalDb, job_id: &str, seq: i32) -> DbResult<Option<Th
     .await
 }
 
-/// The children an era's folded span resolved, in stable order.
 pub async fn era_children(db: &LocalDb, job_id: &str, seq: i32) -> DbResult<Vec<EraChild>> {
     db.query_all(
         "SELECT child_issue_id, child_issue_uri, child_title, final_status

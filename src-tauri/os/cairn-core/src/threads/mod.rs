@@ -1,17 +1,3 @@
-//! Threads: durable, non-terminal sessions (CAIRN-3377).
-//!
-//! A thread orchestrates children and converses indefinitely instead of
-//! completing an objective. Two consequences of that live here, and both are
-//! keyed on the job's structural owner in [`job_owner`]:
-//!
-//! - Its session must stay cheap to run for weeks. [`compaction`] is the
-//!   mechanism that makes that true: it replaces concluded history with a table
-//!   of contents whose lines are re-readable at their URIs, and keeps the
-//!   thread's authored record ([`record`]) and a recency window verbatim.
-//! - Its session owns no branch, so direct-to-base tracked writes are refused and
-//!   repository changes go through a child issue. [`commit_refusal_for_job`] is
-//!   the refusal both commit verbs take before they act on a `commit_msg`.
-
 pub mod aliases;
 pub mod compaction;
 pub mod crud;
@@ -36,12 +22,6 @@ pub use definition::{default_thread_definition, resolve_thread_definition, Threa
 
 use cairn_core_base::storage::LocalDb;
 
-/// Resolve a thread address, current or former, or the issue number a thread
-/// migrated from at the cutover, to the thread's `(id, project_id, name)`.
-///
-/// Both go through the one resolver and its alias table (tenet 1517). A
-/// numeric issue address stays an issue address while an issue row holds the
-/// number; only a number the cutover vacated resolves to its thread.
 pub async fn resolve_parent_thread_uri_conn(
     conn: &cairn_db::storage::TrackedConnection,
     uri: &str,
@@ -74,11 +54,6 @@ pub async fn resolve_parent_thread_uri_conn(
     }
 }
 
-/// Return the live thread-owned job, creating its branchless job and session
-/// directly when the thread has none.
-///
-/// Refuses a CLOSED thread: dormancy means no session is reused, recreated, or
-/// re-subscribed until the thread is active again.
 pub async fn ensure_thread_session(db: &LocalDb, thread_id: &str) -> Result<String, String> {
     let thread_id = thread_id.to_string();
     db.write(move |conn| {
@@ -89,14 +64,10 @@ pub async fn ensure_thread_session(db: &LocalDb, thread_id: &str) -> Result<Stri
     .map_err(|error| error.to_string())
 }
 
-/// Why a closed thread refuses to establish a session, phrased once so callers
-/// and tests key on one sentence.
 pub(crate) fn closed_thread_refusal(thread_id: &str) -> String {
     format!("thread is closed: {thread_id}")
 }
 
-/// Whether a thread is accepting prompts and wakes. A thread that no longer
-/// exists is not.
 pub(crate) async fn thread_is_active(db: &LocalDb, thread_id: &str) -> Result<bool, String> {
     let thread_id = thread_id.to_string();
     db.read(move |conn| {
@@ -108,7 +79,6 @@ pub(crate) async fn thread_is_active(db: &LocalDb, thread_id: &str) -> Result<bo
     .map_err(|error| error.to_string())
 }
 
-/// The blocking form, for the synchronous turn-admission funnel.
 pub(crate) fn is_dormant_thread_session_sync(db: &LocalDb, job_id: &str) -> bool {
     let job_id = job_id.to_string();
     cairn_core_base::storage::run_db_blocking(move || async move {
@@ -117,33 +87,12 @@ pub(crate) fn is_dormant_thread_session_sync(db: &LocalDb, job_id: &str) -> bool
     .unwrap_or(false)
 }
 
-/// Why a closed thread will not start a turn. User-facing: this is what the
-/// desktop composer surfaces when a send races a close.
 pub(crate) fn dormant_thread_refusal() -> String {
     "This thread is closed, so it takes no new work. Reopen it to continue.".to_string()
 }
 
-/// The shape of a thread's session job, as a `jobs j` predicate.
-///
-/// A thread's session is the branchless job [`ensure_thread_session_conn`]
-/// mints: it hangs off no parent and takes the reserved `thread` segment. Two
-/// other kinds of job also carry a thread's id and neither is its session —
-/// the sub-agent tasks the session spawns, which are ordinary child jobs, and
-/// the pre-cutover thread-issue's jobs, which migration 0157 re-pointed at the
-/// thread wholesale. Matching on `thread_id` alone therefore resolves to
-/// whichever of them is newest, which is how a thread came to report a finished
-/// sub-agent task as its live session.
-/// Written against a `jobs` table aliased `j`. A statement that selects `FROM
-/// jobs` without that alias fails at parse time with `no such table: j`.
 pub use cairn_db::lineage::SESSION_JOB_SHAPE;
 
-/// The thread ROW a project-scoped thread name addresses, or `None` when the
-/// project holds no thread of that name.
-///
-/// The thread's id is its durable identity: sessions are replaced and compacted
-/// beneath it and its name can change, while this row persists. Anything that
-/// must outlive a session — a reading position, most of all — keys on this
-/// rather than on the session job or on the name.
 pub(crate) async fn thread_id_by_home_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -154,9 +103,6 @@ pub(crate) async fn thread_id_by_home_conn(
 
 use cairn_core_base::threads::address::resolve_thread_home;
 
-/// The ACTIVE thread `home` names in the project with key `project_key`, for
-/// a system delivery that addresses a thread by a configured or well-known
-/// name: a closed thread takes no work.
 pub async fn active_thread_by_home(
     db: &cairn_core_base::storage::LocalDb,
     project_key: &str,
@@ -171,7 +117,6 @@ pub async fn active_thread_by_home(
     Ok(active.then_some(resolved))
 }
 
-/// [`active_thread_by_home`] within a project known by id.
 pub async fn active_thread_in_project(
     db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
@@ -198,19 +143,12 @@ pub async fn active_thread_in_project(
     Ok(active.then_some(resolved))
 }
 
-/// An open thread found by something other than its address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenThread {
     pub thread_id: String,
     pub home: cairn_uri::ThreadHome,
 }
 
-/// The project's oldest open top-level thread, whatever it is called: the one
-/// answer to "which thread takes what is owed to this project but addressed
-/// to none of its threads". It is the longest-standing member of the
-/// audience a project-wide notice reaches, read through the same query.
-/// `None` when the project has no open thread; a
-/// caller reports that and never creates or reopens one.
 pub async fn oldest_open_thread(
     db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
@@ -224,8 +162,6 @@ pub async fn oldest_open_thread(
         }))
 }
 
-/// The thread a `(project key, thread name)` coordinate names, or the error a
-/// write to it reports when either does not resolve.
 pub(crate) async fn thread_id_for_coordinate_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -249,7 +185,6 @@ pub(crate) async fn thread_id_for_coordinate_conn(
         })
 }
 
-/// The thread's live session job, if it has one.
 pub(crate) async fn live_session_job_id_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -273,12 +208,8 @@ pub(crate) async fn live_session_job_id_conn(
         .map_err(Into::into)
 }
 
-/// What a write to a thread's own artifact is told. A thread keeps no
-/// artifacts (tenet 1235): what it authors lives in its database.
 pub(crate) const THREAD_KEEPS_NO_ARTIFACTS: &str = "A thread keeps no artifacts: its intent is `cairn:~/db/intent/1`, its running record `cairn:~/db/journal` (cairn://skills/thread-db); broadcast goes to `cairn://posts`.";
 
-/// The refusal for an artifact named `name` on a thread session, leading with
-/// the arc's retirement when that is what was addressed.
 pub fn thread_artifact_refusal(name: Option<&str>) -> String {
     if name == Some(intent_import::RETIRED_ARC_NAME) {
         format!("`cairn:~/arc` is retired. {THREAD_KEEPS_NO_ARTIFACTS}")
@@ -287,23 +218,6 @@ pub fn thread_artifact_refusal(name: Option<&str>) -> String {
     }
 }
 
-/// Conn-level session establishment, composable into a caller's transaction so
-/// a thread row and its session commit or roll back together. Thread creation
-/// composes this after its INSERT: a durable named thread with no job would be
-/// deaf and, because the name is already taken, unretriable. A metadata or
-/// definition edit composes it after its UPDATE, so the session and the derived
-/// trigger index it rebuilds are established from what was just written — no
-/// successful definition write can leave a trigger-carrying thread deaf.
-///
-/// A CLOSED thread is refused an ESTABLISHMENT here, and only that. Resolving a
-/// session that already exists and is live still succeeds, because closing a
-/// thread does not cancel a turn already running — and that turn writes its own
-/// todos, wakes, questions, and artifacts through this function. Refusing those
-/// would present dormancy to the running agent as breakage. What dormancy
-/// actually withholds is a NEW turn, which is refused at the one funnel that
-/// admits resumes (`continue_job_impl_with_intent`), and a new prompt, which is
-/// refused at `messages::delivery::append_thread_message`; both check the thread
-/// directly rather than relying on this one.
 pub async fn ensure_thread_session_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -327,8 +241,6 @@ pub async fn ensure_thread_session_conn(
         .map_err(cairn_core_base::storage::DbError::Row)?;
 
     let existing_job_id = live_session_job_id_conn(conn, thread_id).await?;
-    // A thread session job carries no output contract: a thread keeps no
-    // artifacts.
     let job_id = if let Some(job_id) = existing_job_id {
         job_id
     } else if !status.is_active() {
@@ -390,9 +302,6 @@ pub(crate) enum JobOwner {
     Unknown,
 }
 
-/// Resolve ownership from the job row itself. A durable job belongs to exactly
-/// one execution or thread; `issue_id` is supporting issue context for the
-/// execution-owned shape, not a second owner.
 pub(crate) async fn job_owner(db: &LocalDb, job_id: &str) -> JobOwner {
     let job_id = job_id.to_string();
     let query_job_id = job_id.clone();
@@ -426,9 +335,6 @@ pub(crate) async fn job_owner(db: &LocalDb, job_id: &str) -> JobOwner {
     )
 }
 
-/// [`job_owner`] for a caller that already holds the row, so asking the same
-/// question costs no second read. Both answer through [`classify_owner`]; there
-/// is one notion of what a thread is.
 pub(crate) fn owner_of_job(job: &crate::db_records::DbJob) -> JobOwner {
     classify_owner(
         job.execution_id.as_deref(),
@@ -437,13 +343,6 @@ pub(crate) fn owner_of_job(job: &crate::db_records::DbJob) -> JobOwner {
     )
 }
 
-/// The ownership predicate itself.
-///
-/// `thread_id` is the owner; `execution_id` is machinery, and the two are not
-/// mutually exclusive. A thread's session job acquires an execution the moment
-/// it takes a turn or delegates — a passive host carrying its agent snapshot and
-/// its delegated packets. Reading that as issue ownership silently demoted a
-/// thread, taking its rolling compaction and its commit refusal with it.
 fn classify_owner(
     execution_id: Option<&str>,
     issue_id: Option<&str>,
@@ -457,11 +356,6 @@ fn classify_owner(
     }
 }
 
-/// Whether the rolling compaction path applies to a job's session.
-///
-/// Every compaction API takes this from its caller rather than deciding for
-/// itself, so there is exactly one place in the codebase that answers "is this a
-/// thread?" and no second ownership source can drift from `jobs.thread_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadCompaction {
     Enabled,
@@ -474,17 +368,6 @@ impl ThreadCompaction {
     }
 }
 
-/// Resolve whether `job_id` runs a thread session from canonical job ownership.
-///
-/// Every compaction API takes the answer as a parameter instead of re-deriving
-/// it, over the one kind lookup in [`identity_for_job`], so no second source can
-/// drift from the column. Do not add a flag, an env override, or a per-agent
-/// opt-in beside it: a capability with two sources is a capability that
-/// disagrees with itself.
-///
-/// A job Cairn cannot resolve reads as `Disabled`. That is the safe direction:
-/// an unresolvable job keeps the ordinary full-digest reseed, which is correct
-/// for every issue and merely expensive for a thread.
 pub(crate) async fn compaction_capability_for_job(db: &LocalDb, job_id: &str) -> ThreadCompaction {
     match job_owner(db, job_id).await {
         JobOwner::Thread => ThreadCompaction::Enabled,
@@ -492,29 +375,6 @@ pub(crate) async fn compaction_capability_for_job(db: &LocalDb, job_id: &str) ->
     }
 }
 
-/// Why a tool batch from `job_id` may not carry a `commit_msg`, or `None` when
-/// it may.
-///
-/// A thread owns no branch. Its execution resolves to the `base` branch target,
-/// which rewrites every agent node to [`crate::models::BranchMode::None`], and a
-/// job without a branch of its own reads and writes its *base branch*. So a
-/// `commit_msg` from a thread does not land on a reviewable side branch to be
-/// squashed or abandoned later — it lands on the project's default branch, with
-/// no pull request and no review surface. External state depends on this
-/// refusal, which is why it is taken up front, before the batch runs, rather
-/// than discovered after a tree has been dirtied.
-///
-/// `commit_msg` is the entire surface to close, on both commit verbs. A `write`
-/// cannot touch a tracked file without one — `change_validation` rejects a
-/// file-target change that lacks it, and `mode:"apply"` carries its own — and a
-/// `run` that dirties the tree without one is already restored to HEAD by the
-/// commit barrier. Refusing the field therefore refuses every tracked write, and
-/// leaves reads, operational commands, and scratch dirt to the machinery that
-/// already handles them.
-///
-/// A job that cannot be resolved to an issue is treated as ordinary. That is the
-/// same safe direction [`compaction_capability_for_job`] takes, for the same
-/// reason: an unresolvable job must keep the behaviour every issue has.
 pub(crate) async fn commit_refusal_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     if job_owner(db, job_id).await != JobOwner::Thread {
         return None;
@@ -562,12 +422,6 @@ mod tests {
         );
     }
 
-    /// A thread that has delegated once is still thread-owned.
-    ///
-    /// Spawning a task stamps the synthetic execution delegation books its
-    /// packets in onto the thread's OWN session job. Reading that as issue
-    /// ownership silently took the thread's rolling compaction and its
-    /// commit-to-base refusal away at the moment it first delegated.
     #[tokio::test]
     async fn a_thread_that_has_delegated_is_still_thread_owned() {
         let db = seed("thread-owner-after-delegation.db").await;
@@ -589,13 +443,6 @@ mod tests {
         );
     }
 
-    /// A thread's session is its own job, never a task it spawned.
-    ///
-    /// Migration 0157 re-pointed the pre-cutover thread-issue's jobs at the
-    /// thread, so delegated jobs carry a thread's id too — and they are newer
-    /// than the session. Selecting the newest job by `thread_id` therefore
-    /// reported a finished sub-agent task as the thread's live session, and
-    /// would have handed a task the conversation meant for the thread.
     #[tokio::test]
     async fn a_task_carrying_the_thread_id_is_not_mistaken_for_its_session() {
         let db = seed("thread-session-identity.db").await;
@@ -623,14 +470,6 @@ mod tests {
         assert_eq!(session.as_deref(), Some("j-thread"));
     }
 
-    /// Closing withholds a NEW session; it does not revoke the one already
-    /// running.
-    ///
-    /// Closing deliberately does not cancel a turn in flight, and that turn
-    /// writes its own todos, wakes, questions, and artifacts by resolving its
-    /// session through this function. Refusing a live session would present
-    /// dormancy to the running agent as breakage — so the refusal is scoped to
-    /// establishment, which is what dormancy is actually withholding.
     #[tokio::test]
     async fn a_closed_thread_keeps_a_live_session_but_establishes_no_new_one() {
         let db = seed("thread-closed-session.db").await;
@@ -648,7 +487,6 @@ mod tests {
             "a turn already running keeps resolving its own session"
         );
 
-        // Once that session is gone, dormancy has something to withhold.
         db.execute("UPDATE jobs SET status='complete' WHERE id='j-thread'", ())
             .await
             .unwrap();
@@ -663,9 +501,6 @@ mod tests {
             "a refused establishment creates no session job"
         );
 
-        // Reopening returns the thread to the ordinary path: its old session is
-        // terminal, so a fresh one is minted exactly as it would be for any
-        // thread with none.
         db.execute("UPDATE threads SET status='active' WHERE id='t-thread'", ())
             .await
             .unwrap();
@@ -678,9 +513,6 @@ mod tests {
         );
     }
 
-    /// The dormancy gate keys on the SESSION job's shape, not on `thread_id`.
-    /// A thread's sub-agent tasks carry its id too, and closing the thread is not
-    /// a reason to stop delivering to work that is still running under it.
     #[tokio::test]
     async fn only_a_closed_threads_session_job_is_dormant() {
         let db = seed("thread-recipient-eligibility.db").await;

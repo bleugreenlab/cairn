@@ -89,8 +89,6 @@ impl Resolver<'_> {
     fn with(&self, with: &mut Option<With>, enclosing: &Scope) -> DbResult<Scope> {
         let mut scope = enclosing.clone();
         if let Some(with) = with {
-            // SQLite resolves forward as well as recursive WITH references.
-            // A schema-qualified reference is still a real relation.
             scope
                 .ctes
                 .extend(with.ctes.iter().map(|cte| cte.tbl_name.as_str().to_owned()));
@@ -316,11 +314,8 @@ impl Resolver<'_> {
                             | Expr::DoublyQualified(_, _, _)
                     );
                     if !simple && (self.persistent || *expr != original) {
-                        // The engine can reformat stored definitions, even
-                        // when the resolver has not changed the expression.
                         *alias = Some(As::As(quoted(label.as_str())));
                     } else if *expr != original {
-                        // Simple references get their names from the resolved column.
                         *alias = Some(As::ImplicitColumnName(Name::exact(expr.to_string())));
                     }
                 } else {
@@ -557,8 +552,6 @@ impl Resolver<'_> {
 }
 
 impl Resolver<'_> {
-    /// Returns true for a starter INSERT, whose source is resolved here but
-    /// whose target and conflict action are rewritten by the insert expander.
     pub(super) fn write(&self, stmt: &mut turso_ast::Stmt) -> DbResult<bool> {
         use turso_ast::{InsertBody, Stmt};
 

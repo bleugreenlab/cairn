@@ -1,6 +1,3 @@
-//! Issue-scoped row-write grants on a thread's store.
-//! Mutators use the caller's main-database transaction; resolution lapses grants
-//! in that same database, and reopening never clears the lapse.
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 use serde::Serialize;
@@ -109,8 +106,6 @@ fn normalize_tables(tables: &[String]) -> DbResult<Vec<String>> {
     Ok(normalized)
 }
 
-/// Caller validates store table existence and ownership before entering this
-/// transaction. Project identity and issue liveness are checked again here.
 pub async fn grant(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -166,7 +161,6 @@ pub async fn grant(
         .ok_or_else(|| DbError::Internal("grant disappeared in its transaction".into()))
 }
 
-/// Removing the last table revokes the row rather than leaving an empty grant.
 pub async fn revoke(
     conn: &TrackedConnection,
     thread_id: &str,

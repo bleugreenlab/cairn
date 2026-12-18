@@ -59,8 +59,6 @@ fn assert_round_trips<'a>(examples: impl IntoIterator<Item = (&'a str, &'a str)>
 #[test]
 fn thread_db_skill_sql_round_trips() {
     let examples: Vec<SqlExample> = serde_json::from_str(include_str!("skill_sql.json")).unwrap();
-    // Both migration examples select from registrable thread tables. App-only
-    // examples do not acquire registry entries just to make the gate pass.
     let objects = ["notes", "headlines_own"].map(|name| Object {
         n: if name == "notes" { 1 } else { 2 },
         name: name.into(),
@@ -157,8 +155,6 @@ fn thread_db_unattended_sql_round_trips() {
             example.source,
             format!("anonymous unattended-source corpus {}", i + 1),
         );
-        // The census has no DDL for the historical probe, and the legacy
-        // starter has a timestamp named ts rather than created_at.
         let refusal = match i + 1 {
             48 => Some("no such table: probe943"),
             62 => Some("no such column: created_at"),
@@ -241,8 +237,6 @@ fn live_ddl_statements(ddl: &[Ddl]) -> Vec<(&Ddl, Stmt)> {
 }
 
 fn live_table_registry(statements: &[(&Ddl, Stmt)]) -> Vec<Object> {
-    // The census aggregates distinct DDL across stores. Use it to supply a
-    // synthetic registry of known custom table names, not a single live schema.
     let names: BTreeSet<_> = statements
         .iter()
         .filter_map(|(_, stmt)| match stmt {
@@ -361,9 +355,6 @@ async fn thread_db_test_sql_round_trips() {
         .collect();
     assert_eq!(commands.len(), 165);
 
-    // These fixtures use the tables defined by earlier test setup, not app
-    // relations. Include the legacy rename targets that the file-store tests
-    // acquire during migration.
     let objects: Vec<_> = commands
         .iter()
         .filter_map(|(_, _, _, command)| match command {
@@ -455,9 +446,6 @@ async fn thread_db_test_sql_round_trips() {
     .unwrap();
 }
 
-// These source fixtures include app-only setup, old file-store schema, and
-// explicit refusal cases. Expect a specific admission failure, never a printer
-// or verifier failure. Within mixed examples, count each command separately.
 fn test_corpus_refusal(row: usize, offset: usize) -> Option<&'static str> {
     match (row, offset) {
         (1, 1) => Some("no such table: projects"),

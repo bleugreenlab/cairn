@@ -8,8 +8,6 @@ fn operator() -> PrincipalRef {
     }
 }
 
-/// A project with three active threads and one closed one, each with its own
-/// store under `dir`.
 async fn fixture(dir: &std::path::Path, name: &str) -> LocalDb {
     let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(format!(
@@ -31,7 +29,6 @@ async fn fixture(dir: &std::path::Path, name: &str) -> LocalDb {
     db
 }
 
-/// Insert `(ts, line, until)` rows into a thread's store, in order.
 async fn lines(thread_id: &str, rows: &[(&str, &str, &str)]) {
     let store = cairn_core_base::threads::store::open(thread_id)
         .await
@@ -72,7 +69,6 @@ async fn new_lines_lead_newest_first_then_seen_ones_and_expired_lines_are_gone()
         "hl-merge-b",
         &[
             ("2026-11-10T02:00:00Z", "Decided B1.", FAR),
-            // Expired: never shown, seen or not.
             (
                 "2020-01-01T00:00:00Z",
                 "Expired B2.",
@@ -87,10 +83,8 @@ async fn new_lines_lead_newest_first_then_seen_ones_and_expired_lines_are_gone()
         &[("2026-11-10T03:00:00Z", "Decided C1.", FAR)],
     )
     .await;
-    // A closed thread's lines are not in the merged view.
     lines("hl-merge-z", &[("2026-11-10T09:00:00Z", "Closed Z1.", FAR)]).await;
 
-    // The operator has read alpha through #2 and bravo through #1; never charlie.
     mark_seen(
         &db,
         &operator(),
@@ -179,7 +173,6 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
     let thread = "hl-cursor-a";
     assert_eq!(cursor(&db, thread).await.unwrap(), None);
 
-    // No store yet: nothing to have read, so nothing moves.
     let empty = mark_seen(&db, &operator(), thread, 4, None, 10)
         .await
         .unwrap();
@@ -213,7 +206,6 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
         })
     );
 
-    // Behind or at the cursor: unchanged, and its time and screen stand.
     for through in [1, 2] {
         let stale = mark_seen(&db, &operator(), thread, through, Some(SeenOn::Ios), 200)
             .await
@@ -222,7 +214,6 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
         assert_eq!(stale.cursor, moved.cursor);
     }
 
-    // Past the newest line: clamped to it, so line #4 is new when it lands.
     let ahead = mark_seen(&db, &operator(), thread, 99, Some(SeenOn::Ios), 300)
         .await
         .unwrap();

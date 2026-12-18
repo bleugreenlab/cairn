@@ -1,5 +1,3 @@
-//! Canonical fixture for a thread with a session, task, and child issue.
-
 use cairn_core_base::storage::LocalDb;
 
 pub struct ThreadFixture {
@@ -10,11 +8,6 @@ pub struct ThreadFixture {
     pub child_issue_job_id: &'static str,
 }
 
-/// The production shape of a thread that has actually run: session job with a
-/// synthetic host execution (seq NULL, issue_id NULL), children by
-/// `issues.parent_thread_id`, spawned tasks carrying the inherited thread_id.
-/// Mirrors thread session creation and host snapshot insertion; do not invent
-/// ownership columns in individual tests.
 pub async fn seed_thread_session(db: &LocalDb) -> ThreadFixture {
     let fixture = ThreadFixture {
         project_id: "thread-project",

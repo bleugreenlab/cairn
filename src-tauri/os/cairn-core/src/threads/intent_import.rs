@@ -1,18 +1,3 @@
-//! The boot-time move of every thread's retired arc into its starter record.
-//!
-//! Before thread migration 0005 a thread authored its intent into the `arc`
-//! artifact (`current_intent` and `working`), and some arcs still embed the
-//! `open_questions` the old lazy import never copied. This pass reads the
-//! newest arc version across a thread's jobs and fills the thread's `intent`
-//! row from it, but only while that row has never been written: the row's
-//! trigger stamps `updated_at` on every write, so a thread that has patched its
-//! intent is never overwritten. In the same transaction it copies an unmarked
-//! arc's open questions in as `question` rows and writes the `_cairn_arc_imports`
-//! marker, so the import is idempotent on both halves.
-//!
-//! Arc versions stay in the main database as history; nothing here deletes
-//! them, and the ruling import still reads them.
-
 use std::collections::HashMap;
 
 use cairn_db::turso::params;
@@ -21,22 +6,15 @@ use serde_json::Value;
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The output name the retired arc artifact was stored under.
 pub(crate) const RETIRED_ARC_NAME: &str = "arc";
 
-/// What one boot's import did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntentImportReport {
-    /// Intent rows filled from an arc.
     pub intents: usize,
-    /// Open questions copied in as journal rows.
     pub questions: usize,
-    /// Threads that could not be imported this boot; the next boot retries.
     pub errors: Vec<String>,
 }
 
-/// Import every thread's arc, in the private database and every open team
-/// replica.
 pub async fn import_arc_intents(db: &DbState) -> IntentImportReport {
     let mut report = IntentImportReport::default();
     for store in db.all_dbs().await {
@@ -45,18 +23,12 @@ pub async fn import_arc_intents(db: &DbState) -> IntentImportReport {
     report
 }
 
-/// One thread's arc, as the import reads it.
 #[derive(Debug, Clone, Default)]
 struct ThreadArc {
-    /// The newest version's prose and when it was written.
     newest: Option<(Value, i64)>,
-    /// The newest version still embedding `open_questions`. Every arc write
-    /// since the collections left the artifact stripped the key, so a later
-    /// prose version does not hide questions an import never copied.
     questions: Option<(Vec<Value>, i64)>,
 }
 
-/// Import the arcs of every thread in one database.
 pub async fn import_database(db: &LocalDb, report: &mut IntentImportReport) {
     let rows = match db
         .query_all(
@@ -122,8 +94,6 @@ pub async fn import_database(db: &LocalDb, report: &mut IntentImportReport) {
     }
 }
 
-/// Fill one thread's record from its arc in one transaction: whether the
-/// intent row was written, and how many questions were copied.
 async fn import_thread(thread_id: &str, arc: ThreadArc) -> Result<(bool, usize), String> {
     let intent = arc
         .newest
@@ -182,9 +152,6 @@ async fn import_thread(thread_id: &str, arc: ThreadArc) -> Result<(bool, usize),
                             .await?;
                             copied += 1;
                         }
-                        // `rulings_copied = 0`: this import never copies
-                        // rulings, so the ruling import still reads them from
-                        // the arc.
                         conn.execute(
                             "INSERT INTO _cairn_arc_imports(id, rulings_copied) VALUES (1, 0)",
                             (),
@@ -199,10 +166,6 @@ async fn import_thread(thread_id: &str, arc: ThreadArc) -> Result<(bool, usize),
         .map_err(cairn_core_base::threads::store::sanitize_error)
 }
 
-/// The intent an arc carried: its `current_intent` and `working`, or, for an
-/// arc in another shape, its `content` or `body` (or the rest of it as JSON)
-/// as the intent, the way the seed passed such an arc through. `None` when the
-/// arc authored nothing.
 fn arc_intent(data: &Value) -> Option<(String, String)> {
     let text = |key: &str| {
         data.get(key)
@@ -365,8 +328,6 @@ mod tests {
             )
         );
 
-        // A second boot changes nothing, and a row the thread wrote since is
-        // never overwritten.
         store
             .execute("UPDATE intent SET working = 'Mine now' WHERE id = 1", ())
             .await
