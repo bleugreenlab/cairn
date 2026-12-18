@@ -1,38 +1,5 @@
-//! The Turso migration lineage, `TURSO_MIGRATIONS`, and everything derived
-//! from it.
-//!
-//! A migration's identity is written exactly once, as the name of its SQL file.
-//! `migration!` below turns that one filename stem into the registered version,
-//! the registered name, and the `include_str!` path, so the three can never
-//! disagree.
-//!
-//! Everything composed in this file is frozen history, up to and including
-//! migration [`CUTOVER`](super::migration_files::CUTOVER). Every later migration
-//! is a file in `turso_migrations/` and nothing else: `build.rs` derives the tail
-//! from the directory and each file's `-- lineage:` header (see
-//! `storage/migration_files.rs`). Nobody edits the composer, the per-migration
-//! macros, or the lineage pin below again; a new migration is authored as
-//! `NEXT_name.sql` and numbered by the landing.
-//!
-//! The per-migration macros carry a `shared_tail_` or `private_` prefix, and many
-//! carry a note on why. Both record which database the migration was written
-//! for when it was composed, not a distinction this build still draws: the one
-//! lineage applies every one of them, in the order `private_lineage!` lists.
-
-// The derived tail: `with_private_tail!`, which closes the lineage's array, and
-// the stems it appends (`DERIVED_PRIVATE_TAIL`).
 include!(concat!(env!("OUT_DIR"), "/migration_tail.rs"));
 
-/// Registers a private-lineage migration (`turso_migrations/`) from its SQL
-/// filename stem.
-///
-/// The stem — `0205_wake_schedules` — is the whole identity: the version, the
-/// name recorded in `cairn_schema_migrations`, and the embedded SQL all come
-/// from it. A stem that is not `NNNN_name`, or that names no file, fails the
-/// build rather than registering a migration nobody wrote.
-///
-/// The `rebuild_fk_off:` form registers a table-rebuilding migration and states
-/// what the rebuild must preserve; see `Migration::rebuild_fk_off`.
 macro_rules! migration {
     ($stem:literal) => {
         Migration::new(
@@ -51,99 +18,66 @@ macro_rules! migration {
     };
 }
 
-/// cairn/4898: empties the duration and contention windows learned before the
-/// recorder stopped counting failed and empty-selection runs. Both tables are
-/// machine-local learning, so this is private like they are.
 macro_rules! private_purge_poisoned_duration_profiles {
     () => {
         migration!("0242_purge_poisoned_duration_profiles")
     };
 }
 
-/// cairn/5066: how each recent completion of a command ended, per machine, so
-/// placement can price a machine by its own same-signature failures. Machine-
-/// local observation like the duration profiles, so private like they are.
 macro_rules! private_command_outcome_history {
     () => {
         migration!("0265_command_outcome_history")
     };
 }
 
-/// cairn/5099: the cairn-inference facet's profiles (then called recipes),
-/// deployments and pools, and
-/// the bginf link's last read (dropped since, when bginf retired). The orch's
-/// own inventory of this installation's machines, so private.
 macro_rules! private_inference_records {
     () => {
         migration!("0268_inference_records")
     };
 }
 
-/// cairn/4910: the canonical local record of ingress endpoint events, which
-/// the fact log's `ingress` rows point at; this install's mirror of the
-/// endpoints it minted; the relay skip counter. Replaces the writer-less
-/// `webhook_events`. Private: endpoints belong to this install's relay channel.
 macro_rules! private_ingress_events {
     () => {
         migration!("0270_ingress_events")
     };
 }
 
-/// cairn/5120: which subscription plan each provider account was on, and when,
-/// so effective cost can price a past month after an account is removed.
-/// Private like the credential history it complements.
 macro_rules! private_subscription_periods {
     () => {
         migration!("0273_subscription_periods")
     };
 }
 
-/// Machines that could not prepare a project's cells because a setup command
-/// was not found there. Describes this installation's own fleet only.
 macro_rules! private_executor_preparation_refusals {
     () => {
         migration!("0246_executor_preparation_refusals")
     };
 }
 
-/// cairn/4817: the provider sign-in lifecycle journal. Private like the
-/// authorization journal it sits beside: an install's credential history is
-/// its own.
 macro_rules! private_account_credential_events {
     () => {
         migration!("0249_account_credential_events")
     };
 }
 
-/// cairn/4978: a thread compaction trigger for a session whose first launch
-/// never confirmed. Rebuilds the private-only `thread_compactions` table.
 macro_rules! private_thread_compaction_unconfirmed_start_trigger {
     () => {
         migration!("0251_thread_compaction_unconfirmed_start_trigger")
     };
 }
 
-/// cairn/4975: the measured size of each project's shared ref store and the
-/// operator's per-store prune choice. A ref store is a file on this machine, so
-/// both are private.
 macro_rules! private_ref_store_maintenance {
     () => {
         migration!("0253_ref_store_maintenance")
     };
 }
 
-/// cairn/5194: the runner's own lifecycle facts (runtime stalls, executor
-/// generations attaching and detaching, link resets, listener restages) as
-/// rows. Facts about this runner process and this machine's links, so private.
 macro_rules! private_runner_events {
     () => {
         migration!("0274_runner_events")
     };
 }
 
-/// cairn/5085: the shape of each store's Git object database beside its refs,
-/// and the `compact` rows of its geometric compaction. Rebuilds the
-/// private-only `ref_store_samples` to widen its `kind` CHECK.
 macro_rules! private_object_store_maintenance {
     () => {
         migration!(
@@ -153,328 +87,222 @@ macro_rules! private_object_store_maintenance {
     };
 }
 
-/// Immutable ordinary-session launch inputs waiting in runner-local admission.
 macro_rules! private_prepared_ordinary_launches {
     () => {
         migration!("0241_prepared_ordinary_launches")
     };
 }
 
-/// cairn/5205: whether a prepared ordinary launch serves an operator or
-/// background work, the fact its admission priority is derived from.
 macro_rules! private_prepared_ordinary_launch_origin {
     () => {
         migration!("0278_prepared_ordinary_launch_origin")
     };
 }
 
-/// cairn/5286: rebuilds the execution-queue journal so its decline-reason CHECK
-/// admits `build_volume_absent`. Private for the same reason as the table.
 macro_rules! private_execution_queue_build_volume_absent {
     () => {
         migration!("0280_execution_queue_build_volume_absent")
     };
 }
 
-/// cairn/4482: purpose items granted to a machine and not yet confirmed dead,
-/// so a runner restart cannot forget work a remote machine is still running.
-/// Describes this installation's own fleet only.
 macro_rules! private_purpose_debts {
     () => {
         migration!("0282_purpose_debts")
     };
 }
 
-/// cairn/5379: the embedding model is a setting, so the space stored vectors
-/// share is recorded (`embedding_state`), and session positions move to a
-/// private table keyed by it. Private like every embedding store.
 macro_rules! private_embedding_space {
     () => {
         migration!("0285_embedding_space")
     };
 }
 
-/// cairn/5416: an out-of-memory kill of a profiled command records the
-/// victim's resident size as a demand floor on that machine context. Private
-/// with the rest of `command_resource_profiles`.
 macro_rules! private_command_resource_memory_kills {
     () => {
         migration!("0287_command_resource_memory_kills")
     };
 }
 
-/// Runner-local recovery journal for the exact remote authority generation held
-/// by a team ordinary process and any terminal action still owed to Postgres.
 macro_rules! private_team_ordinary_admission_authority {
     () => {
         migration!("0240_team_ordinary_admission_authority")
     };
 }
 
-/// Pinning is optional decoration for runner-local channel state cards. Its
-/// attempt and error state must not share the card delivery retry budget.
 macro_rules! private_state_card_pin_attempts {
     () => {
         migration!("0231_state_card_pin_attempts")
     };
 }
 
-/// Recovery floors for contended counters are runner-local jj state. A store
-/// path names this installation's store, so these rows never enter team sync.
 macro_rules! private_contended_identifier_obligations {
     () => {
         migration!("0228_contended_identifier_obligations")
     };
 }
 
-/// CAIRN-4665: canonical execution lineage. `executions.lifecycle` /
-/// `fence_generation`, `runs.execution_fence_generation`, and the
-/// `execution_supersessions` audit all describe project-scoped executions that
-/// a team owns, so this reaches BOTH lineages.
 macro_rules! shared_tail_execution_canonical_lineage {
     () => {
         migration!("0230_execution_canonical_lineage")
     };
 }
 
-/// CAIRN-4767: a monotonic generation for an issue's resolution, so a resolved
-/// attention notice is keyed to the resolution rather than to a whole-second
-/// clock. `issues` is shared project state carried by both lineages, so the
-/// column is written once and composed into both.
 macro_rules! shared_tail_issue_resolution_generation {
     () => {
         migration!("0232_issue_resolution_generation")
     };
 }
 
-/// A condition evaluation records whether it routed or blocked, so a condition
-/// that routes nowhere leaves an honest row instead of nothing.
-/// `condition_evaluations` is project-scoped shared state carried by both
-/// lineages, so the column is written once and composed into both.
 macro_rules! shared_tail_condition_evaluation_outcome {
     () => {
         migration!("0239_condition_evaluation_outcome")
     };
 }
 
-/// cairn/4977: a terminal settled because its process was proven gone records
-/// why, since its exit code cannot. `job_terminals` is carried by both lineages,
-/// so the column is written once and composed into both.
 macro_rules! shared_tail_terminal_exit_reason {
     () => {
         migration!("0252_terminal_exit_reason")
     };
 }
 
-// Holds describe unfinished project work, not a runner-local timer.
 macro_rules! shared_tail_provider_limit_holds {
     () => {
         migration!("0255_provider_limit_holds")
     };
 }
 
-/// cairn/4959: `runs.account_id` records the account a run launched on, and a
-/// hold may withhold automatic resume or wait on another account's reset. Both
-/// tables are shared project state, so the columns reach both lineages.
 macro_rules! shared_tail_provider_limit_failover {
     () => {
         migration!("0260_provider_limit_failover")
     };
 }
 
-/// cairn/4936: an answered permission whose job could not be continued records
-/// why on the request row, so the refusal is visible where the answer is.
-/// `permission_requests` is project-scoped shared state carried by both
-/// lineages, so the column is written once and composed into both.
 macro_rules! shared_tail_permission_resume_error {
     () => {
         migration!("0250_permission_resume_error")
     };
 }
 
-/// cairn/4735: `after:` gates on an execution. `execution_gates` describes
-/// ProjectScoped executions and must be readable wherever they live, and the
-/// two release columns land on `executions` itself, so the whole change is
-/// shared and composes into both lineages.
 macro_rules! shared_tail_execution_after_gates {
     () => {
         migration!("0256_execution_after_gates")
     };
 }
 
-/// cairn/4735: retire `depends_on` into `after:` gates. Each dependency edge on
-/// an issue with an execution becomes a satisfied gate on its newest execution;
-/// the rest are dropped with the table. `issue_dependencies` exists in both
-/// lineages, so the conversion and the drop are shared.
 macro_rules! shared_tail_retire_issue_dependencies {
     () => {
         migration!("0257_retire_issue_dependencies")
     };
 }
 
-/// cairn/5175: relabel check observations that took the recording
-/// coordinator's platform instead of the claiming machine's, and keep an audit
-/// row per correction. Observations are shared project state, so both lineages
-/// carry the correction and its record.
 macro_rules! shared_tail_check_observation_platform_relabels {
     () => {
         migration!("0272_check_observation_platform_relabels")
     };
 }
 
-/// Publication history follows its action run in either database lineage.
 macro_rules! shared_tail_pr_publish_attempts {
     () => {
         migration!("0266_pr_publish_attempts")
     };
 }
 
-/// cairn/5119: the base-advance sibling lookup seeks its jobs and its open-PR
-/// probe instead of scanning, on both tables either lineage carries.
 macro_rules! shared_tail_sibling_job_lookup_indexes {
     () => {
         migration!("0267_index_sibling_job_lookup")
     };
 }
 
-/// cairn/5126: the artifact version each job was launched with, so a later
-/// revision reaches the job as a diff. A consumer job lives wherever its
-/// execution does, so the record is carried by both lineages.
 macro_rules! shared_tail_job_artifact_inputs {
     () => {
         migration!("0275_job_artifact_inputs")
     };
 }
 
-/// cairn/5141: the fast tier's deferred per-test outcome, added beside the
-/// CHECK-constrained `check_test_results` rather than by rebuilding it, plus the
-/// observation's tier and deferred tally. Additive on tables both lineages carry.
 macro_rules! shared_tail_check_deferred_tests {
     () => {
         migration!("0276_check_deferred_tests")
     };
 }
 
-/// cairn/5206: the gate census seeks an execution's gates and its supersession
-/// record by execution id instead of scanning, on tables both lineages carry.
 macro_rules! shared_tail_execution_gates_execution_index {
     () => {
         migration!("0277_index_execution_gates_execution")
     };
 }
 
-/// cairn/5304: drop the `check_test_outcomes` view, which Turso could answer
-/// only by materializing every test row; readers filter the union per arm.
 macro_rules! shared_tail_drop_check_test_outcomes_view {
     () => {
         migration!("0279_drop_check_test_outcomes_view")
     };
 }
 
-/// cairn/5337: the operator's durable on/off choice for a job's native provider
-/// goal. `jobs` is carried by both lineages, so the column is written once and
-/// composed into both.
 macro_rules! shared_tail_job_goal_intent {
     () => {
         migration!("0281_job_goal_intent")
     };
 }
 
-/// cairn/5224, cairn/5236: the compile fact, one row per attempt to compile a
-/// tree. Beside the check results it is read from, so in both lineages.
 macro_rules! shared_tail_compile_facts {
     () => {
         migration!("0283_compile_facts")
     };
 }
 
-/// cairn/5282: a review wave's plan kept on its attempt row, so a node whose
-/// branch has retired still answers `/checks` from the head its lanes were
-/// recorded for. `turn_end_check_attempts` is carried by both lineages.
 macro_rules! shared_tail_turn_end_check_attempt_plan {
     () => {
         migration!("0284_turn_end_check_attempt_plan")
     };
 }
 
-/// cairn/5433: a tenet's reasoning lives in `rationale`, beside the
-/// one-sentence statement the operator answers. `tenets` is carried by both
-/// lineages.
 macro_rules! shared_tail_tenet_rationale {
     () => {
         migration!("0286_tenet_rationale")
     };
 }
 
-/// cairn/5396: per-run minutes with model output, the measure behind
-/// analytics' agent time. Maintained by a trigger on `events`, which both
-/// lineages carry.
 macro_rules! shared_tail_run_activity_minutes {
     () => {
         migration!("0288_run_activity_minutes")
     };
 }
 
-/// cairn/4987: the base and incoming side a conflict session's committed
-/// resolution was resolved against, and the tip and destination of an
-/// outstanding take-committed-tip request. `jj_reconcile_items` is carried by
-/// both lineages, so the columns are written once and composed into both.
 macro_rules! shared_tail_reconcile_resolution_basis {
     () => {
         migration!("0258_reconcile_resolution_basis")
     };
 }
 
-/// cairn/4986: routed batch deltas that reached this machine's project store
-/// but not their branch, held for republication at the next commit barrier.
-/// Private: each row names store paths on this machine.
 macro_rules! private_held_publications {
     () => {
         migration!("0259_held_publications")
     };
 }
 
-/// cairn/5028: tenets, the human checkpoint for threads, plus the per-project
-/// numbering counter and operator-only release policy columns on `projects`.
-/// Tenets are ProjectScoped and `projects` is shared, so the whole change lands
-/// in both lineages.
 macro_rules! shared_tail_tenets {
     () => {
         migration!("0261_tenets")
     };
 }
 
-/// cairn/5030: the per-thread ledger of the boot-time import that turned each
-/// thread's rulings into migrated tenets. It shares a database with `tenets`
-/// so a thread's ledger row commits atomically with the tenets it describes,
-/// which puts it in both lineages.
 macro_rules! shared_tail_tenet_ruling_imports {
     () => {
         migration!("0262_tenet_ruling_imports")
     };
 }
 
-/// cairn/5032: tenet evidence. Concluded work (an issue resolution, a thread
-/// era) becomes an evaluation event, and the judged verdicts become evidence
-/// rows on the tenets they bear on. Evidence references `tenets`, so both
-/// tables are ProjectScoped and land in both lineages.
 macro_rules! shared_tail_tenet_evidence {
     () => {
         migration!("0263_tenet_evidence")
     };
 }
 
-/// cairn/5064: tenet evidence is judged through `decide`, and each evidence
-/// row records how its probability was measured. It alters a ProjectScoped
-/// table, so it lands in both lineages.
 macro_rules! shared_tail_tenet_evidence_measured_by {
     () => {
         migration!("0264_tenet_evidence_measured_by")
     };
 }
 
-/// cairn/5113: a tenet is a yes/no statement. The verdict CHECK changes, so
-/// `tenets` is rebuilt; `tenet_evidence` references it, hence foreign keys off.
 macro_rules! shared_tail_tenet_statements {
     () => {
         migration!(
@@ -487,86 +315,60 @@ macro_rules! shared_tail_tenet_statements {
     };
 }
 
-/// How each execution bound to a machine. Runner-transient state keyed by a
-/// runner incarnation, like the workflow journal, so it never syncs to a team
-/// replica.
 macro_rules! private_execution_queue {
     () => {
         migration!("0235_execution_queue")
     };
 }
 
-/// CAIRN-4829: the account a response was served on, journaled with it.
-/// `response_invocations` is private, so this is too.
 macro_rules! private_response_invocation_account {
     () => {
         migration!("0236_response_invocation_account")
     };
 }
 
-/// Rebuilds the execution-queue journal so its decline-reason CHECK admits
-/// `project_provisioning`. Private for the same reason as the table.
 macro_rules! private_execution_queue_project_provisioning {
     () => {
         migration!("0237_execution_queue_project_provisioning")
     };
 }
 
-/// Rebuilds `channel_outbound` so its kind CHECK admits agent-authored
-/// `message` rows, and grants the agent-text binding class to existing Discord
-/// structural bindings. Both tables are runner-local channel state.
 macro_rules! private_channel_agent_messages {
     () => {
         migration!("0238_channel_agent_messages")
     };
 }
 
-/// CAIRN-4885: the durable fact log, the runner's route-dispatch queue and the
-/// index behind `cairn://p/{project}/events`. Private like `route_firings`,
-/// which it extends with the `fact_log_id` join column. Team replication of
-/// the log is a deliberate follow-on.
 macro_rules! private_fact_log {
     () => {
         migration!("0243_fact_log")
     };
 }
 
-/// The route Playground samples the fact log now, so the private
-/// `route_fact_samples` table 0169 created is dropped.
 macro_rules! private_drop_route_fact_samples {
     () => {
         migration!("0244_drop_route_fact_samples")
     };
 }
 
-/// CAIRN-4911: stamp each provider attempt on the runner-local outbound queue,
-/// so channel status can tell a current failure from one already sent past.
 macro_rules! private_channel_outbound_last_attempt {
     () => {
         migration!("0245_channel_outbound_last_attempt")
     };
 }
 
-/// CAIRN-4912: pending and delivered coalesced thread wakes, one per
-/// (thread job, source) settle window. Private like the fact log it batches.
 macro_rules! private_fact_log_wakes {
     () => {
         migration!("0247_fact_log_wakes")
     };
 }
 
-/// cairn/4913: a Posts watch becomes the `{fact: post_created}` fact clause.
-/// `wake_subscriptions` is shared schema, so both lineages rewrite their rows;
-/// it is an in-place UPDATE, never a rebuild, because the team replica's sync
-/// triggers ride on that table.
 macro_rules! shared_tail_post_feed_watch_as_fact_clause {
     () => {
         migration!("0248_post_feed_watch_as_fact_clause")
     };
 }
 
-/// cairn/4955: a question an operator Compact withdrew carries when and why.
-/// `prompts` is shared schema, so both lineages gain the columns additively.
 macro_rules! shared_tail_prompt_withdrawal {
     () => {
         migration!("0254_prompt_withdrawal")
@@ -585,56 +387,36 @@ macro_rules! shared_tail_human_base_merge_policy {
     };
 }
 
-/// CAIRN-4526: numbered branch entities are shared project state, composed with
-/// their owning threads and backing jobs.
 macro_rules! shared_tail_thread_branches {
     () => {
         migration!("0221_thread_branches")
     };
 }
 
-/// CAIRN-4647: durable composer attachments, the one record table images and
-/// files share. Project-scoped shared state for the same reason `image_refs` is
-/// -- a teammate opening a synced issue must resolve the same addresses -- so it
-/// reaches both lineages.
 macro_rules! shared_tail_attachments {
     () => {
         migration!("0227_attachments")
     };
 }
 
-/// CAIRN-4710: a monotonic per-write revision on `event_vibes`, because a vibe
-/// upsert replaces a color in place and so moves neither `COUNT(*)` nor
-/// second-resolution `MAX(created_at)`. Both lineages carry `event_vibes` and
-/// the derived `session_skyline_cache` whose watermark column this renames, so
-/// the change is shared.
 macro_rules! shared_tail_event_vibe_revision {
     () => {
         migration!("0229_event_vibe_revision")
     };
 }
 
-/// Supersession bookkeeping for an executor credential is runner-local, like
-/// the `executor_enrollments` rows it extends: an enrollment binds one machine
-/// to this installation and never enters team sync.
 macro_rules! private_executor_enrollment_supersession {
     () => {
         migration!("0234_executor_enrollment_supersession")
     };
 }
 
-/// Per-call ownership for write replay completion is runner-local, like the
-/// replay ledger it extends.
 macro_rules! private_write_replay_ownership {
     () => {
         migration!("0222_write_replay_ownership")
     };
 }
 
-/// `jobs` loses the fresh-session flag in place via ALTER TABLE DROP COLUMN, so
-/// every row is carried and the sync triggers stay intact. Shared because the
-/// column exists in both lineages: the private head added it at 0059 and the team
-/// head carries it in its 0001 snapshot of `jobs`.
 macro_rules! shared_tail_retire_needs_fresh_session {
     () => {
         migration!(
@@ -644,9 +426,6 @@ macro_rules! shared_tail_retire_needs_fresh_session {
     };
 }
 
-/// CAIRN-4613: closes the predecessors rotation left reading `open`. Shared
-/// because `sessions` is a shared table, so the stale rows exist in both
-/// lineages.
 macro_rules! shared_tail_close_replaced_sessions {
     () => {
         migration!("0224_close_replaced_sessions")
@@ -659,7 +438,6 @@ macro_rules! private_thread_automations {
     };
 }
 
-/// Durable evidence that an app mention reached the relay but named no local project.
 macro_rules! private_repair_codex_watchdog_lifecycle_kind {
     () => {
         migration!("0215_repair_codex_watchdog_lifecycle_kind")
@@ -672,7 +450,6 @@ macro_rules! private_github_relay_unmapped_mentions {
     };
 }
 
-/// Edge-triggered SQL predicates owned by a durable local thread home.
 macro_rules! private_wake_conditions {
     () => {
         migration!("0214_wake_conditions")
@@ -685,16 +462,12 @@ macro_rules! private_channel_state_card {
     };
 }
 
-/// CAIRN-4477: retry state for the runner-local outbound channel queue.
 macro_rules! private_channel_outbound_retry {
     () => {
         migration!("0211_channel_outbound_retry")
     };
 }
 
-/// CAIRN-4398: serve the per-job newest-check-result projection from one
-/// check-partitioned recency index. `check_result_cache` is shared project state,
-/// so both database lineages compose this migration.
 macro_rules! shared_tail_check_result_cache_job_check_recency_index {
     () => {
         migration!("0209_check_result_cache_job_check_recency_index")
@@ -707,47 +480,36 @@ macro_rules! private_codex_watchdog_ledger {
     };
 }
 
-/// Reconstructable launch payloads for ephemeral calls waiting in local runtime admission.
 macro_rules! private_prepared_runtime_calls {
     () => {
         migration!("0204_prepared_runtime_calls")
     };
 }
 
-/// Anchored recurrence rules owned by a durable local thread home.
 macro_rules! private_wake_schedules {
     () => {
         migration!("0205_wake_schedules")
     };
 }
 
-/// Persisted era summaries for thread seed composition (CAIRN-4302).
 macro_rules! private_thread_eras {
     () => {
         migration!("0207_thread_eras")
     };
 }
 
-/// CAIRN-4364: parks a channel domain action whose refusal only an operator can
-/// lift, so the cadence sweep stops retrying an answer that cannot change.
 macro_rules! private_channel_ask_action_park {
     () => {
         migration!("0208_channel_ask_action_park")
     };
 }
 
-/// CAIRN-4225: the per-base-commit code map (source inventory + import graph)
-/// the workspace map surface reads. Private only -- it is derived wholly from a
-/// commit every replica already has, so replicating the projection would buy
-/// nothing and cost a payload per merge.
 macro_rules! private_codemap_cache {
     () => {
         migration!("0202_codemap_cache")
     };
 }
 
-/// Runner-local admission requests and fairness cursor. A private runner is the
-/// only authority for these rows; team admission is coordinated by Postgres.
 macro_rules! private_runtime_admission {
     () => {
         migration!("0203_runtime_admission")
@@ -760,17 +522,12 @@ macro_rules! shared_tail_liveness_join_indexes {
     };
 }
 
-/// CAIRN-4182: `attention_pushes` gains a retired state, so a push whose
-/// referent resolved stops being re-resolved forever. The table is
-/// ProjectScoped, so the change is written once and composed into both lineages.
 macro_rules! shared_tail_attention_push_retirement {
     () => {
         migration!("0196_attention_push_retirement")
     };
 }
 
-/// CAIRN-4182: the one-time retirement backfill's keyset cursor. Runner-transient
-/// per-install progress, like `analytics_rollup_backfill_state`.
 macro_rules! private_attention_push_retirement_backfill {
     () => {
         migration!("0197_attention_push_retirement_backfill")
@@ -807,20 +564,12 @@ macro_rules! private_canonicalize_channel_permission_answers {
     };
 }
 
-/// CAIRN-3759: `projects` gains `next_thread_number`, the durable allocator for
-/// server-assigned thread addresses, mirroring `next_issue_number`. `projects`
-/// is carried by both lineages, so the change is written once and composed into
-/// both.
 macro_rules! shared_tail_project_thread_number {
     () => {
         migration!("0199_project_thread_number")
     };
 }
 
-/// CAIRN-4226: the per-job file-touch stream a live workspace map renders.
-/// ProjectScoped like `file_changes` and `tool_invocations` beside it — which
-/// files a project's agents touched is collaboration data, not one install's
-/// telemetry — so the change is written once and composed into both lineages.
 macro_rules! shared_tail_job_file_activity {
     () => {
         migration!("0201_job_file_activity")
@@ -833,16 +582,12 @@ macro_rules! shared_tail_job_presence {
     };
 }
 
-/// Partial index for the sidebar thread unread scan (CAIRN-4331).
 macro_rules! shared_tail_thread_unread_scan_index {
     () => {
         migration!("0206_index_thread_unread_scan")
     };
 }
 
-/// CAIRN-4195: the local operator's per-thread transcript read cursor. Private
-/// only — a read position is one person's on one install, and replicating it
-/// would let a teammate's reading clear this operator's unread badge.
 macro_rules! private_thread_read_positions {
     () => {
         migration!("0200_thread_read_positions")
@@ -951,22 +696,14 @@ macro_rules! private_lowercase_project_routes {
     };
 }
 
-/// CAIRN-3897: make the two logical families sharing check_result_cache explicit.
 macro_rules! shared_tail_check_result_cache_row_family {
     () => {
         migration!("0171_check_result_cache_row_family")
     };
 }
 
-/// The first migration `private_lineage!` appends after the head (0001..0083).
-///
-/// Each frozen migration after the head is its own single-expression macro
-/// because a `macro_rules!` invocation in array-element position must expand to
-/// exactly one expression, not a multi-item list.
 macro_rules! shared_tail {
     () => {
-        // CAIRN-2188: `execution_history.pack_hash` points at the
-        // per-execution range pack in the content store.
         migration!("0084_archival_pack_hash")
     };
 }
@@ -983,27 +720,18 @@ macro_rules! private_route_fact_samples {
     };
 }
 
-/// CAIRN-3810: recency ordering for the semantic lane's turn sweep. `turns` is
-/// shared project state, so the index is composed once into both lineages.
 macro_rules! shared_tail_turns_created_at_index {
     () => {
         migration!("0163_turns_created_at_index")
     };
 }
 
-/// Private-only: an authority grant is this operator's decision about this
-/// install and must never replicate to a teammate's machine. See the SQL
-/// file's header for why that is an authorization property, not a storage one.
 macro_rules! private_authority_grants {
     () => {
         migration!("0166_authority_grants")
     };
 }
 
-/// CAIRN-3828: disclosure incidents, their affected-record inventory, and the
-/// quarantine that withholds an affected record from serving. Private-only: the
-/// inventory maps exactly which records carry a credential, and syncing that map
-/// would send a disclosure hint further than the disclosure.
 macro_rules! private_authority_attribution {
     () => {
         migration!("0183_authority_attribution")
@@ -1016,16 +744,12 @@ macro_rules! private_disclosure_remediation {
     };
 }
 
-/// CAIRN-3861: thread ownership was never stamped on a delegated child, so a
-/// task a thread spawned could not be listed or opened from the thread pane.
-/// Carries the inheritance job creation now performs back over existing rows.
 macro_rules! shared_tail_inherit_thread_id_for_child_jobs {
     () => {
         migration!("0167_inherit_thread_id_for_child_jobs")
     };
 }
 
-/// CAIRN-3888: durable current arm attempt for turn-end check settlement.
 macro_rules! shared_tail_turn_end_check_attempts {
     () => {
         migration!("0168_turn_end_check_attempts")
@@ -1050,8 +774,6 @@ macro_rules! shared_tail_threads_entity {
     };
 }
 
-/// CAIRN-3823: one unit for `check_result_cache.ran_at`. The observation
-/// projection writes milliseconds; the pre-observation writer wrote seconds.
 macro_rules! shared_tail_check_result_cache_ran_at_millis {
     () => {
         migration!("0165_check_result_cache_ran_at_millis")
@@ -1120,9 +842,6 @@ macro_rules! private_channel_thread_state {
 
 macro_rules! shared_tail_virtual_reconcile_coordinates {
     () => {
-        // `jobs` loses two columns in place via ALTER TABLE DROP COLUMN;
-        // `jj_reconcile_items` is copied whole out of its `_legacy` rename. Both
-        // carry every row.
         migration!(
             "0118_virtual_reconcile_coordinates",
             rebuild_fk_off: &[
@@ -1145,15 +864,12 @@ macro_rules! shared_tail_agent_waits {
     };
 }
 
-/// Canonical pack metadata and durable references.
 macro_rules! shared_tail_pack_catalog {
     () => {
         migration!("0112_pack_catalog")
     };
 }
 
-/// Terminal rows persist the lifetime lease fence and process generation used by
-/// the executor-hosted PTY transport.
 macro_rules! shared_tail_terminal_lifetime_lease {
     () => {
         migration!("0113_bind_agent_terminals_to_lifetime_leases")
@@ -1166,145 +882,78 @@ macro_rules! shared_tail_jj_reconcile_intents {
     };
 }
 
-/// CAIRN-2270: re-grain token_rollup from the UTC-day floor to the UTC-hour floor
-/// (the `day` column becomes `bucket_start`) by dropping and recreating it. The
-/// backfill-marker reset that forces the historical fold to re-derive every run
-/// into the recreated table is the separate migration
-/// 0088_reopen_analytics_backfill, which applies after it.
 macro_rules! shared_tail_token_rollup_hourly {
     () => {
         migration!("0087_token_rollup_hourly")
     };
 }
 
-/// CAIRN-2251: sync-on-write check result cache, keyed by (project, sealed tree,
-/// check name). A project-scoped SHARED table (present in both lineages), so it is
-/// written once here and appended last in each lineage. Numbered 0089 to follow
-/// main's analytics migrations (0086-0088) after this branch rebased onto #2037.
 macro_rules! shared_tail_check_result_cache {
     () => {
         migration!("0089_check_result_cache")
     };
 }
 
-/// CAIRN-2281: re-key check_result_cache by each check's impact-scoped input hash
-/// (the content of just the files matching its globs) instead of the whole sealed
-/// tree, so a commit touching none of a check's inputs reuses its cached verdict.
-/// A project-scoped SHARED table change, so it is written once here and appended
-/// after 0089 in each lineage.
 macro_rules! shared_tail_check_result_input_hash {
     () => {
         migration!("0090_check_result_cache_input_hash")
     };
 }
 
-/// CAIRN-2348: add result timestamps to the tool-invocation rollup so duration
-/// analytics can derive tool-call wall time from assistant/tool_result event
-/// pairs. `tool_invocations` and its watermark table are project-scoped shared
-/// tables, so this schema change is appended to both lineages.
 macro_rules! shared_tail_tool_invocation_durations {
     () => {
         migration!("0092_tool_invocation_durations")
     };
 }
 
-/// CAIRN-2368: add a durable per-job listing index and cached/fresh stamp to
-/// check_result_cache. The table is project-scoped shared state, so this append-only
-/// migration lands in both lineages; the cache key remains input-hash based.
 macro_rules! shared_tail_check_result_job_id {
     () => {
         migration!("0093_check_result_cache_job_id")
     };
 }
 
-/// CAIRN-2386: relink first-class PR-node merge request rows from action-run or
-/// otherwise dangling ids back to the producing builder job, when that job is an
-/// unambiguous match for the PR source branch.
 macro_rules! shared_tail_relink_merge_request_jobs {
     () => {
         migration!("0095_relink_merge_request_jobs")
     };
 }
 
-/// CAIRN-2460: per-job child-routing mode. `jobs` is a project-scoped shared
-/// table, so this append-only ADD COLUMN lands in both lineages. The column
-/// carries the resolved `childBase` of the agent node that produced the job.
-///
-/// DORMANT as of CAIRN-2475: the childBase mechanism was deleted (ambient
-/// no-worktree coordinators route their children to the default branch
-/// naturally, so the flag was redundant). Nothing reads or writes this column
-/// anymore. It is kept in place rather than dropped because `jobs` is a synced
-/// shared table, and dropping a column from a synced replica table (the
-/// create-new/copy/drop/rename rebuild) is exactly what the sync-safety rules
-/// forbid. A nullable, unwritten column is inert at runtime, and the migration
-/// stays in the lineage so no already-applied database carries a recorded
-/// migration the composed list no longer contains.
 macro_rules! shared_tail_jobs_child_base {
     () => {
         migration!("0096_jobs_child_base")
     };
 }
 
-/// CAIRN-2476: mark a task job that owns a throwaway ephemeral worktree. `jobs`
-/// is a project-scoped shared table, so this append-only ADD COLUMN lands in both
-/// lineages. The column is set to 1 for a task delegated by an ambient
-/// (no-worktree) parent — such a task gets its own worktree off the default
-/// branch, reclaimed when the task job terminalizes — and read back by the
-/// finalize reclaim and the worktree GC backstop.
 macro_rules! shared_tail_jobs_owns_ephemeral_worktree {
     () => {
         migration!("0097_jobs_owns_ephemeral_worktree")
     };
 }
 
-/// CAIRN-2481: schema + workflow-tag carriers for the ephemeral call primitive.
-/// `jobs.output_contract` gives node-less runs (ephemeral calls and, going
-/// forward, child tasks) a per-run output schema the artifact-write handler can
-/// resolve without a recipe node; `runs.label`/`runs.phase` are durable workflow
-/// tags. Both `jobs` and `runs` are project-scoped SHARED tables, so this change
-/// is written once here and appended after 0097 in each lineage.
 macro_rules! shared_tail_call_output_contract {
     () => {
         migration!("0098_call_output_contract_and_run_tags")
     };
 }
 
-/// CAIRN-2499: durable phase/log progress timeline for a workflow node, the
-/// reader the workflow monitoring panel renders. A project-scoped SHARED table
-/// (a new CREATE TABLE), so it is written once here and appended after 0098 in
-/// both lineages -- it lives alongside the jobs/runs the monitor joins it with,
-/// and its progress syncs so teammates see the panel.
 macro_rules! shared_tail_workflow_progress {
     () => {
         migration!("0101_workflow_progress")
     };
 }
 
-/// CAIRN-2623: classify a FAILING check's terminal outcome (timeout vs spawn
-/// failure vs signal kill) so a slow-but-healthy suite killed at its budget
-/// renders AS a timeout, not an opaque `exit -1`. A project-scoped SHARED table
-/// ADD COLUMN, written once here and appended after 0101 in both lineages.
 macro_rules! shared_tail_check_result_failure_kind {
     () => {
         migration!("0102_check_result_cache_failure_kind")
     };
 }
 
-/// CAIRN-2629: stamp the owning machine on an execution. `executions` is a
-/// project-scoped SHARED table, so this append-only ADD COLUMN lands in both
-/// lineages, written once here and appended after 0102. The synced migration
-/// ledger handles a legacy replica (it simply runs 0103 on next open), so unlike
-/// the head-snapshot columns (is_workspace) this shared-tail column needs no
-/// bespoke runtime repair.
 macro_rules! shared_tail_executions_runner_device_id {
     () => {
         migration!("0103_executions_runner_device_id")
     };
 }
 
-/// CAIRN-2580: repair invalid empty/root worktree assignments left on historical
-/// child jobs. `jobs` is shared, so both private and team replicas apply the same
-/// data cleanup and represent these worktree-less records canonically as NULL.
 macro_rules! shared_tail_clear_invalid_job_worktree_paths {
     () => {
         migration!("0104_clear_invalid_job_worktree_paths")
@@ -1322,123 +971,78 @@ macro_rules! shared_tail_index_hot_gui_status_queries {
         migration!("0106_index_hot_gui_status_queries")
     };
 }
-/// CAIRN-2804: retain executor attribution and the runner-local toolchain claim
-/// alongside each cached verdict. The cache is shared project state, so this
-/// additive migration is composed once into both lineages.
 macro_rules! shared_tail_check_result_cache_provenance {
     () => {
         migration!("0109_check_result_cache_provenance")
     };
 }
 
-/// CAIRN-3108: index the `(check_name, ran_at, tree_hash)` recency ranking that
-/// selects each check's latest verdict. The cache is shared project state, so
-/// this index-only migration is composed once into both lineages.
 macro_rules! shared_tail_check_result_cache_recency_index {
     () => {
         migration!("0121_check_result_cache_recency_index")
     };
 }
 
-/// CAIRN-3167: pin a durable session to its selected provider account. Sessions
-/// are shared project state, so this additive migration reaches both lineages.
 macro_rules! shared_tail_session_account {
     () => {
         migration!("0122_session_account")
     };
 }
 
-/// CAIRN-3152: the durable identity of a REPL. A REPL was registry-only
-/// in-memory state, which is why its GUI could not be invalidated and why a dead
-/// session became indistinguishable from one that never existed. The row makes it
-/// an entity with a lifecycle, and it is project-scoped shared state alongside
-/// the jobs it hangs off — so it is written once here and composed into both
-/// lineages, exactly like `job_terminals`.
 macro_rules! shared_tail_job_repls {
     () => {
         migration!("0123_job_repls")
     };
 }
 
-/// CAIRN-3152: the durable REPL transcript, replacing the in-memory 200-entry
-/// exchange ring. Project-scoped shared state hanging off `job_repls`, so it is
-/// composed into both lineages immediately after it.
 macro_rules! shared_tail_repl_exchanges {
     () => {
         migration!("0124_repl_exchanges")
     };
 }
 
-/// CAIRN-3112: a terminal is a process inside an execution environment, so its
-/// durable fence becomes (holder, incarnation, cell epoch).
 macro_rules! shared_tail_rebind_terminals_to_residencies {
     () => {
         migration!("0125_rebind_terminals_to_residencies")
     };
 }
 
-/// CAIRN-3232: re-key the active-suspension bound from the job to the call, so
-/// a turn can park every one of its concurrent long-running calls instead of
-/// only the first. `agent_waits` is project-scoped shared state, so this
-/// index-only migration is composed once here and reaches both lineages.
 macro_rules! shared_tail_agent_waits_concurrent_calls {
     () => {
         migration!("0126_agent_waits_concurrent_calls")
     };
 }
 
-/// CAIRN-3242: the reference rows that give a stored image a human address. The
-/// blob's sha256 stays its storage identity in the content store; these rows map
-/// a scoped ordinal onto it. Project-scoped shared state — a teammate opening a
-/// synced issue must resolve the same image URIs — so it reaches both lineages.
 macro_rules! shared_tail_image_refs {
     () => {
         migration!("0127_image_refs")
     };
 }
 
-/// CAIRN-3264: the write-replay ledger, which makes a second delivery of one
-/// `write` call a no-op instead of a second application of its patch. Host-local
-/// delivery state, so it is a private-lineage migration rather than a shared
-/// tail — a teammate has no in-flight socket of ours to deduplicate.
 macro_rules! private_write_replay_ledger {
     () => {
         migration!("0128_write_replay_ledger")
     };
 }
 
-/// CAIRN-3265: ordinary prompt rows used for external MCP input carry an
-/// explicit durable-wait owner and one-time consumption marker. Both referenced
-/// tables are project-scoped shared state, so both lineages receive the column.
 macro_rules! shared_tail_mcp_continuation_prompts {
     () => {
         migration!("0129_mcp_continuation_prompts")
     };
 }
 
-/// CAIRN-3293: delete the snapshotted child-attention subscriptions now that the
-/// recipient is derived from the parent edge. The table is shared schema, so both
-/// lineages converge on having none; it is a no-op wherever none were written.
 macro_rules! shared_tail_retire_snapshot_child_wakes {
     () => {
         migration!("0130_retire_snapshot_child_wakes")
     };
 }
 
-/// CAIRN-3290: `events(run_id, sequence)` becomes UNIQUE. Repairs the duplicate
-/// slots that hand-rolled sequence counters wrote, then constrains the column so
-/// a regression fails loudly instead of silently corrupting transcript order.
-/// `events` is project-scoped shared state, so both lineages receive it.
 macro_rules! shared_tail_unique_event_sequence {
     () => {
         migration!("0131_unique_event_sequence")
     };
 }
 
-/// CAIRN-3245: bound the re-execution of an infrastructure-failing check. The
-/// consecutive-failure counter and its one-shot escalation stamp live on the
-/// cache row whose key is already the suppressed triple, so this is additive to
-/// shared project state and composed once into both lineages.
 macro_rules! shared_tail_check_result_cache_infra_suppression {
     () => {
         migration!("0132_check_result_cache_infra_suppression")
@@ -1460,41 +1064,24 @@ macro_rules! shared_tail_check_definition_provenance {
     };
 }
 
-/// The conflict diagnostic captured before a rolled-back rebase, plus the
-/// incoming change's normalized file inventory. Shared because the reconcile
-/// tables it extends are shared; a team replica carries the same data model.
 macro_rules! shared_tail_conflict_resolution_sessions {
     () => {
         migration!("0136_conflict_resolution_sessions")
     };
 }
 
-/// The discriminator that says what a row in `issues` is: an ordinary issue or a
-/// thread. `issues` is a project-scoped table both lineages carry, so the column
-/// is written once and composed into both.
 macro_rules! shared_tail_issue_kind {
     () => {
         migration!("0138_issue_kind")
     };
 }
 
-/// External channel delivery state is tied to this runner's provider process and
-/// personal messaging account. It must not replicate into a team database.
 macro_rules! private_channel_persistence {
     () => {
         migration!("0137_channel_persistence")
     };
 }
 
-/// Rolling compaction state for thread sessions. A thread's compaction is a
-/// property of how THIS runner reseeds its local agent session -- the marks are a
-/// work queue, and the generations and entries are derivable again from the
-/// append-only transcript that stays in the shared tables. None of it is
-/// collaboration data a teammate's replica needs.
-/// Warmth-stratified execution durations learned from this runner's own
-/// executors. Machine-local observation aggregates, safely rebuildable, and
-/// never team-replicated -- the same reasoning that keeps
-/// `command_resource_profiles` private.
 macro_rules! private_command_duration_profiles {
     () => {
         migration!("0143_command_duration_profiles")
@@ -1525,8 +1112,6 @@ macro_rules! private_thread_compaction {
     };
 }
 
-/// The abandoned-intent state the live-tap channel needs. Channel delivery state
-/// never replicates into a team database, so this rebuild stays private.
 macro_rules! private_channel_outbound_expired {
     () => {
         migration!("0142_channel_outbound_expired")
@@ -1539,43 +1124,17 @@ macro_rules! private_lineage {
             $($head,)*
             shared_tail!(),
             shared_tail_token_rollup_hourly!(),
-            // ── PRIVATE_TAIL ────────────────────────────────────────────────
-            // From here on, `private_*` and `shared_tail_*` entries interleave
-            // in the order they were written, which is the order they apply.
-            //
-            // CAIRN-2223: per-machine repository clone path for team projects.
-            // The synced `projects.repo_path` is the creator's path and cannot be
-            // overwritten by teammates; this private router column is the
-            // effective local path on this machine.
             migration!("0085_project_routes_local_path"),
-            // CAIRN-2252: one-time marker for the historical analytics-rollup
-            // backfill. Per-install runner-transient state (mirrors
-            // archival_backfill_state); never synced to a team replica.
             migration!("0086_analytics_rollup_backfill_state"),
-            // CAIRN-2270: reopen the one-time historical analytics-rollup backfill
-            // so it re-folds every run into the hour-grain token_rollup the shared
-            // 0087 migration recreated empty. Private-only: it resets
-            // analytics_rollup_backfill_state (migration 0086), which exists only
-            // in this lineage.
             migration!("0088_reopen_analytics_backfill"),
             shared_tail_check_result_cache!(),
             shared_tail_check_result_input_hash!(),
-            // CAIRN-2277: drop the dead `projects.server_id` column, its FK to the
-            // local `servers` table, and then that now-orphaned `servers` table. A
-            // rebuild_fk_off because many tables FK-reference `projects(id)` and
-            // `projects` itself referenced `servers`. Private-only: the team
-            // snapshot schema never carries the local `servers` column/table.
             migration!(
                 "0091_drop_projects_server_id_and_servers",
-                // `servers` is dropped outright, not rebuilt; `projects` copies
-                // every row minus the `server_id` column.
                 rebuild_fk_off: &[RebuildCheck::Conserved("projects")]
             ),
             shared_tail_tool_invocation_durations!(),
             shared_tail_check_result_job_id!(),
-            // CAIRN-2385: one-time repair marker for historical
-            // tool_invocations.result_ts rows. Private-only because the marker
-            // table is runner-transient state, not team-replicated data.
             migration!("0094_tool_invocation_result_backfill_state"),
             shared_tail_relink_merge_request_jobs!(),
             shared_tail_jobs_child_base!(),
@@ -1585,43 +1144,23 @@ macro_rules! private_lineage {
             shared_tail_check_result_failure_kind!(),
             shared_tail_executions_runner_device_id!(),
             shared_tail_clear_invalid_job_worktree_paths!(),
-            // CAIRN-2487: durable journal for the workflow harness's agent()
-            // calls. A per-machine runner-transient replay cache.
             migration!("0099_workflow_journal"),
-            // CAIRN-2498: workflow restart durability. workflow_run records the
-            // durable spawn params for startup re-dispatch; workflow_call links
-            // an in-flight ephemeral call back to its journal key. Both are
-            // per-machine runner-transient replay state, like workflow_journal
-            // above.
             migration!("0100_workflow_restart_durability"),
             shared_tail_add_turn_end_reason!(),
             shared_tail_index_hot_gui_status_queries!(),
-            // Token usage rows and analytics backfill state are local/private.
-            // Re-normalize OpenAI-style history and force a complete rollup fold.
             migration!("0107_normalize_openai_token_usage_components"),
-            // Executor enrollment grants and credentials establish trust with
-            // this runner device. They are host-local identity/credential state,
-            // never collaboration data synced into a team replica.
             migration!("0108_executor_enrollment"),
             shared_tail_check_result_cache_provenance!(),
             migration!("0110_executor_enrollment_expiry"),
-            // Machine-local resource learning contains executor observations and
-            // must never replicate into a team database.
             migration!("0111_command_resource_profiles"),
             shared_tail_pack_catalog!(),
             shared_tail_terminal_lifetime_lease!(),
             shared_tail_jj_reconcile_intents!(),
             shared_tail_agent_waits!(),
             shared_tail_jj_reconcile_quarantines!(),
-            // Workflow restart records are runner-local state, so their executor
-            // anchor migration belongs to the private lineage with workflow_run.
             migration!("0117_workflow_executor_anchor"),
             shared_tail_virtual_reconcile_coordinates!(),
             migration!("0119_virtual_workflow_coordinates"),
-            // CAIRN-3103: cadence marker for the whole-database integrity sweep,
-            // which replaced the per-migration integrity_check. Per-install
-            // runner-transient state (mirrors archival_backfill_state); never
-            // synced to a team replica.
             migration!("0120_integrity_sweep_state"),
             shared_tail_check_result_cache_recency_index!(),
             shared_tail_session_account!(),
@@ -1635,17 +1174,10 @@ macro_rules! private_lineage {
             shared_tail_retire_snapshot_child_wakes!(),
             shared_tail_unique_event_sequence!(),
             shared_tail_check_result_cache_infra_suppression!(),
-            // The public name an executor answers to is host-local enrollment
-            // state, exactly like the credential beside it, and never
-            // collaboration data synced into a team replica.
             migration!("0133_executor_enrollment_names"),
             shared_tail_check_result_observations!(),
             shared_tail_check_definition_provenance!(),
             shared_tail_conflict_resolution_sessions!(),
-            // Composition order, not file number, is what applies (see the
-            // PRIVATE_TAIL note above). Thread compaction only creates new
-            // tables of its own, so its position among the unrelated tail
-            // entries around it carries no dependency.
             private_thread_compaction!(),
             private_command_duration_profiles!(),
             private_quarantine_saturation_memory_profiles!(),
@@ -1659,32 +1191,20 @@ macro_rules! private_lineage {
             shared_tail_repair_check_observation_public_handle!(),
             shared_tail_verdict_reuse_facts!(),
             private_command_contention_profiles!(),
-            // Keep the shared rebase state at 0150 before private Response history at 0151.
             shared_tail_rebase_replay_status!(),
-            // Response observability is runner-local and intentionally not team replicated.
             private_response_invocations!(),
             private_route_firings!(),
             private_channel_outbound_route_kind!(),
-            // Must follow both: it adds columns to `route_firings` and backfills
-            // them from `channel_outbound`.
             private_route_firing_content!(),
             shared_tail_threads_entity!(),
             shared_tail_migrate_issue_threads!(),
             migration!("0158_executor_desktop_automation"),
             shared_tail_thread_title_retires!(),
-            // Must follow `private_thread_compaction!()`: they alter that table.
             migration!("0140_thread_compaction_seed_bytes"),
             migration!("0141_thread_compaction_capacity_trigger"),
-            // Data-only clear of a derived cache. Nothing here is schema, and a
-            // stale row would self-heal anyway: an unparseable row is a cache
-            // miss that rebuilds in the compact shape.
             migration!("0161_clear_skyline_cache_for_compact_bars"),
-            // CAIRN-3810: per-turn semantic vectors backing the search lane.
-            // Private-only for the same reason `resource_embeddings` is.
             migration!("0162_turn_embeddings"),
             shared_tail_turns_created_at_index!(),
-            // CAIRN-3810: separates the sweep's consent boundary from its
-            // reconciliation floor. Private-only, like `turn_embeddings`.
             migration!("0164_turn_embedding_state"),
             shared_tail_check_result_cache_ran_at_millis!(),
             private_authority_grants!(),
@@ -1810,20 +1330,10 @@ macro_rules! private_lineage {
             shared_tail_tenet_rationale!(),
             private_command_resource_memory_kills!(),
             shared_tail_run_activity_minutes!(),
-            // ── DERIVED TAIL ────────────────────────────────────────────────
-            // Nothing is composed by hand past the cutover. `with_private_tail!`
-            // appends every post-cutover file headed `-- lineage: shared` or
-            // `-- lineage: private`, in number order.
         ]
     };
 }
 
-/// Every migration this build carries, as the `(version, name)` pairs the
-/// runner records in `cairn_schema_migrations` when it applies each one.
-///
-/// An install's pending database changes are this list minus its ledger, so the
-/// update prompt and the rebuild actor's install mode both read it from the
-/// build (`cairn-orch migrations --json`) rather than trusting a description.
 pub fn migration_lineage() -> Vec<(&'static str, &'static str)> {
     TURSO_MIGRATIONS
         .iter()
@@ -1858,8 +1368,6 @@ pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
     migration!("0024_add_parent_issue"),
     migration!(
         "0025_remove_managers",
-        // Five unfiltered rebuilds dropping `manager_id`. The four manager tables
-        // are dropped, not rebuilt.
         rebuild_fk_off: &[
             RebuildCheck::Conserved("issues"),
             RebuildCheck::Conserved("jobs"),
@@ -1875,8 +1383,6 @@ pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
     migration!("0030_checkpoint_runs"),
     migration!(
         "0031_drop_dead_chats_table",
-        // Only the FK reference to `chats` goes away; `chat_id` survives as a
-        // vestigial column and every row is copied.
         rebuild_fk_off: &[
             RebuildCheck::Conserved("runs"),
             RebuildCheck::Conserved("sessions"),
@@ -1890,14 +1396,11 @@ pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
     migration!("0037_unify_side_channel_notices"),
     migration!(
         "0038_drop_annotation_tables",
-        // Three bare `DROP TABLE IF EXISTS`; nothing is rebuilt, so there is
-        // nothing to verify.
         rebuild_fk_off: &[]
     ),
     migration!("0039_memory_intake_ledger"),
     migration!("0040_add_is_workspace_to_projects"),
     migration!("0041_memory_triage_batches_and_drop_when_to_use"),
-    // Column values transformed in place by CASE expressions; no WHERE filter.
     migration!(
         "0042_memory_scope_node_id_and_status_lattice",
         rebuild_fk_off: &[RebuildCheck::Conserved("memories")]
@@ -1906,13 +1409,10 @@ pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
     migration!("0044_jobs_memory_review_state"),
     migration!(
         "0045_memory_canon_v2_consolidation",
-        // Deliberately lossy: pre-v2 rows are not copied at all (the new table is
-        // created empty) and `memory_triage_issue_memories` is emptied first.
         rebuild_fk_off: &[RebuildCheck::Reshaped("memories")]
     ),
     migration!(
         "0046_memory_review_sent_state",
-        // `memory_review_state` value remapped; every row copied.
         rebuild_fk_off: &[RebuildCheck::Conserved("jobs")]
     ),
     migration!("0047_add_message_urgency"),
@@ -1951,9 +1451,6 @@ pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
     migration!("0080_token_rollup"),
     migration!("0081_drop_runs_backend"),
     migration!("0082_team_routing"),
-    // CAIRN-2188: the local read-through cache for content-store objects
-    // (packs and blobs fetched by hash). A rebuildable cache: its rows can be
-    // dropped and refetched.
     migration!("0083_cas_cache"),
 ];
 
@@ -1967,8 +1464,6 @@ mod tests {
     use crate::storage::plan_audit::{explain, Instr, Listing, Object, SchemaView};
     use crate::storage::{DbError, DbResult, LocalDb, MigrationRunner, RowExt};
 
-    // Apply the prefix in lineage order; compare by name so the provisional
-    // repair keeps working when its version is bound at landing.
     fn migration_position(name: &str) -> usize {
         TURSO_MIGRATIONS
             .iter()
@@ -2477,8 +1972,6 @@ mod tests {
         .await;
 
         let runner = MigrationRunner::new(TURSO_MIGRATIONS.to_vec());
-        // A database write failure (unlike malformed history) aborts both the
-        // exclusive backfill and the applied-version record.
         db.execute_batch(
             "CREATE TRIGGER reject_receipt_relabel BEFORE UPDATE OF event_type ON events
               WHEN OLD.id = 'rollout-2'
@@ -2669,7 +2162,6 @@ mod tests {
         assert_eq!(ordered_transitions(&db, "turn-2").await.unwrap().len(), 1);
     }
 
-    /// Runs on a disposable, writable clone, never a runner or seed database.
     #[tokio::test]
     #[ignore = "requires CAIRN_MEASURE_DB pointing to a disposable preview seed clone"]
     async fn rehearse_cut_resume_ledger_upgrade() {
@@ -2721,21 +2213,6 @@ mod tests {
         assert!(runner.run(&db).await.unwrap().is_empty());
     }
 
-    /// The name half of every `version_name` entry `MigrationRunner::run` reports.
-    ///
-    /// The lineage pin below lists names rather than full stems on purpose.
-    /// What they exist to catch is a silent change in apply ORDER or MEMBERSHIP,
-    /// and neither is derivable from the registry: order here is authored, not
-    /// ascending. The private tail interleaves shared-tail migrations with
-    /// private-only ones in the order they were written, so several pairs run out
-    /// of numeric order by design, and no computation over the registry can tell a
-    /// correct order from one somebody quietly changed. Versions are the opposite
-    /// — wholly derivable, and already checked twice over: `migration!` splits
-    /// each one out of its filename at compile time, and `check:migrations` proves
-    /// the files have unique numbers and are each registered. Restating them
-    /// here would buy nothing and would mean that renumbering a migration, routine
-    /// while the version is a globally contended counter, had to be retyped in
-    /// every entry below.
     fn applied_names(applied: &[String]) -> Vec<&str> {
         applied
             .iter()
@@ -2748,19 +2225,6 @@ mod tests {
             .collect()
     }
 
-    /// Every migration is registered exactly once in each lineage it belongs to.
-    ///
-    /// Nothing else checks this. `MigrationRunner::run` skips a version it has
-    /// already recorded, so a migration composed into one lineage twice applies
-    /// once and the lineage pins stay byte-identical to a correct registry;
-    /// `check:migrations` collects registrations into a set, where the duplicate
-    /// collapses too. A lineage is assembled from per-migration macros whose
-    /// invocation says nothing about where else it is invoked, so composing one
-    /// twice is an easy edit to make and, until this test, an invisible one.
-    ///
-    /// Names are held to the same rule as versions because the lineage pins
-    /// identify migrations by name; two migrations sharing one would make those
-    /// pins ambiguous about which had moved.
     #[test]
     fn each_migration_is_registered_once_per_lineage() {
         let lineage = "private";
@@ -2791,9 +2255,6 @@ mod tests {
         }
     }
 
-    /// The post-cutover stems one lineage takes, read from the directory at test
-    /// time through the same grammar `build.rs` used, so the compiled tail is
-    /// checked against the files rather than against itself.
     fn directory_tail() -> Vec<String> {
         let directory =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../turso_migrations");
@@ -2815,15 +2276,6 @@ mod tests {
             .collect()
     }
 
-    /// Holds an applied lineage to its frozen pin, then its tail to the
-    /// directory.
-    ///
-    /// The pin is history: every migration up to the cutover, in the order the
-    /// lineage composes them. Nothing is added to it again. Every migration after
-    /// it is a file appended in number order
-    /// (provisional `NEXT` stems last); the tail is asserted against the
-    /// directory rather than written down here, which is what lets two branches
-    /// add migrations without touching one shared line.
     #[track_caller]
     fn assert_lineage_pin(lineage: &str, applied: &[String], pinned: &[&str]) {
         let names = applied_names(applied);
@@ -2841,8 +2293,6 @@ mod tests {
              `NEXT_name.sql` file with a `-- lineage:` header",
             crate::storage::migration_files::CUTOVER
         );
-        // The runner applied every registered migration once, in registry
-        // order, so the tail's stems are the registry's past the pin.
         let registry = TURSO_MIGRATIONS;
         let registered: Vec<String> = registry
             .iter()
@@ -2867,8 +2317,6 @@ mod tests {
         );
     }
 
-    /// The compiled tail lists exactly what the directory holds, so a build that
-    /// missed a new file (a stale `build.rs` run) fails here.
     #[test]
     fn the_compiled_tail_is_the_directory() {
         assert_eq!(DERIVED_PRIVATE_TAIL, directory_tail().as_slice());
@@ -2888,14 +2336,6 @@ mod tests {
         assert_eq!(registered, expected);
     }
 
-    /// The full private lineage applied to a fresh database, copied from the
-    /// run's migrated template rather than replayed.
-    ///
-    /// That the runner applies every registered migration once, in registry
-    /// order, and which migrations those are, is
-    /// `private_migrations_apply_in_order`'s replay and pin, so adding a
-    /// migration fails that one test rather than every test that merely needs
-    /// the real schema.
     async fn migrated_db() -> DbResult<LocalDb> {
         let temp = tempdir()?;
         let path = temp.keep().join("cairn-real-turso-schema.db");
@@ -3164,9 +2604,6 @@ mod tests {
         assert!(db.execute_script("INSERT INTO executions(id,issue_id,lifecycle,status,seq) VALUES('duplicate','i','pending','held',4);").await.is_err());
     }
 
-    /// The write requests the retired legacy import misfiled are deleted, and
-    /// the consumers it moved onto them end. Every other request and consumer
-    /// is untouched.
     #[tokio::test]
     async fn misfired_legacy_write_requests_are_deleted_and_their_consumers_cancelled() {
         let temp = tempdir().unwrap();
@@ -3365,9 +2802,6 @@ mod tests {
                 "team_routing",
                 "cas_cache",
                 "archival_pack_hash",
-                // CAIRN-2270: the shared 0087 re-grain lives in the SHARED_TAIL,
-                // which the macro emits BEFORE the private tail (0085/0086), so it
-                // applies here between 0084 and 0085 despite its higher number.
                 "token_rollup_hourly",
                 "project_routes_local_path",
                 "analytics_rollup_backfill_state",
@@ -3576,12 +3010,6 @@ mod tests {
         );
     }
 
-    /// CAIRN-3293: the retirement removes every seeded child-attention default
-    /// that would keep a job in the watcher set — `active` and `muted` alike,
-    /// since a `muted` one still draws passive pushes for children the job may no
-    /// longer own. Rows that only ever suppress (`unsubscribed`), rows a node
-    /// created deliberately, and the non-derivable `user`/`peer`/`process` sources
-    /// all survive.
     #[tokio::test]
     async fn snapshot_child_wakes_are_retired_without_touching_deliberate_rows() {
         let temp = tempdir().unwrap();
@@ -3788,16 +3216,6 @@ mod tests {
             .unwrap()
     }
 
-    /// The vibe writer derives each new revision from the newest existing one,
-    /// and the embed worker persists a batch one row at a time — so this
-    /// subquery runs once per vibe. If it walks the table, a batch of M vibes
-    /// against N accumulated ones costs O(M*N), which would trade a read-side
-    /// win for a write-side regression (CAIRN-4710 review).
-    ///
-    /// The form is `ORDER BY revision DESC LIMIT 1` rather than
-    /// `MAX(revision)` because that is what this engine answers by seeking the
-    /// index edge; `MAX(indexed_col)` walks the index instead. Both return the
-    /// same number, so only a plan assertion can witness the difference.
     #[tokio::test]
     async fn event_vibe_revision_is_assigned_from_the_index_edge() {
         const NEWEST_REVISION: &str =
@@ -3811,11 +3229,6 @@ mod tests {
                 .any(|step| step.contains("idx_event_vibes_revision")),
             "the revision edge must be reached through its index, got {plan:?}"
         );
-        // Deliberately NOT asserting the absence of "SCAN": this engine labels
-        // an ordered covering-index read SCAN even though `LIMIT 1` stops it at
-        // the first entry. No test measures that the cost is constant; what
-        // this test pins is that the index supplies the order, which is what
-        // lets the limit stop early at all.
         assert!(
             !plan.iter().any(|step| crate::storage::plan_has_sort(step)),
             "the index order must satisfy ORDER BY without a sort, got {plan:?}"
@@ -4165,26 +3578,18 @@ mod tests {
         );
     }
 
-    /// Apply migrations through 0024 (manager schema present), seed a manager
-    /// plus a row referencing it in every manager column, then apply the
-    /// FK-off migration 0025. Proves the runner's foreign-keys-off path handles
-    /// real referencing data without violation, drops the manager surface
-    /// physically, preserves every non-manager row, and leaves no foreign key
-    /// pointing at a manager table.
     #[tokio::test]
     async fn migration_0025_removes_managers_with_referencing_data() {
         let temp = tempdir().unwrap();
         let path = temp.keep().join("cairn-remove-managers.db");
         let db = LocalDb::open_unsynced_for_test(path).await.unwrap();
 
-        // Everything before 0025 (manager tables + manager_id columns present).
         let pre = MigrationRunner::new(TURSO_MIGRATIONS[..24].to_vec())
             .run(&db)
             .await
             .unwrap();
         assert_eq!(pre.len(), 24);
 
-        // Seed a manager and a referencing row in each manager column.
         db.execute_script(
             "
             INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -4200,14 +3605,12 @@ mod tests {
         .await
         .unwrap();
 
-        // Apply 0025 alone (the FK-off rebuild migration).
         let applied = MigrationRunner::new(vec![TURSO_MIGRATIONS[24]])
             .run(&db)
             .await
             .unwrap();
         assert_eq!(applied, vec!["0025_remove_managers".to_string()]);
 
-        // Manager tables are physically gone.
         assert_eq!(
             query_i64(
                 &db,
@@ -4217,7 +3620,6 @@ mod tests {
             .unwrap(),
             0
         );
-        // No scratch rebuild tables left behind.
         assert_eq!(
             query_i64(
                 &db,
@@ -4227,7 +3629,6 @@ mod tests {
             .unwrap(),
             0
         );
-        // Every referencing row survived the rebuild.
         assert_eq!(
             query_i64(&db, "SELECT COUNT(*) FROM issues WHERE id = 'i'")
                 .await
@@ -4259,8 +3660,6 @@ mod tests {
             1
         );
 
-        // No foreign key anywhere still targets a manager table, and the rebuilt
-        // tables keep their non-manager foreign keys (e.g. jobs -> projects).
         let (manager_fks, jobs_to_projects) = db
             .read(|conn| {
                 Box::pin(async move {
@@ -4279,7 +3678,6 @@ mod tests {
                         let q = format!("PRAGMA foreign_key_list('{table}')");
                         let mut rows = conn.query(&q, ()).await?;
                         while let Some(row) = rows.next().await? {
-                            // columns: id, seq, table, from, to, ...
                             let target = row.text(2)?;
                             if target.starts_with("manager") {
                                 manager_fks += 1;
@@ -4303,8 +3701,6 @@ mod tests {
             "jobs must retain its non-manager FK to projects"
         );
 
-        // Search triggers survived the rebuild: inserting a fresh issue enqueues
-        // a search_outbox row.
         let before = query_i64(&db, "SELECT COUNT(*) FROM search_outbox")
             .await
             .unwrap();
@@ -4454,12 +3850,6 @@ mod tests {
         );
     }
 
-    /// The backfill is what makes an already-spawned thread task openable: the
-    /// thread pane can only see jobs whose `thread_id` matches, so a child that
-    /// was never stamped stays orphaned forever without it. A grandchild proves
-    /// the walk is recursive rather than one generation deep, and the issue job
-    /// proves ownership is inherited, not invented — a child of a job that
-    /// belongs to no thread must keep belonging to no thread.
     #[tokio::test]
     async fn backfills_thread_ownership_onto_children_of_thread_jobs() {
         let temp = tempdir().unwrap();
@@ -4527,12 +3917,6 @@ mod tests {
         );
     }
 
-    /// Rotation wrote only `replaced_by_id` to the session it replaced, so live
-    /// installs carry predecessors that still read `open` with no terminal
-    /// reason — two of the five sessions under CAIRN-4602's builder, whose rows
-    /// this seeds verbatim. Closing a replaced row is safe by construction and
-    /// closing anything else is not, so the backfill's edge is exactly
-    /// `replaced_by_id IS NOT NULL`.
     #[tokio::test]
     async fn backfill_closes_only_the_sessions_something_replaced() {
         let temp = tempdir().unwrap();
@@ -4609,8 +3993,6 @@ mod tests {
         );
     }
 
-    /// Settled and still-pending ledger rows survive the digest column, which
-    /// leaves them NULL rather than inventing a digest for an input it never saw.
     #[tokio::test]
     async fn write_replay_input_digest_keeps_existing_rows_without_a_digest() {
         let temp = tempdir().unwrap();
@@ -4759,10 +4141,6 @@ mod tests {
         assert_eq!(rows[2].3, Some(3), "delivery stamps survive the migration");
     }
 
-    /// cairn/5537: each addressed direct's recipient moves off `messages` into
-    /// `message_recipients`, keyed by the run's job; a direct whose run is gone
-    /// keeps its run id with no job, and one that named no run gets no row. The
-    /// column goes, and the table keeps its search triggers and other indexes.
     #[tokio::test]
     async fn message_recipients_backfill_moves_each_direct_s_recipient_off_messages() {
         let temp = tempdir().unwrap();
@@ -4817,7 +4195,6 @@ mod tests {
             "live:0:j:r:10:- orphan:0:-:gone:11:-",
             "a live run maps to its job, a gone run keeps its id, and no other row is written"
         );
-        // The primary key is what makes the backfill safe to run again.
         db.execute(
             "INSERT OR IGNORE INTO message_recipients
                (message_id, position, recipient_job_id, recipient_run_id, created_at)
@@ -4882,10 +4259,6 @@ mod tests {
         );
     }
 
-    /// cairn/7650: existing rows are numbered in creation order within their
-    /// scope, a row inserted afterwards takes the next number in its own
-    /// insert, a deleted row's number is never handed out again, and the
-    /// immutability guards still hold once a row is numbered.
     #[tokio::test]
     async fn address_numbers_backfill_in_creation_order_and_are_never_reused() {
         let temp = tempdir().unwrap();
@@ -5025,13 +4398,6 @@ mod tests {
             .await
             .is_err());
 
-        // cairn/7793: under the first triggers a writer's `INSERT OR IGNORE`
-        // swallowed the counter's bump, so its row repeated the number before
-        // it. The repair keeps the earliest holder and renumbers the rest past
-        // their scope's highest number, and the new triggers keep counting.
-        // The engine no longer swallows the bump, so the rows it left are
-        // written with their repeated numbers directly, which leaves the
-        // counters unbumped just as it did.
         db.execute_script(
             "
             INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
@@ -5084,9 +4450,6 @@ mod tests {
             assert_eq!(query_text(&db, sql).await.unwrap(), expected, "{sql}");
         }
 
-        // cairn/7866: any number still repeated is renumbered past its scope
-        // (the earliest holder keeping it), and the private store then
-        // refuses a repeat outright.
         db.execute_script(
             "
             INSERT INTO check_requests(id, project_id, suite, consumer, requester_ref, priority, state,
@@ -5172,12 +4535,6 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(before).run(&db).await.unwrap();
-        // `channel_state_card` is runner-local and references nothing, so the
-        // rows stand alone. All four share one conversation, because that is the
-        // scope in which a later successful pin is read as repairing an earlier
-        // failure. 1_000_000 is the table's newest `updated_at`, the clock the
-        // one-day revival window is measured against; card 1 is the trap, pinned
-        // long before card 2's failure but edited long after it.
         db.execute_script(
             "
             INSERT INTO channel_state_card(provider, conversation, subject_uri, target_uri,
@@ -5202,9 +4559,6 @@ mod tests {
             .await
             .unwrap();
 
-        /// One card's whole pin-and-delivery outcome as `status
-        /// pin_attempted_at pin_error attempts last_error`, absent values
-        /// rendered as `-1`/`-`.
         macro_rules! outcome {
             ($subject:literal) => {
                 concat!(
@@ -5323,20 +4677,12 @@ mod tests {
         assert!(runner.run(&db).await.unwrap().is_empty());
     }
 
-    /// How a parent delete reaches one foreign key's child rows, as the pinned
-    /// engine compiles it.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ChildLookup {
-        /// An index or rowid seek on the child: the cost follows the rows that
-        /// reference the deleted parent.
         Seek,
-        /// `Rewind` ... `Next` over the child: the cost follows the child
-        /// table's size, however few rows reference the parent.
         Walk,
     }
 
-    /// One child access in a parent delete's listing: the child table, the
-    /// columns it matches on, and how it reaches them.
     #[derive(Debug)]
     struct ChildAccess {
         table: String,
@@ -5344,9 +4690,6 @@ mod tests {
         lookup: ChildLookup,
     }
 
-    /// What reading a child access needs beyond the listing: the column order
-    /// of every index (a seek names its index, not its columns) and each
-    /// table's `INTEGER PRIMARY KEY` rowid alias.
     struct LookupSchema {
         view: SchemaView,
         index_columns: HashMap<String, Vec<Option<String>>>,
@@ -5367,10 +4710,6 @@ mod tests {
         )
     }
 
-    /// The child access `program[at]` starts on `object`, read from its first
-    /// positioning instruction. A walk names its key by the `Column` reads it
-    /// compares before stepping; a seek by its index's leading columns, as
-    /// many as the seek key spans (`key=[a..b]`).
     fn child_access(
         program: &[Instr],
         at: usize,
@@ -5438,17 +4777,6 @@ mod tests {
         })
     }
 
-    /// Every child access a parent delete's listing makes, from two places.
-    ///
-    /// The reference count: before it deletes the parent row, the main program
-    /// counts each child key's references to it, whatever the key's ON DELETE
-    /// action. Each count opens the child with an `OpenRead` whose comment
-    /// starts with `=` and bumps `FkCounter` by a positive amount (a negative
-    /// one is the deleted row's own outgoing key, looked up in its parent).
-    ///
-    /// The action: each CASCADE or SET NULL key runs a subprogram ending in a
-    /// `Halt` whose p4 reads `fk action`, and its first positioned cursor is
-    /// the lookup of the child rows to change.
     fn child_accesses(listing: &Listing, schema: &LookupSchema) -> Vec<ChildAccess> {
         let mut accesses = Vec::new();
         let main = listing.main();
@@ -5501,15 +4829,11 @@ mod tests {
         accesses
     }
 
-    /// A foreign key and how its parent's delete reaches the child rows.
     struct ForeignKeyLookup {
         child: String,
-        /// The child's referencing columns in key order.
         columns: Vec<String>,
         parent: String,
         on_delete: String,
-        /// `None` when the parent delete's listing shows no access the key
-        /// could be matched to, which the census reports rather than guesses.
         lookup: Option<ChildLookup>,
     }
 
@@ -5525,25 +4849,6 @@ mod tests {
         }
     }
 
-    /// Every foreign key on `db`, with the child lookup its parent's delete
-    /// compiles to, sorted by child.
-    ///
-    /// The census measures the engine rather than inferring from the schema.
-    /// For each parent it compiles `DELETE FROM parent WHERE rowid = ?` and
-    /// reads the plain `EXPLAIN` listing (`EXPLAIN QUERY PLAN` shows neither the
-    /// reference count nor the actions) through `plan_audit`'s listing and
-    /// schema view. A key walks when either its reference count or its action
-    /// walks the child, and seeks when every access matched to it seeks.
-    ///
-    /// An index leading with the key's columns is not enough. On the Turso pin
-    /// of c33fc394 (cairn/8709) the reference count seeks only through an index
-    /// whose columns are exactly the key's: a dedicated index, or a
-    /// single-column key's own PRIMARY KEY or UNIQUE autoindex. A child covered
-    /// only by a wider index, a composite PRIMARY KEY or an ordinary index such
-    /// as `(project_id, branch)`, is walked, while the cascade through that
-    /// same index seeks (cairn/8859, cairn/8862). A self-referencing key
-    /// follows the same rule: with an index on its column it seeks
-    /// (`storage::retention::tests::the_engine_seeks_self_referencing_children`).
     async fn foreign_key_lookups(db: &LocalDb) -> Vec<ForeignKeyLookup> {
         let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let tables = db
@@ -5672,18 +4977,8 @@ mod tests {
         keys
     }
 
-    /// Foreign keys whose parent delete walks the child on the pinned engine,
-    /// as `(lineage, child table, child columns, parent, owner)`. Each is a
-    /// known cost a named issue owes a fix for, in the schema or the engine;
-    /// listing it keeps the census green while the gap stays visible. An entry
-    /// whose key seeks fails the census as stale. An empty list requires every
-    /// child lookup to seek in every tested lineage.
     const PENDING_PARENT_DELETE_WALKS: &[(&str, &str, &str, &str, &str)] = &[];
 
-    /// `docs/database.md` ("Deleting Rows With Dependents"): a parent delete
-    /// reaches each foreign key's child rows by a seek, never a walk of the
-    /// child table. See `foreign_key_lookups` for how the engine's bytecode is
-    /// read, and `PENDING_PARENT_DELETE_WALKS` for the walks an issue owes.
     #[tokio::test]
     async fn every_parent_delete_seeks_its_children() {
         let private = migrated_db().await.unwrap();
@@ -5744,9 +5039,6 @@ mod tests {
         );
     }
 
-    /// The census's reader against a schema whose answer does not depend on
-    /// the engine's index choice: a child with a dedicated index on its key
-    /// seeks, and a child with no index on it walks.
     #[tokio::test]
     async fn the_census_reads_each_childs_lookup_from_the_bytecode() {
         let db = migrated_db().await.unwrap();
@@ -5782,10 +5074,6 @@ mod tests {
         );
     }
 
-    /// Rows written before act bindings were salted lose the unsalted digest
-    /// and keep everything else: the card still reads as an authority prompt,
-    /// and the grant keeps its exact_act constraint, so it still parses and
-    /// still covers nothing. A salted binding is left alone.
     #[tokio::test]
     async fn unsalted_act_digests_are_scrubbed_from_cards_and_grants() {
         let temp = tempdir().unwrap();
@@ -5894,12 +5182,6 @@ mod tests {
         assert!(kept.contains("KEEP") && kept.contains("SALT"), "{kept}");
     }
 
-    /// The resource-embedding sweep's artifact walk reads only
-    /// `idx_artifacts_embedding_scan`, on a freshly migrated database and on
-    /// one upgraded to it. The statement is byte-for-byte
-    /// `embeddings::resources::ARTIFACT_VERSIONS_SQL`. A plan line saying
-    /// `COVERING INDEX` is not enough on its own: the bytecode must open no
-    /// cursor on `artifacts` and never seek from an index entry into the table.
     #[tokio::test]
     async fn the_artifact_embedding_walk_reads_only_its_covering_index() {
         const ARTIFACT_VERSIONS: &str =
@@ -5937,7 +5219,6 @@ mod tests {
                 )),
                 "{lineage}: no table seek and no sort: {program:#?}"
             );
-            // And it runs: the index answers the statement it was named for.
             db.query_all(ARTIFACT_VERSIONS, (), |row| row.text(0))
                 .await
                 .unwrap();
@@ -5968,14 +5249,6 @@ mod tests {
         assert_index_only(&db, &format!("{lineage} upgraded")).await;
     }
 
-    /// Deleting an event runs the `message_streams.final_event_id` foreign-key
-    /// action (`ON DELETE SET NULL`), which Turso compiles into a subprogram.
-    /// `EXPLAIN` lists every subprogram's opcodes after the delete's own, so the
-    /// action's access path is part of the delete's program: it must open
-    /// `idx_message_streams_final_event` and never `Rewind` (scan) the streams
-    /// table (cairn/5584). Turso keeps no table statistics, so the program is
-    /// the same however many streams exist; no fixture size or timing is needed
-    /// to see a scan.
     #[tokio::test]
     async fn deleting_events_with_final_streams_does_not_scan_streams() {
         async fn delete_program(db: &LocalDb) -> Vec<(String, String)> {
@@ -6003,8 +5276,6 @@ mod tests {
             "deleting an event must not scan message_streams: {program:#?}"
         );
 
-        // The action runs: enforcement is on, and it clears only the deleted
-        // events' streams.
         db.execute_script(
             "INSERT INTO runs(id, status, created_at, updated_at) VALUES ('r', 'running', 1, 1);
              INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at)
@@ -6042,8 +5313,6 @@ mod tests {
             "deleted events' streams survive with final_event_id cleared; the rest are untouched"
         );
 
-        // Without the index the same delete scans, so the assertions above can
-        // tell the difference.
         db.execute("DROP INDEX idx_message_streams_final_event", ())
             .await
             .unwrap();
@@ -6054,7 +5323,6 @@ mod tests {
         );
     }
 
-    /// The stored `CREATE INDEX` text for `name`, or `None` if it does not exist.
     async fn index_sql(db: &LocalDb, name: &str) -> Option<String> {
         let name = name.to_string();
         db.read(move |conn| {
@@ -6090,11 +5358,6 @@ mod rebuild_migration_tests {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or_default()
     }
 
-    /// A database with base camp and a named camp, a camp post and an
-    /// ordinary post (each with a comment), a camp membership row, a job's
-    /// subscription with a suppressed wake, a read cursor and a queued receipt
-    /// owed for a camp: the camps go, the posts and the job's rows survive
-    /// intact, and the queued receipt names the project reason.
     #[tokio::test]
     async fn dropping_camps_keeps_posts_and_job_subscriptions() {
         let temp = tempfile::tempdir().unwrap();
@@ -6231,10 +5494,6 @@ mod rebuild_migration_tests {
         assert!(violations.is_empty(), "{violations:?}");
     }
 
-    /// `thread_address_aliases` folds the cutover's migrated issue numbers into
-    /// the alias table and rebuilds `threads` without the column: rows and what
-    /// references them survive by id, a child keeps its parent and its
-    /// parent's revision, and the name rule still holds.
     #[tokio::test]
     async fn thread_address_aliases_folds_migrated_numbers_and_keeps_threads() {
         let temp = tempfile::tempdir().unwrap();
@@ -6310,10 +5569,6 @@ mod rebuild_migration_tests {
             .is_err());
     }
 
-    /// `child_threads` rebuilds `threads`, which thirteen tables reference.
-    /// Existing threads and the rows hanging off them survive by id (a plain
-    /// key, a CASCADE key and a SET NULL key), arrive top-level at revision 0,
-    /// and the two partial unique indexes replace the table-wide name rule.
     #[tokio::test]
     async fn child_threads_rebuild_keeps_threads_and_their_referencing_rows() {
         let temp = tempfile::tempdir().unwrap();
@@ -6377,7 +5632,6 @@ mod rebuild_migration_tests {
             assert_eq!(count(&db, sql).await, expected, "{sql}");
         }
 
-        // A second top-level `execution` is still refused.
         assert!(db
             .execute_script(
                 "INSERT INTO threads(id, project_id, name, created_at, updated_at)
@@ -6385,7 +5639,6 @@ mod rebuild_migration_tests {
             )
             .await
             .is_err());
-        // A child of that name is accepted under each parent, once.
         db.execute_script(
             "INSERT INTO threads(id, project_id, name, parent_thread_id, created_at, updated_at)
                VALUES('c-exec','p','execution','t-exec',2,2), ('c-harness','p','execution','t-harness',2,2);",
@@ -6480,10 +5733,6 @@ mod rebuild_migration_tests {
         );
     }
 
-    /// The `operator` kind rebuilds `channel_outbound`: every row of every
-    /// earlier kind and status keeps every value (attempts, guids, schedules),
-    /// gains a NULL `read_at`, and the CHECK still refuses a kind it never
-    /// named.
     #[tokio::test]
     async fn operator_messages_rebuild_keeps_every_outbound_row() {
         let temp = tempfile::tempdir().unwrap();
@@ -6820,11 +6069,6 @@ mod rebuild_migration_tests {
         }
     }
 
-    /// The `queue_placement_retirement` rebuild of `attention_pushes` keeps
-    /// every row and every value, delivery receipts included, and retires only
-    /// the pending legacy placement bundle (no `$.placements`), clearing its
-    /// fingerprint. The widened CHECK, the four indexes and the conflict-episode
-    /// delivery trigger all work on the rebuilt table.
     #[tokio::test]
     async fn queue_placement_retirement_conserves_pushes_and_retires_pending_legacy_bundles() {
         let temp = tempfile::tempdir().unwrap();
@@ -7016,10 +6260,6 @@ mod rebuild_migration_tests {
         );
     }
 
-    /// The `queue_placements_plain_rowid` rebuild keeps every placement with
-    /// its `sequence`, the same columns, both UNIQUE constraints and every
-    /// index, and leaves the table out of `sqlite_sequence`: a placement
-    /// insert neither reads nor writes the row every AUTOINCREMENT table shares.
     #[tokio::test]
     async fn queue_placements_plain_rowid_conserves_placements_and_leaves_sqlite_sequence() {
         let temp = tempfile::tempdir().unwrap();
@@ -7039,8 +6279,6 @@ mod rebuild_migration_tests {
             .expect("queue_placements_plain_rowid is in the private lineage");
         MigrationRunner::new(before).run(&db).await.unwrap();
 
-        // Gapped explicit sequences, every column set or left to its default,
-        // two NULL application keys, an archived row and an allocated one.
         db.execute_script(
             "INSERT INTO queue_placements(sequence, id, project_id, owner_key, execution_id,
                membership_id, job_id, generation, status, context_version, scorer, scorer_version,
@@ -7168,8 +6406,6 @@ mod rebuild_migration_tests {
     }
 }
 
-/// cairn/7751: the production store recorded 0455 as applied while its three
-/// publications triggers still carried 0438's text.
 #[cfg(test)]
 mod publication_triggers_migration_tests {
     use super::*;
@@ -7184,8 +6420,6 @@ mod publication_triggers_migration_tests {
         "publication_legs_shadow_never_uploads_update",
     ];
 
-    /// The three triggers as 0438 wrote them, which is what production still
-    /// recorded on 11-27.
     const TRIGGERS_AS_0438_WROTE_THEM: &str = "
         DROP TRIGGER publications_identity_immutable;
         DROP TRIGGER publication_legs_shadow_never_uploads_insert;
@@ -7313,9 +6547,6 @@ mod publication_triggers_migration_tests {
         }
     }
 
-    /// The repair narrows exactly the one installed suffix that named its
-    /// run's opening boundary, leaves every other row alone, and leaves
-    /// installed metadata immutable afterwards.
     #[tokio::test]
     async fn reseed_boundary_edit_repair_narrows_only_its_row() {
         let temp = tempfile::tempdir().unwrap();

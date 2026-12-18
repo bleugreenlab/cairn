@@ -4,20 +4,15 @@ use super::migrations::TURSO_MIGRATIONS;
 use super::reclaim::normalized_sql;
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 
-/// Outcome of reading every `PRAGMA integrity_check` row.
 #[derive(Debug, PartialEq, Eq)]
 enum IntegrityStatus {
     Ok,
-    /// Every failure was `wrong # of entries in index <name>` and is recoverable
-    /// by rebuilding the named indexes from their recorded DDL.
     IndexDrift(Vec<String>),
-    /// At least one failure is something other than benign index-entry drift.
     Corrupt(Vec<String>),
 }
 
 const INDEX_DRIFT_PREFIX: &str = "wrong # of entries in index ";
 
-/// Classify the raw `integrity_check` rows. `ok` only means a single `ok` row.
 fn classify_integrity(rows: Vec<String>) -> IntegrityStatus {
     if rows.len() == 1 && rows[0] == "ok" {
         return IntegrityStatus::Ok;
@@ -48,11 +43,6 @@ async fn read_integrity_check(conn: &TrackedConnection) -> DbResult<IntegritySta
     Ok(classify_integrity(out))
 }
 
-/// Rebuild each named index from its recorded schema DDL.
-///
-/// Auto-created UNIQUE/PRIMARY KEY indexes have no stored `CREATE INDEX` SQL, so
-/// they cannot safely be dropped and recreated this way. Treat them as
-/// unrecoverable instead of silently skipping a named integrity failure.
 async fn rebuild_indexes(conn: &TrackedConnection, names: &[String]) -> DbResult<()> {
     for name in names {
         let mut rows = conn
@@ -84,46 +74,23 @@ async fn rebuild_indexes(conn: &TrackedConnection, names: &[String]) -> DbResult
     Ok(())
 }
 
-/// Cadence for the whole-database integrity sweep. Verifying every index reads
-/// the whole file, about eight minutes for a 31 GB database, far too much to pay
-/// on every boot for drift that accumulates over weeks.
 const INTEGRITY_SWEEP_INTERVAL_SECS: i64 = 7 * 24 * 60 * 60;
 
-/// What a whole-database integrity sweep found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum IntegritySweepOutcome {
-    /// The previous sweep is still inside the cadence window; nothing was read.
     Skipped,
     Clean,
-    /// Index-entry drift was found, and rebuilding those indexes cleared it.
     Repaired(Vec<String>),
-    /// Index-entry drift survived the rebuild, or a named index had no recorded
-    /// DDL to rebuild from (an auto-index).
     Unrepaired(Vec<String>),
-    /// Something other than index-entry drift. Reported, never repaired.
     Corrupt(Vec<String>),
-    /// `integrity_check` was clean, but a trigger, view or index is recorded
-    /// twice in `sqlite_master`, or its text differs from what the migration
-    /// chain creates on an empty database (see [`schema_object_drift`]).
-    /// Reported, never repaired. On a store whose `integrity_check` also fails,
-    /// that outcome is returned and these findings are in the log.
     SchemaDrift(Vec<String>),
 }
 
-/// Verify the whole database and repair recoverable index-entry drift.
-///
-/// This is maintenance, not a gate: every outcome is a log line plus a recorded
-/// sweep timestamp, and nothing here can fail a boot. Migrations verify their own
-/// blast radius (see [`RebuildCheck`]), so whole-database verification has no
-/// reason to sit on the startup path, where its cost scales with the database
-/// rather than with the work being done.
 pub async fn run_integrity_sweep(db: &LocalDb) -> DbResult<IntegritySweepOutcome> {
     if !integrity_sweep_due(db).await? {
         return Ok(IntegritySweepOutcome::Skipped);
     }
 
-    // Before the maintenance read opens: building the chain's schema takes
-    // seconds, and no checkpoint folds while that read is open.
     let schema = match schema_object_drift(db, TURSO_MIGRATIONS).await {
         Ok(findings) => findings,
         Err(error) => {
@@ -132,8 +99,6 @@ pub async fn run_integrity_sweep(db: &LocalDb) -> DbResult<IntegritySweepOutcome
         }
     };
 
-    // Declared, so every checkpoint skips its fold rather than draining against
-    // a statement that cannot yield, and the gate watch names it.
     let conn = db
         .connect_maintenance(super::local_db::MaintenanceRead::IntegritySweep)
         .await?;
@@ -185,14 +150,10 @@ pub async fn run_integrity_sweep(db: &LocalDb) -> DbResult<IntegritySweepOutcome
         }
     };
 
-    // Recorded for every outcome, including the bad ones: a database that reports
-    // corruption should not re-pay a whole-database verification on every boot.
     record_integrity_sweep(db).await?;
     Ok(outcome)
 }
 
-/// Whether the cadence calls for a sweep: none recorded, or the last one at
-/// least [`INTEGRITY_SWEEP_INTERVAL_SECS`] ago. One row read.
 pub async fn integrity_sweep_due(db: &LocalDb) -> DbResult<bool> {
     db.query_one(
         "SELECT last_swept_at IS NULL OR last_swept_at <= unixepoch() - ?1
@@ -203,7 +164,6 @@ pub async fn integrity_sweep_due(db: &LocalDb) -> DbResult<bool> {
     .await
 }
 
-/// How long ago the last sweep was recorded, or `None` when none ever was.
 pub async fn integrity_sweep_since_last(db: &LocalDb) -> DbResult<Option<std::time::Duration>> {
     db.query_one(
         "SELECT unixepoch() - last_swept_at FROM integrity_sweep_state WHERE id = 1",
@@ -226,7 +186,6 @@ async fn record_integrity_sweep(db: &LocalDb) -> DbResult<()> {
     .map(|_| ())
 }
 
-/// One trigger, view or explicit index as `sqlite_master` records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SchemaObject {
     kind: String,
@@ -234,11 +193,6 @@ struct SchemaObject {
     sql: String,
 }
 
-/// Every trigger, view and explicit index, in creation order. Tables are left
-/// out: a table a later migration rebuilds or alters is stored in that
-/// statement's rendering, which differs from a fresh chain's in quoting as well
-/// as whitespace, and its shape is what `integrity_check` and the migrations'
-/// own checks already cover.
 async fn schema_objects(db: &LocalDb) -> DbResult<Vec<SchemaObject>> {
     db.query_all(
         "SELECT type, name, sql FROM sqlite_master \
@@ -255,9 +209,6 @@ async fn schema_objects(db: &LocalDb) -> DbResult<Vec<SchemaObject>> {
     .await
 }
 
-/// The triggers, views and indexes `lineage` creates on an empty database,
-/// built in a scratch database that is removed afterwards, and so is opened
-/// without `fsync`.
 async fn expected_schema_objects(lineage: &[Migration]) -> DbResult<Vec<SchemaObject>> {
     let scratch = tempfile::tempdir()?;
     let db = LocalDb::open_scratch(scratch.path().join("expected-schema.db")).await?;
@@ -265,16 +216,6 @@ async fn expected_schema_objects(lineage: &[Migration]) -> DbResult<Vec<SchemaOb
     schema_objects(&db).await
 }
 
-/// Duplicated, stale, missing and unknown schema objects in `db`.
-///
-/// A migration that drops and recreates an object can be recorded as applied
-/// while the database keeps the old definition: on 11-27 the production store
-/// held 0438's text for the three triggers 0455 redefines, two rows each, and
-/// nothing reported it (cairn/7751). Two `sqlite_master` rows for one
-/// `(type, name)` are reported on any database. The text comparison needs the
-/// database to be at the head of `lineage`, since an older ledger legitimately
-/// holds older definitions, and builds the expectation by migrating a scratch
-/// database, which takes seconds; the sweep's weekly cadence is what affords it.
 async fn schema_object_drift(db: &LocalDb, lineage: &[Migration]) -> DbResult<Vec<String>> {
     let store = schema_objects(db).await?;
     let at_head = match lineage.last() {
@@ -298,9 +239,6 @@ async fn schema_object_drift(db: &LocalDb, lineage: &[Migration]) -> DbResult<Ve
     Ok(schema_object_findings(&store, Some(&expected)))
 }
 
-/// What [`schema_object_drift`] reports, given the database's objects and, when
-/// the text is compared, the chain's. Two renderings of one statement that
-/// differ only in whitespace are the same object (see [`normalized_sql`]).
 fn schema_object_findings(
     store: &[SchemaObject],
     expected: Option<&[SchemaObject]>,
@@ -360,10 +298,6 @@ fn schema_object_findings(
     findings
 }
 
-/// The triggers, views and indexes `sql` drops, as `(type, name)`.
-///
-/// A word scan, not a parse: a `DROP` mentioned in a comment is read too, which
-/// only adds a name to [`refuse_duplicated_drops`]' check.
 fn dropped_schema_objects(sql: &str) -> Vec<(&'static str, String)> {
     let words: Vec<&str> = sql.split_whitespace().collect();
     let mut dropped = Vec::new();
@@ -404,16 +338,6 @@ fn dropped_schema_objects(sql: &str) -> Vec<(&'static str, String)> {
     dropped
 }
 
-/// Fail a migration that leaves an object it drops recorded more than once.
-///
-/// `DROP TRIGGER`, `DROP VIEW` and `DROP INDEX` delete the first matching
-/// `sqlite_schema` row and the engine's in-memory object. On a database that
-/// already records the object twice the drop leaves one old row behind, the
-/// migration's `CREATE` adds its own beside it, and the migration would commit
-/// with the old definition still on disk. No SQL can remove that row
-/// (`sqlite_schema` refuses direct writes), so the migration is refused rather
-/// than recorded as applied. Runs inside the migration's transaction, so a
-/// refusal rolls it back.
 async fn refuse_duplicated_drops(conn: &TrackedConnection, sql: &str) -> DbResult<()> {
     let mut duplicated = Vec::new();
     for (kind, name) in dropped_schema_objects(sql) {
@@ -443,11 +367,6 @@ async fn refuse_duplicated_drops(conn: &TrackedConnection, sql: &str) -> DbResul
     )))
 }
 
-/// Best-effort, one-shot index-drift repair for a freshly imported database.
-///
-/// Returns the names of any rebuilt indexes. Errors only when a genuinely
-/// unrecoverable problem is found or a rebuild fails; import callers can log and
-/// continue so the normal migration path surfaces real corruption.
 pub async fn repair_index_entry_drift(db: &LocalDb) -> DbResult<Vec<String>> {
     let conn = db.connect().await?;
     match read_integrity_check(&conn).await? {
@@ -468,29 +387,9 @@ pub async fn repair_index_entry_drift(db: &LocalDb) -> DbResult<Vec<String>> {
     }
 }
 
-/// What [`MigrationRunner::run_fk_off`] verifies before committing a table-rebuild
-/// migration.
-///
-/// The rebuild's own `INSERT INTO <new> SELECT ... FROM <old>` already enforces
-/// the new table's NOT NULL, CHECK, and PRIMARY KEY constraints on every row it
-/// writes, and `CREATE INDEX` builds each index from those same rows. The
-/// residual risk is rows lost or duplicated in transit — a `SELECT` that silently
-/// filters, a join that fans out, a truncated copy — which a count comparison
-/// catches at a cost proportional to the tables the migration touched rather than
-/// to the whole database.
-///
-/// Declared per migration rather than sniffed from the SQL: the rebuilt table
-/// names are only mostly inferable (most rebuilds use a `_new` suffix, 0118
-/// inverts that with `_legacy`, and 0038 rebuilds nothing at all), so a regex
-/// would silently verify nothing whenever an author deviated.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RebuildCheck {
-    /// Every source row is carried across. The post-rebuild count must equal the
-    /// count taken inside the transaction before the migration SQL ran.
     Conserved(&'static str),
-    /// The migration intentionally drops or filters rows, so no count relation
-    /// holds. The table is still scanned, so a structurally broken btree fails the
-    /// migration instead of committing.
     Reshaped(&'static str),
 }
 
@@ -511,37 +410,16 @@ async fn count_rows(conn: &TrackedConnection, table: &str) -> DbResult<i64> {
         .i64(0)
 }
 
-/// Digits in the version that opens every migration filename stem.
 const VERSION_DIGITS: usize = 4;
 
-/// The `NNNN` version at the head of a migration filename stem.
-///
-/// A migration's identity is written once, as the name of its SQL file. The
-/// `migration!` macro in `storage/migrations.rs` passes that one stem here, to
-/// [`name_from_stem`], and to `include_str!`, so the registered version, the
-/// registered name, and the embedded file cannot disagree with each other. A
-/// stem that is not `NNNN_name` fails the build instead of registering a
-/// migration under a version nobody wrote.
 pub(crate) const fn version_from_stem(stem: &'static str) -> &'static str {
     split_stem(stem).0
 }
 
-/// The `name` following the version in a migration filename stem.
-///
-/// See [`version_from_stem`] for why both halves come from one string.
 pub(crate) const fn name_from_stem(stem: &'static str) -> &'static str {
     split_stem(stem).1
 }
 
-/// Splits `NNNN_name` into its version and name, rejecting anything else.
-///
-/// A provisional stem, `NEXT_name` or `NEXT<k>_name`, is a migration the landing
-/// has not numbered yet (see `storage/migration_files.rs`). Its version is the
-/// whole stem: unique, never a real number, and replaced by the bound number
-/// when the landing renames the file. [`MigrationRunner::run`] adopts a row
-/// recorded under it once that happens.
-///
-/// Const so that every rejection is a compile error at the registration site.
 const fn split_stem(stem: &'static str) -> (&'static str, &'static str) {
     let bytes = stem.as_bytes();
     if is_provisional_bytes(bytes) {
@@ -580,25 +458,18 @@ const fn split_stem(stem: &'static str) -> (&'static str, &'static str) {
     }
 
     let (version, rest) = bytes.split_at(VERSION_DIGITS);
-    // `rest` opens with the `_` separator asserted above.
     let (_, name) = rest.split_at(1);
     (as_str(version), as_str(name))
 }
 
-/// Whether `stem` opens with the provisional `NEXT` prefix.
 const fn is_provisional_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[0] == b'N' && bytes[1] == b'E' && bytes[2] == b'X' && bytes[3] == b'T'
 }
 
-/// Whether a recorded or registered version is a provisional stem rather than a
-/// bound number.
 pub(crate) fn is_provisional_version(version: &str) -> bool {
     is_provisional_bytes(version.as_bytes())
 }
 
-/// Reinterprets a stem slice as `str`. Both slices are cut at ASCII boundaries
-/// of an already-valid `str`, so the error arm is unreachable in practice and
-/// exists only because `const` code cannot `unwrap`.
 const fn as_str(bytes: &'static [u8]) -> &'static str {
     match std::str::from_utf8(bytes) {
         Ok(text) => text,
@@ -611,47 +482,23 @@ pub struct Migration {
     pub(crate) version: &'static str,
     pub(crate) name: &'static str,
     sql: &'static str,
-    /// When true, run this migration with foreign-key enforcement disabled.
-    ///
-    /// libsql has no usable `ALTER TABLE ... DROP COLUMN` and enforces
-    /// `PRAGMA foreign_keys = ON` on every connection. Dropping an FK-child
-    /// column, or rebuilding a table that other tables reference, therefore
-    /// requires a full table rebuild with enforcement off. `PRAGMA foreign_keys`
-    /// is a no-op inside an open transaction, so the runner toggles it *before*
-    /// `BEGIN` on a dedicated connection.
     fk_off: bool,
-    /// Tables whose rebuild this migration wants verified before it commits. Only
-    /// meaningful for `fk_off` migrations; see [`RebuildCheck`].
     verify: &'static [RebuildCheck],
 }
 
 impl Migration {
-    /// The registered name, as [`MigrationRunner::run`] reports it on apply.
-    ///
-    /// A test that stages a database at one specific migration selects it by
-    /// name through this accessor. A positional selector — an index, or
-    /// `split_last` on the registry — names a different migration the moment a
-    /// later one is appended, and retargets the test silently rather than
-    /// failing it.
     pub fn name(&self) -> &'static str {
         self.name
     }
 
-    /// The migration's SQL, so a test can replay a backfill it carries against
-    /// rows it seeds, under whatever number the landing gives the file.
     pub fn sql(&self) -> &'static str {
         self.sql
     }
 
-    /// The lineage position this migration occupies, which is also the numeric
-    /// prefix of its SQL filename. Exposed so a test can migrate a database to
-    /// the state that preceded a given migration and assert what it did.
     pub const fn version(&self) -> &'static str {
         self.version
     }
 
-    /// A standard migration, applied inside the normal exclusive transaction
-    /// with foreign keys enforced.
     pub const fn new(version: &'static str, name: &'static str, sql: &'static str) -> Self {
         Self {
             version,
@@ -662,12 +509,6 @@ impl Migration {
         }
     }
 
-    /// A migration that rebuilds FK-referenced tables and must run with foreign
-    /// keys disabled. See the [`Migration::fk_off`] field docs.
-    ///
-    /// `verify` states what the rebuild is expected to preserve; it is a required
-    /// parameter so every call site declares its intent rather than inheriting a
-    /// default that quietly verifies nothing. See [`RebuildCheck`].
     pub(crate) const fn rebuild_fk_off(
         version: &'static str,
         name: &'static str,
@@ -684,10 +525,6 @@ impl Migration {
     }
 }
 
-/// A digest of everything that determines what `migrations` build: each entry's
-/// version, name, SQL, and foreign-key mode, in order. Two chains share a
-/// fingerprint only when replaying them is the same experiment, which is what
-/// lets a migrated test template be reused across processes.
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn chain_fingerprint(migrations: &[Migration]) -> String {
     use sha2::{Digest, Sha256};
@@ -702,29 +539,20 @@ pub(crate) fn chain_fingerprint(migrations: &[Migration]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// This file, as a statement's `Location` names it. The plan audit skips the
-/// runner's statements by it: they run against a schema still being built.
 pub(crate) const RUNNER_FILE: &str = file!();
 
-/// A migration [`MigrationRunner::run_observed`] is about to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationStep<'a> {
-    /// `version_name`, the label [`MigrationRunner::run`] reports once applied.
     pub label: &'a str,
-    /// One-based position among the migrations this run applies.
     pub position: usize,
-    /// How many migrations this run applies.
     pub of: usize,
 }
 
-/// What one registered migration needs from this run.
 enum Planned<'a> {
-    /// Re-key a row recorded under a provisional stem; no SQL runs.
     Adopt {
         provisional_version: String,
         migration: &'a Migration,
     },
-    /// Run the migration's SQL and record it.
     Apply(&'a Migration),
 }
 
@@ -744,9 +572,6 @@ impl MigrationRunner {
         self.run_observed(db, |_| {}).await
     }
 
-    /// The migrations [`run`](Self::run) would apply to `db`, labelled as `run`
-    /// reports them, without applying anything. `db` must already carry the
-    /// migration ledger.
     pub async fn pending(&self, db: &LocalDb) -> DbResult<Vec<String>> {
         let (recorded, provisional) = self.applied_versions(db).await?;
         Ok(self
@@ -761,14 +586,6 @@ impl MigrationRunner {
             .collect())
     }
 
-    /// [`run`](Self::run), telling `observe` about each migration just before it
-    /// applies.
-    ///
-    /// Only migrations whose SQL actually runs are reported, and `of` counts
-    /// exactly those: an already-recorded entry costs nothing and an adopted
-    /// provisional one is a single-row update. One migration can take minutes on
-    /// a large database, so this is what lets a booting host say which one it is
-    /// waiting on instead of going silent.
     pub async fn run_observed<F>(&self, db: &LocalDb, mut observe: F) -> DbResult<Vec<String>>
     where
         F: FnMut(MigrationStep<'_>) + Send,
@@ -782,9 +599,6 @@ impl MigrationRunner {
         )
         .await?;
 
-        // Read the ledger once, up front, rather than re-asking it per migration.
-        // The chain is well over a hundred entries long and every one of those
-        // lookups put the same single-row question to the same table.
         let (recorded, provisional) = self.applied_versions(db).await?;
         let plan = self.plan(recorded, provisional);
         let of = plan
@@ -821,11 +635,6 @@ impl MigrationRunner {
         Ok(applied)
     }
 
-    /// Decide, against the ledger as read, what each registered migration needs.
-    ///
-    /// The ledger copy is kept current as the plan is built, so a version listed
-    /// twice is still applied exactly once, and a provisional row adopted early
-    /// in the chain is no longer counted as recorded later in it.
     fn plan(
         &self,
         mut recorded: HashSet<String>,
@@ -836,10 +645,6 @@ impl MigrationRunner {
             if recorded.contains(migration.version) {
                 continue;
             }
-            // A database that applied a migration while it was still `NEXT_name`
-            // (a dev database on its branch) meets it again under the number the
-            // landing bound. Same name, same SQL: re-key the row rather than run
-            // the migration a second time.
             if !is_provisional_version(migration.version) {
                 if let Some(provisional_version) = provisional.remove(migration.name) {
                     recorded.remove(&provisional_version);
@@ -857,7 +662,6 @@ impl MigrationRunner {
         plan
     }
 
-    /// Apply a migration inside the normal exclusive transaction.
     async fn run_standard(&self, db: &LocalDb, migration: &Migration) -> DbResult<()> {
         let version = migration.version.to_string();
         let name = migration.name.to_string();
@@ -897,41 +701,9 @@ impl MigrationRunner {
         })
     }
 
-    /// Apply a migration with foreign-key enforcement disabled.
-    ///
-    /// Used for table rebuilds that drop FK-child columns or recreate tables
-    /// that other tables reference. The connection toggles
-    /// `PRAGMA foreign_keys = OFF` *before* opening the transaction (the pragma
-    /// is ignored once a transaction is open), performs the rebuild inside an
-    /// explicit `BEGIN`/`COMMIT`, verifies the migration's declared
-    /// [`RebuildCheck`]s, records the version, and restores enforcement. libsql
-    /// does not implement `PRAGMA foreign_key_check`, so referential integrity is
-    /// guaranteed by the migration's construction (a full rebuild leaving no
-    /// surviving references to dropped tables).
-    ///
-    /// The verification is proportional to the migration. A rebuild's own
-    /// `INSERT INTO <new> SELECT ... FROM <old>` enforces the new table's NOT
-    /// NULL, CHECK, and PRIMARY KEY constraints on every row it writes, and each
-    /// `CREATE INDEX` builds from those same freshly written rows, so constraint
-    /// soundness and index construction are already proven inside this
-    /// transaction. What remains is rows lost or duplicated in transit, which the
-    /// count comparison catches.
-    ///
-    /// Deliberately no whole-database `PRAGMA integrity_check` or `quick_check`
-    /// here. Both scale with the whole database rather than the migration's blast
-    /// radius, and both report pre-existing index-entry drift from unrelated
-    /// tables — which attributed that drift to whatever rebuild happened to run
-    /// next, and, on an auto-index with no recorded DDL to rebuild from, would
-    /// have failed the migration and bricked startup (CAIRN-3103).
-    /// Whole-database verification lives in [`run_integrity_sweep`], which
-    /// reports rather than gates. The version record is committed atomically with
-    /// the rebuild, so a crash leaves the migration entirely unapplied and a
-    /// re-run is a clean retry.
     async fn run_fk_off(&self, db: &LocalDb, migration: &Migration) -> DbResult<()> {
         let label = format!("{}_{}", migration.version, migration.name);
         let conn = db.connect().await?;
-        // Must precede BEGIN: connect() set foreign_keys = ON, and the pragma is
-        // a no-op inside an open transaction.
         conn.execute("PRAGMA foreign_keys = OFF", ())
             .await
             .map_err(|e| {
@@ -941,8 +713,6 @@ impl MigrationRunner {
         let outcome: DbResult<()> = async {
             conn.execute("BEGIN", ()).await?;
 
-            // Snapshot inside the transaction, before the rebuild, so the
-            // comparison is against the exact rows the migration carries across.
             let mut before = Vec::with_capacity(migration.verify.len());
             for check in migration.verify {
                 before.push(count_rows(&conn, check.table()).await?);
@@ -995,8 +765,6 @@ impl MigrationRunner {
         }
     }
 
-    /// Re-key a row recorded under a provisional stem to the version the landing
-    /// bound for the same migration.
     async fn adopt(
         &self,
         db: &LocalDb,
@@ -1022,8 +790,6 @@ impl MigrationRunner {
         Ok(())
     }
 
-    /// Every migration version the ledger already records, and the provisional
-    /// ones among them by migration name.
     async fn applied_versions(
         &self,
         db: &LocalDb,
@@ -1072,8 +838,6 @@ mod tests {
         }
     }
 
-    /// The weekly cadence on `integrity_sweep_state`: due when never swept, not
-    /// due right after a sweep, due again a full interval later.
     #[tokio::test]
     async fn the_integrity_sweep_is_due_weekly() {
         let db = LocalDb::open_migrated_for_test(tempdir().unwrap().keep().join("cadence.db"))
@@ -1119,8 +883,6 @@ mod tests {
         }
     }
 
-    /// A second row for one object is reported whatever the ledger says; the
-    /// text is compared, modulo whitespace, only against a chain's schema.
     #[test]
     fn schema_findings_name_duplicated_stale_unknown_and_missing_objects() {
         let old = "CREATE TRIGGER t BEFORE UPDATE OF a ON x BEGIN SELECT 1; END";
@@ -1185,9 +947,6 @@ mod tests {
         assert!(!is_provisional_version("0205"));
     }
 
-    /// A dev database that applied `NEXT_items` on its branch meets the same
-    /// migration as `9002_items` once the landing binds it: the row is re-keyed
-    /// and the SQL, which would fail a second time, is not run again.
     #[tokio::test]
     async fn a_provisional_row_is_adopted_by_name_and_not_re_applied() {
         let db = test_db("adopt-provisional.db").await;
@@ -1205,7 +964,6 @@ mod tests {
         assert!(applied.is_empty(), "adopted, not re-applied: {applied:?}");
         assert_eq!(recorded_versions(&db).await, vec!["9002".to_string()]);
 
-        // An unrelated provisional row is left alone.
         let other = MigrationRunner::new(vec![Migration::new(
             "NEXT_other",
             "other",
@@ -1230,9 +988,6 @@ mod tests {
         );
     }
 
-    /// The observer hears about exactly the migrations whose SQL runs, in order,
-    /// numbered against that count: recorded entries and adopted provisional
-    /// rows are neither reported nor counted.
     #[tokio::test]
     async fn run_observed_reports_each_applied_migration_against_the_pending_count() {
         let db = test_db("observed.db").await;
@@ -1350,7 +1105,6 @@ mod tests {
         ));
     }
 
-    /// Seed a three-row `items` table for the rebuild-verification tests.
     async fn seeded_items_db(name: &str) -> LocalDb {
         let db = test_db(name).await;
         db.execute_batch(
@@ -1362,15 +1116,12 @@ mod tests {
         db
     }
 
-    /// A full create-copy-drop-rename rebuild of `items` carrying every row.
     const CONSERVING_REBUILD: &str = "
         CREATE TABLE items_new (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
         INSERT INTO items_new (id, label) SELECT id, label FROM items;
         DROP TABLE items;
         ALTER TABLE items_new RENAME TO items;";
 
-    /// The same rebuild with a filter that silently drops a row — the exact
-    /// failure mode the count comparison exists to catch.
     const LOSSY_REBUILD: &str = "
         CREATE TABLE items_new (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
         INSERT INTO items_new (id, label) SELECT id, label FROM items WHERE id < 3;
@@ -1427,8 +1178,6 @@ mod tests {
             .await
             .unwrap_err();
 
-        // The rollback is the point: the migration is unrecorded and the original
-        // rows survive, so a re-run is a clean retry.
         assert!(recorded_versions(&db).await.is_empty());
         assert_eq!(item_count(&db).await, 3);
     }
@@ -1470,7 +1219,6 @@ mod tests {
         assert!(recorded_versions(&db).await.is_empty());
     }
 
-    /// Open `path` for `lineage`, apply it, and close the store again.
     async fn migrate_with(path: &std::path::Path, lineage: &[Migration]) {
         let db = LocalDb::open_lineage(path, lineage).await.unwrap();
         MigrationRunner::new(lineage.to_vec())
@@ -1479,7 +1227,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Every file in `dir`, by name, with its bytes.
     fn store_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         std::fs::read_dir(dir)
             .unwrap()
@@ -1500,10 +1247,6 @@ mod tests {
         }
     }
 
-    /// A store a newer build migrated is refused by a build that lacks one of its
-    /// migrations, by name, and the refused open changes nothing on disk: the
-    /// store's files are byte-for-byte what they were before the open, so no
-    /// pragma, ledger table, or migration of the older build reached them.
     #[tokio::test]
     async fn a_store_a_newer_build_migrated_is_refused_untouched() {
         let dir = tempdir().unwrap().keep();
@@ -1517,8 +1260,6 @@ mod tests {
         migrate_with(&path, &[first, retired]).await;
         let before = store_files(&dir);
 
-        // The older build carries a provisional migration of its own; it must
-        // not apply against the newer store.
         let older = [
             first,
             Migration::new("NEXT_older", "older", "CREATE TABLE older (id INTEGER);"),
@@ -1534,7 +1275,6 @@ mod tests {
             "a refused open must leave the store's files exactly as they were"
         );
 
-        // The build that migrated it, and any newer one, still opens it.
         let db = LocalDb::open_lineage(&path, &[first, retired])
             .await
             .unwrap();
@@ -1544,10 +1284,6 @@ mod tests {
         );
     }
 
-    /// Apply order is authored, not numeric: a newer build can apply a
-    /// lower-numbered migration after a higher one both builds share. The store
-    /// and the older build then have the same highest number, and the older
-    /// build must still be refused for the migration it lacks.
     #[tokio::test]
     async fn the_refusal_holds_when_apply_order_is_not_numeric() {
         let dir = tempdir().unwrap().keep();
@@ -1563,8 +1299,6 @@ mod tests {
         assert_eq!(refused_unknown(error), vec!["9002_late".to_string()]);
     }
 
-    /// A newer build opens an older store and upgrades it; a new store, and a
-    /// dev store holding an unrelated provisional row, open too.
     #[tokio::test]
     async fn a_build_opens_new_older_and_provisional_stores() {
         let dir = tempdir().unwrap().keep();

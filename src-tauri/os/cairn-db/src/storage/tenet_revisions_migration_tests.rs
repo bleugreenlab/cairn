@@ -1,7 +1,3 @@
-//! The `tenet_revisions` migration (cairn/9373) gives every tenet its revision
-//! 1 and folds each tenet's errata, oldest first, into the revisions after it,
-//! leaving the newest as the text in force.
-
 use super::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 
 async fn migrate(db: &LocalDb) {
