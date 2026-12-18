@@ -1,5 +1,3 @@
-//! Compact schema discovery shared by the application and thread databases.
-
 use cairn_core_base::threads::db_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
 use cairn_db::storage::{DbResult, LocalDb};
 
@@ -7,8 +5,6 @@ pub const OVERVIEW_DEFAULT_TABLES: usize = 40;
 pub const OVERVIEW_MAX_TABLES: usize = 200;
 const OVERVIEW_MAX_COLUMNS: usize = 8;
 
-/// Whether `name` is schema Cairn owns: the `_cairn_` contract, the migration
-/// ledger, and the app-known starter record.
 pub fn is_cairn_owned(name: &str) -> bool {
     name.starts_with("_cairn_")
         || name == "cairn_schema_migrations"
@@ -19,12 +15,10 @@ pub fn is_cairn_owned(name: &str) -> bool {
 pub struct OverviewParams {
     pub table: Option<String>,
     pub offset: usize,
-    /// `None`: every table past `offset`.
     pub limit: Option<usize>,
 }
 
 impl OverviewParams {
-    /// The tables this overview lists: the one `table` names, or the window.
     fn select(&self, tables: Vec<String>) -> Vec<String> {
         match &self.table {
             Some(table) => tables.into_iter().filter(|name| name == table).collect(),
@@ -39,9 +33,6 @@ impl OverviewParams {
     }
 }
 
-/// Render the database catalog as recreatable SQL. SQLite's catalog retains the
-/// original object definitions; ordering here makes the projection stable and
-/// places tables before objects that depend on them.
 pub async fn render_source(db: &LocalDb) -> DbResult<String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -91,20 +82,12 @@ pub struct SchemaOverview {
     pub shown_tables: usize,
 }
 
-/// Describe the user tables a page selects, without scanning any of them.
-///
-/// A table's size is its rowid high-water (`max(rowid)`, a seek to the last
-/// b-tree entry), never `COUNT(*)`: on the production file a count is a full
-/// walk of millions of rows through a cold page cache. Each table is described
-/// in its own short read, so no connection or snapshot is held across tables.
 pub async fn render_overview(db: &LocalDb, params: &OverviewParams) -> DbResult<SchemaOverview> {
     let mut catalog = read_catalog(db).await?;
     let total_tables = catalog.tables.len();
     let selected = params.select(catalog.tables);
 
     let detail = params.table.is_some();
-    // The newest storage census's live-row estimates, from one stored row; a
-    // database with no census (a thread's, or one too young) shows none.
     let census = cairn_db::storage::census::latest_table_rows(db)
         .await
         .ok()
@@ -136,17 +119,10 @@ pub async fn render_overview(db: &LocalDb, params: &OverviewParams) -> DbResult<
 type IndexEntry = (String, Option<String>);
 
 struct Catalog {
-    /// Listed tables: the app-known starter record first, then the rest by
-    /// name.
     tables: Vec<String>,
-    /// Every index in the catalog by its table, each list ordered by index
-    /// name. Read from `sqlite_schema` itself so no kind of index (non-unique,
-    /// partial, expression) is filtered out; constraint autoindexes have no
-    /// SQL text.
     indexes: std::collections::HashMap<String, Vec<IndexEntry>>,
 }
 
-/// The user tables and every index, in one statement outside any transaction.
 async fn read_catalog(db: &LocalDb) -> DbResult<Catalog> {
     let objects = db
         .query_all(
@@ -177,21 +153,16 @@ async fn read_catalog(db: &LocalDb) -> DbResult<Catalog> {
             catalog.tables.push(name);
         }
     }
-    // Stable, so each half keeps its name order.
     catalog
         .tables
         .sort_by_key(|name| !cairn_core_base::threads::db_schema::is_app_table(name));
     Ok(catalog)
 }
 
-/// The statement that sizes a table: an index-only seek to the last rowid.
 fn rowid_high_water_sql(quoted_table: &str) -> String {
     format!("SELECT max(rowid) FROM {quoted_table}")
 }
 
-/// The size note beside a table: its rowid high-water, and the census's
-/// live-row estimate with the census's date when there is one. The high-water
-/// is an upper bound that drifts above the live rows as evictors delete.
 fn size_note(high_water: Option<i64>, counted: Option<(i64, i64)>) -> String {
     let Some(rowid) = high_water else {
         return " — empty".to_string();
@@ -208,8 +179,6 @@ fn size_note(high_water: Option<i64>, counted: Option<(i64, i64)>) -> String {
     }
 }
 
-/// One table's overview lines, read in a read of its own. `counted` is the
-/// storage census's `(rows, taken_at)` for the table.
 async fn describe_table(
     db: &LocalDb,
     table: String,
@@ -256,9 +225,7 @@ async fn describe_table(
                 columns.push(format!("… {omitted} more → ?table={table}"));
             }
 
-            // A declared column named `rowid` shadows the rowid, and its max
-            // would be a scan of an unindexed column; such a table goes
-            // unsized rather than scanned.
+            // WHY: A declared rowid shadows the hidden key, turning this seek into a scan.
             let size = if names.iter().any(|name| name.eq_ignore_ascii_case("rowid")) {
                 String::new()
             } else {
@@ -294,22 +261,6 @@ async fn describe_table(
     .await
 }
 
-/// The overview as one JSON document, for a program that lays a database out
-/// (the app's database browser) rather than a reader. The listing names each
-/// table with its size and primary key; with `table`, that table carries every
-/// column (declared type, nullability, default, whether it is the key, whether
-/// SQLite generates it, whether an insert must name it) and every index.
-/// Columns are computed by the row engine's own [`TableShape`], so the document
-/// says exactly what a row write will be held to. A table's size is its rowid
-/// high-water, as in [`render_overview`] and for the same reason, never a
-/// count; it is null for an empty table and for one a declared `rowid` column
-/// shadows. `root` is the store's canonical URI, and `writable` whether it takes
-/// row writes at all.
-///
-/// A writable store is a thread's, which is small and bounded, so each of its
-/// tables also carries `rows`, the exact count, in the same short read: a
-/// rowid high-water is no size at all for a table a service rewrites. The
-/// application database (never writable) is never counted.
 pub async fn overview_document(
     db: &LocalDb,
     params: &OverviewParams,
@@ -344,8 +295,6 @@ pub async fn overview_document(
     })
 }
 
-/// One table's entry in the overview document, read in a read of its own.
-/// `count` adds the table's exact `rows`.
 async fn table_document(
     db: &LocalDb,
     table: String,
@@ -422,15 +371,12 @@ async fn table_document(
     .await
 }
 
-/// One index as `[unique] [partial] index NAME (TERMS) [WHERE PREDICATE]`.
 async fn render_index(
     conn: &cairn_db::storage::TrackedConnection,
     name: &str,
     sql: Option<String>,
 ) -> DbResult<String> {
     let Some(sql) = sql else {
-        // An autoindex backs a PRIMARY KEY or UNIQUE constraint: unique, plain
-        // columns, never partial.
         let mut rows = conn
             .query(
                 &format!("PRAGMA index_info({})", quote_identifier(name)),
@@ -527,8 +473,6 @@ mod tests {
     async fn source_replays_autoincrement_without_exporting_engine_storage() {
         let dir = tempfile::tempdir().unwrap();
         let db = LocalDb::open(dir.path().join("sequence.db")).await.unwrap();
-        // MVCC databases cannot host virtual tables. AUTOINCREMENT exercises
-        // the engine-owned storage that a supported user schema actually adds.
         db.execute_batch("CREATE TABLE docs(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT);")
             .await
             .unwrap();
@@ -589,7 +533,6 @@ mod tests {
         }
     }
 
-    /// The index lines of a `?table=` detail, by index name.
     fn listed_indexes(body: &str) -> Vec<(String, String)> {
         let mut indexes: Vec<(String, String)> = body
             .lines()
@@ -654,7 +597,6 @@ mod tests {
         assert_eq!(db.read_transaction_count() - before, 1);
     }
 
-    /// `(addr, opcode, p2)` of each instruction in `sql`'s compiled program.
     async fn program(db: &LocalDb, sql: &str) -> Vec<(i64, String, i64)> {
         db.query_all(format!("EXPLAIN {sql}"), (), |row| {
             Ok((
@@ -667,9 +609,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Whether a program loops over rows: some `Next`/`Prev` back-edge whose
-    /// body has no unconditional `Goto` past it. The min/max fast path keeps a
-    /// back-edge but leaves the loop that way after the first row.
     fn iterates_rows(program: &[(i64, String, i64)]) -> bool {
         program.iter().any(|(edge, op, start)| {
             (op == "Next" || op == "Prev")
@@ -679,9 +618,6 @@ mod tests {
         })
     }
 
-    /// The sizing statement compiles, on the pinned engine, to a jump to the
-    /// table's last row that reads one row. The unindexed `max(value)` control
-    /// proves the loop check sees a scan when there is one.
     #[tokio::test]
     async fn rowid_high_water_is_a_seek_not_a_scan() {
         let dir = tempfile::tempdir().unwrap();
@@ -783,7 +719,6 @@ mod tests {
             ])
         );
 
-        // A read-only store (the application database) is never counted.
         let unwritable = overview_document(&db, &params(None), "cairn://db", false)
             .await
             .unwrap();

@@ -1,9 +1,3 @@
-//! The resource tripwire: the resource port a test binary that installs no
-//! resource host builds its orchestrators with. A test that trips it exercises
-//! the resource surface and belongs in cairn-resources, whose test binaries
-//! install the real host. See [`crate::surface_testing`] for why a reach ends
-//! the test process.
-
 use std::sync::Arc;
 
 use cairn_common::query::QueryParam;

@@ -1,29 +1,3 @@
-//! The evaluation worker: one consumer per process, woken by a hint after a
-//! conclusion commits and by a periodic sweep that also serves as the startup
-//! pass and the retry timer.
-//!
-//! Pending rows are the source of truth; the hint only shortens the wait.
-//!
-//! When nothing configured can answer a decision, an event is settled
-//! `skipped` with the refusal as its `last_error`, and the periodic sweep
-//! leaves it there: retrying cannot help until what produced the refusal
-//! changes. The startup pass re-queues them all once ([`requeue_unanswerable`]),
-//! since a restart cannot know what they were refused under; after that each
-//! sweep re-queues a project's refusals only when its decision inputs (the
-//! `decisionModel` setting and the catalog's `decide` offers) differ from
-//! those its owed events were last seen under ([`RefusalInputs`]). A
-//! re-queued event keeps the time it was first settled, and its evidence is
-//! dated by it, so a backfill never reads as fresh work.
-//!
-//! A judge that refuses most of what it is asked is dark, not idle, so
-//! [`RefusalWatch`] warns while refusals pass a small share of judgeable
-//! events.
-//!
-//! An embedding outage is not the event's failure. While the shared embedding
-//! gate is paused or the provider is failing, an event is left exactly as it
-//! was and the next sweep tries again; only a refused request or a failed
-//! judgement spends one of its [`super::MAX_ATTEMPTS`].
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -48,28 +22,18 @@ use crate::tenets::{TenetFilter, TenetStatus, TenetView};
 use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// How many due events one database yields per pass.
 const DRAIN_BATCH: usize = 20;
 
-/// How far back [`RefusalWatch`] counts settled events.
 pub const REFUSAL_WINDOW_SECS: i64 = 6 * 3600;
-/// Refusals in the window below which nothing is raised, whatever the share.
 pub const REFUSAL_MIN: i64 = 3;
-/// The share of judgeable events refused above which the watch raises.
 pub const REFUSAL_RATE: f64 = 0.1;
-/// How often a raised watch repeats its warning while it stays raised.
 pub const REFUSAL_REPEAT_SECS: i64 = 3600;
 
-/// Everything the worker reaches outside its own tables. Production wraps the
-/// orchestrator; tests record calls.
 #[async_trait]
 pub trait EvidenceDeps: Send + Sync {
-    /// This machine's stable id, the owner key of the events it writes.
     fn this_device(&self) -> String;
     fn now(&self) -> i64;
-    /// Every open database: the private one and each team replica.
     async fn dbs(&self) -> Vec<Arc<LocalDb>>;
-    /// Embed `texts` into the resource corpus through the shared embedder.
     async fn embed(&self, purpose: Purpose, texts: Vec<String>) -> Result<Embedded, EmbedFailure>;
     async fn embed_at(
         &self,
@@ -90,30 +54,20 @@ pub trait EvidenceDeps: Send + Sync {
         let _ = generation;
         Ok(None)
     }
-    /// The space resource vectors are stored in now; `None` when no
-    /// embedding offer is selected.
     fn vector_key(&self) -> Option<VectorKey>;
-    /// Answer `decision` about `input` through the models facet's `decide`,
-    /// in `project_id`'s model scope.
     async fn judge(
         &self,
         project_id: &str,
         decision: &DecisionNode,
         input: &str,
     ) -> Result<Decision, DecisionFailure>;
-    /// A fingerprint of what [`Self::judge`] is refused or answered under in
-    /// `project_id`'s scope (`Orchestrator::decision_inputs`).
     async fn decision_inputs(&self, project_id: &str) -> Result<String, String>;
-    /// The digest of merged `commit` in `project_id`'s repository: its patch
-    /// read from the object store, and the stems its tree keeps. `None` when
-    /// the store does not hold the commit.
     async fn merge_digest(
         &self,
         project_id: &str,
         commit: &str,
         anchors: &std::collections::HashSet<String>,
     ) -> Result<Option<MergeDigest>, String>;
-    /// Wake a job that a message was just queued for.
     fn nudge(&self, job_id: &str);
     fn emitter(&self) -> &dyn EventEmitter;
 }
@@ -139,8 +93,6 @@ impl EvidenceDeps for OrchestratorDeps {
     }
 
     async fn embed(&self, purpose: Purpose, texts: Vec<String>) -> Result<Embedded, EmbedFailure> {
-        // Evidence is gathered behind the event that carries it; nobody
-        // waits on it.
         self.embedder
             .embed(Lane::Background, Corpus::Resources, purpose, texts)
             .await
@@ -229,8 +181,6 @@ impl EvidenceDeps for OrchestratorDeps {
     }
 }
 
-/// Start the worker. The first interval tick fires at once, which is the
-/// startup sweep.
 pub fn spawn(orch: Orchestrator) {
     let hint = orch.tenet_evidence_hint();
     cairn_common::task::spawn(async move {
@@ -266,29 +216,16 @@ pub fn spawn(orch: Orchestrator) {
     });
 }
 
-/// What one evaluation came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Processed {
-    /// Settled without a judgement.
     Skipped(&'static str),
-    /// Settled without a judgement because nothing configured can answer a
-    /// decision; carries the refusal, which names the fixes.
     Unanswerable(String),
-    /// Judged; this many evidence rows were stored.
     Done(usize),
-    /// Another writer settled the event first.
     Lost,
-    /// One failed attempt was recorded.
     Failed(String),
-    /// Embedding is paused, failing, or not configured; the event was left
-    /// untouched for the next sweep.
     Deferred(String),
 }
 
-/// Return every event this machine skipped for want of a decision-capable
-/// offer to the queue, in every database. Called once, at startup, when what
-/// those refusals were produced under is unknown; afterwards
-/// [`RefusalInputs`] re-queues only on a change.
 pub async fn requeue_unanswerable(deps: &dyn EvidenceDeps) -> usize {
     let device = deps.this_device();
     let mut requeued = 0;
@@ -306,19 +243,12 @@ pub async fn requeue_unanswerable(deps: &dyn EvidenceDeps) -> usize {
     requeued
 }
 
-/// The decision inputs each project's owed events were last seen under, so
-/// a refusal is re-asked only once the input that produced it has changed.
 #[derive(Debug, Default)]
 pub struct RefusalInputs {
     seen: HashMap<String, String>,
 }
 
 impl RefusalInputs {
-    /// Re-queue the refused events of every project whose decision inputs
-    /// differ from those last seen, then record the current inputs of every
-    /// project with owed events, so the events about to be judged are judged
-    /// under what was recorded. A project seen for the first time is only
-    /// recorded. Reports how many events were re-queued.
     pub async fn requeue_changed(&mut self, deps: &dyn EvidenceDeps) -> usize {
         let device = deps.this_device();
         let mut owed = Vec::new();
@@ -377,20 +307,12 @@ impl RefusalInputs {
     }
 }
 
-/// What [`RefusalWatch`] reports.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefusalSignal {
-    /// Refusals pass [`REFUSAL_RATE`] of judgeable events in the window.
     Raised(RefusalCounts),
-    /// They no longer do.
     Cleared,
 }
 
-/// Notices the judge going dark: raised while, over the last
-/// [`REFUSAL_WINDOW_SECS`], at least [`REFUSAL_MIN`] events were refused and
-/// refusals are more than [`REFUSAL_RATE`] of the events that needed a
-/// judgement. It warns on raising and every [`REFUSAL_REPEAT_SECS`] after.
-/// The counts come from the events table, so a restart sees the same rate.
 #[derive(Debug, Default)]
 pub struct RefusalWatch {
     raised: bool,
@@ -398,7 +320,6 @@ pub struct RefusalWatch {
 }
 
 impl RefusalWatch {
-    /// Apply the rule to one reading.
     pub fn observe(&mut self, counts: RefusalCounts, now: i64) -> Option<RefusalSignal> {
         let over = counts.refused >= REFUSAL_MIN
             && counts.refused as f64 > REFUSAL_RATE * counts.judgeable as f64;
@@ -417,8 +338,6 @@ impl RefusalWatch {
         Some(RefusalSignal::Raised(counts))
     }
 
-    /// Read this machine's counts across every database, apply the rule, and
-    /// log what it signals.
     pub async fn check(&mut self, deps: &dyn EvidenceDeps) -> Option<RefusalSignal> {
         let device = deps.this_device();
         let now = deps.now();
@@ -454,7 +373,6 @@ impl RefusalWatch {
     }
 }
 
-/// Evaluate every due event this machine owns, in every database.
 pub async fn drain_due(deps: &dyn EvidenceDeps) -> Vec<Processed> {
     let device = deps.this_device();
     let mut results = Vec::new();
@@ -473,13 +391,8 @@ pub async fn drain_due(deps: &dyn EvidenceDeps) -> Vec<Processed> {
     results
 }
 
-/// Evaluate one event and settle it.
 pub async fn process(deps: &dyn EvidenceDeps, db: &LocalDb, event: &PendingEvent) -> Processed {
     let evaluation = evaluate(deps, db, event).await;
-    // Read the clock only once the embedding and the judge have returned, so
-    // evidence is dated when it lands; a re-queued refusal is dated by its
-    // first attempt instead (`store`). The wake counts rows, not time edges,
-    // so neither date decides which wake a contradiction counts toward.
     let now = deps.now();
     let settled = match evaluation {
         Ok(Evaluation::Wait(reason)) => {
@@ -537,13 +450,9 @@ pub async fn process(deps: &dyn EvidenceDeps, db: &LocalDb, event: &PendingEvent
 
 enum Evaluation {
     Skip(&'static str),
-    /// Not judgeable yet (a merge whose commit is not recorded); the event
-    /// is left untouched for the next sweep.
     Wait(String),
-    /// No configured offer can answer the decision.
     Unanswerable(String),
     Judged {
-        /// Each verdict worth storing.
         verdicts: Vec<StoredVerdict>,
         model: String,
     },
@@ -553,18 +462,13 @@ enum Evaluation {
 struct StoredVerdict {
     tenet_id: String,
     sign: Sign,
-    /// The measured probability of the chosen option.
     probability: f64,
     measured_by: MeasuredBy,
-    /// A `retires` row's evidence ([`retirement_detail`]), as JSON.
     detail: Option<String>,
 }
 
-/// Why an evaluation produced nothing.
 pub(super) enum Failure {
-    /// Embedding did not answer; only a refused request is the event's fault.
     Embedding(EmbedFailure),
-    /// Anything else: storage, or a failed judgement.
     Other(String),
 }
 
@@ -583,21 +487,12 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// What [`merge_for`] found for an event.
 pub(crate) enum MergeLookup {
-    /// Not a merge with a readable commit: judge the prose alone.
     None,
-    /// The merge request merged but its commit is not recorded or readable
-    /// yet, within [`DIGEST_WAIT_SECS`] of the event.
     Wait(String),
     Found(Box<Merge>),
 }
 
-/// The merge an issue event concluded with, and its digest. Read when the
-/// event is evaluated, never inside the resolving write: the merged commit
-/// can be recorded after the resolution lands. A closed issue, an era, an
-/// event with no recorded issue, and a merge whose commit is still unknown
-/// after [`DIGEST_WAIT_SECS`] are judged on their prose.
 pub(crate) async fn merge_for(
     deps: &dyn EvidenceDeps,
     db: &LocalDb,
@@ -655,11 +550,6 @@ pub(crate) async fn merge_for(
     }
 }
 
-/// The ids of the project's tenets holding a `retires` row no thread has
-/// dismissed, for [`without_retired`]. With `as_of` (an event's time and
-/// source) it is the state that event was evaluated under: retirements
-/// stored before it by other merges and not yet dismissed then, so a merge's
-/// own retirement, or a later one, never rewrites its history.
 pub(crate) async fn standing_retirements(
     db: &LocalDb,
     project_id: &str,
@@ -704,8 +594,6 @@ async fn evaluate(
         },
     )
     .await?;
-    // Only tenets in force when the work concluded: a tenet approved after
-    // the event was written knowing the change.
     let approved: Vec<TenetView> = approved
         .into_iter()
         .filter(|view| {
@@ -773,23 +661,12 @@ async fn evaluate(
     })
 }
 
-/// Whether [`similarity`] saves the tenet vectors it embeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Store {
-    /// Live evaluation: each vector is saved with the hash of its text.
     Save,
-    /// A historical replay judging tenets as they read then: what it embeds
-    /// is used once and never saved under the live address.
     Discard,
 }
 
-/// Each approved tenet's cosine similarity to `event`'s prose, by tenet URI.
-///
-/// Every approved tenet is first given a vector in the space queries are
-/// embedded in now, of the text the view carries: a stored vector counts only
-/// when it embeds that text ([`tenet_vectors_for`]). Under [`Store::Save`]
-/// each chunk is saved as soon as it returns, so a later failure keeps what
-/// earlier chunks paid for.
 pub(super) async fn similarity(
     deps: &dyn EvidenceDeps,
     db: &LocalDb,
@@ -873,10 +750,6 @@ pub(super) async fn similarity(
     Ok(similarity)
 }
 
-/// Why tenet `number` was or was not judged against the merge of issue
-/// `issue_id`: the production path up to, but not including, the judge call,
-/// against the tenets approved when the issue's latest resolution event was
-/// written. Read-only; the diagnostic behind `tenets/{n}?judgement=`.
 pub async fn judgement(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -929,8 +802,6 @@ pub async fn judgement(
         }
         MergeLookup::None => None,
     };
-    // The replay judges tenets as they read when the issue resolved, so what
-    // it embeds is not the live wording's and is not saved.
     let similarity = similarity(&deps, db, &project_key, &approved, &event, Store::Discard)
         .await
         .map_err(|failure| failure.to_string())?;
@@ -965,14 +836,6 @@ pub async fn judgement(
     }))
 }
 
-/// Store the verdicts and settle the event in one write. `None` when another
-/// writer settled the event first, in which case nothing is stored.
-///
-/// The first qualifying judgement of a tenet from a source stands: a reopened
-/// and re-closed issue only adds evidence for tenets not yet judged from it.
-///
-/// A backfilled event ([`PendingEvent::first_attempted_at`]) keeps its first
-/// attempt's time, on the event and on every row it stores.
 async fn store(
     db: &LocalDb,
     event: &PendingEvent,
@@ -1006,7 +869,6 @@ async fn store(
             let mut stored = 0;
             for verdict in &verdicts {
                 let tenet_id = &verdict.tenet_id;
-                // A tenet superseded while the judge ran gets no evidence.
                 let still_approved = cairn_core_base::storage::query_opt_text_conn(
                     conn,
                     "SELECT id FROM tenets WHERE id = ?1 AND status = 'approved'",

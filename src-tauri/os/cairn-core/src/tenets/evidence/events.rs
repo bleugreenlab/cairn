@@ -1,9 +1,3 @@
-//! Evaluation events: the snapshot of one conclusion, and its lifecycle.
-//!
-//! An event is inserted in the same write as the conclusion it snapshots, so a
-//! conclusion and its event commit together. Its dedupe key names the
-//! conclusion, so concluding the same thing twice inserts one event.
-
 use cairn_db::turso::params;
 
 use super::{cap_chars, stable_id, BACKOFF_SECS, EVENT_TEXT_CHARS, MAX_ATTEMPTS};
@@ -13,14 +7,12 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 pub const KIND_ISSUE: &str = "issue_resolution";
 pub const KIND_ERA: &str = "era";
 
-/// An event about to be inserted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewEvent {
     pub project_id: String,
     pub source_uri: String,
     pub source_kind: &'static str,
     pub dedupe_key: String,
-    /// The issue an issue-resolution event concluded; `None` for an era.
     pub issue_id: Option<String>,
     pub owner_device_id: String,
     pub text: String,
@@ -33,8 +25,6 @@ impl NewEvent {
     }
 }
 
-/// Insert `event` unless its conclusion already has one. Reports whether this
-/// call inserted it.
 pub async fn insert_event_conn(
     conn: &cairn_db::storage::TrackedConnection,
     event: &NewEvent,
@@ -65,11 +55,6 @@ fn resolution_name(resolution: Resolution) -> &'static str {
     resolution.status()
 }
 
-/// The event for an issue's terminal resolution, read inside the resolving
-/// write. `None` when the issue row is gone.
-///
-/// The dedupe key carries `resolution_generation`, which `unresolve` bumps:
-/// resolution instants cannot tell two resolutions apart, the counter can.
 pub async fn issue_event_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -134,15 +119,8 @@ pub async fn issue_event_conn(
     }))
 }
 
-/// How much of the snapshot an issue's description keeps even when its pull
-/// request is long.
 const DESCRIPTION_RESERVE_CHARS: usize = 1000;
 
-/// An issue's snapshot within [`EVENT_TEXT_CHARS`]. The description is what
-/// was proposed and the pull request is what was done, so the pull request
-/// keeps its place when the description alone would fill the budget: a plan
-/// that said one thing and a merge that did another must reach the judge as
-/// both.
 fn issue_snapshot(header: &str, description: &str, pull_request: &str) -> String {
     let description = format!("\n\n{description}");
     let budget = EVENT_TEXT_CHARS.saturating_sub(header.chars().count());
@@ -159,8 +137,6 @@ fn issue_snapshot(header: &str, description: &str, pull_request: &str) -> String
     )
 }
 
-/// Snapshot an issue's terminal resolution as an event, inside the resolving
-/// write.
 pub async fn insert_issue_event_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -174,8 +150,6 @@ pub async fn insert_issue_event_conn(
     }
 }
 
-/// The event for an era whose generated summary just landed, read from the
-/// database holding the era. `None` when the era's job has no home address.
 pub async fn era_event_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -235,27 +209,20 @@ pub async fn era_event_conn(
     }))
 }
 
-/// An event this machine owes an evaluation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingEvent {
     pub id: String,
     pub project_id: String,
     pub source_uri: String,
     pub source_kind: String,
-    /// The issue an issue-resolution event concluded, when recorded.
     pub issue_id: Option<String>,
     pub owner_device_id: String,
     pub text: String,
     pub created_at: i64,
     pub attempts: i64,
-    /// When an earlier attempt first settled it: set only on an event
-    /// re-queued after a refusal, which keeps that time through every later
-    /// settlement so a backfill is dated when the work was first judgeable,
-    /// not when the judge came back.
     pub first_attempted_at: Option<i64>,
 }
 
-/// The pending events `device` owns whose retry time has come, oldest first.
 pub async fn due_events(
     db: &LocalDb,
     device: &str,
@@ -288,9 +255,6 @@ pub async fn due_events(
     .await
 }
 
-/// The newest resolution event of `issue_id`, in any state, found by the
-/// issue's canonical URI so an event written before events recorded their
-/// issue is found too.
 pub async fn latest_issue_event(db: &LocalDb, issue_id: &str) -> DbResult<Option<PendingEvent>> {
     Ok(db
         .query_all(
@@ -322,15 +286,6 @@ pub async fn latest_issue_event(db: &LocalDb, issue_id: &str) -> DbResult<Option
         .pop())
 }
 
-/// Settle an event without a judgement.
-///
-/// `refusal` is set exactly when nothing configured could answer the
-/// decision, and is kept as `last_error`; a skip that needed no judgement
-/// clears it. So a skipped event carries `last_error` only when it was
-/// refused, which is what [`requeue_unanswerable_events`] selects on.
-///
-/// Every settlement keeps an `evaluated_at` the event already carries, the
-/// first attempt of a re-queued refusal ([`PendingEvent::first_attempted_at`]).
 pub async fn mark_skipped(
     db: &LocalDb,
     event: &PendingEvent,
@@ -353,12 +308,6 @@ pub async fn mark_skipped(
     Ok(changed > 0)
 }
 
-/// Return `device`'s events that were skipped because nothing could answer
-/// the decision to the queue, due at once, in `project_id` or in every
-/// project. Reports how many.
-///
-/// `evaluated_at` stays as the refusal set it: a pending row carrying one is
-/// a backfill, and its eventual settlement keeps that time.
 pub async fn requeue_unanswerable_events(
     db: &LocalDb,
     device: &str,
@@ -376,8 +325,6 @@ pub async fn requeue_unanswerable_events(
     Ok(changed as usize)
 }
 
-/// The projects in which `device` owes an evaluation or holds a refused
-/// event: the projects whose decision inputs matter to it now.
 pub async fn owed_projects(db: &LocalDb, device: &str) -> DbResult<Vec<String>> {
     db.query_all(
         "SELECT DISTINCT project_id FROM tenet_evidence_events
@@ -390,15 +337,10 @@ pub async fn owed_projects(db: &LocalDb, device: &str) -> DbResult<Vec<String>> 
     .await
 }
 
-/// How `device`'s events settled since `since`, by the judge's reach.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RefusalCounts {
-    /// Skipped because nothing configured could answer the decision.
     pub refused: i64,
-    /// Every event that got as far as needing a judgement: judged, refused,
-    /// or failed.
     pub judgeable: i64,
-    /// The newest refusal's text, which names the fixes.
     pub latest: Option<String>,
 }
 
@@ -438,7 +380,6 @@ pub async fn refusal_counts(db: &LocalDb, device: &str, since: i64) -> DbResult<
     })
 }
 
-/// Record one failed attempt: back off, or give up after [`MAX_ATTEMPTS`].
 pub async fn mark_attempt_failed(
     db: &LocalDb,
     event: &PendingEvent,

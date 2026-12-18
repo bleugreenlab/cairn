@@ -1,26 +1,3 @@
-//! The boot-time import that turns every thread's pre-tenet rulings into
-//! migrated tenets.
-//!
-//! Rulings lived in two places before tenets: the `_cairn_rulings` table of a
-//! thread's own database, and — for threads whose arc was never rewritten
-//! after that table arrived — embedded in the `rulings` array of the arc
-//! artifact. Some threads have no database file at all, so their rulings exist
-//! only in the arc. The importer reads both, merges them per thread the way the
-//! old lazy arc import did, and writes one transaction per project so tenet
-//! numbers come out contiguous in the order the rulings were made.
-//!
-//! It is idempotent by content key rather than by ledger alone: each migrated
-//! tenet carries `legacy_json.legacy_key = "<thread_id>:<thread-local slug>"`,
-//! and a candidate whose key is already present is skipped. The ledger
-//! (`tenet_ruling_imports`) short-circuits only threads whose local table is
-//! already gone, which is the state a teammate's machine sees for a thread
-//! that lives elsewhere.
-//!
-//! Thread migration 0002 drops `_cairn_rulings`. The thread store's open holds
-//! it back until this import has committed the store's rows, so a failed
-//! project transaction leaves every store it touched at 0001 for the next boot
-//! to retry.
-
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -34,56 +11,41 @@ use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_core_base::threads::store::LegacyRulingRow;
 
-/// What one boot's import did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
     pub projects: Vec<ProjectImport>,
-    /// Threads or projects that could not be imported this boot. Their stores
-    /// keep `_cairn_rulings` and the next boot retries.
     pub errors: Vec<String>,
 }
 
 impl ImportReport {
-    /// Tenets inserted across every project.
     pub fn inserted(&self) -> usize {
         self.projects.iter().map(|project| project.inserted).sum()
     }
 }
 
-/// One project's share of an import.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectImport {
     pub project_key: String,
-    /// Tenets inserted this run.
     pub inserted: usize,
-    /// Threads reconciled this run, with or without rulings.
     pub threads: usize,
-    /// Migrated slugs renamed because another thread in the project already
-    /// held them.
     pub slug_collisions: usize,
 }
 
-/// Where a candidate came from. Table rows sort before arc rows made at the
-/// same moment, matching the order the old lazy import merged them in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
     Table = 0,
     Arc = 1,
 }
 
-/// One ruling about to become a tenet.
 #[derive(Debug, Clone)]
 struct Candidate {
     thread_id: String,
     thread_name: String,
     source: Source,
-    /// The row id, or the arc array index.
     id: i64,
-    /// Unique within the thread.
     slug: String,
     text: String,
     status: String,
-    /// Verbatim; blank when the ruling recorded none.
     rationale: String,
     provenance: Value,
     created_at: i64,
@@ -110,8 +72,6 @@ struct ThreadRow {
     project_key: String,
 }
 
-/// Import every thread's rulings, in the private database and every open team
-/// replica, as migrated tenets.
 pub async fn import_thread_rulings(
     db: &DbState,
     emitter: &dyn EventEmitter,
@@ -124,8 +84,6 @@ pub async fn import_thread_rulings(
     report
 }
 
-/// Import the rulings of every thread in one database. Exposed beside
-/// [`import_thread_rulings`] for callers holding a bare database.
 pub async fn import_database(
     db: &LocalDb,
     emitter: &dyn EventEmitter,
@@ -211,7 +169,6 @@ async fn import_project(
     report: &mut ImportReport,
 ) {
     let mut candidates: Vec<Candidate> = Vec::new();
-    // Threads this run reconciles, with the store each one's guard is keyed by.
     let mut reconciled: Vec<(String, PathBuf)> = Vec::new();
     for thread in &threads {
         if !cairn_core_base::threads::store::is_valid_thread_id(&thread.id) {
@@ -243,11 +200,6 @@ async fn import_project(
                 merge(&mut thread_candidates, table_candidate(thread, row));
             }
         }
-        // A pre-cutover marker means the arc's rulings were already copied into
-        // the table, and the table is authoritative: rows may have been
-        // superseded since. A post-cutover marker copied only open questions,
-        // so it does not. Without a table to have copied into — no file, or
-        // 0002 already applied — the arc is the only record.
         let include_arc = match &store {
             None => true,
             Some(store) => !store.arc_rulings_copied || store.rulings_dropped,
@@ -303,9 +255,6 @@ async fn import_project(
     }
 }
 
-/// Insert `candidates` as tenets and record every reconciled thread in the
-/// ledger, all in one transaction. Returns how many tenets were inserted and
-/// how many slugs were renamed.
 async fn write_project(
     db: &LocalDb,
     now: i64,
@@ -379,9 +328,6 @@ async fn write_project(
                 taken.insert(slug.clone(), candidate.thread_id.clone());
                 let tenet = new_tenet(&project_id, &project_key, candidate, slug, now);
                 let (id, _) = insert_conn(conn, &tenet).await?;
-                // `insert_conn` stamps the import clock, which also moves the
-                // project's `updated_at` forward; the tenet itself keeps the
-                // ruling's own history.
                 conn.execute(
                     "UPDATE tenets SET created_at = ?1, updated_at = ?2 WHERE id = ?3",
                     params![candidate.created_at, candidate.updated_at, id.as_str()],
@@ -435,7 +381,6 @@ fn new_tenet(
             "legacy_key": candidate.legacy_key(),
             "original_slug": candidate.slug,
         })),
-        // The thread decided; no run is recorded for a ruling.
         proposer: PrincipalRef::Agent {
             node: cairn_uri::build_thread_uri(
                 project_key,
@@ -447,10 +392,6 @@ fn new_tenet(
     }
 }
 
-/// Fold `candidate` into one thread's candidates the way the old lazy arc
-/// import folded an arc ruling into the table: an identical ruling under the
-/// same slug is the same ruling, and a different one keeps both, the newcomer
-/// under `<slug>-legacy`, `-legacy-2`, and so on.
 fn merge(thread: &mut Vec<Candidate>, mut candidate: Candidate) {
     let base = candidate.slug.clone();
     let mut collision = 0;
@@ -492,14 +433,6 @@ fn table_candidate(thread: &ThreadRow, row: &LegacyRulingRow) -> Candidate {
     }
 }
 
-/// The rulings embedded in the arc of every job the thread owns, read from
-/// each job's latest arc version that still carries a `rulings` key.
-///
-/// Not simply the latest version: every arc write since the collections left
-/// the artifact strips the key, so a prose patch made after a failed import
-/// would otherwise hide the rulings the retry is meant to recover. A version
-/// that kept the key but emptied it is the thread's own latest word and is
-/// honored.
 async fn arc_candidates(db: &LocalDb, thread: &ThreadRow) -> Result<Vec<Candidate>, String> {
     let jobs = db
         .query_all(
@@ -621,8 +554,6 @@ fn derive_slug(text: &str, index: usize) -> String {
     }
 }
 
-/// Arcs carrying rulings on a job no thread owns cannot be attributed to a
-/// proposing thread, so they are named in the log and left alone.
 async fn log_orphan_arcs(db: &LocalDb) {
     let orphans = db
         .query_all(
@@ -698,8 +629,6 @@ mod tests {
         }
     }
 
-    /// A ruling's rationale is the tenet's rationale, written to its column
-    /// verbatim; `legacy` keeps only the import's own record.
     #[test]
     fn the_rationale_is_written_to_its_column_and_not_to_legacy() {
         let mut row = candidate("s", "Text");

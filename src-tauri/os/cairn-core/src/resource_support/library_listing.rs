@@ -1,21 +1,12 @@
-//! How a library collection and a library item read: every row the resolver
-//! lists, with the layer it resolves from (`@`, `~`, `pack:<id>`) and what it
-//! shadows, and the project definitions that are not in force with why.
-//!
-//! One rendering for every kind, so `cairn://agents`, `cairn://recipes` and
-//! their siblings say the same thing the same way.
-
 use cairn_config::library::{self, LibraryKind, Listed, Origin};
 
 use crate::config::ConfigResult;
 
-/// The addresses a kind's items are read at.
 pub struct Links {
     pub bare: fn(&str) -> String,
     pub project: fn(&str, &str) -> String,
 }
 
-/// A kind's item addresses in the workspace-contextual and project layers.
 pub fn links(kind: LibraryKind) -> Links {
     use cairn_uri::*;
     match kind {
@@ -46,9 +37,6 @@ pub fn links(kind: LibraryKind) -> Links {
     }
 }
 
-/// An item's address in the layer it came from: the project's address for a
-/// project definition, the pack-pinned address for a pack's, the bare address
-/// otherwise.
 pub fn item_link(
     kind: LibraryKind,
     id: &str,
@@ -86,10 +74,6 @@ fn row_line<T>(
     )
 }
 
-/// A collection: the rows in force, then the rows that are not (a skipped
-/// project definition, a name two packs collide on) with the operator's path.
-/// `project_only` keeps only project definitions, for an explicit
-/// `cairn://p/<key>/<kind>` read.
 #[allow(clippy::too_many_arguments)]
 pub fn render_collection<T>(
     heading: &str,
@@ -134,7 +118,6 @@ pub fn render_collection<T>(
     out
 }
 
-/// The `Origin:` and `Shadows:` lines of an item read.
 pub fn origin_lines(kind: LibraryKind, id: &str, origin: &Origin, shadows: &[Origin]) -> String {
     let mut out = format!("Origin: {}\n", origin.label());
     if !shadows.is_empty() {

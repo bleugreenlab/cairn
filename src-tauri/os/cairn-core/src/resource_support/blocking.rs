@@ -1,5 +1,3 @@
-//! Blocking appends: the change items whose call waits on what they start.
-
 use crate::callback::types::{ChangeItem, ChangeMode};
 use crate::models::question::QuestionAnswer;
 use crate::resource_support::values::QuestionsOutcome;
@@ -8,10 +6,6 @@ use serde::{Deserialize, Serialize};
 
 pub use cairn_common::blocking_append::BlockingKind;
 
-/// Classify a change item as a blocking append, if it is one: the one
-/// classifier senders and the answer bound use too
-/// ([`cairn_common::blocking_append`]), so which appends block has a single
-/// answer.
 pub fn blocking_append_kind(item: &ChangeItem) -> Option<BlockingKind> {
     cairn_common::blocking_append::blocking_append_kind(
         &item.target,
@@ -20,11 +14,6 @@ pub fn blocking_append_kind(item: &ChangeItem) -> Option<BlockingKind> {
     )
 }
 
-/// Validate the blocking-append group within a single change call.
-///
-/// At most one blocking group is allowed: any number of task appends (run as a
-/// batch) OR a single question append. Mixing the two, or multiple question
-/// appends, is rejected so the suspend/resume contract stays unambiguous.
 pub fn validate_blocking_group(
     changes: &[ChangeItem],
     indices: &[usize],
@@ -73,15 +62,11 @@ pub fn validate_blocking_group(
     }))
 }
 
-/// The host-owned marker for output that is not an ordinary resource mutation.
-/// Keep the body opaque: task output can itself contain change-report JSON.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BlockingResult {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_uri: Option<String>,
-    /// A question's answers keyed by question index, beside the rendered
-    /// `text`, so a caller reads each answer without parsing the rendering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<Vec<QuestionAnswer>>,
 }
@@ -116,7 +101,6 @@ impl From<QuestionsOutcome> for BlockingResult {
     }
 }
 
-/// A blocking append that created something the write report should list.
 #[derive(Debug)]
 pub struct BlockingApplied {
     pub index: usize,
@@ -124,11 +108,6 @@ pub struct BlockingApplied {
     pub data: serde_json::Value,
 }
 
-/// What a blocking group did, per change index.
-///
-/// The blocking text stays opaque payload. A task append that created a child
-/// is an applied change and one that created nothing is a failure, so neither
-/// has to be read out of that text.
 #[derive(Debug, Default)]
 pub struct BlockingGroupOutcome {
     pub blocking: Option<BlockingResult>,

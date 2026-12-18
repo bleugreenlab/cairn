@@ -1,46 +1,20 @@
-//! The proposing thread's disposition of one evidence row: judged, stands.
-//!
-//! The judge can misread concluded work. A thread reading the wake's evidence
-//! may conclude its tenet stands because the judge was wrong, not because the
-//! work should change. A dismissal records that judgment on the row itself:
-//! which thread dismissed it, when, and why. The row is never deleted or
-//! re-signed, because the dismissal and its reason are, with supersessions,
-//! the only production labels the judge gets.
-//!
-//! A dismissed contradiction no longer counts toward the contradiction wake,
-//! and a dismissed retirement no longer wakes anyone. One a wake already
-//! counted stays counted: dismissing is not retracting a message already
-//! sent. Any sign may be dismissed; a dismissed `supports` row changes no
-//! weight and still records that the judge misread.
-//!
-//! The judgment is the proposing thread's, as a withdrawal is, and it is made
-//! once: a second dismissal of the same row is refused with the first quoted.
-
 use cairn_db::turso::params;
 
 use crate::tenets::read::row_conn;
 use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// What a dismissal asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dismissal {
-    /// The evidence row's source URI, as the tenet's Evidence section lists it.
     pub source_uri: String,
-    /// Why the tenet stands: how the judge misread the work.
     pub reason: String,
 }
 
-/// A recorded dismissal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dismissed {
     pub number: i64,
-    /// The row's source URI as stored.
     pub source_uri: String,
-    /// `supports`, `contradicts`, or `retires`.
     pub sign: String,
-    /// A contradiction or retirement a wake already counted, which
-    /// dismissing does not retract.
     pub already_counted: bool,
 }
 
@@ -57,8 +31,6 @@ struct EvidenceRow {
     dismissed_reason: Option<String>,
 }
 
-/// `uri` in canonical form, so a caller may name a source in any spelling the
-/// URI grammar accepts.
 fn canonical(uri: &str) -> String {
     cairn_uri::parse_uri(uri)
         .map(|resource| resource.to_uri())
@@ -93,7 +65,6 @@ async fn evidence_conn(
     Ok(out)
 }
 
-/// `project/name` of a thread, or its id when the row is gone.
 pub(crate) async fn thread_label_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -111,8 +82,6 @@ pub(crate) async fn thread_label_conn(
     })
 }
 
-/// Record that the evidence on tenet `number` from `dismissal.source_uri`
-/// misreads the work. Only the thread that proposed the tenet may.
 pub async fn dismiss(
     db: &LocalDb,
     emitter: &dyn EventEmitter,

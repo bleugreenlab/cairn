@@ -1,5 +1,3 @@
-//! Grant identifiers as stored.
-
 pub fn stored_grant_id(id: &str) -> String {
     if uuid::Uuid::parse_str(id).is_ok() {
         return id.to_string();

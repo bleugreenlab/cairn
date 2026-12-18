@@ -1,32 +1,3 @@
-//! Tenets: the human checkpoint for threads.
-//!
-//! A thread proposes a statement of how the project does things, and the
-//! operator answers `yes`, `no`, or `your_call`. `your_call` approves exactly
-//! as `yes` does; it is kept apart because it records that the operator simply
-//! trusted the thread, which calibrates how far a thread is trusted.
-//!
-//! The statement is the one sentence the operator answers at a glance. What a
-//! decision rests on (why, the alternatives ruled out, and where it was
-//! argued) goes in the optional rationale beneath it, so a yes records the
-//! rejection without burying the line the verdict is given on.
-//!
-//! A tenet is amended in place by its proposing thread (`revisions`): every
-//! change is a numbered revision, the earlier ones stay readable, and a
-//! reworded statement on an approved tenet goes to the operator on the same
-//! number, with the approved wording in force until he answers. The status
-//! transitions are the proposing thread withdrawing an unanswered proposal,
-//! the operator answering one, and a later approved tenet superseding earlier
-//! approved ones: a different rule replacing this one is a successor, which
-//! names every tenet it ends in `supersedes`; when it missed one, the operator
-//! may add it to the approved successor (`add_supersedes`). The proposing
-//! thread may also dismiss an evidence row that misreads the work
-//! (`evidence::dismissal`), which records its judgment beside the row and
-//! leaves the tenet itself untouched.
-//!
-//! This module is the only writer of the `tenets` table. Every write emits a
-//! `db-change` for `tenets` and, when it can change what a held execution's
-//! gate reads, nudges the gate sweep.
-
 pub mod evidence;
 mod policy;
 mod read;
@@ -38,7 +9,6 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -108,7 +78,6 @@ pub mod testing {
         }
     }
 
-    /// An answer to revision 1, the proposal as made.
     pub fn by(verdict: Verdict, principal: PrincipalRef) -> Answer {
         at_revision(verdict, principal, 1)
     }
@@ -122,7 +91,6 @@ pub mod testing {
         }
     }
 
-    /// Amend tenet `number` as `thread`.
     pub async fn amend_as(
         db: &LocalDb,
         number: i64,
@@ -176,10 +144,8 @@ pub mod testing {
         get(db, PROJECT, number).await.unwrap().unwrap()
     }
 
-    /// 2026-11-03 12:00 UTC.
     pub const NOV_3: i64 = 1_793_707_200;
 
-    /// Record `sign` evidence on tenet `number` from `source`, as the judge does.
     pub async fn judged(db: &LocalDb, number: i64, source: &str, sign: &str, confidence: f64) {
         let tenet_id = view(db, number).await.row.id;
         let event = format!("event-{source}");
@@ -209,7 +175,6 @@ pub mod testing {
         .unwrap();
     }
 
-    /// An approved #1 with two contradictions and one support.
     pub async fn judged_tenet(name: &str) -> LocalDb {
         let db = fixture(name).await;
         let tenet = propose_ok(
@@ -259,10 +224,6 @@ pub use policy::{
     load_policy, operator_only_policy_refusal, release_label, set_release, TenetPolicy,
     TenetRelease, OPERATOR_ONLY_POLICY_REFUSAL, RATIFIED_REFUSAL,
 };
-/// Whether the thread `acting` may take a proposing-thread act (withdraw,
-/// dismiss, amend) on a tenet `proposing` proposed: the same decision a
-/// read's affordance makes when it moves those acts out of a reader's list,
-/// so what a read offers and what a write allows cannot drift.
 pub(crate) fn proposer_may_act(proposing: &str, acting: &str) -> bool {
     use cairn_common::read::{ActionAuthority, ActionFacts, ReadCaller};
     !ActionAuthority::ProposingThread.closed_to(
@@ -294,40 +255,21 @@ pub use write::{
 pub use write::{allocate_number_conn, insert_conn, NewTenet};
 pub(crate) use write::{release_deleted_thread_conn, ReleasedTenets};
 
-/// The table this module owns, as `db-change` names it.
 pub const TABLE: &str = "tenets";
 
-/// The gate fact that names a tenet in `execution_gates.predicate_json`, as
-/// `{fact: "tenet_verdict", tenet: <canonical tenet URI>, ...}`. The read
-/// projection's `gates` field finds executions through it.
 pub const TENET_GATE_FACT: &str = "tenet_verdict";
 
-/// The ceiling on a proposal's statement, in characters: one sentence the
-/// operator answers at a glance. A precise sentence naming Cairn things by
-/// their real names (a URI shape, a package, a verb) runs to about 250; a
-/// paragraph starts near 300, so this refuses the paragraph, not the names.
-/// The contract's `statement` note and the thread agent prompt state the same
-/// number, pinned by a test.
 pub const MAX_STATEMENT_CHARS: usize = 250;
 
-/// An abuse bound on a proposal's rationale, in characters, not a prose limit:
-/// the rationale is where the argument behind a tenet survives whole, and it is
-/// as long as that argument needs. The glance surfaces collapse it; storage
-/// does not cut it. The bound exists because the rationale is copied whole into
-/// the verdict message and every released issue's approval comment, so a
-/// runaway payload (a pasted file) would multiply.
 pub const MAX_RATIONALE_CHARS: usize = 32 * 1024;
 
 pub const OVER_LENGTH_REFUSAL: &str = "a tenet statement is one sentence the operator answers at a glance (≤250 chars); put the reasoning, rejected alternatives, and provenance links in `rationale`";
 
 pub const RATIONALE_OVER_LENGTH_REFUSAL: &str = "a tenet's rationale is the argument behind it, not an attached document; this one is past the 32768-character bound, which exists only to stop a runaway payload";
 
-/// Why an agent cannot record a verdict, and where the operator records one.
 pub const AGENT_VERDICT_REFUSAL: &str =
     "verdicts belong to the operator: a tenet is answered in the desktop app, from the proposing thread's Tenets facet, the proposal's card in the chat, or the project Tenets tab, never by an agent";
 
-/// The refusal for a proposal in the retired question-with-options shape,
-/// with `prefix` naming where the proposal sits in the payload (`payload.`).
 pub fn retired_proposal_shape_refusal(prefix: &str) -> String {
     format!(
         "a tenet is one statement the operator answers yes or no: send {prefix}statement, \
@@ -336,11 +278,6 @@ pub fn retired_proposal_shape_refusal(prefix: &str) -> String {
     )
 }
 
-/// The refusal for a filing (an executions-collection append, or the
-/// `execution` block of an issue create, at `prefix`) that carries `proposal`
-/// or `tenet`. A filing neither proposes nor names a tenet: proposing is the
-/// tenets collection's append, and a filing holds on a tenet only through a
-/// `tenet_verdict` clause in its own `after`. `None` when neither key is there.
 pub fn filing_tenet_keys_refusal(
     object: Option<&serde_json::Value>,
     prefix: &str,
@@ -363,8 +300,6 @@ pub fn filing_tenet_keys_refusal(
     ))
 }
 
-/// The refusal for a tenet write that is neither an act nor an amendment:
-/// `keys` are the payload keys a tenet takes no part of.
 pub fn unknown_keys_refusal(keys: &[String]) -> String {
     format!(
         "a tenet patch takes no {}: amend a tenet with {}, or send {{withdraw:true}} or {{dismiss:{{source, reason}}}}",
@@ -376,11 +311,8 @@ pub fn unknown_keys_refusal(keys: &[String]) -> String {
     )
 }
 
-/// The refusal for the retired `erratum` key: a correction to the rationale
-/// is an amendment.
 pub const ERRATUM_REFUSAL: &str = "errata are amendments now: append the correction to the rationale with `{addition: \"...\", reason: \"...\"}`, which keeps every earlier revision readable";
 
-/// The refusal for replacing or deleting a tenet whole.
 pub const WHOLE_TENET_REFUSAL: &str = "a tenet is not replaced or deleted: amend it with a patch carrying `reason` and any of `statement`, `rationale` or `addition`, withdraw a pending proposal with `{withdraw:true}`, or propose a successor with `supersedes` when a different rule replaces it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -418,8 +350,6 @@ impl TenetStatus {
             .find(|status| status.as_str() == value)
     }
 
-    /// Whether the operator has answered this tenet. A superseded tenet was
-    /// approved before its successor was, so it keeps its verdict.
     pub fn has_verdict(self) -> bool {
         matches!(
             self,
@@ -430,14 +360,10 @@ impl TenetStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TenetOrigin {
-    /// Proposed by a filing's own `proposal` key, which no filing takes any
-    /// more. Nothing produces this origin now; it stays so existing rows read.
     #[serde(rename = "filing-gate")]
     FilingGate,
-    /// Proposed on its own through the tenets collection.
     #[serde(rename = "standing")]
     Standing,
-    /// Imported from a thread's pre-tenet rulings.
     #[serde(rename = "migrated-ruling")]
     MigratedRuling,
 }
@@ -462,16 +388,11 @@ impl TenetOrigin {
     }
 }
 
-/// How a verdict was attributed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AnswerSource {
-    /// A signed-in person, recorded as their Human principal.
     Principal,
-    /// The desktop with no signed-in person, recorded as this machine's
-    /// device identity.
     Device,
-    /// A ruling imported with its verdict already given.
     Migrated,
 }
 
@@ -494,8 +415,6 @@ impl AnswerSource {
         .find(|source| source.as_str() == value)
     }
 
-    /// Which source an answering principal records as. Only the operator
-    /// answers: a signed-in person, or the desktop's own device identity.
     pub fn for_answerer(principal: &PrincipalRef) -> Result<Self, String> {
         match principal {
             PrincipalRef::Human { .. } => Ok(AnswerSource::Principal),
@@ -507,22 +426,17 @@ impl AnswerSource {
     }
 }
 
-/// The operator's answer to a proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// This is how we do things: the tenet is approved.
     Yes,
-    /// It is not: the tenet is declined.
     No,
-    /// Approved on the thread's judgment rather than the operator's own.
     YourCall,
 }
 
 impl Verdict {
     pub const ALL: [Verdict; 3] = [Verdict::Yes, Verdict::No, Verdict::YourCall];
 
-    /// The stored `verdict` column, and how every payload spells it.
     pub fn as_str(self) -> &'static str {
         match self {
             Verdict::Yes => "yes",
@@ -537,7 +451,6 @@ impl Verdict {
             .find(|verdict| verdict.as_str() == value)
     }
 
-    /// The status this verdict gives a proposal.
     pub fn status(self) -> TenetStatus {
         match self {
             Verdict::Yes | Verdict::YourCall => TenetStatus::Approved,
@@ -545,7 +458,6 @@ impl Verdict {
         }
     }
 
-    /// A verdict as a payload spells it: `"yes"`, `"no"`, or `"your_call"`.
     pub fn from_value(value: &serde_json::Value) -> Result<Self, String> {
         value
             .as_str()
@@ -554,7 +466,6 @@ impl Verdict {
     }
 }
 
-/// One stored tenet, exactly as persisted.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TenetRow {
@@ -563,12 +474,7 @@ pub struct TenetRow {
     pub number: i64,
     pub proposing_thread_id: String,
     pub slug: Option<String>,
-    /// What the tenet says: how the project does things, in one sentence.
     pub statement: String,
-    /// Why, the alternatives ruled out, and where it was argued, for every
-    /// origin: a migrated ruling's rationale lives here too. `None` on a tenet
-    /// proposed without one, on a proposal that predates the field, and on a
-    /// ruling that recorded none.
     pub rationale: Option<String>,
     pub status: TenetStatus,
     pub verdict: Option<Verdict>,
@@ -576,17 +482,10 @@ pub struct TenetRow {
     pub answered_by: Option<PrincipalRef>,
     pub answer_source: Option<AnswerSource>,
     pub answered_at: Option<i64>,
-    /// The tenets this one replaces, ascending: one `tenet_supersessions` row
-    /// each, in effect once this tenet is approved.
     pub supersedes: Vec<i64>,
-    /// The revision in force: 1 until the proposing thread amends the tenet.
     pub revision: i64,
-    /// The revision the operator's verdict answered.
     pub answered_revision: Option<i64>,
     pub origin: TenetOrigin,
-    /// A migrated ruling's import record: its provenance and the `legacy_key`
-    /// the import is idempotent by. Rulings imported before their rationale
-    /// had a column also carry a copy of it here, which nothing reads.
     pub legacy: Option<serde_json::Value>,
     pub contradiction_alerted_at: Option<i64>,
     pub proposer: PrincipalRef,
@@ -594,9 +493,6 @@ pub struct TenetRow {
     pub updated_at: i64,
 }
 
-/// Record the operator's verdict ([`answer`]) and rouse the proposing thread
-/// the verdict was delivered to. This is the operator's answering act for any
-/// caller holding an orchestrator.
 pub async fn answer_and_wake(
     orch: &crate::orchestrator::Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -613,8 +509,6 @@ pub async fn answer_and_wake(
         verdict,
     )
     .await?;
-    // The answer's own transaction announced the thread rollup it cleared
-    // (`stored_status::notifications::tenet_closed`).
     if let Some(session) = answered.wake.as_deref() {
         if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(
             orch,
@@ -627,11 +521,6 @@ pub async fn answer_and_wake(
     Ok(answered)
 }
 
-/// Announce a change to the tenets table to the desktop.
-///
-/// The frame names its project because the thread status rollup reads this
-/// table: a scoped frame rebuilds that one project's sidebar, where an unscoped
-/// one would rebuild every project's.
 pub fn emit_changed(emitter: &dyn EventEmitter, project_id: &str, action: &str) {
     if let Err(error) = emitter.emit(
         "db-change",
@@ -641,7 +530,6 @@ pub fn emit_changed(emitter: &dyn EventEmitter, project_id: &str, action: &str) 
     }
 }
 
-/// The canonical address of tenet `number` in `project_key`.
 pub fn tenet_uri(project_key: &str, number: i64) -> String {
     cairn_uri::build_project_tenet_uri(project_key, &number.to_string())
 }

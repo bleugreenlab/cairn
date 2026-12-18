@@ -1,22 +1,3 @@
-//! What the operator's verdict tells the work it was asked about.
-//!
-//! A verdict reaches two audiences, in the same transaction that records it,
-//! so neither can be lost or doubled:
-//!
-//! - the proposing thread gets one system direct message, keyed
-//!   `tenet-verdict:<id>`: the verdict, the statement and its rationale, the
-//!   comment, and what it gated. Every verdict steers the thread awake: the
-//!   thread proposed the rule and is the one that must act on the answer,
-//!   and an approval of a tenet that gates nothing has no other signal.
-//! - every issue an approved tenet releases gets a comment naming the decision,
-//!   so the planner that starts on release reads what the operator decided
-//!   from the issue it works. The comment's id is derived from the tenet and
-//!   the issue, so it is written once per pair however many paths reach it:
-//!   here for the gates that exist when the verdict is given, and in the gate
-//!   sweep, before release, for a gate that names an already-approved tenet
-//!   (a later filing of the same plan, a re-gate, or a filing racing the
-//!   answer).
-
 use cairn_db::turso::params;
 
 use super::read::answerer_label;
@@ -24,13 +5,9 @@ use super::{tenet_uri, AnswerSource, TenetRow, TenetStatus, Verdict, TENET_GATE_
 use crate::messages::queued::DeliveryUrgency;
 use cairn_core_base::storage::{DbResult, RowExt};
 
-/// What delivering a verdict wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Delivered {
-    /// The proposing thread's session job, to rouse when the message reached
-    /// it.
     pub wake: Option<String>,
-    /// How many gated issues got the approval comment.
     pub comments: usize,
 }
 
@@ -38,13 +15,10 @@ fn verdict_key(tenet_id: &str) -> String {
     format!("tenet-verdict:{tenet_id}")
 }
 
-/// The key of the verdict on a tenet's rewording: one message per revision.
 fn rewording_key(tenet_id: &str, revision: i64) -> String {
     format!("tenet-verdict:{tenet_id}:r{revision}")
 }
 
-/// The id of a verdict message: a UUID derived from its key, so the message
-/// row itself records that the verdict was delivered.
 fn message_id(key: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(key.as_bytes());
@@ -55,8 +29,6 @@ fn message_id(key: &str) -> String {
         .to_string()
 }
 
-/// The id of tenet `tenet_id`'s decision comment on `issue_id`: a UUID derived
-/// from the pair so the comment row itself records that the decision was delivered.
 fn decision_comment_id(tenet_id: &str, issue_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("tenet-decision:{tenet_id}:{issue_id}").as_bytes());
@@ -67,9 +39,6 @@ fn decision_comment_id(tenet_id: &str, issue_id: &str) -> String {
         .to_string()
 }
 
-/// Write approved tenet `tenet`'s decision comment on `issue_id` unless it is
-/// already there, inside the caller's transaction. Returns whether it wrote.
-/// A tenet without an approval in force has no decision to deliver.
 pub(crate) async fn ensure_decision_comment_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet: &TenetRow,
@@ -107,9 +76,6 @@ pub(crate) async fn ensure_decision_comment_conn(
     Ok(true)
 }
 
-/// [`ensure_decision_comment_conn`] for the tenet a `tenet_verdict` clause
-/// names, in the database that holds the gated issue. Returns whether it
-/// wrote; a tenet this database cannot see delivers nothing.
 pub(crate) async fn ensure_decision_comment(
     db: &cairn_core_base::storage::LocalDb,
     clause: &crate::routes::TriggerClause,
@@ -140,7 +106,6 @@ pub(crate) async fn ensure_decision_comment(
     .map_err(|error| format!("Failed to deliver the tenet's decision: {error}"))
 }
 
-/// One execution held on the tenet, by issue.
 struct Gated {
     issue_id: String,
     issue_uri: String,
@@ -179,8 +144,6 @@ async fn gated_conn(
     Ok(gated)
 }
 
-/// The approval comment a gated issue gets: the statement in the headline,
-/// its rationale beneath it.
 fn approval_comment(tenet: &TenetRow, label: &str) -> String {
     let mut lines = vec![format!(
         "Tenet #{} approved by the operator ({label}): {}",
@@ -260,10 +223,6 @@ fn verdict_message(
     lines.join("\n")
 }
 
-/// Deliver an answered tenet's verdict inside the transaction that recorded
-/// it. A proposing thread that cannot be addressed (closed, or with no run to
-/// address yet) does not fail the verdict: the operator's answer stands, and
-/// the thread reads it from the tenet when it next runs.
 pub(super) async fn deliver_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet: &TenetRow,
@@ -303,10 +262,6 @@ pub(super) async fn deliver_conn(
     Ok(delivered)
 }
 
-/// Send `body` to `tenet`'s proposing thread once, keyed `key`, steering it
-/// awake. Returns the thread's session when the message reached it. A thread
-/// that cannot be addressed does not fail the verdict: it reads the answer
-/// from the tenet when it next runs.
 async fn message_proposer_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet: &TenetRow,
@@ -361,11 +316,9 @@ async fn message_proposer_conn(
     Ok(Some(session))
 }
 
-/// The operator's answer to a rewording of an approved tenet.
 pub(super) struct Rewording<'a> {
     pub revision: i64,
     pub proposed: &'a str,
-    /// The wording in force when the operator answered.
     pub previous: &'a str,
     pub verdict: Verdict,
     pub comment: Option<&'a str>,
@@ -373,10 +326,6 @@ pub(super) struct Rewording<'a> {
     pub source: AnswerSource,
 }
 
-/// Tell `tenet`'s proposing thread how the operator answered its rewording,
-/// inside the transaction that recorded the answer. Gated issues hear
-/// nothing: the tenet was approved before and is approved still, so nothing
-/// was released.
 pub(super) async fn deliver_rewording_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet: &TenetRow,

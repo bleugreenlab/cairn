@@ -1,10 +1,3 @@
-//! Every write to the `tenets` table.
-//!
-//! Each transition validates against the row it reads inside the same write
-//! transaction and refuses BEFORE it writes anything, so a refusal commits an
-//! empty transaction and a concurrent writer is caught by the transaction's
-//! own conflict check rather than by a second read outside it.
-
 use cairn_common::identity::PrincipalRef;
 use cairn_db::turso::params;
 
@@ -22,36 +15,22 @@ use crate::execution::gates::sweep::notify_gate_evidence_changed;
 use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// What a thread proposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proposal {
-    /// How the project does things, as the thread proposes it: one sentence.
     pub statement: String,
-    /// Why, the alternatives ruled out, and where it was argued.
     pub rationale: Option<String>,
-    /// The approved tenets this one replaces once it is itself approved.
     pub supersedes: Vec<i64>,
     pub origin: TenetOrigin,
 }
 
-/// Who proposes: a thread, through its own session or a task it delegated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proposer {
     pub project_id: String,
-    /// The proposing thread's id, from `jobs.thread_id` of the proposing run.
     pub thread_id: String,
-    /// The run that proposed, as its own agent principal.
     pub principal: PrincipalRef,
 }
 
 impl Proposer {
-    /// The proposer behind an authenticated agent run, or the refusal for a
-    /// run that acts for no thread.
-    ///
-    /// Lineage is `jobs.thread_id`, which a delegated task inherits from the
-    /// thread that spawned it, so a thread's sub-agent proposes as its thread.
-    /// A builder or coordinator working an issue carries no thread id even
-    /// when a thread filed the issue: it is not the thread.
     pub async fn for_agent(
         db: &LocalDb,
         agent: &cairn_core_base::run_context::AuthenticatedAgent,
@@ -81,8 +60,6 @@ impl Proposer {
 
 pub const NON_THREAD_REFUSAL: &str = "only a thread proposes tenets: this run acts for no thread. Ask the thread that owns this work to propose it, or put the question in your issue or PR for the operator.";
 
-/// A tenet row as a caller builds it, before it has an id or a number. The
-/// shape every insert takes, including the ruling importer's.
 #[derive(Debug, Clone)]
 pub struct NewTenet {
     pub project_id: String,
@@ -96,7 +73,6 @@ pub struct NewTenet {
     pub answered_by: Option<PrincipalRef>,
     pub answer_source: Option<AnswerSource>,
     pub answered_at: Option<i64>,
-    /// One `tenet_supersessions` row each, honored once this tenet is approved.
     pub supersedes: Vec<i64>,
     pub origin: TenetOrigin,
     pub legacy: Option<serde_json::Value>,
@@ -104,9 +80,6 @@ pub struct NewTenet {
     pub now: i64,
 }
 
-/// Take the project's next tenet number. Must run in the same write
-/// transaction as the INSERT that uses it, which is what keeps numbers unique
-/// and gapless under concurrent proposals.
 pub async fn allocate_number_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -131,9 +104,6 @@ pub async fn allocate_number_conn(
     Ok(number)
 }
 
-/// Insert `tenet` under the project's next number, with its revision 1, the
-/// proposal as made, returning its id and number. The caller owns the
-/// transaction.
 pub async fn insert_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet: &NewTenet,
@@ -212,24 +182,17 @@ pub async fn insert_conn(
     Ok((id, number))
 }
 
-/// A stored JSON column, with an encoding failure reported as the row error
-/// it is.
 fn encode<T: serde::Serialize>(value: &T) -> DbResult<String> {
     serde_json::to_string(value).map_err(|error| DbError::Row(error.to_string()))
 }
 
-/// A proposal's text as it is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Validated {
     pub statement: String,
     pub rationale: Option<String>,
-    /// Ascending, each number once.
     pub supersedes: Vec<i64>,
 }
 
-/// The proposal's statement and rationale, trimmed (a blank rationale is
-/// none), and what it supersedes, sorted and each named once; or the refusal
-/// naming what is wrong with them.
 pub(super) fn validate(proposal: &Proposal) -> Result<Validated, String> {
     let statement = proposal.statement.trim().to_string();
     if statement.is_empty() {
@@ -276,7 +239,6 @@ fn not_found(number: i64) -> String {
     format!("no tenet #{number} in this project")
 }
 
-/// `#3, #5` for a list of tenet numbers.
 fn numbered(numbers: &[i64]) -> String {
     numbers
         .iter()
@@ -285,9 +247,6 @@ fn numbered(numbers: &[i64]) -> String {
         .join(", ")
 }
 
-/// One refusal for each of `numbers` that is not an approved tenet still in
-/// force; empty when every one is. Every number is checked, so one refusal
-/// names all of them rather than the first.
 async fn supersede_refusals_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -303,8 +262,6 @@ async fn supersede_refusals_conn(
     Ok(refusals)
 }
 
-/// Retire `numbers`, which the caller validated in the same transaction, with
-/// any rewording still waiting on one of them.
 async fn mark_superseded_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -323,8 +280,6 @@ async fn mark_superseded_conn(
     Ok(())
 }
 
-/// Why `supersedes: m` cannot be honored, or `None` when #m is an approved
-/// tenet still in force.
 fn supersede_refusal(target: Option<&TenetRow>, number: i64) -> Option<String> {
     match target {
         None => Some(format!(
@@ -341,7 +296,6 @@ fn supersede_refusal(target: Option<&TenetRow>, number: i64) -> Option<String> {
     }
 }
 
-/// Propose a tenet for the operator's verdict.
 pub async fn propose(
     db: &LocalDb,
     emitter: &dyn EventEmitter,
@@ -393,17 +347,12 @@ pub async fn propose(
     Ok(outcome)
 }
 
-/// What a withdrawal took back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Withdrawal {
     pub tenet: TenetRow,
-    /// The rewording withdrawn from an approved tenet, which itself stands;
-    /// `None` when the unanswered proposal itself was withdrawn.
     pub rewording: Option<i64>,
 }
 
-/// Withdraw an unanswered proposal, or the rewording of an approved tenet
-/// awaiting the operator. Only the proposing thread's lineage may.
 pub async fn withdraw(
     db: &LocalDb,
     emitter: &dyn EventEmitter,
@@ -486,48 +435,22 @@ pub async fn withdraw(
     Ok(outcome)
 }
 
-/// The operator's verdict on a proposal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
     pub verdict: Verdict,
     pub comment: Option<String>,
-    /// The answering operator: a signed-in Human principal, or the desktop's
-    /// Machine device identity when no one is signed in.
     pub principal: PrincipalRef,
-    /// The revision the operator read: the tenet's for a proposal, the
-    /// rewording's for a rewording. An answer to a wording that changed since
-    /// is refused, so nothing is approved unseen.
     pub revision: i64,
 }
 
-/// A recorded verdict and what it changed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answered {
     pub tenet: TenetRow,
-    /// The tenets this approval superseded, ascending.
     pub superseded: Vec<i64>,
-    /// The proposing thread's session, when the verdict message reached it
-    /// with an urgency that wants an idle session roused (a decline).
-    /// [`super::answer_and_wake`] rouses it.
     pub wake: Option<String>,
-    /// The rewording this answer was given on, when it answered one rather
-    /// than the proposal.
     pub rewording: Option<i64>,
 }
 
-/// Record the operator's verdict on proposal `number`, or on the rewording of
-/// approved tenet `number` awaiting him.
-///
-/// `yes` or `your_call` approves; `no` declines. A rewording approved puts its
-/// statement in force under the same number; declined, it leaves the tenet as
-/// it was. Either way the tenet's status and original verdict stand, and no
-/// gate changes. Approving a tenet marks
-/// every tenet it supersedes superseded in the same transaction, or refuses
-/// the approval, naming each one no longer in force. The
-/// verdict is delivered in that transaction too (`super::verdict`): one
-/// message to the proposing thread and, on approval, a comment on every issue
-/// the tenet gates. A caller holding an orchestrator answers through
-/// [`super::answer_and_wake`], which also rouses an idle proposer.
 pub async fn answer(
     db: &LocalDb,
     emitter: &dyn EventEmitter,
@@ -586,10 +509,6 @@ pub async fn answer(
                         )))
                     }
                 }
-                // The operator answers the wording he read: a statement that
-                // changed since, even one changed back, refuses the answer. A
-                // rationale amended since does not, and `answered_revision`
-                // records what he saw.
                 match statement_unchanged_since_conn(conn, &row.id, revision).await? {
                     Some(true) => {}
                     Some(false) => {
@@ -673,7 +592,6 @@ pub async fn answer(
     Ok(outcome)
 }
 
-/// The operator's answer to a rewording, inside the answering transaction.
 struct RewordingAnswer<'a> {
     verdict: Verdict,
     revision: i64,
@@ -683,15 +601,6 @@ struct RewordingAnswer<'a> {
     now: i64,
 }
 
-/// Answer the rewording awaiting the operator on approved tenet `row`.
-///
-/// Approved, the rewording keeps its snapshot as `approved`, and a new current
-/// revision adopting it carries its statement with the rationale in force now
-/// (the thread may have amended it while the rewording waited), so the
-/// revisions in force stay in revision order. The tenet's stored vector is
-/// dropped so the next judgement embeds the new wording. Declined, it is kept as declined
-/// and the tenet is untouched. The tenet's status and original verdict stand
-/// either way, so no gate changes and no gated issue is told anything.
 async fn answer_rewording_conn(
     conn: &cairn_db::storage::TrackedConnection,
     row: &TenetRow,
@@ -781,7 +690,6 @@ async fn answer_rewording_conn(
             params![proposed.as_str(), adopting, answer.now, row.id.as_str()],
         )
         .await?;
-        // The stored vector embeds the statement it replaced.
         if let Some(key) = cairn_core_base::storage::query_opt_text_conn(
             conn,
             "SELECT key FROM projects WHERE id = ?1",
@@ -827,15 +735,6 @@ async fn answer_rewording_conn(
     }))
 }
 
-/// The operator's record that approved tenet `number` also supersedes
-/// `numbers`, which its proposal did not name.
-///
-/// A replacement can end a rule its proposal missed, such as one that existed
-/// only to work around the mechanism the replacement removed. Each of
-/// `numbers` meets the rules a proposal's `supersedes` meets, all checked
-/// before anything is written, and becomes superseded at once, because the
-/// successor is already in force. Only the operator adds one, exactly as only
-/// the operator approves; each added row records who added it and when.
 pub async fn add_supersedes(
     db: &LocalDb,
     emitter: &dyn EventEmitter,
@@ -902,15 +801,6 @@ pub async fn add_supersedes(
     Ok(outcome)
 }
 
-/// What deleting thread `thread_id` does to its tenets, inside the delete's
-/// own transaction.
-///
-/// A tenet with a verdict is durable project history: what the operator
-/// decided outlives the thread that asked. So a thread holding any approved,
-/// declined, or superseded tenet is not deletable, and the refusal says to
-/// close it instead, which keeps its session dormant and its tenets in force.
-/// Its unanswered and withdrawn proposals carry no decision; they are deleted
-/// with it. The caller announces the removal after its transaction commits.
 pub(crate) async fn release_deleted_thread_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -960,25 +850,19 @@ pub(crate) async fn release_deleted_thread_conn(
     Ok(released)
 }
 
-/// What a thread deletion took from the tenets table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ReleasedTenets {
-    /// Every row removed, unanswered and withdrawn alike.
     pub removed: usize,
-    /// The unanswered ones, each of which a gate may have named.
     pub pending: usize,
-    /// The project the removed rows belonged to; set whenever `removed > 0`.
     pub project_id: Option<String>,
 }
 
 impl ReleasedTenets {
-    /// Announce the removal, after the deleting transaction has committed.
     pub(crate) fn announce(self, emitter: &dyn EventEmitter) {
         if let Some(project_id) = self.project_id.as_deref() {
             emit_changed(emitter, project_id, "delete");
         }
         if self.pending > 0 {
-            // A gate naming one of those proposals now names nothing.
             notify_gate_evidence_changed();
         }
     }

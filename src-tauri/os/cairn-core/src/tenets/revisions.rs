@@ -1,31 +1,3 @@
-//! A tenet's revisions: the proposing thread amends its tenet where it stands.
-//!
-//! Every tenet keeps an append-only history in `tenet_revisions`: revision 1 is
-//! the proposal as made, and each amendment after it is a full snapshot of the
-//! statement and rationale with the thread's one-line `reason`. The tenet row's
-//! `statement`, `rationale` and `revision` mirror the one `current` revision,
-//! so everything that reads the tenet reads the text in force.
-//!
-//! A rationale change always applies at once: the operator answered the
-//! statement, and every earlier rationale stays readable, with the amendments
-//! after his answer shown as diffs against it. A statement change applies at
-//! once while the tenet awaits its verdict, and the operator's answer names
-//! the revision he read, so a rewording landing while he reads is caught
-//! rather than approved unseen. Once the tenet is approved, a statement change
-//! is a rewording the operator answers on the same number: it waits as the
-//! one `awaiting` revision, and the approved wording stays in force, for the
-//! gates, the seed and the evidence judge, until he answers. Rewording again
-//! replaces the waiting one, which stays in the history as withdrawn.
-//!
-//! Only the proposing thread amends (`proposer_may_act`): the rationale is its
-//! account of why. Revision rows are never updated except for their state,
-//! their answer fields and `closed_at`, so `?revision=N` always reads what it
-//! read before. An approved rewording keeps its snapshot as `approved`, and a
-//! new `current` revision adopting it carries its statement with the rationale
-//! in force at the answer (the thread may have amended it meanwhile). The
-//! revisions that were in force therefore run in revision order, which is the
-//! order every history surface diffs them in.
-
 use cairn_common::identity::PrincipalRef;
 use cairn_db::turso::params;
 use serde::Serialize;
@@ -39,27 +11,18 @@ use super::{
 use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// The ceiling on an amendment's `reason`: one line on why.
 pub const MAX_REASON_CHARS: usize = 300;
 
 pub const AMEND_KEYS: &str = "`{reason, statement}`, `{reason, rationale}` (the whole text, replaced) or `{reason, addition}` (a paragraph appended to the rationale)";
 
-/// Where a revision stands in its tenet's history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RevisionState {
-    /// The text in force, mirrored into the tenet row.
     Current,
-    /// Was in force before a later revision.
     Past,
-    /// A rewording of an approved tenet, awaiting the operator.
     Awaiting,
-    /// A rewording the operator approved; the revision naming it in
-    /// `adopted_revision` put its statement in force.
     Approved,
-    /// A rewording the operator answered no.
     Declined,
-    /// A rewording its thread withdrew or replaced before the operator answered.
     Withdrawn,
 }
 
@@ -88,58 +51,40 @@ impl RevisionState {
         .find(|state| state.as_str() == value)
     }
 
-    /// Whether this revision was ever the text in force.
     pub fn was_in_force(self) -> bool {
         matches!(self, RevisionState::Current | RevisionState::Past)
     }
 }
 
-/// One revision as every surface reads it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TenetRevision {
-    /// 1 is the proposal as made.
     pub revision: i64,
     pub state: RevisionState,
     pub statement: String,
     pub rationale: Option<String>,
-    /// The thread's one line on why; `None` only for revision 1.
     pub reason: Option<String>,
-    /// `project/name` of the writing thread, or its id when the thread is gone.
     pub by: String,
     pub by_thread_id: Option<String>,
-    /// Unix seconds.
     pub at: i64,
-    /// The operator's answer to a rewording.
     pub verdict: Option<Verdict>,
     pub comment: Option<String>,
-    /// Who answered a rewording, printed as a tenet's answerer is.
     pub answerer_label: Option<String>,
     pub answered_at: Option<i64>,
-    /// When a rewording stopped awaiting: answered or withdrawn.
     pub closed_at: Option<i64>,
-    /// The approved rewording this revision put in force.
     pub adopted_revision: Option<i64>,
 }
 
 impl TenetRevision {
-    /// Whether this revision went to the operator as a rewording of an
-    /// approved tenet, whatever came of it.
     pub fn is_rewording(&self) -> bool {
         self.state == RevisionState::Awaiting || self.closed_at.is_some()
     }
 
-    /// When this revision took force: when it was written, which for one
-    /// adopting an approved rewording is the answer. `None` for one never in
-    /// force.
     pub fn in_force_from(&self) -> Option<i64> {
         self.state.was_in_force().then_some(self.at)
     }
 }
 
-/// A unified line diff of `from` (revision `from_revision`) to `to`, as an
-/// amendment renders: every removed line shows as a `-` line, so an
-/// amendment can never quietly reverse what the operator answered.
 pub fn revision_diff(from: &str, to: &str, from_revision: i64, to_revision: i64) -> String {
     let with_newline = |text: &str| {
         if text.is_empty() || text.ends_with('\n') {
@@ -155,13 +100,10 @@ pub fn revision_diff(from: &str, to: &str, from_revision: i64, to_revision: i64)
         .to_string()
 }
 
-/// The id of `tenet_id`'s revision `revision`: one per pair, so the row's
-/// own key is what keeps revision numbers unique.
 pub(super) fn revision_id(tenet_id: &str, revision: i64) -> String {
     format!("{tenet_id}:r{revision}")
 }
 
-/// A revision as a writer builds it.
 pub(super) struct NewRevision<'a> {
     pub tenet_id: &'a str,
     pub project_id: &'a str,
@@ -204,10 +146,6 @@ pub(super) async fn insert_revision_conn(
     Ok(id)
 }
 
-/// Whether every revision of `tenet_id` from `revision` on kept the statement
-/// revision `revision` carried: `None` when there is no such revision, else
-/// whether the statement read the same throughout. A statement reworded and
-/// reworded back still changed while the operator read it.
 pub(super) async fn statement_unchanged_since_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet_id: &str,
@@ -232,9 +170,6 @@ pub(super) async fn statement_unchanged_since_conn(
     Ok(Some(statements.iter().all(|statement| *statement == seen)))
 }
 
-/// Withdraw the rewording waiting on tenet `number` of `project_id`, if any:
-/// a superseded tenet is no longer in force, so a rewording of it has nothing
-/// left to answer.
 pub(super) async fn withdraw_rewording_of_number_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -260,7 +195,6 @@ pub(super) async fn withdraw_rewording_of_number_conn(
     Ok(())
 }
 
-/// The number the tenet's next revision takes.
 pub(super) async fn next_revision_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet_id: &str,
@@ -277,8 +211,6 @@ pub(super) async fn next_revision_conn(
     })
 }
 
-/// The rewording awaiting the operator on `tenet_id`: its revision and
-/// statement.
 pub(super) async fn awaiting_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet_id: &str,
@@ -296,7 +228,6 @@ pub(super) async fn awaiting_conn(
     })
 }
 
-/// The statement revision `revision` of `tenet_id` carried, if it exists.
 pub(super) async fn statement_at_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet_id: &str,
@@ -314,8 +245,6 @@ pub(super) async fn statement_at_conn(
     })
 }
 
-/// Mark the rewording `revision` of `tenet_id` `state` at `now`, and close the
-/// operator's notification for it.
 pub(super) async fn close_rewording_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet_id: &str,
@@ -334,33 +263,21 @@ pub(super) async fn close_rewording_conn(
     Ok(())
 }
 
-/// What the proposing thread changes about its tenet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Amendment {
-    /// The new statement.
     pub statement: Option<String>,
-    /// The whole rationale, replaced. A blank one removes it.
     pub rationale: Option<String>,
-    /// A paragraph appended to the rationale.
     pub addition: Option<String>,
-    /// One line on why the tenet changes.
     pub reason: String,
 }
 
-/// What an amendment did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Amended {
     pub number: i64,
-    /// The tenet's status, which an amendment never changes.
     pub status: TenetStatus,
-    /// The revision now in force, when the amendment changed it.
     pub applied: Option<i64>,
-    /// The rewording now awaiting the operator, when the amendment opened one.
     pub awaiting: Option<i64>,
-    /// The earlier rewording this one replaced.
     pub replaced: Option<i64>,
-    /// The amendment changed the statement: in place on a pending tenet, or
-    /// as the rewording now awaiting the operator.
     pub reworded: bool,
 }
 
@@ -444,15 +361,12 @@ fn validate(amendment: &Amendment) -> Result<Valid, String> {
     })
 }
 
-/// The refusal for a run that is not the proposing thread, naming the thread
-/// that can amend.
 pub fn non_proposer_refusal(number: i64, proposing_thread: &str) -> String {
     format!(
         "only the thread that proposed tenet #{number}, {proposing_thread}, can amend it; message that thread with what should change, or put it in your issue or PR"
     )
 }
 
-/// The approved tenet that replaced superseded tenet `number`.
 async fn successor_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -473,7 +387,6 @@ async fn successor_conn(
     })
 }
 
-/// Amend tenet `number` as its proposing thread.
 #[allow(clippy::too_many_arguments)]
 pub async fn amend(
     db: &LocalDb,
@@ -535,7 +448,6 @@ pub async fn amend(
                     .as_ref()
                     .is_some_and(|(_, waiting)| *waiting == statement)
                 {
-                    // The rewording already waiting proposes this wording.
                     statement_changed = false;
                 }
                 let rationale_changed = rationale != row.rationale;
@@ -577,8 +489,6 @@ pub async fn amend(
                     replaced: None,
                     reworded: statement_changed,
                 };
-                // While the tenet awaits its verdict, the whole change applies:
-                // the operator answers the revision he reads.
                 let in_place = row.status == TenetStatus::Proposed;
                 if in_place || rationale_changed {
                     let revision = next_revision_conn(conn, &row.id).await?;
@@ -621,7 +531,6 @@ pub async fn amend(
                     amended.applied = Some(revision);
                 }
                 if statement_changed && !in_place {
-                    // An approved tenet: the rewording waits for the operator.
                     if let Some((previous, _)) = &awaiting {
                         close_rewording_conn(
                             conn,
@@ -686,8 +595,6 @@ pub async fn amend(
     Ok(outcome)
 }
 
-/// Every revision of the tenets `tenet_ids`, keyed by tenet id, oldest first.
-/// `thread_label` names the writing thread.
 pub(super) async fn revisions_by_tenet(
     db: &LocalDb,
     tenet_ids: &[String],
@@ -755,7 +662,6 @@ pub(super) async fn revisions_by_tenet(
     Ok(out)
 }
 
-/// Each project tenet's open rewording: tenet id to when it opened.
 pub(super) async fn awaiting_by_tenet(
     db: &LocalDb,
     project_id: &str,

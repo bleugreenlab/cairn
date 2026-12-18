@@ -1,7 +1,5 @@
 use super::*;
 
-/// The affordance a read of `uri` renders: the resolved resource's kind and
-/// contract, bound to it, as the read path builds it.
 fn rendered(uri: &str) -> (String, AffordanceSpec) {
     let resource = cairn_uri::delegate_thread_descendant(
         cairn_uri::parse_uri(uri).unwrap_or_else(|| panic!("{uri} parses")),
@@ -12,9 +10,6 @@ fn rendered(uri: &str) -> (String, AffordanceSpec) {
     (render_affordance(&spec), spec)
 }
 
-/// A thread's questions, top-level or child, advertise the thread's own
-/// address shape and bind their actions to the thread's address, never an
-/// issue node's `{number}/{exec}/{node}`.
 #[test]
 fn a_threads_questions_advertise_the_threads_address() {
     for thread in [
@@ -41,7 +36,6 @@ fn a_threads_questions_advertise_the_threads_address() {
         assert!(!block.contains("{number}"), "{block}");
         for action in &spec.actions {
             assert_eq!(action.uri.as_deref(), Some(question.as_str()));
-            // The example an agent copies is a thread's address too.
             assert!(
                 action
                     .example
@@ -83,7 +77,6 @@ fn agent(thread: Option<&str>) -> ReadCaller {
     }
 }
 
-/// A kind's short form for `caller`, and the full block it stands for.
 fn short_and_full(
     kind: ResourceKind,
     caller: &ReadCaller,
@@ -103,9 +96,6 @@ fn short_and_full(
     (short, full)
 }
 
-/// The short form names the full contract, keeps each action's mode, address
-/// and typed keys, and leaves the notes, examples and the universal grep and
-/// modifier lines to the full contract and the `read` tool description.
 #[test]
 fn the_short_form_keeps_typed_keys_and_names_the_full_contract() {
     let (short, full) = short_and_full(ResourceKind::Issue, &agent(None), None);
@@ -132,7 +122,6 @@ fn the_short_form_keeps_typed_keys_and_names_the_full_contract() {
         full.len()
     );
 
-    // A gated action is offered with a tag, not the wait clause.
     let (short, full) = short_and_full(ResourceKind::Executor, &agent(None), None);
     assert!(
         short.contains("- configure an enrolled machine (operator approval) \u{b7} patch cairn://executors/{name} \u{b7} optional "),
@@ -166,9 +155,6 @@ fn no_short_form_carries_the_universal_grep_or_modifier_lines() {
     }
 }
 
-/// A tenet's proposer-only acts leave the list for any other agent thread,
-/// and the verdict for every agent; each refused act still reads in the full
-/// contract. An unknown proposer or a non-agent reader hides nothing.
 #[test]
 fn refused_actions_collapse_to_one_line_that_the_full_contract_still_holds() {
     let kind = ResourceKind::ProjectTenet;
@@ -212,8 +198,6 @@ fn refused_actions_collapse_to_one_line_that_the_full_contract_still_holds() {
     }
 }
 
-/// A block's self-reference names the resource it came from: read scoping
-/// goes, identity keys stay, and the reference parses as the same kind.
 #[test]
 fn a_self_reference_names_the_same_resource() {
     let kind_of = |uri: &str| {
@@ -249,9 +233,6 @@ fn a_self_reference_names_the_same_resource() {
     assert_eq!(kind_of(&reference), ResourceKind::Db);
 }
 
-/// The desktop-only channel settings are the operator's: an agent reads them
-/// in the trailing line, never as an offer, while the full contract keeps
-/// both acts with the operator-only clause.
 #[test]
 fn desktop_only_channel_settings_are_not_offered_to_an_agent() {
     let (short, full) = short_and_full(ResourceKind::Channels, &agent(None), None);

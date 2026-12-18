@@ -1,34 +1,11 @@
-//! Affordance blocks, rendered from the resource contract table.
-
 use cairn_common::contract::{contract_for, MutationSpec, ResourceContract};
 use cairn_common::read::{
     ActionSpec, Affordance, AffordanceSpec, FilterSpec, KeyInfo, LinkSpec, ReadCaller, SegmentKind,
 };
 use cairn_uri::{CairnResource, ResourceKind};
 
-/// Render a resource kind's affordance block from the contract table: related
-/// links, read-query projections as filters, and supported mutations as actions.
-///
-/// Everything is rendered from the contract `uri_template` placeholders
-/// (`cairn://p/{project}/{number}/messages`), not concrete instance URIs. This
-/// reads as "how to act on any resource of this kind" and, crucially, makes the
-/// block byte-identical across every instance of a kind so the batch assembler's
-/// `(kind, block)` dedupe collapses same-kind instances to a single block.
-///
-/// The block is titled with the resource's contract `name` (`## Issue messages`)
-/// so that when several distinct-kind affordances concatenate at the tail of a
-/// batch, each `links`/`filters`/`actions` group is unambiguously attributed to
-/// the resource it affords.
-/// The single universal-grep filter note appended to every resource's affordance
-/// filters section: grep is a view projection over the rendered body, not a
-/// per-resource feature. Documents the modifiers, the line-number-prefixed match
-/// contract, and the tree-only limits in one place (resolving the prior
-/// `-A`/`-B`/`-C` documentation gap).
 pub const UNIVERSAL_GREP_FILTER: &str = "- `grep=REGEX` searches rendered text with line-number-prefixed matches; long lines are windowed around matches. `head_limit` caps matches, not context lines, and reports the full total; `head_offset` skips matches. Beside grep, `offset`/`limit` choose the searched lines (or this resource's own record page). A body's `output_mode=count` counts matches.\n";
 
-/// The read filters every resource's affordance repeats: the grep contract and
-/// each modifier, as one block. The general `cairn://help` search document
-/// carries it once, so the kinds' own help documents need not.
 pub fn shared_read_filters() -> String {
     let modifiers = cairn_common::query::READ_MODIFIERS
         .iter()
@@ -44,7 +21,6 @@ pub fn shared_read_filters() -> String {
     format!("{UNIVERSAL_GREP_FILTER}- {modifiers}\n")
 }
 
-/// Whether `key` is one of the read filters [`shared_read_filters`] covers.
 pub fn is_shared_read_filter(key: &str) -> bool {
     key == "grep"
         || cairn_common::query::READ_MODIFIERS
@@ -52,8 +28,6 @@ pub fn is_shared_read_filter(key: &str) -> bool {
             .any(|(modifier, _, _)| *modifier == key)
 }
 
-/// The transcript kinds, whose `grep` reads the events behind the digest rather
-/// than its rendered rows.
 pub const TRANSCRIPT_GREP_KINDS: [ResourceKind; 4] = [
     ResourceKind::NodeChat,
     ResourceKind::NodeChatTurn,
@@ -61,7 +35,6 @@ pub const TRANSCRIPT_GREP_KINDS: [ResourceKind; 4] = [
     ResourceKind::TaskChatTurn,
 ];
 
-/// What [`UNIVERSAL_GREP_FILTER`] means on a [`TRANSCRIPT_GREP_KINDS`] read.
 pub const TRANSCRIPT_GREP_FILTER: &str = "- on a transcript, `grep` matches every event's full content (message text, each tool input, each tool result), not the digest rows: a match renders under its row, labelled `message:`/`input:`/`result:`, with context applied inside that field\n";
 
 pub fn affordance_spec_for_kind(
@@ -76,9 +49,6 @@ pub fn affordance_spec_for_kind(
     for related in contract.related {
         if related.actions {
             if let Some(target) = contract_for(related.kind) {
-                // A related resource's act this one already offers under the
-                // same label and mode (a node's message append and its
-                // /messages append) is one act at two addresses: list it once.
                 for mutation in target.mutations {
                     let offered = actions.iter().any(|action| {
                         action.label == mutation.label && action.mode == mutation.mode.as_str()
@@ -97,8 +67,6 @@ pub fn affordance_spec_for_kind(
             }
         }
     }
-    // A resource invoked rather than written advertises its `run` call beside
-    // its writes; `mode: "run"` tells a consumer it is not a `write` mode.
     if let Some(run) = cairn_common::contract::run_target_for(kind) {
         actions.push(ActionSpec {
             authority: Default::default(),
@@ -182,21 +150,12 @@ pub fn render_affordance(spec: &AffordanceSpec) -> String {
     format!("## {}\n\n{}", spec.name, sections)
 }
 
-/// The short form printed under a read: the kind's own filters, its links,
-/// and one line per action naming its mode, address and typed keys. Notes,
-/// aliases, guidance and examples stay in the full contract at `full_ref`,
-/// and the universal grep and modifier lines in the `read` tool's own
-/// description. An action `caller` certainly cannot take leaves the list for
-/// one trailing line, so the reader knows the full contract still has it.
 pub fn render_affordance_short(
     spec: &AffordanceSpec,
     caller: &ReadCaller,
     full_ref: &str,
 ) -> String {
-    // A block that reads back at its own address names that address in
-    // words, so one table schema or artifact schema still renders one block
-    // in every instance and the batch prints it once; the pointer it
-    // collapses to names the concrete address.
+    // WHY: Keep concrete addresses out of short blocks so the batch can deduplicate them.
     let at = if full_ref.ends_with(SELF_FULL_PARAM) {
         format!("this address with `{SELF_FULL_PARAM}`")
     } else {
@@ -225,7 +184,6 @@ pub fn render_affordance_short(
     {
         out.push_str(TRANSCRIPT_GREP_FILTER);
     }
-    // Refused actions grouped by who holds them, in first-seen order.
     let mut closed: Vec<(&'static str, Vec<&str>)> = Vec::new();
     for action in &spec.actions {
         if action.authority.closed_to(caller, &spec.facts) {
@@ -252,7 +210,6 @@ pub fn render_affordance_short(
     out
 }
 
-/// `- label (tag) · mode address · required k(type), ...; optional k(type), ...`
 fn short_action_line(action: &ActionSpec) -> String {
     let typed = |keys: &[KeyInfo]| {
         keys.iter()
@@ -283,10 +240,6 @@ fn short_action_line(action: &ActionSpec) -> String {
     )
 }
 
-/// Where `spec`'s full block reads back byte for byte: the kind's help page
-/// when the contract alone renders it, otherwise `address` itself with
-/// `?affordance=full` (a block shaped by a schema, a table, or the
-/// addressed row, which the help page does not reproduce).
 pub fn full_ref_for(spec: &AffordanceSpec, block: &str, address: &str) -> String {
     let help = ResourceKind::from_slug(&spec.kind)
         .filter(|kind| affordance_for_kind(*kind) == block)
@@ -294,13 +247,8 @@ pub fn full_ref_for(spec: &AffordanceSpec, block: &str, address: &str) -> String
     help.unwrap_or_else(|| self_full_ref(address))
 }
 
-/// The query parameter a block's own address takes to read its full form.
 const SELF_FULL_PARAM: &str = "affordance=full";
 
-/// `address` reading its own full block: the read-scoping keys (the grep
-/// family, `offset`/`limit`, a previous `affordance`) are dropped, and every
-/// key that is part of the address's identity (`sql`, `q`, a selector) stays,
-/// so the reference names the same resource.
 pub fn self_full_ref(address: &str) -> String {
     use cairn_common::query::{encode_query_params, split_target_query, READ_MODIFIERS};
     let Ok(split) = split_target_query(address) else {
@@ -325,8 +273,6 @@ pub fn self_full_ref(address: &str) -> String {
     }
 }
 
-/// A resource read's affordance: the full block rendered from `spec`, and
-/// where it reads back. `address` is the canonical address read.
 pub fn affordance_from_spec(spec: AffordanceSpec, address: &str) -> Affordance {
     let block = render_affordance(&spec);
     let full_ref = full_ref_for(&spec, &block, address);
@@ -410,9 +356,6 @@ pub fn push_mutation_specs(
     );
 }
 
-/// `` `key(type)` `` / `` `key(type, note)` `` — the backticked key display the
-/// write gate's unknown-key rejection also renders (`KeySpec::display`), so an
-/// advertised key reads identically wherever it appears.
 pub fn key_display(key: &KeyInfo) -> String {
     if key.note.is_empty() {
         format!("`{}({})`", key.key, key.ty)
@@ -465,9 +408,6 @@ pub fn bind_uri_template(current: &CairnResource, target_template: &str) -> Opti
         .split('/')
         .collect();
     let concrete_segments: Vec<&str> = current_uri.strip_prefix("cairn://")?.split('/').collect();
-    // A thread's `{name}` is its path, one segment for a top-level thread and
-    // two (`parent/child`) for a child; every segment after it binds from its
-    // own position counted past the span.
     let name_at = template_segments
         .iter()
         .position(|segment| *segment == "{name}");
@@ -504,16 +444,6 @@ pub fn bind_uri_template(current: &CairnResource, target_template: &str) -> Opti
     Some(bound)
 }
 
-/// The one-line pointer an already-shown block collapses to, or `None` when
-/// it has no fuller form to point at or the reader asked for it whole.
-///
-/// The pointer names `full_ref`, which re-renders the exact full block from
-/// the same source, so the whole contract stays one read away for the rest of
-/// the run, including right after context compaction. A schema-derived
-/// artifact or table block points at its own address with
-/// `?affordance=full`, never at the generic help page, whose example would
-/// teach the wrong payload (CAIRN #170). Kept a single stable line so it
-/// dedupes under the batch assembler's `(kind, block)` collapse.
 pub fn pointer_affordance_block(affordance: &Affordance) -> Option<String> {
     if affordance.full_ref.is_empty() || affordance.full_requested {
         return None;

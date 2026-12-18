@@ -1,21 +1,9 @@
-//! SQL statement scanning and policy shared by database resources.
-
-/// Where a thread's rulings went. Thread migration 0002 drops
-/// `_cairn_rulings` once its rows are imported as tenets, so SQL that still
-/// names the table is refused with this rather than with a missing-table error
-/// that does not say where the decisions live now.
 pub const RULINGS_ARE_TENETS: &str =
     "rulings are project tenets now: propose with an append to cairn:@/tenets";
 
-/// The append that replaces a ruling insert.
 pub const TENET_APPEND_EXAMPLE: &str =
     "write({changes:[{target:\"cairn:@/tenets\",mode:\"append\",payload:{statement:\"...\"}}]})";
 
-/// Refuse SQL that names the retired `_cairn_rulings` table, in any
-/// identifier form. A string literal that merely mentions it is not refused.
-///
-/// Called by the thread store's write policy, its `cairn:~/db` read, and wake
-/// condition arming.
 pub fn refuse_retired_rulings(sql: &str) -> Result<(), String> {
     if sql_identifiers(sql)
         .iter()
@@ -28,22 +16,14 @@ pub fn refuse_retired_rulings(sql: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What a reader is told when its `sql=` value looks URL-encoded.
 pub const SQL_IS_LITERAL: &str = "`sql=` takes literal unencoded SQL; do not URL-encode it";
 
-/// Whether `sql` carries a `%XX` escape, the mark of a URL-encoded value.
 pub fn has_percent_escape(sql: &str) -> bool {
     sql.as_bytes()
         .windows(3)
         .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
 }
 
-/// The statement a URL-encoded `sql=` value spells, when decoding it changes
-/// it. `sql=` is a raw value and is never decoded on the way in; a caller
-/// tries this only after the raw statement failed, so a valid statement that
-/// holds a literal `%20` keeps meaning what it says. `+` is left alone: it is
-/// SQL's addition operator, and `encodeURIComponent` never writes it for a
-/// space.
 pub fn url_decoded_sql(sql: &str) -> Option<String> {
     if !has_percent_escape(sql) {
         return None;
@@ -53,7 +33,6 @@ pub fn url_decoded_sql(sql: &str) -> Option<String> {
         .filter(|decoded| decoded != sql)
 }
 
-/// The `Adjusted:` line a read carries when it ran the decoded statement.
 pub fn url_decoded_sql_adjustment() -> cairn_common::adjustment::Adjustment {
     cairn_common::adjustment::Adjustment::new(
         "?sql",
@@ -63,8 +42,6 @@ pub fn url_decoded_sql_adjustment() -> cairn_common::adjustment::Adjustment {
     )
 }
 
-/// `error` for a statement that failed as sent, with [`SQL_IS_LITERAL`] added
-/// when the value carried `%XX` escapes.
 pub fn with_encoding_hint(error: String, sql: &str) -> String {
     if has_percent_escape(sql) {
         format!("{error}. {SQL_IS_LITERAL}.")
@@ -73,15 +50,6 @@ pub fn with_encoding_hint(error: String, sql: &str) -> String {
     }
 }
 
-/// The table one write statement targets and what it does there, for
-/// attributing a SQL write's `db-change` events: `insert`, `update`, or
-/// `delete`, with DDL on a table counted as `update`. Recognized forms are
-/// `INSERT [OR x] INTO`, `REPLACE INTO`, `UPDATE [OR x]`, `DELETE FROM`, and
-/// `CREATE [TEMP] TABLE` / `DROP TABLE` / `ALTER TABLE` with `IF [NOT] EXISTS`.
-///
-/// `None` for anything else, including WITH-prefixed DML, other DDL (indexes,
-/// views, triggers), and a schema-qualified name: a caller treats those as
-/// touching any table. A trigger's writes to other tables are never seen here.
 pub fn statement_target(sql: &str) -> Option<(String, &'static str)> {
     let words = sql_identifiers(sql);
     let keyword = |index: usize| words.get(index).map(|word| word.to_ascii_uppercase());
@@ -113,7 +81,6 @@ pub fn statement_target(sql: &str) -> Option<(String, &'static str)> {
         _ => return None,
     };
     let table = words.get(index)?;
-    // `main.t` scans as two words; naming `main` would misattribute the write.
     if ["main", "temp"]
         .iter()
         .any(|schema| table.eq_ignore_ascii_case(schema))
@@ -123,23 +90,12 @@ pub fn statement_target(sql: &str) -> Option<(String, &'static str)> {
     Some((table.clone(), action))
 }
 
-/// One table or view of a database's catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogEntry {
     pub name: String,
-    /// A view's defining `CREATE VIEW` statement; `None` for a table.
     pub view_sql: Option<String>,
 }
 
-/// The tables a read statement reads, spelled as the catalog spells them and
-/// sorted: every identifier the SQL names that is a table, and, for each view
-/// it names, the tables that view reads, recursively.
-///
-/// An over-approximation by design. A column or alias that shares a table's
-/// name adds that table, which costs a subscriber an extra re-read and never
-/// staleness; a table the SQL actually reads is always named by an identifier
-/// or reached through a view, so it is never missed. String literals and
-/// comments name nothing.
 pub fn referenced_tables(sql: &str, catalog: &[CatalogEntry]) -> Vec<String> {
     let mut tables: Vec<String> = Vec::new();
     let mut expanded_views = std::collections::HashSet::new();
@@ -173,7 +129,6 @@ pub fn referenced_tables(sql: &str, catalog: &[CatalogEntry]) -> Vec<String> {
     tables
 }
 
-/// Validate the single, read-only statement accepted by SQL read projections.
 pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
     let statements = split_statements(sql);
     if statements.is_empty() {
@@ -188,8 +143,6 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
     validate_read_tokens(statement)
 }
 
-/// Return identifiers named by SQL, including SQLite's quoted identifier forms.
-/// String literals and comments are excluded.
 pub fn sql_identifiers(sql: &str) -> Vec<String> {
     let mut chars = sql.char_indices().peekable();
     let mut identifiers = Vec::new();
@@ -255,8 +208,6 @@ fn read_bracket_identifier(chars: &mut std::iter::Peekable<std::str::CharIndices
     identifier
 }
 
-/// Split SQL at top-level semicolons, ignoring semicolons in quoted values,
-/// identifiers, and comments.
 pub fn split_statements(sql: &str) -> Vec<String> {
     let mut chars = sql.char_indices().peekable();
     let mut start = 0;
@@ -284,16 +235,6 @@ pub fn split_statements(sql: &str) -> Vec<String> {
     statements
 }
 
-/// How many values a statement binds, numbered the way SQLite numbers its
-/// parameters: a bare `?` takes one more than the highest index assigned so far,
-/// `?NNN` takes index NNN, and `:name`, `@name` and `$name` take the next index
-/// unless the same name was already seen. The count is the highest index.
-/// Placeholders inside quoted values, identifiers and comments are not
-/// parameters.
-///
-/// Turso binds a parameter that was not given a value as NULL, so a statement
-/// sent with too few values runs rather than failing: `WHERE post = ?` then
-/// matches nothing and the write reports success with no rows changed.
 pub fn parameter_count(sql: &str) -> usize {
     fn is_word(ch: char) -> bool {
         ch.is_alphanumeric() || ch == '_' || ch == '$' || !ch.is_ascii()
@@ -343,7 +284,6 @@ pub fn parameter_count(sql: &str) -> usize {
                     highest += 1;
                 }
             }
-            // A whole word, so a `$` inside an identifier is not a parameter.
             c if is_word(c) => {
                 while chars.peek().is_some_and(|(_, next)| is_word(*next)) {
                     chars.next();
@@ -355,21 +295,13 @@ pub fn parameter_count(sql: &str) -> usize {
     highest
 }
 
-/// The parts of a `CREATE [UNIQUE] INDEX` statement, as SQLite's catalog keeps
-/// its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexDefinition {
     pub unique: bool,
-    /// Each indexed column or expression as written, with any `COLLATE` or
-    /// `ASC`/`DESC` suffix.
     pub terms: Vec<String>,
-    /// A partial index's `WHERE` predicate. Whether the planner can use the
-    /// index depends on it, so it is never dropped.
     pub predicate: Option<String>,
 }
 
-/// Parse a catalog `CREATE INDEX` statement. `None` means the text does not
-/// have the expected shape; callers then show the statement itself.
 pub fn parse_create_index(sql: &str) -> Option<IndexDefinition> {
     let tokens = sql_tokens(sql);
     if tokens.first().map(String::as_str) != Some("CREATE") {
@@ -381,8 +313,6 @@ pub fn parse_create_index(sql: &str) -> Option<IndexDefinition> {
         _ => return None,
     };
 
-    // The first parenthesis opens the term list: everything before it is
-    // keywords and (possibly quoted) names.
     let mut chars = sql.char_indices().peekable();
     let mut depth = 0usize;
     let mut open = None;
@@ -454,8 +384,6 @@ pub fn parse_create_index(sql: &str) -> Option<IndexDefinition> {
     })
 }
 
-/// Collapse each whitespace run outside quoted text to one space, so a
-/// multi-line definition reads on one line with its literals intact.
 pub fn collapse_whitespace(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut closing_quote = None;

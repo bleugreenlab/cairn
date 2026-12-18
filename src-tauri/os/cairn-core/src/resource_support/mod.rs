@@ -1,9 +1,3 @@
-//! The part of the resource surface the engine itself needs: run-relative
-//! addressing, the row grammar and SQL value rendering, the contract-derived
-//! affordance blocks, and the values that cross between the engine and the
-//! resource readers. Nothing here reads or writes a resource; the readers and
-//! writers live above the engine and call down into this module.
-
 pub mod affordance;
 pub mod blocking;
 pub mod channels;

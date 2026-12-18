@@ -1,5 +1,3 @@
-//! Query-parameter lookup shared by every resource reader.
-
 use cairn_common::query::QueryParam;
 
 pub fn find_query_value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {

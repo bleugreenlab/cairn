@@ -1,40 +1,3 @@
-//! The evidence wake: the proposing thread is woken once to supersede a tenet,
-//! correct course, or dismiss a row that misreads the work, when either
-//!
-//! - a merge retired it: one settled `retires` row is enough, because a merge
-//!   that deletes a mechanism happens once and could never accumulate; or
-//! - the decayed weight of its contradictions that no wake has counted yet
-//!   crosses [`WAKE_THRESHOLD`], for gradual drift.
-//!
-//! A dismissed row ([`super::dismissal`]) is neither counted nor consumed.
-//!
-//! Eligibility is per row, never a timestamp edge. A wake consumes exactly the
-//! rows it listed, of both signs, stamping each one's `consumed_by_wake` with
-//! the wake's message id in the same write that queues the message. A row that
-//! replicates in late, from a machine that was offline or whose push was
-//! delayed, arrives unconsumed and counts toward the next wake, however old
-//! its `evaluated_at`. Settling is not a delivery watermark, so no clock
-//! comparison can stand in for "no wake has counted this".
-//!
-//! Only the machine owning the newest unconsumed row fires, and only once that
-//! row is [`WAKE_SETTLE_SECS`] old, by which time every online replica has
-//! pulled the same rows and agrees on which is newest, so two online machines
-//! never fire over the same rows. Consumption marks land on the evidence rows'
-//! own primary keys, so two machines consuming different rows never overwrite
-//! each other under last-writer-wins. The message id derives from the consumed
-//! ids: a wake over the same rows is the same message row, and finding it
-//! already sent re-stamps those rows rather than sending it twice.
-//!
-//! The recipient is the proposing thread, whatever thread merged the change.
-//! A retirement whose proposer is closed would otherwise never be read, so it
-//! goes to the active thread owning the merging issue instead, saying so. A
-//! recipient that cannot be reached yet (a closed thread with no such
-//! substitute, a thread with no run) leaves every row unconsumed, so the next
-//! sweep retries.
-//!
-//! `tenets.contradiction_alerted_at` records when the last wake fired, for
-//! display only.
-
 use crate::messages::queued::DeliveryUrgency;
 use cairn_db::turso::params;
 
@@ -45,20 +8,15 @@ use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 pub const SIGN_CONTRADICTS: &str = "contradicts";
 pub const SIGN_RETIRES: &str = "retires";
 
-/// One unconsumed, undismissed row a wake may list: a contradiction or a
-/// retirement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwedRow {
     pub id: String,
     pub source_uri: String,
-    /// `contradicts` or `retires`.
     pub sign: String,
     pub confidence: f64,
     pub owner_device_id: String,
     pub evaluated_at: i64,
-    /// A retirement's evidence: the merge, and what of it matched the tenet.
     pub detail: Option<String>,
-    /// The issue the row's event concluded, when recorded.
     pub issue_id: Option<String>,
 }
 
@@ -68,15 +26,11 @@ impl OwedRow {
     }
 }
 
-/// A contradiction's weight at `now`: its confidence, halved every
-/// [`HALF_LIFE_DAYS`].
 pub fn decayed(confidence: f64, evaluated_at: i64, now: i64) -> f64 {
     let age_days = (now - evaluated_at).max(0) as f64 / 86_400.0;
     confidence * 0.5f64.powf(age_days / HALF_LIFE_DAYS)
 }
 
-/// The summed decayed weight of the contradictions in `rows` at `now`.
-/// Retirements carry no weight: one alone is due.
 pub fn weight(rows: &[OwedRow], now: i64) -> f64 {
     rows.iter()
         .filter(|row| row.sign == SIGN_CONTRADICTS)
@@ -84,21 +38,17 @@ pub fn weight(rows: &[OwedRow], now: i64) -> f64 {
         .sum()
 }
 
-/// The newest row, by `evaluated_at` then `id`: the row whose owner fires.
 fn newest(rows: &[OwedRow]) -> Option<&OwedRow> {
     rows.iter()
         .max_by(|a, b| (a.evaluated_at, &a.id).cmp(&(b.evaluated_at, &b.id)))
 }
 
-/// Whether `device` may fire a wake over `rows` at `now`.
 fn due(rows: &[OwedRow], device: &str, now: i64) -> bool {
     newest(rows).is_some_and(|row| {
         row.owner_device_id == device && row.evaluated_at <= now - WAKE_SETTLE_SECS
     }) && (rows.iter().any(OwedRow::retires) || weight(rows, now) >= WAKE_THRESHOLD)
 }
 
-/// The message id of a wake over `rows`: derived from the set of rows it
-/// consumes, independent of order, so the same wake is always the same row.
 fn wake_id(tenet_id: &str, rows: &[OwedRow]) -> String {
     let mut ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     ids.sort_unstable();
@@ -108,9 +58,7 @@ fn wake_id(tenet_id: &str, rows: &[OwedRow]) -> String {
     )
 }
 
-/// The tenet's contradictions and retirements no wake has consumed yet and its
-/// thread has not dismissed, oldest first. The predicate is spelled as the
-/// `tenet_evidence_unconsumed` partial index spells it.
+// WHY: Keep this predicate aligned with the tenet_evidence_unconsumed partial index.
 pub(super) async fn unconsumed_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet_id: &str,
@@ -142,9 +90,6 @@ pub(super) async fn unconsumed_conn(
     Ok(out)
 }
 
-/// Stamp exactly `rows` as consumed by `wake`. Every row must still be
-/// unconsumed; otherwise the write fails, rolling back with it, rather than
-/// let one message claim rows another wake counted.
 async fn consume_conn(
     conn: &cairn_db::storage::TrackedConnection,
     rows: &[OwedRow],
@@ -169,9 +114,6 @@ async fn consume_conn(
     Ok(())
 }
 
-/// Fire every wake this machine owes, in every database. Also the retry path
-/// for a wake whose recipient could not be reached before. Returns how many
-/// fired.
 pub async fn recheck_contradictions(deps: &dyn EvidenceDeps) -> usize {
     let device = deps.this_device();
     let mut fired = 0;
@@ -195,8 +137,6 @@ pub async fn recheck_contradictions(deps: &dyn EvidenceDeps) -> usize {
             }
         };
         for tenet_id in candidates {
-            // A read first, so a machine that does not own the wake never
-            // opens a write for it.
             let rows = {
                 let tenet_id = tenet_id.clone();
                 db.read(move |conn| {
@@ -223,8 +163,6 @@ pub async fn recheck_contradictions(deps: &dyn EvidenceDeps) -> usize {
     fired
 }
 
-/// Fire one tenet's wake if it is still owed, re-checking everything inside
-/// one write. Reports whether a message was queued.
 pub async fn fire(
     deps: &dyn EvidenceDeps,
     db: &LocalDb,
@@ -265,10 +203,6 @@ async fn thread_active_conn(
     }))
 }
 
-/// Who reads the wake: the proposing thread while it is active. When it is
-/// closed and a merge retired the tenet, the active thread that owns the
-/// merging issue, with the closed proposer's label for the message. `None`
-/// keeps the wake owed.
 async fn recipient_conn(
     conn: &cairn_db::storage::TrackedConnection,
     proposer: &str,
@@ -342,9 +276,6 @@ async fn fire_conn(
     .await?
     .is_some()
     {
-        // This wake was already sent and listed exactly these rows; only its
-        // consumption stamps are missing here. Restore them instead of
-        // sending it again.
         consume_conn(conn, &owed, &message_id, now).await?;
         return Ok(None);
     }
@@ -400,9 +331,6 @@ async fn fire_conn(
     Ok(Some((job_id, tenet.project_id)))
 }
 
-/// A retirement's evidence as one clause: the deleted files with their removed
-/// line counts, then the removed definitions and keys, then the terms that tie
-/// them to the tenet.
 fn retirement_evidence(detail: &serde_json::Value) -> String {
     let strings = |key: &str| -> Vec<String> {
         detail[key]
@@ -449,13 +377,6 @@ fn retirement_evidence(detail: &serde_json::Value) -> String {
     }
 }
 
-/// The wake's text. It presents each verdict as the judge's reading, never as
-/// fact, and asks the thread to judge it: the judge is often wrong, so the
-/// thread must not be told the work contradicts or retired the tenet. A
-/// retirement leads, naming the merge and what it deleted. It lists exactly
-/// the rows the wake consumes: on a later wake that is everything the last
-/// alert did not count, which can include a row dated before that alert if it
-/// replicated in after it.
 fn message(
     tenet: &crate::tenets::TenetRow,
     project_key: &str,

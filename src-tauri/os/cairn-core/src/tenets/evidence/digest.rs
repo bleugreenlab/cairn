@@ -1,16 +1,3 @@
-//! The merge digest: what a merged commit removed, read from its diff with no
-//! model in the loop.
-//!
-//! A merge's prose can predate the change it describes, and a stale tenet
-//! produces stale prose that then reads as support for it. The diff cannot
-//! drift that way, so a merged issue is judged against its digest first. The
-//! digest also names the retired vocabulary ([`MergeDigest::terms`]): the
-//! stems of deleted files that no file the merge added or modified carries,
-//! and the definitions and settings keys the merge removed without adding
-//! back. A tenet whose text
-//! names one of them is judged against the merge whatever its similarity to
-//! the merge's prose, because the deleted name is itself the evidence.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -19,18 +6,13 @@ use serde::Serialize;
 
 use super::anchors::TreeFacts;
 
-/// A term with fewer letters and digits than this is not matched: short names
-/// collide with ordinary words.
 pub const MIN_TERM_CHARS: usize = 5;
 
-/// File stems and names too generic to identify a mechanism. A stem here never
-/// becomes a term, and a `mod` or `index` file is named by its directory.
 pub const GENERIC_STEMS: &[&str] = &[
     "mod", "lib", "main", "index", "types", "tests", "utils", "helpers", "common", "config",
     "settings", "handlers", "read", "write",
 ];
 
-/// A file the merge deleted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletedFile {
@@ -38,24 +20,17 @@ pub struct DeletedFile {
     pub removed_lines: i32,
 }
 
-/// One retired name, and where in the diff it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Term {
-    /// The name as the diff spells it: a file stem, an identifier, or a key.
     pub text: String,
-    /// The deleted files whose stem this is.
     pub deleted_files: Vec<String>,
-    /// The removed definitions and keys spelled this way.
     pub removed_symbols: Vec<String>,
-    /// The lowercase words a text must carry as one consecutive run.
     #[serde(skip)]
     words: Vec<String>,
 }
 
 impl Term {
-    /// Whether `text_words` (from [`words`]) carries this term as a whole word
-    /// or identifier.
     pub fn found_in(&self, text_words: &[String]) -> bool {
         !self.words.is_empty()
             && text_words
@@ -64,50 +39,28 @@ impl Term {
     }
 }
 
-/// What a merged commit deleted, removed, and touched.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeDigest {
     pub deleted_files: Vec<DeletedFile>,
-    /// Definitions on removed lines that no added line defines again.
     pub removed_symbols: Vec<String>,
-    /// Compound keys removed from configuration, settings and contract files
-    /// that no added line carries again.
     pub removed_keys: Vec<String>,
-    /// Every other path the merge touched: added, renamed or modified.
     pub modified_paths: Vec<String>,
-    /// Deleted files whose lines mostly reappear in a file the patch adds:
-    /// moved, not retired.
     pub renamed: Vec<Renamed>,
-    /// What the merged tree still holds, once [`MergeDigest::settle`] has
-    /// read it.
     #[serde(skip)]
     pub tree: Option<TreeFacts>,
     terms: Vec<Term>,
 }
 
-/// A deleted file and the added file most of its lines moved to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Renamed {
     pub from: String,
     pub to: String,
 }
 
-/// The share of a deleted file's distinct lines (of the larger of the two
-/// files) an added file must carry for the pair to read as a rename; git's
-/// own default.
 const RENAME_SIMILARITY: f64 = 0.5;
 
 impl MergeDigest {
-    /// Read a `git diff` patch rendered without rename detection.
-    ///
-    /// A deleted file most of whose lines a file the patch adds carries is a
-    /// rename ([`Self::renamed`]). A deleted file whose stem a file this same
-    /// patch adds or modifies carries moved rather than retired: a move always
-    /// touches its destination. A file elsewhere in the tree that merely
-    /// shares the name and that the merge left alone is unrelated
-    /// (`security/.../rotation.rs` says nothing about a deleted
-    /// `execution/gates/rotation.rs`), so stems never consult the tree.
     pub fn from_patch(patch: &str) -> Self {
         let changes = cairn_vcs::jj::parse_git_patch(patch);
         let lines = scan(patch);
@@ -213,13 +166,10 @@ impl MergeDigest {
         digest
     }
 
-    /// The removed definitions and keys, for [`TreeFacts::scan`].
     pub fn removed_names(&self) -> impl Iterator<Item = &String> {
         self.removed_symbols.iter().chain(&self.removed_keys)
     }
 
-    /// The family keys of the removed names of two or more words, for
-    /// [`TreeFacts::scan`].
     pub fn removed_families(&self) -> HashSet<String> {
         self.removed_names()
             .filter(|name| words(name).len() >= 2)
@@ -227,13 +177,6 @@ impl MergeDigest {
             .collect()
     }
 
-    /// Read against the merged tree: a removed definition or key that still
-    /// occurs anywhere in it (another definition, a use, a config entry)
-    /// retired nothing and leaves the terms, and so does one whose words
-    /// still run together inside another identifier (`MergeCatchUp` folded
-    /// away while `MERGE_CATCH_UP_REFUSAL` stays): the mechanism it named
-    /// lives on under a related name. The tree stays on the digest so the
-    /// judge can be told which of a tenet's anchors it holds.
     pub fn settle(&mut self, tree: TreeFacts) {
         let survives = |name: &String| {
             tree.holds(name) || (words(name).len() >= 2 && tree.holds_family(&family_key(name)))
@@ -294,13 +237,10 @@ impl MergeDigest {
         self.terms = terms;
     }
 
-    /// The retired vocabulary: deleted stems the merge carried into no
-    /// other file, and removed definitions and keys.
     pub fn terms(&self) -> &[Term] {
         &self.terms
     }
 
-    /// The terms `text` names as a whole word or identifier, case-insensitive.
     pub fn terms_in(&self, text: &str) -> Vec<&Term> {
         let text_words = words(text);
         self.terms
@@ -309,18 +249,12 @@ impl MergeDigest {
             .collect()
     }
 
-    /// Whether the merge removed nothing: no deleted file and no removed
-    /// definition or key.
     pub fn removes_nothing(&self) -> bool {
         self.deleted_files.is_empty()
             && self.removed_symbols.is_empty()
             && self.removed_keys.is_empty()
     }
 
-    /// The digest as the judge reads it, within `max` characters: deleted
-    /// files with their removed line counts, then removed definitions and
-    /// keys, then the other paths. What does not fit is dropped from the end,
-    /// with a count of what was left out.
     pub fn render(&self, max: usize) -> String {
         let mut sections: Vec<(String, Vec<String>, &str)> = Vec::new();
         if !self.deleted_files.is_empty() {
@@ -359,7 +293,6 @@ impl MergeDigest {
         let total: usize = sections.iter().map(|(_, items, _)| items.len()).sum();
         let mut out = String::new();
         let mut shown = 0;
-        // Room kept for the closing count of what was left out.
         let reserve = 48;
         'sections: for (header, items, separator) in &sections {
             let opening = if out.is_empty() {
@@ -392,10 +325,6 @@ impl MergeDigest {
     }
 }
 
-/// The digest of `commit` in the object store at `objects`: its patch
-/// against its first parent, settled against its tree, which is also asked
-/// about `anchors` (see [`super::anchors::needles`]). Synchronous: call it on the
-/// blocking pool.
 pub fn digest_at(
     objects: &std::path::Path,
     commit: &str,
@@ -411,19 +340,13 @@ pub fn digest_at(
     Ok(digest)
 }
 
-/// One changed line of a patch, with the path its file block names.
 struct PatchLine {
     path: String,
     text: String,
     added: bool,
-    /// The line before it in the hunk is a test attribute (`#[test]`,
-    /// `#[tokio::test]`): a definition here is a test, not a mechanism.
     after_test_attribute: bool,
 }
 
-/// Every added and removed line of `patch`, by file. Lines are read only
-/// inside hunks, so a removed line that itself starts with `--` is never
-/// mistaken for a file header.
 fn scan(patch: &str) -> Vec<PatchLine> {
     let mut out = Vec::new();
     let mut path = String::new();
@@ -479,7 +402,6 @@ fn scan(patch: &str) -> Vec<PatchLine> {
     out
 }
 
-/// The `a/` and `b/` paths of a `diff --git a/X b/Y` header.
 fn split_git_header(rest: &str) -> (String, String) {
     let rest = rest.trim();
     if let Some(index) = rest.find(" b/") {
@@ -497,8 +419,6 @@ static RUST_DEF: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid Rust definition pattern")
 });
 
-/// A TypeScript definition at the top of a module or exported: an indented
-/// `const` is a local, not a mechanism.
 static TS_DEF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?:export\s+(?:default\s+)?|\s*export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|const|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
@@ -525,7 +445,6 @@ fn extension(path: &str) -> &str {
     name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("")
 }
 
-/// The name a removed or added line defines, for Rust and TypeScript files.
 fn definition<'a>(path: &str, line: &'a str) -> Option<&'a str> {
     let pattern = match extension(path) {
         "rs" => &*RUST_DEF,
@@ -543,8 +462,6 @@ fn is_lockfile(path: &str) -> bool {
     name.ends_with(".lock") || name.ends_with("-lock.json") || name.ends_with("lock.yaml")
 }
 
-/// The keys a removed line of a configuration, settings or contract file
-/// names.
 fn keys<'a>(path: &str, line: &'a str) -> Vec<&'a str> {
     if is_lockfile(path) {
         return Vec::new();
@@ -575,15 +492,11 @@ fn is_test_path(path: &str) -> bool {
         || stem == "tests"
 }
 
-/// A file name up to its first dot.
 fn stem_name(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.split('.').next().unwrap_or(name)
 }
 
-/// The stem a file is known by: its name up to the first dot, without a
-/// `_tests`/`_test` suffix. A `mod`, `index`, `lib` or `main` file is named by
-/// its directory, since that is the module it holds.
 pub fn stem_of(path: &str) -> String {
     let path = path.trim_matches('/');
     let mut stem = stem_name(path);
@@ -605,7 +518,6 @@ pub fn stem_of(path: &str) -> String {
     stem.to_string()
 }
 
-/// The identifiers `text` writes, verbatim and case-sensitive.
 pub fn identifiers(text: &str) -> HashSet<&str> {
     IDENTIFIER
         .find_iter(text)
@@ -613,16 +525,10 @@ pub fn identifiers(text: &str) -> HashSet<&str> {
         .collect()
 }
 
-/// A removed name's family key: its words run together, as
-/// [`TreeFacts::scan`] matches them inside any identifier, so `MergeCatchUp`
-/// finds `MERGE_CATCH_UP_REFUSAL`.
 pub fn family_key(name: &str) -> String {
     words(name).concat()
 }
 
-/// `text` as lowercase words: split at anything that is not a letter or a
-/// digit, and at camelCase boundaries, so `queue_lane_turns`, `queueLaneTurns`
-/// and "queue lane turns" all read as the same three words.
 pub fn words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -721,8 +627,6 @@ index 0000000..aaaaaaa
 ";
 
     fn digest() -> MergeDigest {
-        // The patch adds `src/other/queue.rs` as it deletes
-        // `src/execution/queue.rs`: a move, which retires nothing.
         MergeDigest::from_patch(PATCH)
     }
 
@@ -776,7 +680,6 @@ index 0000000..aaaaaaa
             !texts.contains(&"queue"),
             "a stem the patch adds back moved: {texts:?}"
         );
-        // `lib.rs` is named by its directory.
         assert!(texts.contains(&"execution"), "{texts:?}");
     }
 
@@ -790,7 +693,6 @@ index 0000000..aaaaaaa
         let mut exact = digest.clone();
         exact.settle(TreeFacts::new(still.into_iter().collect(), HashSet::new()));
         assert!(exact.removed_keys.is_empty());
-        // Its words still run together inside another identifier.
         let family = [family_key("maxOpenChildrenPerThread")];
         digest.settle(TreeFacts::new(HashSet::new(), family.into_iter().collect()));
         assert!(digest.removed_keys.is_empty());

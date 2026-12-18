@@ -1,5 +1,3 @@
-//! Tests for tenet evidence: hooks, evaluation, and the contradiction wake.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -61,7 +59,6 @@ async fn fixture(name: &str) -> Arc<LocalDb> {
     Arc::new(db)
 }
 
-/// Insert an approved tenet proposed by `thread`, returning its id.
 async fn approve(db: &LocalDb, number: i64, thread: &str, statement: &str) -> String {
     let id = format!("tenet-{number}");
     db.execute(
@@ -70,7 +67,6 @@ async fn approve(db: &LocalDb, number: i64, thread: &str, statement: &str) -> St
              proposer_principal_json, created_at, updated_at)
          VALUES (?1, 'p', ?2, ?3, ?4, 'approved', 'yes', 'device', ?5, 'standing',
              '{\"kind\":\"agent\",\"node\":\"cairn://p/prj/design\",\"run_id\":null}', 1, 1)",
-        // Approved before any test event (created at 1 or later).
         cairn_db::turso::params![id.as_str(), number, thread, statement, number - 1_000],
     )
     .await
@@ -143,17 +139,12 @@ async fn event_row(db: &LocalDb, id: &str) -> (String, i64, i64, Option<String>)
 
 #[derive(Clone, Copy)]
 enum EmbedFailure {
-    /// No credential on this device.
     NoToken,
-    /// The gate is closed after an earlier failure.
     Paused,
-    /// The provider failed.
     Gateway,
-    /// The request itself was refused.
     Refused,
 }
 
-/// One decision the worker asked for.
 #[derive(Debug, Clone)]
 struct JudgeCall {
     project_id: String,
@@ -161,14 +152,6 @@ struct JudgeCall {
     input: String,
 }
 
-/// Records every outside call. Texts embed to the vector of the first
-/// registered needle they contain, or to an axis nothing else uses.
-///
-/// The judge answers from `verdicts`, a list of `{tenet, verdict,
-/// probability}` entries where `tenet` is the 1-based position of the
-/// question asked. An entry may add `measuredBy` (default `logprobs`),
-/// `refused: true`, or `noProbabilities: true`. With `judge_failure` set the
-/// judge fails that way instead.
 struct Fake {
     device: String,
     now: AtomicI64,
@@ -181,13 +164,9 @@ struct Fake {
     judge_calls: Mutex<Vec<JudgeCall>>,
     nudges: Mutex<Vec<String>>,
     emitter: CapturingEmitter,
-    /// Seconds the clock moves while the judge is out.
     judge_advance: AtomicI64,
-    /// Another runner whose sweep runs while the judge is out.
     during_judge: Mutex<Option<Arc<Fake>>>,
-    /// What the decision model setting and the catalog read as now.
     inputs: Mutex<String>,
-    /// What `merge_digest` answers, and the commits it was asked about.
     digest: Mutex<Result<Option<digest::MergeDigest>, String>>,
     digest_calls: Mutex<Vec<String>>,
 }
@@ -354,10 +333,6 @@ impl EvidenceDeps for Fake {
     }
 }
 
-/// The answers a decision provider would give for `verdicts` (see [`Fake`]).
-/// The probability not on the pick is split evenly over the other options, so
-/// an answer's `confidence` differs from its pick's probability, as a real
-/// three-option choice's does.
 fn fake_answers(questions: &[DecisionQuestion], verdicts: &Value) -> Vec<DecisionAnswer> {
     let mut answers = Vec::new();
     for entry in verdicts.as_array().cloned().unwrap_or_default() {
@@ -403,8 +378,6 @@ fn fake_answers(questions: &[DecisionQuestion], verdicts: &Value) -> Vec<Decisio
     answers
 }
 
-// ── Hooks ───────────────────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn a_resolution_inserts_one_event_per_resolution_generation() {
     let db = fixture("evidence-hook-dedupe.db").await;
@@ -430,7 +403,6 @@ async fn a_resolution_inserts_one_event_per_resolution_generation() {
         "a reopened and re-closed issue is a new conclusion"
     );
 
-    // Merging snapshots the same evidence with the resolving device as owner.
     crud::resolve(&db, &FixedClock(540), "i2", Resolution::Merged, B)
         .await
         .unwrap();
@@ -578,7 +550,6 @@ async fn a_generated_era_summary_snapshots_one_event_and_a_lost_upgrade_none() {
         "Thread era cairn://p/prj/design/eras/1\nSummary: Settled on direct uploads.\nChildren:\n- Move uploads (merged) cairn://p/prj/7"
     );
 
-    // The era is generated now, so a second upgrade loses its compare-and-swap.
     let again =
         crate::threads::era_worker::record_generated_summary(&db, &db, &job, "Again.", "m", A, 901)
             .await
@@ -620,8 +591,6 @@ async fn an_era_event_lands_in_the_project_routed_database_when_it_differs() {
     );
 }
 
-// ── Evaluation ──────────────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn an_event_with_no_approved_tenets_is_skipped_without_a_network_call() {
     let db = fixture("evidence-no-tenets.db").await;
@@ -642,7 +611,6 @@ async fn an_embedding_outage_spends_none_of_an_events_attempts() {
     approve(&db, 1, "t-design", "Uploads go through the store").await;
     let event = add_event(&db, "1", A, "work").await;
     let before = event_row(&db, &event.id).await;
-    // An outage lasting far longer than five attempts' worth of sweeps.
     for _ in 0..8 {
         for failure in [
             EmbedFailure::NoToken,
@@ -663,7 +631,6 @@ async fn an_embedding_outage_spends_none_of_an_events_attempts() {
         "the event is exactly as it was: pending, no attempt spent, no error"
     );
 
-    // Once embedding answers, it is judged as if nothing had happened.
     let fake = Fake::new(A, 2_000, &db).needle("", &[1.0, 0.0, 0.0, 0.0]);
     fake.set_verdicts(json!([{"tenet": 1, "verdict": "supports", "probability": 0.9}]));
     assert_eq!(
@@ -722,7 +689,6 @@ async fn tenet_vectors_saved_before_a_failure_persist() {
         "labelled with the space that produced them"
     );
 
-    // The retry embeds only the tenet still missing, then the event.
     let fake = Fake::new(A, 2_000, &db);
     worker::process(&fake, &db, &event).await;
     let calls = fake.embed_calls.lock().unwrap().clone();
@@ -731,7 +697,6 @@ async fn tenet_vectors_saved_before_a_failure_persist() {
     assert_eq!(calls[1].1, Purpose::Query);
 }
 
-/// A unit vector at cosine `similarity` from the first axis.
 fn at_similarity(similarity: f32) -> [f32; 4] {
     [similarity, (1.0 - similarity * similarity).sqrt(), 0.0, 0.0]
 }
@@ -820,8 +785,6 @@ async fn each_candidate_is_one_choice_question_about_the_event_text() {
     );
 }
 
-/// Every stored evidence row as `(tenet, sign, confidence, measured_by,
-/// model, owner, evaluated_at, source)`.
 #[allow(clippy::type_complexity)]
 async fn stored_evidence(
     db: &LocalDb,
@@ -875,11 +838,7 @@ async fn only_measured_supports_and_contradicts_at_the_floor_are_stored() {
         {"tenet": 1, "verdict": "contradicts", "probability": 0.69},
         {"tenet": 2, "verdict": "supports", "probability": 0.7},
         {"tenet": 3, "verdict": "neither", "probability": 0.95},
-        // The model declined this one tenet: no row, and the event still
-        // counts as evaluated.
         {"tenet": 4, "refused": true},
-        // A pick with no reported probabilities cannot be shown to clear the
-        // floor.
         {"tenet": 5, "verdict": "contradicts", "probability": 0.99, "noProbabilities": true}
     ]));
     assert_eq!(
@@ -953,12 +912,9 @@ async fn with_no_decision_capable_offer_the_event_is_skipped_with_the_refusal_un
         "settled with the refusal as its reason, not as a failed attempt"
     );
 
-    // The periodic sweep never re-asks: nothing is due.
     fake.now.store(1_000_000, Ordering::SeqCst);
     assert!(worker::drain_due(&fake).await.is_empty());
 
-    // An event skipped for an ordinary reason, after an earlier failed
-    // attempt left a `last_error`, is not mistaken for a refusal.
     let mut ordinary = add_event(&db, "2", A, "unrelated work").await;
     fake.fail_call(fake.embeds(), EmbedFailure::Refused);
     worker::process(&fake, &db, &ordinary).await;
@@ -974,7 +930,6 @@ async fn with_no_decision_capable_offer_the_event_is_skipped_with_the_refusal_un
         "an ordinary skip clears the failure it followed"
     );
 
-    // Startup re-queues only the refusal; once an offer answers, it is judged.
     assert_eq!(worker::requeue_unanswerable(&fake).await, 1);
     assert_eq!(
         event_row(&db, &refused.id).await,
@@ -1001,14 +956,12 @@ async fn a_refusal_is_re_asked_when_the_decision_inputs_change_and_never_while_t
     fake.set_inputs("decisionModel=Some(\"typesafe/jev-1.14\"); decide=");
     let mut inputs = RefusalInputs::default();
 
-    // The pending event is judged under what this sweep records.
     assert_eq!(inputs.requeue_changed(&fake).await, 0);
     assert_eq!(
         worker::drain_due(&fake).await,
         [Processed::Unanswerable(REFUSAL.into())]
     );
 
-    // While nothing changes, the refusal is never asked again.
     for minute in 1..=3 {
         fake.now.store(1_000 + minute * 60, Ordering::SeqCst);
         assert_eq!(inputs.requeue_changed(&fake).await, 0);
@@ -1016,7 +969,6 @@ async fn a_refusal_is_re_asked_when_the_decision_inputs_change_and_never_while_t
     }
     assert_eq!(event_row(&db, &refused.id).await.0, "skipped");
 
-    // Another machine's view of the change re-queues none of this one's.
     let other = fake.as_device(B);
     let mut other_inputs = RefusalInputs::default();
     other.set_inputs("anything");
@@ -1024,7 +976,6 @@ async fn a_refusal_is_re_asked_when_the_decision_inputs_change_and_never_while_t
     other.set_inputs("anything else");
     assert_eq!(other_inputs.requeue_changed(&other).await, 0);
 
-    // The setting changes, still refused: re-asked once, then parked again.
     fake.set_inputs("decisionModel=Some(\"openrouter/typesafe/jev-1.14\"); decide=");
     assert_eq!(inputs.requeue_changed(&fake).await, 1);
     assert_eq!(event_row(&db, &refused.id).await.0, "pending");
@@ -1034,7 +985,6 @@ async fn a_refusal_is_re_asked_when_the_decision_inputs_change_and_never_while_t
     );
     assert_eq!(inputs.requeue_changed(&fake).await, 0);
 
-    // The catalog gains a decide offer: re-asked and judged.
     fake.set_inputs(
         "decisionModel=Some(\"openrouter/typesafe/jev-1.14\"); decide=openrouter/typesafe/jev-1.14@system-one",
     );
@@ -1043,7 +993,6 @@ async fn a_refusal_is_re_asked_when_the_decision_inputs_change_and_never_while_t
     assert_eq!(inputs.requeue_changed(&fake).await, 1);
     assert_eq!(worker::drain_due(&fake).await, [Processed::Done(1)]);
 
-    // With nothing owed, a later change has nothing to re-queue.
     fake.set_inputs("decisionModel=None; decide=");
     assert_eq!(inputs.requeue_changed(&fake).await, 0);
     assert_eq!(event_row(&db, &refused.id).await.0, "done");
@@ -1061,7 +1010,6 @@ async fn a_backfilled_refusal_keeps_its_first_attempt_time() {
         [Processed::Unanswerable(REFUSAL.into())]
     );
 
-    // Re-queued and refused again two days on: still dated by the first try.
     fake.now.store(1_000 + 2 * DAY, Ordering::SeqCst);
     assert_eq!(worker::requeue_unanswerable(&fake).await, 1);
     assert_eq!(
@@ -1069,7 +1017,6 @@ async fn a_backfilled_refusal_keeps_its_first_attempt_time() {
         [Processed::Unanswerable(REFUSAL.into())]
     );
 
-    // Judged six days on, once something answers.
     fake.now.store(1_000 + 6 * DAY, Ordering::SeqCst);
     assert_eq!(worker::requeue_unanswerable(&fake).await, 1);
     *fake.judge_failure.lock().unwrap() = None;
@@ -1082,7 +1029,6 @@ async fn a_backfilled_refusal_keeps_its_first_attempt_time() {
         "the backfilled evidence is dated by the first attempt, so a window read after the judge came back does not see it as new"
     );
 
-    // Work concluded after the outage is dated when it is judged.
     let fresh = add_event(&db, "2", A, "more work").await;
     assert_eq!(worker::drain_due(&fake).await, [Processed::Done(1)]);
     assert_eq!(evaluated_at(&db, &fresh.id).await, Some(1_000 + 6 * DAY));
@@ -1225,8 +1171,6 @@ async fn the_read_projection_carries_evidence_newest_first() {
     assert!((view.evidence[0].confidence - 0.9).abs() < 1e-9);
 }
 
-// ── The contradiction wake ──────────────────────────────────────────────────
-
 async fn contradiction(
     db: &LocalDb,
     tenet: &str,
@@ -1274,7 +1218,6 @@ async fn alerted_at(db: &LocalDb, tenet: &str) -> Option<i64> {
     .unwrap()
 }
 
-/// The wake that consumed the contradiction from `source`, if any has.
 async fn consumed_by(db: &LocalDb, source: &str) -> Option<String> {
     db.query_one(
         "SELECT consumed_by_wake FROM tenet_evidence WHERE source_uri = ?1",
@@ -1285,9 +1228,6 @@ async fn consumed_by(db: &LocalDb, source: &str) -> Option<String> {
     .unwrap()
 }
 
-/// Bring the contradiction from `source`, and the event it cites, from one
-/// replica's database into another, as Turso Sync applies a pulled row: an
-/// upsert on its primary key, carrying the row exactly as its writer left it.
 async fn replicate(from: &LocalDb, to: &LocalDb, source: &str) {
     let event = from
         .query_one(
@@ -1422,7 +1362,6 @@ async fn the_wake_fires_once_from_the_owner_of_the_newest_contradiction_after_it
     );
 }
 
-/// The contradictions the next wake would count for `tenet`.
 async fn counted(db: &LocalDb, tenet: &str) -> Vec<wake::OwedRow> {
     let tenet = tenet.to_string();
     db.read(move |conn| {
@@ -1477,7 +1416,6 @@ async fn a_dismissed_contradiction_carries_no_weight_and_is_never_consumed() {
         "a dismissed row is not consumed"
     );
 
-    // Dismissing a row a wake already counted does not retract that wake.
     let late = dismiss_as_proposer(&db, 1, "cairn://p/prj/3").await;
     assert!(late.already_counted);
     assert!(consumed_by(&db, "cairn://p/prj/3").await.is_some());
@@ -1564,8 +1502,6 @@ async fn a_contradiction_that_lands_after_a_wake_counts_toward_the_next() {
     contradiction(&db, &tenet, "cairn://p/prj/2", 0.9, T0, B).await;
     let event = add_event(&db, "late", A, "late work").await;
 
-    // A starts judging at T0+200. While its judge is out, B's sweep fires the
-    // wake over the rows it has, and A's clock moves to T0+300.
     let runner_b = Arc::new(Fake::new(B, T0 + 250, &db));
     let runner_a = Fake::new(A, T0 + 200, &db).needle("", &[1.0, 0.0, 0.0, 0.0]);
     runner_a.set_verdicts(json!([{"tenet": 1, "verdict": "contradicts", "probability": 0.9}]));
@@ -1605,8 +1541,6 @@ async fn a_contradiction_that_lands_after_a_wake_counts_toward_the_next() {
         .now
         .store(T0 + 400 + WAKE_SETTLE_SECS, Ordering::SeqCst);
     assert_eq!(wake::recheck_contradictions(&runner_a).await, 1);
-    // Both messages land in the same wall-clock second, so read them by
-    // content rather than order.
     let sent = messages(&db).await;
     assert_eq!(sent.len(), 2);
     let counting_late: Vec<_> = sent
@@ -1623,14 +1557,11 @@ async fn a_contradiction_that_lands_after_a_wake_counts_toward_the_next() {
 
 #[tokio::test]
 async fn a_contradiction_replicated_in_after_a_wake_counts_toward_the_next_however_old() {
-    // Two replicas of one team project, each with its own database view.
     let replica_a = fixture("evidence-delayed-replica-a.db").await;
     let replica_b = fixture("evidence-delayed-replica-b.db").await;
     let tenet = approve(&replica_a, 1, "t-design", "Rule").await;
     approve(&replica_b, 1, "t-design", "Rule").await;
 
-    // A records contradictions at T0+100 and T0+110. B, offline, records one
-    // at T0+105 that has not reached A.
     contradiction(&replica_a, &tenet, "cairn://p/prj/100", 0.9, T0 + 100, A).await;
     contradiction(&replica_a, &tenet, "cairn://p/prj/110", 0.9, T0 + 110, A).await;
     contradiction(&replica_b, &tenet, "cairn://p/prj/105", 0.9, T0 + 105, B).await;
@@ -1647,8 +1578,6 @@ async fn a_contradiction_replicated_in_after_a_wake_counts_toward_the_next_howev
     let first = messages(&replica_a).await;
     assert_eq!(first.len(), 1);
 
-    // B's push lands after A's wake, carrying a row older than every row that
-    // wake counted and older than the alert itself.
     replicate(&replica_b, &replica_a, "cairn://p/prj/105").await;
     assert!(alerted_at(&replica_a, &tenet).await.unwrap() > T0 + 105);
     assert_eq!(
@@ -1663,8 +1592,6 @@ async fn a_contradiction_replicated_in_after_a_wake_counts_toward_the_next_howev
         "alone it weighs less than the threshold, and B owns it"
     );
 
-    // One more contradiction crosses the threshold, and the next wake lists
-    // exactly the rows no wake has counted.
     contradiction(&replica_a, &tenet, "cairn://p/prj/300", 0.9, T0 + 300, A).await;
     runner_a
         .now
@@ -1701,7 +1628,6 @@ async fn a_wake_whose_consumption_was_lost_is_restamped_not_resent() {
     assert_eq!(wake::recheck_contradictions(&fake).await, 1);
     let wake = consumed_by(&db, "cairn://p/prj/1").await.unwrap();
 
-    // A stale replay of the rows as first written clears their stamps.
     db.execute(
         "UPDATE tenet_evidence SET consumed_by_wake = NULL, consumed_at = NULL",
         (),
@@ -1722,8 +1648,6 @@ async fn a_wake_whose_consumption_was_lost_is_restamped_not_resent() {
         );
     }
 }
-
-// ── The judgement ───────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn the_decision_asks_valid_questions_and_parses_by_name() {
@@ -1759,8 +1683,6 @@ async fn the_decision_asks_valid_questions_and_parses_by_name() {
         "a chat logprobs offer can ask it"
     );
 
-    // Answers are matched by name, whatever order they come back in. A pick
-    // that is not a sign, and an answer to a tenet never asked, are ignored.
     let choice = |name: &str, pick: &str| DecisionAnswer::Choice {
         name: name.into(),
         measured_by: MeasuredBy::Native,
@@ -1800,8 +1722,6 @@ async fn the_decision_asks_valid_questions_and_parses_by_name() {
     assert_eq!(verdicts[0].measured_by, MeasuredBy::Native);
 }
 
-/// The judge goes through `decide` and nowhere else: no Response is built,
-/// named, or invoked anywhere in the tenets module.
 #[test]
 fn nothing_in_tenets_reaches_the_responses_layer() {
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -1818,7 +1738,6 @@ fn nothing_in_tenets_reaches_the_responses_layer() {
     let mut files = Vec::new();
     sources(&root, &mut files);
     assert!(files.len() > 5, "found the module's sources: {files:?}");
-    // Split so this file does not match its own needles.
     let needles = [
         concat!("crate::", "responses"),
         concat!("Response", "Definition"),
@@ -1837,8 +1756,6 @@ fn nothing_in_tenets_reaches_the_responses_layer() {
     }
 }
 
-// ── Retirement at merge ──────────────────────────────────────────────────────
-
 const ROTATION_PATCH: &str = "\
 diff --git a/src/execution/gates/rotation.rs b/src/execution/gates/rotation.rs
 deleted file mode 100644
@@ -1854,8 +1771,6 @@ fn rotation_digest() -> digest::MergeDigest {
     digest::MergeDigest::from_patch(ROTATION_PATCH)
 }
 
-/// A merged issue parented to `thread`, with a merged merge request whose
-/// commit is `commit`, and its resolution event created at `created_at`.
 async fn merged_issue(
     db: &LocalDb,
     number: i64,
@@ -2003,14 +1918,12 @@ async fn retires_is_floored_and_offered_only_beside_a_merged_commit() {
     let fake = Fake::new(A, 1_000, &db).needle("", &[1.0, 0.0, 0.0, 0.0]);
     fake.set_digest(Ok(Some(rotation_digest())));
 
-    // Below the retirement floor, nothing is stored.
     let low = merged_issue(&db, 50, "t-other", Some("c1"), 1, "work").await;
     fake.set_verdicts(
         json!([{"tenet": 1, "verdict": "retires", "probability": RETIRE_FLOOR - 0.01}]),
     );
     assert_eq!(worker::process(&fake, &db, &low).await, Processed::Done(0));
 
-    // A closed issue and an era offer three options and read as prose.
     let closed = add_event(&db, "51", A, "closed work").await;
     let era = insert_event(
         &db,
@@ -2036,8 +1949,6 @@ async fn retires_is_floored_and_offered_only_beside_a_merged_commit() {
         assert_eq!(call.input, event.text);
     }
 
-    // A merge whose commit is not recorded waits, untouched, then is judged
-    // on its prose once the wait is over.
     let pending = merged_issue(&db, 52, "t-other", None, 1_000, "prose only").await;
     let judged = fake.judges().len();
     assert!(matches!(
@@ -2056,8 +1967,6 @@ async fn retires_is_floored_and_offered_only_beside_a_merged_commit() {
     assert_eq!(call.input, "prose only");
 }
 
-/// A `retires` row on `tenet` from merged issue `issue` (its event records
-/// the issue), as the worker stores one.
 async fn retirement(db: &LocalDb, tenet: &str, issue: &str, number: i64, at: i64, owner: &str) {
     let source = format!("cairn://p/prj/{number}");
     let event = insert_event(
@@ -2137,7 +2046,6 @@ async fn a_tenet_whose_retirement_stands_is_not_judged_until_it_is_dismissed() {
         call.questions.iter().map(|q| q.name.clone()).collect()
     };
 
-    // Prose written from the stale tenet is not judged against it.
     let stale = add_event(&db, "61", A, "Kept the rotation between threads (tenet 1).").await;
     worker::process(&fake, &db, &stale).await;
     assert_eq!(judged(&fake), ["tenet-2"]);
@@ -2255,8 +2163,6 @@ async fn a_closed_proposers_retirement_reaches_the_merging_issues_thread() {
     .unwrap();
     let fake = Fake::new(A, T0 + DAY, &db);
 
-    // Neither a contradiction nor a retirement from an issue with no thread
-    // has anywhere to go: both stay owed.
     let orphaned = approve(&db, 2, "t-design", "Other rule").await;
     retirement(&db, &orphaned, "orphan", 62, T0, A).await;
     contradiction(&db, &tenet, "cairn://p/prj/1", 0.9, T0, A).await;
@@ -2355,10 +2261,6 @@ async fn the_evidence_table_takes_retires_with_detail_and_keeps_its_constraints(
     );
 }
 
-/// A replay judges a reworded tenet by the wording in force then, without
-/// reading or writing the live vector, cold or warm; and an embedding of the
-/// old wording that lands after the rewording is approved is not taken for
-/// the new one.
 #[tokio::test]
 async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
     let db = fixture("evidence-reworded-vectors.db").await;
@@ -2451,13 +2353,10 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
     };
     let stored = || count(&db, "SELECT COUNT(*) FROM resource_embeddings");
 
-    // Cold: the replay embeds the old wording and saves nothing.
     assert!((near(&then, worker::Store::Discard).await - 1.0).abs() < 1e-5);
     assert_eq!(stored().await, 0);
-    // Live evaluation embeds the wording in force and saves it.
     assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
     assert_eq!(stored().await, 1);
-    // Warm: the replay does not take the live vector for the old wording.
     assert!((near(&then, worker::Store::Discard).await - 1.0).abs() < 1e-5);
     let documents = || {
         fake.embed_calls
@@ -2471,8 +2370,6 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
     assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
     assert_eq!(documents(), before, "the live vector stood");
 
-    // An embedding of the old wording landing after the approval is not the
-    // new wording's vector.
     crate::embeddings::queries::upsert_resource_embedding_for_text_async(
         &db,
         uri,
@@ -2486,9 +2383,6 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
     assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
     assert_eq!(documents(), before + 1, "the stale vector was re-embedded");
 
-    // Another machine's vector from before hashed tenet vectors, of the old
-    // wording, outlives the approval that deleted only the answering
-    // machine's copy: a tenet that was reworded does not take it.
     crate::embeddings::queries::upsert_resource_embedding_async(
         &db,
         uri,

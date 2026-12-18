@@ -1,13 +1,5 @@
-//! Resolving a node or task coordinate to the job that owns it.
-
 use cairn_core_base::storage::LocalDb;
 
-/// What to say when a node coordinate resolves to no job, in the terms of
-/// whoever owns it.
-///
-/// A thread that has never run has no session job, which is not an error but a
-/// state: reads degrade to pointing at the thread overview rather than reporting
-/// a missing node under issue zero.
 pub fn node_job_not_found_message(
     project_key: &str,
     number: i32,
@@ -26,17 +18,6 @@ pub fn node_job_not_found_message(
     }
 }
 
-/// Resolve the job id a node- or task-scoped URI addresses, read-only.
-///
-/// `task_name: None` resolves a node job; `Some` resolves a sub-agent task job.
-/// The one resolver every node-scoped READ surface shares -- todos, progress,
-/// artifacts, messages, wakes, checks -- so a URI names the same job
-/// whichever collection hangs off it.
-///
-/// A thread that has never run resolves to nothing here, reported as the
-/// degradation that points at its overview. Minting the session job is a write,
-/// and belongs to [`resolve_node_or_task_job_id`] alone: a read must never
-/// bring into existence the thing it was asked to look at.
 pub async fn resolve_node_or_task_job_id_for_read(
     db: &LocalDb,
     project_key: &str,
@@ -76,12 +57,6 @@ pub async fn resolve_node_or_task_job_id_for_read(
     })
 }
 
-/// Resolve the job id a node- or task-scoped URI addresses, for a WRITE.
-///
-/// Identical to [`resolve_node_or_task_job_id_for_read`] but for one asymmetry:
-/// writing to a thread's own resource mints its session job when the thread has
-/// never run, because that write IS the thread starting. Everything else --
-/// including every task coordinate -- resolves read-only.
 pub async fn resolve_node_or_task_job_id(
     db: &LocalDb,
     project_key: &str,

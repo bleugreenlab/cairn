@@ -1,9 +1,3 @@
-//! The read projection: a stored tenet plus what it means.
-//!
-//! Derived fields are computed here rather than stored: the successor from the
-//! project's `tenet_supersessions` rows, the gated executions from `execution_gates`, and
-//! the labels a surface prints beside a verdict.
-
 use std::collections::HashMap;
 
 use cairn_common::identity::display::PrincipalAliases;
@@ -22,7 +16,6 @@ const COLUMNS: &str = "t.id, t.project_id, t.number, t.proposing_thread_id, t.sl
     t.proposer_principal_json, t.created_at, t.updated_at, t.rationale, t.revision,
     t.answered_revision";
 
-/// A `SELECT` of every stored column from `tenets t` under `filter`.
 pub(super) fn select_sql(filter: &str) -> String {
     format!("SELECT {COLUMNS} FROM {TABLE} t WHERE {filter}")
 }
@@ -39,8 +32,6 @@ fn json_column<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-/// Decode one row selected with [`select_sql`]. `supersedes` lives in its own
-/// table, so it is left empty here: [`row_conn`] and the views fill it.
 pub(super) fn decode(row: &cairn_db::turso::Row) -> DbResult<TenetRow> {
     let status = row.text(6)?;
     let origin = row.text(12)?;
@@ -87,7 +78,6 @@ pub(super) fn decode(row: &cairn_db::turso::Row) -> DbResult<TenetRow> {
     })
 }
 
-/// The row for tenet `number` in `project_id`, read on the caller's connection.
 pub(crate) async fn row_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -116,19 +106,13 @@ pub(crate) async fn row_conn(
     Ok(Some(tenet))
 }
 
-/// What a tenet address finds in one database.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TenetLookup {
-    /// The tenet's PROJECT has no row here: this host cannot see it, which is
-    /// silence, never evidence that the tenet is gone.
     Unreachable,
-    /// The project is here and the tenet is not: it never existed, or it was
-    /// an unanswered proposal deleted with its thread.
     Missing,
     Found(Box<TenetRow>),
 }
 
-/// Look up tenet `number` of the project keyed `project_key`.
 pub(crate) async fn lookup_conn(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -150,64 +134,40 @@ pub(crate) async fn lookup_conn(
     })
 }
 
-/// An execution held (or once held) on a tenet's verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TenetGate {
     pub execution_id: String,
-    /// The gated issue's canonical URI, when the execution belongs to one.
     pub issue: Option<String>,
     pub exec_seq: Option<i64>,
-    /// This tenet's gate is met. The execution may still wait on its other
-    /// gates.
     pub satisfied: bool,
-    /// The execution has started: every gate it waited on is met, or it was
-    /// released by hand.
     pub released: bool,
-    /// Still waiting on THIS tenet: its gate is unmet and not foreclosed, and
-    /// the execution has not released.
     pub held: bool,
     pub foreclosed: bool,
 }
 
-/// One automatic evidence judgement about a tenet. Agents never write these.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TenetEvidence {
     pub source_uri: String,
-    /// `supports`, `contradicts`, or `retires`.
     pub sign: String,
-    /// The probability of the chosen sign. Measured when `measured_by` is set;
-    /// otherwise the judge reported it about itself.
     pub confidence: f64,
-    /// `native` or `logprobs`, as the models facet's `decide` measured it.
-    /// `None` for a row written before evidence was judged through `decide`.
     pub measured_by: Option<String>,
     pub evaluated_at: i64,
-    /// The proposing thread's judgment that this row misreads the work, when
-    /// it made one. The row and its sign stand either way.
     pub dismissal: Option<EvidenceDismissal>,
-    /// For a `retires` row, the retired names from the merged diff that the
-    /// tenet's text carries; empty otherwise.
     pub matched_terms: Vec<String>,
 }
 
-/// A proposing thread's dismissal of one evidence row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceDismissal {
     pub at: i64,
     pub by_thread_id: String,
-    /// `project/name` of the dismissing thread, or its id when the thread row
-    /// is gone.
     pub by: String,
     pub reason: String,
 }
 
 impl TenetEvidence {
-    /// The confidence with how it was measured, as an expanded evidence line
-    /// prints it: `0.82 logprobs`, or `0.82 self-reported` for a row that
-    /// predates measurement.
     pub fn measurement(&self) -> String {
         format!(
             "{:.2} {}",
@@ -217,18 +177,14 @@ impl TenetEvidence {
     }
 }
 
-/// A tenet the operator recorded as superseded by an already-approved one,
-/// after its verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddedSupersession {
     pub number: i64,
-    /// Who added it, printed the way an answerer is.
     pub added_by: Option<String>,
     pub added_at: i64,
 }
 
-/// A tenet as every surface reads it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TenetView {
@@ -236,35 +192,19 @@ pub struct TenetView {
     pub row: TenetRow,
     pub uri: String,
     pub project_key: String,
-    /// `project/name` of the proposing thread, or its id when the thread row
-    /// is gone.
     pub proposing_thread: String,
-    /// The bare name of the proposing thread, when its row resolves.
     pub proposing_thread_name: Option<String>,
-    /// The approved tenet that replaced this one.
     pub superseded_by: Option<i64>,
-    /// The entries of `supersedes` the operator added after this tenet was
-    /// approved, rather than ones its proposal named.
     pub supersedes_added: Vec<AddedSupersession>,
-    /// Who answered, as it is always printed beside the verdict.
     pub answerer_label: Option<String>,
-    /// What this project's tenet gates release on.
     pub policy_label: String,
     pub gates: Vec<TenetGate>,
-    /// Every revision, oldest first: revision 1 is the proposal as made.
     pub revisions: Vec<super::TenetRevision>,
-    /// The rewording of this approved tenet awaiting the operator, also in
-    /// `revisions`.
     pub rewording: Option<super::TenetRevision>,
-    /// Automatic evidence judgements, newest first.
     pub evidence: Vec<TenetEvidence>,
-    /// How many of the proposing thread's tenets the operator answered
-    /// `your_call`, so a reader can calibrate how often the thread is simply
-    /// trusted.
     pub thread_your_calls: i64,
 }
 
-/// How the answerer reads beside a verdict.
 pub fn answerer_label(
     source: Option<AnswerSource>,
     principal: Option<&PrincipalRef>,
@@ -277,12 +217,6 @@ pub fn answerer_label(
     }
 }
 
-/// The filter a surface's `status` name selects: its statuses, whether it
-/// reads oldest first, and whether it takes the rewordings awaiting the
-/// operator. `pending` is the inbox, worked oldest first: unanswered proposals
-/// and rewordings of approved tenets. `log` is everything the operator has
-/// decided. Every surface spells the filter this way, the resource's
-/// `?status=` and the Tenets tab alike.
 pub fn status_filter(value: Option<&str>) -> Result<TenetFilter, String> {
     let selecting =
         |statuses: Vec<TenetStatus>, oldest_first: bool, rewordings: bool| TenetFilter {
@@ -313,7 +247,6 @@ pub fn status_filter(value: Option<&str>) -> Result<TenetFilter, String> {
     }
 }
 
-/// Resolve the thread selected by a tenets filter within its project.
 pub async fn thread_for_home(
     db: &LocalDb,
     project_id: &str,
@@ -331,22 +264,14 @@ pub async fn thread_for_home(
     .ok_or_else(|| format!("no thread named `{}` in this project", home.path()))
 }
 
-/// A narrowing of a project's tenets.
 #[derive(Debug, Clone, Default)]
 pub struct TenetFilter {
-    /// Keep only these statuses. Empty keeps every status.
     pub statuses: Vec<TenetStatus>,
-    /// Also keep every tenet with a rewording awaiting the operator, whatever
-    /// `statuses` says.
     pub rewordings: bool,
     pub thread_id: Option<String>,
     pub slug: Option<String>,
-    /// Case-insensitive substring of the statement.
     pub search: Option<String>,
-    /// Oldest first, the order an inbox is worked in, a rewording by when it
-    /// opened. Newest first by number otherwise.
     pub oldest_first: bool,
-    /// Matching tenets skipped, in the order above, before `limit` applies.
     pub offset: usize,
     pub limit: Option<usize>,
 }
@@ -377,7 +302,6 @@ async fn load_rows(db: &LocalDb, filter: &str, key: String) -> Result<Vec<TenetR
         .map_err(|error| format!("Failed to read tenets: {error}"))
 }
 
-/// Project the rows of ONE project into views.
 async fn project_views(
     db: &LocalDb,
     project_id: &str,
@@ -398,8 +322,6 @@ async fn project_views(
         .map_err(|error| format!("Failed to read threads: {error}"))?
         .into_iter()
         .collect();
-    // Who replaced whom, and how often each thread was trusted, read across
-    // the whole project rather than only the rows being projected.
     struct Link {
         successor: i64,
         successor_status: String,
@@ -515,8 +437,6 @@ async fn project_views(
         .collect())
 }
 
-/// Every evidence row in the project, keyed by tenet id, newest first.
-/// `thread_label` names a dismissing thread.
 async fn evidence_by_tenet(
     db: &LocalDb,
     project_id: &str,
@@ -581,8 +501,6 @@ async fn evidence_by_tenet(
     Ok(out)
 }
 
-/// Every execution gate in the project that names a tenet, keyed by the
-/// tenet's canonical URI.
 async fn gates_by_tenet(
     db: &LocalDb,
     project_id: &str,
@@ -634,8 +552,6 @@ async fn gates_by_tenet(
     Ok(out)
 }
 
-/// Resolve an address key, a number or a migrated ruling's slug, to the
-/// tenet's canonical number.
 pub async fn resolve_number(
     db: &LocalDb,
     project_id: &str,
@@ -659,8 +575,6 @@ pub async fn resolve_number(
     .map_err(|error| format!("Failed to resolve tenet {key}: {error}"))
 }
 
-/// The thread id that proposed the tenet at `key` (a number or a migrated
-/// ruling's slug), without reading the rest of it.
 pub async fn proposing_thread_id(
     db: &LocalDb,
     project_id: &str,
@@ -678,7 +592,6 @@ pub async fn proposing_thread_id(
     .map_err(|error| format!("Failed to read tenet {key}: {error}"))
 }
 
-/// One tenet, by number.
 pub async fn get(db: &LocalDb, project_id: &str, number: i64) -> Result<Option<TenetView>, String> {
     let rows = db
         .query_all(
@@ -694,7 +607,6 @@ pub async fn get(db: &LocalDb, project_id: &str, number: i64) -> Result<Option<T
         .next())
 }
 
-/// Decode the addressed rows without constructing their evidence or gate views.
 pub async fn rows_by_ids(
     conn: &cairn_core_base::storage::TrackedConnection,
     ids: Vec<String>,
@@ -712,7 +624,6 @@ pub async fn rows_by_ids(
     Ok(result)
 }
 
-/// A project's tenets under `filter`.
 pub async fn list(
     db: &LocalDb,
     project_id: &str,
@@ -721,8 +632,6 @@ pub async fn list(
     Ok(list_counted(db, project_id, filter).await?.0)
 }
 
-/// [`list`], with how many tenets match `filter` before its `offset` and
-/// `limit` window.
 pub async fn list_counted(
     db: &LocalDb,
     project_id: &str,
@@ -752,8 +661,6 @@ pub async fn list_counted(
                 .is_none_or(|needle| row.statement.to_lowercase().contains(needle))
     });
     if filter.oldest_first {
-        // A rewording joins the inbox when it opened, not when its tenet was
-        // first proposed.
         rows.sort_by_key(|row| {
             let opened = match row.status {
                 TenetStatus::Proposed => row.created_at,
@@ -772,7 +679,6 @@ pub async fn list_counted(
     Ok((project_views(db, project_id, rows).await?, total))
 }
 
-/// Every tenet a thread proposed, oldest first.
 pub async fn for_thread(db: &LocalDb, thread_id: &str) -> Result<Vec<TenetView>, String> {
     let mut rows = load_rows(db, "t.proposing_thread_id = ?1", thread_id.to_string()).await?;
     rows.sort_by_key(|row| row.number);
@@ -782,8 +688,6 @@ pub async fn for_thread(db: &LocalDb, thread_id: &str) -> Result<Vec<TenetView>,
     project_views(db, &project_id, rows).await
 }
 
-/// How many of a project's proposals and rewordings await the operator's
-/// verdict.
 pub async fn pending_count(db: &LocalDb, project_id: &str) -> Result<i64, String> {
     db.query_one(
         "SELECT (SELECT COUNT(*) FROM tenets WHERE project_id = ?1 AND status = 'proposed')

@@ -1,7 +1,3 @@
-//! Tenet storage and policy, tested without the resource surface. Tests that
-//! read a tenet back through `cairn://` (amendments, dismissals) live in
-//! cairn-resources' `tests/main/from_core/tenets.rs`.
-
 pub use super::testing::*;
 use super::*;
 use cairn_common::identity::PrincipalRef;
@@ -28,14 +24,6 @@ fn machine() -> PrincipalRef {
         device_id: "dev42".into(),
     }
 }
-/// Numbers are allocated inside the insert's own transaction, so proposals
-/// racing each other still take distinct, gapless numbers. Looped, from OS
-/// threads.
-///
-/// Kept small on purpose: a few racers already collide on an unguarded
-/// allocation in the first round, while more of them only measure how fast a
-/// loaded host drains write conflicts, which can exhaust the production retry
-/// budget without saying anything about the numbering.
 #[test]
 fn concurrent_proposals_take_distinct_gapless_numbers() {
     const RACERS: i64 = 3;
@@ -101,8 +89,6 @@ async fn a_proposal_is_refused_when_its_statement_is_blank_or_too_long() {
     );
     assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 0);
 }
-/// A statement at the cap with a rationale at its bound is accepted, and both
-/// read back; a blank rationale is no rationale.
 #[tokio::test]
 async fn a_statement_and_rationale_at_their_caps_are_proposed_and_read_back() {
     let db = fixture("tenets-rationale.db").await;
@@ -270,7 +256,6 @@ async fn only_the_proposing_thread_dismisses_evidence_once_and_with_a_reason() {
         .await
         .unwrap_err();
 
-    // The row stays, keeps its sign, and carries the first dismissal only.
     let evidence = view(&db, 1).await.evidence;
     assert_eq!(evidence.len(), 3);
     let row = evidence
@@ -295,13 +280,11 @@ async fn only_the_proposing_thread_dismisses_evidence_once_and_with_a_reason() {
         1
     );
 
-    // A supporting row may be dismissed too: the judge misread either way.
     let support = dismiss_as(&db, 1, DESIGN, "cairn://p/prj/4801", "unrelated work")
         .await
         .unwrap();
     assert_eq!(support.sign, "supports");
 }
-/// A successor replaces its predecessor only when the successor is approved.
 #[tokio::test]
 async fn supersession_applies_only_on_approval() {
     let db = fixture("tenets-supersede.db").await;
@@ -380,7 +363,6 @@ async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once()
     answer_with(&db, base.number, by(Verdict::Yes, human()))
         .await
         .unwrap();
-    // Two successors race for the same predecessor.
     let left = propose_ok(&db, &who, successor("Left?", base.number)).await;
     let right = propose_ok(&db, &who, successor("Right?", base.number)).await;
     answer_with(&db, left.number, by(Verdict::Yes, human()))
@@ -397,7 +379,6 @@ async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once()
         view(&db, base.number).await.superseded_by,
         Some(left.number)
     );
-    // The loser can still be declined; that supersedes nothing.
     answer_with(&db, right.number, by(Verdict::No, human()))
         .await
         .unwrap();
@@ -406,8 +387,6 @@ async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once()
         .await
         .unwrap_err();
 
-    // A list is checked whole before anything is written: one refusal names
-    // every number not in force, and the approved one it also named stands.
     let other = propose_ok(&db, &who, proposal("Other?")).await;
     answer_with(&db, other.number, by(Verdict::Yes, human()))
         .await
@@ -430,7 +409,6 @@ async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once()
         TenetStatus::Approved
     );
 
-    // One successor retires every tenet it names, each pointing back at it.
     let third = propose_ok(&db, &who, proposal("Third?")).await;
     answer_with(&db, third.number, by(Verdict::Yes, human()))
         .await
@@ -452,8 +430,6 @@ async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once()
         assert_eq!(retired.superseded_by, Some(both.number));
     }
 
-    // A rule the successor ended without naming is added by the operator
-    // alone, under the same rules, and records who added it.
     let missed = propose_ok(&db, &who, proposal("Missed?")).await;
     answer_with(&db, missed.number, by(Verdict::Yes, human()))
         .await
@@ -610,8 +586,6 @@ async fn views_name_the_executions_a_tenet_gates_and_filter_by_thread() {
     assert!(gates[0].held && !gates[0].foreclosed && !gates[0].satisfied);
     assert!(view(&db, 2).await.gates.is_empty());
 
-    // The verdict satisfies this gate while another gate keeps the execution
-    // waiting: the tenet no longer holds it, and it has not started.
     db.execute(
         "UPDATE execution_gates SET satisfied_at = 2 WHERE id = 'g'",
         (),
@@ -658,8 +632,6 @@ async fn views_name_the_executions_a_tenet_gates_and_filter_by_thread() {
     .unwrap();
     assert_eq!(searched.len(), 1);
 }
-/// The tenet log is project history: a thread whose tenets carry verdicts is
-/// closed, never deleted, while unanswered proposals go with a deleted thread.
 #[tokio::test]
 async fn deleting_a_thread_keeps_decided_tenets_and_drops_unanswered_ones() {
     let db = fixture("tenets-thread-delete.db").await;
@@ -764,8 +736,6 @@ async fn the_release_policy_refuses_ratified_and_is_operator_only() {
         None
     );
 }
-/// Nothing proposes a `filing-gate` tenet any more, but tenets proposed that
-/// way before the filing keys were removed still read as what they were.
 #[test]
 fn a_filing_gate_origin_still_reads() {
     assert_eq!(
@@ -774,9 +744,6 @@ fn a_filing_gate_origin_still_reads() {
     );
     assert_eq!(TenetOrigin::FilingGate.as_str(), "filing-gate");
 }
-/// While a tenet awaits its verdict, its thread rewords it in place, and the
-/// operator's answer names the revision he read: an answer to a wording that
-/// changed since is refused, and the one given records what he saw.
 #[tokio::test]
 async fn a_pending_rewording_applies_in_place_and_a_stale_answer_is_refused() {
     let db = fixture("tenets-pending-reword.db").await;
@@ -813,7 +780,6 @@ async fn a_pending_rewording_applies_in_place_and_a_stale_answer_is_refused() {
     assert!(stale.contains("reworded while you read it"), "{stale}");
     assert_eq!(view(&db, 1).await.row.status, TenetStatus::Proposed);
 
-    // A rationale change since the revision he read does not refuse it.
     amend_as(&db, 1, DESIGN, added("Argued at cairn://p/prj/7.", "cite"))
         .await
         .unwrap();
@@ -826,8 +792,6 @@ async fn a_pending_rewording_applies_in_place_and_a_stale_answer_is_refused() {
     assert_eq!(answered.row.revision, 3);
 }
 
-/// A rationale amended after the verdict applies at once and asks nothing of
-/// the operator; the revision he answered stays readable.
 #[tokio::test]
 async fn a_rationale_amendment_after_the_verdict_needs_no_answer() {
     let db = fixture("tenets-rationale-amend.db").await;
@@ -884,9 +848,6 @@ async fn a_rationale_amendment_after_the_verdict_needs_no_answer() {
     assert!(refused.contains("prj/design"), "names the owner: {refused}");
 }
 
-/// A rewording of an approved tenet waits for the operator with the approved
-/// wording in force; approved, it takes force under the same number and drops
-/// the stored vector; declined, it leaves the tenet as it was.
 #[tokio::test]
 async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
     let db = fixture("tenets-approved-reword.db").await;
@@ -924,7 +885,6 @@ async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
         vec![1]
     );
 
-    // Rewording again replaces the waiting one, which stays in the history.
     let again = amend_as(&db, 1, DESIGN, reworded("Ship on Tuesdays.", "shorter"))
         .await
         .unwrap();
@@ -971,7 +931,6 @@ async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
         "the vector of the replaced wording is dropped"
     );
 
-    // Declined, a rewording leaves the tenet as it was.
     amend_as(&db, 1, DESIGN, reworded("Ship daily.", "faster"))
         .await
         .unwrap();
@@ -985,7 +944,6 @@ async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
     assert_eq!(declined.revisions[4].state, RevisionState::Declined);
     assert_eq!(declined.thread_your_calls, 0);
 
-    // Withdrawing an approved tenet withdraws only its waiting rewording.
     withdraw(&db, &CapturingEmitter::new(), 40, PROJECT, 1, DESIGN)
         .await
         .unwrap_err();
@@ -1002,8 +960,6 @@ async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
     assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 0);
 }
 
-/// A statement is reworded only while the tenet is live; a declined,
-/// superseded or withdrawn tenet is told its next step.
 #[tokio::test]
 async fn a_statement_off_a_live_tenet_is_refused_with_the_next_step() {
     let db = fixture("tenets-reword-refusals.db").await;
@@ -1043,8 +999,6 @@ async fn a_statement_off_a_live_tenet_is_refused_with_the_next_step() {
     assert!(refused.contains("withdrawn"), "{refused}");
 }
 
-/// A statement reworded and reworded back still changed while the operator
-/// read it: an answer naming the revision before the round trip is refused.
 #[tokio::test]
 async fn a_pending_statement_changed_and_changed_back_refuses_the_older_answer() {
     let db = fixture("tenets-pending-revert.db").await;
@@ -1065,10 +1019,6 @@ async fn a_pending_statement_changed_and_changed_back_refuses_the_older_answer()
     assert_eq!(view(&db, 1).await.row.answered_revision, Some(3));
 }
 
-/// A rationale amended while a rewording waits takes force before the
-/// rewording does, and the history keeps that order: the rewording's own
-/// snapshot is untouched, and the revision adopting it carries the amended
-/// rationale, so the removed line belongs to the amendment that removed it.
 #[tokio::test]
 async fn a_rationale_amended_while_a_rewording_waits_keeps_its_place_in_history() {
     let db = fixture("tenets-reword-interleave.db").await;
@@ -1135,8 +1085,6 @@ async fn a_rationale_amended_while_a_rewording_waits_keeps_its_place_in_history(
     assert_eq!(by_number(3).rationale, by_number(4).rationale);
 }
 
-/// Superseding a tenet, by a successor's approval or by the operator's added
-/// supersession, withdraws the rewording still waiting on it.
 #[tokio::test]
 async fn superseding_a_tenet_withdraws_its_waiting_rewording() {
     let db = fixture("tenets-supersede-rewording.db").await;

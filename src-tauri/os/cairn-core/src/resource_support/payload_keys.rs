@@ -1,18 +1,10 @@
-//! Write-payload key normalization against the resource contract.
-
 use crate::callback::types::{ChangeItem, ChangeMode};
 use cairn_common::adjustment::Adjustment;
 use cairn_common::contract::{contract_for, describe_value, KeySpec, KeyType, MutationSpec};
 use cairn_uri::ResourceKind;
 
-/// Keys a mutation no longer reads but still accepts, unadvertised, because
-/// callers written against the older contract send them and the behaviour they
-/// asked for is now the default. Refusing one would cost the caller a turn and
-/// teach it nothing; the handler ignores it.
 pub fn retired_noop_keys(kind: ResourceKind, mode: ChangeMode) -> &'static [&'static str] {
     match (kind, mode) {
-        // `confirm` once answered a refusal of a resolution over live work. A
-        // resolution now stops that work on the first call and reports it.
         (ResourceKind::Issue, ChangeMode::Patch) => &["confirm"],
         (ResourceKind::Agents | ResourceKind::ProjectAgents, ChangeMode::Create)
         | (ResourceKind::Agent | ResourceKind::ProjectAgent, ChangeMode::Patch) => {
@@ -42,8 +34,6 @@ pub fn strip_retired_agent_keys(
     }
 }
 
-/// Rank accepted spellings, but count all aliases of one canonical key as
-/// one destination. A tie between different destinations remains ambiguous.
 pub fn nearest_payload_key(
     key: &str,
     known: &[&str],
@@ -76,11 +66,6 @@ pub fn nearest_payload_key(
     (cairn_common::adjustment::unique_nearest(key, &rivals) == Some(nearest)).then_some(*canonical)
 }
 
-/// Map each key the payload does not define onto the one declared key it can
-/// only mean, wrap a lone scalar sent for a declared list of such scalars into
-/// a one-element list, and report every change. A refusal carries the
-/// `Adjusted:` lines made before it, so the caller sees what was done to its
-/// input.
 pub fn normalize_payload_keys(
     index: usize,
     item: &mut ChangeItem,
@@ -93,26 +78,15 @@ pub fn normalize_payload_keys(
     }
 }
 
-/// How a value fits a declared key: the key it was sent under, or the key a
-/// misspelling of it was mapped onto.
 enum Fit {
     Fits,
-    /// A lone scalar for an array of that scalar: a one-element array.
     OneElement,
-    /// A string a list's item type admits that may still mean more than one
-    /// entry, so it has no single meaning: carries the list type and a phrase
-    /// for what was sent.
     Ambiguous(KeyType, &'static str),
-    /// The value fits no declared type; carries the type to name, preferring a
-    /// list of scalars when the value is a scalar.
     Mismatch(KeyType),
 }
 
-/// List keys whose entries are argv words, where `"-y @pkg"` may be two.
 const ARGV_KEYS: &[&str] = &["args", "extraSshArgs"];
 
-/// Every type the specs declare for `key`, matched by canonical name or alias,
-/// with whether that declaration is an argv list.
 fn declared_types(key: &str, specs: &[&'static MutationSpec]) -> Vec<(KeyType, bool)> {
     specs
         .iter()
@@ -158,10 +132,6 @@ fn fit_to_key(value: &serde_json::Value, key: &str, specs: &[&'static MutationSp
     }
 }
 
-/// Fit declared scalar forms: exact string booleans become booleans, and a
-/// lone list item becomes a one-element list when it has only that meaning.
-/// Boolean and list-item mismatches are refused; other values stay with the
-/// handler, whose types the contract describes only roughly.
 fn fit_declared_scalar(
     map: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -231,7 +201,6 @@ fn fit_declared_scalar(
     }
 }
 
-/// A mode the resource does not have that can mean only one it does.
 fn mode_meant(kind: ResourceKind, mode: ChangeMode) -> Option<(ChangeMode, &'static str)> {
     match (kind, mode) {
         (ResourceKind::JobTodos, ChangeMode::Create) => Some((
@@ -242,9 +211,6 @@ fn mode_meant(kind: ResourceKind, mode: ChangeMode) -> Option<(ChangeMode, &'sta
     }
 }
 
-/// Whether `value` is wholly of type `ty`: not null, and for a list of one
-/// declared item type, every item of it. Stricter than [`KeyType::admits`],
-/// because a key is moved on this evidence alone.
 fn fits_whole(ty: KeyType, value: &serde_json::Value) -> bool {
     if value.is_null() || !ty.admits(value) {
         return false;
@@ -257,7 +223,6 @@ fn fits_whole(ty: KeyType, value: &serde_json::Value) -> bool {
     }
 }
 
-/// Every key these specs declare, once each.
 fn declared_keys(specs: &[&'static MutationSpec]) -> Vec<&'static KeySpec> {
     let mut keys: Vec<&'static KeySpec> = specs
         .iter()
@@ -268,8 +233,6 @@ fn declared_keys(specs: &[&'static MutationSpec]) -> Vec<&'static KeySpec> {
     keys
 }
 
-/// The one object key of this action whose declared interior accepts `key`,
-/// with that interior key. `None` when no object does, or more than one.
 fn nested_home(
     key: &str,
     specs: &[&'static MutationSpec],
@@ -291,7 +254,6 @@ fn nested_home(
     }
 }
 
-/// Move a top-level `key` into the one object it belongs to, or say why not.
 fn move_into_parent(
     map: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -358,8 +320,6 @@ fn move_into_parent(
     None
 }
 
-/// The object `parent` with `field` inside it, led by the object's first other
-/// key, e.g. `execution:{recipe:…, after:[…]}`.
 fn object_shape(parent: &KeySpec, field: &KeySpec) -> String {
     let placeholder = |ty: KeyType| match ty {
         KeyType::Array(_) => "[…]",
@@ -402,8 +362,6 @@ fn normalize_into(
         return Ok(());
     }
     if cairn_common::contract::payload_keys_are_schema_resolved(kind) {
-        // Schema-owned data keys remain untouched; declared boolean operation
-        // keys (such as artifact confirmation) share the ordinary scalar rule.
         if let Some(map) = item
             .payload
             .as_mut()
@@ -521,7 +479,6 @@ fn normalize_into(
                 }
             }
         }
-        // A key of exactly one of this action's objects, sent beside it.
         if let Some(home) = nested_home(&key, &specs) {
             errors.extend(move_into_parent(map, &key, home, &location, adjustments));
             continue;
@@ -579,10 +536,6 @@ fn normalize_into(
                 "`{key}` collides with `{meant}`; send only one value"
             )),
             None => {
-                // The payload's only key, holding a list or object wholly of
-                // the type of the one key this action accepts, can mean only
-                // that key. A scalar is not moved: under an unfamiliar name it
-                // may be a setting this resource does not have.
                 let declared = declared_keys(&specs);
                 let [only] = declared.as_slice() else {
                     errors.push(unknown_key_error(&key, &known));
@@ -636,8 +589,6 @@ fn normalize_into(
             ));
         }
         if !errors.is_empty() {
-            // Typed and with notes: the short affordance a reader saw names
-            // keys and types only, so the refusal carries the rest.
             let mut accepted: Vec<String> = Vec::new();
             for display in specs.iter().filter_map(|spec| spec.accepted_keys_display()) {
                 if !accepted.contains(&display) {
@@ -663,9 +614,6 @@ fn normalize_into(
     }
 }
 
-/// Where a refused write's full contract reads: the kind's help page, or for
-/// a kind whose keys a schema decides (an artifact, a database table), the
-/// target itself with `?affordance=full`.
 pub fn full_contract_ref(kind: ResourceKind, target: &str) -> String {
     if cairn_common::contract::payload_keys_are_schema_resolved(kind) {
         let identity = target.split('?').next().unwrap_or(target);
@@ -682,8 +630,6 @@ fn unknown_key_error(key: &str, known: &[&str]) -> String {
     }
 }
 
-/// Normalize the question envelope before spelling correction can mistake a
-/// singular question string for the plural questions array.
 fn normalize_question_shape(
     payload: &mut serde_json::Value,
     location: &str,
@@ -767,8 +713,6 @@ fn normalize_question_shape(
     }
 }
 
-/// Every mutation this resource declares for `mode`. More than one means the
-/// mutation accepts alternative payload shapes.
 pub fn candidate_specs(kind: ResourceKind, mode: ChangeMode) -> Vec<&'static MutationSpec> {
     contract_for(kind)
         .map(|contract| {
@@ -1014,7 +958,6 @@ mod tests {
                 "Adjusted: `changes[0].payload` `items` \u{2192} `todos` (the one key this action accepts)."
             );
         }
-        // Another resource's single-key action, holding an object.
         let (outcome, payload) = normalize(
             ResourceKind::InferenceProfile,
             ChangeMode::Patch,
@@ -1075,8 +1018,6 @@ mod tests {
             "Adjusted: `changes[0].payload.after` `after` \u{2192} `execution.after` (the one object this action takes it in)."
         );
 
-        // `execution: true` is the empty execution object, so the key has one
-        // home there too.
         let (outcome, payload) = normalize(
             ResourceKind::ProjectIssues,
             ChangeMode::Append,
@@ -1088,8 +1029,6 @@ mod tests {
             json!({"title": "t", "execution": {"after": after}})
         );
 
-        // Sending `execution` starts a run, so it is never created for a key;
-        // the refusal shows the shape to send instead.
         let sent = json!({"title": "t", "after": after});
         let (outcome, payload) = normalize(
             ResourceKind::ProjectIssues,
@@ -1107,7 +1046,6 @@ mod tests {
         );
         assert_eq!(payload, sent);
 
-        // An execution that is not an object or `true` has no slot for it.
         let sent = json!({"title": "t", "execution": false, "after": after});
         let (outcome, payload) = normalize(
             ResourceKind::ProjectIssues,
@@ -1119,7 +1057,6 @@ mod tests {
             .contains("it belongs in `execution.after`, inside the `execution` object"));
         assert_eq!(payload, sent);
 
-        // Already inside: two values, and the refusal names the one to keep.
         let (outcome, _) = normalize(
             ResourceKind::ProjectIssues,
             ChangeMode::Append,
@@ -1130,7 +1067,6 @@ mod tests {
              `execution.after` and drop the top-level `after`"
         ));
 
-        // A value of the wrong type stays refused, naming where it belongs.
         let (outcome, _) = normalize(
             ResourceKind::ProjectIssues,
             ChangeMode::Append,

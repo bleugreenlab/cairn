@@ -1,13 +1,3 @@
-//! What a tenet names in code, and whether the merged tree still holds it.
-//!
-//! A merge can delete files and definitions that a tenet's words happen to
-//! share while the mechanism the tenet describes lives on elsewhere: a rename,
-//! a symbol that still has other definitions or uses, a rule whose named
-//! functions were never touched. The tenet's own anchors (the identifiers,
-//! paths and command-line flags its statement and rationale name) are the
-//! check: [`TreeFacts`] is one walk of the tree at the merge commit, and the
-//! judge is told which anchors are gone and which are still present.
-
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -15,21 +5,14 @@ use regex::{Regex, RegexSet};
 
 use crate::tenets::TenetView;
 
-/// The most anchors taken from one tenet.
 const MAX_ANCHORS: usize = 40;
-/// A blob larger than this is not read for tokens: generated or vendored
-/// data, not the code a tenet names.
 const MAX_SCANNED_BLOB: usize = 2 << 20;
-/// The most of each list shown to the judge.
 const SHOWN: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Anchor {
-    /// A code-shaped identifier: snake_case, camelCase, or a CONSTANT_NAME.
     Identifier(String),
-    /// A file path or file name with a source extension.
     Path(String),
-    /// A command-line flag such as `--signing-identity`.
     Flag(String),
 }
 
@@ -62,9 +45,6 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"--[A-Za-z0-9][A-Za-z0-9-]*|[A-Za-z_$][A-Za-z0-9_$]*").expect("valid token pattern")
 });
 
-/// Whether `token` reads as code rather than as a word: two or more
-/// underscore-joined parts, or a lowercase letter followed by an uppercase
-/// one (`isQueued`, `PeerOrigin`).
 fn code_shaped(token: &str) -> bool {
     let parts = token.split('_').filter(|part| !part.is_empty()).count();
     if parts >= 2 && token.chars().any(|ch| ch.is_ascii_alphabetic()) {
@@ -76,8 +56,6 @@ fn code_shaped(token: &str) -> bool {
         .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
 }
 
-/// The anchors `text` names: flags, then paths, then identifiers, each in
-/// order of first mention, without repeats.
 pub fn anchors_in(text: &str) -> Vec<Anchor> {
     let text = URL.replace_all(text, " ").into_owned();
     let mut out: Vec<Anchor> = Vec::new();
@@ -104,7 +82,6 @@ pub fn anchors_in(text: &str) -> Vec<Anchor> {
     out
 }
 
-/// A tenet's anchors, from its statement and rationale.
 pub fn anchors_of(view: &TenetView) -> Vec<Anchor> {
     let mut text = view.row.statement.clone();
     if let Some(rationale) = &view.row.rationale {
@@ -114,7 +91,6 @@ pub fn anchors_of(view: &TenetView) -> Vec<Anchor> {
     anchors_in(&text)
 }
 
-/// Every anchor `tenets` name, for [`TreeFacts::scan`].
 pub fn needles<'a>(tenets: impl IntoIterator<Item = &'a TenetView>) -> HashSet<String> {
     tenets
         .into_iter()
@@ -123,8 +99,6 @@ pub fn needles<'a>(tenets: impl IntoIterator<Item = &'a TenetView>) -> HashSet<S
         .collect()
 }
 
-/// `path` and each of its tails that starts after a `/`, so a needle naming
-/// `cairn-attention/src/push.rs` or a bare `tauri.conf.json` finds the file.
 fn path_tails(path: &str) -> impl Iterator<Item = &str> {
     std::iter::once(path).chain(
         path.char_indices()
@@ -133,10 +107,6 @@ fn path_tails(path: &str) -> impl Iterator<Item = &str> {
     )
 }
 
-/// The family keys `text` carries inside its identifiers (lowercased, `_` and
-/// `-` dropped), each matched on its own: `set` is built from `keys` in
-/// order, so a key nested in another (`mergecatchup` in
-/// `mergecatchuprefusal`) never hides it.
 fn families_in<'a>(
     text: &str,
     set: &RegexSet,
@@ -153,27 +123,17 @@ fn families_in<'a>(
         .map(move |index| keys[index])
 }
 
-/// Which of the needles it was asked about one walk of a merged tree found:
-/// a path needle when some file's path is it or ends in it on a directory
-/// boundary, an identifier or flag when it occurs whole in some text file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TreeFacts {
     present: HashSet<String>,
-    /// The family keys (see [`super::digest::family_key`]) found inside
-    /// some identifier.
     families: HashSet<String>,
 }
 
 impl TreeFacts {
-    /// Facts built directly, for tests.
     pub fn new(present: HashSet<String>, families: HashSet<String>) -> Self {
         Self { present, families }
     }
 
-    /// Walk the tree of `commit` and look for each of `needles`, and for each
-    /// of `families` inside identifiers (lowercased, `_` and `-` dropped).
-    /// Binary files and files over [`MAX_SCANNED_BLOB`] are matched by path
-    /// but not read. Synchronous: call it on the blocking pool.
     pub fn scan(
         store: &cairn_codec::objects::ObjectStore,
         commit: &str,
@@ -243,18 +203,14 @@ impl TreeFacts {
         })
     }
 
-    /// Whether some identifier carries the family key `key`.
     pub fn holds_family(&self, key: &str) -> bool {
         self.families.contains(key)
     }
 
-    /// Whether the tree holds `needle`, one of those it was scanned for.
     pub fn holds(&self, needle: &str) -> bool {
         self.present.contains(needle)
     }
 
-    /// The code `view` names, as the judge reads it: which anchors the tree
-    /// no longer holds and which it still does. `None` when it names none.
     pub fn render_anchors(&self, view: &TenetView) -> Option<String> {
         let anchors = anchors_of(view);
         if anchors.is_empty() {
