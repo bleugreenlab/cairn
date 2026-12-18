@@ -6856,8 +6856,8 @@ pub struct LearnedResourceEstimate {
 /// which changes what placement will admit at all; that the two arrived
 /// together is not a reason to charge one with the other's cost.
 ///
-/// Version 88 adds [`ResidencyOperation::MaterializeAttachment`] and its
-/// [`ResidencyResult::AttachmentMaterialized`] reply, so a durable composer
+/// Version 88 adds `ResidencyOperation::MaterializeAttachment` and its
+/// `ResidencyResult::AttachmentMaterialized` reply, so a durable composer
 /// attachment can be copied into whichever cell the reading run actually holds.
 /// An executor that does not know the operation decodes it as an unknown variant
 /// and fails the whole message, and a runner that could not decode the reply
@@ -12215,6 +12215,12 @@ pub struct LearnedResourceEstimate {
 /// executor never parses it from the file, so metrics appear once a machine
 /// runs this build. The runner bounds every reported map again where it
 /// adopts it.
+///
+/// cairn/9913 does not move the number. `ResidencyOperation::MaterializeAttachment`,
+/// its request and its `AttachmentMaterialized` reply are removed: the runner
+/// places a durable attachment in the node's synced scratch itself and never
+/// sends the operation. An older executor that still decodes the variant is
+/// never sent it, so it gets nothing wrong.
 ///
 /// cairn/9914 does not move the number. An executor's slot claim cleans a
 /// returning head with `git reset --hard`, and a fresh slot's failed claim
@@ -31811,31 +31817,6 @@ pub enum ResidencyOperation {
         fence: ResidencyFence,
         request: ConflictMaterializationRequest,
     },
-    MaterializeAttachment {
-        fence: ResidencyFence,
-        request: AttachmentMaterializationRequest,
-    },
-}
-
-/// Write one durable attachment's bytes into a held cell's executor-owned
-/// scratch.
-///
-/// The runner supplies BYTES AND A NAME, never a location: the executor derives
-/// the destination from its own scratch root, the ordinal, and the sanitized
-/// name. That is what makes a hostile filename unable to place a file anywhere
-/// but under the materialization root, and it is the same rule every other
-/// runner-supplied payload on this wire already follows.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachmentMaterializationRequest {
-    /// The attachment's ordinal within its scope. Part of the derived filename,
-    /// so two attachments sharing a name do not collide in one cell.
-    pub ordinal: i32,
-    /// The record's already-sanitized file name. The executor sanitizes it
-    /// again rather than trusting that it was: defense at the boundary that
-    /// actually touches the filesystem.
-    pub file_name: String,
-    pub contents: Vec<u8>,
 }
 
 /// Project standard Git conflict markers into a held checkout without moving one
@@ -31956,15 +31937,6 @@ pub enum ResidencyResult {
         #[serde(rename = "slot")]
         cell: PersistentCellState,
         outcome: ConflictMaterializationOutcome,
-    },
-    /// A successful [`ResidencyOperation::MaterializeAttachment`]. Distinct from
-    /// `State` for the same reason `ConflictMaterialized` is: a caller that
-    /// cannot read where the bytes landed must not claim they landed.
-    AttachmentMaterialized {
-        #[serde(rename = "slot")]
-        cell: PersistentCellState,
-        /// The absolute path in that cell, as the executor derived it.
-        path: String,
     },
     Failed {
         kind: ResidencyFailureKind,

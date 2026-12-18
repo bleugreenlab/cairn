@@ -1,20 +1,3 @@
-//! Generic external ingress: events minted endpoints deliver over the
-//! install's relay channel.
-//!
-//! An endpoint is minted through the api (see [`endpoints`]) and belongs to
-//! the relay channel of the install that minted it, so its events arrive on
-//! the same feed as the GitHub App's. The relay consumer hands each endpoint
-//! event to [`consume::consume`], which records it in `ingress_events` (the
-//! canonical local record, delivered or not) and mints one `ingress` fact log
-//! row pointing at it. The GitHub App's own endpoint
-//! ([`EndpointRecord::is_github_app`]) is the exception: its events are App
-//! webhooks, handed on to [`crate::github::relay`]. Thread wakes then come
-//! from the fact log's standing triggers, coalesced per thread and source like
-//! any other fact.
-//!
-//! This module owns the two local tables: `ingress_endpoints`, this install's
-//! mirror of the endpoints it minted, and `ingress_events`.
-
 pub mod channel;
 pub mod consume;
 pub mod custody;
@@ -29,20 +12,10 @@ use cairn_db::turso::params;
 
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The api's relay, which every install's channel lives on. Follows
-/// `CAIRN_API_URL`, so a dev instance can be pointed at a local api.
 pub fn relay_url() -> String {
     cairn_core_base::api::ApiConfig::default().relay_url()
 }
 
-/// The one HTTP client every relay call goes through: sync, registration, key
-/// repair, and endpoint minting all talk to the same host with the same bearer
-/// scheme, so they share one connection pool for the life of the process.
-///
-/// It carries no client-level timeout; each caller bounds its own requests
-/// with `RequestBuilder::timeout`. Awaiting the shared TLS config first means
-/// no relay task ever occupies a runtime worker while the platform root store
-/// loads (see `cairn_tls`).
 pub(crate) async fn relay_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     if CLIENT.get().is_none() {
@@ -58,11 +31,8 @@ pub(crate) async fn relay_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-/// Longest body an `ingress_events` row keeps, the api's largest per-endpoint
-/// body cap. A longer body is cut and the row says so.
 pub const MAX_BODY_CHARS: usize = 1024 * 1024;
 
-/// One endpoint as this install knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EndpointRecord {
     pub id: String,
@@ -71,19 +41,12 @@ pub struct EndpointRecord {
     pub name: String,
     pub provider: String,
     pub topic: Option<String>,
-    /// `active` or `revoked`. An orphaned endpoint is revoked.
     pub status: String,
-    /// The operator grant as the api last reported it (RFC 3339).
     pub granted_at: Option<String>,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
-    /// Where a sender posts; `None` for first-party endpoints.
     pub url: Option<String>,
-    /// Deliveries the api refused, as it last reported.
     pub rejected_count: i64,
-    /// When the operator re-registered the relay channel out from under it
-    /// (epoch milliseconds): its sender still posts to a URL on a channel
-    /// this install no longer holds. Set once, never cleared.
     pub orphaned_at: Option<i64>,
 }
 
@@ -92,10 +55,6 @@ impl EndpointRecord {
         self.status == "active"
     }
 
-    /// Whether this is the GitHub App's own endpoint: a `github` endpoint
-    /// scoped to the install rather than a project. Its events are App
-    /// webhooks and go to [`crate::github::relay`]; a project-scoped `github`
-    /// endpoint an agent minted is generic ingress like any other.
     pub fn is_github_app(&self) -> bool {
         self.provider == "github" && self.project_id.is_none()
     }
@@ -133,7 +92,6 @@ pub async fn get_endpoint(db: &LocalDb, id: &str) -> Result<Option<EndpointRecor
     .map_err(|error| error.to_string())
 }
 
-/// The project's live endpoint with this name, if any.
 pub async fn active_endpoint_named(
     db: &LocalDb,
     project_id: &str,
@@ -150,15 +108,11 @@ pub async fn active_endpoint_named(
     .map_err(|error| error.to_string())
 }
 
-/// The project's endpoint with this name: the live one, else the most
-/// recently revoked.
 pub async fn endpoint_named(
     db: &LocalDb,
     project_id: &str,
     name: &str,
 ) -> Result<Option<EndpointRecord>, String> {
-    // The live endpoint of the name, through its unique key; a name no live
-    // endpoint holds falls back to the newest revoked one.
     let (project, name) = (project_id.to_string(), name.to_string());
     db.read(move |conn| {
         let (project, name) = (project.clone(), name.clone());
@@ -198,7 +152,6 @@ pub async fn endpoint_named(
     .map_err(|error| error.to_string())
 }
 
-/// Record the fact a delivery minted, so its address reads it by primary key.
 pub async fn set_event_fact(db: &LocalDb, event_id: i64, fact_id: i64) -> Result<(), String> {
     db.execute(
         "UPDATE ingress_events SET fact_id = ?2 WHERE id = ?1 AND fact_id IS NULL",
@@ -209,7 +162,6 @@ pub async fn set_event_fact(db: &LocalDb, event_id: i64, fact_id: i64) -> Result
     .map_err(|error| error.to_string())
 }
 
-/// The fact a delivery minted, if it minted one.
 pub async fn event_fact_id(db: &LocalDb, event_id: i64) -> Result<Option<i64>, String> {
     db.read(move |conn| {
         Box::pin(async move {
@@ -225,7 +177,6 @@ pub async fn event_fact_id(db: &LocalDb, event_id: i64) -> Result<Option<i64>, S
     .map_err(|error| error.to_string())
 }
 
-/// Every endpoint this install minted, live ones first.
 pub async fn all_endpoints(db: &LocalDb) -> Result<Vec<EndpointRecord>, String> {
     db.query_all(
         format!(
@@ -238,7 +189,6 @@ pub async fn all_endpoints(db: &LocalDb) -> Result<Vec<EndpointRecord>, String> 
     .map_err(|error| error.to_string())
 }
 
-/// Every live endpoint on this install.
 pub async fn active_endpoints(db: &LocalDb) -> Result<Vec<EndpointRecord>, String> {
     db.query_all(
         format!(
@@ -251,7 +201,6 @@ pub async fn active_endpoints(db: &LocalDb) -> Result<Vec<EndpointRecord>, Strin
     .map_err(|error| error.to_string())
 }
 
-/// Every endpoint minted for the project, live ones first.
 pub async fn project_endpoints(
     db: &LocalDb,
     project_id: &str,
@@ -300,14 +249,6 @@ pub async fn upsert_endpoint(db: &LocalDb, endpoint: &EndpointRecord) -> Result<
     .map_err(|error| error.to_string())
 }
 
-/// Retire every live endpoint minted on a channel other than `channel_id`,
-/// the install's channel now, and return the ones whose senders have to be
-/// reconfigured.
-///
-/// None of them can receive anything: their events land on a channel this
-/// install no longer reads. The GitHub App's is only revoked, since its
-/// maintainer mints it again on the new channel. Every other one is also
-/// marked orphaned. Their secrets are forgotten, as a revocation's are.
 pub async fn retire_endpoints_off_channel(
     db: &LocalDb,
     channel_id: &str,
@@ -341,9 +282,6 @@ pub async fn retire_endpoints_off_channel(
     Ok(orphaned)
 }
 
-/// Delete an orphaned endpoint's mirror row, and any secret this machine
-/// still keeps for it. Only an orphan: a live or revoked row mirrors the
-/// api's own. `None` when `id` names no orphan.
 pub async fn delete_orphaned_endpoint(
     db: &LocalDb,
     id: &str,
@@ -371,12 +309,10 @@ pub async fn delete_orphaned_endpoint(
     Ok(Some(endpoint))
 }
 
-/// How an endpoint's events have fared on this install.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EndpointStats {
     pub delivered: i64,
     pub undeliverable: i64,
-    /// When the newest event was recorded, in milliseconds.
     pub last_event_at: Option<i64>,
 }
 
@@ -397,7 +333,6 @@ pub async fn endpoint_stats(db: &LocalDb, endpoint_id: &str) -> Result<EndpointS
     .map_err(|error| error.to_string())
 }
 
-/// An `ingress_events` row as consumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressEventRow {
     pub id: i64,
@@ -413,7 +348,6 @@ pub struct IngressEventRow {
     pub body: Option<String>,
     pub received_at: String,
     pub recorded_at: i64,
-    /// `ok` or `undeliverable`.
     pub status: String,
     pub note: Option<String>,
 }
@@ -442,11 +376,8 @@ fn event_from_row(
     })
 }
 
-/// A delivery to record. `id`, `recorded_at` are assigned on insert.
 pub type NewIngressEvent = IngressEventRow;
 
-/// Record one delivery. A redelivery of the same `(endpoint, delivery_key)`
-/// records nothing new and returns the existing row's id with `false`.
 pub async fn record_event(db: &LocalDb, event: NewIngressEvent) -> Result<(i64, bool), String> {
     let lookup = (event.endpoint_id.clone(), event.delivery_key.clone());
     let inserted = db
@@ -519,15 +450,12 @@ pub async fn get_event(db: &LocalDb, id: i64) -> Result<Option<IngressEventRow>,
     .map_err(|error| error.to_string())
 }
 
-/// An event's body, for hydrating its fact log row. `Ok(None)` when the row
-/// is gone (pruned); a row with no body hydrates as the empty string.
 pub async fn event_body(db: &LocalDb, id: i64) -> Result<Option<String>, String> {
     Ok(get_event(db, id)
         .await?
         .map(|event| event.body.unwrap_or_default()))
 }
 
-/// An endpoint's newest events.
 pub async fn recent_events(
     db: &LocalDb,
     endpoint_id: &str,
@@ -544,9 +472,6 @@ pub async fn recent_events(
     .map_err(|error| error.to_string())
 }
 
-/// Delete up to `batch` events recorded before `older_than_ms`. The fact log
-/// prunes its `ingress` rows on the same retention, so a row never outlives
-/// the record it points at for long.
 pub async fn prune_events(db: &LocalDb, older_than_ms: i64, batch: i64) -> Result<u64, String> {
     db.execute(
         "DELETE FROM ingress_events WHERE id IN (SELECT id FROM ingress_events WHERE recorded_at < ?1 ORDER BY id LIMIT ?2)",

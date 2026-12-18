@@ -4,7 +4,154 @@ use cairn_core::surface_testing::surface_ports as resource_port;
 
 #[path = "../../../cairn-core/src/node_scratch/test_sync_fixture.rs"]
 mod sync_fixture;
-use sync_fixture::{applied, read, world};
+use sync_fixture::{applied, read, world, World};
+
+use cairn_core_base::attachments::{
+    store_attachment_bytes, AttachmentAnchor, AttachmentProvenance, AttachmentScope,
+};
+
+async fn seeded_world(config: Option<&str>) -> World {
+    let world = world(config).await;
+    world.orch.db.local.execute_script(
+        "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
+           VALUES ('issue', 'p', 1, 'Issue', 'active', 'none', 1, 1);
+         INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot, triggered_by)
+           VALUES ('e', 'r', 'issue', 'p', 'running', 1, 1, '{}', 'manual');
+         INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, uri_segment, created_at, updated_at)
+           VALUES ('job', 'e', 'issue', 'p', 'builder', 'running', 'builder', 1, 1);
+         INSERT INTO runs(id, project_id, issue_id, job_id, status, created_at, updated_at, run_seq)
+           VALUES ('node-run', 'p', 'issue', 'job', 'live', 1, 1, 1);",
+    ).await.unwrap();
+    world
+}
+
+async fn attach(world: &World, bytes: Vec<u8>, file_name: &str) -> String {
+    let scope = AttachmentScope {
+        project_id: "p".into(),
+        project_key: "nsc".into(),
+        anchor: AttachmentAnchor::Issue(1),
+    };
+    store_attachment_bytes(
+        &world.orch.db.local,
+        &scope,
+        bytes,
+        file_name,
+        None,
+        &AttachmentProvenance::default(),
+    )
+    .await
+    .unwrap()
+    .uri
+}
+
+async fn materialize(world: &World, uri: &str) -> String {
+    crate::callback_fixtures::change_resource_as_run(
+        &world.orch,
+        serde_json::json!([{"target": uri, "mode": "patch", "payload": {"action": "materialize"}}]),
+        Some("node-run"),
+    )
+    .await
+}
+
+async fn scratch_files(world: &World) -> Vec<(String, Vec<u8>)> {
+    let scratch = world.scratch().await;
+    let repo = cairn_core_base::node_scratch::store::open(
+        &world.orch.config_dir,
+        &scratch.project_id,
+        &scratch.id,
+    )
+    .unwrap();
+    repo.files(scratch.head_commit.as_deref())
+        .unwrap()
+        .into_iter()
+        .map(|file| {
+            let bytes = repo.run(["cat-file", "blob", &file.oid], None).unwrap();
+            (String::from_utf8(file.path).unwrap(), bytes)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn materialize_preview_does_not_open_scratch() {
+    use cairn_mcp::handlers::write::handle_write;
+    use engine::callback::types::McpCallbackRequest;
+    let world = seeded_world(None).await;
+    let uri = attach(&world, b"hello".to_vec(), "parts.csv").await;
+    let before_count = world
+        .orch
+        .db
+        .local
+        .query_opt_i64("SELECT COUNT(*) FROM node_scratches", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before_count, 1);
+    let before = world.scratch().await;
+    let request = McpCallbackRequest {
+        run_id: Some("node-run".into()),
+        tool: "write".into(),
+        cwd: world._temp.path().display().to_string(),
+        payload: serde_json::json!({"preview":true,"changes":[{"target":uri,"mode":"patch","payload":{"action":"materialize"}}]}),
+        ..Default::default()
+    };
+    let reply = handle_write(&world.orch, &request).await;
+    assert!(reply.contains("Would materialize"), "{reply}");
+    assert!(reply.contains("$TMPDIR/attachments/1-parts.csv"), "{reply}");
+    let count = world
+        .orch
+        .db
+        .local
+        .query_opt_i64("SELECT COUNT(*) FROM node_scratches", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, before_count);
+    let after = world.scratch().await;
+    assert_eq!(after.head_commit, before.head_commit);
+    assert_eq!(after.head_seq, before.head_seq);
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.closed_at, before.closed_at);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn materialize_places_the_file_in_node_scratch_and_repeats_in_place() {
+    let world = seeded_world(None).await;
+    let bytes = b"name,qty\nbolt,3\n".to_vec();
+    let uri = attach(&world, bytes.clone(), "parts list.csv").await;
+
+    let reply = materialize(&world, &uri).await;
+    assert!(
+        reply.contains("$TMPDIR/attachments/1-parts_list.csv"),
+        "{reply}"
+    );
+    assert_eq!(
+        scratch_files(&world).await,
+        vec![("attachments/1-parts_list.csv".to_string(), bytes.clone())]
+    );
+
+    let head = world.scratch().await.head_seq;
+    let again = materialize(&world, &uri).await;
+    assert!(
+        again.contains("$TMPDIR/attachments/1-parts_list.csv"),
+        "{again}"
+    );
+    assert_eq!(world.scratch().await.head_seq, head);
+    assert_eq!(scratch_files(&world).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_past_the_scratch_ceiling_is_refused_and_writes_nothing() {
+    let world = seeded_world(Some("scratch:\n  ceilingMiB: 1\n")).await;
+    let uri = attach(&world, vec![0xAB; 2 * 1024 * 1024], "big.bin").await;
+    let before = world.scratch().await.head_seq;
+
+    let reply = materialize(&world, &uri).await;
+    assert!(reply.contains("ceiling"), "{reply}");
+    assert!(reply.contains("nothing was written"), "{reply}");
+    assert!(reply.contains("scratch.ceilingMiB"), "{reply}");
+    assert_eq!(world.scratch().await.head_seq, before);
+    assert!(scratch_files(&world).await.is_empty());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_absolute_write_callback_publishes_owned_scratch_without_a_checkout() {

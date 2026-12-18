@@ -2318,6 +2318,7 @@ async fn render_attachment_body(
     db: &LocalDb,
     project: &str,
     reference: &cairn_uri::AttachmentRef,
+    entry: Option<&str>,
 ) -> Result<String, String> {
     let project_id = cairn_core_base::run_context::project_id_by_key(db, project).await?;
     let fetched =
@@ -2329,6 +2330,26 @@ async fn render_attachment_body(
         };
     let uri = cairn_uri::build_project_attachment_uri(project, reference);
     let size = fetched.bytes.len();
+
+    if crate::attachment_zip::is_zip_attachment(
+        &fetched.media_type,
+        &fetched.file_name,
+        &fetched.bytes,
+    ) {
+        return crate::attachment_zip::render(
+            &fetched.file_name,
+            &uri,
+            size,
+            &fetched.bytes,
+            entry,
+        );
+    }
+    if entry.is_some() {
+        return Err(format!(
+            "?entry reads inside a .zip attachment, and {} ({}) is not one; read {uri} without it",
+            fetched.file_name, fetched.media_type
+        ));
+    }
 
     if fetched.media_type == "application/pdf" {
         return match cairn_web::pdf_text(&fetched.bytes)
@@ -2368,10 +2389,10 @@ fn attachment_metadata_body(file_name: &str, media_type: &str, size: usize, uri:
          {media_type}, {size} bytes. These bytes are not text, so they are described rather than \
          rendered.\n\n\
          To hand this object to a tool that needs a filesystem path, materialize it into your \
-         current execution cell:\n\n\
+         node's scratch:\n\n\
          write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"materialize\"}}}}]}})\n\n\
-         The path that returns is cell-scoped and reclaimed with the cell; this URI is the durable \
-         address.\n"
+         It lands under $TMPDIR/attachments in every run batch, terminal and REPL of the node, on \
+         whichever machine it runs; this URI is the durable address.\n"
     )
 }
 
@@ -3174,7 +3195,13 @@ async fn render_resource_body(
             }
         }).await?,
         CairnResource::ProjectAttachment { project, reference } => off_frame(|| async move {
-            render_attachment_body(db, &project, &reference).await
+            render_attachment_body(
+                db,
+                &project,
+                &reference,
+                find_query_value(&params, "entry"),
+            )
+            .await
         }).await?,
         CairnResource::Issue { project, number } => off_frame(|| async move {
             if let Some(error) = reject_query_params("issue", &params) {

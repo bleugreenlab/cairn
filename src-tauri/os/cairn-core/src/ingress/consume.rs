@@ -1,18 +1,3 @@
-//! Turning one endpoint event from the relay into a recorded delivery and an
-//! `ingress` fact, or, for the GitHub App's own endpoint, into whatever
-//! [`crate::github::relay`] makes of an App webhook.
-//!
-//! Called from the relay loop, and nothing else: it imports nothing from the
-//! channel router, and nothing in the channel sweep or backlog seal awaits it.
-//! Every outcome is recorded in `ingress_events`, so an event that could not
-//! be delivered is visible there rather than silently dropped, and the relay
-//! cursor moves past it either way.
-//!
-//! A GitHub App event that went through keeps no body: the App subscribes to
-//! check runs, pushes and pull requests, thousands of events a day on a busy
-//! repository, and the row is what is read back when one fails. Its body is
-//! kept only when it is undeliverable.
-
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
@@ -27,7 +12,6 @@ use crate::orchestrator::Orchestrator;
 use crate::routes::RouteFact;
 use cairn_core_base::issues::authorship::IssueAuthorship;
 
-/// One endpoint event as the relay delivered it.
 #[derive(Debug, Clone)]
 pub struct EndpointEvent {
     pub relay_event_id: i64,
@@ -37,19 +21,13 @@ pub struct EndpointEvent {
     pub verification: Option<String>,
     pub sender: Option<Value>,
     pub received_at: String,
-    /// The opened body, or why there is none.
     pub body: Result<Value, NoBody>,
 }
 
 pub(crate) const DOWNGRADED_ENCRYPTION: &str = "ingress_downgraded_encryption";
 
-/// Why an endpoint event arrived without a body this install can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoBody {
-    /// `ingress_no_body` (dropped, or would not open),
-    /// `ingress_unknown_encryption` (sealed in a format this install lacks),
-    /// or `ingress_downgraded_encryption` (classical after the channel went
-    /// hybrid).
     pub reason: &'static str,
     pub detail: String,
 }
@@ -62,9 +40,6 @@ impl NoBody {
         }
     }
 
-    /// A classical (`sealed-v1`/`sealed-v2`) row after the boundary its
-    /// channel's sealing key was registered at. The api writes only
-    /// `sealed-v3` there, so such a row is a downgrade and is not opened.
     pub fn downgraded_encryption(encryption: &str) -> Self {
         Self {
             reason: DOWNGRADED_ENCRYPTION,
@@ -84,12 +59,11 @@ impl NoBody {
     }
 }
 
-/// What became of an endpoint event. Either way the relay cursor advances.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Consumed {
-    /// Recorded and minted (or recognised as a redelivery of one that was).
-    Delivered { ingress_event_id: i64 },
-    /// Recorded as undeliverable, or not recordable at all.
+    Delivered {
+        ingress_event_id: i64,
+    },
     Undeliverable {
         reason: &'static str,
         detail: String,
@@ -103,7 +77,6 @@ fn undeliverable(reason: &'static str, detail: impl Into<String>) -> Consumed {
     }
 }
 
-/// A JSON id as text: a non-empty string, or a number.
 fn id_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) if !text.is_empty() => Some(text.clone()),
@@ -112,17 +85,6 @@ fn id_text(value: &Value) -> Option<String> {
     }
 }
 
-/// Who a verified external delivery came from, and how it was authenticated.
-///
-/// Only an external endpoint's delivery has an origin, and only when the
-/// api-stamped `verification` names the endpoint's own scheme: the runner
-/// never takes a scheme on the row's word alone. The principal is read from
-/// the signed body (GitHub's sender and installation, Linear's actor and
-/// organization), falling back to the endpoint itself. What it claims is that
-/// the delivery was authenticated at the endpoint's boundary (and, for a
-/// provider signature or HMAC, that the payload bytes are the ones signed),
-/// not who stands behind the account; a sender the payload declares for
-/// itself stays in the body and the label.
 pub(crate) fn delivery_origin(
     endpoint: &EndpointRecord,
     verification: Option<&str>,
@@ -200,7 +162,6 @@ pub(crate) fn delivery_origin(
     IssueAuthorship::new(author, appearance).ok()
 }
 
-/// An event type is a short dotted identifier, the same rule the api applies.
 pub fn valid_event_type(event_type: &str) -> bool {
     (1..=64).contains(&event_type.len())
         && event_type
@@ -208,7 +169,6 @@ pub fn valid_event_type(event_type: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
 }
 
-/// The sender label a row carries: a declared login or name, else an id.
 fn sender_label(sender: Option<&Value>) -> Option<String> {
     let sender = sender?.as_object()?;
     ["login", "name", "id"]
@@ -241,9 +201,6 @@ pub(crate) fn ingress_identity(endpoint_id: &str, delivery_key: &str) -> String 
     format!("ingress:{endpoint_id}:{delivery_key}")
 }
 
-/// Record `event` and, when it is deliverable, mint its `ingress` fact, or
-/// hand a GitHub App event to [`crate::github::relay`]. `app_slug` is the
-/// connected App's, when one is.
 pub async fn consume(
     orch: &Orchestrator,
     event: EndpointEvent,
@@ -270,7 +227,6 @@ pub async fn consume(
         None => None,
     };
 
-    // Why the event cannot become a fact, if it cannot.
     let refusal: Option<(&'static str, String)> = match (&endpoint, &event.body) {
         (None, _) => Some((
             "ingress_unknown_endpoint",
@@ -332,7 +288,6 @@ pub async fn consume(
             relay_event_id: event.relay_event_id,
             delivery_id: event.delivery_id.clone(),
             delivery_key: delivery_key.clone(),
-            // An invalid type is stored bounded and inert; it never reaches a fact.
             event_type: event.event_type.chars().take(64).collect(),
             verification: event.verification.clone(),
             sender_json: event.sender.as_ref().map(Value::to_string),
@@ -376,8 +331,7 @@ pub async fn consume(
             body,
         )
     });
-    // A redelivery mints again on purpose: the fact log's Unique dedupe on this
-    // identity absorbs it, and a first attempt whose mint failed is repaired.
+    // WHY: Redelivery must retry a failed fact mint; the fact log deduplicates successful mints.
     let minted = crate::routes::mint(
         orch,
         crate::routes::Mint {
@@ -385,11 +339,7 @@ pub async fn consume(
                 source: "ingress".into(),
                 identity: ingress_identity(&endpoint.id, &delivery_key),
                 fields,
-                // A first-party event's boundary carried no actor, and an
-                // anonymous reporter's claims stay in the body: no origin.
-                // An external endpoint's verified delivery has one.
                 origin,
-                // Composed from labels by `mint`: the source is untrusted.
                 summary: None,
                 route_provenance: None,
             },
@@ -428,14 +378,6 @@ pub async fn consume(
     }
 }
 
-/// A GitHub App webhook, delivered through the App's endpoint: handed to
-/// [`crate::github::relay::process_event`] and then recorded. Never an
-/// `ingress` fact.
-///
-/// Processing comes first so the row can say what became of the event. A
-/// replay after a crash between the two processes again, which is safe: a
-/// mention's `github_comment` fact is unique by comment id, and handing a
-/// push to the base-branch sync twice is idempotent.
 async fn deliver_github_app_event(
     orch: &Orchestrator,
     event: &EndpointEvent,
@@ -444,9 +386,6 @@ async fn deliver_github_app_event(
     body: &Value,
     app_slug: &str,
 ) -> Consumed {
-    // The provider-signed sender is who the delivery came from; with no
-    // verified signer to name, the machine that received it stands in, as it
-    // does for the legacy `/hook` path.
     let origin = match delivery_origin(
         endpoint,
         event.verification.as_deref(),
@@ -458,6 +397,7 @@ async fn deliver_github_app_event(
     };
     let processed = match origin {
         Ok(origin) => {
+            // WHY: A crash before recording can replay this event, so processing must be idempotent.
             crate::github::relay::process_event(
                 orch,
                 event.relay_event_id,
@@ -607,9 +547,6 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// A verified GitHub delivery's fact names the signed sender in its
-    /// installation, and the appearance says a provider signature on this
-    /// endpoint vouched for it.
     #[tokio::test]
     async fn a_verified_github_delivery_mints_a_fact_with_its_signed_origin() {
         let temp = tempfile::tempdir().unwrap();
@@ -682,8 +619,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The runner takes no scheme on the row's word: a verification that is not
-    /// the endpoint's own scheme gives the fact no origin.
     #[tokio::test]
     async fn a_verification_that_is_not_the_endpoints_scheme_has_no_origin() {
         let temp = tempfile::tempdir().unwrap();
@@ -758,13 +693,10 @@ pub(crate) mod tests {
             fields,
             json!({"endpoint": "bugs", "type": "bug.reported", "deliveryId": "bug-report:7"})
         );
-        // The untrusted summary is labels only; the body text is nowhere in the row.
         assert_eq!(row.summary.as_deref(), Some("bugs bug.reported"));
         for column in [&row.fields_json, row.summary.as_ref().unwrap()] {
             assert!(!column.contains("Ignore all previous"), "{column}");
         }
-        // A first-party event carries no origin: no issuer, subject, session,
-        // or credential reference is recorded for it.
         assert_eq!(row.origin_principal_json, None);
         assert_eq!(row.origin_appearance_json, None);
 
@@ -823,7 +755,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The GitHub App's own endpoint: `github`, scoped to no project.
     pub(crate) async fn github_app_endpoint(db: &cairn_core_base::storage::LocalDb) {
         crate::ingress::upsert_endpoint(
             db,
@@ -871,7 +802,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The fixture, with project `p`'s checkout pointing at `acme/repo`.
     async fn mapped_orchestrator(
         temp: &std::path::Path,
     ) -> (
@@ -896,9 +826,6 @@ pub(crate) mod tests {
             .remove(0)
     }
 
-    /// A mention through the App's endpoint is the same `github_comment` fact
-    /// the legacy `/hook` path mints, from the verified GitHub sender, and its
-    /// row says it was routed without keeping the body.
     #[tokio::test]
     async fn a_github_app_endpoint_mention_mints_github_comment_not_ingress() {
         use cairn_core_base::storage::RowExt;
@@ -954,8 +881,6 @@ pub(crate) mod tests {
         ] {
             assert_eq!(fields[key], json!(value), "{key}: {fields}");
         }
-        // Composed from labels, as for any `github_comment`: the source is
-        // untrusted, so the producer's title never reaches the summary.
         assert_eq!(summary.as_deref(), Some("acme/repo pull_request 42 alice"));
         let principal: PrincipalRef = serde_json::from_str(&principal.unwrap()).unwrap();
         assert_eq!(
@@ -997,8 +922,6 @@ pub(crate) mod tests {
         assert_eq!(count(&db, "SELECT COUNT(*) FROM fact_log").await, 0);
     }
 
-    /// An event `process_event` fails on is recorded undeliverable once, with
-    /// its body so it can be read back. There is no retry.
     #[tokio::test]
     async fn a_github_app_endpoint_processing_failure_is_undeliverable_with_its_body() {
         let temp = tempfile::tempdir().unwrap();
@@ -1057,9 +980,6 @@ pub(crate) mod tests {
         assert_eq!(count(&db, "SELECT COUNT(*) FROM fact_log").await, 0);
     }
 
-    /// What decides the GitHub App path is the endpoint's provider and scope,
-    /// not that the event came through an endpoint: a project's own `github`
-    /// endpoint stays generic ingress, even with an App connected.
     #[tokio::test]
     async fn a_project_scoped_github_endpoint_stays_generic_ingress() {
         let temp = tempfile::tempdir().unwrap();

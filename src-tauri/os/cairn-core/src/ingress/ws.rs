@@ -1,14 +1,3 @@
-//! The relay doorbell: a WebSocket to the api that says "there are events".
-//!
-//! The api sends `{"kind":"events"}` when the socket opens and on every
-//! stored row. No event body ever travels over it: a ring only cuts the sync
-//! loop's wait short, and the loop reads `/events` as it always does. While
-//! the socket is up the loop polls every minute; while it is down, every 15
-//! seconds, so a lost doorbell costs latency and nothing else.
-//!
-//! The handshake carries the channel secret as `Authorization: Bearer`, never
-//! in the URL, and neither the request nor its headers are ever logged.
-
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -32,14 +21,11 @@ use super::channel;
 use crate::orchestrator::Orchestrator;
 
 const PING_EVERY: Duration = Duration::from_secs(30);
-/// Two missed pongs: the socket is dead even if the OS has not noticed.
 const SILENCE_LIMIT: Duration = Duration::from_secs(75);
 const RECONNECT_MIN: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
-/// A handshake alone proves nothing: older relays upgrade before authenticating.
 const WORKING_CONNECTION_MIN: Duration = Duration::from_secs(30);
 
-/// What the doorbell tells the sync loop: whether it is up, and a ring.
 #[derive(Debug, Default)]
 pub struct Doorbell {
     connected: AtomicBool,
@@ -51,8 +37,6 @@ impl Doorbell {
         self.connected.load(Ordering::Acquire)
     }
 
-    /// Resolves on the next ring. A ring with no waiter is kept, so a burst
-    /// of rings while the loop is syncing becomes one more sync.
     pub(crate) async fn rung(&self) {
         self.ring.notified().await;
     }
@@ -68,20 +52,16 @@ impl Doorbell {
 
 static INSTALL_DOORBELL: std::sync::OnceLock<Arc<Doorbell>> = std::sync::OnceLock::new();
 
-/// Make `doorbell` the one [`connected`] reports.
 pub(crate) fn publish(doorbell: Arc<Doorbell>) {
     let _ = INSTALL_DOORBELL.set(doorbell);
 }
 
-/// Whether this process's relay doorbell is connected, for status surfaces.
 pub fn connected() -> bool {
     INSTALL_DOORBELL
         .get()
         .is_some_and(|doorbell| doorbell.is_connected())
 }
 
-/// The socket URL for a channel: `https://host/relay` becomes
-/// `wss://host/relay/ws/{channel}`.
 fn socket_url(relay_url: &str, channel_id: &str) -> Result<String, String> {
     let base = relay_url.trim_end_matches('/');
     let base = if let Some(rest) = base.strip_prefix("https://") {
@@ -95,8 +75,6 @@ fn socket_url(relay_url: &str, channel_id: &str) -> Result<String, String> {
 }
 
 enum ConnectError {
-    /// 401 or 404 on the handshake: the api refused the secret or has no
-    /// such channel.
     Rejected,
     Failed(String),
 }
@@ -111,8 +89,7 @@ async fn connect(url: &str, secret: &str) -> Result<RelaySocket, ConnectError> {
         ConnectError::Failed("the relay channel secret is not a valid header value".to_string())
     })?;
     request.headers_mut().insert(AUTHORIZATION, authorization);
-    // The shared config, not tungstenite's default: that one reloads the
-    // platform root store on every `wss://` dial, inside this task's poll.
+    // WHY: Tungstenite's default reloads platform roots synchronously on each TLS dial.
     cairn_tls::ready().await;
     let connector = Connector::Rustls(cairn_tls::websocket_config());
     match tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector))
@@ -141,10 +118,6 @@ enum ListenEnd {
     ChannelChanged,
 }
 
-/// Read frames until the socket ends or goes silent, ringing on each nudge.
-///
-/// The stream is not split: reading through the whole `WebSocketStream` is
-/// what lets tungstenite answer the api's protocol pings.
 async fn listen(
     mut socket: RelaySocket,
     doorbell: &Doorbell,
@@ -177,8 +150,6 @@ async fn listen(
                     return ListenEnd::Disconnected(format!("ping failed: {error}"));
                 }
             }
-            // The channel was replaced or deleted: this socket may be on one
-            // the install no longer holds. Reconnect, re-reading the row.
             _ = relay.channel_changed() => return ListenEnd::ChannelChanged,
             _ = tokio::time::sleep_until(heard + SILENCE_LIMIT) => {
                 log::debug!(
@@ -191,7 +162,6 @@ async fn listen(
     }
 }
 
-/// Keep the doorbell connected for the life of the process.
 pub(crate) async fn maintain(orch: Orchestrator, relay_url: String, doorbell: Arc<Doorbell>) {
     let relay = orch.relay.clone();
     let mut backoff = RECONNECT_MIN;
@@ -204,8 +174,6 @@ pub(crate) async fn maintain(orch: Orchestrator, relay_url: String, doorbell: Ar
                 channel::RelayChannel::default()
             });
         let Some((channel_id, secret)) = channel.credentials() else {
-            // No channel yet. `ensure` announces one; the timer is a backstop
-            // for an announcement that landed before this wait began.
             tokio::select! {
                 _ = relay.channel_changed() => {}
                 _ = tokio::time::sleep(RECONNECT_MAX) => {}
@@ -231,7 +199,6 @@ pub(crate) async fn maintain(orch: Orchestrator, relay_url: String, doorbell: Ar
                     if opened_at.elapsed() >= WORKING_CONNECTION_MIN {
                         backoff = RECONNECT_MIN;
                         short_connections = 0;
-                        // A working socket may have lost a nudge when it ended.
                         doorbell.ring();
                     } else {
                         short_connections = short_connections.saturating_add(1);
@@ -288,8 +255,6 @@ mod tests {
 
     const SECRET: &str = "channel-secret";
 
-    /// A stand-in relay: `/events` serves the queued events after `after_id`,
-    /// `/ws` is the doorbell, and both refuse a wrong secret.
     struct MockRelay {
         horizon: Mutex<String>,
         socket_channels: Mutex<Vec<String>>,
@@ -410,9 +375,6 @@ mod tests {
         (url, relay)
     }
 
-    /// An orchestrator whose channel `ch-1` holds a fresh keypair, with the
-    /// first-party bugs endpoint for project `p` mirrored. Returns the public
-    /// key events are sealed to.
     async fn seeded(
         temp: &std::path::Path,
         cursor: Option<&str>,
@@ -485,8 +447,6 @@ mod tests {
         .await;
 
         tokio::time::pause();
-        // Yield without advancing time so network and database work can settle
-        // between explicit ticks; retry delays must be virtual, not wall time.
         for _ in 0..240 {
             tokio::time::advance(Duration::from_secs(1)).await;
             for _ in 0..500 {
@@ -494,8 +454,6 @@ mod tests {
             }
         }
         let dials = relay.connects.load(Ordering::Acquire);
-        // At most eight dials fit this window with growing backoff. Allow
-        // loopback handshakes to lag under load; only require retries continue.
         assert!(dials <= 8, "too many dials: {dials}");
         assert!(dials >= 4, "retries did not continue: {dials}");
         assert!(!doorbell.is_connected());
@@ -542,8 +500,6 @@ mod tests {
         assert!(!is_events_nudge(r#"{"kind":"other"}"#));
     }
 
-    /// A refused handshake marks the channel `unauthorized`; nothing
-    /// re-registers it.
     #[tokio::test]
     async fn a_rejected_handshake_marks_the_channel_unauthorized() {
         let temp = tempfile::tempdir().unwrap();
@@ -576,8 +532,6 @@ mod tests {
         assert_eq!(relay.connects.load(Ordering::Acquire), 0);
     }
 
-    /// `/events` refusing the secret is the same rejection, and the loop
-    /// backs off at its maximum rather than doubling toward it.
     #[tokio::test]
     async fn a_rejected_sync_marks_the_channel_unauthorized() {
         let temp = tempfile::tempdir().unwrap();
@@ -601,8 +555,6 @@ mod tests {
         .await;
     }
 
-    /// A stored cursor behind the retention horizon syncs from the horizon,
-    /// and the gap is recorded where the channel's health shows it.
     #[tokio::test]
     async fn a_stale_cursor_is_clamped_to_the_horizon_and_the_gap_recorded() {
         let temp = tempfile::tempdir().unwrap();
@@ -633,8 +585,6 @@ mod tests {
         );
     }
 
-    /// The api's horizon advances on every request, so an idle channel's
-    /// cursor falls behind it with nothing pruned unread: that is no gap.
     #[tokio::test]
     async fn an_idle_channel_behind_a_moving_horizon_is_not_a_gap() {
         let temp = tempfile::tempdir().unwrap();
@@ -651,7 +601,6 @@ mod tests {
         assert_eq!(channel.last_event_sync, None);
     }
 
-    /// A channel last drained before the horizon really did lose events.
     #[tokio::test]
     async fn a_drain_older_than_the_horizon_is_a_gap() {
         let temp = tempfile::tempdir().unwrap();
@@ -668,8 +617,6 @@ mod tests {
         );
     }
 
-    /// A replaced channel moves the doorbell: it leaves the old socket and
-    /// connects on the new channel rather than listening to an orphan.
     #[tokio::test]
     async fn the_doorbell_follows_a_replaced_channel() {
         let temp = tempfile::tempdir().unwrap();

@@ -1695,6 +1695,7 @@ dependencies = [
  "unigram",
  "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]

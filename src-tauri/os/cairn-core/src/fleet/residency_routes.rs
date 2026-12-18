@@ -2508,9 +2508,8 @@ impl Fleet {
             }
             // A materialization writes files into a cell that already exists, so
             // it neither establishes nor retires a residency route.
-            ResidencyResult::ConflictMaterialized { .. }
-            | ResidencyResult::AttachmentMaterialized { .. }
-            | ResidencyResult::CheckoutHeld { .. } => {}
+            ResidencyResult::ConflictMaterialized { .. } | ResidencyResult::CheckoutHeld { .. } => {
+            }
             ResidencyResult::Failed { .. } => {}
         }
     }
@@ -4244,7 +4243,6 @@ pub(super) fn residency_operation_holder(
         | ResidencyOperation::WriteProcessInput { fence, .. }
         | ResidencyOperation::ResizePty { fence, .. }
         | ResidencyOperation::MaterializeConflict { fence, .. }
-        | ResidencyOperation::MaterializeAttachment { fence, .. }
         | ResidencyOperation::RefreshCheckout { fence, .. } => Some(&fence.holder),
     }
 }

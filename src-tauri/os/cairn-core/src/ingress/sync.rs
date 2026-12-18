@@ -1,15 +1,3 @@
-//! Relay catch-up: the install's relay channel carries every ingress
-//! endpoint's events and the GitHub App's webhooks on one shared cursor.
-//!
-//! Each event is handled on its own. An endpoint event goes to
-//! [`super::consume`], which hands the GitHub App endpoint's events on to
-//! [`crate::github::relay`]; a legacy `/hook` GitHub event (one with no
-//! endpoint) goes to [`crate::github::relay`] directly. An
-//! event that cannot be handled is recorded and skipped, and the cursor moves
-//! past it, so one poison event never parks the feed for the events behind
-//! it. The one exception is a key mismatch, which means every later event is
-//! unreadable too: that pauses the channel until it is repaired.
-
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -23,10 +11,7 @@ use super::seal::{self, OpenError, RelayAad, SealingKeyset};
 use super::ws::Doorbell;
 use crate::{github::crypto, orchestrator::Orchestrator};
 
-/// How often the channel is polled while the doorbell is down.
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
-/// How often it is polled while the doorbell is up: the doorbell rings on every
-/// stored event, so the timer only catches a nudge the socket lost.
 const DOORBELL_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(10 * 60);
 
@@ -43,7 +28,6 @@ struct RelayResponse {
     events: Vec<RelayEvent>,
     #[serde(default)]
     has_more: bool,
-    /// Rows older than this have been pruned. Absent from an older api.
     #[serde(default)]
     retention_horizon: Option<String>,
 }
@@ -52,7 +36,6 @@ fn is_dead_epoch_event(event: &RelayEvent, rotated_at: Option<&str>) -> bool {
     rotated_at.is_some_and(|at| received_before(event, at))
 }
 
-/// Whether the event was received before the RFC 3339 time `at`.
 fn received_before(event: &RelayEvent, at: &str) -> bool {
     let Ok(received_at) = chrono::DateTime::parse_from_rfc3339(&event.received_at) else {
         return false;
@@ -87,8 +70,6 @@ fn encode_cursor(received_at: &str, id: i64) -> String {
     format!("{received_at}|{id}")
 }
 
-/// Match the api's strict timestamp bound, with an id tie-breaker only for a
-/// composite cursor. Compare instants, not RFC 3339 spellings.
 fn is_after_request_cursor(event: &RelayEvent, cursor: Option<&str>) -> Result<bool, String> {
     match cursor {
         Some(cursor) => is_after_cursor(event, cursor),
@@ -117,7 +98,6 @@ pub struct RelayEvent {
     pub received_at: String,
     #[serde(default)]
     pub encrypted: bool,
-    /// Set only on an ingress endpoint's event; a GitHub webhook has none.
     #[serde(default)]
     pub endpoint_id: Option<String>,
     #[serde(default)]
@@ -126,8 +106,6 @@ pub struct RelayEvent {
     pub verification: Option<String>,
     #[serde(default)]
     pub sender: Option<Value>,
-    /// The body format: `sealed-v1`, `sealed-v2` or `sealed-v3`. An api that
-    /// predates the column sends none, which means `sealed-v1`.
     #[serde(default)]
     pub encryption: Option<String>,
 }
@@ -150,8 +128,6 @@ fn decrypt_event_payload(
     let encryption = event.encryption.as_deref().unwrap_or("sealed-v1");
     let opened = match encryption {
         "sealed-v1" | "sealed-v2" => {
-            // After the sealing key's boundary the api writes only sealed-v3,
-            // so a classical body there is refused before it is opened.
             if let Some(boundary) = ctx.downgrade_after {
                 let downgraded = match boundary {
                     Some(boundary) => {
@@ -200,9 +176,6 @@ fn record_key_mismatch(channel: &mut RelayChannel, event: &RelayEvent, now: &str
     record_pause(channel, event, now, "relay_key_mismatch");
 }
 
-/// Pause the channel at `event`: the cursor stays before it, and a second
-/// consecutive failure promotes `suspect` to the paused state the operator's
-/// Repair clears.
 fn record_pause(channel: &mut RelayChannel, event: &RelayEvent, now: &str, reason: &str) {
     let failures = channel.consecutive_failures.unwrap_or(0).saturating_add(1);
     channel.health_state = Some(
@@ -223,10 +196,6 @@ fn record_pause(channel: &mut RelayChannel, event: &RelayEvent, now: &str, reaso
     channel.failing_event_at = Some(event.received_at.clone());
 }
 
-/// Record an event the consumer skipped. The feed keeps moving, so this is not
-/// a failure state like `key_mismatch`: it is `skipping`, with the skipped
-/// event and the reason, until the next successful delivery clears it. The
-/// consecutive-failure count belongs to key mismatches and is left alone.
 fn record_skip(
     channel: &mut RelayChannel,
     event_id: i64,
@@ -245,9 +214,6 @@ fn record_skip(
     channel.undeliverable_since_healthy = channel.undeliverable_since_healthy.saturating_add(1);
 }
 
-/// Record that the stored cursor fell behind the api's retention horizon: the
-/// events between them were pruned unread. Visible like any skip, until the
-/// next successful delivery clears it.
 fn record_retention_gap(channel: &mut RelayChannel, stale_cursor_at: &str, now: &str) {
     channel.health_state = Some("skipping".into());
     channel.health_reason = Some("relay_retention_gap".into());
@@ -259,8 +225,6 @@ fn record_retention_gap(channel: &mut RelayChannel, stale_cursor_at: &str, now: 
     channel.failing_event_at = Some(stale_cursor_at.to_owned());
 }
 
-/// Whether a sync from `cursor` would ask for events the api has pruned:
-/// there is no cursor yet, or it is older than the horizon.
 fn precedes_horizon(cursor: Option<&str>, horizon: &str) -> bool {
     let Ok(horizon) = chrono::DateTime::parse_from_rfc3339(horizon) else {
         return false;
@@ -272,9 +236,6 @@ fn precedes_horizon(cursor: Option<&str>, horizon: &str) -> bool {
         .is_ok_and(|received_at| received_at < horizon)
 }
 
-/// Whether the channel was drained at or after the horizon. A drain then read
-/// every event the api has since pruned, so a cursor behind the horizon lost
-/// nothing; only a runner offline longer than retention leaves a real gap.
 fn drained_since(drained_at: Option<&str>, horizon: &str) -> bool {
     let (Some(drained_at), Ok(horizon)) = (
         drained_at.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()),
@@ -285,8 +246,6 @@ fn drained_since(drained_at: Option<&str>, horizon: &str) -> bool {
     drained_at >= horizon
 }
 
-/// The cursor a sync from the horizon starts at. One millisecond before it,
-/// because the api returns events strictly after `since`.
 fn horizon_cursor(horizon: &str) -> Option<String> {
     let horizon = chrono::DateTime::parse_from_rfc3339(horizon).ok()?;
     Some(
@@ -308,23 +267,16 @@ fn record_successful_delivery(channel: &mut RelayChannel, now: &str) {
     channel.last_successful_delivery_at = Some(now.to_owned());
 }
 
-/// What became of one relay event.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EventOutcome {
-    /// Opened and handled: evidence the channel delivers.
     Delivered,
-    /// Passed over without being opened: a dead-epoch event, or the skip
-    /// marker the relay sends in place of an oversized payload.
     PassedOver,
-    /// Could not be handled. Recorded, and the cursor still advances.
     Skipped {
         reason: &'static str,
         detail: String,
     },
 }
 
-/// Whether a sync from `cursor` has passed `boundary`: every event at or
-/// before it has been handled.
 fn reached(cursor: Option<&str>, boundary: &str) -> bool {
     let Some(cursor) = cursor else {
         return false;
@@ -338,34 +290,22 @@ fn reached(cursor: Option<&str>, boundary: &str) -> bool {
     is_after_cursor(&marker, cursor).is_ok_and(|after| !after)
 }
 
-/// What every event on one sync shares.
 struct PageContext<'a> {
     request_cursor: Option<&'a str>,
-    /// The install's own channel id, bound into every `sealed-v3` body.
     channel_id: &'a str,
-    /// The X25519 key, until the install retires it.
     private_key: Option<&'a str>,
     sealing_keys: &'a SealingKeyset,
-    /// Set once the channel is hybrid: a classical row after this cursor is a
-    /// downgrade, and after `None` (the channel had no rows when it went
-    /// hybrid) every classical row is.
     downgrade_after: Option<Option<&'a str>>,
-    /// Downgraded rows at or before this cursor were passed by the
-    /// operator's Repair: recorded and skipped rather than pausing.
     downgrades_passed_through: Option<&'a str>,
     key_rotated_at: Option<&'a str>,
-    /// The GitHub App's slug, when an App is connected.
     app_slug: Option<&'a str>,
 }
 
-/// Handle one event. `Err` only for a key mismatch outside a dead epoch,
-/// which is recorded first and pauses the channel.
 async fn handle_event(
     orch: &Orchestrator,
     event: &RelayEvent,
     ctx: &PageContext<'_>,
 ) -> Result<EventOutcome, String> {
-    // `Ok(None)` is a plaintext event: a skip marker in place of a payload.
     let opened: Result<Option<Value>, NoBody> = if event.encrypted {
         match decrypt_event_payload(event, ctx) {
             Ok(payload) => Ok(Some(payload)),
@@ -390,16 +330,9 @@ async fn handle_event(
             Err(RelayPayloadError::Malformed(error)) => Err(NoBody::missing(format!(
                 "the sealed body could not be opened: {error}"
             ))),
-            // Not a key problem: later events may well open, so the channel
-            // keeps moving and this one is recorded undeliverable.
             Err(RelayPayloadError::UnknownEncryption(encryption)) => {
                 Err(NoBody::unknown_encryption(&encryption))
             }
-            // A classical row after the boundary means a rollback past the
-            // release that writes sealed-v3, or a compromised api. Either way
-            // the channel stops and says so, losing nothing; it is never
-            // opened. Rows the operator's Repair passed are recorded and
-            // skipped instead.
             Err(RelayPayloadError::Downgraded(encryption)) => {
                 if ctx.downgrades_passed_through.is_some_and(|through| {
                     is_after_cursor(event, through).is_ok_and(|after| !after)
@@ -472,8 +405,6 @@ async fn handle_event(
     })
 }
 
-/// Handle a page of events in order, persisting the cursor and the health
-/// evidence after each. Returns the cursor after the last event handled.
 async fn apply_page(
     orch: &Orchestrator,
     events: Vec<RelayEvent>,
@@ -505,8 +436,6 @@ async fn apply_page(
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum SyncError {
-    /// The api refused the channel secret (401) or no longer has the channel
-    /// (404). Recorded as `unauthorized`; retrying sooner cannot help.
     Rejected,
     Failed(String),
 }
@@ -517,8 +446,6 @@ impl From<String> for SyncError {
     }
 }
 
-/// One sync's request bound. The loop holds the relay operation lock for a
-/// whole sync, and minting waits on it, so no request may hang.
 const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<(), SyncError> {
@@ -529,9 +456,6 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
     {
         return Ok(());
     }
-    // Register the hybrid sealing key on the first sync, and hourly until the
-    // api confirms one. Failing to is not a failed sync: the classical path
-    // keeps working meanwhile.
     if !channel.is_hybrid() && orch.relay.claim_sealing_registration() {
         match channel::register_sealing_key_locked(&orch.db.local, relay_url).await {
             Ok(true) => log::info!("Registered this install's hybrid relay sealing key"),
@@ -606,10 +530,6 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
                 })
                 .and_then(horizon_cursor)
             {
-                // The horizon moves forward on every request, so an idle
-                // channel's cursor falls behind it with nothing lost. A gap is
-                // real only when no drain has happened since the horizon. A
-                // first sync has nothing to lose.
                 let stale = cursor
                     .as_deref()
                     .map(|cursor| decode_cursor(cursor).0.to_string());
@@ -647,7 +567,6 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
         }
 
         if !response.has_more {
-            // Nothing after the cursor existed when this page was asked for.
             channel::mark_drained(&orch.db.local, &requested_at).await?;
             let drained_past_boundary = channel
                 .sealing_boundary
@@ -669,8 +588,6 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
     }
 }
 
-/// How long the loop waits after a sync, before the doorbell or a repair
-/// cuts the wait short.
 fn delay_after(
     result: &Result<(), SyncError>,
     consecutive_failures: u32,
@@ -683,7 +600,6 @@ fn delay_after(
     }
 }
 
-/// Start the relay channel's sync loop and its doorbell.
 pub fn spawn(orch: Orchestrator, relay_url: String) {
     let doorbell = Arc::new(Doorbell::default());
     super::ws::publish(doorbell.clone());
@@ -703,7 +619,6 @@ pub fn spawn(orch: Orchestrator, relay_url: String) {
     cairn_common::task::spawn(run(orch, relay_url, doorbell));
 }
 
-/// Sync, then wait for the timer, the doorbell, or a repair, forever.
 pub(crate) async fn run(orch: Orchestrator, relay_url: String, doorbell: Arc<Doorbell>) {
     let relay = orch.relay.clone();
     let mut consecutive_failures = 0;
@@ -891,8 +806,6 @@ mod tests {
         assert!(channel.failing_event_at.is_none());
     }
 
-    /// The install's relay key, a bugs endpoint mirrored for project `p`, and a
-    /// way to seal events to the key the way the api does.
     struct SealedFeed {
         public_key: String,
         private_key: String,
@@ -945,8 +858,6 @@ mod tests {
             }
         }
 
-        /// A bug event sealed as `sealed-v3` to `sealing_public_key`, bound to
-        /// this feed's channel and the event's own columns.
         fn sealed_v3_bug_event(
             &self,
             id: i64,
@@ -970,8 +881,6 @@ mod tests {
             }
         }
 
-        /// A mention whose repository name can never be resolved, so
-        /// `process_event` fails on every attempt.
         fn poison_github_event(&self, id: i64) -> RelayEvent {
             let payload = json!({
                 "action": "created",
@@ -1048,8 +957,6 @@ mod tests {
         (url, task)
     }
 
-    /// A classical channel whose sealing registration this process has
-    /// already attempted, so a sync makes no registration request.
     async fn seed_sync_channel(orch: &Orchestrator, feed: &SealedFeed, cursor: String) {
         assert!(orch.relay.claim_sealing_registration());
         let encrypted =
@@ -1095,8 +1002,6 @@ mod tests {
         let feed = SealedFeed::new(&db).await;
         let mut replay = feed.bug_event(2, "src_bugs", 7);
         let cursor = event_cursor(&replay);
-        // A replay must be discarded before decryption, not merely deduped by
-        // the endpoint consumer: opening this body would pause the channel.
         replay.payload = json!("not a sealed body");
         seed_sync_channel(&orch, &feed, cursor).await;
         let before = channel::get_relay_channel(&db).await.unwrap();
@@ -1143,7 +1048,6 @@ mod tests {
             }
         );
 
-        // Failure evidence that is not a rejection survives an accepted page.
         channel::update_relay_channel(&db, |channel| {
             channel.health_state = Some("suspect".into());
             channel.health_reason = Some("relay_key_mismatch".into());
@@ -1196,8 +1100,6 @@ mod tests {
             let cursor = event_cursor(&event);
             apply_page(&orch, vec![event], &feed.ctx()).await.unwrap();
             seed_sync_channel(&orch, &feed, cursor.clone()).await;
-            // Use a sentinel to prove a replay cannot restamp successful
-            // delivery or clear failure evidence that arrived since it.
             channel::update_relay_channel(&db, |channel| {
                 channel.last_successful_delivery_at = Some("2026-10-18T19:00:00Z".into());
                 if endpoint == "src_bugs" {
@@ -1229,8 +1131,6 @@ mod tests {
         }
     }
 
-    /// A sealed-v2 endpoint event opens with the same install key, becomes an
-    /// `ingress` fact, and moves the cursor; the channel is not paused.
     #[tokio::test]
     async fn a_sealed_v2_endpoint_event_is_delivered() {
         let temp = tempfile::tempdir().unwrap();
@@ -1260,8 +1160,6 @@ mod tests {
         );
     }
 
-    /// A sealed-v2 body sealed to another key is a key mismatch with v1's
-    /// semantics: it pauses the channel.
     #[tokio::test]
     async fn a_sealed_v2_body_for_another_key_pauses_like_v1() {
         let temp = tempfile::tempdir().unwrap();
@@ -1278,8 +1176,6 @@ mod tests {
         assert_eq!(channel.health_state.as_deref(), Some("suspect"));
     }
 
-    /// An endpoint event in a format this install cannot open is recorded
-    /// undeliverable and passed; it does not pause the channel.
     #[tokio::test]
     async fn an_unknown_encryption_is_undeliverable_not_a_pause() {
         let temp = tempfile::tempdir().unwrap();
@@ -1306,8 +1202,6 @@ mod tests {
         );
     }
 
-    /// A sealed-v3 endpoint event opens with the install's sealing key and
-    /// is delivered like any other.
     #[tokio::test]
     async fn a_sealed_v3_endpoint_event_is_delivered() {
         let temp = tempfile::tempdir().unwrap();
@@ -1323,8 +1217,6 @@ mod tests {
         assert_eq!(channel.health_state.as_deref(), Some("healthy"));
     }
 
-    /// A sealed-v3 body naming a key the install does not hold is an exact
-    /// key mismatch, and pauses the channel as v1 and v2 do.
     #[tokio::test]
     async fn a_sealed_v3_body_for_another_key_pauses() {
         let temp = tempfile::tempdir().unwrap();
@@ -1344,8 +1236,6 @@ mod tests {
         assert_eq!(channel.health_reason.as_deref(), Some("relay_key_mismatch"));
     }
 
-    /// A row whose plaintext columns were swapped no longer matches its
-    /// body's AAD: it is undeliverable, and the channel keeps moving.
     #[tokio::test]
     async fn a_sealed_v3_row_with_a_swapped_column_is_undeliverable_not_a_pause() {
         let temp = tempfile::tempdir().unwrap();
@@ -1361,9 +1251,6 @@ mod tests {
         assert_eq!(channel.health_reason.as_deref(), Some("ingress_no_body"));
     }
 
-    /// Once the channel is hybrid, a classical row at or before the boundary
-    /// still opens, and one after it is refused as a downgrade and pauses the
-    /// channel, for an endpoint event and a legacy GitHub event alike.
     #[tokio::test]
     async fn a_classical_row_past_the_sealing_boundary_pauses_the_channel() {
         let temp = tempfile::tempdir().unwrap();
@@ -1409,7 +1296,6 @@ mod tests {
             Some("ingress_downgraded_encryption")
         );
 
-        // A channel that went hybrid with no rows refuses every classical one.
         let all = PageContext {
             downgrade_after: Some(None),
             ..feed.ctx()
@@ -1420,10 +1306,6 @@ mod tests {
         ));
     }
 
-    /// After the operator's Repair, refused rows at or before the api's
-    /// rotation cursor are recorded undeliverable with the downgrade reason
-    /// and passed, endpoint and GitHub rows alike, and the next v3 row
-    /// delivers. A downgrade after that cursor pauses again.
     #[tokio::test]
     async fn repair_passes_over_refused_downgrades_and_delivery_resumes() {
         let temp = tempfile::tempdir().unwrap();
@@ -1466,10 +1348,6 @@ mod tests {
         apply_page(&orch, vec![late], &ctx).await.unwrap_err();
     }
 
-    /// The first sync registers the sealing key through the rotation route;
-    /// the classical row at the boundary still opens; and once the drain has
-    /// passed the boundary the install has the api delete the classical rows
-    /// through it and discards its X25519 private key.
     #[tokio::test]
     async fn the_first_sync_registers_the_sealing_key_then_retires_the_classical_path() {
         use std::sync::{Arc, Mutex};
@@ -1613,9 +1491,6 @@ mod tests {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
     }
 
-    /// A GitHub event that fails at `process_event` on every attempt is
-    /// recorded and passed, and a bug event queued behind it on the shared
-    /// cursor is still delivered and minted.
     #[tokio::test]
     async fn a_persistently_failing_github_event_does_not_park_the_bug_event_behind_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -1624,7 +1499,6 @@ mod tests {
         let poison = feed.poison_github_event(1);
         let poison_cursor = event_cursor(&poison);
 
-        // Delivered alone first, the way a page boundary could leave it.
         let cursor = apply_page(&orch, vec![poison], &feed.ctx()).await.unwrap();
         assert_eq!(cursor.as_deref(), Some(poison_cursor.as_str()));
         let channel = channel::get_relay_channel(&db).await.unwrap();
@@ -1644,10 +1518,8 @@ mod tests {
         );
         assert_eq!(channel.undeliverable_since_healthy, 1);
         assert!(channel.first_failure_at.is_some());
-        // Skipping is not a key failure: the channel's failure streak is untouched.
         assert_eq!(channel.consecutive_failures, None);
 
-        // The same poison again, then a bug report, on one page.
         let bug = feed.bug_event(3, "src_bugs", 7);
         let bug_cursor = event_cursor(&bug);
         let cursor = apply_page(&orch, vec![feed.poison_github_event(2), bug], &feed.ctx())
@@ -1681,8 +1553,6 @@ mod tests {
         assert!(channel.last_successful_delivery_at.is_some());
     }
 
-    /// A key mismatch still pauses the whole channel: every later event is
-    /// unreadable too, so the cursor must not move past it.
     #[tokio::test]
     async fn a_key_mismatch_still_pauses_the_cursor() {
         let temp = tempfile::tempdir().unwrap();
@@ -1706,8 +1576,6 @@ mod tests {
         assert_eq!(count(&db, "SELECT COUNT(*) FROM ingress_events").await, 0);
     }
 
-    /// With no GitHub App connected, a GitHub event is recorded as a skip, not
-    /// dropped silently, and the feed keeps moving.
     #[tokio::test]
     async fn a_github_event_without_a_connected_app_is_a_visible_skip() {
         let temp = tempfile::tempdir().unwrap();

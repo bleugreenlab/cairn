@@ -43,6 +43,7 @@ cairn-tls = { path = "../cairn-tls" }
 cairn-tokenize = { path = "../cairn-tokenize" }
 cairn-web = { path = "../cairn-web" }
 globset = "0.4"
+zip = "4.2"
 tempfile = "3"
 cairn-symbols = { path = "../cairn-symbols" }
 cairn-analytics = { path = "../cairn-analytics" }

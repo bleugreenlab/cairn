@@ -62,3 +62,23 @@ async fn a_removed_image_reads_as_its_tombstone() {
     let images = read_resource(&orch, "cairn://p/att/7/images").await;
     assert!(images.contains("cairn://p/att/7/images/1"), "{images}");
 }
+
+#[tokio::test]
+async fn zip_entry_reply_address_round_trips_reserved_query_characters() {
+    use std::io::Write;
+    let (_temp, db, orch) = common::resource_orchestrator_fixture().await;
+    let project_id = common::create_project(&db, "att").await;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, content) in [("report&limit=1", "first entry"), ("report", "other entry")] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let uri = attach(&db, &project_id, &bytes, "reports.zip").await;
+    let first = read_resource(&orch, &format!("{uri}?entry=report%26limit%3D1")).await;
+    let address = first.lines().next().unwrap().split(" — ").last().unwrap();
+    let again = read_resource(&orch, address).await;
+    assert!(again.contains("first entry"), "{again}");
+    assert!(!again.contains("other entry"), "{again}");
+}

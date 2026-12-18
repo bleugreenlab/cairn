@@ -263,6 +263,40 @@ pub fn is_portable_node_scratch_path(path: &str) -> bool {
     })
 }
 
+const ATTACHMENT_SCRATCH_DIR: &str = "attachments";
+const ATTACHMENT_NAME_MAX_CHARS: usize = 120;
+
+/// Where a materialized attachment lands in a node scratch:
+/// `attachments/{ordinal}-{name}`, a path [`is_portable_node_scratch_path`]
+/// accepts whatever `file_name` says.
+///
+/// The name keeps its extension, which is often the only thing telling a tool
+/// what it has been handed. Traversal is foreclosed by taking the basename
+/// across both separators and mapping every character outside
+/// `[A-Za-z0-9._-]` away; the ordinal prefix keeps same-named attachments
+/// apart and rules out reserved device names.
+pub fn attachment_scratch_path(ordinal: i32, file_name: &str) -> String {
+    let basename = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let sanitized: String = basename
+        .chars()
+        .take(ATTACHMENT_NAME_MAX_CHARS)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_end_matches('.');
+    let name = if trimmed.is_empty() {
+        "attachment"
+    } else {
+        trimmed
+    };
+    format!("{ATTACHMENT_SCRATCH_DIR}/{ordinal}-{name}")
+}
+
 fn is_portable_scratch_component(part: &str) -> bool {
     if part.is_empty()
         || part.ends_with(['.', ' '])
@@ -733,6 +767,56 @@ impl ExecutorPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_scratch_paths_are_contained_and_portable() {
+        let long = "a".repeat(500);
+        for hostile in [
+            "../../etc/passwd",
+            "..",
+            ".",
+            "",
+            "/abs/path/x.pdf",
+            "C:\\Users\\x\\y.zip",
+            "..\\..\\x",
+            "CON",
+            "nul.txt",
+            "trailing. . .",
+            "name with spaces & symbols?.txt",
+            "caf\u{e9}.pdf",
+            ".git",
+            "dir/",
+            long.as_str(),
+        ] {
+            let path = attachment_scratch_path(3, hostile);
+            assert!(
+                is_portable_node_scratch_path(&path),
+                "{hostile:?} gave {path:?}"
+            );
+            let parts: Vec<_> = path.split('/').collect();
+            assert_eq!(parts.len(), 2, "{hostile:?} gave {path:?}");
+            assert_eq!(parts[0], "attachments");
+            assert!(parts[1].starts_with("3-"), "{hostile:?} gave {path:?}");
+        }
+    }
+
+    #[test]
+    fn attachment_scratch_paths_keep_extension_and_ordinal() {
+        assert_eq!(
+            attachment_scratch_path(5, "report.pdf"),
+            "attachments/5-report.pdf"
+        );
+        assert_eq!(
+            attachment_scratch_path(2, "../../x y.zip"),
+            "attachments/2-x_y.zip"
+        );
+        assert_eq!(attachment_scratch_path(1, ".."), "attachments/1-attachment");
+        assert_eq!(attachment_scratch_path(1, "a.."), "attachments/1-a");
+        assert_ne!(
+            attachment_scratch_path(1, "report.pdf"),
+            attachment_scratch_path(2, "report.pdf")
+        );
+    }
 
     #[test]
     fn node_scratch_addresses_are_aliases_across_native_roots() {

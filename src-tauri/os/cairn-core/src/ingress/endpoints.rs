@@ -1,11 +1,3 @@
-//! Minting, revoking, and refreshing endpoints through the api.
-//!
-//! An endpoint is created on the api under this install's relay channel,
-//! authenticated by the channel secret, and mirrored into the local
-//! `ingress_endpoints` table. The api row is authoritative (the operator grant
-//! is set there); the mirror is what the relay consumer and the endpoints
-//! resource read.
-
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -14,7 +6,6 @@ use serde_json::json;
 use super::EndpointRecord;
 use crate::orchestrator::Orchestrator;
 
-/// The first-party topics an endpoint may subscribe to, matching the api.
 pub const FIRST_PARTY_TOPICS: &[&str] = &["cairn.bugs"];
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,7 +19,6 @@ pub fn valid_endpoint_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// The relay channel endpoints are minted under.
 struct Channel {
     id: String,
     secret: String,
@@ -44,23 +34,18 @@ impl Channel {
     }
 }
 
-/// The install's channel, registered if it has none: minting is what first
-/// needs one.
 async fn ensured_channel(orch: &Orchestrator, relay_url: &str) -> Result<Channel, String> {
     let channel = super::channel::ensure(&orch.db.local, &orch.relay, relay_url).await?;
     Channel::of(&channel)
         .ok_or_else(|| "the relay channel has no secret after registration".to_string())
 }
 
-/// The install's channel as it stands, never registering one: an install
-/// with no channel has no endpoints to refresh or revoke.
 async fn existing_channel(orch: &Orchestrator) -> Result<Option<Channel>, String> {
     Ok(Channel::of(
         &super::channel::get_relay_channel(&orch.db.local).await?,
     ))
 }
 
-/// Every provider the api mints, matching its `PROVIDERS`.
 pub const PROVIDERS: &[&str] = &["first-party", "cairn-hmac", "github", "linear", "bearer"];
 
 #[derive(Debug, Deserialize)]
@@ -78,8 +63,6 @@ struct WireEndpoint {
     rejected_count: i64,
 }
 
-/// A mint or rotation's reply. `secret` is present only when the api
-/// generated it, and it is never seen again after this response.
 #[derive(Deserialize)]
 struct OneEndpoint {
     endpoint: WireEndpoint,
@@ -131,22 +114,15 @@ async fn refusal(response: reqwest::Response) -> String {
     format!("the relay refused the request ({status}): {detail}")
 }
 
-/// What to mint.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MintSpec<'a> {
-    /// The project (id, key) the endpoint belongs to; `None` for an
-    /// install-scoped endpoint such as the GitHub App's.
     pub project: Option<(&'a str, &'a str)>,
     pub name: &'a str,
     pub provider: &'a str,
-    /// First-party only.
     pub topic: Option<&'a str>,
-    /// External only: where the event type comes from (the api's `type_from`).
     pub type_from: Option<&'a serde_json::Value>,
     pub max_body_bytes: Option<i64>,
     pub rate_per_min: Option<i64>,
-    /// A provider's own signing secret, for internal callers only: the
-    /// GitHub App's webhook secret, or Linear's. Never from an agent.
     pub provider_secret: Option<&'a str>,
 }
 
@@ -198,9 +174,6 @@ fn validate(spec: &MintSpec<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Keep a secret the api generated, or undo what it cost. A live endpoint
-/// whose secret nobody holds is worse than none, so a keychain failure
-/// revokes the endpoint the api just minted.
 async fn keep_generated_secret(
     orch: &Orchestrator,
     relay_url: &str,
@@ -224,8 +197,6 @@ async fn keep_generated_secret(
     Ok(())
 }
 
-/// Mint an endpoint and mirror it. A generated secret goes straight to the
-/// keychain; the returned record never carries it.
 pub async fn mint(
     orch: &Orchestrator,
     relay_url: &str,
@@ -290,9 +261,6 @@ pub async fn mint(
     Ok(endpoint)
 }
 
-/// Replace an external endpoint's secret. A generated one replaces the
-/// keychain entry; `provider_secret` is for internal callers holding a
-/// provider's own.
 pub async fn rotate(
     orch: &Orchestrator,
     relay_url: &str,
@@ -349,7 +317,6 @@ pub async fn rotate(
     Ok(rotated)
 }
 
-/// Revoke an endpoint on the api and in the mirror, and forget its secret.
 pub async fn revoke(
     orch: &Orchestrator,
     relay_url: &str,
@@ -371,7 +338,6 @@ pub async fn revoke(
         .send()
         .await
         .map_err(|error| format!("could not reach the relay to revoke the endpoint: {error}"))?;
-    // A 404 means the api no longer holds it live; the mirror catches up.
     if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
         return Err(refusal(response).await);
     }
@@ -392,8 +358,6 @@ pub async fn revoke(
     Ok(revoked)
 }
 
-/// Bring the mirror's grant and status up to date with the api. Endpoints the
-/// mirror lost (a reinstall on the same channel) are restored.
 pub async fn refresh(
     orch: &Orchestrator,
     relay_url: &str,
@@ -436,22 +400,16 @@ pub async fn refresh(
     Ok(())
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
 
     use std::sync::{Arc, Mutex};
 
-    /// The secret the stand-in api generates for an external mint.
     pub const MINTED_SECRET: &str = "Generated-by-the-api-7Qw2Lp9Xz4Rk";
 
-    /// The secret it generates for a rotation.
     pub const ROTATED_SECRET: &str = "Rotated-by-the-api-3Vn8Hd5Jc1Ty";
 
-    /// A stand-in relay recording each request's method, path, Authorization,
-    /// and body, answering like the api does: an external mint or rotation
-    /// reveals a generated secret once.
     pub async fn relay() -> (String, Seen) {
         use axum::{body::Bytes, http::HeaderMap, http::Method, http::Uri, Router};
         let seen: Seen = Arc::default();
@@ -666,9 +624,6 @@ pub(crate) mod tests {
             json!({"name": "bugs", "provider": "first-party", "topic": "cairn.bugs", "project_ref": "p", "project_key": "cairn"})
         );
     }
-    /// An external mint passes its limits through, keeps the generated
-    /// secret in the keychain (never on the record), and rotate and revoke
-    /// replace and delete it.
     #[tokio::test]
     async fn an_external_mint_keeps_its_secret_in_the_keychain_through_rotate_and_revoke() {
         crate::config::secrets::mock_keychain::install();

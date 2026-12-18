@@ -1,22 +1,3 @@
-//! Opening relay bodies: every format the api has sealed an event in, and the
-//! keys the install opens them with.
-//!
-//! - `sealed-v1`: base64 of `ephemeralPublicKey || crypto_box` to the
-//!   channel's X25519 key, nonce `SHA-256(ephemeral || recipient)[0..24]`.
-//!   No longer written; read until stored rows age out.
-//! - `sealed-v2`: base64 of `0x02 || crypto_box_seal` to the X25519 key.
-//! - `sealed-v3`: hybrid. HPKE base mode over X-Wing
-//!   ([`cairn_common::pq::xwing_hpke`]) with `info = "cairn.relay.sealed-v3"`
-//!   and the row's plaintext columns as AAD ([`relay_aad`]); base64 of
-//!   `0x03 || key_id (8) || enc (1120) || ciphertext || tag`.
-//!
-//! A body sealed to a key this install does not hold is a
-//! [`OpenError::KeyMismatch`]; anything else that fails is
-//! [`OpenError::Malformed`]. For v3 the distinction is exact: the body names
-//! its key's id, and the install looks it up in its [`SealingKeyset`]. The
-//! api's twin is `api/src/ingress/seal.ts`, held to the same
-//! `fixtures/pq/relay-sealed-v3.json`.
-
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cairn_common::pq::xwing_hpke::{self, ENC_BYTES, KEY_ID_BYTES, SEED_BYTES, TAG_BYTES};
 use crypto_box::{aead::Aead, PublicKey, SalsaBox, SecretKey};
@@ -28,12 +9,9 @@ const SEALED_V2_VERSION: u8 = 0x02;
 const SEALED_V3_VERSION: u8 = 0x03;
 const SEALED_V3_INFO: &[u8] = b"cairn.relay.sealed-v3";
 
-/// Why a sealed body did not open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
-    /// Sealed to a key this install does not hold.
     KeyMismatch,
-    /// Damaged, tampered, or not the format it claims.
     Malformed(String),
 }
 
@@ -57,7 +35,6 @@ fn utf8(opened: Vec<u8>) -> Result<String, OpenError> {
         .map_err(|error| OpenError::Malformed(format!("Invalid UTF-8: {error}")))
 }
 
-/// Generate a new X25519 relay keypair: `(public_key_base64, secret_key_base64)`.
 pub fn generate_keypair() -> (String, Zeroizing<String>) {
     let secret_key = SecretKey::generate(&mut crypto_box::aead::OsRng);
     let secret_bytes = Zeroizing::new(secret_key.to_bytes());
@@ -72,7 +49,6 @@ pub fn public_key_for_private(private_key_b64: &str) -> Result<String, String> {
     Ok(BASE64.encode(secret.public_key().as_bytes()))
 }
 
-/// Open a `sealed-v1` body with the X25519 secret key.
 pub fn open_sealed_v1(encrypted_b64: &str, secret_key_b64: &str) -> Result<String, OpenError> {
     let encrypted = decode(encrypted_b64)?;
     let secret_key = x25519_secret(secret_key_b64)?;
@@ -92,7 +68,6 @@ pub fn open_sealed_v1(encrypted_b64: &str, secret_key_b64: &str) -> Result<Strin
     utf8(opened)
 }
 
-/// Open a `sealed-v2` body with the X25519 secret key.
 pub fn open_sealed_v2(encrypted_b64: &str, secret_key_b64: &str) -> Result<String, OpenError> {
     let encrypted = decode(encrypted_b64)?;
     let Some((&SEALED_V2_VERSION, sealed)) = encrypted.split_first() else {
@@ -106,9 +81,6 @@ pub fn open_sealed_v2(encrypted_b64: &str, secret_key_b64: &str) -> Result<Strin
     utf8(opened)
 }
 
-/// The `relay_events` columns a `sealed-v3` body is bound to. The channel id
-/// is the install's own, never one the relay names: binding what the install
-/// expects is what makes a row moved between channels fail to open.
 #[derive(Debug, Clone, Copy)]
 pub struct RelayAad<'a> {
     pub channel_id: &'a str,
@@ -117,9 +89,6 @@ pub struct RelayAad<'a> {
     pub event_type: &'a str,
 }
 
-/// Each field as a big-endian u32 byte length and its UTF-8 bytes, in the
-/// order `channel_id, endpoint_id, delivery_id, event_type`; an absent
-/// endpoint or delivery is empty.
 pub fn relay_aad(aad: RelayAad<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     for field in [
@@ -135,7 +104,6 @@ pub fn relay_aad(aad: RelayAad<'_>) -> Vec<u8> {
     out
 }
 
-/// A fresh X-Wing seed, base64: the install's sealing private key.
 pub fn generate_sealing_seed() -> Zeroizing<String> {
     let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
     rand::rngs::OsRng.fill_bytes(seed.as_mut());
@@ -147,13 +115,11 @@ fn seed_bytes(seed_b64: &str) -> Option<Zeroizing<[u8; SEED_BYTES]>> {
     Some(Zeroizing::new(decoded.as_slice().try_into().ok()?))
 }
 
-/// The base64 X-Wing public key a base64 seed expands to.
 pub fn sealing_public_key(seed_b64: &str) -> Result<String, String> {
     let seed = seed_bytes(seed_b64).ok_or("Invalid sealing seed")?;
     Ok(BASE64.encode(xwing_hpke::public_key(&seed)))
 }
 
-/// The hex key id of a base64 X-Wing public key, as the api echoes it.
 pub fn sealing_key_id_hex(public_key_b64: &str) -> Result<String, String> {
     let public_key = BASE64
         .decode(public_key_b64)
@@ -161,9 +127,6 @@ pub fn sealing_key_id_hex(public_key_b64: &str) -> Result<String, String> {
     Ok(hex::encode(xwing_hpke::key_id(&public_key)))
 }
 
-/// The sealing keys an install holds, by key id: the registered key and a
-/// pending one a registration left behind when the api accepted it but the
-/// install did not record that. A body naming neither is a key mismatch.
 #[derive(Default)]
 pub struct SealingKeyset {
     keys: Vec<([u8; KEY_ID_BYTES], Zeroizing<[u8; SEED_BYTES]>)>,
@@ -185,7 +148,6 @@ impl std::fmt::Debug for SealingKeyset {
 }
 
 impl SealingKeyset {
-    /// The keyset of these base64 seeds; one that does not decode is skipped.
     pub fn from_seeds<'a>(seeds: impl IntoIterator<Item = &'a str>) -> Self {
         let keys = seeds
             .into_iter()
@@ -207,7 +169,6 @@ impl SealingKeyset {
     }
 }
 
-/// Open a `sealed-v3` body with whichever of the install's keys it names.
 pub fn open_sealed_v3(
     encrypted_b64: &str,
     keyset: &SealingKeyset,
@@ -234,8 +195,6 @@ pub fn open_sealed_v3(
     utf8(opened)
 }
 
-/// Seal `plaintext` in the v1 format, so tests can feed the consumer real
-/// ciphertext.
 #[cfg(test)]
 pub(crate) fn seal_v1_for_test(plaintext: &str, public_key_b64: &str) -> String {
     let recipient = PublicKey::from(
@@ -256,7 +215,6 @@ pub(crate) fn seal_v1_for_test(plaintext: &str, public_key_b64: &str) -> String 
     BASE64.encode(out)
 }
 
-/// Seal `plaintext` in the v2 format the api writes.
 #[cfg(test)]
 pub(crate) fn seal_v2_for_test(plaintext: &str, public_key_b64: &str) -> String {
     let recipient = PublicKey::from(
@@ -270,8 +228,6 @@ pub(crate) fn seal_v2_for_test(plaintext: &str, public_key_b64: &str) -> String 
     BASE64.encode(out)
 }
 
-/// Seal `plaintext` in the v3 format the api writes: the runner's test
-/// producer, and the source of the `rust` interop vector.
 #[cfg(test)]
 pub(crate) fn seal_v3_for_test(
     plaintext: &str,
@@ -295,7 +251,6 @@ pub(crate) fn seal_v3_for_test(
     BASE64.encode(out)
 }
 
-/// A fresh random-randomness v3 seal, for tests that need no fixed bytes.
 #[cfg(test)]
 pub(crate) fn seal_v3_random_for_test(
     plaintext: &str,
@@ -380,7 +335,6 @@ mod tests {
         );
     }
 
-    /// The api seals with noble, the runner opens with RustCrypto.
     #[test]
     fn opens_the_typescript_sealed_v3_vector() {
         let fixture = v3_fixture();
@@ -396,9 +350,6 @@ mod tests {
         );
     }
 
-    /// The `rust` vector is this producer's own output: its deterministic seal
-    /// of the vector's inputs is exactly the committed body, which
-    /// `api/src/ingress/seal.test.ts` opens with `openV3`.
     #[test]
     fn the_rust_sealed_v3_vector_is_this_producers_output() {
         let fixture = v3_fixture();

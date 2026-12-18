@@ -1,25 +1,3 @@
-//! The install's relay channel: the one feed every ingress endpoint and the
-//! GitHub App's webhooks arrive on.
-//!
-//! The channel belongs to the install, not to any integration. It is
-//! registered on the api the first time something needs it ([`ensure`]), and it
-//! carries the shared secret the install authenticates with, the keys events
-//! are sealed to, the shared cursor, and the feed's health evidence.
-//!
-//! Two keys, through a migration with no flag day (`docs/ingress.md`,
-//! "Sealing"): the X25519 keypair the classical `sealed-v1`/`sealed-v2` rows
-//! are sealed to, and the hybrid X-Wing sealing key every row after
-//! `sealing_boundary` is sealed to as `sealed-v3`. The sealing key is
-//! registered through the rotation route; once the install has drained past
-//! the boundary it has the api delete the classical rows and discards its
-//! X25519 private key ([`retire_classical_locked`]).
-//!
-//! `secret` is encrypted at rest under the machine-derived key
-//! ([`crypto::RELAY_SECRET_DOMAIN`]): [`get_relay_channel`] returns it
-//! decrypted and [`update_relay_channel`] re-encrypts it on write. The private
-//! key and the sealing seed are stored as relay key ciphertext
-//! ([`crypto::encrypt_private_key`]) and handled as-is here.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -33,20 +11,10 @@ use super::EndpointRecord;
 use crate::github::crypto;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Registration and key repair run under the relay operation lock, which
-/// minting and every sync wait on, so neither request may hang.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How often the sync loop retries registering a sealing key the api has not
-/// yet accepted: an api that predates `sealed-v3` ignores it until it is
-/// deployed, and every attempt is a rotation request.
 const SEALING_REGISTRATION_RETRY: Duration = Duration::from_secs(60 * 60);
 
-/// How one install's relay work coordinates: the lock its polling,
-/// registration and key rotation share, and the signals its one sync loop and
-/// one doorbell wait on. The orchestrator holds the install's
-/// ([`crate::orchestrator::Orchestrator::relay`]); everything that touches the
-/// channel row is handed it.
 #[derive(Debug, Default)]
 pub struct RelaySignals {
     operation: Mutex<()>,
@@ -59,7 +27,6 @@ pub struct RelaySignals {
 }
 
 impl RelaySignals {
-    /// Serializes relay polling, channel registration, and key rotation.
     pub fn operation_lock(&self) -> &Mutex<()> {
         &self.operation
     }
@@ -74,28 +41,19 @@ impl RelaySignals {
 
     pub fn notify_repaired(&self) {
         self.repair_generation.fetch_add(1, Ordering::AcqRel);
-        // There is one relay poller. `notify_one` retains a permit when repair
-        // lands between its generation check and registration of the next waiter.
+        // WHY: notify_one retains a permit if repair lands before the poller registers its next waiter.
         self.repaired.notify_one();
     }
 
-    /// Resolves when the channel's identity (its id or secret) may have
-    /// changed: registered, repaired, or deleted. The doorbell is the one waiter.
     pub async fn channel_changed(&self) {
         self.channel_changed.notified().await;
     }
 
     pub fn notify_channel_changed(&self) {
         self.channel_changed.notify_one();
-        // The App's endpoint lives on the channel, so its maintainer has to
-        // hear of a change too. It has a signal of its own: `notify_one` wakes
-        // one waiter, and the doorbell is this one's.
         self.github_app_changed.notify_one();
     }
 
-    /// Resolves when the GitHub App's endpoint may need minting or
-    /// repointing: the App was connected or disconnected, or the channel
-    /// changed. [`crate::github::webhook::maintain`] is the one waiter.
     pub async fn github_app_changed(&self) {
         self.github_app_changed.notified().await;
     }
@@ -104,14 +62,11 @@ impl RelaySignals {
         self.github_app_changed.notify_one();
     }
 
-    /// Serializes [`crate::github::webhook::ensure`]. Not the operation lock:
-    /// minting can register the channel, which takes that one.
+    // WHY: Webhook ensure can mint an endpoint, which may acquire the relay operation lock.
     pub fn github_app_lock(&self) -> &Mutex<()> {
         &self.github_app
     }
 
-    /// Whether the sync loop should try registering the sealing key now: the
-    /// first time this process asks, then hourly. Claims the attempt.
     pub fn claim_sealing_registration(&self) -> bool {
         let mut attempted = self
             .sealing_attempted_at
@@ -125,8 +80,6 @@ impl RelaySignals {
     }
 }
 
-/// The install's relay channel row. Every field is `None` (and the count zero)
-/// when no channel is registered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayChannel {
     pub channel_id: Option<String>,
@@ -136,9 +89,7 @@ pub struct RelayChannel {
     pub key_rotated_at: Option<String>,
     pub pending_public_key: Option<String>,
     pub pending_private_key_encrypted: Option<String>,
-    /// The shared cursor, `received_at|id`.
     pub last_event_sync: Option<String>,
-    /// When a sync last drained the channel completely (RFC 3339).
     pub drained_at: Option<String>,
     pub health_state: Option<String>,
     pub health_reason: Option<String>,
@@ -148,43 +99,22 @@ pub struct RelayChannel {
     pub failing_event_id: Option<String>,
     pub failing_event_at: Option<String>,
     pub last_successful_delivery_at: Option<String>,
-    /// Events the consumer recorded and skipped since its last successful
-    /// delivery. Non-zero means the feed is `skipping`.
     pub undeliverable_since_healthy: i64,
-    /// The X-Wing sealing key (base64) and its seed as relay key ciphertext.
     pub sealing_public_key: Option<String>,
     pub sealing_seed_encrypted: Option<String>,
-    /// A sealing key sent to the api but not yet recorded as registered.
     pub pending_sealing_public_key: Option<String>,
     pub pending_sealing_seed_encrypted: Option<String>,
-    /// When the api first confirmed a sealing key. From then on every row
-    /// after [`Self::sealing_boundary`] is `sealed-v3`, and a classical one
-    /// there is a downgrade.
     pub sealing_registered_at: Option<String>,
-    /// The rotation cursor (`received_at|id`) that registration returned;
-    /// `None` with a registration means the channel then had no rows.
     pub sealing_boundary: Option<String>,
-    /// When the classical rows were deleted and the X25519 private key
-    /// discarded.
     pub classical_retired_at: Option<String>,
-    /// Set by the operator's Repair of a downgrade pause to the rotation
-    /// cursor (`received_at|id`) the api answered with, its newest row read
-    /// under the channel lock. A refused classical row at or before it is
-    /// recorded undeliverable and passed; one after it pauses the channel
-    /// again. The bound is the api's ordering, not this install's clock, so a
-    /// downgrade stored just after the Repair is never passed.
     pub downgrades_passed_through: Option<String>,
 }
 
 impl RelayChannel {
-    /// The channel id and secret the install authenticates with.
     pub fn credentials(&self) -> Option<(&str, &str)> {
         Some((self.channel_id.as_deref()?, self.secret.as_deref()?))
     }
 
-    /// The private key, when the stored keypair opens on this machine and its
-    /// public half matches the stored public key. Every secret these accessors
-    /// return is wiped from memory when dropped.
     pub fn intact_private_key(&self) -> Option<Zeroizing<String>> {
         open_keypair(
             self.public_key.as_deref()?,
@@ -192,8 +122,6 @@ impl RelayChannel {
         )
     }
 
-    /// The sealing seed, when it opens on this machine and expands to the
-    /// stored sealing public key.
     pub fn intact_sealing_seed(&self) -> Option<Zeroizing<String>> {
         open_sealing_key(
             self.sealing_public_key.as_deref()?,
@@ -208,8 +136,6 @@ impl RelayChannel {
         )
     }
 
-    /// The sealing keys a `sealed-v3` body may name: the registered key and a
-    /// pending one, each only if intact.
     pub fn sealing_keyset(&self) -> SealingKeyset {
         let seeds = [
             self.intact_sealing_seed(),
@@ -218,13 +144,10 @@ impl RelayChannel {
         SealingKeyset::from_seeds(seeds.iter().flatten().map(|seed| seed.as_str()))
     }
 
-    /// Whether the api has confirmed a sealing key for this channel.
     pub fn is_hybrid(&self) -> bool {
         self.sealing_registered_at.is_some()
     }
 
-    /// Whether the keys the feed needs open: the X25519 key until it is
-    /// retired, and the sealing key once one is registered.
     pub fn keys_intact(&self) -> bool {
         let classical = self.classical_retired_at.is_some() || self.intact_private_key().is_some();
         classical && (!self.is_hybrid() || self.intact_sealing_seed().is_some())
@@ -289,9 +212,6 @@ pub async fn get_relay_channel(db: &LocalDb) -> Result<RelayChannel, String> {
         .await
         .map_err(|error| error.to_string())?;
     let mut channel = channel.unwrap_or_default();
-    // A secret in our ciphertext format that does not open here (another
-    // machine, or tampering) is unusable: report it as absent rather than
-    // handing out ciphertext.
     channel.secret = channel.secret.take().and_then(|value| {
         match crypto::decrypt_at_rest(
             &value,
@@ -308,7 +228,6 @@ pub async fn get_relay_channel(db: &LocalDb) -> Result<RelayChannel, String> {
     Ok(channel)
 }
 
-/// Read-modify-write the channel row, re-encrypting `secret`.
 pub async fn update_relay_channel<F>(db: &LocalDb, update_fn: F) -> Result<(), String>
 where
     F: FnOnce(&mut RelayChannel),
@@ -396,13 +315,7 @@ where
     .map_err(|error| error.to_string())
 }
 
-/// Record that the api refused the channel's secret (401) or no longer knows
-/// the channel (404). Repair cannot fix either, and registering a new channel
-/// would orphan every endpoint on this one, so the state stays until the api
-/// accepts the channel again or the operator re-registers it ([`reregister`]).
-///
-/// One statement, so the doorbell can record it while the sync loop rewrites
-/// the row without either losing the other's cursor.
+// WHY: The doorbell writes outside the relay operation lock; a whole-row update could overwrite sync progress.
 pub async fn mark_rejected(db: &LocalDb) -> Result<(), String> {
     let now = chrono::Utc::now().to_rfc3339();
     db.execute(
@@ -417,8 +330,6 @@ pub async fn mark_rejected(db: &LocalDb) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Record that a sync drained the channel as of `at`. One statement, like
-/// [`mark_rejected`].
 pub async fn mark_drained(db: &LocalDb, at: &str) -> Result<(), String> {
     db.execute(
         "UPDATE relay_channel SET drained_at = ?1 WHERE id = 'default'",
@@ -429,7 +340,6 @@ pub async fn mark_drained(db: &LocalDb, at: &str) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// The api accepted the channel again: clear a rejection, and nothing else.
 pub async fn clear_rejection(db: &LocalDb) -> Result<(), String> {
     db.execute(
         "UPDATE relay_channel
@@ -443,8 +353,6 @@ pub async fn clear_rejection(db: &LocalDb) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Forget the channel. Its endpoints on the api are not touched; callers
-/// revoke what should stop first.
 pub async fn delete_relay_channel(db: &LocalDb, signals: &RelaySignals) -> Result<(), String> {
     db.execute("DELETE FROM relay_channel WHERE id = 'default'", ())
         .await
@@ -453,8 +361,6 @@ pub async fn delete_relay_channel(db: &LocalDb, signals: &RelaySignals) -> Resul
     Ok(())
 }
 
-/// The channel's delivery health as the GitHub card and the Event endpoints
-/// section show it.
 pub fn relay_channel_status(channel: &RelayChannel) -> crate::models::EventDeliveryStatus {
     let channel = channel.clone();
     crate::models::EventDeliveryStatus {
@@ -477,19 +383,11 @@ pub fn relay_channel_status(channel: &RelayChannel) -> crate::models::EventDeliv
     }
 }
 
-/// The install's channel, registering one when there is none.
-///
-/// Idempotent. An intact row is returned as it is. A row with an id and secret
-/// but a broken keypair is repaired in place, keeping the channel: a new
-/// channel would orphan every endpoint minted on the old one. Only an install
-/// with no usable channel registers.
 pub async fn ensure(
     db: &LocalDb,
     signals: &RelaySignals,
     relay_url: &str,
 ) -> Result<RelayChannel, String> {
-    // The common case reads and returns: the lock is the sync loop's for a
-    // whole sync, and an intact channel needs nothing from it.
     let channel = get_relay_channel(db).await?;
     if channel.credentials().is_some() && channel.keys_intact() {
         return Ok(channel);
@@ -509,11 +407,8 @@ pub async fn ensure(
     get_relay_channel(db).await
 }
 
-/// Why [`reregister`] registered nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReregisterError {
-    /// The api does not reject the install's channel (or there is none), so
-    /// a new one would orphan every endpoint on it for nothing.
     NotRejected(String),
     Failed(String),
 }
@@ -524,25 +419,12 @@ impl From<String> for ReregisterError {
     }
 }
 
-/// What [`reregister`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reregistered {
     pub channel_id: String,
-    /// The endpoints left on the old channel, whose senders must be
-    /// reconfigured.
     pub orphaned: Vec<EndpointRecord>,
 }
 
-/// Give the install a new channel in place of one the api rejects.
-///
-/// The operator's recovery, never the runner's: every endpoint on the old
-/// channel keeps a URL nothing reads any more, which only the operator may
-/// decide to accept. The new channel is registered before the row is
-/// touched, so a failed registration leaves the install as it was, and the
-/// row is replaced under the operation lock, so the sync loop never finds the
-/// install without a channel. The GitHub App's endpoint is revoked, and its
-/// maintainer, told of the change, mints it on the new channel and repoints
-/// the App; every other endpoint is marked orphaned.
 pub async fn reregister(
     db: &LocalDb,
     signals: &RelaySignals,
@@ -567,8 +449,6 @@ pub async fn reregister(
     let orphaned = super::retire_endpoints_off_channel(db, &channel_id).await?;
     drop(relay_operation);
     signals.notify_channel_changed();
-    // The sync loop backs off at its maximum after a rejection; the new
-    // channel should not wait that out.
     signals.notify_repaired();
     Ok(Reregistered {
         channel_id,
@@ -584,8 +464,6 @@ struct Registration {
 }
 
 impl Registration {
-    /// The row a newly registered channel starts with: no cursor and no
-    /// health evidence.
     fn into_channel(self) -> RelayChannel {
         let now = chrono::Utc::now().to_rfc3339();
         let mut channel = RelayChannel {
@@ -596,7 +474,6 @@ impl Registration {
             key_rotated_at: Some(now.clone()),
             ..RelayChannel::default()
         };
-        // A new channel has no rows, so it has no boundary either.
         place_sealing_key(
             &mut channel,
             self.keys.sealing_public_key,
@@ -609,10 +486,6 @@ impl Registration {
     }
 }
 
-/// Record a sealing key the install sent: registered when the api echoed its
-/// id, pending when it did not (an api that predates `sealed-v3` ignores the
-/// key, and goes on writing `sealed-v2`). The first confirmed key fixes the
-/// boundary after which a classical row is a downgrade.
 fn place_sealing_key(
     channel: &mut RelayChannel,
     public_key: String,
@@ -636,8 +509,6 @@ fn place_sealing_key(
     }
 }
 
-/// A fresh sealing key: its base64 public key and its seed as relay key
-/// ciphertext.
 fn new_sealing_key() -> Result<(String, String), String> {
     let seed = seal::generate_sealing_seed();
     Ok((
@@ -646,7 +517,6 @@ fn new_sealing_key() -> Result<(String, String), String> {
     ))
 }
 
-/// Whether the api's echoed key id names this sealing key.
 fn confirms(echoed: Option<&str>, sealing_public_key: &str) -> bool {
     echoed.is_some_and(|echoed| {
         seal::sealing_key_id_hex(sealing_public_key).is_ok_and(|ours| ours == echoed)
@@ -709,8 +579,6 @@ async fn register(relay_url: &str) -> Result<Registration, String> {
 #[derive(Deserialize)]
 struct KeyRotationResponse {
     rotation_cursor: Option<RotationCursor>,
-    /// The id of the channel's sealing key after the request; absent from an
-    /// api that predates `sealed-v3`.
     #[serde(default)]
     sealing_key_id: Option<String>,
 }
@@ -721,24 +589,15 @@ struct RotationCursor {
     id: i64,
 }
 
-/// The keys a rotation request sends.
 struct KeyChoice {
     public_key: String,
-    /// `None` once the classical key is retired: only its public half is
-    /// kept, because the api requires one until the cutoff.
     private_key_encrypted: Option<String>,
-    /// The X25519 key no longer opened, so this one replaces it.
     x25519_rotated: bool,
     sealing_public_key: String,
     sealing_seed_encrypted: String,
-    /// The registered sealing key no longer opened, so this one replaces it.
     sealing_rotated: bool,
 }
 
-/// Choose the keys a rotation request sends. An intact key is kept; a broken
-/// one is replaced by an intact pending key, or else by a new key persisted as
-/// pending before the request, so a rotation the api accepts but this
-/// install fails to record is recovered by the next attempt.
 async fn choose_keys(db: &LocalDb, channel: &RelayChannel) -> Result<KeyChoice, String> {
     let mut new_pending_x25519 = None;
     let (public_key, private_key_encrypted, x25519_rotated) =
@@ -822,8 +681,6 @@ async fn choose_keys(db: &LocalDb, channel: &RelayChannel) -> Result<KeyChoice, 
     })
 }
 
-/// Send `keys` through the rotation route. Returns the rotation cursor and
-/// whether the api confirmed the sealing key.
 async fn put_keys(
     relay_url: &str,
     channel_id: &str,
@@ -858,11 +715,6 @@ async fn put_keys(
     Ok((cursor, confirmed))
 }
 
-/// Record what a rotation request established. Only a replaced key moves the
-/// cursor: the api answers with its newest event as `rotation_cursor` whether
-/// or not a key changed, and the events before it are sealed to a key that is
-/// gone only when one was replaced. A first sealing key replaces nothing; the
-/// classical rows before its boundary still open.
 fn record_keys(
     channel: &mut RelayChannel,
     keys: KeyChoice,
@@ -888,12 +740,6 @@ fn record_keys(
     }
 }
 
-/// Re-register the channel's keys with the api and clear the failure
-/// evidence, keeping the channel.
-///
-/// Intact keys are kept and re-sent; a missing or broken one is replaced
-/// ([`choose_keys`]), and only a replacement moves the cursor
-/// ([`record_keys`]).
 pub async fn repair(db: &LocalDb, signals: &RelaySignals, relay_url: &str) -> Result<(), String> {
     let _relay_operation = signals.operation_lock().lock().await;
     repair_locked(db, signals, relay_url).await
@@ -921,11 +767,6 @@ async fn repair_locked(
     let keys = choose_keys(db, &channel).await?;
     let (cursor, confirmed) = put_keys(relay_url, &channel_id, &secret, &keys).await?;
     update_relay_channel(db, move |channel| {
-        // Repairing a downgrade pause is the operator's decision to pass the
-        // refused rows: those the api had stored when it answered are
-        // recorded and skipped. A null cursor means the channel has no rows,
-        // so there is nothing to pass. The boundary and the sealing key stay;
-        // a later downgrade pauses again.
         if channel.health_reason.as_deref() == Some(super::consume::DOWNGRADED_ENCRYPTION) {
             if let Some(through) = cursor.clone() {
                 channel.downgrades_passed_through = Some(through);
@@ -945,11 +786,6 @@ async fn repair_locked(
     Ok(())
 }
 
-/// Register a sealing key on a channel the api has not confirmed one for,
-/// keeping its X25519 key, its cursor and its health. The sync loop calls this
-/// under the operation lock on its first sync, then hourly until the api
-/// confirms ([`RelaySignals::claim_sealing_registration`]). Returns whether
-/// the channel is now hybrid. A broken X25519 key is left to [`repair`].
 pub(crate) async fn register_sealing_key_locked(
     db: &LocalDb,
     relay_url: &str,
@@ -971,13 +807,6 @@ pub(crate) async fn register_sealing_key_locked(
     Ok(confirmed)
 }
 
-/// Retire the classical path once the install has drained past its sealing
-/// boundary: have the api delete the channel's `sealed-v1`/`sealed-v2` rows
-/// through the boundary, then discard the X25519 private key. Nothing after
-/// the boundary is classical, so the install no longer needs the key, and the
-/// deleted rows stop waiting out retention as X25519-only ciphertext. Called
-/// by the sync loop under the operation lock; a failure is retried on the
-/// next drained sync.
 pub(crate) async fn retire_classical_locked(db: &LocalDb, relay_url: &str) -> Result<(), String> {
     let channel = get_relay_channel(db).await?;
     if !channel.is_hybrid() || channel.classical_retired_at.is_some() {
@@ -1058,7 +887,6 @@ mod tests {
         );
     }
 
-    /// A stand-in api answering channel registration and key rotation.
     async fn relay() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::{http::Method, http::Uri, Router};
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1103,7 +931,6 @@ mod tests {
         );
     }
 
-    /// A stand-in api that, like the current one, echoes the sealing key's id.
     async fn echoing_relay() -> String {
         use axum::{routing::post, routing::put, Json, Router};
         let echo = |Json(body): Json<serde_json::Value>| async move {
@@ -1124,8 +951,6 @@ mod tests {
         url
     }
 
-    /// A new channel is hybrid from the start once the api confirms its
-    /// sealing key: there are no rows, so no boundary.
     #[tokio::test]
     async fn a_new_channel_is_hybrid_when_the_api_confirms_its_sealing_key() {
         let db = migrated_test_db("relay-channel-ensure-hybrid.db").await;
@@ -1139,11 +964,6 @@ mod tests {
         assert!(channel.keys_intact());
     }
 
-    /// An api that predates sealed-v3 ignores the key and echoes nothing: the
-    /// channel stays classical with the key pending, so the install never
-    /// refuses the v2 rows that api still writes. A later registration against
-    /// a current api reuses the pending key and fixes the boundary without
-    /// moving the cursor.
     #[tokio::test]
     async fn an_unconfirmed_sealing_key_stays_pending_until_an_api_confirms_it() {
         let db = migrated_test_db("relay-channel-sealing-pending.db").await;
@@ -1176,9 +996,6 @@ mod tests {
         assert!(channel.intact_private_key().is_some());
     }
 
-    /// Repairing a downgrade pause records the api's rotation cursor as the
-    /// pass-over bound and leaves the channel hybrid at its boundary; any
-    /// other repair records nothing.
     #[tokio::test]
     async fn repairing_a_downgrade_pause_passes_the_refused_rows_and_keeps_the_boundary() {
         let db = migrated_test_db("relay-channel-downgrade-repair.db").await;
@@ -1243,8 +1060,6 @@ mod tests {
         );
     }
 
-    /// Re-registering is for a channel the relay rejects only: a healthy one
-    /// is refused with the reason, and the api is never called.
     #[tokio::test]
     async fn reregister_refuses_a_channel_the_relay_still_accepts() {
         let db = migrated_test_db("relay-channel-reregister-healthy.db").await;
@@ -1274,8 +1089,6 @@ mod tests {
         );
     }
 
-    /// A registration that fails leaves the rejected channel as it was, so
-    /// the action can be retried and nothing is orphaned yet.
     #[tokio::test]
     async fn a_failed_reregistration_keeps_the_rejected_channel() {
         let db = migrated_test_db("relay-channel-reregister-failed.db").await;

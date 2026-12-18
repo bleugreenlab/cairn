@@ -406,7 +406,7 @@ pub(crate) const NODE_ACTION: KeySpec = KeySpec::new(
 pub(crate) const ATTACHMENT_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "materialize — copy this object into the calling run's own execution cell and return the cell-local path",
+    "materialize — put this object in the calling node's $TMPDIR scratch at attachments/{n}-{name}",
 );
 
 pub(crate) const REMOVAL_REASON: KeySpec = KeySpec::new(

@@ -8,6 +8,8 @@ use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core_base::storage::LocalDb;
 use cairn_uri::{AttachmentRef, AttachmentScopeRef, CairnResource};
 
+const WRITER: &str = "attachment";
+
 fn stored_object(resource: &CairnResource) -> Option<(&str, &AttachmentRef)> {
     match resource {
         CairnResource::ProjectAttachment { project, reference }
@@ -84,47 +86,62 @@ async fn materialize(
             .await
             .map_err(|error| build_failure(index, item, error.to_string()))?;
 
+    let relative =
+        cairn_common::executor_paths::attachment_scratch_path(*ordinal, &fetched.file_name);
+    let size = fetched.bytes.len();
+    let uri = cairn_uri::build_project_attachment_uri(project, reference);
+    let no_node = "this job belongs to no node, so it has no node scratch to place the file \
+                     in; read the attachment at its durable address instead";
     if dry_run {
+        let owner = cairn_core::internal::node_scratch::owner::owner_for_job(&db, &run.job_id)
+            .await
+            .map_err(|error| build_failure(index, item, error))?
+            .ok_or_else(|| build_failure(index, item, no_node))?;
+        if let Some(issue) = owner.issue_id {
+            cairn_core::internal::node_scratch::owner::writable_issue_generation(&db, &issue)
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+        }
         return Ok(format!(
-            "Would materialize {} ({} bytes) into this run's execution cell",
-            fetched.file_name,
-            fetched.bytes.len()
+            "Would materialize {} ({size} bytes) at $TMPDIR/{relative}",
+            fetched.file_name
         ));
     }
 
-    let fleet_config = cairn_core::config::settings::load_fleet(&orch.config_dir);
-    let wait_horizon_unix_ms =
-        cairn_core::internal::fleet::default_wait_horizon_unix_ms(&fleet_config);
-    let acquisition = cairn_core::internal::fleet::residency::job_residency_acquisition(
-        orch,
-        &db,
-        &run.job_id,
-        wait_horizon_unix_ms,
-    )
-    .await
-    .map_err(|error| build_failure(index, item, error))?;
-    let fence = cairn_core::internal::fleet::residency::acquire(orch, acquisition)
+    cairn_core::internal::node_scratch::lifecycle::ensure_subscribed(orch);
+    let scratch = cairn_core::internal::node_scratch::resolve_scratch(orch, &db, &run.job_id)
         .await
-        .map_err(|refusal| build_failure(index, item, refusal.diagnostic))?;
+        .map_err(|error| build_failure(index, item, error))?
+        .ok_or_else(|| build_failure(index, item, no_node))?
+        .scratch;
 
-    let size = fetched.bytes.len();
-    let path = cairn_core::internal::fleet::residency::materialize_attachment(
+    cairn_core::internal::node_scratch::put::put(
         orch,
-        &fence,
-        cairn_common::executor_protocol::AttachmentMaterializationRequest {
-            ordinal: *ordinal,
-            file_name: fetched.file_name.clone(),
-            contents: fetched.bytes,
-        },
+        &scratch.id,
+        vec![cairn_core::internal::node_scratch::put::PutFile {
+            path: relative.clone(),
+            bytes: fetched.bytes,
+        }],
+        WRITER,
     )
     .await
-    .map_err(|error| build_failure(index, item, error))?;
+    .map_err(|refusal| {
+        build_failure(
+            index,
+            item,
+            format!(
+                "{} was not materialized and nothing was written: {refusal}. The node scratch \
+                 ceiling is set by `scratch.ceilingMiB`. The bytes stay readable at {uri}.",
+                fetched.file_name
+            ),
+        )
+    })?;
 
     Ok(format!(
-        "Materialized {} ({size} bytes) at {path}. That path is cell-scoped and is \
-         reclaimed with the cell; the durable address is {}.",
-        fetched.file_name,
-        cairn_uri::build_project_attachment_uri(project, reference)
+        "Materialized {} ({size} bytes) at $TMPDIR/{relative}. It is in this node's scratch, \
+         which every run batch, terminal and REPL syncs on whichever machine it lands; the \
+         durable address is {uri}.",
+        fetched.file_name
     ))
 }
 

@@ -70,6 +70,7 @@ pub use host::ResourcesHost;
 
 mod actions;
 mod agents;
+mod attachment_zip;
 pub mod browsers;
 mod buckets;
 pub(crate) mod channels;

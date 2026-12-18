@@ -359,6 +359,16 @@ pub struct ResolvedScratch {
     pub owner_job_id: String,
 }
 
+pub async fn writable_issue_generation(db: &LocalDb, issue: &str) -> Result<i64, String> {
+    db.query_opt_i64(
+        "SELECT resolution_generation FROM issues WHERE id=?1 AND status NOT IN ('merged','done','closed')",
+        (issue.to_owned(),),
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "the node's issue is resolved or unreadable; it cannot open writable scratch".to_string())
+}
+
 /// Resolve the scratch a job's work uses, creating its row on first use.
 ///
 /// `job_db` is the database the job's run routes to; the scratch rows are in
@@ -374,15 +384,7 @@ pub async fn resolve_scratch(
     };
     let (generation, guard) = if let Some(issue) = owner.issue_id.as_deref() {
         let guard = crate::issues::crud::lock_resolution(job_db, issue).await;
-        let generation = job_db
-            .query_opt_i64(
-                "SELECT resolution_generation FROM issues
-             WHERE id=?1 AND status NOT IN ('merged','done','closed')",
-                (issue.to_owned(),),
-            )
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or("the node's issue is resolved or unreadable; it cannot open writable scratch")?;
+        let generation = writable_issue_generation(job_db, issue).await?;
         (Some(generation), Some(guard))
     } else {
         (None, None)

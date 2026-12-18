@@ -338,34 +338,6 @@ pub async fn job_residency_acquisition(
     }
 }
 
-/// Write one durable attachment's bytes into a held cell, returning the path the
-/// executor derived for them.
-///
-/// The path comes back from the executor rather than being predicted here, which
-/// is what entitles the caller to state it: a runner that could not read where
-/// the bytes landed must not claim they landed.
-pub async fn materialize_attachment(
-    orch: &Orchestrator,
-    fence: &ResidencyFence,
-    request: cairn_common::executor_protocol::AttachmentMaterializationRequest,
-) -> Result<String, String> {
-    match orch
-        .fleet
-        .operate_residency(
-            orch,
-            ResidencyOperation::MaterializeAttachment {
-                fence: fence.clone(),
-                request,
-            },
-        )
-        .await
-    {
-        ResidencyResult::AttachmentMaterialized { path, .. } => Ok(path),
-        ResidencyResult::Failed { diagnostic, .. } => Err(diagnostic),
-        other => Err(format!("unexpected materialization reply: {other:?}")),
-    }
-}
-
 pub async fn resolve_logical_commit(
     orch: &Orchestrator,
     repository_path: &Path,
@@ -431,11 +403,6 @@ async fn acquire_with_logging(
         ResidencyResult::State { cell } => cell,
         // Only `Acquire` reaches here, and it materializes nothing.
         ResidencyResult::ConflictMaterialized { cell, .. } => cell,
-        ResidencyResult::AttachmentMaterialized { .. } => {
-            return Err(PlacementRefusal::structural(
-                "acquisition returned an attachment materialization",
-            ))
-        }
         ResidencyResult::CheckoutHeld { .. } => {
             return Err(PlacementRefusal::structural(
                 "acquisition returned a held checkout refresh",
