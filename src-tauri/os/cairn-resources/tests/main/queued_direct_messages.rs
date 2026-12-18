@@ -63,7 +63,7 @@ async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
             "payload": {"content": "merge it"}
         }]
     });
-    cairn_core::internal::callback::run_bearer::hold_to_machine_credential(&mut send).unwrap();
+    cairn_core_base::callback_binding::hold_to_machine_credential(&mut send).unwrap();
     dispatch_tool(&orch, &send).await;
 
     let stored = orch

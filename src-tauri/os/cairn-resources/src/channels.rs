@@ -2061,8 +2061,7 @@ mod tests {
         let orch = conversation_orchestrator().await;
         let mut machine = run_less_request(None);
         machine.tool = "read_batch".into();
-        cairn_core::internal::callback::run_bearer::hold_to_machine_credential(&mut machine)
-            .unwrap();
+        cairn_core_base::callback_binding::hold_to_machine_credential(&mut machine).unwrap();
         assert!(machine.is_unverified_local());
         for request in [run_less_request(None), machine] {
             let root = render_channels(&orch, &request, &[]).await;

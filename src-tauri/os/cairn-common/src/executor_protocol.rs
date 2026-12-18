@@ -12246,6 +12246,15 @@ pub struct LearnedResourceEstimate {
 /// the run card and `cairn:~/batches/<id>` show what they always have. Nothing
 /// placement or admission decides on changes.
 ///
+/// The runner uses shared Rust types for check result identity and recorded
+/// observation metadata. Their values and serialized fields are unchanged;
+/// an older executor sends and receives the same process requests and reports.
+///
+/// The fleet crate owns runner-side eligibility, candidate assembly, dispatch
+/// and shared room accounting. The same inputs still drive placement and
+/// produce the same offers; the executor receives no new frame and sees no
+/// change to any field, enum value, or delivery order.
+///
 /// cairn/9738 does not move the number. Progress metrics ride the same
 /// carrier: [`crate::batch_progress::ProgressFields`] gains a defaulted
 /// `metrics` map, skipped when empty. No carrier decodes with

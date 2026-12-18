@@ -11,6 +11,7 @@ use cairn_common::requests::{
     FencedCommandExecutorFacts, FencedCommandFacts, FencedCommandSandbox, FencedCommandTarget,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
+use cairn_fleet::execution_lifetime::GrantRecord;
 use serde_json::Value;
 
 use super::registry::ActorFacts;
@@ -43,18 +44,6 @@ pub(crate) struct OperatorAct {
     mutation_policy: MutationPolicy,
     sandbox: ProcessSandboxMode,
     grant_record: GrantRecord,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GrantRecord {
-    RecordBeforeSend(GrantMarker),
-    AlreadyGranted,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GrantMarker {
-    pub(crate) attempt_id: String,
-    pub(crate) claim_id: String,
 }
 
 impl OperatorAct {
@@ -125,10 +114,12 @@ impl OperatorAct {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn recording_its_grant(self) -> Self {
         Self {
-            grant_record: GrantRecord::RecordBeforeSend(GrantMarker {
-                attempt_id: self.cell_attempt_id.clone(),
-                claim_id: "claim".into(),
-            }),
+            grant_record: GrantRecord::RecordBeforeSend(
+                cairn_fleet::execution_lifetime::GrantMarker {
+                    attempt_id: self.cell_attempt_id.clone(),
+                    claim_id: "claim".into(),
+                },
+            ),
             ..self
         }
     }
@@ -258,7 +249,7 @@ pub(crate) fn executor_floor(
 ) -> Result<ExecutorFloor, String> {
     let inspection = orch
         .fleet
-        .inspect_executors(crate::fleet::unix_time_ms())
+        .inspect_executors(cairn_fleet::unix_time_ms())
         .into_iter()
         .find(|inspection| inspection.health.identity.executor_id == executor_id)
         .ok_or_else(|| {
@@ -382,7 +373,6 @@ pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String
         }
         if let Some(command) = filing.get("command").and_then(Value::as_str) {
             let quoted = quote_directory(&cwd);
-            // WHY: A failed directory change must stop the whole script; a shell AND-list would still run later statements.
             let command = format!("cd {quoted} || exit\n{command}");
             filing.insert("command".into(), Value::String(command));
             filing.remove("cwd");
@@ -415,7 +405,6 @@ pub(super) fn quote_directory(directory: &str) -> String {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
             {
-                // WHY: Bash needs the slash unquoted to expand a leading tilde.
                 let prefix_end = (user_end + 2).min(directory.len());
                 (&directory[..prefix_end], &directory[prefix_end..])
             } else {

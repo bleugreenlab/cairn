@@ -17,17 +17,13 @@
 //! rules and the same source hash rule as a project's.
 
 use cairn_db::turso::params;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use super::declaration::{
-    is_valid_service_id, package_from_files_in, PackageOrigin, ServiceListing, ServicePackage,
-    ServiceSource, DEFAULT_ENTRY, MANIFEST_FILE,
-};
-use super::ServiceOwner;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
-
-/// The keys a thread service's payload may carry.
-const PAYLOAD_KEYS: &[&str] = &["title", "description", "files", "entry", "manifest"];
+use cairn_fleet::project_services::declaration::{
+    is_valid_service_id, thread_package as package, ServiceListing, ServicePackage, ServiceSource,
+};
+use cairn_fleet::project_services::ServiceOwner;
 
 /// One stored version of a thread's service.
 #[derive(Debug, Clone, PartialEq)]
@@ -215,85 +211,6 @@ pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, 
     .map_err(|error| format!("Failed to list thread service owners: {error}"))
 }
 
-/// The package a stored (or about-to-be-stored) payload builds, validated by
-/// the same rules as a repository package. `uri` names it in errors.
-pub(crate) fn package(name: &str, uri: &str, data: &Value) -> Result<ServicePackage, String> {
-    let object = data
-        .as_object()
-        .ok_or_else(|| "a service payload is an object".to_string())?;
-    if let Some(key) = object
-        .keys()
-        .find(|key| !PAYLOAD_KEYS.contains(&key.as_str()))
-    {
-        return Err(format!(
-            "`{key}` is not a service field: a service carries {}",
-            PAYLOAD_KEYS.join(", ")
-        ));
-    }
-    let files = object
-        .get("files")
-        .and_then(Value::as_object)
-        .filter(|files| !files.is_empty())
-        .ok_or_else(|| {
-            "a service carries files: an object of path -> text, its entry among them".to_string()
-        })?;
-    let mut package_files = Vec::with_capacity(files.len() + 1);
-    for (path, content) in files {
-        crate::pages::validate_file_path(path)?;
-        if path == MANIFEST_FILE {
-            return Err(format!(
-                "files may not include {MANIFEST_FILE}: a thread's service is declared by its \
-                 title, description, entry, and manifest, and {MANIFEST_FILE} is built from them"
-            ));
-        }
-        let text = content
-            .as_str()
-            .ok_or_else(|| format!("file `{path}` must be text"))?;
-        package_files.push((path.clone(), text.as_bytes().to_vec()));
-    }
-
-    let mut manifest: Map<String, Value> = match object.get("manifest") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(manifest)) => manifest.clone(),
-        Some(_) => {
-            return Err(
-                "manifest must be an object of start, env, limits, executor, schedule, and \
-                 idleStopAfter"
-                    .to_string(),
-            )
-        }
-    };
-    for key in ["name", "description", "entry"] {
-        if manifest.contains_key(key) {
-            let top = if key == "name" { "title" } else { key };
-            return Err(format!(
-                "manifest.{key} is refused: set `{top}` at the top of the payload instead"
-            ));
-        }
-    }
-    let text_field = |key: &str| -> Result<Option<String>, String> {
-        match object.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(_) => Err(format!("`{key}` must be a string")),
-        }
-    };
-    let title = text_field("title")?
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| name.to_string());
-    manifest.insert("name".into(), Value::String(title));
-    if let Some(description) = text_field("description")? {
-        manifest.insert("description".into(), Value::String(description));
-    }
-    let entry = text_field("entry")?.unwrap_or_else(|| DEFAULT_ENTRY.to_string());
-    manifest.insert("entry".into(), Value::String(entry));
-    // JSON is YAML, so the one manifest parser reads it.
-    let manifest_text = serde_json::to_string_pretty(&Value::Object(manifest))
-        .map_err(|error| format!("the manifest does not serialize: {error}"))?;
-    package_files.push((MANIFEST_FILE.to_string(), manifest_text.into_bytes()));
-    package_from_files_in(&PackageOrigin::thread(uri), name, package_files)
-}
-
 /// Who is writing a thread's service: an authenticated run, by its job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceWriter {
@@ -356,7 +273,7 @@ async fn write_conn(
         latest.as_ref().map(|row| &row.data),
         &request.payload,
         request.is_patch,
-        DEFAULT_ENTRY,
+        cairn_fleet::project_services::declaration::DEFAULT_ENTRY,
     ) {
         Ok(composed) => composed,
         Err(message) => return Ok(Err(message)),
@@ -461,91 +378,6 @@ pub async fn write(
         .await
     };
     outcome.map_err(|error| format!("Failed to store the service: {error}"))?
-}
-
-async fn count_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    sql: &str,
-    params: impl cairn_db::turso::IntoParams,
-) -> DbResult<i64> {
-    let mut rows = conn.query(sql, params).await?;
-    match rows.next().await? {
-        Some(row) => row.i64(0),
-        None => Ok(0),
-    }
-}
-
-/// What deleting a thread's service removed from the store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeletedRows {
-    /// Its stored versions; zero when the thread has written no such service.
-    pub versions: i64,
-    /// Its schedule entries, which no longer fire.
-    pub schedule_entries: i64,
-}
-
-/// Remove every version of `name`, its schedule rows, and its log in one
-/// transaction, so nothing is left under the name: a later write starts again
-/// at version 1 with an empty log. Removes nothing, and answers zero versions,
-/// when the thread has written no such service.
-pub(crate) async fn delete(
-    db: &LocalDb,
-    project_id: &str,
-    thread_id: &str,
-    name: &str,
-) -> Result<DeletedRows, String> {
-    let (project_id, thread_id, name) = (
-        project_id.to_string(),
-        thread_id.to_string(),
-        name.to_string(),
-    );
-    db.write(move |conn| {
-        let (project_id, thread_id, name) = (project_id.clone(), thread_id.clone(), name.clone());
-        Box::pin(async move {
-            let versions = count_conn(
-                conn,
-                "SELECT COUNT(*) FROM thread_services WHERE thread_id = ?1 AND name = ?2",
-                params![thread_id.as_str(), name.as_str()],
-            )
-            .await?;
-            if versions == 0 {
-                return Ok(DeletedRows {
-                    versions: 0,
-                    schedule_entries: 0,
-                });
-            }
-            let schedule_entries = count_conn(
-                conn,
-                "SELECT COUNT(*) FROM service_schedules
-                 WHERE project_id = ?1 AND owner_thread = ?2 AND service = ?3",
-                params![project_id.as_str(), thread_id.as_str(), name.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "DELETE FROM thread_services WHERE thread_id = ?1 AND name = ?2",
-                params![thread_id.as_str(), name.as_str()],
-            )
-            .await?;
-            for sql in [
-                "DELETE FROM service_schedules
-                 WHERE project_id = ?1 AND owner_thread = ?2 AND service = ?3",
-                "DELETE FROM service_log
-                 WHERE project_id IS ?1 AND owner_thread = ?2 AND service = ?3",
-            ] {
-                conn.execute(
-                    sql,
-                    params![project_id.as_str(), thread_id.as_str(), name.as_str()],
-                )
-                .await?;
-            }
-            Ok(DeletedRows {
-                versions,
-                schedule_entries,
-            })
-        })
-    })
-    .await
-    .map_err(|error| format!("Failed to delete the service: {error}"))
 }
 
 /// A thread's services as they stand now: the second [`ServiceSource`].

@@ -1,102 +1,35 @@
 use super::coalescing::CoalescingKey;
-use super::health::{unexplained_facts_frozen_ms, TELEMETRY_STALL_BOUNCE_SPACING_MS};
+use super::health::unexplained_facts_frozen_ms;
 use super::listener::{
     ExecutorDisconnectOrigin, LinkRemediation, LinkStallBounds, LinkStallCause,
     StalledLinkAbandonment,
 };
-use super::residency_routes::{judge_link, link_silence_ms};
 #[cfg(target_os = "macos")]
 use super::resource_profiles;
-use super::selection::{pipe_health_assessment, SelectedExecutor};
-#[cfg(target_os = "macos")]
-use super::selection::{selected_executor, ReservationPlan};
-use super::{
-    compact_duration, link_clock, placement, runner_events, unix_time_ms, CellAccount,
-    CellPlacement, Fleet, LeaderSettlement, RequestIdentity,
-};
+use super::selection::pipe_health_assessment;
+use super::{link_clock, Fleet, LeaderSettlement, RequestIdentity};
 #[cfg(target_os = "macos")]
 use cairn_common::executor_protocol::CommandResourceIdentity;
 use cairn_common::executor_protocol::{
-    executor_names_match, CellExecutionMeta, CellOutcome, CellRequest, CellUnavailableReason,
-    ExecutorConfig, ExecutorMessage, ExecutorSubstrateEvidence, ExecutorSubstrateState,
-    PlacementMobility, RepositoryLocator, EXECUTOR_LINK_STALL_REMEDIATION_MS,
-    EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME,
+    CellExecutionMeta, CellOutcome, CellUnavailableReason, ExecutorMessage, ExecutorSubstrateState,
+    EXECUTOR_LINK_STALL_REMEDIATION_MS,
 };
 use cairn_common::pipe_health::PipeFloorWork;
+#[cfg(target_os = "macos")]
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+use cairn_fleet::connection::judge_link;
+use cairn_fleet::connection::link_silence_ms;
+use cairn_fleet::connection::SelectedExecutor;
+#[cfg(target_os = "macos")]
+use cairn_fleet::execution_lifetime::PendingTreeAdoptionResult;
+use cairn_fleet::execution_lifetime::{CellAccount, CellPlacement};
+use cairn_fleet::rollout_evidence::TELEMETRY_STALL_BOUNCE_SPACING_MS;
+use cairn_fleet::unix_time_ms;
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
+#[cfg(target_os = "macos")]
 use tokio::sync::oneshot;
-
-/// Why an untargeted request is refused at once when the runner has no
-/// colocated executor and nothing to wait for. The main cadence's stall-window
-/// grouper reads this text out of failing tests' excerpts (`BOUND_ENDINGS` in
-/// `execution/checks_main.rs`), and a test there fails when the two part.
-pub const NO_COLOCATED_EXECUTOR: &str =
-    "no colocated executor is configured, enrolled, or being supervised";
-
-/// The sentence a refused local placement carries while the executor
-/// generation is held: who holds it, and what the runner is doing about it.
-pub(super) fn generation_hold_diagnostic(
-    hold: &cairn_common::executor_protocol::ColocatedGenerationHold,
-    now_unix_ms: u64,
-) -> String {
-    use cairn_common::executor_protocol::GenerationHoldReason;
-    let holder = match hold.holder_pid {
-        Some(pid) => format!("pid {pid}"),
-        None => "a process that left no record of itself".to_string(),
-    };
-    let recorded = hold
-        .holder_acquired_at_unix_ms
-        .map(|at| {
-            format!(
-                " (recorded {} ago)",
-                compact_duration(now_unix_ms.saturating_sub(at))
-            )
-        })
-        .unwrap_or_default();
-    match hold.reason {
-        GenerationHoldReason::Unidentified => format!(
-            "the local executor's generation lock is held by {holder}{recorded}, which this runner did not start and will not signal; the local executor starts when that process exits"
-        ),
-        GenerationHoldReason::RetirementStuck { phase } => format!(
-            "the outgoing local executor {holder}{recorded} is still alive after its retirement reached the {} phase; the runner keeps retrying and starts no successor while it holds the generation lock",
-            phase.label()
-        ),
-    }
-}
-
-/// The sentence the colocated substrate carries while the supervisor waits on
-/// the kernel: which process, at which stage, for how long, and what its
-/// threads are waiting in.
-pub fn kernel_wait_diagnostic(
-    wait: &cairn_common::executor_protocol::ColocatedKernelWait,
-    now_unix_ms: u64,
-) -> String {
-    use cairn_common::executor_protocol::KernelWaitStage;
-    let waited = compact_duration(now_unix_ms.saturating_sub(wait.since_unix_ms));
-    match wait.stage {
-        KernelWaitStage::Starting => format!(
-            "waiting on the kernel: the starting local executor pid {} has {} for {waited}; its startup budget is paused, and it is neither retired nor replaced until the wait returns",
-            wait.pid, wait.kernel
-        ),
-        KernelWaitStage::Killed => format!(
-            "killed, waiting on the kernel: the outgoing local executor pid {} was SIGKILLed and has {} for {waited}; the kernel ends it when that wait returns, and no successor starts until then",
-            wait.pid, wait.kernel
-        ),
-    }
-}
-
-// Constructed only by the macOS adoption API; the response arm that answers it
-// is platform-neutral, so the type exists everywhere.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) struct PendingTreeAdoptionResult {
-    pub(super) generation: u64,
-    pub(super) waiter: oneshot::Sender<
-        Result<cairn_common::executor_protocol::ProcessTreeAdoptionOutcome, String>,
-    >,
-}
 
 /// How long the runner waits for its colocated executor to answer an adoption.
 /// An executor older than adoption drops the request unanswered, so this bound
@@ -105,208 +38,6 @@ pub(super) struct PendingTreeAdoptionResult {
 pub(super) const TREE_ADOPTION_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Fleet {
-    pub fn declare_colocated_substrate(&self, state: ExecutorSubstrateState) {
-        let now = unix_time_ms();
-        *self.colocated_substrate_state.lock().unwrap() =
-            Some(ExecutorSubstrateEvidence::without_queue(state, now, now));
-        self.connection_ready.notify_waiters();
-    }
-
-    pub fn declare_colocated_substrate_failure(&self, diagnostic: String) {
-        self.declare_colocated_substrate_failure_state(
-            ExecutorSubstrateState::SupervisorRespawning,
-            diagnostic,
-        );
-    }
-
-    pub fn declare_colocated_permanent_refusal(&self, diagnostic: String) {
-        self.declare_colocated_substrate_failure_state(
-            ExecutorSubstrateState::PermanentRefusal,
-            diagnostic,
-        );
-    }
-
-    pub(super) fn declare_colocated_substrate_failure_state(
-        &self,
-        state: ExecutorSubstrateState,
-        diagnostic: String,
-    ) {
-        let now = unix_time_ms();
-        let (failing_since, failed_attempts) = {
-            let mut supervision = self.colocated_supervision.lock().unwrap();
-            let failing_since = *supervision.failing_since_unix_ms.get_or_insert(now);
-            supervision.failed_attempts = supervision.failed_attempts.saturating_add(1);
-            supervision.last_cause = Some(diagnostic.clone());
-            (failing_since, supervision.failed_attempts)
-        };
-        self.runner_events.record(
-            runner_events::RunnerEvent::new(
-                runner_events::RunnerEventKind::ExecutorSubstrateFailed,
-            )
-            .at(now)
-            .executor(COLOCATED_EXECUTOR_ID)
-            .cause(diagnostic.clone())
-            .detail(serde_json::json!({
-                "state": match state {
-                    ExecutorSubstrateState::SupervisorRespawning => "supervisor_respawning".to_string(),
-                    ExecutorSubstrateState::PermanentRefusal => "permanent_refusal".to_string(),
-                    other => format!("{other:?}"),
-                },
-                "failed_attempts": failed_attempts,
-                "failing_since_ms": failing_since,
-            })),
-        );
-        let mut evidence = ExecutorSubstrateEvidence::without_queue(state, now, now);
-        evidence.diagnostic = Some(diagnostic);
-        *self.colocated_substrate_state.lock().unwrap() = Some(evidence);
-        self.connection_ready.notify_waiters();
-    }
-
-    /// The colocated executor reached readiness: the declaration ends, and so
-    /// does any failure streak or hold. The last retirement is kept, so a
-    /// handoff that needed escalation stays visible after it succeeded.
-    pub fn clear_colocated_substrate(&self) {
-        self.colocated_substrate_state.lock().unwrap().take();
-        {
-            let mut supervision = self.colocated_supervision.lock().unwrap();
-            supervision.failing_since_unix_ms = None;
-            supervision.failed_attempts = 0;
-            supervision.last_cause = None;
-            supervision.generation_hold = None;
-            supervision.kernel_wait = None;
-        }
-        self.connection_ready.notify_waiters();
-    }
-
-    pub fn colocated_substrate(&self) -> Option<ExecutorSubstrateEvidence> {
-        self.colocated_substrate_state.lock().unwrap().clone()
-    }
-
-    pub fn colocated_supervision(&self) -> cairn_common::executor_protocol::ColocatedSupervision {
-        self.colocated_supervision.lock().unwrap().clone()
-    }
-
-    /// Record the nonce the supervisor handed the colocated launch it is about
-    /// to start. Replaces any earlier one: only the newest launch is this
-    /// runner's executor.
-    pub fn expect_colocated_supervision(&self, nonce: String) {
-        *self.expected_colocated_nonce.lock().unwrap() = Some(nonce);
-    }
-
-    /// Whether a colocated Hello presenting `nonce` is the launch this runner
-    /// is supervising. An empty nonce is never admitted: it is what an
-    /// executor that predates supervision binding sends.
-    pub fn admits_colocated_supervision(&self, nonce: &str) -> bool {
-        !nonce.is_empty() && self.expected_colocated_nonce.lock().unwrap().as_deref() == Some(nonce)
-    }
-
-    /// Another live process holds the executor generation, so the supervisor
-    /// is not starting a successor. Local placement is refused with this
-    /// diagnostic rather than parked: the hold ends when that process exits,
-    /// not when the supervisor makes progress.
-    pub fn declare_colocated_generation_held(
-        &self,
-        hold: cairn_common::executor_protocol::ColocatedGenerationHold,
-    ) {
-        let now = unix_time_ms();
-        let hold = {
-            let mut supervision = self.colocated_supervision.lock().unwrap();
-            // The same holder keeps the moment it was first found, so the
-            // rendering reads how long it has been in the way.
-            let hold = match &supervision.generation_hold {
-                Some(prior) if prior.holder_pid == hold.holder_pid => {
-                    cairn_common::executor_protocol::ColocatedGenerationHold {
-                        observed_since_unix_ms: prior.observed_since_unix_ms,
-                        ..hold
-                    }
-                }
-                _ => hold,
-            };
-            supervision.generation_hold = Some(hold.clone());
-            hold
-        };
-        let mut evidence = ExecutorSubstrateEvidence::without_queue(
-            ExecutorSubstrateState::GenerationHeld,
-            hold.observed_since_unix_ms,
-            now,
-        );
-        evidence.diagnostic = Some(generation_hold_diagnostic(&hold, now));
-        *self.colocated_substrate_state.lock().unwrap() = Some(evidence);
-        self.connection_ready.notify_waiters();
-    }
-
-    /// The generation lock was found free; whatever held it is gone.
-    pub fn release_colocated_generation_hold(&self) {
-        self.colocated_supervision.lock().unwrap().generation_hold = None;
-    }
-
-    /// The supervisor read `pid`'s threads and found one in uninterruptible
-    /// sleep, so it is waiting for the kernel rather than acting on the
-    /// process. Declared again at every read: the same process at the same
-    /// stage keeps the moment it was first found, so the rendering reads how
-    /// long the wait has lasted, and each read refreshes the declaration's
-    /// progress, because the reading is the supervisor's evidence that the wait
-    /// is still the host's and not its own.
-    pub fn declare_colocated_kernel_wait(
-        &self,
-        pid: u32,
-        stage: cairn_common::executor_protocol::KernelWaitStage,
-        kernel: cairn_common::process_identity::KernelThreadStates,
-    ) {
-        let now = unix_time_ms();
-        let wait = {
-            let mut supervision = self.colocated_supervision.lock().unwrap();
-            let since_unix_ms = match &supervision.kernel_wait {
-                Some(prior) if prior.pid == pid && prior.stage == stage => prior.since_unix_ms,
-                _ => now,
-            };
-            let wait = cairn_common::executor_protocol::ColocatedKernelWait {
-                pid,
-                stage,
-                since_unix_ms,
-                kernel,
-                last_read_unix_ms: now,
-            };
-            supervision.kernel_wait = Some(wait.clone());
-            wait
-        };
-        let mut evidence = ExecutorSubstrateEvidence::without_queue(
-            ExecutorSubstrateState::KernelWait,
-            wait.since_unix_ms,
-            now,
-        );
-        evidence.diagnostic = Some(kernel_wait_diagnostic(&wait, now));
-        *self.colocated_substrate_state.lock().unwrap() = Some(evidence);
-        self.connection_ready.notify_waiters();
-    }
-
-    /// No thread of the process the supervisor was waiting on is in the kernel
-    /// any longer. The substrate declaration is the caller's to replace with
-    /// whatever the supervisor does next.
-    pub fn release_colocated_kernel_wait(&self) {
-        self.colocated_supervision.lock().unwrap().kernel_wait = None;
-    }
-
-    pub fn record_colocated_retirement(
-        &self,
-        summary: cairn_common::executor_protocol::ExecutorRetirementSummary,
-    ) {
-        self.colocated_supervision.lock().unwrap().last_retirement = Some(summary);
-    }
-
-    /// Replace what the supervisor is still re-verifying of earlier
-    /// retirements: surviving workload processes, and cells whose workload
-    /// could not be read.
-    pub fn set_colocated_workload_ledger(
-        &self,
-        survivors: Vec<cairn_common::executor_protocol::WorkloadSurvivor>,
-        unresolved_cells: Vec<cairn_common::executor_protocol::UnresolvedCell>,
-    ) {
-        let mut supervision = self.colocated_supervision.lock().unwrap();
-        supervision.workload_survivors = survivors;
-        supervision.unresolved_cells = unresolved_cells;
-    }
-
     /// Tell the colocated executor attached under `generation` to stop, and
     /// detach it as a runner-initiated close. `false` when that generation is
     /// not attached, which is not an error: it may never have reached Ready, or
@@ -328,58 +59,6 @@ impl Fleet {
             generation,
             ExecutorDisconnectOrigin::RunnerInitiated,
         )
-    }
-
-    /// Whether the runner is actively rebuilding the colocated environment.
-    ///
-    /// This is the fact [`placement::classify_unavailable`] cannot know: a lost
-    /// link means "there is no machine" or "the machine is restarting" depending
-    /// entirely on what the supervisor is doing about it, and only the runner is
-    /// holding that.
-    ///
-    /// Read from the supervisor's own declaration, which is trustworthy in both
-    /// directions because the supervisor clears it the moment a link attaches
-    /// healthily. Three conditions have to hold, and each rules out a way this
-    /// could park an agent on a machine that is never coming back: the state must
-    /// be one of the recovery states, the declaration must carry no failure of its
-    /// own (a recovery that is failing has a diagnostic, and that diagnostic is
-    /// the actionable thing to tell the caller), and it must be fresh by the same
-    /// progress rule every other substrate hold is judged by.
-    ///
-    /// A kernel wait is a recovery whose diagnostic is not a failure: it says
-    /// what the host is doing, and it ends when the host's storage returns,
-    /// with no further act of the runner's. The supervisor re-declares it at
-    /// every read, so it stays fresh only while the supervisor is watching.
-    pub fn link_restoration(&self) -> placement::LinkRestoration {
-        let Some(evidence) = self.colocated_substrate() else {
-            return placement::LinkRestoration::NotRestoring;
-        };
-        let recovering = match evidence.state {
-            ExecutorSubstrateState::SupervisorSpawning
-            | ExecutorSubstrateState::SupervisorRespawning
-            | ExecutorSubstrateState::ProtocolAttaching => evidence.diagnostic.is_none(),
-            ExecutorSubstrateState::KernelWait => true,
-            _ => false,
-        };
-        let fresh = unix_time_ms().saturating_sub(evidence.last_progress_unix_ms)
-            <= EXECUTOR_PROGRESS_FRESHNESS_MS;
-        if recovering && fresh {
-            placement::LinkRestoration::Restoring
-        } else {
-            placement::LinkRestoration::NotRestoring
-        }
-    }
-
-    /// The connection generation one machine is attached under right now.
-    ///
-    /// A generation that has moved since a result was produced means the machine
-    /// reattached and was re-measured, so whatever that result observed belongs
-    /// to a machine state that no longer exists.
-    pub(crate) fn live_generation(&self, executor_id: &str) -> Option<u64> {
-        self.lock_connections()
-            .values()
-            .find(|entry| entry.identity.executor_id == executor_id && !entry.sender.is_closed())
-            .map(|entry| entry.generation)
     }
 
     /// Whether the colocated machine's fresh-pipe floor refuses `work`.
@@ -883,8 +562,8 @@ impl Fleet {
             .lock_connections()
             .get(COLOCATED_EXECUTOR_ID)
             .filter(|entry| entry.colocated)
-            .map(selected_executor)?;
-        let context = ReservationPlan::profile_context(&selected);
+            .map(cairn_fleet::connection::selected_executor)?;
+        let context = selected.profile_context();
         Some((selected, context))
     }
 
@@ -948,36 +627,6 @@ impl Fleet {
         )
         .await;
     }
-}
-
-pub(super) fn require_colocated_population(
-    request: &mut CellRequest,
-    config: &ExecutorConfig,
-) -> Result<(), String> {
-    if config.populate.is_empty()
-        || matches!(
-            request.repository,
-            RepositoryLocator::ExistingCheckout { .. } | RepositoryLocator::ScratchOnly { .. }
-        )
-    {
-        return Ok(());
-    }
-    if request
-        .executor
-        .as_ref()
-        .and_then(|selector| selector.name.as_deref())
-        .is_some_and(|name| !executor_names_match(name, LOCAL_EXECUTOR_NAME))
-    {
-        return Err(
-            "worktree population requires the local executor because ignored project content is available only in the runner's live primary checkout; remove the executor selector or run without worktree population"
-                .into(),
-        );
-    }
-    request.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
-    // The pin already settles placement, and stating the mobility alongside it
-    // keeps the decision record from claiming this batch was free to move.
-    request.placement_mobility = PlacementMobility::PinnedOrColocated;
-    Ok(())
 }
 
 /// An adopted tree's measurement in the shape the profile learner reads, with

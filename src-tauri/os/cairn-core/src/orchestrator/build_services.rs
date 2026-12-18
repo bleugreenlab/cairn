@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use cairn_common::executor_protocol::{CompileCacheHealth, CompileCacheState, CompileCacheStats};
@@ -4067,24 +4068,10 @@ impl Orchestrator {
             settings::build_service_templates(&self.config_dir, Some(build_dir.to_path_buf()));
         let services = settings::load_build_services(&self.config_dir);
         let routing = routing_the_wrapper_can_enforce(
-            self.compile_cache_routing(&services),
+            compile_cache_routing(&self.build_service_runtime, &services),
             &merge_client_env(&services, &templates),
         );
         client_env_for(&services, &templates, ClientBuild::At(build_dir), &routing)
-    }
-
-    /// Which roots this machine's compile cache may serve, from the same
-    /// runtime record the panel reads.
-    fn compile_cache_routing(&self, services: &HashMap<String, BuildServiceConfig>) -> Routing {
-        let Some((name, _)) = compile_cache_service(services) else {
-            return Routing::default();
-        };
-        self.build_service_runtime
-            .lock()
-            .unwrap()
-            .get(&name)
-            .map(BuildServiceRuntimeDiagnostic::routing)
-            .unwrap_or_default()
     }
 
     /// One sentence per managed root this machine's compile cache may not
@@ -4104,27 +4091,34 @@ impl Orchestrator {
             .map(BuildServiceRuntimeDiagnostic::fitness)
             .unwrap_or_default()
     }
+}
 
-    /// The client env for a command running in an executor cell **on this
-    /// machine**.
-    ///
-    /// A cell lives under `{buildRoot}/build-slots` (the colocated build root,
-    /// cairn/5286), so it is inside that managed root without a path test —
-    /// which matters because the runner composing a cell request knows the
-    /// cell's repository but not the absolute slot the executor will hand it.
-    /// The caller states the two things this cannot see: that the batch is not
-    /// running in the project's live checkout, and that it was placed on the
-    /// colocated executor (this daemon answers on loopback and is named by this
-    /// machine's paths).
-    pub(crate) fn cell_build_service_client_env(&self) -> HashMap<String, String> {
-        let services = settings::load_build_services(&self.config_dir);
-        let templates = settings::build_service_templates(&self.config_dir, None);
-        let routing = routing_the_wrapper_can_enforce(
-            self.compile_cache_routing(&services),
-            &merge_client_env(&services, &templates),
-        );
-        client_env_for(&services, &templates, ClientBuild::Cell, &routing)
-    }
+fn compile_cache_routing(
+    runtime: &Mutex<HashMap<String, BuildServiceRuntimeDiagnostic>>,
+    services: &HashMap<String, BuildServiceConfig>,
+) -> Routing {
+    let Some((name, _)) = compile_cache_service(services) else {
+        return Routing::default();
+    };
+    runtime
+        .lock()
+        .unwrap()
+        .get(&name)
+        .map(BuildServiceRuntimeDiagnostic::routing)
+        .unwrap_or_default()
+}
+
+pub(super) fn cell_build_service_client_env(
+    config_dir: &std::path::Path,
+    runtime: &Mutex<HashMap<String, BuildServiceRuntimeDiagnostic>>,
+) -> HashMap<String, String> {
+    let services = settings::load_build_services(config_dir);
+    let templates = settings::build_service_templates(config_dir, None);
+    let routing = routing_the_wrapper_can_enforce(
+        compile_cache_routing(runtime, &services),
+        &merge_client_env(&services, &templates),
+    );
+    client_env_for(&services, &templates, ClientBuild::Cell, &routing)
 }
 
 #[cfg(test)]

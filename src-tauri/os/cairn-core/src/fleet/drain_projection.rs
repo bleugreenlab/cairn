@@ -1,365 +1,30 @@
 //! Ordered projection of committed drain records and independently owned fences.
 
 use super::*;
-use cairn_common::executor_protocol::{DrainBlocker, ExecutorDrainAdmissionEffect};
-
-/// Exact capability for releasing one temporary admission fence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdmissionFenceToken {
-    executor_id: String,
-    incarnation: String,
-}
-
-#[derive(Debug)]
-#[cfg_attr(not(test), derive(Default))]
-pub(super) struct DrainProjection {
-    pub(super) initialized: bool,
-    pub(super) initialization_error: Option<String>,
-    pub(super) records: HashMap<String, Vec<DrainBlocker>>,
-    owned_records: HashMap<String, Vec<cairn_config::drain::DrainRecord>>,
-    committed_drains: cairn_config::drain::DrainState,
-    fences: HashMap<String, (AdmissionFenceToken, DrainBlocker)>,
-    /// Active whole-machine leases by executor id ([`super::leases`]).
-    pub(super) leases: HashMap<String, Arc<super::leases::LeaseView>>,
-    /// Set while the runner reads leases back after a restart; admission
-    /// stays closed meanwhile, as before the settings load.
-    pub(super) leases_loading: bool,
-    /// When each lease last admitted its holder's work, by lease id, so the
-    /// lease tick renews a lease whose holder ran something between ticks.
-    pub(super) lease_admissions: HashMap<String, u64>,
-}
-
+use cairn_common::executor_protocol::DrainBlocker;
 #[cfg(test)]
-impl Default for DrainProjection {
-    fn default() -> Self {
-        Self {
-            // Unit fixtures intentionally start empty; production starts closed.
-            initialized: true,
-            initialization_error: None,
-            records: HashMap::new(),
-            owned_records: HashMap::new(),
-            committed_drains: Default::default(),
-            fences: HashMap::new(),
-            leases: HashMap::new(),
-            leases_loading: false,
-            lease_admissions: HashMap::new(),
-        }
-    }
-}
+use cairn_common::executor_protocol::ExecutorDrainAdmissionEffect;
+#[cfg(test)]
+use cairn_fleet::admission_policy::{resident_work, validate_launch_frame};
+#[cfg(test)]
+use cairn_fleet::admission_policy::{serialized_frame_bytes, validate_launch_frame_limit};
+use cairn_fleet::drain_projection::CommittedDrains;
 
-impl DrainProjection {
-    /// Record that lease `lease_id`, due to expire at `expires_ms`, admitted its
-    /// holder's work at `at`. Only an admission before the deadline is kept: a
-    /// lease stays projected past its deadline until the next tick, and a
-    /// later send must not overwrite the admission that still renews it.
-    pub(super) fn note_lease_admission(&mut self, lease_id: String, expires_ms: u64, at: u64) {
-        if at < expires_ms {
-            let latest = self.lease_admissions.entry(lease_id).or_insert(at);
-            *latest = (*latest).max(at);
-        }
-    }
+use cairn_fleet::drain_projection::AdmissionFenceToken;
+pub(super) type DrainProjection = cairn_fleet::drain_projection::DrainProjection<{ cfg!(test) }>;
 
-    pub(super) fn view(
-        &self,
-        executor_id: &str,
-    ) -> cairn_common::executor_protocol::ExecutorDrainState {
-        let records = self
-            .owned_records
-            .get(executor_id)
-            .cloned()
-            .unwrap_or_default();
-        let records =
-            serde_json::from_value(serde_json::to_value(records).expect("drain records serialize"))
-                .expect("common drain record view matches config schema");
-        let blockers = self.blockers(executor_id);
-        cairn_common::executor_protocol::ExecutorDrainState {
-            drain_key: FleetConfig::drain_key(executor_id).to_string(),
-            machine_revision: self.committed_drains.machine_revision(executor_id),
-            removal_fences: self
-                .fences
-                .values()
-                .filter(|(token, _)| token.executor_id == executor_id)
-                .map(|(_, blocker)| blocker.clone())
-                .collect(),
-            records,
-            effective_refusal: !blockers.is_empty(),
-            effective_effect: effective_effect(&blockers),
-            blockers,
-            startup_error: self.initialization_error.clone(),
-        }
-    }
-
-    pub(super) fn blockers(&self, executor_id: &str) -> Vec<DrainBlocker> {
-        let mut blockers = self.records.get(executor_id).cloned().unwrap_or_default();
-        blockers.extend(
-            self.fences
-                .values()
-                .filter(|(token, _)| token.executor_id == executor_id)
-                .map(|(_, blocker)| blocker.clone()),
-        );
-        if !self.initialized {
-            blockers.push(DrainBlocker {
-                refs: Vec::new(),
-                owner: "initialization".into(),
-                reason: self
-                    .initialization_error
-                    .clone()
-                    .unwrap_or_else(|| "authoritative fleet settings have not been loaded".into()),
-                generation: 0,
-                incarnation: None,
-                estimate: None,
-                admission_effect: ExecutorDrainAdmissionEffect::RefuseAllNewAdmission,
-            });
-        } else if self.leases_loading {
-            blockers.push(DrainBlocker {
-                refs: Vec::new(),
-                owner: "initialization".into(),
-                reason: "machine leases are being read back after a restart".into(),
-                generation: 0,
-                incarnation: None,
-                estimate: None,
-                admission_effect: ExecutorDrainAdmissionEffect::RefuseAllNewAdmission,
-            });
-        }
-        blockers.sort_by(|a, b| {
-            (&a.owner, a.generation, &a.incarnation).cmp(&(&b.owner, b.generation, &b.incarnation))
-        });
-        blockers
-    }
-}
-
-/// The strictest effect among standing holds, `None` when nothing stands.
-pub(super) fn effective_effect(blockers: &[DrainBlocker]) -> Option<ExecutorDrainAdmissionEffect> {
-    if blockers.is_empty() {
-        None
-    } else if blockers
-        .iter()
-        .any(|row| row.admission_effect == ExecutorDrainAdmissionEffect::RefuseAllNewAdmission)
-    {
-        Some(ExecutorDrainAdmissionEffect::RefuseAllNewAdmission)
-    } else {
-        Some(ExecutorDrainAdmissionEffect::RefuseNewEnvironments)
-    }
-}
-
-/// The executor's own `DrainModeRequest` boolean. Only a hold refusing all new
-/// admission sets it: the executor cannot tell resident work from new, so a
-/// self-update hold alone is enforced by runner placement and leaves it false.
-pub(super) fn protocol_refusal(blockers: &[DrainBlocker]) -> bool {
-    effective_effect(blockers) == Some(ExecutorDrainAdmissionEffect::RefuseAllNewAdmission)
-}
-
-/// Whether work placed on this machine runs in an environment already resident
-/// there: a residency pin to it, for anything but a check lane. A check lane
-/// builds its own cell, so it is a new environment even when pinned.
-pub(super) fn resident_scope(pinned_here: bool, work_class: PlacementWorkClass) -> bool {
-    pinned_here && !work_class.is_check_lane()
-}
-
-pub(super) fn resident_work(request: &CellRequest, executor_id: &str) -> bool {
-    resident_scope(
-        request.pinned_executor_id.as_deref() == Some(executor_id),
-        request.placement_work_class,
-    )
-}
-
-/// The standing holds that refuse this work. A `refuse_new_environments` hold
-/// admits resident work; every other hold refuses everything new.
-pub(super) fn refusing(blockers: &[DrainBlocker], resident: bool) -> Vec<DrainBlocker> {
-    blockers
-        .iter()
-        .filter(|row| {
-            !(resident
-                && row.admission_effect == ExecutorDrainAdmissionEffect::RefuseNewEnvironments)
-        })
-        .cloned()
-        .collect()
-}
-
-/// Whether this machine's holds refuse the work. A machine marked drained with
-/// no recorded blocker refuses everything, as the strictest reading.
-pub(super) fn entry_refuses(entry: &ExecutorConnectionState, resident: bool) -> bool {
-    entry.drained
-        && (entry.drain_blockers.is_empty()
-            || !refusing(&entry.drain_blockers, resident).is_empty())
-}
-
-pub(super) fn rejection(entry: &ExecutorConnectionState) -> PlacementRejectionReason {
-    use cairn_common::executor_protocol::{ExecutorDrainOwner, ExecutorRuntimeDrainKind};
-    let records = &entry.drain_state.records;
-    if !records.is_empty()
-        && records.len() == entry.drain_blockers.len()
-        && records.iter().all(|record| matches!(&record.owner,
-            ExecutorDrainOwner::Runtime { context } if context.kind == ExecutorRuntimeDrainKind::SelfUpdate))
-    {
-        // The bound is the rollout's fact, filled where placement can read it.
-        PlacementRejectionReason::UpdatePending {
-            returns_by_unix_ms: None,
-        }
-    } else {
-        PlacementRejectionReason::Drained
-    }
-}
-
-/// Counts the same complete JSON value the link encoder sends, without copying assets.
-#[derive(Default)]
-struct FrameByteCount(usize);
-
-impl std::io::Write for FrameByteCount {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .ok_or_else(|| std::io::Error::other("launch frame byte count overflow"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn serialized_frame_bytes(value: &impl serde::Serialize) -> Result<usize, String> {
-    let mut count = FrameByteCount::default();
-    // Do not include serializer errors: a custom serializer may expose input.
-    serde_json::to_writer(&mut count, value).map_err(|_| {
-        "cannot measure launch frame; serialization or byte counting failed".to_string()
-    })?;
-    Ok(count.0)
-}
-
-/// Escaped, bounded display only; never copy a whole untrusted path to truncate it.
-fn launch_asset_path(path: &str) -> String {
-    let mut display = String::new();
-    for character in path.chars() {
-        let escaped = character.escape_default().to_string();
-        if display.len() + escaped.len() > 240 {
-            display.push_str("...");
-            break;
-        }
-        display.push_str(&escaped);
-    }
-    display
-}
-
-fn validate_launch_frame_limit(message: &ExecutorMessage, limit: usize) -> Result<(), String> {
-    use cairn_common::executor_protocol::ResidencyOperation;
-    use cairn_common::wire_vocabulary::ResidentRuntimeAsset;
-    let (assets, packages): (&[ResidentRuntimeAsset], &[ResidentRuntimeAsset]) = match message {
-        ExecutorMessage::Granted { batch, .. } => (
-            &[],
-            batch
-                .as_ref()
-                .map_or(&[], |batch| batch.runtime_packages.as_slice()),
-        ),
-        ExecutorMessage::ResidencyRequest {
-            operation: ResidencyOperation::StartProcess { process, .. },
-            ..
-        } => (&process.runtime_assets, &process.runtime_packages),
-        _ => return Ok(()),
-    };
-    let bytes = serialized_frame_bytes(message)?;
-    if bytes <= limit {
-        return Ok(());
-    }
-    let largest = assets
-        .iter()
-        .chain(packages.iter())
-        .max_by_key(|asset| asset.data.len());
-    let asset = largest.map_or_else(
-        || "no runtime assets".to_string(),
-        |asset| {
-            format!(
-                "largest runtime asset \"{}\": {} decoded payload bytes",
-                launch_asset_path(&asset.path),
-                asset.data.len()
-            )
-        },
-    );
-    Err(format!(
-        "launch frame is {bytes} serialized bytes ({:.2} MiB), exceeding the {limit} byte ({:.2} MiB) link frame limit; {asset}",
-        bytes as f64 / (1 << 20) as f64,
-        limit as f64 / (1 << 20) as f64,
-    ))
-}
-
-/// Preflight the final immutable launch before granting authority or binding relays.
-/// The common send gate repeats this outside fleet locks to enforce the invariant.
-pub(super) fn validate_launch_frame(message: &ExecutorMessage) -> Result<(), String> {
-    validate_launch_frame_limit(
-        message,
-        cairn_common::executor_protocol::LINK_FRAME_BYTE_LIMIT,
-    )
-}
-
-pub(super) struct AdmissionSendError {
-    pub(super) invalid_launch: bool,
-    pub(super) diagnostic: String,
-    pub(super) blockers: Vec<DrainBlocker>,
-    pub(super) reason: PlacementRejectionReason,
-}
+use cairn_fleet::runtime::AdmissionSendError;
 
 impl Fleet {
     /// Publish the committed durable projection while the settings mutation lock
     /// is held. This performs no disk, network waits or acknowledgement handling.
     pub fn publish_drain_projection(&self, config: &FleetConfig) {
-        use cairn_config::drain::{DrainOwner, RuntimeDrainKind};
         crate::operator_requests::republish::signal(
             crate::operator_requests::republish::FactsInput::Drains,
         );
-        let owned_records: HashMap<_, _> =
-            config.drain_records_executor_ids().into_iter().collect();
-        let records = owned_records
-            .clone()
-            .into_iter()
-            .map(|(id, records)| {
-                let blockers = records
-                    .into_iter()
-                    .map(|record| {
-                        let admission_effect = match record.admission_effect() {
-                            cairn_config::drain::AdmissionEffect::RefuseAllNewAdmission => {
-                                ExecutorDrainAdmissionEffect::RefuseAllNewAdmission
-                            }
-                            cairn_config::drain::AdmissionEffect::RefuseNewEnvironments => {
-                                ExecutorDrainAdmissionEffect::RefuseNewEnvironments
-                            }
-                        };
-                        let (owner, incarnation, estimate) = match &record.owner {
-                            DrainOwner::Operator => ("operator".into(), None, None),
-                            DrainOwner::Thread { thread_id } => {
-                                (format!("thread:{thread_id}"), None, None)
-                            }
-                            DrainOwner::Legacy => ("legacy".into(), None, None),
-                            DrainOwner::Runtime { context } => (
-                                format!(
-                                    "runtime:{:?}:{}:{}",
-                                    context.kind, context.operation_id, context.turn_id
-                                ),
-                                Some(context.runner_boot_id.clone()),
-                                (context.kind == RuntimeDrainKind::SelfUpdate)
-                                    .then(|| "unknown".into()),
-                            ),
-                        };
-                        DrainBlocker {
-                            refs: record.refs,
-                            owner,
-                            reason: record.reason,
-                            generation: record.generation,
-                            incarnation,
-                            estimate,
-                            admission_effect,
-                        }
-                    })
-                    .collect();
-                (id, blockers)
-            })
-            .collect();
+        let committed = CommittedDrains::prepare(config);
         let mut projection = self.drain_projection.lock().unwrap();
-        projection.records = records;
-        projection.owned_records = owned_records;
-        projection.committed_drains = config.drains.clone();
-        projection.initialized = true;
-        projection.initialization_error = None;
+        projection.install(committed, &config.drains);
         self.stamp_drain_projection(&projection);
     }
 
@@ -399,40 +64,18 @@ impl Fleet {
         owner: String,
         reason: String,
     ) -> AdmissionFenceToken {
-        let token = AdmissionFenceToken {
-            executor_id: executor_id.into(),
-            incarnation: uuid::Uuid::new_v4().to_string(),
-        };
+        let token = AdmissionFenceToken::new(executor_id);
         let mut projection = self.drain_projection.lock().unwrap();
-        projection.fences.insert(
-            token.incarnation.clone(),
-            (
-                token.clone(),
-                DrainBlocker {
-                    refs: Vec::new(),
-                    owner,
-                    reason,
-                    generation: 1,
-                    incarnation: Some(token.incarnation.clone()),
-                    estimate: None,
-                    admission_effect: ExecutorDrainAdmissionEffect::RefuseAllNewAdmission,
-                },
-            ),
-        );
+        projection.insert_fence(token.clone(), owner, reason);
         self.stamp_drain_projection(&projection);
         token
     }
 
     pub fn lift_admission_fence(&self, token: &AdmissionFenceToken) -> bool {
         let mut projection = self.drain_projection.lock().unwrap();
-        if !projection
-            .fences
-            .get(&token.incarnation)
-            .is_some_and(|(held, _)| held == token)
-        {
+        if !projection.remove_fence(token) {
             return false;
         }
-        projection.fences.remove(&token.incarnation);
         self.stamp_drain_projection(&projection);
         true
     }
@@ -441,30 +84,23 @@ impl Fleet {
         self.drain_projection
             .lock()
             .unwrap()
-            .owned_records
+            .owned_records()
             .get(executor_id)
             .cloned()
             .unwrap_or_default()
     }
 
     pub fn admission_fences(&self, executor_id: &str) -> Vec<DrainBlocker> {
-        let projection = self.drain_projection.lock().unwrap();
-        projection
-            .fences
-            .values()
-            .filter(|(token, _)| token.executor_id == executor_id)
-            .map(|(_, blocker)| blocker.clone())
-            .collect()
+        self.drain_projection
+            .lock()
+            .unwrap()
+            .admission_fences(executor_id)
     }
 
     pub fn drain_blockers(&self, executor_id: &str) -> Vec<DrainBlocker> {
         self.drain_projection.lock().unwrap().blockers(executor_id)
     }
 
-    /// Admission and its wire frame are linearized against drain publication.
-    /// Already admitted execution recovery and cleanup do not call this gate.
-    /// `resident` says the work runs in an environment already resident on the
-    /// selected machine, which a `refuse_new_environments` hold admits.
     pub(super) fn send_new_admission(
         &self,
         selected: &SelectedExecutor,
@@ -472,139 +108,14 @@ impl Fleet {
         resident: bool,
         message: ExecutorMessage,
     ) -> Result<(), Box<AdmissionSendError>> {
-        if let Err(diagnostic) = validate_launch_frame(&message) {
-            return Err(Box::new(AdmissionSendError {
-                invalid_launch: true,
-                reason: PlacementRejectionReason::Declined {
-                    reason: cairn_common::executor_protocol::DeclineReason::Constraint,
-                    detail: Some(diagnostic.clone()),
-                    declined_at_unix_ms: unix_time_ms(),
-                },
-                diagnostic,
-                blockers: Vec::new(),
-            }));
-        }
-        let mut projection = self.drain_projection.lock().unwrap();
-        let blockers = projection.blockers(&selected.executor_id);
-        let refusing = refusing(&blockers, resident);
-        if !refusing.is_empty() {
-            // Only self-update holds refuse it: the work waits for the update.
-            let reason = if refusing.iter().all(|row| {
-                row.admission_effect == ExecutorDrainAdmissionEffect::RefuseNewEnvironments
-            }) {
-                PlacementRejectionReason::UpdatePending {
-                    returns_by_unix_ms: None,
-                }
-            } else {
-                PlacementRejectionReason::Drained
-            };
-            let diagnostic = format!(
-                "{} refuses new admission: {}",
-                selected.executor_id,
-                refusing
-                    .iter()
-                    .map(|row| row.describe())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            );
-            drop(projection);
-            return Err(self.refuse_admission(selected, request, reason, diagnostic, blockers));
-        }
-        // A lease is enforced here too, under the same lock its publication
-        // takes, so an offer figured before the lease cannot slip past it.
-        let mut holder_admission = None;
-        if let Some(view) = projection.leases.get(&selected.executor_id).cloned() {
-            if super::leases::admits(
-                &view,
-                request.placement_work_class,
-                super::leases::request_jobs(request),
-            ) {
-                holder_admission = Some((view.lease.id.clone(), view.expires_at_ms()));
-            } else {
-                let view = &view;
-                let reason = super::leases::rejection(view);
-                let diagnostic = format!(
-                    "{} refuses new admission: {}",
-                    selected.executor_id,
-                    reason.describe()
-                );
-                drop(projection);
-                return Err(self.refuse_admission(
-                    selected,
-                    request,
-                    reason,
-                    diagnostic,
-                    Vec::new(),
-                ));
-            }
-        }
-        let connections = self.lock_connections();
-        if !connections
-            .get(&selected.executor_id)
-            .is_some_and(|entry| entry.generation == selected.generation)
-        {
-            return Err(Box::new(AdmissionSendError {
-                invalid_launch: false,
-                diagnostic: "selected executor connection generation changed before admission"
-                    .into(),
-                blockers: Vec::new(),
-                reason: PlacementRejectionReason::Drained,
-            }));
-        }
-        selected.sender.send(message).map_err(|_| {
-            Box::new(AdmissionSendError {
-                invalid_launch: false,
-                diagnostic: "executor link closed before admission".into(),
-                blockers: Vec::new(),
-                reason: PlacementRejectionReason::Drained,
-            })
-        })?;
-        // Only an admission that reached the machine renews its holder's lease
-        // on the next tick.
-        if let Some((lease_id, expires_ms)) = holder_admission {
-            projection.note_lease_admission(lease_id, expires_ms, unix_time_ms());
-        }
-        Ok(())
-    }
-
-    /// Journal an admission the send gate refused, and say why.
-    fn refuse_admission(
-        &self,
-        selected: &SelectedExecutor,
-        request: &CellRequest,
-        reason: PlacementRejectionReason,
-        diagnostic: String,
-        blockers: Vec<DrainBlocker>,
-    ) -> Box<AdmissionSendError> {
-        {
-            let decision = placement_decision(
-                request,
-                unix_time_ms(),
-                None,
-                None,
-                PlacementOutcome::Refused {
-                    diagnostic: diagnostic.clone(),
-                },
-                vec![PlacementRejection {
-                    unreadable_memory: Vec::new(),
-                    executor_name: self
-                        .executor_public_name(&selected.executor_id)
-                        .unwrap_or_else(|| selected.executor_id.clone()),
-                    executor_id: selected.executor_id.clone(),
-                    reason: reason.clone(),
-                    prediction: None,
-                    drain_blockers: blockers.clone(),
-                }],
-            );
-            self.queue.record_unqueued_refusal(request, &decision);
-            self.record_placement_decision(decision);
-        }
-        Box::new(AdmissionSendError {
-            invalid_launch: false,
-            diagnostic,
-            blockers,
-            reason,
-        })
+        self.runtime.send_new_admission(
+            &selected.executor_id,
+            selected.generation,
+            &selected.sender,
+            request,
+            resident,
+            message,
+        )
     }
 
     pub fn is_drained(&self, executor_id: &str) -> bool {
@@ -621,42 +132,11 @@ impl Fleet {
         &self,
         read: impl FnOnce(&HashMap<String, Vec<cairn_config::drain::DrainRecord>>) -> R,
     ) -> R {
-        read(&self.drain_projection.lock().unwrap().owned_records)
+        read(self.drain_projection.lock().unwrap().owned_records())
     }
 
-    /// Caller holds projection before connections, including enqueue, on every path.
-    ///
-    /// Blockers, records and revisions restamp on every publication; the
-    /// machine hears a frame only when the one boolean it enforces changes.
-    /// The entry's blockers are what it was last told: attach enqueues the
-    /// initial frame under these same locks, from the blockers it stamps.
     pub(super) fn stamp_drain_projection(&self, projection: &DrainProjection) {
-        let mut connections = self.lock_connections();
-        for (executor_id, entry) in connections.iter_mut() {
-            let told = protocol_refusal(&entry.drain_blockers);
-            let previous = entry.drain_state.clone();
-            entry.drain_state = projection.view(executor_id);
-            entry.drain_blockers = projection.blockers(executor_id);
-            entry.drained = !entry.drain_blockers.is_empty();
-            entry.lease = projection.leases.get(executor_id).cloned();
-            if entry.drain_state != previous {
-                self.runner_events
-                    .record(runner_events::RunnerEvent::drain_changed(
-                        executor_id,
-                        entry.generation,
-                        &entry.drain_state,
-                    ));
-            }
-            let refusal = protocol_refusal(&entry.drain_blockers);
-            if refusal != told {
-                let _ = entry.sender.send(ExecutorMessage::DrainModeRequest {
-                    correlation_id: uuid::Uuid::new_v4().to_string(),
-                    enabled: refusal,
-                });
-            }
-        }
-        drop(connections);
-        self.connection_ready.notify_waiters();
+        self.runtime.stamp_drain_projection(projection);
         self.machine_facts_posted_all();
     }
 
@@ -806,7 +286,7 @@ mod tests {
     #[test]
     fn launch_frame_measurement_fails_closed_and_paths_are_bounded() {
         use std::io::Write;
-        let mut count = FrameByteCount(usize::MAX);
+        let mut count = cairn_fleet::admission_policy::FrameByteCount(usize::MAX);
         assert!(count.write(&[0]).is_err());
         assert_eq!(count.0, usize::MAX);
         struct Unserializable;
@@ -1043,8 +523,8 @@ mod tests {
         refused.outcome = PlacementOutcome::Refused {
             diagnostic: "wait horizon reached".into(),
         };
-        fleet.record_placement_decision(waiting.clone());
-        fleet.record_placement_decision(refused.clone());
+        fleet.runtime.record_placement_decision(waiting.clone());
+        fleet.runtime.record_placement_decision(refused.clone());
         let decisions = fleet.placements_naming(COLOCATED_EXECUTOR_ID);
         assert_eq!(decisions.len(), 2);
         assert!(decisions.contains(&waiting));
@@ -1074,13 +554,13 @@ mod tests {
                         interactive: false,
                         execution_residency: None,
                         hosted_work: None,
-                        seat: crate::fleet::seat::Seat::Ordinary,
+                        seat: cairn_fleet::seat::Seat::Ordinary,
                     },
                     unix_time_ms(),
                 )
                 .unwrap();
             waiters.push(waiter);
-            fleet.record_placement_decision(placement_decision(
+            fleet.runtime.record_placement_decision(placement_decision(
                 &request,
                 unix_time_ms(),
                 None,
@@ -1150,7 +630,7 @@ mod tests {
                     interactive: false,
                     execution_residency: None,
                     hosted_work: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
             )

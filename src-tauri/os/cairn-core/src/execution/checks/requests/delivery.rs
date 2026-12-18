@@ -330,7 +330,7 @@ pub(crate) struct Unplaced {
 
 impl Unplaced {
     pub(crate) fn of(row: &CheckRequestRow, project_key: &str, now: i64) -> Self {
-        use crate::execution::checks_status::human_duration;
+        use cairn_core_base::duration::human_duration;
         let ago = |at: i64| human_duration(now.saturating_sub(at).max(0) as u64);
         Self {
             uri: row.uri(project_key),
@@ -508,7 +508,7 @@ mod tests {
             cached: false,
             duration_ms: 1,
             suppressed_after: None,
-            recorded: Some(crate::execution::cache::RecordedCheckObservation {
+            recorded: Some(cairn_domain::RecordedCheckObservation {
                 id: "obs-lint".into(),
                 number: 7,
                 ran_at: 100,

@@ -561,7 +561,7 @@ pub(crate) async fn job_verdict_request(
         run_context: None,
         status_board: None,
         on_complete: None,
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
+        seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
     })
 }
@@ -612,7 +612,7 @@ pub(crate) async fn plan_infra_scopes(
             })
             .collect();
     };
-    let repair_epochs = crate::fleet::repair::repair_epochs(&orch.db.local).await;
+    let repair_epochs = cairn_fleet::repair::repair_epochs(&orch.db.local).await;
     let repository = RepositoryLocator::ColocatedPath {
         project_id: inputs.project_id.to_string(),
         repository_id: inputs.project_id.to_string(),
@@ -635,7 +635,7 @@ pub(crate) async fn plan_infra_scopes(
     placements
         .iter()
         .map(|placement| {
-            let scope = crate::fleet::PlacementScope {
+            let scope = cairn_fleet::eligibility::PlacementScope {
                 project_id: inputs.project_id,
                 repository: &repository,
                 selector: placement
@@ -699,7 +699,7 @@ pub(crate) fn review_placement_occupancy(
     repository: &str,
     workspace_policy: Option<&crate::config::project_settings::ExecutionProjectPolicy>,
     placement: &CheckPlacementQuestion,
-) -> crate::fleet::occupancy::MachineOccupancy {
+) -> cairn_fleet::occupancy::MachineOccupancy {
     let locator = RepositoryLocator::ColocatedPath {
         project_id: project_id.to_string(),
         repository_id: project_id.to_string(),
@@ -716,26 +716,27 @@ pub(crate) fn review_placement_occupancy(
             Path::new(repository),
         )
     };
-    orch.fleet.occupancy_for(crate::fleet::PlacementScope {
-        project_id,
-        repository: &locator,
-        selector: placement
-            .selector
-            .as_ref()
-            .filter(|selector| !selector.is_empty()),
-        pinned_executor_id: None,
-        mobility: batch_placement_mobility(&MutationPolicy::PureVerdict),
-        verdict_platforms: &placement.verdict_platforms,
-        avoided_executor_ids: &[],
-        project_requirements: &project_requirements,
-        work_class: crate::fleet::PlacementWorkClass::ReviewChecks,
-        compiles_rust: placement.compiles_rust,
-        pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
-        publication: None,
-        required_peer_features: &[],
-        fenced_spawn: false,
-        caller_jobs: [None, None],
-    })
+    orch.fleet
+        .occupancy_for(cairn_fleet::eligibility::PlacementScope {
+            project_id,
+            repository: &locator,
+            selector: placement
+                .selector
+                .as_ref()
+                .filter(|selector| !selector.is_empty()),
+            pinned_executor_id: None,
+            mobility: batch_placement_mobility(&MutationPolicy::PureVerdict),
+            verdict_platforms: &placement.verdict_platforms,
+            avoided_executor_ids: &[],
+            project_requirements: &project_requirements,
+            work_class: crate::fleet::PlacementWorkClass::ReviewChecks,
+            compiles_rust: placement.compiles_rust,
+            pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
+            publication: None,
+            required_peer_features: &[],
+            fenced_spawn: false,
+            caller_jobs: [None, None],
+        })
 }
 
 pub(crate) fn head_infra_scopes(count: usize, job_id: &str, commit_sha: &str) -> Vec<InfraScopes> {
@@ -842,7 +843,7 @@ pub(super) async fn refuse_items_under_unreadable_config(
             );
         }
         crate::config::project_settings::load_execution_project_policy(&context.source())
-            .map_err(|error| crate::fleet::project_config_refusal(&error))?;
+            .map_err(|error| cairn_fleet::eligibility::project_config_refusal(&error))?;
         Ok::<(), String>(())
     }
     .await;
@@ -923,31 +924,33 @@ impl CheckPatience {
                 Path::new(&batch.repository),
             )
         };
-        GroupWait::from_occupancy(orch.fleet.occupancy_for(crate::fleet::PlacementScope {
-            project_id: &batch.project_id,
-            repository: &repository,
-            selector,
-            pinned_executor_id: None,
-            mobility: self.mobility,
-            verdict_platforms,
-            avoided_executor_ids,
-            project_requirements: &project_requirements,
-            work_class: self.work_class,
-            compiles_rust:
-                crate::execution::wire::batch_command_class(&batch.items).compiles_rust(),
-            pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
-            publication: None,
-            required_peer_features: &[],
-            fenced_spawn: false,
-            caller_jobs: [None, None],
-        }))
+        GroupWait::from_occupancy(orch.fleet.occupancy_for(
+            cairn_fleet::eligibility::PlacementScope {
+                project_id: &batch.project_id,
+                repository: &repository,
+                selector,
+                pinned_executor_id: None,
+                mobility: self.mobility,
+                verdict_platforms,
+                avoided_executor_ids,
+                project_requirements: &project_requirements,
+                work_class: self.work_class,
+                compiles_rust:
+                    crate::execution::wire::batch_command_class(&batch.items).compiles_rust(),
+                pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
+                publication: None,
+                required_peer_features: &[],
+                fenced_spawn: false,
+                caller_jobs: [None, None],
+            },
+        ))
     }
 }
 
 impl GroupWait {
-    pub(super) fn from_occupancy(occupancy: crate::fleet::occupancy::MachineOccupancy) -> Self {
+    pub(super) fn from_occupancy(occupancy: cairn_fleet::occupancy::MachineOccupancy) -> Self {
         match occupancy {
-            crate::fleet::occupancy::MachineOccupancy::Predicted(forecast) => {
+            cairn_fleet::occupancy::MachineOccupancy::Predicted(forecast) => {
                 let others = match forecast.occupant_count.saturating_sub(1) {
                     0 => String::new(),
                     1 => ", with 1 other cell running there".to_string(),
@@ -963,12 +966,12 @@ impl GroupWait {
                     unforecastable: false,
                 }
             }
-            crate::fleet::occupancy::MachineOccupancy::Unforecastable => Self {
+            cairn_fleet::occupancy::MachineOccupancy::Unforecastable => Self {
                 description: "parked behind resident or external work with no measured duration; holding this check's queue entry until capacity is released".into(),
                 relief_ms: None,
                 unforecastable: true,
             },
-            crate::fleet::occupancy::MachineOccupancy::Idle => Self {
+            cairn_fleet::occupancy::MachineOccupancy::Idle => Self {
                 description: "parked in the admission queue; holding this check's queue entry until capacity is released".into(),
                 relief_ms: None,
                 unforecastable: false,
@@ -1381,7 +1384,7 @@ pub(super) async fn submit_single_planned_check_batch(
                 return Ok(PlannedCheckBatchOutcome::failed(
                     batch.items.iter().map(|item| item.index).collect(),
                     SubstrateFailure::new(SubstrateFailureShape::Dispatch, conflict),
-                ))
+                ));
             }
         };
     if let Some(failure) =
@@ -1407,7 +1410,7 @@ pub(super) async fn submit_single_planned_check_batch(
             return Ok(PlannedCheckBatchOutcome::failed(
                 batch.items.iter().map(|item| item.index).collect(),
                 SubstrateFailure::new(SubstrateFailureShape::Dispatch, error),
-            ))
+            ));
         }
     };
     let wait_scope = (
@@ -1495,11 +1498,18 @@ pub(super) async fn submit_single_planned_check_batch(
     }
     let submitted_at = std::time::Instant::now();
     let submitted = if mutation_policy == MutationPolicy::PureVerdict {
-        let subscriber = crate::fleet::Fleet::check_subscriber(&request);
-        let item = items
+        let subscriber = cairn_fleet::coalescing::check_subscriber(&request);
+        let mut item = items
             .into_iter()
             .next()
             .expect("a verdict request was checked to carry one suite");
+        item.manual_request_id = adoption_claim
+            .recording_plans
+            .first()
+            .and_then(|value| {
+                serde_json::from_value::<CheckAdoptionRecordingPlan>(value.clone()).ok()
+            })
+            .and_then(|recording| recording.producer.request_id);
         let wait_batch = PlannedCheckBatchRequest {
             items: Vec::new(),
             status_board: None,
@@ -1516,7 +1526,8 @@ pub(super) async fn submit_single_planned_check_batch(
                 batch
                     .status_board
                     .clone()
-                    .filter(|board| board.engine_owns_verdicts() || board.is_observed()),
+                    .filter(|board| board.engine_owns_verdicts() || board.is_observed())
+                    .map(|board| Arc::new(board) as Arc<dyn cairn_fleet::CheckProgress>),
                 batch.seat,
             )
         });
@@ -1557,7 +1568,9 @@ pub(super) async fn submit_single_planned_check_batch(
                 request.clone(),
                 processes,
                 batch.run_context,
-                batch.status_board.clone(),
+                batch
+                    .status_board
+                    .map(|board| Arc::new(board) as Arc<dyn cairn_fleet::CheckProgress>),
             )
         });
         let executed = match board {
@@ -1616,7 +1629,7 @@ pub(super) async fn submit_single_planned_check_batch(
         .check_left_running(&(request.request_id.clone(), request.attempt_id.clone()))
         .and_then(|claim| {
             orch.fleet.runner_stopping_since().map(|stopped_at_ms| {
-                crate::fleet::LeftRunningAttempt {
+                cairn_fleet::execution_lifetime::LeftRunningAttempt {
                     machine: claim.machine,
                     request_id: claim.request_id,
                     attempt_id: claim.attempt_id,
@@ -1686,7 +1699,10 @@ pub(super) async fn lose_check_claim(
                 return;
             }
             Err(error) => {
-                log::error!("could not settle check claim {}: {error}; retaining the result and retrying without acknowledgement", identity.0);
+                log::error!(
+                    "could not settle check claim {}: {error}; retaining the result and retrying without acknowledgement",
+                    identity.0
+                );
                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
             }
         }
@@ -1788,7 +1804,8 @@ pub(crate) async fn cancel_stale_review_on_branch_advance_except(
         if let Err(error) = recorded {
             log::error!(
                 "review branch-advance evidence for job {} attempt {} could not be recorded: {error}",
-                stale, wave.attempt_id()
+                stale,
+                wave.attempt_id()
             );
         }
         orch.invalidate_node_check_status(&stale, "branch-advance-evidence");
@@ -2001,7 +2018,7 @@ where
         let entry = reused.entry;
         let source_observation = reused.source_observation_id;
         let source_environment_fingerprint = reused.environment_fingerprint;
-        let recorded = crate::execution::cache::RecordedCheckObservation {
+        let recorded = cairn_domain::RecordedCheckObservation {
             id: source_observation.clone(),
             number: reused.number,
             ran_at: entry.ran_at,
@@ -2657,7 +2674,7 @@ where
                             Some(_) => db.query_opt(
                                 "SELECT id, number, ran_at, environment_fingerprint, executor_id, reusable FROM check_result_observations WHERE id=?1 AND project_id=?2 AND commit_sha=?3 AND check_name=?4 AND input_hash=?5 AND config_source=?6 AND defined_by_commit_sha IS ?7 AND config_project_id IS ?8 AND config_store_sha IS ?9",
                                 cairn_db::turso::params![observation.id.clone(), project_id, observation.commit_sha.as_str(), plan.name.as_str(), input_hash.as_str(), config_source, config_commit, config_project, config_store],
-                                |row| Ok(crate::execution::cache::RecordedCheckObservation {
+                                |row| Ok(cairn_domain::RecordedCheckObservation {
                                     id: row.text(0)?, number: u64::try_from(row.i64(1)?).unwrap_or_default(), ran_at: row.i64(2)?,
                                     environment_fingerprint: row.text(3)?, executor_id: row.opt_text(4)?,
                                     reusable: row.i64(5)? != 0,
@@ -2665,7 +2682,7 @@ where
                             ).await.map_err(|error| crate::execution::cache::ObservationWriteError::from_store("read the stored observation", error)),
                             None => Ok(None),
                         };
-                            let identity = crate::execution::cache::RecordedCheckObservation {
+                            let identity = cairn_domain::RecordedCheckObservation {
                                 id: observation.id.clone(),
                                 number: 0,
                                 ran_at: observation.ran_at,
@@ -2688,7 +2705,7 @@ where
                                             &observation.id,
                                         )
                                         .await
-                                        .map(|number| crate::execution::cache::RecordedCheckObservation {
+                                        .map(|number| cairn_domain::RecordedCheckObservation {
                                             number: number.unwrap_or_default(),
                                             ..identity
                                         })
@@ -2703,7 +2720,10 @@ where
                                 Err(crate::execution::cache::ObservationWriteError::Transient(
                                     error,
                                 )) if retry_recording => {
-                                    log::error!("remote check observation {} could not commit: {error}; retaining its result and retrying the same immutable write", observation.id);
+                                    log::error!(
+                                        "remote check observation {} could not commit: {error}; retaining its result and retrying the same immutable write",
+                                        observation.id
+                                    );
                                     #[cfg(test)]
                                     adoption_tests::notify_observation_retry(
                                         &observation.id,
@@ -2715,7 +2735,10 @@ where
                                 Err(crate::execution::cache::ObservationWriteError::Refused(
                                     error,
                                 )) => {
-                                    log::error!("check observation {} was refused: {error}; it is not recorded", observation.id);
+                                    log::error!(
+                                        "check observation {} was refused: {error}; it is not recorded",
+                                        observation.id
+                                    );
                                     if let (true, Some(orch), Some(request)) = (
                                         retry_recording,
                                         diagnostic_orch,
@@ -2808,7 +2831,10 @@ where
                             Err(crate::execution::cache::ObservationWriteError::Transient(
                                 error,
                             )) if retry_projection => {
-                                log::error!("check observation {} is durable, but consumer projection failed: {error}; retaining the result and retrying", source.id);
+                                log::error!(
+                                    "check observation {} is durable, but consumer projection failed: {error}; retaining the result and retrying",
+                                    source.id
+                                );
                                 #[cfg(test)]
                                 adoption_tests::notify_observation_retry(&source.id, &error);
                                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
@@ -2825,7 +2851,10 @@ where
                                     diagnostic_orch,
                                     request_identity.as_ref(),
                                 ) {
-                                    log::error!("check observation {} is durable, but its consumer projection was refused: {reason}", source.id);
+                                    log::error!(
+                                        "check observation {} is durable, but its consumer projection was refused: {reason}",
+                                        source.id
+                                    );
                                     lose_check_claim(
                                         orch,
                                         request,
@@ -2880,13 +2909,19 @@ where
                             Err(crate::execution::cache::ObservationWriteError::Transient(
                                 error,
                             )) => {
-                                log::error!("check observation {} committed, but claim settlement failed: {error}; retaining the result and retrying without acknowledgement", recorded.id);
+                                log::error!(
+                                    "check observation {} committed, but claim settlement failed: {error}; retaining the result and retrying without acknowledgement",
+                                    recorded.id
+                                );
                                 #[cfg(test)]
                                 adoption_tests::notify_observation_retry(&recorded.id, &error);
                                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                             }
                             Err(crate::execution::cache::ObservationWriteError::Refused(error)) => {
-                                log::error!("check observation {} committed, but its claim settlement was refused: {error}", recorded.id);
+                                log::error!(
+                                    "check observation {} committed, but its claim settlement was refused: {error}",
+                                    recorded.id
+                                );
                                 lose_check_claim(
                                     orch,
                                     request,
@@ -3261,7 +3296,7 @@ pub(super) fn record_unattempted_check(
 pub(super) fn record_cancelled_check(
     job_id: &str,
     check_name: &str,
-    cause: crate::fleet::CancelCause,
+    cause: cairn_fleet::execution_lifetime::CancelCause,
 ) -> CheckOutcome {
     log::info!(
         "check {check_name} for job {job_id}: cancelled: {}",
@@ -3288,7 +3323,9 @@ pub(super) fn record_cancelled_check(
     }
 }
 
-pub(super) fn left_running_message(attempt: &crate::fleet::LeftRunningAttempt) -> String {
+pub(super) fn left_running_message(
+    attempt: &cairn_fleet::execution_lifetime::LeftRunningAttempt,
+) -> String {
     format!(
         "the runner stopped at {} while this lane ran on {} (request {}); awaiting adoption",
         crate::clock::stamp_millis(attempt.stopped_at_ms as i64)
@@ -3300,7 +3337,7 @@ pub(super) fn left_running_message(attempt: &crate::fleet::LeftRunningAttempt) -
 
 pub(super) fn record_left_running_check(
     check_name: &str,
-    attempt: crate::fleet::LeftRunningAttempt,
+    attempt: cairn_fleet::execution_lifetime::LeftRunningAttempt,
 ) -> CheckOutcome {
     CheckOutcome {
         name: check_name.to_string(),
@@ -3329,7 +3366,7 @@ pub(super) fn holds_no_verdict(outcome: &CheckOutcome) -> bool {
 
 pub(super) async fn submit_review_check(
     orch: &Orchestrator,
-    result_identity: crate::execution::cache::CheckResultIdentity,
+    result_identity: cairn_domain::CheckResultIdentity,
     request: CellRequest,
     mut recording_plan: CheckAdoptionRecordingPlan,
 ) -> Result<CheckExecResult, CheckExecutionFailure> {
@@ -3662,7 +3699,7 @@ pub(super) async fn run_prospective_tree_checks(
             Err(error) => {
                 return Err(format!(
                     "build executor protocol base content from {base_commit_id}: {error}"
-                ))
+                ));
             }
         }
     } else {
@@ -3726,7 +3763,7 @@ pub(super) async fn run_prospective_tree_checks(
             commit_sha: commit_id,
             repository: &repository,
             mutation_policy: MutationPolicy::PureVerdict,
-            work_class: crate::execution::wire::check_placement_work_class(priority),
+            work_class: cairn_fleet::check_declaration::check_placement_work_class(priority),
         },
         &(0..keyed.len())
             .map(|index| CheckPlacementQuestion {
@@ -3835,7 +3872,7 @@ pub(super) async fn run_prospective_tree_checks(
                     request.sealed_workspace_check = sealed_workspace_check;
                     submit_review_check(
                         orch,
-                        crate::execution::cache::CheckResultIdentity::new(
+                        cairn_domain::CheckResultIdentity::new(
                             &project,
                             &keyed_ref[index].0.name,
                             &keyed_ref[index].1,

@@ -303,7 +303,7 @@ fn short(job_id: &str) -> &str {
 }
 
 fn minutes(ms: i64) -> String {
-    crate::execution::checks_status::human_duration(ms.max(0) as u64)
+    cairn_core_base::duration::human_duration(ms.max(0) as u64)
 }
 
 fn clock(ms: i64) -> String {

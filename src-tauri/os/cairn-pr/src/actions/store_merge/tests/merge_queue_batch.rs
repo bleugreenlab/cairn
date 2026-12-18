@@ -249,7 +249,7 @@ async fn a_candidate_sealed_in_the_store_is_accepted_by_execution_with_its_seale
             sealed_lanes: vec![SealedLane {
                 lane_key: "lint".into(),
                 suite: "lint".into(),
-                selection: cairn_core::internal::execution::selection::RequestedSelection::Full,
+                selection: cairn_fleet::check_declaration::RequestedSelection::Full,
                 executor: None,
             }],
         },

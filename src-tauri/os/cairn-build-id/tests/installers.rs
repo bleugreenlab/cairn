@@ -16,7 +16,7 @@ const INSTALL: &str = "cairn_build_id::install();";
 const EXAMPLE_INSTALL: &str = "cairn_checkenv::install_checkout_identity(";
 
 // Frozen-input replay has no identity consumer and must not hash the checkout.
-const NO_IDENTITY_EXAMPLES: [(&str, &str); 1] = [("cairn-core", "execution_placement")];
+const NO_IDENTITY_EXAMPLES: [(&str, &str); 1] = [("cairn-fleet", "execution_placement")];
 
 fn workspace_metadata() -> Value {
     let output = std::process::Command::new(env!("CARGO"))

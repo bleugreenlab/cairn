@@ -534,7 +534,9 @@ note: function defined here
     }
 
     fn main_compile_witness() -> String {
-        let output = format!("{SOURCE_ERROR}error: could not compile \x60cairn-core\x60 (lib) due to 1 previous error");
+        let output = format!(
+            "{SOURCE_ERROR}error: could not compile \x60cairn-core\x60 (lib) due to 1 previous error"
+        );
         let failure = compile_failure(&output, |path| Some(path.into())).unwrap();
         serde_json::to_string(&super::super::StoredCompileEvidence::Failed {
             fingerprint: Some(failure.fingerprint),
@@ -973,7 +975,7 @@ note: function defined here
                 run_context: None,
                 status_board: None,
                 on_complete: None,
-                seat: crate::fleet::seat::CheckSeat::Ordinary,
+                seat: cairn_fleet::seat::CheckSeat::Ordinary,
                 publication: None,
             }
         };

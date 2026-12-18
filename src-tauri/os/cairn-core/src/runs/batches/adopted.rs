@@ -4,7 +4,7 @@
 //! and sends all of them again at the start of each new link session. A runner
 //! process that restarted holds no in-memory binding for work its predecessor
 //! granted, so the fleet offers such a result here instead of settling it
-//! ([`crate::fleet::UnboundResult`]). Three rules govern what follows.
+//! ([`cairn_fleet::execution_lifetime::UnboundResult`]). Three rules govern what follows.
 //!
 //! - **Acknowledge only a durable outcome.** A result nothing durable claims
 //!   (no pending `agent_waits` run-batch wait, no running `run_batch_detached`
@@ -35,10 +35,10 @@ use std::time::{Duration, Instant};
 use cairn_common::executor_protocol::{CellOutcome, ReauthorizedTransfer};
 use cairn_db::turso::params;
 
-use crate::fleet::{RequestReport, UnboundResult};
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend::{self, Condition, Record};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_fleet::execution_lifetime::{RequestReport, UnboundResult};
 
 use super::{detached, PersistedSettlement, PlacedOn};
 

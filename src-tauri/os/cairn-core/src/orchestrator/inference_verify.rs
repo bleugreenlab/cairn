@@ -94,8 +94,8 @@ use super::inference_control::{
 use super::inference_generate::promotion::{self, Admission, Binding, Gate};
 use super::inference_keys::{self, Keyed as _};
 use crate::fleet::models::{self, store::load_pins, PinTarget};
-use crate::fleet::pools::{Pool, PoolKey};
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::pools::{Pool, PoolKey};
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -2282,7 +2282,7 @@ impl Act for Live {
     }
 
     fn now_ms(&self) -> i64 {
-        crate::fleet::unix_time_ms() as i64
+        cairn_fleet::unix_time_ms() as i64
     }
 
     fn network(&self) -> Network {
@@ -2367,7 +2367,7 @@ pub async fn spawn(
         &pool,
         &orch.fleet.network(),
         requested_by,
-        crate::fleet::unix_time_ms() as i64,
+        cairn_fleet::unix_time_ms() as i64,
     )
     .await
     {

@@ -203,8 +203,10 @@ pub async fn stop_task(
     let cancelled_batches = ending
         .iter()
         .map(|job| {
-            orch.fleet
-                .cancel_job_requests(job, crate::fleet::CancelCause::JobStopped)
+            orch.fleet.cancel_job_requests(
+                job,
+                cairn_fleet::execution_lifetime::CancelCause::JobStopped,
+            )
         })
         .sum();
     let (interrupt_error, closed_terminals, ended_processes, end_errors) = {

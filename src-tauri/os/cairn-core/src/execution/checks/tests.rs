@@ -43,7 +43,7 @@ fn no_matching_executor_classifies_immutable_refusals() {
                 reason: CellUnavailableReason::NoMatchingExecutor { rejected },
                 diagnostic: "all machines refused".into(),
             },
-            &crate::fleet::CellAccount::default(),
+            &cairn_fleet::execution_lifetime::CellAccount::default(),
             None,
         )
         .unwrap_err()
@@ -788,11 +788,11 @@ async fn the_write_wave_board_feeds_its_dispatch_to_the_inline_wait() {
     assert_eq!(seen.borrow_and_update().stage, WaveStage::Preparing);
 
     let held = crate::fleet::CheckDispatch {
-        phase: crate::fleet::CheckDispatchPhase::Placing {
+        phase: cairn_fleet::placement_state::CheckDispatchPhase::Placing {
             since_unix_ms: PARKED_AT,
             turn: None,
             placement: None,
-            declines: vec![crate::fleet::CheckDispatchDecline {
+            declines: vec![cairn_fleet::placement_state::CheckDispatchDecline {
                 executor_name: "local".into(),
                 reason: cairn_common::executor_protocol::DeclineReason::Pressure,
                 detail: Some("cpu 97%".into()),
@@ -1072,7 +1072,7 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
         mutation_policy: MutationPolicy::PureVerdict,
         status_board: Some(board),
         on_group_complete: None,
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
+        seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
     };
 
@@ -4141,7 +4141,7 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
         cell_env: Vec::new(),
         tool_use_id: "tool".into(),
         board: CheckStatusBoard::for_review_wave(&keyed, || {}),
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
+        seat: cairn_fleet::seat::CheckSeat::Ordinary,
     };
     let at = LaneAt {
         commit: "sealed",
@@ -5010,9 +5010,12 @@ async fn merge_gate_classifies_all_substrate_failures_as_infrastructure() {
     });
 
     for (index, outcome) in failures.into_iter().enumerate() {
-        let failure =
-            check_result_from_cell_outcome(outcome, &crate::fleet::CellAccount::default(), None)
-                .expect_err("substrate outcome must not become a command verdict");
+        let failure = check_result_from_cell_outcome(
+            outcome,
+            &cairn_fleet::execution_lifetime::CellAccount::default(),
+            None,
+        )
+        .expect_err("substrate outcome must not become a command verdict");
         let db = cache_db().await;
         let results = run_planned_checks(
             db,
@@ -5079,7 +5082,7 @@ async fn a_stalled_command_is_a_named_non_verdict_on_both_paths() {
             tracked_modifications: None,
             node_scratch: None,
         },
-        &crate::fleet::CellAccount::default(),
+        &cairn_fleet::execution_lifetime::CellAccount::default(),
         None,
     )
     .expect_err("a stopped command is not a verdict");
@@ -5103,7 +5106,7 @@ async fn a_stalled_command_is_a_named_non_verdict_on_both_paths() {
             tracked_modifications: None,
             node_scratch: None,
         },
-        &crate::fleet::CellAccount::default(),
+        &cairn_fleet::execution_lifetime::CellAccount::default(),
         1,
     );
     stalled(
@@ -5167,7 +5170,7 @@ async fn three_macos_stalls_leave_a_linux_request_runnable() {
             tracked_modifications: None,
             node_scratch: None,
         },
-        &crate::fleet::CellAccount::default(),
+        &cairn_fleet::execution_lifetime::CellAccount::default(),
         None,
     )
     .expect_err("a stopped command is not a verdict");
@@ -5316,8 +5319,8 @@ fn deadline(
 
 #[test]
 fn a_deadlines_retry_eligibility_matches_the_fleets_own_capacity_verdict() {
-    use crate::fleet::placement::{classify_unavailable, LinkRestoration};
     use cairn_common::executor_protocol::{ExecutorSubstrateState, HostPressureCondition};
+    use cairn_fleet::placement::{classify_unavailable, LinkRestoration};
     let specimens = [
         deadline(Some(ExecutorSubstrateState::CapacityBusy), None),
         deadline(Some(ExecutorSubstrateState::SupervisorRespawning), None),
@@ -5366,7 +5369,8 @@ fn a_deadlines_retry_eligibility_matches_the_fleets_own_capacity_verdict() {
 
 #[test]
 fn a_preempted_check_is_a_named_non_verdict_presented_again() {
-    use crate::fleet::{inference::Preemption, CancelCause, CellAccount};
+    use cairn_fleet::execution_lifetime::Preemption;
+    use cairn_fleet::execution_lifetime::{CancelCause, CellAccount};
     let preemption = Preemption {
         deployment: "dsv4f-tp2".into(),
         model: "DeepSeek-V4-Flash".into(),
@@ -5435,7 +5439,7 @@ fn an_out_of_memory_stop_is_stored_as_its_shape_and_names_the_victim() {
             "startedAtUnixMs": 1, "finishedAtUnixMs": 2,
         }))
         .unwrap(),
-        &crate::fleet::CellAccount::default(),
+        &cairn_fleet::execution_lifetime::CellAccount::default(),
     );
     let CheckExecutionFailure::Substrate(failure) = stopped else {
         panic!("an out-of-memory kill is a substrate failure");
@@ -5505,21 +5509,19 @@ fn a_completion_racing_slot_retirement_is_never_represented() {
     );
 }
 
-fn predicted(relief_ms: u64, occupant_count: usize) -> crate::fleet::occupancy::MachineOccupancy {
-    crate::fleet::occupancy::MachineOccupancy::Predicted(
-        crate::fleet::occupancy::OccupancyForecast {
-            relief_ms,
-            blocking: "cairn-3414's rust-tests".into(),
-            occupant_count,
-        },
-    )
+fn predicted(relief_ms: u64, occupant_count: usize) -> cairn_fleet::occupancy::MachineOccupancy {
+    cairn_fleet::occupancy::MachineOccupancy::Predicted(cairn_fleet::occupancy::OccupancyForecast {
+        relief_ms,
+        blocking: "cairn-3414's rust-tests".into(),
+        occupant_count,
+    })
 }
 
 const PARKED_AT: u64 = 1_792_403_280_000;
 
 fn placing(since_unix_ms: u64) -> crate::fleet::CheckDispatch {
     crate::fleet::CheckDispatch {
-        phase: crate::fleet::CheckDispatchPhase::Placing {
+        phase: cairn_fleet::placement_state::CheckDispatchPhase::Placing {
             since_unix_ms,
             declines: Vec::new(),
             placement: None,
@@ -5535,7 +5537,7 @@ fn running_on(
     joined: Option<&str>,
 ) -> crate::fleet::CheckDispatch {
     crate::fleet::CheckDispatch {
-        phase: crate::fleet::CheckDispatchPhase::Running {
+        phase: cairn_fleet::placement_state::CheckDispatchPhase::Running {
             executor_name: executor_name.into(),
             slot: Some("cell-2".into()),
             since_unix_ms,
@@ -5663,8 +5665,8 @@ fn each_selector_group_is_attributed_to_its_own_blocker() {
     let mut linux_group = capacity_outcome([0, 1]);
     attribute_capacity_wait(
         &mut linux_group,
-        &GroupWait::from_occupancy(crate::fleet::occupancy::MachineOccupancy::Predicted(
-            crate::fleet::occupancy::OccupancyForecast {
+        &GroupWait::from_occupancy(cairn_fleet::occupancy::MachineOccupancy::Predicted(
+            cairn_fleet::occupancy::OccupancyForecast {
                 relief_ms: 300_000,
                 blocking: "cairn-3414's rust-tests".into(),
                 occupant_count: 1,
@@ -5678,8 +5680,8 @@ fn each_selector_group_is_attributed_to_its_own_blocker() {
     );
     attribute_capacity_wait(
         &mut local_group,
-        &GroupWait::from_occupancy(crate::fleet::occupancy::MachineOccupancy::Predicted(
-            crate::fleet::occupancy::OccupancyForecast {
+        &GroupWait::from_occupancy(cairn_fleet::occupancy::MachineOccupancy::Predicted(
+            cairn_fleet::occupancy::OccupancyForecast {
                 relief_ms: 4_000,
                 blocking: "cairn-3421's frontend-tests".into(),
                 occupant_count: 1,
@@ -5904,7 +5906,7 @@ async fn the_agent_facing_verdict_and_cache_row_carry_the_failing_step() {
             slot_retired: true,
             evidence: None,
         },
-        &crate::fleet::CellAccount::default(),
+        &cairn_fleet::execution_lifetime::CellAccount::default(),
         None,
     )
     .expect_err("a storage failure is never a verdict");
@@ -6132,7 +6134,11 @@ fn merge_gate_treats_command_timeout_as_infrastructure_failure() {
 }
 
 fn cancelled_outcome(name: &str) -> CheckOutcome {
-    record_cancelled_check("job", name, crate::fleet::CancelCause::JobStopped)
+    record_cancelled_check(
+        "job",
+        name,
+        cairn_fleet::execution_lifetime::CancelCause::JobStopped,
+    )
 }
 
 #[test]
@@ -6192,7 +6198,7 @@ fn adoption_recording_plan_never_serializes_process_credentials() {
 
 #[tokio::test]
 async fn a_remote_lane_left_running_records_no_failure_or_cancellation() {
-    let attempt = crate::fleet::LeftRunningAttempt {
+    let attempt = cairn_fleet::execution_lifetime::LeftRunningAttempt {
         machine: "fedora".into(),
         request_id: "request".into(),
         attempt_id: "attempt".into(),
@@ -6235,7 +6241,8 @@ async fn a_remote_lane_left_running_records_no_failure_or_cancellation() {
 
 #[test]
 fn every_cancellation_shape_maps_to_a_cancellation_with_its_cause() {
-    use crate::fleet::{CancelCause, CellAccount, CoalescedWaitError};
+    use crate::fleet::CoalescedWaitError;
+    use cairn_fleet::execution_lifetime::{CancelCause, CellAccount};
     let stopped = CellAccount {
         cancel_cause: Some(CancelCause::JobStopped),
         ..CellAccount::default()
@@ -6296,14 +6303,14 @@ fn executor_unavailable_outcome() -> CellOutcome {
 
 #[test]
 fn lost_contact_is_said_only_of_a_machine_that_held_the_check() {
-    let placed = crate::fleet::CellAccount {
-        placement: Some(crate::fleet::CellPlacement {
+    let placed = cairn_fleet::execution_lifetime::CellAccount {
+        placement: Some(cairn_fleet::execution_lifetime::CellPlacement {
             executor_id: "e-1".into(),
             generation: 4,
             name: "bglab-ub".into(),
             platform: None,
         }),
-        ..crate::fleet::CellAccount::default()
+        ..cairn_fleet::execution_lifetime::CellAccount::default()
     };
     let CheckExecutionFailure::Substrate(failure) =
         check_result_from_cell_outcome(executor_unavailable_outcome(), &placed, None).unwrap_err()
@@ -6315,7 +6322,7 @@ fn lost_contact_is_said_only_of_a_machine_that_held_the_check() {
 
     let CheckExecutionFailure::Substrate(unplaced) = check_result_from_cell_outcome(
         executor_unavailable_outcome(),
-        &crate::fleet::CellAccount::default(),
+        &cairn_fleet::execution_lifetime::CellAccount::default(),
         None,
     )
     .unwrap_err() else {
@@ -6329,17 +6336,17 @@ fn lost_contact_is_said_only_of_a_machine_that_held_the_check() {
 async fn a_lost_link_records_the_machine_that_held_the_check() {
     let db = cache_db().await;
     let plans = vec![(plan("cargo-test", "cargo test"), "ih-link".to_string())];
-    let placed = crate::fleet::CellAccount {
-        placement: Some(crate::fleet::CellPlacement {
+    let placed = cairn_fleet::execution_lifetime::CellAccount {
+        placement: Some(cairn_fleet::execution_lifetime::CellPlacement {
             executor_id: "e-1".into(),
             generation: 4,
             name: "bglab-ub".into(),
-            platform: Some(crate::fleet::ExecutorPlatform {
+            platform: Some(cairn_fleet::execution_lifetime::ExecutorPlatform {
                 os: "plan9".into(),
                 arch: "mips64".into(),
             }),
         }),
-        ..crate::fleet::CellAccount::default()
+        ..cairn_fleet::execution_lifetime::CellAccount::default()
     };
     let result = std::sync::Mutex::new(Some(check_result_from_cell_outcome(
         executor_unavailable_outcome(),
@@ -6404,7 +6411,7 @@ async fn an_unclaimed_substrate_failure_records_no_platform() {
     let plans = vec![(plan("cargo-test", "cargo test"), "ih-unclaimed".to_string())];
     let result = std::sync::Mutex::new(Some(check_result_from_cell_outcome(
         executor_unavailable_outcome(),
-        &crate::fleet::CellAccount::default(),
+        &cairn_fleet::execution_lifetime::CellAccount::default(),
         None,
     )));
     run_planned_checks(
@@ -7533,7 +7540,7 @@ async fn a_runner_stop_is_a_cancellation_that_records_nothing() {
                     "this runner began shutting down while this request was waiting to be placed"
                         .into(),
             },
-            &crate::fleet::CellAccount::default(),
+            &cairn_fleet::execution_lifetime::CellAccount::default(),
             None,
         ),
     )]);
@@ -7567,7 +7574,7 @@ async fn a_runner_stop_is_a_cancellation_that_records_nothing() {
     assert_eq!(StopEnding::of(&outcome), StopEnding::CancelledByStop);
     assert!(StopEnding::of(&outcome).ended_by_stop(false));
     let mut superseded = outcome.clone();
-    superseded.cancelled = Some(crate::fleet::CancelCause::Superseded);
+    superseded.cancelled = Some(cairn_fleet::execution_lifetime::CancelCause::Superseded);
     assert!(
         !StopEnding::of(&superseded).ended_by_stop(true),
         "a cancellation for another cause is not the stop's, even during it"
@@ -7685,7 +7692,7 @@ fn a_suppressed_check_reports_that_cairn_declined_to_run_it() {
         cached: false,
         duration_ms: 10,
         suppressed_after: None,
-        recorded: Some(crate::execution::cache::RecordedCheckObservation {
+        recorded: Some(cairn_domain::RecordedCheckObservation {
             id: "obs-red".to_string(),
             number: 1,
             ran_at: 1_754_246_320_000,
@@ -7726,7 +7733,7 @@ fn repeated_observations_at_one_coordinate_get_distinct_public_permalinks() {
         cached: false,
         duration_ms: 1,
         suppressed_after: None,
-        recorded: Some(crate::execution::cache::RecordedCheckObservation {
+        recorded: Some(cairn_domain::RecordedCheckObservation {
             id: id.to_string(),
             number,
             ran_at,
@@ -7892,9 +7899,18 @@ async fn missing_or_unkeyable_toolchains_refuse_to_write_and_read_reusable_evide
     let db = cache_db().await;
     let governing = ConfigRevision::InTreeCommit("commit-source".into());
     for (suffix, reason) in [
-        ("", "declares no toolchains in executor.requiredToolchains, so no runtime can key its verdict"),
-        ("executor: {requiredToolchains: []}", "declares no toolchains in executor.requiredToolchains, so no runtime can key its verdict"),
-        ("executor: {requiredToolchains: [node, npm]}", "declares node, a host toolchain no verdict key can carry yet"),
+        (
+            "",
+            "declares no toolchains in executor.requiredToolchains, so no runtime can key its verdict",
+        ),
+        (
+            "executor: {requiredToolchains: []}",
+            "declares no toolchains in executor.requiredToolchains, so no runtime can key its verdict",
+        ),
+        (
+            "executor: {requiredToolchains: [node, npm]}",
+            "declares node, a host toolchain no verdict key can carry yet",
+        ),
     ] {
         let yaml = format!("command: 'true'\n{suffix}");
         let configured: CheckCommand = serde_yaml::from_str(&yaml).unwrap();
@@ -7906,10 +7922,21 @@ async fn missing_or_unkeyable_toolchains_refuse_to_write_and_read_reusable_evide
             "input-runtime",
         );
         let write = fresh_observation_write(
-            "project-a", &coordinate, &planned, "job",
+            "project-a",
+            &coordinate,
+            &planned,
+            "job",
             &CheckProducer::new(CheckConsumer::TurnEnd, "consumer"),
-            0, None, 12, "ok", ObservedOn::Coordinator, None,
-            CheckReuseDecision { reusable: true, reason: None },
+            0,
+            None,
+            12,
+            "ok",
+            ObservedOn::Coordinator,
+            None,
+            CheckReuseDecision {
+                reusable: true,
+                reason: None,
+            },
             Vec::new(),
         );
         assert!(!write.reusable);
@@ -7920,19 +7947,47 @@ async fn missing_or_unkeyable_toolchains_refuse_to_write_and_read_reusable_evide
             record_fresh_check_observation(db.clone(), old).unwrap();
             let mut without_refusal = planned.clone();
             without_refusal.reuse_refusal = None;
-            assert!(reusable_verdict_for_plan(db.clone(), "project-a", &governing, &without_refusal, "input-runtime", &[]).is_some());
+            assert!(
+                reusable_verdict_for_plan(
+                    db.clone(),
+                    "project-a",
+                    &governing,
+                    &without_refusal,
+                    "input-runtime",
+                    &[]
+                )
+                .is_some()
+            );
         }
         assert_eq!(answered_by(&db, &yaml, BUN_1_4_4), None);
-        assert!(needs_execution(db.clone(), "project-a", &governing, &planned, "input-runtime", &[]));
-        let refused = db.read(|conn| {
-            let configured = configured.clone();
-            let governing = governing.clone();
-            Box::pin(async move {
-                Ok(reusable_verdict_for_check_conn(
-                    conn, "project-a", &governing, "lane", &configured, "input-runtime", BUN_1_4_4,
-                ).await.is_none())
+        assert!(needs_execution(
+            db.clone(),
+            "project-a",
+            &governing,
+            &planned,
+            "input-runtime",
+            &[]
+        ));
+        let refused = db
+            .read(|conn| {
+                let configured = configured.clone();
+                let governing = governing.clone();
+                Box::pin(async move {
+                    Ok(reusable_verdict_for_check_conn(
+                        conn,
+                        "project-a",
+                        &governing,
+                        "lane",
+                        &configured,
+                        "input-runtime",
+                        BUN_1_4_4,
+                    )
+                    .await
+                    .is_none())
+                })
             })
-        }).await.unwrap();
+            .await
+            .unwrap();
         assert!(refused);
     }
 }
@@ -10164,9 +10219,12 @@ fn active_build_service_failure_preflights_without_relabeling_spawn_outcomes() {
         reason: cairn_common::executor_protocol::CellUnavailableReason::Spawn,
         diagnostic: "sandbox denial cannot be adjudicated without runner context".to_string(),
     };
-    let failure =
-        check_result_from_cell_outcome(outcome, &crate::fleet::CellAccount::default(), None)
-            .unwrap_err();
+    let failure = check_result_from_cell_outcome(
+        outcome,
+        &cairn_fleet::execution_lifetime::CellAccount::default(),
+        None,
+    )
+    .unwrap_err();
     assert_eq!(
         failure,
         CheckExecutionFailure::substrate(
@@ -10941,10 +10999,12 @@ fn a_claimed_attempts_silence_keeps_whether_the_check_ran_unknown() {
             },
             diagnostic: "bgsrv-ub gave no account of request r attempt a for 10m00s".into(),
         };
-        let CheckExecutionFailure::Substrate(failure) =
-            check_result_from_cell_outcome(outcome, &crate::fleet::CellAccount::default(), None)
-                .unwrap_err()
-        else {
+        let CheckExecutionFailure::Substrate(failure) = check_result_from_cell_outcome(
+            outcome,
+            &cairn_fleet::execution_lifetime::CellAccount::default(),
+            None,
+        )
+        .unwrap_err() else {
             panic!("silence is a substrate failure");
         };
         assert_eq!(
@@ -11174,7 +11234,7 @@ fn retained_recording_requires_known_immutable_governing_revision() {
 
 #[test]
 fn a_cancelled_run_carries_its_cause_to_the_reply() {
-    use crate::fleet::CancelCause;
+    use cairn_fleet::execution_lifetime::CancelCause;
     let reply = super::manual::manual_configured_check_result(
         "rust-tests",
         "cairn",

@@ -537,7 +537,7 @@ fn record_id_label(source: &str) -> &'static str {
         "post_commented" => "post_comments.id",
         "ingress" => "ingress_events.id",
         "channel_message" => "channel_inbound.id",
-        cairn_core::internal::fleet::unreturned::EXECUTOR_UPDATE_UNRETURNED => "executor id",
+        cairn_fleet::unreturned::EXECUTOR_UPDATE_UNRETURNED => "executor id",
         _ if FactRegistry::default().source(source).is_some() => "record id",
         _ => "record id (unregistered source)",
     }

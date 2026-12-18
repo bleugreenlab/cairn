@@ -830,7 +830,8 @@ pub mod github {
     use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
     use serde::{Deserialize, Serialize};
 
-    use crate::security::lease::{leases, CredentialLease, LeaseAudience, LeaseTerms};
+    use crate::security::lease::{leases, CredentialLease, LeaseTerms};
+    use cairn_common::security::LeaseAudience;
     use cairn_core_base::services::{HttpClient, HttpMethod, HttpResponse, RedirectTarget};
     use cairn_core_base::storage::LocalDb;
 
@@ -2689,7 +2690,8 @@ pub mod account {
 /// window. It does not reach into a running agent and take anything back, and
 /// nothing in this module pretends otherwise.
 pub mod backend {
-    use crate::security::lease::{leases, LeaseAudience, LeaseTerms};
+    use crate::security::lease::{leases, LeaseTerms};
+    use cairn_common::security::LeaseAudience;
 
     use super::{CredentialSource, Declared};
 
@@ -3591,7 +3593,7 @@ mod tests {
 
     mod github_operations {
         use super::*;
-        use crate::security::lease::LeaseAudience;
+        use cairn_common::security::LeaseAudience;
         use cairn_core_base::services::testing::MockHttpClient;
         use cairn_core_base::services::HttpResponse;
 

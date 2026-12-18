@@ -89,7 +89,7 @@ pub(super) async fn boot(home: &Path, local: Arc<LocalDb>) -> Orchestrator {
     orch
 }
 
-pub(super) fn result(orch: &Orchestrator) -> crate::fleet::UnboundResult {
+pub(super) fn result(orch: &Orchestrator) -> cairn_fleet::execution_lifetime::UnboundResult {
     let environment = cairn_checkenv::verdict_environment_hash(Vec::<String>::new(), |_| None);
     let item = ProcessBatchItemOutcome {
         teardown: None,
@@ -133,7 +133,7 @@ pub(super) fn result(orch: &Orchestrator) -> crate::fleet::UnboundResult {
     metadata.verdict_arch = Some("x86_64".into());
     metadata.toolchain_fingerprint = Some(check_toolchain_identity().into());
     metadata.verdict_environment_hash = Some(environment);
-    crate::fleet::UnboundResult {
+    cairn_fleet::execution_lifetime::UnboundResult {
         executor_id: REMOTE.into(),
         machine: REMOTE.into(),
         request_id: REQUEST.into(),
@@ -232,8 +232,8 @@ fn producer() -> CheckRunProducer {
         tool_use_id: "main-cadence:project-a:smoke:linux".into(),
         node_kind: "main-check".into(),
         owner_job_id: None,
-        seat: crate::fleet::seat::CheckSeat::Cadence {
-            purpose: crate::fleet::purpose::PurposeKey::main_cadence("project-a", "smoke", "linux"),
+        seat: cairn_fleet::seat::CheckSeat::Cadence {
+            purpose: cairn_fleet::purpose::PurposeKey::main_cadence("project-a", "smoke", "linux"),
             standing_from_unix_ms: 0,
         },
     }
@@ -1387,7 +1387,8 @@ pub(super) fn batch_item(
 ) -> crate::fleet::PureVerdictBatchItem {
     use cairn_common::executor_protocol::{ProcessBatchExecution, ProcessBatchItem};
     crate::fleet::PureVerdictBatchItem {
-        result_identity: crate::execution::cache::CheckResultIdentity::new("p", name, input),
+        manual_request_id: None,
+        result_identity: cairn_domain::CheckResultIdentity::new("p", name, input),
         process: ProcessBatchItem {
             stop_grace_ms: None,
             stated_admission: None,
@@ -1509,7 +1510,7 @@ async fn shared_manual_grant(
         commit.clone(),
         "second",
         None,
-        crate::execution::selection::RequestedSelection::Full,
+        cairn_fleet::check_declaration::RequestedSelection::Full,
     )
     .await
     .expect("the original manual contract is resolved from the real sealed commit");
@@ -1559,6 +1560,7 @@ async fn shared_manual_grant(
     };
     let manual_request = request(REQUEST, ATTEMPT, "manual-job");
     let mut manual_item = batch_item("second", &input, &stream);
+    manual_item.manual_request_id = Some(handle.clone());
     manual_item.process.args = vec![contract.plan.command.clone()];
     let manual_orch = orch.clone();
     let mut manual = cairn_common::task::spawn(async move {
@@ -1570,7 +1572,7 @@ async fn shared_manual_grant(
                 manual_item,
                 None,
                 None,
-                crate::fleet::seat::CheckSeat::Ordinary,
+                cairn_fleet::seat::CheckSeat::Ordinary,
             )
             .await
     });
@@ -1623,7 +1625,7 @@ async fn shared_manual_grant(
         "the claim is durable at grant"
     );
 
-    let key = crate::fleet::purpose::PurposeKey::main_cadence("p", "second", "linux");
+    let key = cairn_fleet::purpose::PurposeKey::main_cadence("p", "second", "linux");
     let mut joined_template = claim("running", "main_cadence");
     joined_template.request_id = "cadence-join".into();
     joined_template.attempt_id = "cadence-attempt".into();
@@ -1657,7 +1659,7 @@ async fn shared_manual_grant(
                 batch_item("second", &cadence_input, "main-cadence:p:second:linux"),
                 None,
                 None,
-                crate::fleet::seat::CheckSeat::Cadence {
+                cairn_fleet::seat::CheckSeat::Cadence {
                     purpose: key,
                     standing_from_unix_ms: 0,
                 },
@@ -1714,8 +1716,10 @@ async fn shared_manual_grant(
             .collect::<Vec<_>>();
         assert_eq!(manuals.len(), 1);
         assert_eq!(
-            orch.fleet
-                .cancel_job_requests("manual-job", crate::fleet::CancelCause::OperatorRetracted,),
+            orch.fleet.cancel_job_requests(
+                "manual-job",
+                cairn_fleet::execution_lifetime::CancelCause::OperatorRetracted,
+            ),
             1,
             "ending the manual job detaches its real subscriber, not the cadence joiner"
         );

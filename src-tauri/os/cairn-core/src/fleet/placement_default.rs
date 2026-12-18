@@ -194,7 +194,7 @@ fn stamp(unix_seconds: i64) -> String {
 }
 
 fn now_seconds() -> i64 {
-    i64::try_from(crate::fleet::unix_time_ms() / 1_000).unwrap_or(i64::MAX)
+    i64::try_from(cairn_fleet::unix_time_ms() / 1_000).unwrap_or(i64::MAX)
 }
 
 /// What setting a default produced: the stored default, and anything the
@@ -723,7 +723,7 @@ pub(crate) fn label_landing(text: &str) -> String {
 /// CLI's payload stamp prove nothing about who stands behind a request.
 async fn writer(
     orch: &Orchestrator,
-    request: &crate::callback::types::McpCallbackRequest,
+    request: &cairn_common::protocol::CallbackRequest,
 ) -> Result<String, String> {
     if request.is_desktop_operator() {
         return Ok("operator".to_string());
@@ -740,7 +740,7 @@ async fn writer(
 /// `null` clears it. Answers the line the write result echoes.
 pub async fn apply_patch(
     orch: &Orchestrator,
-    request: &crate::callback::types::McpCallbackRequest,
+    request: &cairn_common::protocol::CallbackRequest,
     db: &LocalDb,
     owner: &DefaultOwner,
     value: &serde_json::Value,
@@ -766,7 +766,7 @@ pub enum PreparedPatch {
 /// any of them applies.
 pub async fn prepare_patch(
     orch: &Orchestrator,
-    request: &crate::callback::types::McpCallbackRequest,
+    request: &cairn_common::protocol::CallbackRequest,
     value: &serde_json::Value,
 ) -> Result<PreparedPatch, String> {
     if value.is_null() {

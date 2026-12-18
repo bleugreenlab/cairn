@@ -48,11 +48,11 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn seat(&self) -> crate::fleet::seat::CheckSeat {
+    fn seat(&self) -> cairn_fleet::seat::CheckSeat {
         if self.deferred {
-            crate::fleet::seat::CheckSeat::Deferred
+            cairn_fleet::seat::CheckSeat::Deferred
         } else {
-            crate::fleet::seat::CheckSeat::Ordinary
+            cairn_fleet::seat::CheckSeat::Ordinary
         }
     }
 
@@ -72,13 +72,13 @@ impl Snapshot {
         phase: WriteLanePhase,
     ) -> Result<(Self, TransportPayload), String> {
         let deferred = match request.seat {
-            crate::fleet::seat::CheckSeat::Ordinary => false,
-            crate::fleet::seat::CheckSeat::Deferred => true,
-            crate::fleet::seat::CheckSeat::Cadence { .. } => {
-                return Err("a write lane never answers a cadence".into())
+            cairn_fleet::seat::CheckSeat::Ordinary => false,
+            cairn_fleet::seat::CheckSeat::Deferred => true,
+            cairn_fleet::seat::CheckSeat::Cadence { .. } => {
+                return Err("a write lane never answers a cadence".into());
             }
-            crate::fleet::seat::CheckSeat::MergeQueue { .. } => {
-                return Err("a write lane never answers a merge-queue batch".into())
+            cairn_fleet::seat::CheckSeat::MergeQueue { .. } => {
+                return Err("a write lane never answers a merge-queue batch".into());
             }
         };
         if request.on_complete.is_some() || request.publication.is_some() {
@@ -102,7 +102,7 @@ impl Snapshot {
             .env
             .iter()
             .filter(|(name, _)| {
-                super::super::CHECK_CONTENT_TRANSPORTS
+                cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS
                     .iter()
                     .any(|(content, _)| name == content)
             })
@@ -269,7 +269,7 @@ struct Context {
     #[serde(default)]
     recorded: bool,
     #[serde(default)]
-    local_observation: Option<crate::execution::cache::RecordedCheckObservation>,
+    local_observation: Option<cairn_domain::RecordedCheckObservation>,
     #[serde(default)]
     fold: Option<Result<Fold, String>>,
     #[serde(default)]
@@ -648,7 +648,7 @@ pub(super) async fn file(
         retry: false,
         requester_ref: request.producer.consumer_ref.clone(),
         requester_job_id: Some(snapshot.requesting_job_id.clone()),
-        selection: super::RequestedSelection::Related,
+        selection: cairn_fleet::check_declaration::RequestedSelection::Related,
         paced_origin: false,
     };
     let serialized = serde_json::to_string(&Context {
@@ -839,7 +839,10 @@ pub(super) async fn drive(
                 if retained.as_deref() == Some(error.as_str()) {
                     log::debug!("write request {id}: still retained for retry: {error}");
                 } else {
-                    log::warn!("write request {id}: {error}; durable custody retained for retry every {:?}", crate::fleet::RETAINED_RESULT_RETRY);
+                    log::warn!(
+                        "write request {id}: {error}; durable custody retained for retry every {:?}",
+                        crate::fleet::RETAINED_RESULT_RETRY
+                    );
                     let _=db.execute("UPDATE check_requests SET waiting_to_learn=?2 WHERE id=?1 AND state IN ('accepted','queued','granted','running')",
                         (id.to_string(),error.clone())).await;
                     retained = Some(error);
@@ -901,7 +904,7 @@ async fn drive_inner(
                 match c.write_lane.launch_transport(&db, &row.project_id).await {
                     Ok(transport) => transport,
                     Err(TransportReadError::Db { source, .. }) => {
-                        return Err(format!("read the write lane's launch transport: {source}"))
+                        return Err(format!("read the write lane's launch transport: {source}"));
                     }
                     Err(error) => {
                         settle(
@@ -978,7 +981,10 @@ async fn drive_inner(
                 return Ok(());
             }
             Some(claim) => {
-                let waiting=format!("running on {}; waiting for its retained result or explicit executor death evidence",claim.machine);
+                let waiting = format!(
+                    "running on {}; waiting for its retained result or explicit executor death evidence",
+                    claim.machine
+                );
                 db.execute("UPDATE check_requests SET state='running',request_id=?2,attempt_id=?3,executor=?4,waiting_to_learn=?5 WHERE id=?1",
                     cairn_db::turso::params![id,claim.request_id.as_str(),claim.attempt_id.as_str(),claim.machine.as_str(),waiting])
                     .await.map_err(|e|e.to_string())?;

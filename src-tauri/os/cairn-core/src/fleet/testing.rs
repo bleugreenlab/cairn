@@ -291,7 +291,7 @@ impl Fleet {
         let holder = cairn_common::executor_protocol::ResidencyHolder::Job {
             job_id: job_id.into(),
         };
-        let route = super::residency_routes::ResidencyRoute {
+        let route = cairn_fleet::residency_store::ResidencyRoute {
             holder: holder.clone(),
             repository,
             executor_id: executor_id.into(),

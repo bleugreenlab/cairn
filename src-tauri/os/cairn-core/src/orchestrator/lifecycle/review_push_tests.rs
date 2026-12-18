@@ -626,7 +626,7 @@ async fn stale_bounded_input_is_not_a_rearm_candidate_after_a_newer_result() {
 #[test]
 fn a_capacity_refused_lane_is_due_only_once_room_appears() {
     use super::review_push::capacity_relief_is_due;
-    use crate::fleet::occupancy::{MachineOccupancy, OccupancyForecast};
+    use cairn_fleet::occupancy::{MachineOccupancy, OccupancyForecast};
     let forecast = |relief_ms| {
         MachineOccupancy::Predicted(OccupancyForecast {
             relief_ms,

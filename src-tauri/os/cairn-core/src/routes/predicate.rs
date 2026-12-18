@@ -507,7 +507,7 @@ impl Default for FactRegistry {
             ("channel_message", channel_message),
             (crate::project_notice::PROJECT_NOTICE, project_notice),
             (
-                crate::fleet::unreturned::EXECUTOR_UPDATE_UNRETURNED,
+                cairn_fleet::unreturned::EXECUTOR_UPDATE_UNRETURNED,
                 executor_update_unreturned,
             ),
         ]

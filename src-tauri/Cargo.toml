@@ -19,6 +19,7 @@ members = [
   "os/cairn-credentials",
   "os/cairn-db",
   "os/cairn-domain",
+  "os/cairn-fleet",
   "os/cairn-image-wire",
   "os/cairn-inference",
   "os/cairn-llm-wire",

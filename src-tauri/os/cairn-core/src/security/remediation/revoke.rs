@@ -115,7 +115,8 @@ const REVOKED_BY: &str = "disclosure-response";
 mod tests {
     use super::*;
     use crate::security::broker::CredentialSource;
-    use crate::security::lease::{LeaseAudience, LeaseBook, LeaseTerms};
+    use crate::security::lease::{LeaseBook, LeaseTerms};
+    use cairn_common::security::LeaseAudience;
 
     fn source() -> CredentialSource {
         CredentialSource::GitHubInstallation {

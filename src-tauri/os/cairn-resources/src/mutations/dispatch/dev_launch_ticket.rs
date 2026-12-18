@@ -97,11 +97,11 @@ mod tests {
     use super::*;
     use cairn_common::executor_protocol::{RelayAuthorization, ResidencyHolder};
     use cairn_common::wire_vocabulary::ResidentRelayId;
-    use cairn_core::internal::fleet::resident_relay::{RegisteredAuthority, ResidentRelayCall};
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use cairn_fleet::resident_relay::{RegisteredAuthority, ResidentRelayCall};
     use std::sync::Arc;
 
     const TICKET: &str = "cairn://dev/launch-ticket";
@@ -112,7 +112,7 @@ mod tests {
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("t.db"))
                 .await
                 .unwrap();
-        cairn_core::internal::project_services::testing::seed_project(&local).await;
+        cairn_fleet::project_services::testing::seed_project(&local).await;
         let search =
             Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
         OrchestratorBuilder::new(

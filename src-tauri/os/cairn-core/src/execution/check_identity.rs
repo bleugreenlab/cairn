@@ -342,9 +342,6 @@ pub(crate) fn workspace_input_hash(
     digest(hasher)
 }
 
-/// Inline transport avoids leaking an orchestrator-local asset path to remote cells.
-pub(crate) const CHECK_RUNNER_INPUTS_ENV: &str = "CAIRN_CHECK_RUNNER_INPUTS";
-
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CheckRunnerInputs<'a> {

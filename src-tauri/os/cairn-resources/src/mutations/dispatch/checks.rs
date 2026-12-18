@@ -28,7 +28,7 @@ struct FilePayload {
     #[serde(default)]
     selector_source: Option<CheckSelectorSource>,
     #[serde(default)]
-    selection: requests::RequestedSelection,
+    selection: cairn_fleet::check_declaration::RequestedSelection,
 }
 
 impl FilePayload {

@@ -203,7 +203,7 @@ pub(crate) async fn settled_event(
             .into_iter()
             .rev()
             .find(|event| {
-                event.kind == crate::fleet::runner_events::RunnerEventKind::IssueResolutionSettled
+                event.kind == cairn_fleet::runner_events::RunnerEventKind::IssueResolutionSettled
                     && event.detail["issue_id"] == issue_id
             })
             .map(|event| event.detail);
@@ -251,7 +251,7 @@ pub(crate) async fn settled_events(orch: &Orchestrator, issue_id: &str) -> usize
         .recent()
         .into_iter()
         .filter(|event| {
-            event.kind == crate::fleet::runner_events::RunnerEventKind::IssueResolutionSettled
+            event.kind == cairn_fleet::runner_events::RunnerEventKind::IssueResolutionSettled
                 && event.detail["issue_id"] == issue_id
         })
         .count()

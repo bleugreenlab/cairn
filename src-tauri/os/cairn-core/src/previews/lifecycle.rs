@@ -453,7 +453,7 @@ struct LivePreview {
     settled: watch::Sender<bool>,
     launch: Option<tokio::task::JoinHandle<()>>,
     keepalive: Option<tokio::task::JoinHandle<()>>,
-    events: Option<crate::fleet::ResidentProcessSubscription>,
+    events: Option<cairn_fleet::resident_relay::ResidentProcessSubscription>,
 }
 
 impl LivePreview {
@@ -477,7 +477,7 @@ struct SharedRunner {
     origins: BTreeSet<String>,
     log: LogTail,
     keepalive: tokio::task::JoinHandle<()>,
-    _events: crate::fleet::ResidentProcessSubscription,
+    _events: cairn_fleet::resident_relay::ResidentProcessSubscription,
 }
 
 #[derive(Default)]
@@ -509,7 +509,7 @@ fn watch_processes(
     fence: &ResidencyFence,
     log: LogTail,
     exits: Exits,
-) -> crate::fleet::ResidentProcessSubscription {
+) -> cairn_fleet::resident_relay::ResidentProcessSubscription {
     let holder = fence.holder.clone();
     let incarnation = fence.incarnation_id.clone();
     orch.fleet.subscribe_resident_process_events(move |event| {
@@ -1745,7 +1745,7 @@ async fn start_process(
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::StartProcess {
                 fence: fence.clone(),
                 process_key: key.to_string(),

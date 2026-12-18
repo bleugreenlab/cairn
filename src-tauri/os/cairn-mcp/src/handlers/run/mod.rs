@@ -1,11 +1,10 @@
 use cairn_common::executor_protocol::PinBasis;
 use cairn_core::internal::runs::batches::bounds::{
-    clamp_host_item_timeout_ms, clamp_run_item_timeout_ms, host_item_bound, response_item_bound,
-    MAX_HOST_ITEM_TIMEOUT_MS, MAX_RUN_ITEM_TIMEOUT_MS, RUN_ITEM_CEILING_WHY,
+    clamp_host_item_timeout_ms, host_item_bound, response_item_bound, MAX_HOST_ITEM_TIMEOUT_MS,
+    RUN_ITEM_CEILING_WHY,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_core::internal::runs::batches::cancel;
-use cairn_core::internal::runs::batches::checks;
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) use cairn_core::internal::runs::batches::control::BindCommit;
 #[cfg(test)]
@@ -63,7 +62,9 @@ mod selector;
 mod tip;
 use cairn_core::internal::runs::batches::types;
 
-use checks::run_item_stream_id;
+use cairn_common::run_contract::{
+    clamp_run_item_timeout_ms, run_item_stream_id, RUN_BATCH_CEILING_MS,
+};
 pub(crate) use machine_route::{
     machine_os, serves as machine_service_serves,
     takes_named_call as machine_service_takes_named_call,
@@ -571,7 +572,9 @@ pub mod slot_publication_testing {
             .unwrap();
         let completed_output = serde_json::to_string(&completed_items).unwrap();
         let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
-            eprintln!("skipping a_queued_committing_batch_binds_after_sibling_write_and_recovers_its_grant_base: jj not resolvable");
+            eprintln!(
+                "skipping a_queued_committing_batch_binds_after_sibling_write_and_recovers_its_grant_base: jj not resolvable"
+            );
             return;
         };
         let orch = orchestrator(&fx).await;
@@ -704,7 +707,12 @@ pub mod slot_publication_testing {
             let (orch, routed, control) = (orch.clone(), bound_request.clone(), control.clone());
             async move {
                 orch.fleet
-                    .submit_bound_for_test(&orch, routed, batch, control)
+                    .submit_bound_for_test(
+                        &orch,
+                        routed,
+                        batch,
+                        &control.fleet_grant_binding(&orch),
+                    )
                     .await
             }
         });
@@ -716,7 +724,7 @@ pub mod slot_publication_testing {
                     .expect("fake executor remains attached")
                 {
                     ExecutorMessage::Offer { entry_id, summary } => {
-                        break (entry_id, summary.reservation)
+                        break (entry_id, summary.reservation);
                     }
                     ExecutorMessage::Granted { .. } => panic!("cannot grant before claim"),
                     _ => {}
@@ -1536,16 +1544,16 @@ fn batch_execution_budget_ms(
         })
         .collect();
     if budgets.is_empty() {
-        return MAX_RUN_ITEM_TIMEOUT_MS;
+        return RUN_BATCH_CEILING_MS;
     }
     let budget = if sequential {
         budgets
             .into_iter()
             .fold(0u32, |total, ms| total.saturating_add(ms))
     } else {
-        budgets.into_iter().max().unwrap_or(MAX_RUN_ITEM_TIMEOUT_MS)
+        budgets.into_iter().max().unwrap_or(RUN_BATCH_CEILING_MS)
     };
-    budget.min(MAX_RUN_ITEM_TIMEOUT_MS)
+    budget.min(RUN_BATCH_CEILING_MS)
 }
 
 // WHY: read from the payload, not the resolved items: `apply_run_item_timeouts` fills an
@@ -1566,7 +1574,7 @@ fn declared_items(
 }
 
 fn batch_ceiling_horizon_unix_ms() -> u64 {
-    cairn_core::internal::fleet::unix_time_ms().saturating_add(RUN_BATCH_CEILING.as_millis() as u64)
+    cairn_fleet::unix_time_ms().saturating_add(RUN_BATCH_CEILING.as_millis() as u64)
 }
 
 fn room_wait_horizon_unix_ms(
@@ -1574,7 +1582,7 @@ fn room_wait_horizon_unix_ms(
     ceiling_horizon_unix_ms: u64,
 ) -> u64 {
     match budget {
-        Some(budget) => cairn_core::internal::fleet::unix_time_ms()
+        Some(budget) => cairn_fleet::unix_time_ms()
             .saturating_add(budget.as_millis() as u64)
             .min(ceiling_horizon_unix_ms),
         None => ceiling_horizon_unix_ms,
@@ -1730,10 +1738,14 @@ fn wait_item(payload: &RunPayload) -> Option<Result<&types::WaitFor, &'static st
         ));
     }
     if payload.branch.is_some() || payload.commit_msg.is_some() {
-        return Some(Err("A waitFor run cannot use branch or commit_msg; it is host control flow and does not execute in a worktree."));
+        return Some(Err(
+            "A waitFor run cannot use branch or commit_msg; it is host control flow and does not execute in a worktree.",
+        ));
     }
     if payload.sequential.is_some() || payload.stop_on_error.is_some() {
-        return Some(Err("A waitFor run cannot use sequential or stop_on_error; the batch contains exactly one control-flow item."));
+        return Some(Err(
+            "A waitFor run cannot use sequential or stop_on_error; the batch contains exactly one control-flow item.",
+        ));
     }
     if item.command.is_some()
         || item.target.is_some()
@@ -1744,7 +1756,9 @@ fn wait_item(payload: &RunPayload) -> Option<Result<&types::WaitFor, &'static st
         || item.timeout.is_some()
         || item.background.is_some()
     {
-        return Some(Err("A waitFor item cannot include command, target, code, repl, payload, interpreter, timeout, or background."));
+        return Some(Err(
+            "A waitFor item cannot include command, target, code, repl, payload, interpreter, timeout, or background.",
+        ));
     }
     item.wait_for.as_ref().map(Ok)
 }
@@ -1762,10 +1776,14 @@ pub enum InlineChildRun {
 
 fn inline_child_refusal(payload: &RunPayload) -> Option<&'static str> {
     if payload.from.is_some() || !payload.patch.is_empty() {
-        return Some("Re-running a recorded batch (`from`) cannot be done inside a JavaScript cell. Call `run({from})` at top level.");
+        return Some(
+            "Re-running a recorded batch (`from`) cannot be done inside a JavaScript cell. Call `run({from})` at top level.",
+        );
     }
     if crate::handlers::workflows::detect_workflow_target(&payload.commands).is_some() {
-        return Some("A workflow target starts a workflow node and suspends its caller until the workflow finishes, which a JavaScript cell cannot do. Call it as a top-level `run` item.");
+        return Some(
+            "A workflow target starts a workflow node and suspends its caller until the workflow finishes, which a JavaScript cell cannot do. Call it as a top-level `run` item.",
+        );
     }
     None
 }
@@ -2399,7 +2417,9 @@ impl BatchCoordinate {
         tree_bound: bool,
     ) -> Result<Self, &'static str> {
         if explicit.is_some() && !tree_bound {
-            return Err("The branch option applies only to tree-bound shell or script batches; MCP-tool, response, model, and REPL batches run on the host. Drop `branch` to run this batch there.");
+            return Err(
+                "The branch option applies only to tree-bound shell or script batches; MCP-tool, response, model, and REPL batches run on the host. Drop `branch` to run this batch there.",
+            );
         }
         let service = service_branch.is_some();
         let branch = explicit.or(service_branch.filter(|_| tree_bound));
@@ -2553,11 +2573,7 @@ async fn prepare_and_run_batch(
             if let Err(refusals) = machine_route::route_batch(
                 &mut resolved,
                 call_selector,
-                |key| {
-                    cairn_core::internal::project_services::supervisor::machine::instances(
-                        orch, key,
-                    )
-                },
+                |key| cairn_fleet::project_services::machine::instances(orch, key),
                 &snapshot.machines,
             ) {
                 return RunFailure::NotExecuted(format!(
@@ -3001,7 +3017,7 @@ async fn prepare_and_run_batch(
                 },
                 priority: CellPriority::AgentInteractive,
                 wait_horizon_unix_ms: ceiling_horizon_unix_ms,
-                waiting_since_unix_ms: cairn_core::internal::fleet::unix_time_ms(),
+                waiting_since_unix_ms: cairn_fleet::unix_time_ms(),
                 timeout_ms: batch_execution_budget_ms(&resolved, sequential).into(),
                 mutation_policy,
                 requesting_job_id: run_context.as_ref().map(|ctx| ctx.job_id.clone()),
@@ -3062,7 +3078,7 @@ async fn prepare_and_run_batch(
                 node_default: node_default.is_some(),
                 home_selector: selectors.declared.clone(),
                 hermetic_pin: None,
-                hosted_work: cairn_core::internal::fleet::HostedWork::of_batch(
+                hosted_work: cairn_fleet::candidate::HostedWork::of_batch(
                     template.command_class,
                     batch_statement(&resolved, sequential).as_ref(),
                 ),
@@ -3599,7 +3615,7 @@ pub struct BatchPlacement {
     node_default: bool,
     home_selector: Option<ExecutorSelector>,
     hermetic_pin: Option<String>,
-    hosted_work: cairn_core::internal::fleet::HostedWork,
+    hosted_work: cairn_fleet::candidate::HostedWork,
 }
 
 impl BatchPlacement {
@@ -3703,7 +3719,7 @@ struct HomeReattachmentWait {
 }
 
 fn home_reattachment_wait(
-    reattachment: &cairn_core::internal::fleet::HomeReattachment,
+    reattachment: &cairn_fleet::residency_store::HomeReattachment,
     budget: Option<std::time::Duration>,
     now_unix_ms: u64,
 ) -> HomeReattachmentWait {
@@ -3748,13 +3764,11 @@ async fn acquire_home_reporting(
     acquisition: impl std::future::Future<
         Output = Result<
             cairn_common::executor_protocol::ResidencyFence,
-            cairn_core::internal::fleet::placement::PlacementRefusal,
+            cairn_fleet::placement::PlacementRefusal,
         >,
     >,
-) -> Result<
-    cairn_common::executor_protocol::ResidencyFence,
-    cairn_core::internal::fleet::placement::PlacementRefusal,
-> {
+) -> Result<cairn_common::executor_protocol::ResidencyFence, cairn_fleet::placement::PlacementRefusal>
+{
     let holder = cairn_common::executor_protocol::ResidencyHolder::Job {
         job_id: job_id.to_owned(),
     };
@@ -3773,11 +3787,7 @@ async fn acquire_home_reporting(
             }
             continue;
         };
-        let wait = home_reattachment_wait(
-            &reattachment,
-            budget,
-            cairn_core::internal::fleet::unix_time_ms(),
-        );
+        let wait = home_reattachment_wait(&reattachment, budget, cairn_fleet::unix_time_ms());
         if said.as_deref() != Some(wait.waiting.as_str()) {
             log::info!("run batch {request_id} is {}", wait.waiting);
             control.set_waiting(wait.waiting.clone()).await;
@@ -3787,9 +3797,9 @@ async fn acquire_home_reporting(
             log::warn!(
                 "run batch {request_id} stops acquiring its job's execution environment: {refusal}"
             );
-            return Err(
-                cairn_core::internal::fleet::placement::PlacementRefusal::structural(refusal),
-            );
+            return Err(cairn_fleet::placement::PlacementRefusal::structural(
+                refusal,
+            ));
         }
     }
 }
@@ -3909,7 +3919,7 @@ enum PlacedBatch {
 
 struct BatchAttempts {
     placed: PlacedBatch,
-    grant_without_result: Option<cairn_core::internal::fleet::GrantWithoutResult>,
+    grant_without_result: Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
 }
 
 async fn run_routed_batch(
@@ -4015,7 +4025,7 @@ const CAPACITY_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5
 
 fn jittered(backoff: std::time::Duration) -> std::time::Duration {
     let span = backoff.as_millis().max(1) as u64;
-    let offset = cairn_core::internal::fleet::unix_time_ms() % span;
+    let offset = cairn_fleet::unix_time_ms() % span;
     backoff + std::time::Duration::from_millis(offset)
 }
 
@@ -4088,7 +4098,7 @@ async fn place_and_run_attempts(
     mut placement: BatchPlacement,
     batch: ResolvedRunBatch,
     control: &std::sync::Arc<BatchControl>,
-    grant_without_result: &mut Option<cairn_core::internal::fleet::GrantWithoutResult>,
+    grant_without_result: &mut Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
 ) -> PlacedBatch {
     let cancelled = &control.stop_placement;
     let request_id = placement.template.request_id.clone();
@@ -4369,7 +4379,13 @@ async fn place_and_run_attempts(
         let capture_attempt = request.attempt_id.clone();
         let executed = orch
             .fleet
-            .submit_run_batch(orch, request, attempt, cancelled, Some(control.clone()))
+            .submit_run_batch(
+                orch,
+                request,
+                attempt,
+                cancelled,
+                Some(&control.fleet_grant_binding(orch)),
+            )
             .await;
         if let Some(diagnostic) = executed.grant_binding_retry.as_deref() {
             control
@@ -4446,11 +4462,8 @@ async fn place_and_run_attempts(
             }
             continue;
         }
-        if !cairn_core::internal::fleet::placement::classify_cell_outcome(
-            &outcome,
-            orch.fleet.link_restoration(),
-        )
-        .is_capacity()
+        if !cairn_fleet::placement::classify_cell_outcome(&outcome, orch.fleet.link_restoration())
+            .is_capacity()
         {
             if !lost_this_grant && !matches!(outcome, CellOutcome::Completed { .. }) {
                 capture::finish_interrupted(orch, &batch.output_owners, Some(&capture_attempt))
@@ -5295,7 +5308,9 @@ async fn detach_dropped_call(
     };
     match record {
         Ok(record) => {
-            if let Err(error) = detached::detach_inline(&record.db, &control.request_id, TRANSPORT_CLOSED).await {
+            if let Err(error) =
+                detached::detach_inline(&record.db, &control.request_id, TRANSPORT_CLOSED).await
+            {
                 log::warn!("could not record run batch transport loss: {error}");
             }
             log::warn!(
@@ -5386,8 +5401,12 @@ async fn park_dropped_hold(
     held: HeldCall,
     rx: Option<tokio::sync::oneshot::Receiver<BatchAnswer>>,
 ) {
-    match cairn_core::internal::runs::durable_suspend::convert_hold_to_park(orch, &held.db, &held.record)
-        .await
+    match cairn_core::internal::runs::durable_suspend::convert_hold_to_park(
+        orch,
+        &held.db,
+        &held.record,
+    )
+    .await
     {
         Ok(handoff) => {
             log::warn!(
@@ -6373,7 +6392,7 @@ async fn settle_joined_batch(
 }
 
 fn no_environment_detail(diagnostic: &str) -> String {
-    match diagnostic.find(cairn_core::internal::fleet::PROJECT_CONFIG_REFUSAL) {
+    match diagnostic.find(cairn_fleet::eligibility::PROJECT_CONFIG_REFUSAL) {
         Some(start) => format!("{}.", &diagnostic[start..]),
         None => format!("this job's environment could not be reached ({diagnostic})."),
     }
@@ -6407,7 +6426,7 @@ pub mod testing {
             node_default: false,
             home_selector: None,
             hermetic_pin: None,
-            hosted_work: cairn_core::internal::fleet::HostedWork::floor(),
+            hosted_work: cairn_fleet::candidate::HostedWork::floor(),
         }
     }
 
@@ -6441,7 +6460,7 @@ mod tests {
     #[test]
     fn a_rejoining_batch_names_what_it_waits_behind_and_is_answered_past_its_bound() {
         let since = 1_765_234_480_000;
-        let blocked = cairn_core::internal::fleet::HomeReattachment {
+        let blocked = cairn_fleet::residency_store::HomeReattachment {
             executor_name: "bginf-studio".into(),
             since_unix_ms: since,
             phase: Some(
@@ -6469,7 +6488,7 @@ mod tests {
             None,
             "a batch that declared nothing waits on the ceiling"
         );
-        let silent = cairn_core::internal::fleet::HomeReattachment {
+        let silent = cairn_fleet::residency_store::HomeReattachment {
             phase: None,
             ..blocked
         };
@@ -7093,10 +7112,10 @@ mod tests {
     fn an_omitted_timeout_runs_to_completion_and_only_the_ceiling_clamps() {
         assert_eq!(
             clamp_run_item_timeout_ms(Some(u32::MAX)),
-            MAX_RUN_ITEM_TIMEOUT_MS
+            RUN_BATCH_CEILING_MS
         );
         assert_eq!(
-            std::time::Duration::from_millis(u64::from(MAX_RUN_ITEM_TIMEOUT_MS)),
+            std::time::Duration::from_millis(u64::from(RUN_BATCH_CEILING_MS)),
             RUN_BATCH_CEILING
         );
     }
@@ -7111,8 +7130,8 @@ mod tests {
 
         apply_run_item_timeouts(&mut resolved);
 
-        assert_eq!(process_timeout(&resolved[0]), Some(MAX_RUN_ITEM_TIMEOUT_MS));
-        assert_eq!(process_timeout(&resolved[1]), Some(MAX_RUN_ITEM_TIMEOUT_MS));
+        assert_eq!(process_timeout(&resolved[0]), Some(RUN_BATCH_CEILING_MS));
+        assert_eq!(process_timeout(&resolved[1]), Some(RUN_BATCH_CEILING_MS));
         assert_eq!(process_timeout(&resolved[2]), Some(1_800));
         assert_eq!(process_timeout(&resolved[3]), Some(3_600_000));
     }
@@ -7192,9 +7211,9 @@ mod tests {
         placement.ceiling_horizon_unix_ms = batch_ceiling_horizon_unix_ms();
         placement.template.wait_horizon_unix_ms = placement.ceiling_horizon_unix_ms;
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let before = cairn_core::internal::fleet::unix_time_ms();
+        let before = cairn_fleet::unix_time_ms();
         let wait = placement.begin_waiting_for_room();
-        let after = cairn_core::internal::fleet::unix_time_ms();
+        let after = cairn_fleet::unix_time_ms();
         let horizon = placement.template.wait_horizon_unix_ms;
         assert!(
             (before + 1_000..=after + 1_000).contains(&horizon),
@@ -7209,7 +7228,7 @@ mod tests {
     }
     #[test]
     fn no_horizon_derived_for_a_batch_reaches_past_its_ceiling() {
-        let now = cairn_core::internal::fleet::unix_time_ms();
+        let now = cairn_fleet::unix_time_ms();
         let ceiling = now + 500;
         assert_eq!(
             room_wait_horizon_unix_ms(Some(std::time::Duration::from_secs(60)), ceiling),
@@ -7278,11 +7297,11 @@ mod tests {
         );
         assert_eq!(
             batch_execution_budget_ms(&[shell(None)], false),
-            MAX_RUN_ITEM_TIMEOUT_MS
+            RUN_BATCH_CEILING_MS
         );
         assert_eq!(
             batch_execution_budget_ms(&[shell(None), shell(None), shell(None)], true),
-            MAX_RUN_ITEM_TIMEOUT_MS
+            RUN_BATCH_CEILING_MS
         );
     }
     #[test]
@@ -8688,7 +8707,7 @@ pub(crate) mod host_batch_tests {
                         "{elapsed:?}"
                     );
                     assert!(outcomes[0].succeeded, "{body}");
-                    assert_eq!(sent(), Some(Some(MAX_RUN_ITEM_TIMEOUT_MS)));
+                    assert_eq!(sent(), Some(Some(RUN_BATCH_CEILING_MS)));
                     assert!(!was(&abandoned));
                 }
             }
@@ -8815,7 +8834,7 @@ pub(crate) mod host_batch_tests {
             "its result reaches the job"
         );
         assert!(!was(&abandoned), "the call ran to its own answer");
-        assert_eq!(sent(), Some(Some(MAX_RUN_ITEM_TIMEOUT_MS)));
+        assert_eq!(sent(), Some(Some(RUN_BATCH_CEILING_MS)));
 
         let orch = env().await;
         let (abandoned, _) = slow_tool(&orch, Duration::from_secs(30));
@@ -8925,7 +8944,7 @@ pub(crate) mod host_batch_tests {
     }
     #[test]
     fn a_response_is_bounded_by_the_ceiling_and_decide_by_the_host_item_cap() {
-        let ceiling = Duration::from_millis(u64::from(MAX_RUN_ITEM_TIMEOUT_MS));
+        let ceiling = Duration::from_millis(u64::from(RUN_BATCH_CEILING_MS));
         let asked = response_item_bound(Some(310_000));
         assert_eq!(asked.limit, Duration::from_secs(310));
         assert_eq!(asked.cap, None, "an ask under the ceiling is its own bound");
@@ -9758,7 +9777,7 @@ pub(crate) mod host_batch_tests {
         );
         assert!(refusal.contains("holder-request"), "{refusal}");
 
-        cairn_core::internal::project_services::authority::BatchStop::stop(&*control, &orch);
+        cairn_fleet::project_services::runs::BatchStop::stop(&*control, &orch);
         let _ = tx.send(batch_answer(&RunFailure::Cancelled(None).text()));
         let (verdict, output) = settled_verdict_and_output(&orch, &control.request_id).await;
         assert!(verdict.starts_with("it was never placed"), "{verdict}");
@@ -9776,7 +9795,7 @@ pub(crate) mod host_batch_tests {
         control.begin_placement(
             "waiting for the job's residency on bgsrv-mac: running `batch-1`".into(),
         );
-        cairn_core::internal::project_services::authority::BatchStop::stop(&*control, &orch);
+        cairn_fleet::project_services::runs::BatchStop::stop(&*control, &orch);
         let _ = tx.send(batch_answer(&RunFailure::Cancelled(None).text()));
         let (verdict, _) = settled_verdict_and_output(&orch, &control.request_id).await;
         assert!(verdict.starts_with("it was never placed"), "{verdict}");
@@ -9797,7 +9816,7 @@ pub(crate) mod host_batch_tests {
             detached::live_state(&orch, &row),
             detached::LiveState::Placed { .. }
         ));
-        cairn_core::internal::project_services::authority::BatchStop::stop(&*control, &orch);
+        cairn_fleet::project_services::runs::BatchStop::stop(&*control, &orch);
         let _ = tx.send(batch_answer(&RunFailure::Cancelled(None).text()));
         let (verdict, _) = settled_verdict_and_output(&orch, &control.request_id).await;
         assert_eq!(verdict, "it was cancelled");
@@ -9974,7 +9993,7 @@ pub(crate) mod host_batch_tests {
         });
         let task = park_real_placement(&orch, &control, placement, None).await;
         let home_request =
-            cairn_core::internal::fleet::residency_queue_entry_id(&ResidencyHolder::Job {
+            cairn_fleet::execution_lifetime::residency_queue_entry_id(&ResidencyHolder::Job {
                 job_id: "job-1".into(),
             });
         eventually(Duration::from_secs(5), || async {
@@ -10602,7 +10621,10 @@ pub(crate) mod host_batch_tests {
                 PlacedBatch::NoEnvironment(text) => format!("no environment: {text}"),
                 PlacedBatch::NoRoom(text) => format!("no room: {text}"),
             };
-            panic!("placement ended before the second grant: {placed}; granted {granted:?}, frames:\n{}", seen.join("\n"));
+            panic!(
+                "placement ended before the second grant: {placed}; granted {granted:?}, frames:\n{}",
+                seen.join("\n")
+            );
         }
         let attempts = tokio::time::timeout(ms(10_000), task)
             .await

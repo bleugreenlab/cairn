@@ -2348,7 +2348,7 @@ async fn materialize_markers_for_branch(
         let result = orch
             .fleet
             .operate_residency(
-                orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::MaterializeConflict {
                     fence: cairn_common::executor_protocol::ResidencyFence {
                         holder,
@@ -2922,7 +2922,7 @@ async fn refresh_terminal_residencies(
             let result = orch
                 .fleet
                 .operate_residency(
-                    &orch,
+                    orch.residency_ports().as_ref(),
                     ResidencyOperation::RefreshCheckout {
                         fence: cairn_common::executor_protocol::ResidencyFence {
                             holder,

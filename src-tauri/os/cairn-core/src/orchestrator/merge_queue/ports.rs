@@ -24,7 +24,7 @@ use super::seal::CandidateRegenerator;
 use crate::config::project_settings::{MergeQueueSelection, MergeQueueSettings};
 use crate::execution::checks::requests::{
     ExactBaseFiling, MergeQueueBatchSubmission, MergeQueueIsolation, MergeQueueLaneStatus,
-    RequestedSelection, SealedLane,
+    SealedLane,
 };
 use crate::execution::checks_main::promotion::{
     PromotionDisposition, PromotionError, TargetReceipt,
@@ -32,6 +32,7 @@ use crate::execution::checks_main::promotion::{
 use crate::judgment::check_in_risk::{CheckInEvalMeta, CheckInRiskKey, VerifiedOutcome};
 use crate::orchestrator::Orchestrator;
 use cairn_db::storage::merge_queue::Pool;
+use cairn_fleet::check_declaration::RequestedSelection;
 
 /// Files, aborts and reads a batch's check lanes (`execution::checks::
 /// requests`'s merge-queue seam).

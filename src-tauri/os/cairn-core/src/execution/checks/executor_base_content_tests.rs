@@ -77,7 +77,7 @@ fn manual_check_wire(
             )
             .unwrap(),
             CheckResourceClass::Shared,
-            crate::execution::selection::MemoryClass::Heavy,
+            cairn_fleet::check_declaration::MemoryClass::Heavy,
             0,
             InfraScopes::head_only("job", "commit"),
             transport,
@@ -108,7 +108,7 @@ fn manual_check_wire(
         mutation_policy: MutationPolicy::PureVerdict,
         status_board: None,
         on_group_complete: None,
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
+        seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
     };
     crate::execution::wire::build_check_batch_wire(

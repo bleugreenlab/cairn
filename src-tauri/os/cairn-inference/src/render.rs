@@ -66,20 +66,7 @@ pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-// WHY: docker and podman accept only `[A-Za-z0-9_.-]` in a container name.
-pub fn container_name(deployment: &str, rank: usize) -> String {
-    let id: String = deployment
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    format!("cairn-{id}-r{rank}")
-}
+pub use cairn_models_types::inference_container_name as container_name;
 
 pub fn rank_order(deployment: &Deployment) -> Vec<&MachineName> {
     std::iter::once(&deployment.head)

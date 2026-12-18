@@ -554,17 +554,41 @@ checks:
     - src-tauri/cairn-orch/src/executor_distribution.rs
     - src-tauri/os/cairn-core/src/execution/**
     - src-tauri/os/cairn-core/src/fleet/mod.rs
+    - src-tauri/os/cairn-fleet/src/connection.rs
+    - src-tauri/os/cairn-fleet/src/runtime.rs
+    - src-tauri/os/cairn-fleet/src/placement_state.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch.rs
+    - src-tauri/os/cairn-fleet/src/shared_memory.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime.rs
+    - src-tauri/os/cairn-fleet/src/rollout_runtime.rs
+    - src-tauri/os/cairn-fleet/src/enrollment.rs
     - src-tauri/os/cairn-core/src/fleet/listener.rs
     - src-tauri/os/cairn-core/src/fleet/colocated.rs
     - src-tauri/os/cairn-core/src/fleet/relay_authority.rs
+    - src-tauri/os/cairn-fleet/src/callback_sink.rs
+    - src-tauri/os/cairn-fleet/src/check_declaration.rs
     - src-tauri/os/cairn-core/src/fleet/residency_routes.rs
+    - src-tauri/os/cairn-fleet/src/residency_store.rs
     - src-tauri/os/cairn-core/src/fleet/object_mirrors.rs
+    - src-tauri/os/cairn-fleet/src/object_link.rs
     - src-tauri/os/cairn-core/src/fleet/purpose.rs
     - src-tauri/os/cairn-core/src/fleet/selection.rs
     - src-tauri/os/cairn-core/src/fleet/dispatch.rs
-    - src-tauri/os/cairn-core/src/fleet/dispatcher.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher.rs
+    - src-tauri/os/cairn-fleet/src/eligibility.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles.rs
+    - src-tauri/os/cairn-fleet/src/reservation_plan.rs
+    - src-tauri/os/cairn-fleet/src/preparation.rs
+    - src-tauri/os/cairn-fleet/src/candidate.rs
+    - src-tauri/os/cairn-fleet/src/candidate_survey.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/shared_room.rs
+    - src-tauri/os/cairn-fleet/src/seat.rs
+    - src-tauri/os/cairn-fleet/src/purpose.rs
     - src-tauri/os/cairn-core/src/fleet/assignments.rs
-    - src-tauri/os/cairn-core/src/fleet/placement_facts.rs
+    - src-tauri/os/cairn-fleet/src/placement_facts.rs
+    - src-tauri/os/cairn-fleet/src/placement_record.rs
+    - src-tauri/os/cairn-fleet/src/queue.rs
+    - src-tauri/os/cairn-fleet/src/process_evidence.rs
     - src-tauri/os/cairn-core/src/fleet/health.rs
     - src-tauri/os/cairn-core/src/fleet/requirements.rs
     - src-tauri/os/cairn-core/src/fleet/operator_act.rs
@@ -572,10 +596,13 @@ checks:
     - src-tauri/os/cairn-core/src/fleet/preview_batch.rs
     - src-tauri/os/cairn-core/src/fleet/check_adoptions.rs
     - src-tauri/os/cairn-core/src/fleet/drain_projection.rs
+    - src-tauri/os/cairn-fleet/src/admission_policy.rs
+    - src-tauri/os/cairn-fleet/src/drain_projection.rs
     - src-tauri/os/cairn-core/src/fleet/inference.rs
+    - src-tauri/os/cairn-fleet/src/model_room.rs
     - src-tauri/os/cairn-core/src/fleet/residency.rs
-    - src-tauri/os/cairn-core/src/fleet/resident_relay.rs
-    - src-tauri/os/cairn-core/src/fleet/service_placement.rs
+    - src-tauri/os/cairn-fleet/src/resident_relay.rs
+    - src-tauri/os/cairn-fleet/src/service_placement.rs
     - src-tauri/os/cairn-common/src/executor_protocol.rs
     - src-tauri/os/cairn-common/src/wire_vocabulary.rs
     - src-tauri/cairn-transport/src/routes/executor.rs
@@ -1235,7 +1262,7 @@ checks:
   # three crates' closures, dev-dependencies included (cairn/5268).
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-fleet -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-fleet/test-utils,cairn-fleet/internal-api,cairn-mcp/test-utils,cairn-pr/test-utils
     executor:
       requiredToolchains:
       - rust
@@ -1249,6 +1276,7 @@ checks:
     - rust:cairn-common
     - rust:cairn-core
     - rust:cairn-core-base
+    - rust:cairn-fleet
     - rust:cairn-mcp
     - rust:cairn-pr
     mainCadence:
@@ -1946,6 +1974,7 @@ extraInputs:
   rust:cairn-core:
   # Handoff audits compare the stored projections with the engine's transition sites.
   - src-tauri/os/cairn-core-base/src/jobs/queries.rs
+  - src-tauri/os/cairn-fleet/src/project_services/rows.rs
   # Permission reply census inspects the callback dispatcher's handler call sites.
   - src-tauri/os/cairn-mcp/src/**
   - src-tauri/os/cairn-pr/src/action_node.rs
@@ -1967,10 +1996,7 @@ extraInputs:
   - packages/*/tsconfig.json
   - web/package.json
   - web/tsconfig.json
-  # project_services tests embed the project's example services; approvals
-  # tests share the runner-route contract with the phone.
-  - .cairn/services/echo/**
-  - .cairn/services/judge/**
+  # Approvals tests share the runner-route contract with the phone.
   - fixtures/approvals/runner-routes-v1.json
   # The iOS wire generator example embeds the companion protocol it renders.
   - src-tauri/os/cairn-common/src/companion_protocol.rs
@@ -1989,6 +2015,12 @@ extraInputs:
   # fleet/tests/workspace_source.rs runs the shared runner helper against a
   # sealed Workspace payload and a planted checkout declaration.
   - scripts/lib/extra-inputs.ts
+  rust:cairn-fleet:
+  - bench/execution-placement/preregistration.json
+  - .cairn/services/echo/**
+  - .cairn/services/judge/**
+  - src-tauri/packs/axon/services/axon/service.yaml
+  - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
   rust:cairn-core-base:
   # The text-template contract cases the frontend's renderer shares.
   - src/test/fixtures/text-template.json
@@ -2029,8 +2061,8 @@ extraInputs:
   - fixtures/pq/**
   rust:cairn-db:
   # The fleet plan audit reads the production query literals.
-  - src-tauri/os/cairn-core/src/fleet/runner_events.rs
-  - src-tauri/os/cairn-core/src/fleet/absence.rs
+  - src-tauri/os/cairn-fleet/src/runner_events.rs
+  - src-tauri/os/cairn-fleet/src/absence.rs
   # render.rs pins its output to the read batch renderer's.
   - src-tauri/os/cairn-mcp/src/handlers/read/batch.rs
   rust:cairn-exec:

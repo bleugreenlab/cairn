@@ -1434,7 +1434,7 @@ impl RebuildConsumer {
         let unshown = unshown_migrations(applied, shown);
         match ledger::record_unshown_migrations(&orch.db.local, id, unshown.clone()).await {
             Ok(true) => {
-                use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
+                use cairn_fleet::runner_events::{RunnerEvent, RunnerEventKind};
                 orch.fleet.runner_events().record(
                     RunnerEvent::new(RunnerEventKind::AppVersionChanged).detail(json!({
                         "rebuild": id,

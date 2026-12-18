@@ -127,7 +127,7 @@ async fn scrape_once(orch: &Orchestrator, client: &reqwest::Client) -> Result<()
         windows()
             .entry(id.clone())
             .or_default()
-            .record(&url, crate::fleet::unix_time_ms(), sample);
+            .record(&url, cairn_fleet::unix_time_ms(), sample);
     }
     Ok(())
 }

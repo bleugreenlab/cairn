@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::rules::{Acquirable, Resident};
 use super::settings::{relative, Ms};
-use crate::fleet::pools::PoolKey;
+use cairn_fleet::pools::PoolKey;
 
 /// A request's id, assigned by the store.
 pub type RequestId = i64;

@@ -340,7 +340,7 @@ impl Rekey {
             .process_env
             .iter()
             .filter(|(name, _)| {
-                CHECK_CONTENT_TRANSPORTS
+                cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS
                     .iter()
                     .any(|(content, _)| name == content)
             })
@@ -680,7 +680,7 @@ mod tests {
                 format!("{}{base}✓", "b".repeat(1 << 20)),
             ),
             (
-                crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV.into(),
+                cairn_fleet::check_declaration::LINT_BASELINE_CONTENT_ENV.into(),
                 String::new(),
             ),
         ]

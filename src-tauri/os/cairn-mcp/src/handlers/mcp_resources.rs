@@ -9,10 +9,11 @@ use cairn_core::config::mcp_tools::{
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::gateway::{
-    McpConnectionState, McpConnectionStatus, McpGateway, McpToolCatalog, McpToolDef,
+    McpConnectionState, McpConnectionStatus, McpGateway, McpToolCatalog,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::project_services::supervisor::machine::MachineServiceInstance;
+use cairn_fleet::project_services::machine::MachineServiceInstance;
+use cairn_fleet::project_services::machine::McpToolDef;
 use std::collections::HashMap;
 
 pub struct McpCaller {
@@ -125,8 +126,7 @@ pub async fn handle_mcp_read(
                      machine's tools."
                 ));
             }
-            let instances =
-                cairn_core::internal::project_services::supervisor::machine::instances(orch, &key);
+            let instances = cairn_fleet::project_services::machine::instances(orch, &key);
             return Ok(describe_machine_service(
                 server,
                 &key,
@@ -146,7 +146,7 @@ pub async fn handle_mcp_read(
     match (server, resource) {
         (None, _) => {
             let instances_for = |key: &MachineServiceKey| {
-                cairn_core::internal::project_services::supervisor::machine::instances(orch, key)
+                cairn_fleet::project_services::machine::instances(orch, key)
             };
             Ok(list_servers(gateway.as_ref(), &read, servers, &instances_for).await)
         }
@@ -1024,7 +1024,6 @@ fn unknown_server<V>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::gateway::McpToolDef;
 
     fn tool(name: &str, schema: serde_json::Value) -> McpToolDef {
         McpToolDef {
@@ -1528,7 +1527,7 @@ mod tests {
 
     fn machine(
         name: &str,
-        state: cairn_core::internal::project_services::supervisor::machine::InstanceState,
+        state: cairn_fleet::project_services::machine::InstanceState,
         tools: &[&str],
     ) -> MachineServiceInstance {
         MachineServiceInstance {
@@ -1570,7 +1569,7 @@ mod tests {
 
     #[test]
     fn a_machine_service_reads_as_one_section_per_machine_never_merged() {
-        use cairn_core::internal::project_services::supervisor::machine::InstanceState;
+        use cairn_fleet::project_services::machine::InstanceState;
         let out = describe_machine_service(
             "axon",
             &"axon/axon".parse().unwrap(),

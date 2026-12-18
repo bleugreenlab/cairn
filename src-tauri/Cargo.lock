@@ -1186,6 +1186,8 @@ dependencies = [
  "cairn-config",
  "cairn-core-base",
  "cairn-db",
+ "cairn-domain",
+ "cairn-fleet",
  "cairn-inference",
  "cairn-models",
  "cairn-object-serve",
@@ -1277,6 +1279,7 @@ dependencies = [
  "cairn-db",
  "cairn-domain",
  "cairn-models",
+ "cairn-object-serve",
  "cairn-platform",
  "cairn-sandbox",
  "cairn-session",
@@ -1379,6 +1382,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-fleet"
+version = "0.14.3"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "cairn-attention",
+ "cairn-checkenv",
+ "cairn-codec",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-domain",
+ "cairn-models-types",
+ "cairn-packs",
+ "cairn-platform",
+ "cairn-uri",
+ "cairn-vcs",
+ "chrono",
+ "futures-util",
+ "log",
+ "rand 0.8.5",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-image-wire"
 version = "0.14.3"
 dependencies = [
@@ -1434,6 +1471,7 @@ dependencies = [
  "cairn-core",
  "cairn-core-base",
  "cairn-db",
+ "cairn-fleet",
  "cairn-models",
  "cairn-packs",
  "cairn-platform",
@@ -1610,6 +1648,7 @@ dependencies = [
  "cairn-core",
  "cairn-core-base",
  "cairn-db",
+ "cairn-fleet",
  "cairn-platform",
  "cairn-uri",
  "cairn-vcs",
@@ -1655,6 +1694,7 @@ dependencies = [
  "cairn-core",
  "cairn-core-base",
  "cairn-db",
+ "cairn-fleet",
  "cairn-inference",
  "cairn-mcp",
  "cairn-models",
@@ -1974,6 +2014,7 @@ dependencies = [
  "cairn-core",
  "cairn-core-base",
  "cairn-db",
+ "cairn-fleet",
  "cairn-inference",
  "cairn-mcp",
  "cairn-models",

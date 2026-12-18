@@ -113,7 +113,7 @@ pub struct BatchControl {
     pub request_id: String,
     pub commits: bool,
     /// Wakes pre-placement waits; claimed attempts still settle from the fleet.
-    pub stop_placement: crate::fleet::PlacementStop,
+    pub stop_placement: cairn_fleet::execution_lifetime::PlacementStop,
     /// Whether settlement (and with it publication) has begun, or the call
     /// abandoned the batch first. Exactly one of the two wins.
     settle_gate: std::sync::atomic::AtomicU8,
@@ -257,7 +257,7 @@ impl Drop for PendingHold<'_> {
 
 /// How long a machine that claimed a batch waits, holding its resources, for
 /// the runner to bind the batch's branch before the claim is withdrawn.
-pub(crate) const GRANT_BINDING_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+use cairn_fleet::host::GRANT_BINDING_BUDGET;
 
 /// Test hands on the two clocks a grant timeout races: the durable bind's
 /// database COMMIT, and the dispatcher's [`GRANT_BINDING_BUDGET`]. Each is
@@ -376,7 +376,55 @@ struct ItemProgress {
     stops_at_first_failure: bool,
 }
 
+struct DispatchGrantBinding<'a> {
+    control: &'a BatchControl,
+    orch: &'a Orchestrator,
+}
+
+impl cairn_fleet::host::GrantBinding for DispatchGrantBinding<'_> {
+    fn set_waiting(&self, reason: String) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(self.control.set_waiting(reason))
+    }
+
+    fn record_claim(&self, reservation: &cairn_common::executor_protocol::ResourceReservation) {
+        self.control.record_claim(reservation);
+    }
+
+    fn bind_at_grant<'a>(
+        &'a self,
+        request: &'a mut CellRequest,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), cairn_fleet::host::GrantBindingError>> {
+        Box::pin(self.control.bind_at_grant(self.orch, request))
+    }
+
+    fn grant_binding_budget(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(self.control.grant_binding_budget())
+    }
+
+    fn discard_ungranted(&self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.control.discard_ungranted(self.orch))
+    }
+
+    fn accept_grant(&self) {
+        self.control.accept_grant();
+    }
+
+    fn record_release(&self, alone_waited_ms: Option<u64>) {
+        self.control.record_release(alone_waited_ms);
+    }
+}
+
 impl BatchControl {
+    pub fn fleet_grant_binding<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
+    ) -> impl cairn_fleet::host::GrantBinding + 'a {
+        DispatchGrantBinding {
+            control: self,
+            orch,
+        }
+    }
+
     /// The batch's handle, which reads its whole lifecycle, as its owner's
     /// reader resolves it ([`detached::batch_handle`]).
     pub fn handle(&self) -> String {
@@ -405,7 +453,7 @@ impl BatchControl {
         std::sync::Arc::new(Self {
             request_id: request_id.to_string(),
             commits,
-            stop_placement: crate::fleet::PlacementStop::default(),
+            stop_placement: cairn_fleet::execution_lifetime::PlacementStop::default(),
             settle_gate: std::sync::atomic::AtomicU8::new(SETTLE_RUNNING),
             facts: std::sync::Mutex::new(BatchFacts {
                 store_lock: None,
@@ -872,12 +920,12 @@ impl BatchControl {
     /// Record, once, where the batch stood when it was stopped: claimed by a
     /// machine, or the wait it had not got past (the fleet queue's account of
     /// an admitted request, or the stage's own of one not yet admitted).
-    fn note_stopped(&self, fleet: &crate::fleet::Fleet) {
-        if fleet.claimed_executor_of(&self.request_id).is_some() {
+    fn note_stopped(&self, host: &dyn cairn_fleet::project_services::runs::BatchStopHost) {
+        if host.claimed(&self.request_id) {
             self.note_claimed();
             return;
         }
-        let wait = fleet
+        let wait = host
             .unplaced_wait(&self.request_id)
             .or_else(|| self.unplaced())
             .unwrap_or_else(|| "not yet in the placement queue".to_string());
@@ -1009,8 +1057,8 @@ impl BatchControl {
         &self,
         orch: &Orchestrator,
         request: &mut CellRequest,
-    ) -> Result<(), crate::fleet::GrantBindingError> {
-        use crate::fleet::GrantBindingError::{Permanent, Retry};
+    ) -> Result<(), cairn_fleet::host::GrantBindingError> {
+        use cairn_fleet::host::GrantBindingError::{Permanent, Retry};
         // Leave time for durable cleanup inside the outer claiming-machine budget.
         // Both fair queues share this deadline, including pre-lock lookup time.
         let queue_deadline = tokio::time::Instant::now()
@@ -1523,9 +1571,13 @@ impl BatchControl {
     /// batch stopped by its ceiling reports through the ordinary
     /// cancelled-outcome tail.
     pub fn stop(&self, orch: &Orchestrator) {
-        self.note_stopped(&orch.fleet);
+        self.stop_on(orch);
+    }
+
+    fn stop_on(&self, host: &dyn cairn_fleet::project_services::runs::BatchStopHost) {
+        self.note_stopped(host);
         self.stop_placement.stop();
-        orch.cancel_cell_request(&self.request_id);
+        host.cancel(&self.request_id);
     }
 }
 
@@ -1541,9 +1593,9 @@ pub const UNSTEERED_FOR_NOTICE: &str = "a notice from Cairn never answers a run 
 
 /// A delegated run's batch stops the way its own call would: its items are
 /// interrupted as cancelled, then its placement and fleet request end.
-impl crate::project_services::authority::BatchStop for BatchControl {
-    fn stop(&self, orch: &crate::orchestrator::Orchestrator) {
+impl cairn_fleet::project_services::runs::BatchStop for BatchControl {
+    fn stop(&self, host: &dyn cairn_fleet::project_services::runs::BatchStopHost) {
         self.interrupt(Interruption::Cancelled("the call ended".into()));
-        BatchControl::stop(self, orch);
+        self.stop_on(host);
     }
 }

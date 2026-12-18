@@ -1863,15 +1863,7 @@ pub(crate) fn grouped_lane_progress(
     Some(progress)
 }
 
-/// A duration as a reader wants it: `42s`, `4m 12s`, `15h 41m`.
-pub fn human_duration(ms: u64) -> String {
-    let seconds = ms / 1_000;
-    match seconds {
-        0..=59 => format!("{seconds}s"),
-        60..=3_599 => format!("{}m {}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {}m", seconds / 3_600, (seconds % 3_600) / 60),
-    }
-}
+use cairn_core_base::duration::human_duration;
 
 /// The head, and the fork point it was on, that a lane's verdict was recorded
 /// against when that head is not the node's current one.

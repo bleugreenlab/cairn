@@ -1767,7 +1767,7 @@ mod tests {
         issue_id: &str,
         within: std::time::Duration,
     ) -> Option<serde_json::Value> {
-        use cairn_core::internal::fleet::runner_events::RunnerEventKind;
+        use cairn_fleet::runner_events::RunnerEventKind;
         let deadline = std::time::Instant::now() + within;
         loop {
             let events = orch.fleet.runner_events();
@@ -2949,7 +2949,7 @@ mod tests {
     }
 
     async fn settled_event_count(orch: &Orchestrator, issue_id: &str) -> usize {
-        use cairn_core::internal::fleet::runner_events::RunnerEventKind;
+        use cairn_fleet::runner_events::RunnerEventKind;
         let events = orch.fleet.runner_events();
         if events.journal_state().attached {
             events.flush(std::time::Duration::from_secs(5));

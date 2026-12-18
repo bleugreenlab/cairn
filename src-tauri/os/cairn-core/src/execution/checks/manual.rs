@@ -273,7 +273,7 @@ pub(super) async fn capture_manual_check_coordinate(
             None => {
                 return own_logical_head(orch, row, check_name)
                     .await
-                    .map_err(Into::into)
+                    .map_err(Into::into);
             }
         },
         ManualCheckRevision::OwnHeadLiteral => {
@@ -910,7 +910,7 @@ pub(super) fn manual_check_batch_item(
     check: &CheckCommand,
     placement: &crate::execution::check_placement::EffectiveCheckPlacement,
     resource_class: CheckResourceClass,
-    memory_class: crate::execution::selection::MemoryClass,
+    memory_class: cairn_fleet::check_declaration::MemoryClass,
     timeout_ms: u64,
     infra_scopes: InfraScopes,
     transport_env: Vec<(String, String)>,
@@ -985,13 +985,13 @@ pub struct ManualConfiguredCheckResult {
     pub exit_code: Option<i32>,
     pub no_verdict: Option<ManualCheckNoVerdict>,
     #[serde(skip)]
-    pub(crate) left_running: Option<crate::fleet::LeftRunningAttempt>,
+    pub(crate) left_running: Option<cairn_fleet::execution_lifetime::LeftRunningAttempt>,
     #[serde(skip)]
     pub(crate) consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
     #[serde(skip)]
     pub(crate) stop_ending: super::StopEnding,
     #[serde(skip)]
-    pub(crate) cancelled: Option<crate::fleet::CancelCause>,
+    pub(crate) cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
     pub output_tail: String,
     pub executor: Option<CheckMachine>,
     pub verdict_platform: Option<String>,
@@ -1209,7 +1209,7 @@ pub(crate) struct ManualCheckRequest<'a> {
 }
 
 pub(crate) enum ManualSeat<'a> {
-    Chosen(crate::fleet::seat::CheckSeat),
+    Chosen(cairn_fleet::seat::CheckSeat),
     Requested(&'a super::requests::seat::SeatJudge),
 }
 
@@ -1218,7 +1218,7 @@ impl ManualSeat<'_> {
         self,
         orch: &Orchestrator,
         judged_commit: &str,
-    ) -> (crate::fleet::seat::CheckSeat, Option<RequestedSeat>) {
+    ) -> (cairn_fleet::seat::CheckSeat, Option<RequestedSeat>) {
         match self {
             Self::Chosen(seat) => (seat, None),
             Self::Requested(judge) => {
@@ -1558,7 +1558,7 @@ fn recorded_outcome(
         cached: false,
         duration_ms: row.i64(11)?,
         suppressed_after: None,
-        recorded: Some(crate::execution::cache::RecordedCheckObservation {
+        recorded: Some(cairn_domain::RecordedCheckObservation {
             id: row.text(0)?,
             number: u64::try_from(row.i64(1)?).unwrap_or_default(),
             ran_at: row.i64(6)?,
@@ -1747,7 +1747,10 @@ pub(crate) async fn execute_adopted_check_item(
         || claim.input_hashes.get(item_index) != Some(&recording.input_hash)
         || claim.commit_sha != recording.evaluated_commit
     {
-        return Err(format!("request {} item {item_index} recording contract disagrees with its granted suite, input hash, or commit", claim.request_id));
+        return Err(format!(
+            "request {} item {item_index} recording contract disagrees with its granted suite, input hash, or commit",
+            claim.request_id
+        ));
     }
     let project_key = db
         .query_opt_text(
@@ -1966,7 +1969,7 @@ pub(crate) struct CheckRunProducer {
     pub(crate) tool_use_id: String,
     pub(crate) node_kind: String,
     pub(crate) owner_job_id: Option<String>,
-    pub(crate) seat: crate::fleet::seat::CheckSeat,
+    pub(crate) seat: cairn_fleet::seat::CheckSeat,
 }
 
 #[derive(Clone)]
@@ -1981,7 +1984,7 @@ pub(super) struct ContractSubmission {
     node_kind: String,
     priority: CellPriority,
     pub(super) item: PlannedCheckBatchItem,
-    seat: crate::fleet::seat::CheckSeat,
+    seat: cairn_fleet::seat::CheckSeat,
 }
 
 impl ContractSubmission {
@@ -2419,7 +2422,7 @@ pub(crate) async fn recover_manual_check_result(
             cached: row.text(3)? == "cached",
             duration_ms: row.i64(16)?,
             suppressed_after: None,
-            recorded: Some(crate::execution::cache::RecordedCheckObservation {
+            recorded: Some(cairn_domain::RecordedCheckObservation {
                 id: row.text(5)?, number: u64::try_from(row.i64(6)?).unwrap_or_default(),
                 ran_at: row.i64(10)?, environment_fingerprint,
                 executor_id: executor_id.clone(), reusable: row.i64(9)? != 0,

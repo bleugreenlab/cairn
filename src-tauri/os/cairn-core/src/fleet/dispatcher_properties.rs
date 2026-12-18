@@ -14,7 +14,7 @@
 //! needs are read from the profile store off the runtime, and a paused clock
 //! jumps to the next timer, a waiting request's horizon, while they are.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant as StdInstant;
 
 use cairn_common::executor_protocol::{
@@ -178,7 +178,7 @@ fn new_entry(request: &CellRequest) -> queue::NewEntry {
         interactive: false,
         execution_residency: None,
         hosted_work: None,
-        seat: crate::fleet::seat::Seat::Ordinary,
+        seat: cairn_fleet::seat::Seat::Ordinary,
     }
 }
 
@@ -895,7 +895,7 @@ async fn join(
     plan: Option<Arc<ReservationPlan>>,
 ) -> (
     super::assignments::JoinedDispatcher,
-    Result<mpsc::UnboundedReceiver<super::assignments::Delivery>, CellOutcome>,
+    Result<mpsc::UnboundedReceiver<cairn_fleet::placement_state::Delivery>, CellOutcome>,
 ) {
     let (entry_id, waiter) = fleet
         .queue
@@ -916,8 +916,8 @@ async fn join(
 
 /// The next thing `deliveries` is told, within ten seconds.
 async fn next_delivery(
-    deliveries: &mut mpsc::UnboundedReceiver<super::assignments::Delivery>,
-) -> super::assignments::Delivery {
+    deliveries: &mut mpsc::UnboundedReceiver<cairn_fleet::placement_state::Delivery>,
+) -> cairn_fleet::placement_state::Delivery {
     tokio::time::timeout(Duration::from_secs(10), deliveries.recv())
         .await
         .expect("the dispatcher tells the entry something within ten seconds")
@@ -983,7 +983,7 @@ async fn a_room_frame_repeating_its_figures_offers_work_admit_turned_away() {
     clock.stage(0, 0);
     announce(&fleet, "x", room(8, 500));
     match next_delivery(&mut deliveries).await {
-        super::assignments::Delivery::Assigned(assignment) => {
+        cairn_fleet::placement_state::Delivery::Assigned(assignment) => {
             assert_eq!(assignment.executor_id, "x")
         }
         other => panic!("{other:?}"),
@@ -1102,7 +1102,7 @@ async fn an_unanswered_offer_cools_the_machine_down_for_the_next_request() {
     let cooled_at = StdInstant::now();
     assert!(matches!(
         fleet.lock_connections()["silent"].offer_silence,
-        Some(super::selection::OfferSilence { strikes: 1, .. })
+        Some(cairn_fleet::eligibility::OfferSilence { strikes: 1, .. })
     ));
 
     // Both machines have room; only the one that answers is chosen.
@@ -1130,7 +1130,7 @@ async fn an_unanswered_offer_cools_the_machine_down_for_the_next_request() {
     until("the probe's silence is a second strike", || {
         matches!(
             fleet.lock_connections()["silent"].offer_silence,
-            Some(super::selection::OfferSilence { strikes: 2, .. })
+            Some(cairn_fleet::eligibility::OfferSilence { strikes: 2, .. })
         )
     })
     .await;
@@ -1199,7 +1199,7 @@ async fn work_joining_while_its_machine_is_braked_or_provisioning_waits_for_it()
         };
         announce(&fleet, "m", room(8, 500));
         match next_delivery(&mut deliveries).await {
-            super::assignments::Delivery::Assigned(assignment) => {
+            cairn_fleet::placement_state::Delivery::Assigned(assignment) => {
                 assert_eq!(assignment.executor_id, "m", "{condition}")
             }
             other => panic!("{condition}: {other:?}"),
@@ -1286,7 +1286,7 @@ async fn the_deadline_task_is_restarted_after_a_panic_and_deadlines_still_fire()
         assert!(
             matches!(
                 next_delivery(&mut deliveries).await,
-                super::assignments::Delivery::Expired(_)
+                cairn_fleet::placement_state::Delivery::Expired(_)
             ),
             "entry {n} expires at its horizon"
         );
@@ -1313,7 +1313,7 @@ async fn a_request_re_driven_at_boot_before_any_machine_attaches_lands_when_one_
     candidacy(&fleet, &joined.entry_id, &["m"]).await;
     announce(&fleet, "m", room(8, 500));
     match next_delivery(&mut deliveries).await {
-        super::assignments::Delivery::Assigned(assignment) => {
+        cairn_fleet::placement_state::Delivery::Assigned(assignment) => {
             assert_eq!(assignment.executor_id, "m")
         }
         other => panic!("{other:?}"),
@@ -1527,7 +1527,7 @@ fn publisher_raw(fleet: &Fleet) -> (Option<u64>, Option<CompileSlots>) {
 fn still_queued(
     fleet: &Fleet,
     entry_id: &str,
-    deliveries: &mut mpsc::UnboundedReceiver<super::assignments::Delivery>,
+    deliveries: &mut mpsc::UnboundedReceiver<cairn_fleet::placement_state::Delivery>,
 ) {
     assert!(
         matches!(
@@ -1538,7 +1538,10 @@ fn still_queued(
     );
     while let Ok(delivery) = deliveries.try_recv() {
         assert!(
-            !matches!(delivery, super::assignments::Delivery::Assigned(_)),
+            !matches!(
+                delivery,
+                cairn_fleet::placement_state::Delivery::Assigned(_)
+            ),
             "every room is braked: {delivery:?}"
         );
     }
@@ -1588,7 +1591,7 @@ async fn a_sibling_census_warming_the_shared_hour_makes_the_publisher_a_candidat
     {
         let connections = fleet.lock_connections();
         assert_eq!(
-            super::selection::effective_standing_bytes(
+            cairn_fleet::connection::effective_standing_bytes(
                 &connections["publisher"],
                 host_memory::elapsed_ms()
             ),
@@ -1774,7 +1777,7 @@ async fn the_publication_waits_for_shared_room_then_is_assigned_once_the_sibling
         },
     ));
     match next_delivery(&mut deliveries).await {
-        super::assignments::Delivery::Assigned(assignment) => {
+        cairn_fleet::placement_state::Delivery::Assigned(assignment) => {
             assert_eq!(assignment.executor_id, "publisher")
         }
         other => panic!("{other:?}"),

@@ -3,6 +3,10 @@
 use super::*;
 use crate::execution::cache::ObservationWriteError;
 use cairn_core_base::storage::{check_lane_adoptions as store, LocalDb};
+use cairn_fleet::execution_lifetime::{
+    CellPlacement, ExecutedRequest, LeftRunningAttempt, UnboundResult,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How long a retained remote check result waits before retrying a durable
 /// write the store did not commit for a transient reason. The result stays
@@ -135,7 +139,7 @@ impl Drop for CheckConsumerGuard {
             .host_runtime
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok());
-        crate::orchestrator::spawn_onto(
+        cairn_common::task::spawn_onto(
             runtime.as_ref(),
             async move {
                 loop {
@@ -144,16 +148,28 @@ impl Drop for CheckConsumerGuard {
                     {
                         return;
                     }
-                    match fleet.withdraw_check_consumer(&identity.physical, &identity.check_name, &identity.consumer,
-                    &identity.consumer_ref, "live consumer dropped before its projection and delivery completed").await {
-                    Ok(()) => return,
-                    Err(error) => log::error!("check_lane_adoption_waiters exact consumer withdrawal failed: {error}; no acknowledgement is authorized; retrying"),
-                }
+                    match fleet
+                        .withdraw_check_consumer(
+                            &identity.physical,
+                            &identity.check_name,
+                            &identity.consumer,
+                            &identity.consumer_ref,
+                            "live consumer dropped before its projection and delivery completed",
+                        )
+                        .await
+                    {
+                        Ok(()) => return,
+                        Err(error) => log::error!(
+                            "check_lane_adoption_waiters exact consumer withdrawal failed: {error}; no acknowledgement is authorized; retrying"
+                        ),
+                    }
                     tokio::time::sleep(RETAINED_RESULT_RETRY).await;
                 }
             },
             || {
-                log::error!("check consumer withdrawal retry could not start; its durable row remains unacknowledged")
+                log::error!(
+                    "check consumer withdrawal retry could not start; its durable row remains unacknowledged"
+                )
             },
         );
     }
@@ -709,7 +725,11 @@ impl Fleet {
         }
         match store::insert_grant(&db, &claim, &consumers).await {
             Ok(()) => {
-                self.deferred_acks.lock().unwrap().entry(identity.0.clone()).or_default();
+                self.deferred_acks
+                    .lock()
+                    .unwrap()
+                    .entry(identity.0.clone())
+                    .or_default();
                 let mut state = self.check_adoptions.lock().unwrap();
                 state.consumers.insert(identity.clone(), consumers);
                 state.claims.insert(identity.clone(), claim);
@@ -717,7 +737,11 @@ impl Fleet {
                     *generation = Some(selected.generation);
                 }
             }
-            Err(error) => log::error!("check_lane_adoptions grant write failed for request {} attempt {}: {error}; this lane is not adoptable", identity.0, identity.1),
+            Err(error) => log::error!(
+                "check_lane_adoptions grant write failed for request {} attempt {}: {error}; this lane is not adoptable",
+                identity.0,
+                identity.1
+            ),
         }
     }
 
@@ -913,7 +937,7 @@ impl Fleet {
 
     pub(super) fn withdraw_check_purpose(
         &self,
-        key: &purpose::PurposeKey,
+        key: &cairn_fleet::purpose::PurposeKey,
         physical: &RequestIdentity,
     ) {
         if self.runner_stop.at().is_some() {
@@ -940,19 +964,23 @@ impl Fleet {
                 .host_runtime
                 .clone()
                 .or_else(|| tokio::runtime::Handle::try_current().ok());
-            crate::orchestrator::spawn_onto(
+            cairn_common::task::spawn_onto(
                 runtime.as_ref(),
                 async move {
                     loop {
                         match fleet.withdraw_purpose_consumer_once(&waiter).await {
-                        Ok(()) => return,
-                        Err(error) => log::error!("cadence purpose consumer withdrawal failed: {error}; no acknowledgement is authorized; retrying"),
-                    }
+                            Ok(()) => return,
+                            Err(error) => log::error!(
+                                "cadence purpose consumer withdrawal failed: {error}; no acknowledgement is authorized; retrying"
+                            ),
+                        }
                         tokio::time::sleep(RETAINED_RESULT_RETRY).await;
                     }
                 },
                 || {
-                    log::error!("cadence purpose withdrawal retry could not start; its durable row remains unacknowledged")
+                    log::error!(
+                        "cadence purpose withdrawal retry could not start; its durable row remains unacknowledged"
+                    )
                 },
             );
         }
@@ -988,7 +1016,7 @@ impl Fleet {
             };
             if shares
                 && self.purposes.lock().unwrap().is_live_holder(
-                    &purpose::PurposeKey::from_persisted(waiter.consumer_ref.clone()),
+                    &cairn_fleet::purpose::PurposeKey::from_persisted(waiter.consumer_ref.clone()),
                     &alias,
                 )
             {
@@ -1063,7 +1091,7 @@ impl Fleet {
             .host_runtime
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok());
-        crate::orchestrator::spawn_onto(
+        cairn_common::task::spawn_onto(
             runtime.as_ref(),
             async move {
                 let gate = fleet.check_adoptions.lock().unwrap().mutation.clone();
@@ -1120,7 +1148,10 @@ impl Fleet {
                     match result {
                         Ok(()) => return,
                         Err(error) => {
-                            log::error!("check_lane_adoptions {state_name} write failed for request {}: {error}; no cancellation or acknowledgement is authorized; retrying the original evidence", key.0);
+                            log::error!(
+                                "check_lane_adoptions {state_name} write failed for request {}: {error}; no cancellation or acknowledgement is authorized; retrying the original evidence",
+                                key.0
+                            );
                             #[cfg(test)]
                             if let Some(probe) = fleet
                                 .check_adoptions
@@ -1137,7 +1168,9 @@ impl Fleet {
                 }
             },
             || {
-                log::error!("check adoption evidence settlement could not start; no cancellation or acknowledgement is authorized")
+                log::error!(
+                    "check adoption evidence settlement could not start; no cancellation or acknowledgement is authorized"
+                )
             },
         );
     }
@@ -1448,7 +1481,7 @@ impl Fleet {
             .host_runtime
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok());
-        crate::orchestrator::spawn_onto(
+        cairn_common::task::spawn_onto(
             runtime.as_ref(),
             async move {
                 let _worker = worker;
@@ -1476,7 +1509,9 @@ impl Fleet {
                     match result {
                         Ok(()) => return,
                         Err(error) => {
-                            log::error!("terminal check consumer settlement failed: {error}; no acknowledgement is authorized; retrying the original completion evidence");
+                            log::error!(
+                                "terminal check consumer settlement failed: {error}; no acknowledgement is authorized; retrying the original completion evidence"
+                            );
                             #[cfg(test)]
                             if let Some(probe) = fleet
                                 .check_adoptions
@@ -1493,7 +1528,9 @@ impl Fleet {
                 }
             },
             || {
-                log::error!("terminal check settlement retry could not start; its result remains unacknowledged")
+                log::error!(
+                    "terminal check settlement retry could not start; its result remains unacknowledged"
+                )
             },
         );
     }
@@ -1628,7 +1665,9 @@ impl Fleet {
                     .unwrap_or_default();
                 let mut registry = self.purposes.lock().unwrap();
                 for waiter in purposes.iter().filter(|w| w.is_cadence_adopter()) {
-                    let purpose = purpose::PurposeKey::from_persisted(waiter.consumer_ref.clone());
+                    let purpose = cairn_fleet::purpose::PurposeKey::from_persisted(
+                        waiter.consumer_ref.clone(),
+                    );
                     let _ = registry.readopt(&purpose, &key);
                 }
                 drop(registry);
@@ -1674,7 +1713,7 @@ impl Fleet {
                 format!(
                     "{} was removed at {}: {evidence}",
                     claim.machine,
-                    purpose::stamp(unix_time_ms())
+                    cairn_fleet::purpose::stamp(unix_time_ms())
                 ),
                 true,
             );
@@ -1696,7 +1735,7 @@ impl Fleet {
                     .host_runtime
                     .clone()
                     .or_else(|| tokio::runtime::Handle::try_current().ok());
-                crate::orchestrator::spawn_onto(
+                cairn_common::task::spawn_onto(
                     runtime.as_ref(),
                     async move {
                         if let Err(error) = store::transition(
@@ -1710,11 +1749,16 @@ impl Fleet {
                         )
                         .await
                         {
-                            log::warn!("check_lane_adoptions shutdown write failed for request {}: {error}; its running claim remains adoptable", key.0);
+                            log::warn!(
+                                "check_lane_adoptions shutdown write failed for request {}: {error}; its running claim remains adoptable",
+                                key.0
+                            );
                         }
                     },
                     || {
-                        log::warn!("check shutdown write could not start; its running claim remains adoptable")
+                        log::warn!(
+                            "check shutdown write could not start; its running claim remains adoptable"
+                        )
                     },
                 );
             }
@@ -1755,7 +1799,9 @@ pub(super) async fn preload(state: &Arc<Mutex<CheckAdoptions>>, db: &Arc<LocalDb
                 state.claims.insert(key, claim);
             }
         }
-        Err(error) => log::error!("check_lane_adoptions boot preload failed: {error}; post-boot accounts use the existing Cancel path"),
+        Err(error) => log::error!(
+            "check_lane_adoptions boot preload failed: {error}; post-boot accounts use the existing Cancel path"
+        ),
     }
 }
 
@@ -1775,7 +1821,9 @@ pub(super) fn purpose_rows(state: &Arc<Mutex<CheckAdoptions>>) -> Vec<purpose::P
                 .flatten()
                 .filter(|w| w.is_cadence_adopter())
                 .map(move |waiter| purpose::PurposeDebtRow {
-                    key: purpose::PurposeKey::from_persisted(waiter.consumer_ref.clone()),
+                    key: cairn_fleet::purpose::PurposeKey::from_persisted(
+                        waiter.consumer_ref.clone(),
+                    ),
                     request: key.clone(),
                     state: purpose::DebtRowState::Live,
                     phase: purpose::ItemPhase::Dispatched,
@@ -1828,8 +1876,12 @@ mod tests {
             input_hashes: vec!["original-input".into()],
             recording_plans: vec![serde_json::json!({"fixture": true})],
             consumer: consumer.into(),
-            consumer_ref: purpose::PurposeKey::main_cadence("project", "rust-tests", "linux")
-                .to_string(),
+            consumer_ref: cairn_fleet::purpose::PurposeKey::main_cadence(
+                "project",
+                "rust-tests",
+                "linux",
+            )
+            .to_string(),
             executor_id: "remote-check".into(),
             machine: "remote-check".into(),
             granted_at_ms: 10,
@@ -2018,7 +2070,7 @@ mod tests {
             let key = identity(&claim);
             account(&fleet, &claim, true);
             assert!(fleet.purposes.lock().unwrap().is_live_holder(
-                &purpose::PurposeKey::from_persisted(claim.consumer_ref.clone()),
+                &cairn_fleet::purpose::PurposeKey::from_persisted(claim.consumer_ref.clone()),
                 &key
             ));
             assert!(!take_frames(&mut remote)
@@ -2343,7 +2395,7 @@ mod tests {
                         interactive: false,
                         execution_residency: None,
                         hosted_work: None,
-                        seat: crate::fleet::seat::Seat::Ordinary,
+                        seat: cairn_fleet::seat::Seat::Ordinary,
                     },
                     unix_time_ms(),
                 )
@@ -2363,7 +2415,8 @@ mod tests {
             );
             fleet.runner_stop.begin(50);
             drop(EntryDropGuard {
-                pool: fleet.clone(),
+                runtime: &fleet.runtime,
+                host: &fleet,
                 request_id: key.0.clone(),
                 attempt_id: key.1.clone(),
                 entry_id,
@@ -2420,7 +2473,7 @@ mod tests {
             .unwrap();
         preload(&fleet.check_adoptions, &db).await;
         fleet.withdraw_check_purpose(
-            &purpose::PurposeKey::from_persisted(source.consumer_ref),
+            &cairn_fleet::purpose::PurposeKey::from_persisted(source.consumer_ref),
             &old_key,
         );
         // The withdrawn cadence waiter no longer owns the old grant; the
@@ -2546,7 +2599,7 @@ mod tests {
                             waiter: a_tx,
                             priority: CellPriority::ReviewCheck,
                             requesting_job_id: None,
-                            seat: crate::fleet::seat::Seat::Ordinary,
+                            seat: cairn_fleet::seat::Seat::Ordinary,
                         },
                     ),
                     (
@@ -2555,7 +2608,7 @@ mod tests {
                             waiter: b_tx,
                             priority: CellPriority::ReviewCheck,
                             requesting_job_id: None,
-                            seat: crate::fleet::seat::Seat::Ordinary,
+                            seat: cairn_fleet::seat::Seat::Ordinary,
                         },
                     ),
                 ]),
@@ -2927,7 +2980,7 @@ mod tests {
             .await
             .unwrap();
         fleet.withdraw_check_purpose(
-            &purpose::PurposeKey::from_persisted(source.consumer_ref.clone()),
+            &cairn_fleet::purpose::PurposeKey::from_persisted(source.consumer_ref.clone()),
             &key,
         );
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -2961,7 +3014,9 @@ mod tests {
             if operator {
                 fleet
                     .authorize_purpose_overlap(
-                        &purpose::PurposeKey::from_persisted(source.consumer_ref.clone()),
+                        &cairn_fleet::purpose::PurposeKey::from_persisted(
+                            source.consumer_ref.clone(),
+                        ),
                         &key,
                         Some(&source.executor_id),
                         "operator",
@@ -3062,7 +3117,9 @@ mod tests {
                 "overlap" => {
                     fleet
                         .authorize_purpose_overlap(
-                            &purpose::PurposeKey::from_persisted(source.consumer_ref.clone()),
+                            &cairn_fleet::purpose::PurposeKey::from_persisted(
+                                source.consumer_ref.clone(),
+                            ),
                             &key,
                             Some(&source.executor_id),
                             "operator",
@@ -3190,6 +3247,7 @@ mod tests {
         request.placement_work_class = PlacementWorkClass::ReviewChecks;
         request.wait_horizon_unix_ms = u64::MAX;
         let item = PureVerdictBatchItem {
+            manual_request_id: None,
             result_identity: CheckResultIdentity {
                 project_id: physical.project_id.clone(),
                 check_name: "rust-tests".into(),
@@ -3215,6 +3273,7 @@ mod tests {
         };
         let follower_request = request.clone();
         let follower_item = PureVerdictBatchItem {
+            manual_request_id: None,
             result_identity: item.result_identity.clone(),
             process: item.process.clone(),
         };
@@ -3229,7 +3288,7 @@ mod tests {
                     item,
                     None,
                     None,
-                    crate::fleet::seat::CheckSeat::Ordinary,
+                    cairn_fleet::seat::CheckSeat::Ordinary,
                 )
                 .await;
             let outcomes = format!("{:?}", delivery.as_ref().map(|delivery| &delivery.outcome));
@@ -3357,7 +3416,7 @@ mod tests {
                         follower_item,
                         None,
                         None,
-                        crate::fleet::seat::CheckSeat::Ordinary,
+                        cairn_fleet::seat::CheckSeat::Ordinary,
                     )
                     .await
             });

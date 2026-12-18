@@ -10,7 +10,7 @@
 //! anyway; and the confined steps cannot even read the wrapper, so naming it as
 //! `RUSTC_WRAPPER` would fail the build before rustc ran. It is withheld here,
 //! not by the batch rule an operator act's goes through
-//! (`dispatch::takes_build_service_env`), because a preview's dependency fetch
+//! (`cairn_fleet::preparation::takes_build_service_env`), because a preview's dependency fetch
 //! runs as ordinary branch code with nothing on the batch to mark it a
 //! preview's.
 
@@ -54,7 +54,10 @@ impl Fleet {
         batch.runner_context_id = Some(runner_context_id.clone());
         request.required_peer_features = batch.required_peer_features();
         request.fenced_spawn = batch.spawns_fenced();
-        let outcome = match self.prepare_execution(orch, &mut request).await {
+        let outcome = match self
+            .prepare_execution(orch.residency_ports().as_ref(), &mut request)
+            .await
+        {
             Ok(mut prepared) => {
                 prepared.cell_client_env.clear();
                 self.execute_prepared(orch, request, Some(batch), prepared)

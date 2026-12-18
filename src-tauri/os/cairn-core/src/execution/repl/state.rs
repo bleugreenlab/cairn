@@ -58,7 +58,7 @@ pub struct ReplSession {
     pub(crate) alive: Arc<AtomicBool>,
     // WHY: A sender observing `alive == false` needs the exit detail already published.
     pub(crate) death: Arc<Mutex<ReplDeath>>,
-    pub(crate) _events: crate::fleet::ResidentProcessSubscription,
+    pub(crate) _events: cairn_fleet::resident_relay::ResidentProcessSubscription,
     pub(crate) created_at: SystemTime,
     pub send_lock: tokio::sync::Mutex<()>,
     // WHY: Concurrent sends allocate before taking `send_lock`, so a database MAX would race.
@@ -80,7 +80,7 @@ impl ReplSession {
         responses: mpsc::Receiver<String>,
         alive: Arc<AtomicBool>,
         death: Arc<Mutex<ReplDeath>>,
-        events: crate::fleet::ResidentProcessSubscription,
+        events: cairn_fleet::resident_relay::ResidentProcessSubscription,
         start_seq: u64,
     ) -> Self {
         Self {

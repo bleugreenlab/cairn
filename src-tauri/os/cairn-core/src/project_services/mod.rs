@@ -8,108 +8,25 @@
 //! injection module.
 
 pub mod authority;
-pub mod declaration;
 pub(crate) mod host;
 pub mod launches;
-pub mod log;
-pub mod pack_source;
-pub mod protocol;
-pub mod rows;
-pub mod schedule;
+#[cfg(test)]
+use cairn_fleet::project_services::rows;
+
+pub async fn mint_service_run(
+    db: &cairn_core_base::storage::LocalDb,
+    project_id: &str,
+    job_id: &str,
+) -> Result<String, String> {
+    let run_id = cairn_fleet::project_services::rows::mint_run(db, project_id, job_id).await?;
+    crate::execution::resolution_cleanups::note_acquisition_logged(db, job_id).await;
+    Ok(run_id)
+}
 pub mod supervisor;
 pub mod thread_store;
 
 use crate::orchestrator::Orchestrator;
-
-/// `jobs.agent_config_id` of a service's job.
-pub(crate) const SERVICE_AGENT_CONFIG: &str = "service";
-/// `runs.start_mode` of every service run.
-pub(crate) const SERVICE_START_MODE: &str = "service";
-
-/// Who owns a service. The owner decides where its packages come from, what
-/// its home is, and who may write it and call it; everything else about a
-/// service (the supervisor, the protocol, the delegated authority of a call)
-/// is the same for both.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServiceOwner {
-    /// Declared in the project's selected config source: `.cairn/services/<id>/`
-    /// at the InTree base tip, or `services/<id>/` at Workspace store HEAD.
-    Project,
-    /// Written by one thread at `cairn:~/services/<name>`. `id` keys every
-    /// record the service has; `home` is the thread's address, for its home.
-    Thread {
-        id: String,
-        home: cairn_uri::ThreadHome,
-    },
-    /// Shipped by an installed pack and run on one machine the fleet row
-    /// (`buildSlots.machineServices`) selects it on: one cell per machine.
-    /// Belongs to no project. `key` is `pack:<pack>@<machine>`, held so
-    /// [`Self::key`] can lend it; build one with [`Self::pack`].
-    Pack {
-        pack: String,
-        machine: String,
-        key: String,
-    },
-}
-
-impl ServiceOwner {
-    /// The pack `pack`'s services on the machine `machine`.
-    pub(crate) fn pack(pack: &str, machine: &str) -> Self {
-        ServiceOwner::Pack {
-            pack: pack.to_string(),
-            machine: machine.to_string(),
-            key: format!("pack:{pack}@{machine}"),
-        }
-    }
-
-    pub fn thread_id(&self) -> Option<&str> {
-        match self {
-            ServiceOwner::Project | ServiceOwner::Pack { .. } => None,
-            ServiceOwner::Thread { id, .. } => Some(id),
-        }
-    }
-
-    /// The owner as one stored value: the thread's id, empty for the project,
-    /// or `pack:<pack>@<machine>` (`service_log.owner_thread`, and the
-    /// supervisor's cell key).
-    pub fn key(&self) -> &str {
-        match self {
-            ServiceOwner::Project => "",
-            ServiceOwner::Thread { id, .. } => id,
-            ServiceOwner::Pack { key, .. } => key,
-        }
-    }
-
-    /// The home a call from the owner itself acts for: the project, or the
-    /// owning thread. A scheduled call's `actingFor`.
-    pub(crate) fn acting_home(&self, project_key: &str) -> String {
-        match self {
-            ServiceOwner::Project => cairn_uri::build_project_uri(project_key),
-            ServiceOwner::Thread { home, .. } => cairn_uri::build_thread_uri(project_key, home),
-            ServiceOwner::Pack { machine, .. } => executor_uri(machine),
-        }
-    }
-
-    /// The service's home, which is also its resource.
-    pub fn home(&self, project_key: &str, service: &str) -> String {
-        match self {
-            ServiceOwner::Project => cairn_uri::build_project_service_uri(project_key, service),
-            ServiceOwner::Thread { home, .. } => {
-                cairn_uri::build_thread_service_uri(project_key, home, service)
-            }
-            ServiceOwner::Pack { machine, .. } => executor_uri(machine),
-        }
-    }
-}
-
-/// A machine service's home: the machine it runs on.
-fn executor_uri(machine: &str) -> String {
-    format!("cairn://executors/{machine}")
-}
-
-/// The one refusal every project-only path gives a machine service.
-pub(crate) const MACHINE_SERVICE_REFUSAL: &str =
-    "machine services are reached over MCP, not called as a service";
+use cairn_fleet::project_services::{log, ServiceOwner};
 
 /// Deliver a notice to a service's owning thread and wake it, once per
 /// `dedupe_key`: the one way a service reaches its thread's attention. Two
@@ -181,8 +98,8 @@ pub(crate) async fn notify_owner(
 /// The runner's project-services state, held on the orchestrator.
 #[derive(Default)]
 pub struct ProjectServices {
-    pub runs: authority::ServiceRuns,
-    pub supervisor: supervisor::ServiceSupervisor,
+    pub runs: cairn_fleet::project_services::runs::ServiceRuns,
+    pub supervisor: cairn_fleet::project_services::state::ServiceSupervisor,
 }
 
 impl std::fmt::Debug for ProjectServices {
@@ -220,7 +137,7 @@ pub async fn project_id_for_key(orch: &Orchestrator, key: &str) -> Result<String
 /// Record a refused tool call in the service's log.
 pub(crate) async fn note_refusal(
     orch: &Orchestrator,
-    run: &authority::ServiceRun,
+    run: &cairn_fleet::project_services::runs::ServiceRun,
     tool: &str,
     refusal: &str,
 ) {
@@ -230,8 +147,10 @@ pub(crate) async fn note_refusal(
     };
     let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
     let role = match &run.role {
-        authority::ServiceRunRole::Standing => serde_json::json!({"role": "standing"}),
-        authority::ServiceRunRole::Delegated {
+        cairn_fleet::project_services::runs::ServiceRunRole::Standing => {
+            serde_json::json!({"role": "standing"})
+        }
+        cairn_fleet::project_services::runs::ServiceRunRole::Delegated {
             caller_kind,
             acting_for,
             scope,
@@ -240,10 +159,10 @@ pub(crate) async fn note_refusal(
             "callerKind": caller_kind.as_str(),
             "actingFor": acting_for,
             "scope": match scope {
-                authority::DelegatedScope::ProjectAgent { .. } => "project_agent",
-                authority::DelegatedScope::Owner { .. } => "owner",
-                authority::DelegatedScope::PageCall { .. } => "page_call",
-                authority::DelegatedScope::Empty { .. } => "empty",
+                cairn_fleet::project_services::runs::DelegatedScope::ProjectAgent { .. } => "project_agent",
+                cairn_fleet::project_services::runs::DelegatedScope::Owner { .. } => "owner",
+                cairn_fleet::project_services::runs::DelegatedScope::PageCall { .. } => "page_call",
+                cairn_fleet::project_services::runs::DelegatedScope::Empty { .. } => "empty",
             },
         }),
     };
@@ -263,15 +182,21 @@ pub(crate) async fn note_refusal(
 
 /// Record a tool target a call invoked (an MCP tool or a skill script) in the
 /// service's log: every one the owner scope admits is a row naming it.
-pub(crate) async fn note_target(orch: &Orchestrator, run: &authority::ServiceRun, target: &str) {
+pub(crate) async fn note_target(
+    orch: &Orchestrator,
+    run: &cairn_fleet::project_services::runs::ServiceRun,
+    target: &str,
+) {
     let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, &run.project_id).await
     else {
         return;
     };
     let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
     let acting_for = match &run.role {
-        authority::ServiceRunRole::Delegated { acting_for, .. } => acting_for.as_str(),
-        authority::ServiceRunRole::Standing => "",
+        cairn_fleet::project_services::runs::ServiceRunRole::Delegated { acting_for, .. } => {
+            acting_for.as_str()
+        }
+        cairn_fleet::project_services::runs::ServiceRunRole::Standing => "",
     };
     let entry = log::LogEntry {
         project_id: &run.project_id,
@@ -287,20 +212,49 @@ pub(crate) async fn note_target(orch: &Orchestrator, run: &authority::ServiceRun
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-pub mod testing {
-    use cairn_core_base::storage::LocalDb;
+use std::path::PathBuf;
 
-    /// Project `p`, key `cairn`, in the migrated default workspace.
-    pub async fn seed_project(db: &LocalDb) {
-        db.execute(
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
-             VALUES ('p', 'default', 'Cairn', 'cairn', '/tmp/cairn', 'main', 1, 1)",
-            (),
-        )
+pub(crate) async fn resolve_base_tip(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<cairn_fleet::project_services::declaration::BaseTipSource, String> {
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
-        .unwrap();
+        .map_err(|error| error.to_string())?;
+    let repo_path = crate::orchestrator::base_advance::load_project_repo_path(&orch.db, project_id)
+        .await?
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| format!("project {project_id} has no repository"))?;
+    let branch = crate::orchestrator::base_advance::load_project_default_branch(
+        &db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await?
+    .filter(|branch| !branch.is_empty())
+    .ok_or_else(|| format!("project {project_id} has no default branch"))?;
+    let repo_root = PathBuf::from(&repo_path);
+    // WHY: Checked here because git, spawned in a missing directory, reports
+    // only "No such file or directory", naming neither the path nor why.
+    if !tokio::fs::try_exists(&repo_root).await.unwrap_or(false) {
+        return Err(format!(
+            "project {project_id}'s repository {repo_path} does not exist"
+        ));
     }
+    // WHY: A service is code the repository ships, so an untrusted project's
+    // `.cairn/services` are not in force.
+    if !crate::config::library::trust::is_trusted(&repo_root) {
+        return Err(crate::config::library::untrusted_config_reason(
+            &repo_root,
+            "Its services",
+        ));
+    }
+    let commit = crate::projects::codemap::head_commit(orch, &repo_root, &branch).await?;
+    tokio::task::spawn_blocking(move || {
+        cairn_fleet::project_services::declaration::BaseTipSource::at_commit(repo_root, commit)
+    })
+    .await
+    .map_err(|error| format!("service source open task failed: {error}"))?
 }
 
 #[cfg(test)]
@@ -312,13 +266,14 @@ mod tests {
     /// snapshot must not fall through to "no fence configured".
     #[tokio::test]
     async fn a_service_run_is_always_fenced_deny() {
-        let (orch, _config) = crate::fleet::service_placement::tests::attached_orchestrator().await;
+        let (orch, _config) =
+            crate::fleet::service_placement_testing::tests::attached_orchestrator().await;
         let db = orch.db.local.clone();
-        testing::seed_project(&db).await;
+        cairn_fleet::project_services::testing::seed_project(&db).await;
         let job = rows::ensure_service_job(&db, "p", &ServiceOwner::Project, "echo")
             .await
             .unwrap();
-        let run = rows::mint_run(&db, "p", &job).await.unwrap();
+        let run = mint_service_run(&db, "p", &job).await.unwrap();
         assert_eq!(
             crate::authorization::fence::resolve_fence_policy(&orch, Some(&run)).await,
             Some(Fence::Deny)
@@ -326,7 +281,7 @@ mod tests {
 
         // A service run the supervisor does not hold is refused at the gate,
         // never served as an ordinary agent run; an ordinary run passes.
-        let request = |run_id: &str| crate::callback::types::McpCallbackRequest {
+        let request = |run_id: &str| cairn_common::protocol::CallbackRequest {
             tool: "read_batch".into(),
             payload: serde_json::json!({"paths": ["cairn://help"]}),
             run_id: Some(run_id.to_string()),

@@ -18,9 +18,9 @@ use cairn_core::config::pack::{
     self, ItemRuns, PackItem, PackItemKind, PackLock, PackManifest, PackSourceKind, UpstreamRef,
 };
 use cairn_core::internal::library::{LibraryContext, PendingUpdate, RuntimeChange};
-use cairn_core::internal::project_services::declaration::{Placement, Transport};
-use cairn_core::internal::project_services::pack_source::declared_machine_service;
-use cairn_core::internal::project_services::supervisor::machine::HOST_MACHINE;
+use cairn_fleet::project_services::declaration::{Placement, Transport};
+use cairn_fleet::project_services::machine::HOST_MACHINE;
+use cairn_fleet::project_services::pack_source::declared_machine_service;
 
 struct LibraryOffer {
     source: LibrarySource,

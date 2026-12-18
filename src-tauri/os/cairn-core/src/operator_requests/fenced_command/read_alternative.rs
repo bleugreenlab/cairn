@@ -292,7 +292,7 @@ pub async fn serve_filing(
     let home = cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
         .await
         .unwrap_or_default();
-    use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
+    use cairn_fleet::runner_events::{RunnerEvent, RunnerEventKind};
     orch.fleet.runner_events().record(
         RunnerEvent::new(RunnerEventKind::FencedCommandServedByRead)
             .cause(format!("{home}: {uri}"))

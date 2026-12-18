@@ -2,6 +2,8 @@ mod action;
 mod agent;
 pub mod allotment;
 mod artifact;
+mod check_result;
+pub use check_result::{CheckResultIdentity, RecordedCheckObservation};
 mod common;
 mod context_tokens;
 mod docs;

@@ -123,7 +123,6 @@ mod dev_instances;
 mod durable_content;
 pub(crate) mod fleet;
 mod gateway;
-mod repeat_report;
 mod row_writes;
 pub mod startup;
 pub use cairn_db::db_records;

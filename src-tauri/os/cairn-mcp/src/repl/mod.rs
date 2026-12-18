@@ -279,12 +279,12 @@ pub async fn spawn_session(
                 job_id,
                 &tip,
                 wait_horizon_unix_ms,
-                cairn_core::internal::fleet::unix_time_ms(),
+                cairn_fleet::unix_time_ms(),
                 selector,
                 None,
                 &[],
                 false,
-                cairn_core::internal::fleet::HostedWork::floor(),
+                cairn_fleet::candidate::HostedWork::floor(),
             )
             .await
             .map_err(|refusal| {

@@ -102,7 +102,7 @@ pub enum RunConfinement {
     /// carries the operator credential boundary alone.
     CredentialFloor,
     /// A project-declared check run in the agent's own checkout. It runs the
-    /// way the check cadences run it (`Fleet::CHECK_CADENCE_SANDBOX_MODE`): the
+    /// way the check cadences run it (`cairn_fleet::check_declaration::CHECK_CADENCE_SANDBOX_MODE`): the
     /// command is the project's but the code it runs is the branch's, so it
     /// carries the operator credential boundary on a machine that holds a
     /// credential, and nothing elsewhere, because macOS sandboxes do not nest

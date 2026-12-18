@@ -893,7 +893,7 @@ mod tests {
         assert_eq!(dispatched.consumer, "main_cadence");
         assert_eq!(
             dispatched.purpose,
-            crate::fleet::purpose::PurposeKey::main_cadence("p", "unit", platform).to_string()
+            cairn_fleet::purpose::PurposeKey::main_cadence("p", "unit", platform).to_string()
         );
         assert!(dispatched.whole_suite && dispatched.retry);
     }

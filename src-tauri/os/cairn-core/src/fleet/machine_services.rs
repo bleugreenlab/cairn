@@ -5,7 +5,7 @@ use cairn_common::executor_protocol::MachineServiceArtifact;
 use cairn_config::fleet::MachineServiceKey;
 
 use crate::orchestrator::Orchestrator;
-use crate::project_services::declaration::{Placement, ServicePackage};
+use cairn_fleet::project_services::declaration::{Placement, ServicePackage};
 
 /// Start every selected machine service the runner can, at runner start. Each
 /// cell's own probe then keeps it in step with its machine's comings and goings.
@@ -35,7 +35,7 @@ pub fn wanted_artifacts(
         .into_iter()
         .filter(|(_, selection)| selection.override_command().is_none())
         .filter_map(|(key, _)| {
-            let declared = crate::project_services::pack_source::declared_machine_service(
+            let declared = cairn_fleet::project_services::pack_source::declared_machine_service(
                 &orch.config_dir,
                 key,
             )?;
@@ -50,7 +50,7 @@ pub fn wanted_artifacts(
             artifact_for(key, &package, target)
         })
         .collect();
-    for service in crate::project_services::supervisor::machine::fleet_services(orch) {
+    for service in cairn_fleet::project_services::machine::fleet_services(orch) {
         let overridden = row
             .selection(&service.key, executor_name)
             .is_some_and(|selection| selection.override_command().is_some());

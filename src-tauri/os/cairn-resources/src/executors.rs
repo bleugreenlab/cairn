@@ -33,7 +33,7 @@ use cairn_common::executor_protocol::{
     StorageWithheld, StorageWithheldReason,
 };
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
-use cairn_core::internal::resource_support::executors::{duration_ms, hold_remaining};
+use cairn_fleet::rollout_runtime::{duration_ms, hold_remaining};
 
 /// The `Lease:` line on one machine's page.
 pub(crate) fn render_lease_line(
@@ -383,7 +383,7 @@ use cairn_common::executor_protocol::{
     DiskWriteArm, ExecutorRuntimePolicy, HostHealth, Interconnect, StallGauge,
 };
 use cairn_core::internal::fleet::management::{EnrollmentCleanup, EnrollmentOperation};
-use cairn_core::internal::fleet::pools::{derive_pools, FAST_LINK_FLOOR_GBPS};
+use cairn_fleet::pools::{derive_pools, FAST_LINK_FLOOR_GBPS};
 
 /// The runner's own abnormal restart, when it had one.
 ///
@@ -400,7 +400,9 @@ fn runner_restart_section(exit: Option<&AbnormalExit>, captured_at_unix_ms: u64)
     let restarted_at =
         cairn_core::internal::clock::stamp_millis_with_seconds(exit.at_unix_ms as i64)
             .unwrap_or_else(|| "an unknown time".to_string());
-    let mut out = String::from("## Runner restarted\n\nThis runner replaced one that exited abnormally. Work in flight at that moment was interrupted.\n\n");
+    let mut out = String::from(
+        "## Runner restarted\n\nThis runner replaced one that exited abnormally. Work in flight at that moment was interrupted.\n\n",
+    );
     out.push_str(&format!(
         "- Restarted: {restarted_at} ({})\n",
         age(exit.elapsed_ms(captured_at_unix_ms))
@@ -666,9 +668,13 @@ pub(crate) fn render_fleet(
         .collect();
     if executors.is_empty() && enrolled.is_empty() && enrolling.is_empty() {
         let mut empty = if warming_up {
-            String::from("# Executors\n\nStatus: warming\n\nWaiting quietly for the first executor heartbeat in this runner session.\n")
+            String::from(
+                "# Executors\n\nStatus: warming\n\nWaiting quietly for the first executor heartbeat in this runner session.\n",
+            )
         } else {
-            String::from("# Executors\n\nNo executor is attached to this runner.\n\nThe runner supervises a colocated executor named `local`; if nothing is listed here it is not currently attached. Enrolled machines are added with `cairn executor add <user@host>`.\n")
+            String::from(
+                "# Executors\n\nNo executor is attached to this runner.\n\nThe runner supervises a colocated executor named `local`; if nothing is listed here it is not currently attached. Enrolled machines are added with `cairn executor add <user@host>`.\n",
+            )
         };
         // Deliberately rendered even here. An empty fleet right after a runner
         // abort is not a quiet fleet; it is the aftermath, and that is precisely
@@ -755,7 +761,7 @@ pub(crate) fn render_fleet(
         if executor.drain_state.effective_refusal {
             out.push_str(&format!(
                 "- Draining: yes ({})\n",
-                cairn_core::internal::fleet::DrainResidents::of(&executor.occupancy).headline()
+                cairn_fleet::residency_store::DrainResidents::of(&executor.occupancy).headline()
             ));
         }
         out.push_str(&owned_drain_lines(&executor.drain_state));
@@ -998,7 +1004,7 @@ pub(crate) fn render_held_lanes(
 /// that take its next freed room, and how many requests wait behind them, or
 /// nothing when no such lane waits for it.
 pub(crate) fn render_room_line(
-    line: &cairn_core::internal::fleet::queue::RoomLine,
+    line: &cairn_fleet::queue::RoomLine,
     machine: &str,
     captured_at_unix_ms: u64,
 ) -> String {
@@ -1049,11 +1055,19 @@ fn stranded_summary(enrolled: &[&EnrolledRemote]) -> String {
     targets.dedup();
     format!(
         "{} stranded: refused at every dial for speaking an older executor protocol, and this runner holds no executor for protocol {} on {}. Nothing on those machines needs fixing; publish executor-protocol-v{} for {} (publish-executor-protocol.yml), or roll the app back.\n\n",
-        plural(stranded.len(), "enrolled machine is", "enrolled machines are"),
+        plural(
+            stranded.len(),
+            "enrolled machine is",
+            "enrolled machines are"
+        ),
         first.expected_protocol,
         targets.join(", "),
         first.expected_protocol,
-        if targets.len() == 1 { "that target" } else { "those targets" },
+        if targets.len() == 1 {
+            "that target"
+        } else {
+            "those targets"
+        },
     )
 }
 
@@ -1115,7 +1129,9 @@ fn model_residents_line(
 
 pub(crate) fn render_drain_initialization(error: Option<&str>) -> String {
     match error {
-        Some(error) => format!("\n## Admission initialization closed\n\nNew admission remains refused because the authoritative fleet drain state could not be loaded: {error}\n"),
+        Some(error) => format!(
+            "\n## Admission initialization closed\n\nNew admission remains refused because the authoritative fleet drain state could not be loaded: {error}\n"
+        ),
         None => String::new(),
     }
 }
@@ -1143,10 +1159,25 @@ fn owned_drain_lines(state: &cairn_common::executor_protocol::ExecutorDrainState
     }
     for record in &state.records {
         let (owner, release) = match &record.owner {
-            ExecutorDrainOwner::Operator => ("operator".to_string(), "accepted lift_drain request required; authenticated issue/thread runs file or join it; operators use the shared request card"),
-            ExecutorDrainOwner::Thread { thread_id } => (format!("thread {thread_id}"), "only the owning thread may clear its record"),
-            ExecutorDrainOwner::Runtime { context } => (format!("runtime {}", serde_json::to_string(context).expect("runtime context serializes")), "only the owning runtime operation may release its exact generation"),
-            ExecutorDrainOwner::Legacy => ("legacy".to_string(), "authenticated thread/operator may clear only the imported legacy record"),
+            ExecutorDrainOwner::Operator => (
+                "operator".to_string(),
+                "accepted lift_drain request required; authenticated issue/thread runs file or join it; operators use the shared request card",
+            ),
+            ExecutorDrainOwner::Thread { thread_id } => (
+                format!("thread {thread_id}"),
+                "only the owning thread may clear its record",
+            ),
+            ExecutorDrainOwner::Runtime { context } => (
+                format!(
+                    "runtime {}",
+                    serde_json::to_string(context).expect("runtime context serializes")
+                ),
+                "only the owning runtime operation may release its exact generation",
+            ),
+            ExecutorDrainOwner::Legacy => (
+                "legacy".to_string(),
+                "authenticated thread/operator may clear only the imported legacy record",
+            ),
         };
         let provenance = match &record.provenance {
             ExecutorDrainProvenance::LegacyUnknown => {
@@ -1189,7 +1220,7 @@ fn drain_line(executor: &ExecutorInspection) -> String {
     if !executor.drain_state.effective_refusal {
         return "no".to_string();
     }
-    let residents = cairn_core::internal::fleet::DrainResidents::of(&executor.occupancy);
+    let residents = cairn_fleet::residency_store::DrainResidents::of(&executor.occupancy);
     let holders = match residents.held.is_empty() {
         true => String::new(),
         false => format!(" ({})", residents.holders()),
@@ -1482,7 +1513,7 @@ pub(crate) fn render_enrolled_remote(
         out.push_str(&format!(
             "This machine was emptied and directed to install {build}, and did not dial back in within {minutes} minutes: the artifact download's own bound plus the replacement's rollback deadline. Its last words on the link (`executor updating to build …`) were true for the seconds of a restart, not since. The build is halted, so no other machine is sent it. {restart}\n",
             build = update.build_id,
-            minutes = cairn_core::internal::fleet::rollout::RETURN_BUDGET_MS / 60_000,
+            minutes = cairn_fleet::rollout::RETURN_BUDGET_MS / 60_000,
             restart = match &update.restart {
                 None => "The runner restarts its daemon once over this machine's ssh bootstrap; the outcome appears above when it has one.",
                 Some(cairn_common::executor_protocol::UpdateRestart { outcome: None, .. }) => "The runner is restarting its daemon once over this machine's ssh bootstrap now.",
@@ -1564,7 +1595,7 @@ fn enrolled_link_summary(remote: &EnrolledRemote, captured_at_unix_ms: u64) -> S
     // `executor updating to build …`: past the return bound the runner has
     // concluded otherwise, and that conclusion is the fact to lead with.
     if let Some(update) = &remote.unreturned_update {
-        return cairn_core::internal::fleet::unreturned::describe(
+        return cairn_fleet::unreturned::describe(
             update,
             remote.last_seen_unix_ms,
             captured_at_unix_ms,
@@ -3492,8 +3523,7 @@ fn host_temp_line(
         Some(filesystem) => format!("{} ({filesystem} {})", temp.path, bytes(temp.total_bytes)),
         None => format!("{} ({})", temp.path, bytes(temp.total_bytes)),
     };
-    const UNATTRIBUTED: &str =
-        "Its holders are unattributed: fenced Cairn work can write here beside the host's other users.";
+    const UNATTRIBUTED: &str = "Its holders are unattributed: fenced Cairn work can write here beside the host's other users.";
     let volume = temp.volume();
     match (
         volume.free_inodes,
@@ -3504,14 +3534,14 @@ fn host_temp_line(
             return format!(
                 "- Host temp: {identity} is out of inodes: 0 free of {}. {UNATTRIBUTED}\n",
                 describe_count(total)
-            )
+            );
         }
         (Some(free), Some(total), Some(_)) => {
             return format!(
                 "- Host temp: {identity} is nearly out of inodes: {} free of {}. {UNATTRIBUTED}\n",
                 describe_count(free),
                 describe_count(total)
-            )
+            );
         }
         _ => {}
     }
@@ -3837,7 +3867,9 @@ fn build_root_line(
             format!(
                 "- Build root: {} — present on volume {}: {free} — {verdict}{returned}\n",
                 report.root,
-                mount_point.as_deref().unwrap_or("(mount point not reported)"),
+                mount_point
+                    .as_deref()
+                    .unwrap_or("(mount point not reported)"),
             )
         }
         BuildVolumeState::Absent { reason } => format!(
@@ -3946,7 +3978,7 @@ fn render_standing_memory(executor: &ExecutorInspection) -> String {
         .and_then(|shared| shared.effective_standing_bytes)
         .or(raw);
     let capacity = health.machine.memory.value().map(|memory| {
-        cairn_core::internal::fleet::single_process_capacity(
+        cairn_fleet::placement_facts::single_process_capacity(
             memory.total_bytes,
             standing,
             capabilities.memory_budget_bytes,
@@ -4035,7 +4067,7 @@ mod shared_standing_tests {
             fallback_reason: None,
         });
         let rendered = render_standing_memory(&executor);
-        let capacity = cairn_core::internal::fleet::single_process_capacity(
+        let capacity = cairn_fleet::placement_facts::single_process_capacity(
             128 * GIB,
             Some(10 * GIB),
             None,
@@ -5145,7 +5177,7 @@ pub(crate) async fn read_placement(
     db: &cairn_core_base::storage::LocalDb,
     executor: &ExecutorInspection,
     request_id: &str,
-    queued: Option<cairn_core::internal::fleet::CheckDispatchPhase>,
+    queued: Option<cairn_fleet::placement_state::CheckDispatchPhase>,
 ) -> String {
     let in_window = executor
         .recent_placements
@@ -5178,9 +5210,9 @@ pub(crate) async fn read_placement(
 pub(crate) fn render_queued_account(
     executor: &ExecutorInspection,
     request_id: &str,
-    queued: &cairn_core::internal::fleet::CheckDispatchPhase,
+    queued: &cairn_fleet::placement_state::CheckDispatchPhase,
 ) -> String {
-    let cairn_core::internal::fleet::CheckDispatchPhase::Placing {
+    let cairn_fleet::placement_state::CheckDispatchPhase::Placing {
         since_unix_ms,
         declines,
         placement,
@@ -5351,7 +5383,9 @@ fn placement_not_found(
         None => "in the runner's recent window".to_string(),
         Some(JournaledPlacement {
             error: Some(error), ..
-        }) => format!("in the runner's recent window, and the queue journal could not be read ({error})"),
+        }) => format!(
+            "in the runner's recent window, and the queue journal could not be read ({error})"
+        ),
         Some(JournaledPlacement { unreadable: 0, .. }) => {
             "in the runner's recent window or the queue journal".to_string()
         }
@@ -5834,9 +5868,9 @@ mod rationale_tests {
         let mut executor = super::tests::inspection("bgsrv-ub", false);
         executor.captured_at_unix_ms = 60_000;
         let refusal = "memory short: owed 6.5 GiB + 2.0 GiB for this request > available 6.4 GiB";
-        let refused = cairn_core::internal::fleet::CheckDispatchPhase::Placing {
+        let refused = cairn_fleet::placement_state::CheckDispatchPhase::Placing {
             since_unix_ms: 0,
-            declines: vec![cairn_core::internal::fleet::CheckDispatchDecline {
+            declines: vec![cairn_fleet::placement_state::CheckDispatchDecline {
                 executor_name: "bgsrv-ub".into(),
                 reason: DeclineReason::Pressure,
                 detail: Some(refusal.into()),
@@ -6326,7 +6360,9 @@ fn cpu_brake_summary(
         }
         _ => "accepting".to_string(),
     };
-    format!("{head}{attribution}\n  - Utilisation arm: {utilization_line}\n  - Lowered-wait arm: {wait_line}")
+    format!(
+        "{head}{attribution}\n  - Utilisation arm: {utilization_line}\n  - Lowered-wait arm: {wait_line}"
+    )
 }
 
 /// The build-volume write instrument: its verdict, then each arm against its
@@ -6448,7 +6484,7 @@ pub(crate) fn render_colocated_supervision(
         lines.push(format!(
             "- Supervisor: since {}, {}",
             since(wait.since_unix_ms),
-            cairn_core::internal::fleet::kernel_wait_diagnostic(wait, captured_at_unix_ms)
+            cairn_fleet::connection::kernel_wait_diagnostic(wait, captured_at_unix_ms)
         ));
     } else if let Some(hold) = &supervision.generation_hold {
         lines.push(format!(
@@ -6544,7 +6580,7 @@ pub(crate) fn render_compile_cache_fitness(sentences: &[String]) -> String {
 fn render_weight_roots(
     name: &str,
     configured: &[String],
-    holdings: Option<&cairn_core::internal::fleet::Holdings>,
+    holdings: Option<&cairn_fleet::model_room::Holdings>,
 ) -> String {
     let reported = holdings.map_or(&[][..], |held| held.roots.as_slice());
     if configured.is_empty() && reported.is_empty() {
@@ -6690,8 +6726,8 @@ pub(crate) fn render_room(
 }
 
 pub(crate) fn render_placement_work(
-    totals: cairn_core::internal::fleet::counters::PlacementCounts,
-    last_minute: Option<cairn_core::internal::fleet::counters::CountedWindow>,
+    totals: cairn_fleet::counters::PlacementCounts,
+    last_minute: Option<cairn_fleet::counters::CountedWindow>,
     captured_at_unix_ms: u64,
 ) -> String {
     let mut out = String::from("\n## Placement work\n\n");
@@ -6724,15 +6760,13 @@ pub(crate) fn render_placement_work(
 /// The footer always says what clears the table, because a window that shows
 /// nothing is only evidence of a quiet hour if nothing pruned or dropped it.
 pub(crate) fn render_runner_events(
-    window: &Result<cairn_core::internal::fleet::runner_events::RunnerEventsWindow, String>,
-    journal: &cairn_core::internal::fleet::runner_events::JournalState,
+    window: &Result<cairn_fleet::runner_events::RunnerEventsWindow, String>,
+    journal: &cairn_fleet::runner_events::JournalState,
     executor_name: impl Fn(&str) -> String,
     captured_at_unix_ms: u64,
     degraded_reason: Option<&str>,
 ) -> String {
-    use cairn_core::internal::fleet::runner_events::{
-        RECENT_EVENTS_SHOWN, RETENTION_MS, RETENTION_ROWS,
-    };
+    use cairn_fleet::runner_events::{RECENT_EVENTS_SHOWN, RETENTION_MS, RETENTION_ROWS};
     const CAUSE_SHOWN_CHARS: usize = 240;
     let stamp = |at: u64| {
         cairn_core::internal::clock::stamp_millis_with_seconds(at as i64)
@@ -6882,7 +6916,11 @@ fn describe_survivor(survivor: &WorkloadSurvivor, captured_at_unix_ms: u64) -> S
         survivor.kind.label(),
         survivor.start_token,
         survivor.cell_authority,
-        if survivor.cell_lock_held { "still held" } else { "free" },
+        if survivor.cell_lock_held {
+            "still held"
+        } else {
+            "free"
+        },
         age(captured_at_unix_ms.saturating_sub(survivor.first_seen_unix_ms)),
         survivor.kill_attempts,
         if survivor.kill_attempts == 1 { "" } else { "s" },
@@ -7044,11 +7082,13 @@ fn link_summary(executor: &ExecutorInspection) -> String {
                 None => "online".to_string(),
             }
         }
-        ExecutorHealthStatus::Stale if executor.health.role == MachineRole::ServicesOnly => format!(
-            "stale — no heartbeat for {}; {} runs services only and is expected to be always on, so that is an incident, not sleep: residents not pinned to it fall back to other machines until it returns",
-            held(executor.health.heartbeat_age_ms),
-            executor.name
-        ),
+        ExecutorHealthStatus::Stale if executor.health.role == MachineRole::ServicesOnly => {
+            format!(
+                "stale — no heartbeat for {}; {} runs services only and is expected to be always on, so that is an incident, not sleep: residents not pinned to it fall back to other machines until it returns",
+                held(executor.health.heartbeat_age_ms),
+                executor.name
+            )
+        }
         ExecutorHealthStatus::Stale => format!(
             "stale — no heartbeat for {}",
             age(executor.health.heartbeat_age_ms)
@@ -8024,7 +8064,9 @@ fn render_running_now_with_attribution(
             .or_else(|| fleet.observed_publication(request_id).map(Into::into))
             .map(|phase| phase.describe(now as i64))
     };
-    let mut out = String::from("\n## Running now\nCPU and resident memory describe sampled process trees, not exhaustive accounting; descendants missed between censuses are not included.\n");
+    let mut out = String::from(
+        "\n## Running now\nCPU and resident memory describe sampled process trees, not exhaustive accounting; descendants missed between censuses are not included.\n",
+    );
     if let Some(gap) = gap {
         out.push_str(&format!(
             "Live usage: not reported ({}); CPU and memory below are a gap, not zero.\n",
@@ -8745,7 +8787,7 @@ fn publish_isolation_summary(
             role.as_str()
         ));
     } else if matches!(evidence.verdict, PublishIsolationVerdict::Pass) {
-        if let Some(why) = cairn_core::internal::fleet::publisher_ineligibility(
+        if let Some(why) = cairn_fleet::eligibility::publisher_ineligibility(
             role,
             Some(evidence),
             captured_at_unix_ms,
@@ -8762,7 +8804,7 @@ fn publish_isolation_summary(
 /// run's evidence. Empty when no project needs anything.
 pub(crate) fn render_project_requirements(
     declared: &[(String, Vec<ProjectCapability>)],
-    learned: &[cairn_core::internal::fleet::learned_requirements::LearnedRequirement],
+    learned: &[cairn_fleet::learned_requirements::LearnedRequirement],
     captured_at_unix_ms: u64,
 ) -> String {
     let mut lines = Vec::new();
@@ -10192,9 +10234,9 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 mod blocked_question_tests {
     use super::render_blocked_questions;
     use cairn_core::internal::fleet::purpose::{
-        Confirmation, DebtPlacement, DebtRowState, ItemPhase, PurposeDebtRow, PurposeKey,
-        RetirementCause,
+        Confirmation, DebtPlacement, DebtRowState, ItemPhase, PurposeDebtRow, RetirementCause,
     };
+    use cairn_fleet::purpose::PurposeKey;
 
     /// Every debt is listed on the collection, including one that never
     /// reached a machine, and a debt a restart reloaded says so. A machine's
@@ -10266,8 +10308,8 @@ pub(crate) mod tests {
         executor_id: Option<&str>,
         generation: Option<u64>,
         cause: Option<&str>,
-    ) -> cairn_core::internal::fleet::runner_events::StoredRunnerEvent {
-        cairn_core::internal::fleet::runner_events::StoredRunnerEvent {
+    ) -> cairn_fleet::runner_events::StoredRunnerEvent {
+        cairn_fleet::runner_events::StoredRunnerEvent {
             id: id.into(),
             kind: kind.into(),
             occurred_at_ms: at,
@@ -10278,8 +10320,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn attached_journal() -> cairn_core::internal::fleet::runner_events::JournalState {
-        cairn_core::internal::fleet::runner_events::JournalState {
+    fn attached_journal() -> cairn_fleet::runner_events::JournalState {
+        cairn_fleet::runner_events::JournalState {
             attached: true,
             ..Default::default()
         }
@@ -10297,7 +10339,7 @@ pub(crate) mod tests {
     fn runner_events_name_machines_generations_and_the_lanes_each_end_took() {
         let mut gap = runner_event("gap", "journal_gap", 400_000, None, None, None);
         gap.detail = serde_json::json!({"reason": "pruned_age", "count": 12});
-        let window = cairn_core::internal::fleet::runner_events::RunnerEventsWindow {
+        let window = cairn_fleet::runner_events::RunnerEventsWindow {
             since_ms: CAPTURED_AT.saturating_sub(3_600_000),
             recent: vec![
                 runner_event(
@@ -10314,9 +10356,18 @@ pub(crate) mod tests {
                     CAPTURED_AT - 2_000,
                     Some("colocated"),
                     Some(2),
-                    Some("heartbeats kept arriving but the facts they carry were last measured 1009658ms ago"),
+                    Some(
+                        "heartbeats kept arriving but the facts they carry were last measured 1009658ms ago",
+                    ),
                 ),
-                runner_event("stall", "runtime_stall", CAPTURED_AT - 3_000, None, None, Some("Runner Tokio runtime stall detected")),
+                runner_event(
+                    "stall",
+                    "runtime_stall",
+                    CAPTURED_AT - 3_000,
+                    None,
+                    None,
+                    Some("Runner Tokio runtime stall detected"),
+                ),
             ],
             counts: vec![
                 ("executor_detached".into(), 1),
@@ -10324,7 +10375,7 @@ pub(crate) mod tests {
                 ("executor_protocol_incompatible".into(), 9),
                 ("runtime_stall".into(), 1),
             ],
-            protocol_refusals: vec![cairn_core::internal::fleet::runner_events::ProtocolRefusals {
+            protocol_refusals: vec![cairn_fleet::runner_events::ProtocolRefusals {
                 expected: 151,
                 received: 150,
                 machines: 4,
@@ -10349,11 +10400,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_quiet_hour_still_says_what_clears_the_table() {
-        let window = cairn_core::internal::fleet::runner_events::RunnerEventsWindow {
+        let window = cairn_fleet::runner_events::RunnerEventsWindow {
             since_ms: CAPTURED_AT.saturating_sub(3_600_000),
             ..Default::default()
         };
-        let journal = cairn_core::internal::fleet::runner_events::JournalState {
+        let journal = cairn_fleet::runner_events::JournalState {
             attached: true,
             dropped: 7,
             last_error: Some("runner event journal write failed: disk full".into()),
@@ -12994,7 +13045,10 @@ pub(crate) mod tests {
             "- 288 × switch idle pool slot: fatal: bad object refs/cairn/rescued/slot-…/…: newest 1h ago (slot-595)",
             "refs/heads/foreign",
         ] {
-            assert!(rendered.contains(expected), "missing {expected:?}:\n{rendered}");
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
         }
 
         // A claim that removed a ref has cleared the fault it met; the
@@ -13012,7 +13066,10 @@ pub(crate) mod tests {
         for expected in [
             "- `refs/cairn/rescued/slot-14/1795165158818` in `/home/dev/.cairn-exec/managed-objects/e2e0/repository.git`: holds no object id (an empty file) (met by a claim on slot-168, 10m ago)",
         ] {
-            assert!(rendered.contains(expected), "missing {expected:?}:\n{rendered}");
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
         }
 
         // An older executor sends neither field, and the page says nothing.
@@ -14286,8 +14343,12 @@ pub(crate) fn render_memory_diagnostic(
 ) -> String {
     let mut out = format!(
         "\n## Development memory diagnostic (not accounting)\n\n- Runner run: {}\n- Captured leader: pid {} start {}\n- Expires in: {} ms\n\nThis watch grants no process ownership and contributes no OOM, reservation, live-accounting or stall evidence. Reads use caches only. Independently timed RSS readings need not be equal.\n",
-        evidence.run_id, evidence.anchor.pid, evidence.anchor.start_token,
-        evidence.expires_at_unix_ms.saturating_sub(captured_at_unix_ms),
+        evidence.run_id,
+        evidence.anchor.pid,
+        evidence.anchor.start_token,
+        evidence
+            .expires_at_unix_ms
+            .saturating_sub(captured_at_unix_ms),
     );
     diagnostic_reading(
         &mut out,

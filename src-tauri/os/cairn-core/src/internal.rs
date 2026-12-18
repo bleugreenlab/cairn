@@ -42,10 +42,6 @@ pub mod node_scratch {
     pub use crate::node_scratch::*;
 }
 
-pub mod repeat_report {
-    pub use crate::repeat_report::*;
-}
-
 pub mod transcripts {
     pub use crate::transcripts::*;
 }

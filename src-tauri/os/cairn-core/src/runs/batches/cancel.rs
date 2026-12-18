@@ -307,7 +307,7 @@ async fn cancel_unheld(
     }
     // A machine whose report still lists the attempt is told to end it. The
     // records below end either way; its result, if one comes, is reported.
-    if let crate::fleet::RequestReport::Held { executor_id } =
+    if let cairn_fleet::execution_lifetime::RequestReport::Held { executor_id } =
         orch.fleet.request_report(request_id, None)
     {
         let told = orch.fleet.cancel_reported_attempts(request_id);
@@ -531,9 +531,15 @@ pub(crate) async fn settle_owned_batches(
             .ok()
             .flatten();
         let cause = match resolution {
-            crate::transitions::Resolution::Merged => crate::fleet::CancelCause::IssueMerged,
-            crate::transitions::Resolution::Closed => crate::fleet::CancelCause::IssueClosed,
-            crate::transitions::Resolution::Done => crate::fleet::CancelCause::IssueDone,
+            crate::transitions::Resolution::Merged => {
+                cairn_fleet::execution_lifetime::CancelCause::IssueMerged
+            }
+            crate::transitions::Resolution::Closed => {
+                cairn_fleet::execution_lifetime::CancelCause::IssueClosed
+            }
+            crate::transitions::Resolution::Done => {
+                cairn_fleet::execution_lifetime::CancelCause::IssueDone
+            }
         };
         orch.fleet.cancel_request_with_cause(&id, cause);
         let by = match resolution {
@@ -545,15 +551,19 @@ pub(crate) async fn settle_owned_batches(
         // Preserve its running row until that executor's report proves absence.
         let report = if detached::live_control(&id).is_none() {
             match orch.fleet.request_report(&id, None) {
-                crate::fleet::RequestReport::Held { .. } => {
+                cairn_fleet::execution_lifetime::RequestReport::Held { .. } => {
                     orch.fleet.cancel_reported_attempts(&id);
                     CancelReport::Retracted
                 }
-                crate::fleet::RequestReport::Unknown { .. } => CancelReport::Unread {
-                    error: "waiting for its executor to report whether work has ended".into(),
-                },
-                crate::fleet::RequestReport::Completed(_) => CancelReport::AlreadySettling,
-                crate::fleet::RequestReport::Gone { .. } => {
+                cairn_fleet::execution_lifetime::RequestReport::Unknown { .. } => {
+                    CancelReport::Unread {
+                        error: "waiting for its executor to report whether work has ended".into(),
+                    }
+                }
+                cairn_fleet::execution_lifetime::RequestReport::Completed(_) => {
+                    CancelReport::AlreadySettling
+                }
+                cairn_fleet::execution_lifetime::RequestReport::Gone { .. } => {
                     cancel_batch(orch, db, &id, by, std::time::Duration::ZERO).await
                 }
             }

@@ -2,7 +2,6 @@ use super::super::{build_failure, payload_str};
 use cairn_common::authorization::AuthorityRequest;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::models::{self, PinTarget};
-use cairn_core::internal::fleet::pools::PoolKey;
 use cairn_core::internal::orchestrator::inference::{adopt, write_inventory, Authoring, Removals};
 use cairn_core::internal::orchestrator::inference_generate::{
     self as generation, detected_pool, executor_snapshots as snapshots, pool_hardware,
@@ -13,6 +12,7 @@ use cairn_core::internal::orchestrator::inference_verify;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_db::storage::RowExt as _;
+use cairn_fleet::pools::PoolKey;
 use cairn_inference::import::ImportSpec;
 use cairn_inference::RecordSource;
 use cairn_uri::{parse_uri, CairnResource};

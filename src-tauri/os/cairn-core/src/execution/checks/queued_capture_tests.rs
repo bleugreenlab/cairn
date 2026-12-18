@@ -151,9 +151,9 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
                     revision,
                     placement: None,
                     retry: false,
-                    selection: crate::execution::selection::RequestedSelection::Related,
+                    selection: cairn_fleet::check_declaration::RequestedSelection::Related,
                     check_request: None,
-                    seat: ManualSeat::Chosen(crate::fleet::seat::CheckSeat::Ordinary),
+                    seat: ManualSeat::Chosen(cairn_fleet::seat::CheckSeat::Ordinary),
                 },
                 Arc::new(|_| {}),
             )

@@ -497,7 +497,7 @@ pub(crate) struct CadenceSlots {
     lanes: HashMap<(String, LaneKey), LaneRun>,
     /// Questions a refused lane is waiting on to settle, so a lane refused by
     /// every pass against one debt gets one waiter, not one per pass.
-    debts: HashSet<crate::fleet::purpose::PurposeKey>,
+    debts: HashSet<cairn_fleet::purpose::PurposeKey>,
     /// Per project, the tip whose checks contract could not be read: one
     /// outcome per tip, announced once and not read again until the tip moves.
     unreadable_contracts: HashMap<String, String>,
@@ -578,11 +578,11 @@ impl CadenceSlots {
 
     /// Claim the one waiter for `key`'s settlement. `false` when one is
     /// already waiting.
-    fn watch_debt(&mut self, key: &crate::fleet::purpose::PurposeKey) -> bool {
+    fn watch_debt(&mut self, key: &cairn_fleet::purpose::PurposeKey) -> bool {
         self.debts.insert(key.clone())
     }
 
-    fn debt_settled(&mut self, key: &crate::fleet::purpose::PurposeKey) {
+    fn debt_settled(&mut self, key: &cairn_fleet::purpose::PurposeKey) {
         self.debts.remove(key);
     }
 
@@ -965,7 +965,7 @@ pub fn in_flight(orch: &Orchestrator, project_id: &str) -> Option<InFlight> {
         if let Some(adopted) = &mut lane.adopted {
             adopted.awaiting_report =
                 orch.fleet
-                    .purpose_owes(&crate::fleet::purpose::PurposeKey::main_cadence(
+                    .purpose_owes(&cairn_fleet::purpose::PurposeKey::main_cadence(
                         project_id,
                         &lane.check,
                         &lane.platform,
@@ -981,7 +981,8 @@ pub fn render_adopted_lane(lane: &LaneInFlight) -> Option<String> {
     let status = if adopted.awaiting_report {
         format!(
             "awaiting adoption on {} since {}; the lane re-arms when the machine reports or is removed; the operator may authorize the overlap (authorize_overlap)",
-            adopted.machine, stamp(lane.armed_at_unix_ms)
+            adopted.machine,
+            stamp(lane.armed_at_unix_ms)
         )
     } else {
         format!(
@@ -992,8 +993,16 @@ pub fn render_adopted_lane(lane: &LaneInFlight) -> Option<String> {
     };
     Some(format!(
         "- {} on {} at `{}`: {status}; adopted from the previous runner at {} (request {}). Live output streaming is not reattached; the output tail arrives with the result.{}\n",
-        lane.check, lane.platform, short_commit(&lane.commit), stamp(adopted.adopted_at_unix_ms), adopted.request_id,
-        if lane.queued { " One successor is queued for the current tip." } else { "" },
+        lane.check,
+        lane.platform,
+        short_commit(&lane.commit),
+        stamp(adopted.adopted_at_unix_ms),
+        adopted.request_id,
+        if lane.queued {
+            " One successor is queued for the current tip."
+        } else {
+            ""
+        },
     ))
 }
 
@@ -1262,7 +1271,9 @@ async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), Stri
                                     Ok(Some(_)) => reason.join(Trigger::ConfigChanged.into()),
                                     Ok(None) => reason,
                                     Err(error) => {
-                                        log::error!("Workspace cadence reconciliation failed for {project_id}: {error}");
+                                        log::error!(
+                                            "Workspace cadence reconciliation failed for {project_id}: {error}"
+                                        );
                                         // The normal pass strictly reloads selected HEAD and
                                         // announces failure. No cursor is consumed and no
                                         // last-good configuration becomes an execution source.
@@ -1328,7 +1339,10 @@ async fn lose_adoption(orch: &Orchestrator, claim: &Claim, checks: &[String], ca
         match try_lose_adoption(orch, claim, checks, cause).await {
             Ok(()) => return,
             Err(error) => {
-                log::error!("main cadence adoption {} cannot durably record loss: {error}; retaining the debt and retrying", claim.request_id);
+                log::error!(
+                    "main cadence adoption {} cannot durably record loss: {error}; retaining the debt and retrying",
+                    claim.request_id
+                );
                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
             }
         }
@@ -1629,10 +1643,13 @@ async fn current_cadence_item_waiters(
                 return waiters
                     .into_iter()
                     .filter(|waiter| waiter.item_index == index && waiter.is_cadence_adopter())
-                    .collect()
+                    .collect();
             }
             Err(error) => {
-                log::error!("cannot read current cadence consumers for {}: {error}; retaining the result and retrying", claim.request_id);
+                log::error!(
+                    "cannot read current cadence consumers for {}: {error}; retaining the result and retrying",
+                    claim.request_id
+                );
                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
             }
         }
@@ -1655,8 +1672,14 @@ async fn record_adopted_batch(
         verify_adoption_inputs(claim, *index, &contract.context.input_hash)?;
         cadence.push((*index, tip, lane));
     }
-    log::info!("main cadence adopting physical request {} on {} at original commit {} ({} suites, {} cadence lanes)",
-        claim.request_id, claim.machine, claim.commit_sha, claim.check_names.len(), cadence.len());
+    log::info!(
+        "main cadence adopting physical request {} on {} at original commit {} ({} suites, {} cadence lanes)",
+        claim.request_id,
+        claim.machine,
+        claim.commit_sha,
+        claim.check_names.len(),
+        cadence.len()
+    );
     let mut observations = Vec::new();
     for index in 0..claim.check_names.len() {
         let result = execute_adopted_check_item(orch, db.clone(), claim, index).await?;
@@ -1701,7 +1724,10 @@ async fn record_adopted_batch(
             match load_row(&db, &tip.project_key, &observations[index], &names).await {
                 Ok(row) => break row,
                 Err(error) => {
-                    log::error!("adopted observation {} could not be read: {error}; retaining the debt and retrying before delivery", observations[index]);
+                    log::error!(
+                        "adopted observation {} could not be read: {error}; retaining the debt and retrying before delivery",
+                        observations[index]
+                    );
                     tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                 }
             }
@@ -1733,7 +1759,9 @@ async fn record_adopted_batch(
             {
                 Ok(()) => break,
                 Err(error) => {
-                    log::error!("adopted cadence report failed: {error}; retaining the waiter and retrying before acknowledgement");
+                    log::error!(
+                        "adopted cadence report failed: {error}; retaining the waiter and retrying before acknowledgement"
+                    );
                     tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                 }
             }
@@ -1759,7 +1787,10 @@ async fn record_adopted_batch(
                     // The receipt may already be delivered while the physical
                     // claim write failed. Only successful API completion proves
                     // its finalization edge ran; retry delivered receipts too.
-                    log::error!("could not durably deliver adopted cadence waiter {}: {error}; retaining the debt and retrying", waiter.consumer_ref);
+                    log::error!(
+                        "could not durably deliver adopted cadence waiter {}: {error}; retaining the debt and retrying",
+                        waiter.consumer_ref
+                    );
                     if let crate::execution::cache::ObservationWriteError::Refused(_) = &error {
                         return Err(error.to_string());
                     }
@@ -1781,7 +1812,9 @@ async fn adopt_at_boot(orch: &Orchestrator) {
     let claims = match check_lane_adoptions::open(&orch.db.local).await {
         Ok(claims) => claims,
         Err(error) => {
-            log::error!("main cadence cannot load check_lane_adoptions at boot: {error}; remote lanes cannot be adopted");
+            log::error!(
+                "main cadence cannot load check_lane_adoptions at boot: {error}; remote lanes cannot be adopted"
+            );
             return;
         }
     };
@@ -1797,7 +1830,10 @@ async fn adopt_at_boot(orch: &Orchestrator) {
             {
                 Ok(waiters) => break waiters,
                 Err(error) => {
-                    log::error!("main cadence cannot read check adoption waiters for {}: {error}; retaining the debt and retrying", claim.request_id);
+                    log::error!(
+                        "main cadence cannot read check adoption waiters for {}: {error}; retaining the debt and retrying",
+                        claim.request_id
+                    );
                     tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                 }
             }
@@ -2577,7 +2613,7 @@ async fn main_cadence_delivery_requests(
     observation: &str,
 ) -> Result<Vec<(String, String)>, crate::execution::cache::ObservationWriteError> {
     let purpose =
-        crate::fleet::purpose::PurposeKey::main_cadence(project, &lane.check, &lane.platform)
+        cairn_fleet::purpose::PurposeKey::main_cadence(project, &lane.check, &lane.platform)
             .to_string();
     db.query_all(
         "SELECT w.request_id,w.attempt_id FROM check_lane_adoption_waiters w
@@ -2645,7 +2681,7 @@ async fn report_live_lane(
             }
         }
     }
-    let purpose = crate::fleet::purpose::PurposeKey::main_cadence(
+    let purpose = cairn_fleet::purpose::PurposeKey::main_cadence(
         context.project_id,
         &lane.check,
         &lane.platform,
@@ -2686,7 +2722,9 @@ async fn report_live_lane(
                 break;
             }
             Err(error) => {
-                log::error!("could not confirm live cadence delivery: {error}; retaining its consumer and retrying");
+                log::error!(
+                    "could not confirm live cadence delivery: {error}; retaining its consumer and retrying"
+                );
                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
             }
         }
@@ -2701,7 +2739,7 @@ async fn report_live_lane(
 /// and settling is the only thing that ends it. One waiter per question, so a
 /// lane refused by many passes against one debt is re-armed once.
 fn rearm_on_debt_settlement(orch: &Orchestrator, context: &PassContext<'_>, lane: &CadenceLane) {
-    let key = crate::fleet::purpose::PurposeKey::main_cadence(
+    let key = cairn_fleet::purpose::PurposeKey::main_cadence(
         context.project_id,
         &lane.check,
         &lane.platform,
@@ -2766,7 +2804,7 @@ async fn resolve_lane_contract(
         &lane.check,
         Some(&placement),
         // Main's row is the whole suite: the baseline every branch reads against.
-        crate::execution::selection::RequestedSelection::Full,
+        cairn_fleet::check_declaration::RequestedSelection::Full,
     )
     .await
 }
@@ -3191,11 +3229,11 @@ async fn attempt_lane(
             &chain,
             &adopted,
             &names,
-            crate::fleet::unix_time_ms(),
+            cairn_fleet::unix_time_ms(),
         )
         .await
     } else {
-        crate::fleet::unix_time_ms()
+        cairn_fleet::unix_time_ms()
     };
     let short = short_commit(context.commit);
     // Configuration publication may reuse an unchanged sealed projection; ordinary
@@ -3215,7 +3253,7 @@ async fn attempt_lane(
     let producer = CheckRunProducer {
         identity: crate::execution::checks::CheckProducer::new(
             crate::execution::checks::CheckConsumer::MainCadence,
-            crate::fleet::purpose::PurposeKey::main_cadence(
+            cairn_fleet::purpose::PurposeKey::main_cadence(
                 context.project_id,
                 &lane.check,
                 &lane.platform,
@@ -3229,8 +3267,8 @@ async fn attempt_lane(
         node_kind: format!("main-cadence {} @ {short}", lane.platform),
         owner_job_id: None,
         adopt: None,
-        seat: crate::fleet::seat::CheckSeat::Cadence {
-            purpose: crate::fleet::purpose::PurposeKey::main_cadence(
+        seat: cairn_fleet::seat::CheckSeat::Cadence {
+            purpose: cairn_fleet::purpose::PurposeKey::main_cadence(
                 context.project_id,
                 &lane.check,
                 &lane.platform,
@@ -3258,7 +3296,7 @@ async fn attempt_lane(
                     cause: error,
                 },
                 attempted,
-            )
+            );
         }
     };
     if result
@@ -3345,10 +3383,12 @@ async fn attempt_lane(
                 return match death {
                     Some(death) => died(Some(row), death),
                     None => attempt(lane.verdict.classify(row), false),
-                }
+                };
             }
             Err(error) if attempted.consumer_guard.is_some() => {
-                log::error!("live cadence observation {observation_id} could not be read: {error}; retaining the consumer and retrying before reporting");
+                log::error!(
+                    "live cadence observation {observation_id} could not be read: {error}; retaining the consumer and retrying before reporting"
+                );
                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
             }
             Err(error) => {
@@ -3768,13 +3808,19 @@ async fn retry_incident_intents(orch: &Orchestrator, db: &LocalDb) {
                 let Ok(number) = number.parse::<i64>() else {
                     continue;
                 };
-                match db.query_opt(
-                    "SELECT p.id,t.name FROM issues i JOIN projects p ON p.id=i.project_id
+                match db
+                    .query_opt(
+                        "SELECT p.id,t.name FROM issues i JOIN projects p ON p.id=i.project_id
                      JOIN threads t ON t.id=i.parent_thread_id WHERE p.key=?1 AND i.number=?2",
-                    (project.to_string(), number), |row| Ok((row.text(0)?,row.text(1)?)),
-                ).await {
+                        (project.to_string(), number),
+                        |row| Ok((row.text(0)?, row.text(1)?)),
+                    )
+                    .await
+                {
                     Ok(Some(owner)) => notices.entry(owner).or_default().push(link.issue_uri),
-                    other => log::warn!("main incident retry filed an issue but could not resolve its owner: {other:?}"),
+                    other => log::warn!(
+                        "main incident retry filed an issue but could not resolve its owner: {other:?}"
+                    ),
                 }
             }
             for ((project, thread), links) in notices {
@@ -3866,7 +3912,9 @@ async fn incident_note(
             log::error!(
                 "main incident filing failed; durable source retained for cadence retry: {error}"
             );
-            format!("\n**Incident filing failed:** {error}. The durable source remains available for the existing cadence to retry.\n")
+            format!(
+                "\n**Incident filing failed:** {error}. The durable source remains available for the existing cadence to retry.\n"
+            )
         }
     };
     match crate::execution::main_incidents_store::source_health(
@@ -3980,7 +4028,7 @@ fn observe(
         CadenceVerdict::Complete(row) => {
             return Observed::Row {
                 moved: row_moved(kind, row, comparison),
-            }
+            };
         }
         CadenceVerdict::NoVerdict { cause, .. } => ("no-verdict", cause),
         CadenceVerdict::Death { cause, .. } => ("death", cause),
@@ -4002,7 +4050,7 @@ fn observe(
             return Observed::Unobserved {
                 identity: format!("cancelled\n{stopped_at_unix_ms}"),
                 reminds: false,
-            }
+            };
         }
         CadenceVerdict::Withdrawn { .. } => return Observed::Withdrawn,
     };
@@ -4893,13 +4941,13 @@ fn cadence_configuration_warning(
 
 /// A lane Cairn cancelled on purpose before it recorded anything: an
 /// operator's cancel, a job or issue ending, a newer pass taking its place
-/// ([`crate::fleet::CancelCause::is_intentional`]). Decided from the typed
+/// ([`cairn_fleet::execution_lifetime::CancelCause::is_intentional`]). Decided from the typed
 /// cause, never the sentence. A cancel with no recorded cause, or the
 /// runner's own stop, is not one: those stay deaths for
 /// [`cancelled_by_restart`] to judge.
 fn cadence_withdrawal(
     no_verdict: Option<&crate::execution::checks::ManualCheckNoVerdict>,
-    cancelled: Option<&crate::fleet::CancelCause>,
+    cancelled: Option<&cairn_fleet::execution_lifetime::CancelCause>,
     recorded: bool,
 ) -> Option<CadenceVerdict> {
     let cause = cancelled.filter(|cause| cause.is_intentional())?;
@@ -7076,7 +7124,7 @@ async fn merge_bracket(
             return Bracket {
                 unavailable: Some(error),
                 ..Bracket::default()
-            }
+            };
         }
     };
     let revset = format!("{base}..{tip}");
@@ -7101,7 +7149,7 @@ async fn merge_bracket(
             return Bracket {
                 unavailable: Some(error),
                 ..Bracket::default()
-            }
+            };
         }
     };
     bracket_from_log(db, project_id, project_key, &output, base, tip).await
@@ -7175,7 +7223,7 @@ fn short_commit(commit: &str) -> &str {
 }
 
 fn stamp(unix_ms: i64) -> String {
-    crate::fleet::purpose::stamp(u64::try_from(unix_ms).unwrap_or(0))
+    cairn_fleet::purpose::stamp(u64::try_from(unix_ms).unwrap_or(0))
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -7285,7 +7333,11 @@ fn outcome_summary(kind: LaneVerdict, verdict: &CadenceVerdict) -> String {
         CadenceVerdict::ConfigurationWarning { cause } => cause.clone(),
         CadenceVerdict::Cancelled { .. } => "cancelled by restart".to_string(),
         CadenceVerdict::Withdrawn { cause } => format!("cancelled: {cause}"),
-        CadenceVerdict::AwaitingAdoption { machine, request_id, stopped_at_unix_ms } => format!(
+        CadenceVerdict::AwaitingAdoption {
+            machine,
+            request_id,
+            stopped_at_unix_ms,
+        } => format!(
             "the runner stopped at {} while this lane ran on {machine} (request {request_id}); awaiting adoption",
             stamp(*stopped_at_unix_ms)
         ),
@@ -9416,7 +9468,7 @@ mod tests {
     /// One debt, one waiter, however many passes it refuses.
     #[test]
     fn a_blocked_question_gets_exactly_one_waiter() {
-        let key = crate::fleet::purpose::PurposeKey::main_cadence("p", "rust-tests", "linux");
+        let key = cairn_fleet::purpose::PurposeKey::main_cadence("p", "rust-tests", "linux");
         let mut slots = CadenceSlots::default();
         assert!(slots.watch_debt(&key));
         assert!(!slots.watch_debt(&key));
@@ -9428,7 +9480,7 @@ mod tests {
     #[tokio::test]
     async fn the_debt_waiter_wakes_only_when_the_question_owes_nothing() {
         let fleet = crate::fleet::Fleet::default();
-        let key = crate::fleet::purpose::PurposeKey::main_cadence("p", "rust-tests", "linux");
+        let key = cairn_fleet::purpose::PurposeKey::main_cadence("p", "rust-tests", "linux");
         let old = ("old".to_string(), "old-attempt".to_string());
         fleet.admit_purpose_for_test(&key, &old, 10);
         fleet.admit_purpose_for_test(&key, &("new".into(), "new-attempt".into()), 20);
@@ -9808,7 +9860,7 @@ mod tests {
         let mut claim = adoption_claim("running");
         claim.consumer = "requested".into();
         let purpose =
-            crate::fleet::purpose::PurposeKey::main_cadence("p", &lane.check, &lane.platform)
+            cairn_fleet::purpose::PurposeKey::main_cadence("p", &lane.check, &lane.platform)
                 .to_string();
         check_lane_adoptions::insert_grant(&db, &claim, &[])
             .await
@@ -10024,7 +10076,7 @@ mod tests {
         let mut frames = orch
             .fleet
             .attach_unreported_machine_for_test(&claim.executor_id);
-        let result = crate::fleet::UnboundResult {
+        let result = cairn_fleet::execution_lifetime::UnboundResult {
             executor_id: claim.executor_id.clone(),
             machine: claim.machine.clone(),
             request_id: claim.request_id.clone(),
@@ -10043,7 +10095,7 @@ mod tests {
                 Adoption::Undecided
             );
             // The serial dispatcher can decide another identity immediately.
-            let unrelated = crate::fleet::UnboundResult {
+            let unrelated = cairn_fleet::execution_lifetime::UnboundResult {
                 request_id: "unrelated-result".into(),
                 attempt_id: "unrelated-attempt".into(),
                 outcome: CellOutcome::Cancelled {
@@ -10571,7 +10623,7 @@ mod tests {
     #[test]
     fn an_intentional_cancel_is_withdrawn_never_a_death_or_a_restart() {
         use crate::execution::checks::ManualCheckNoVerdict;
-        use crate::fleet::CancelCause;
+        use cairn_fleet::execution_lifetime::CancelCause;
         let no_verdict = |kind: &str| ManualCheckNoVerdict {
             kind: kind.into(),
             after_failures: None,
@@ -10709,7 +10761,7 @@ mod tests {
             &lane,
             Some("commit"),
             CadenceVerdict::Withdrawn {
-                cause: crate::fleet::CancelCause::OperatorRetracted.sentence(),
+                cause: cairn_fleet::execution_lifetime::CancelCause::OperatorRetracted.sentence(),
             },
             &Attempted::default(),
         )
@@ -10853,7 +10905,7 @@ mod tests {
         let lane = linux_lane();
         let verdict = cancelled_by_restart(
             CadenceVerdict::Withdrawn {
-                cause: crate::fleet::CancelCause::OperatorRetracted.sentence(),
+                cause: cairn_fleet::execution_lifetime::CancelCause::OperatorRetracted.sentence(),
             },
             orch.fleet.runner_stopping_since(),
         );
@@ -11049,11 +11101,13 @@ mod tests {
     #[test]
     fn the_fleets_no_colocated_executor_refusal_is_a_bound_ending() {
         assert_eq!(
-            bound_ending(crate::fleet::NO_COLOCATED_EXECUTOR),
+            bound_ending(cairn_fleet::placement_dispatch::NO_COLOCATED_EXECUTOR),
             Some(BoundEnding::Refused)
         );
         assert_eq!(
-            bound_ending(&crate::fleet::NO_COLOCATED_EXECUTOR.to_ascii_uppercase()),
+            bound_ending(
+                &cairn_fleet::placement_dispatch::NO_COLOCATED_EXECUTOR.to_ascii_uppercase()
+            ),
             Some(BoundEnding::Refused)
         );
     }
@@ -12266,7 +12320,9 @@ mod tests {
         );
 
         let refused = |ms: &str| {
-            format!("NoMatchingExecutor: no linux executor can run it: fedora (cpu was measured {ms} ago)")
+            format!(
+                "NoMatchingExecutor: no linux executor can run it: fedora (cpu was measured {ms} ago)"
+            )
         };
         assert_eq!(
             wake(&refused("808815ms"), &inputs("i3", false), 4 * HOUR),
@@ -13028,7 +13084,12 @@ mod tests {
                 ] {
                     let plan = query_plan(&db, &sql, params).await;
                     let at = format!("{} {label}", lane.check);
-                    assert!(plan.contains(&format!("SEARCH check_result_observations USING INDEX {seek}")), "{at}:\n{plan}");
+                    assert!(
+                        plan.contains(&format!(
+                            "SEARCH check_result_observations USING INDEX {seek}"
+                        )),
+                        "{at}:\n{plan}"
+                    );
                     assert!(!plan.contains("TEMP B-TREE"), "{at}:\n{plan}");
                     assert!(!plan.contains("SORTER"), "{at}:\n{plan}");
                 }
@@ -13455,7 +13516,7 @@ mod tests {
                     dispatched,
                     vec![dispatch_tests::Dispatched {
                         consumer: "main_cadence",
-                        purpose: crate::fleet::purpose::PurposeKey::main_cadence(
+                        purpose: cairn_fleet::purpose::PurposeKey::main_cadence(
                             "p",
                             &lane.check,
                             &lane.platform

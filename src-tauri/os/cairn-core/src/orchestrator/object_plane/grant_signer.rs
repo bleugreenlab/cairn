@@ -30,6 +30,7 @@ const PURPOSE: &str = Purpose::ObjectGrant.name();
 #[derive(Default)]
 pub(crate) struct GrantSigner {
     current: Mutex<Option<KeySet>>,
+    // WHY: Sealed-store I/O never holds the lock used by mint.
     // WHY: Serialize key changes without making mint wait for sealed-store I/O.
     mutation: Mutex<()>,
 }
@@ -104,7 +105,7 @@ impl KeySet {
 }
 
 pub(super) fn now() -> i64 {
-    super::unix_time_ms().saturating_div(1000) as i64
+    cairn_common::deliberate_exits::unix_time_ms().saturating_div(1000) as i64
 }
 
 fn locator() -> Locator {

@@ -2,9 +2,9 @@ use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::wakes::metrics::{self, payload, Actor};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::project_services::authority::ServiceRunRole;
-use cairn_core::internal::project_services::ServiceOwner;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_fleet::project_services::runs::ServiceRunRole;
+use cairn_fleet::project_services::ServiceOwner;
 use cairn_uri::CairnResource;
 
 const RUN_LESS: &str = "metrics are written by a thread's own run, its service, or the desktop operator; this request is none of them";
@@ -88,14 +88,16 @@ pub(super) async fn dispatch(
                 format!(
                     "a thread's metrics are a view: define one by appending to cairn://p/{project}/metrics"
                 ),
-            ))
+            ));
         }
         CairnResource::NodeMetrics { project, .. } => {
             return Err(build_failure(
                 index,
                 item,
-                format!("an issue's node owns no metrics: a thread defines them at cairn://p/{project}/metrics"),
-            ))
+                format!(
+                    "an issue's node owns no metrics: a thread defines them at cairn://p/{project}/metrics"
+                ),
+            ));
         }
         _ => return Ok(None),
     };
@@ -131,12 +133,12 @@ pub(super) async fn dispatch(
         (None, mode) => {
             return Err(fail(format!(
                 "the metrics collection takes append (define one), not {mode:?}"
-            )))
+            )));
         }
         (Some(_), mode) => {
             return Err(fail(format!(
                 "a metric takes append (push a reading) or patch (change, transfer or retire it), not {mode:?}; it is never deleted"
-            )))
+            )));
         }
     };
     Ok(Some(summary))

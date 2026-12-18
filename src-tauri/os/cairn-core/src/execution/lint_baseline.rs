@@ -58,6 +58,7 @@
 //! keys exactly as it did before the set existed, which is what lets the
 //! lookup below name a base's own whole-tree row.
 
+use cairn_fleet::check_declaration::LINT_BASELINE_CONTENT_ENV;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -73,12 +74,6 @@ use crate::execution::checks::{check_input_hash, checks_contract_at_commit};
 use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot, WitnessedBlobs};
 use cairn_core_base::jj::{logical_tree_hash, tree_entries, JjEnv};
 use cairn_core_base::storage::LocalDb;
-
-/// The transport variable the runner sets; the executor writes it to the file
-/// named by [`LINT_BASELINE_ENV`].
-pub(crate) const LINT_BASELINE_CONTENT_ENV: &str = "CAIRN_CHECK_LINT_BASELINE_CONTENT";
-/// Mirrors `LINT_BASELINE_ENV` in scripts/lib/lint-baseline.ts.
-pub(crate) const LINT_BASELINE_ENV: &str = "CAIRN_CHECK_LINT_BASELINE";
 /// The shape of the document [`LintBaselines`] serializes to. A script that
 /// reads another version gives a non-verdict naming it. Mirrors
 /// `LINT_BASELINE_TRANSPORT_VERSION` in scripts/lib/lint-baseline.ts.

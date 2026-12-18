@@ -1,23 +1,23 @@
-use super::dispatch::describe_runner_stop;
 use super::node_scratch::NodeScratchEvent;
-use super::requirements::stamp_preparation_refusals;
-use super::selection::presence_cause;
 use super::{
-    drain_projection, enrolled_artifact_target, executor_public_name, link_clock, load, management,
-    queue, runner_events, unix_time_ms, warm_roots, ExecutorConnectionState, Fleet,
-    GenerationProcessReport, ProtocolRefusalRun, REMOTE_CONNECTION_TIMELINE_LIMIT,
+    executor_public_name, link_clock, load, management, queue, runner_events, warm_roots,
+    ExecutorConnectionState, Fleet,
 };
 use cairn_common::executor_protocol::{
-    executor_names_match, EnrolledRemote, ExecutorAdvertisement, ExecutorCapabilities,
-    ExecutorIdentity, ExecutorListenerAdvertisement, ExecutorMessage, ExecutorSubstrateState,
-    GenerationEndMemory, MachineRole, ProcessTelemetry, RemoteAttachAttempt,
-    RemoteConnectionTransition, RemoteLinkState, UpdateReport, EXECUTOR_LINK_STALL_REMEDIATION_MS,
-    EXECUTOR_TELEMETRY_STALL_REMEDIATION_MS, LOCAL_EXECUTOR_NAME,
+    executor_names_match, ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity,
+    ExecutorListenerAdvertisement, ExecutorMessage, ExecutorSubstrateState, GenerationEndMemory,
+    MachineRole, RemoteAttachAttempt, RemoteConnectionTransition, RemoteLinkState, UpdateReport,
+    EXECUTOR_LINK_STALL_REMEDIATION_MS, EXECUTOR_TELEMETRY_STALL_REMEDIATION_MS,
+    LOCAL_EXECUTOR_NAME,
 };
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+use cairn_fleet::candidate_survey::presence_cause;
+use cairn_fleet::execution_lifetime::describe_runner_stop;
+use cairn_fleet::preparation::stamp_preparation_refusals;
+use cairn_fleet::unix_time_ms;
 use cairn_uri::normalize_executor_name;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -195,53 +195,8 @@ impl Default for LinkStallBounds {
     }
 }
 
-/// What the runner knows about an enrolled machine independently of whether it
-/// is attached: who it is, and the account of the last time the runner tried to
-/// bring it up.
-///
-/// This outlives every connection to the machine on purpose. A record that only
-/// existed while the link was up could not describe a link that is down, which
-/// is the state the fleet most needs described.
-#[derive(Debug, Clone)]
-pub(super) struct EnrolledRemoteRecord {
-    pub(super) name: String,
-    pub(super) last_reported_name: Option<String>,
-    pub(super) os: String,
-    pub(super) arch: String,
-    pub(super) link: RemoteLinkState,
-    pub(super) last_attempt: Option<RemoteAttachAttempt>,
-    /// See [`EnrolledRemote::retired`].
-    pub(super) retired: Vec<String>,
-    pub(super) last_seen_unix_ms: Option<u64>,
-    pub(super) connection_timeline: VecDeque<RemoteConnectionTransition>,
-    /// The most recent process telemetry any generation of this machine has
-    /// reported. Held here rather than on the connection because a connection
-    /// that has ended cannot describe how big it was when it ended, which is
-    /// the one moment worth describing.
-    pub(super) last_process_report: Option<GenerationProcessReport>,
-    /// The run of protocol refusals this machine is in, if its last dial was
-    /// refused on protocol. Cleared when it attaches.
-    pub(super) protocol_refusal: Option<ProtocolRefusalRun>,
-    /// The self-update this machine was directed to and did not return from
-    /// (see [`unreturned`]). Cleared when it attaches.
-    pub(super) unreturned_update: Option<cairn_common::executor_protocol::UnreturnedUpdate>,
-}
-
-#[derive(Debug)]
-pub(super) struct ExecutorListenerPublication {
-    pub(super) current: Mutex<Option<ExecutorListenerAdvertisement>>,
-    pub(super) updates: tokio::sync::watch::Sender<Option<ExecutorListenerAdvertisement>>,
-}
-
-impl Default for ExecutorListenerPublication {
-    fn default() -> Self {
-        let (updates, _) = tokio::sync::watch::channel(None);
-        Self {
-            current: Mutex::new(None),
-            updates,
-        }
-    }
-}
+use cairn_fleet::enrollment::EnrolledRemoteRecord;
+use cairn_fleet::enrollment::REMOTE_CONNECTION_TIMELINE_LIMIT;
 
 /// What a machine's Hello told the runner about itself, attached as one.
 pub struct ExecutorHello {
@@ -487,10 +442,11 @@ impl Fleet {
         let replaced_generation = {
             let projection = self.drain_projection.lock().unwrap();
             let mut connections = self.lock_connections();
-            connection.drain_state = projection.view(&executor_id);
-            connection.drain_blockers = projection.blockers(&executor_id);
+            let stamp = projection.link_stamp(&executor_id, None);
+            connection.drain_state = stamp.state;
+            connection.drain_blockers = connection.drain_state.blockers.clone();
             connection.drained = !connection.drain_blockers.is_empty();
-            connection.lease = projection.leases.get(&executor_id).cloned();
+            connection.lease = stamp.lease;
             self.runner_events
                 .record(runner_events::RunnerEvent::drain_changed(
                     &executor_id,
@@ -499,10 +455,11 @@ impl Fleet {
                 ));
             // Enqueue before releasing either boundary: a newer publication can
             // only enqueue after this frame and sees the inserted connection.
-            let _ = connection.sender.send(ExecutorMessage::DrainModeRequest {
-                correlation_id: uuid::Uuid::new_v4().to_string(),
-                enabled: drain_projection::protocol_refusal(&connection.drain_blockers),
-            });
+            if let Some(enabled) = stamp.changed_refusal {
+                let _ = connection
+                    .sender
+                    .send(cairn_fleet::drain_projection::drain_mode_message(enabled));
+            }
             // A refusal outlives the link only while the machine still
             // advertises the environment it was recorded against: a re-attach
             // with the toolchain present is the repair, identical evidence is
@@ -1116,14 +1073,6 @@ impl Fleet {
         machines
     }
 
-    /// Whether an enrollment record describes this machine.
-    pub fn is_enrolled_remote(&self, executor_id: &str) -> bool {
-        self.enrolled_remotes
-            .lock()
-            .unwrap()
-            .contains_key(executor_id)
-    }
-
     /// Declare a machine this runner is enrolled with.
     ///
     /// Called for every configured remote as the runner starts and on every
@@ -1185,14 +1134,6 @@ impl Fleet {
             }
         }
         self.enrollment_gate_changed.notify_waiters();
-    }
-
-    /// Keep the last reported label across disconnects, without making it a
-    /// placement alias. Call under the connection lock to order advertisements.
-    pub(super) fn remember_remote_advertised_name(&self, executor_id: &str, name: &str) {
-        if let Some(record) = self.enrolled_remotes.lock().unwrap().get_mut(executor_id) {
-            record.last_reported_name = Some(name.to_owned());
-        }
     }
 
     /// The name this runner enrolled `executor_id` under, when it is an
@@ -1293,44 +1234,6 @@ impl Fleet {
         }
     }
 
-    /// Remember how big a machine's executor process was the last time the
-    /// generation now reporting said anything.
-    ///
-    /// Kept on the enrollment record rather than the connection because the
-    /// connection is exactly what a kill destroys. An executor's own memory
-    /// readings live in its process and reach the runner on a heartbeat, so a
-    /// process killed for its size takes the measurement of that size with it,
-    /// and the machine that comes back reports a fresh process from nothing.
-    /// The runner is a different process on a different machine: holding the
-    /// last sample here costs the remote machine nothing, asks nothing of a
-    /// dying process, and survives every way one can end.
-    ///
-    /// Generations only advance, so an older generation's late report is
-    /// refused rather than allowed to overwrite a newer one's.
-    pub(super) fn note_generation_process_telemetry(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        process: ProcessTelemetry,
-    ) {
-        let mut enrolled = self.enrolled_remotes.lock().unwrap();
-        let Some(record) = enrolled.get_mut(executor_id) else {
-            return;
-        };
-        if record
-            .last_process_report
-            .as_ref()
-            .is_some_and(|held| held.generation > generation)
-        {
-            return;
-        }
-        record.last_process_report = Some(GenerationProcessReport {
-            generation,
-            received_at_unix_ms: unix_time_ms(),
-            process,
-        });
-    }
-
     /// Record the network path a connection took, as the runner's accepted
     /// socket saw it. Only the generation that took it is stamped.
     pub fn record_link_path(
@@ -1415,67 +1318,6 @@ impl Fleet {
     /// placed as a general machine.
     pub async fn enrollment_admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.enrollment_admission.clone().lock_owned().await
-    }
-
-    /// Every enrolled machine that is not attached right now, by name.
-    ///
-    /// An attached machine is deliberately absent: it is already described in
-    /// full by the executor projections, and listing it twice would invite the
-    /// two descriptions to disagree.
-    pub fn unattached_enrolled_remotes(&self) -> Vec<EnrolledRemote> {
-        // Snapshot the attached identities and release that lock before taking
-        // the enrollment one, so this read never holds both at once.
-        let attached: HashSet<String> = self.lock_connections().keys().cloned().collect();
-        let enrolled = self.enrolled_remotes.lock().unwrap().clone();
-        let roles = self.machine_roles.lock().unwrap().clone();
-        let artifacts = self.executor_artifact_builds.lock().unwrap().clone();
-        let returns_by: HashMap<_, _> = {
-            let rollout = self.self_update.lock().unwrap();
-            enrolled
-                .keys()
-                .filter_map(|id| rollout.returns_by(id).map(|at| (id.clone(), at)))
-                .collect()
-        };
-        let now = unix_time_ms();
-        let projection = self.drain_projection.lock().unwrap();
-        let mut values: Vec<_> = enrolled
-            .iter()
-            .filter(|(executor_id, _)| !attached.contains(*executor_id))
-            .map(|(executor_id, record)| EnrolledRemote {
-                reach_history: self.runner_events.reach_history(executor_id),
-                absence_since_unix_ms: Some(self.link_absent_since(executor_id, now)),
-                update_returns_by_unix_ms: returns_by.get(executor_id).copied(),
-                drain_state: projection.view(executor_id),
-                stranded: record.protocol_refusal.and_then(|refusal| {
-                    refusal.stranding(
-                        enrolled_artifact_target(&record.os, &record.arch)?,
-                        &artifacts,
-                    )
-                }),
-                unreturned_update: record.unreturned_update.clone(),
-                drained: !projection.blockers(executor_id).is_empty(),
-                role: roles.get(executor_id).copied().unwrap_or_default(),
-                executor_id: executor_id.clone(),
-                name: record.name.clone(),
-                os: record.os.clone(),
-                arch: record.arch.clone(),
-                link: record.link.clone(),
-                last_attempt: record.last_attempt.clone(),
-                last_seen_unix_ms: record.last_seen_unix_ms,
-                retired: record.retired.clone(),
-                connection_timeline: record.connection_timeline.iter().rev().cloned().collect(),
-                lease: projection.leases.get(executor_id).map(|view| {
-                    cairn_common::executor_protocol::DetachedLease {
-                        lease_id: view.lease.id.clone(),
-                        holder_node_uri: view.lease.holder_node_uri.clone(),
-                        expires_at_unix_ms: view.expires_at_ms(),
-                        family: view.family.iter().cloned().collect(),
-                    }
-                }),
-            })
-            .collect();
-        values.sort_by(|a, b| a.name.cmp(&b.name));
-        values
     }
 
     pub fn take_disconnect_origin(

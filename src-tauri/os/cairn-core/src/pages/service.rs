@@ -5,9 +5,13 @@ use super::data::{service_names, DeclaredService};
 use super::log::{PageCallOutcome, PageCallVerb};
 use super::read::{log_call, resolve, PageCallError, ResolvedPage};
 use crate::orchestrator::Orchestrator;
-use crate::project_services::protocol::{CallerFrame, CallerKind, Instrument};
-use crate::project_services::supervisor::{self, CallRequest, MAX_PARAMS_BYTES};
-use crate::project_services::{thread_store, ServiceOwner};
+use crate::project_services::supervisor::{self};
+use crate::project_services::thread_store;
+use cairn_fleet::project_services::protocol::{
+    CallerFrame, CallerKind, Instrument, MAX_PARAMS_BYTES,
+};
+use cairn_fleet::project_services::types::CallRequest;
+use cairn_fleet::project_services::ServiceOwner;
 
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 
@@ -114,7 +118,7 @@ pub async fn page_service(
                 "a service call names a service (a project service id, or a thread service's \
                  URI) and a method",
             )
-            .await)
+            .await);
         }
     };
     let is_declared = service_names(&page.row.data).iter().any(|entry| {
@@ -148,7 +152,7 @@ pub async fn page_service(
                 Err(message) => {
                     return Ok(
                         refuse(orch, &page, viewer, &target, "unknown_service", &message).await,
-                    )
+                    );
                 }
             }
         }

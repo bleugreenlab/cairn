@@ -15,12 +15,12 @@ use super::promotion::Gate;
 use super::{list_generations, GenerationRow};
 use crate::fleet::models::settings::{duration_label, Ms};
 use crate::fleet::models::{self};
-use crate::fleet::pools::PoolKey;
 use crate::orchestrator::inference::load_inventory;
 use crate::orchestrator::inference_control::deployment_phases;
 use crate::orchestrator::inference_verify::{load_verifications, VerificationRow};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::pools::PoolKey;
 
 pub const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
@@ -31,7 +31,7 @@ pub fn requester(generation: &str) -> String {
 }
 
 fn now_ms() -> Ms {
-    crate::fleet::unix_time_ms() as Ms
+    cairn_fleet::unix_time_ms() as Ms
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

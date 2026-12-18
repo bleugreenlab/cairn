@@ -4725,7 +4725,7 @@ mod tests {
         .unwrap();
         let catalog = crate::gateway::McpToolCatalog {
             protocol_version: Some(binding.protocol_version.clone()),
-            tools: vec![crate::gateway::McpToolDef {
+            tools: vec![cairn_fleet::project_services::machine::McpToolDef {
                 name: hostile_tool["name"].as_str().unwrap().into(),
                 description: Some(hostile_tool["description"].as_str().unwrap().into()),
                 input_schema: hostile_tool["inputSchema"].clone(),

@@ -1311,7 +1311,7 @@ fn checked_line(read_at: i64, now: i64) -> String {
         .saturating_mul(1_000);
     format!(
         "Checked: {at} ({} ago)\n",
-        cairn_core::execution::checks_status::human_duration(age_ms)
+        cairn_core_base::duration::human_duration(age_ms)
     )
 }
 

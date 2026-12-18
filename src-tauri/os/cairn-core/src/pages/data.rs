@@ -93,7 +93,7 @@ pub fn validate(page: &Value) -> Result<(), String> {
         .ok_or_else(|| "a page carries files".to_string())?;
     let mut total = 0usize;
     for (path, content) in files {
-        validate_file_path(path)?;
+        cairn_common::paths::validate_bundle_file_path(path)?;
         total += content.as_str().map_or(0, str::len);
     }
     if total > MAX_PAGE_BYTES {
@@ -141,7 +141,7 @@ pub(crate) enum DeclaredService {
 impl DeclaredService {
     pub(crate) fn parse(entry: &str) -> Result<Self, String> {
         let entry = entry.trim();
-        if crate::project_services::declaration::is_valid_service_id(entry) {
+        if cairn_fleet::project_services::declaration::is_valid_service_id(entry) {
             return Ok(Self::Project(entry.to_string()));
         }
         let refusal = || {
@@ -157,7 +157,7 @@ impl DeclaredService {
                 project,
                 home,
                 service,
-            } if crate::project_services::declaration::is_valid_service_id(&service) => {
+            } if cairn_fleet::project_services::declaration::is_valid_service_id(&service) => {
                 Ok(Self::Thread {
                     project,
                     home,
@@ -208,25 +208,6 @@ fn validate_services(services: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn validate_file_path(path: &str) -> Result<(), String> {
-    let valid = !path.is_empty()
-        && path.split('/').all(|segment| {
-            !segment.is_empty()
-                && segment != "."
-                && segment != ".."
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        });
-    if valid {
-        Ok(())
-    } else {
-        Err(format!(
-            "file path `{path}` is not valid: use segments of letters, digits, '.', '_' and '-' joined by '/', with no '.' or '..' segment"
-        ))
-    }
 }
 
 pub(crate) const MAX_WRITE_SCOPES: usize = 32;
@@ -396,7 +377,7 @@ fn where_term(column: &str, value: &Value) -> Result<String, String> {
             _ => {
                 return Err(format!(
                     "where.{column} is a string, number, boolean, null, or {{not: value}}"
-                ))
+                ));
             }
         },
         other => (false, other),
@@ -406,7 +387,7 @@ fn where_term(column: &str, value: &Value) -> Result<String, String> {
         Value::String(text) if text == "null" => {
             return Err(format!(
                 "where.{column}: the text \"null\" reads as SQL NULL in the row grammar; use null to match a null"
-            ))
+            ));
         }
         Value::String(text) => text.clone(),
         Value::Bool(flag) => if *flag { "1" } else { "0" }.to_string(),
@@ -414,7 +395,7 @@ fn where_term(column: &str, value: &Value) -> Result<String, String> {
         Value::Array(_) | Value::Object(_) => {
             return Err(format!(
                 "where.{column} is a string, number, boolean, null, or {{not: value}}"
-            ))
+            ));
         }
     };
     let operator = if negated { "!=" } else { "=" };

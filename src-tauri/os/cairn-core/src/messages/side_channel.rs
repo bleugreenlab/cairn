@@ -463,24 +463,7 @@ pub(crate) async fn stamp_delivered_by_id_async(db: &LocalDb, id: &str) -> Resul
     .map_err(|error| format!("Failed to dismiss pending side-channel wake message: {error}"))
 }
 
-pub(crate) async fn job_id_for_run(db: &LocalDb, run_id: &str) -> Option<String> {
-    let run_id = run_id.to_string();
-    db.read(|conn| {
-        let run_id = run_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT job_id FROM runs WHERE id = ?1 LIMIT 1",
-                    params![run_id.as_str()],
-                )
-                .await?;
-            cairn_core_base::storage::next_opt_text(&mut rows, 0).await
-        })
-    })
-    .await
-    .ok()
-    .flatten()
-}
+pub(crate) use cairn_core_base::jobs::queries::job_id_for_run;
 
 async fn issue_uri_for_issue_id(db: &LocalDb, issue_id: &str) -> Result<Option<String>, String> {
     let issue_id = issue_id.to_string();

@@ -58,8 +58,8 @@ use super::inference_verify::{
 use super::Orchestrator;
 use crate::fleet::models::requests::{Request, RequestState, Wait};
 use crate::fleet::models::{self, store::load_pins};
-use crate::fleet::pools::PoolKey;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::pools::PoolKey;
 
 /// Who a run's ordinary request is for.
 pub fn requester(run: i64) -> String {
@@ -801,7 +801,7 @@ async fn facts(orch: &Orchestrator, run: &RunRow) -> Result<Facts, String> {
         step: progress.map(|progress| progress.step),
         download: progress.as_ref().map(DownloadProgress::of),
         draft_engine,
-        now: crate::fleet::unix_time_ms() as i64,
+        now: cairn_fleet::unix_time_ms() as i64,
     })
 }
 
@@ -1002,7 +1002,7 @@ async fn begin(
     orch: &Orchestrator,
     run: &RunRow,
     choice: &RunChoice,
-    pool: &crate::fleet::pools::Pool,
+    pool: &cairn_fleet::pools::Pool,
     project: Option<&str>,
     source: Option<&str>,
 ) -> Result<(), String> {
@@ -1139,7 +1139,7 @@ where
 async fn materialize(
     orch: &Orchestrator,
     profile: &str,
-    pool: &crate::fleet::pools::Pool,
+    pool: &cairn_fleet::pools::Pool,
 ) -> Result<(), String> {
     let db = &orch.db.local;
     let held = INVENTORY.lock().await;

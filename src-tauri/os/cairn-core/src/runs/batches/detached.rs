@@ -651,9 +651,7 @@ impl BatchProgress {
     /// nextest run`) for 14m 2s``.
     pub fn describe(&self, now_ms: i64) -> String {
         let elapsed = |since: i64| {
-            crate::execution::checks_status::human_duration(
-                now_ms.saturating_sub(since).max(0) as u64
-            )
+            cairn_core_base::duration::human_duration(now_ms.saturating_sub(since).max(0) as u64)
         };
         match self {
             Self::Queued { waiting } => format!("queued for a machine: {waiting}"),
@@ -756,9 +754,7 @@ fn describe_preparation(
 ) -> String {
     use cairn_common::executor_protocol::PreparationPhase;
     let elapsed = |since: u64| {
-        crate::execution::checks_status::human_duration(
-            now_ms.saturating_sub(since as i64).max(0) as u64
-        )
+        cairn_core_base::duration::human_duration(now_ms.saturating_sub(since as i64).max(0) as u64)
     };
     let since = chrono::DateTime::from_timestamp_millis(preparation.preparing_since_unix_ms as i64)
         .map(|time| time.format("%H:%M:%S UTC").to_string())
@@ -957,11 +953,13 @@ pub fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveState {
         };
     }
     match orch.fleet.cell_standing(request_id) {
-        Some(crate::fleet::CellStanding::Preparing { on, .. }) => {
+        Some(cairn_fleet::execution_lifetime::CellStanding::Preparing { on, .. }) => {
             return LiveState::Preparing { on }
         }
-        Some(crate::fleet::CellStanding::Placed { on, .. }) => return LiveState::Placed { on },
-        Some(crate::fleet::CellStanding::Unplaced { wait, .. }) => {
+        Some(cairn_fleet::execution_lifetime::CellStanding::Placed { on, .. }) => {
+            return LiveState::Placed { on }
+        }
+        Some(cairn_fleet::execution_lifetime::CellStanding::Unplaced { wait, .. }) => {
             return LiveState::Unplaced { wait }
         }
         None => {}
@@ -975,10 +973,10 @@ pub fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveState {
         .and_then(|settlement| settlement.placed_on.as_ref())
         .map(|placed| placed.executor_id.as_str());
     match orch.fleet.request_report(request_id, holder) {
-        crate::fleet::RequestReport::Held { executor_id } => LiveState::Placed {
+        cairn_fleet::execution_lifetime::RequestReport::Held { executor_id } => LiveState::Placed {
             on: orch.fleet.executor_name_for_text(&executor_id),
         },
-        crate::fleet::RequestReport::Unknown { awaiting } => {
+        cairn_fleet::execution_lifetime::RequestReport::Unknown { awaiting } => {
             LiveState::Awaiting { machines: awaiting }
         }
         _ => LiveState::Untracked,
@@ -1677,7 +1675,7 @@ pub(crate) fn completion_result(
 /// jobs whose result notice is still waiting, so a wake lost to a crash after
 /// settlement is made good.
 pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
-    use crate::fleet::RequestReport;
+    use cairn_fleet::execution_lifetime::RequestReport;
     let mut settled = 0;
     for db in orch.db.all_dbs().await {
         if let Ok(rows) = all_running(&db).await {

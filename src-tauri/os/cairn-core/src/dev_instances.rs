@@ -61,7 +61,7 @@ pub async fn sync_live_branch_instances(
         let result = orch
             .fleet
             .operate_residency(
-                orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::RefreshCheckout {
                     fence: fence.clone(),
                     base_commit: new_tip.to_string(),
@@ -1201,7 +1201,7 @@ async fn run_launch_session_from(
     let acquire = orch
         .fleet
         .operate_residency(
-            &orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(ResidencyAcquireRequest {
                     holder: holder.clone(),
@@ -1316,7 +1316,7 @@ async fn run_launch_session_from(
     let started = orch
         .fleet
         .operate_residency(
-            &orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::StartProcess {
                 fence: fence.clone(),
                 process_key: PROCESS_KEY.into(),

@@ -157,7 +157,7 @@ pub(crate) fn live_executor(
     executor_id: &str,
 ) -> Result<LiveExecutor, String> {
     orch.fleet
-        .inspect_executors(crate::fleet::unix_time_ms())
+        .inspect_executors(cairn_fleet::unix_time_ms())
         .into_iter()
         .find(|inspection| inspection.health.identity.executor_id == executor_id)
         .map(LiveExecutor::of)

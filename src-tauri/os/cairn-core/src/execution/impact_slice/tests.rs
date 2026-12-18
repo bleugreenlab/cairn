@@ -78,11 +78,18 @@ async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
     write_file(repo.path(), "rust-toolchain.toml", b"different checkout");
     let bin = tempfile::tempdir().unwrap();
     for (name, script) in [
-        ("rustc", "#!/bin/sh\ncase $(/bin/cat rust-toolchain.toml) in *slice-fixture*) echo 'rustc 1.99.1';; *) exit 1;; esac\necho 'host: fixture'\n"),
+        (
+            "rustc",
+            "#!/bin/sh\ncase $(/bin/cat rust-toolchain.toml) in *slice-fixture*) echo 'rustc 1.99.1';; *) exit 1;; esac\necho 'host: fixture'\n",
+        ),
         ("bun", "#!/bin/sh\necho 1.4.4\n"),
     ] {
         write_file(bin.path(), name, script.as_bytes());
-        std::fs::set_permissions(bin.path().join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            bin.path().join(name),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
     }
     let path = format!(
         "{}:{}",
@@ -297,7 +304,7 @@ fn lane_with_env(
         mutation_policy: crate::fleet::MutationPolicy::AllowDelta,
         status_board: None,
         on_group_complete: None,
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
+        seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
     };
     (batch, item)
@@ -330,7 +337,7 @@ fn a_transport_on_both_batch_and_item_is_spilled_once_with_the_item_winning() {
             .map(|(_, value)| value.as_str())
             .collect()
     };
-    for (content_env, _) in crate::execution::checks::CHECK_CONTENT_TRANSPORTS {
+    for (content_env, _) in cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS {
         assert!(
             named(content_env).is_empty(),
             "{content_env} reached the env"

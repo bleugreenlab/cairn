@@ -447,14 +447,14 @@ fn update_library_pack(
             return Err(format!(
                 "Pack `{}` was not updated: the {} index cannot be used ({reason})",
                 lock.id, source.label
-            ))
+            ));
         }
         pack::library::cache::CachedIndex::Absent => {
             return Err(format!(
                 "Pack `{}` was not updated: the {} has not been fetched on this machine yet; \
                  open the Library to refresh it",
                 lock.id, source.label
-            ))
+            ));
         }
     };
     let entry = verified.entry(&lock.id).ok_or_else(|| {
@@ -631,12 +631,12 @@ pub fn apply_pack_action_as(
         "install" if installed => {
             return Err(format!(
                 "Pack `{pack_id}` is already installed. Use action:\"update\" to re-sync it."
-            ))
+            ));
         }
         "update" | "restore" if !installed => {
             return Err(format!(
                 "Pack `{pack_id}` is not installed. Use action:\"install\" first."
-            ))
+            ));
         }
         "restore" => {
             restored_items =
@@ -646,7 +646,7 @@ pub fn apply_pack_action_as(
         other => {
             return Err(format!(
                 "Unknown pack action `{other}` (install | update | restore)"
-            ))
+            ));
         }
     }
 
@@ -814,7 +814,7 @@ pub fn apply_pack_item_removal(
                 "{} `{item_id}` cannot be removed on its own; uninstall pack '{pack_id}' to \
                  remove it",
                 kind.as_str()
-            ))
+            ));
         }
         PackItemKind::Mcp => cairn_core::config::mcp_tools::withdraw_and_unregister(
             config_dir,
@@ -1157,7 +1157,7 @@ mod tests {
             InstanceView, MachineCandidate, MachineServiceSnapshot,
         };
         use cairn_core::config::mcp_servers::MachineStateTag;
-        use cairn_core::internal::project_services::supervisor::machine::InstanceState;
+        use cairn_fleet::project_services::machine::InstanceState;
 
         let ws = workspace().await;
 
@@ -1253,7 +1253,7 @@ mod tests {
         assert!(entry.items.iter().all(|item| item.kind != "service"));
         assert!(!ws.home.join("services/local-probe").exists());
         assert!(
-            cairn_core::internal::project_services::pack_source::declared_machine_service(
+            cairn_fleet::project_services::pack_source::declared_machine_service(
                 &ws.home,
                 &"local-kit/local-probe".parse().unwrap(),
             )

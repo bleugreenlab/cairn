@@ -60,13 +60,6 @@ pub fn verdict_row_predicate(column: &str) -> String {
     RowFamily::Verdict.predicate(column)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct CheckResultIdentity {
-    pub project_id: String,
-    pub check_name: String,
-    pub input_hash: String,
-}
-
 /// One node head's OWN evaluations: the latest row per check written at this
 /// head's tree for the check's input hash at it, plus infrastructure rows scoped
 /// to this head. A check this build holds no answer for is answered by the
@@ -803,46 +796,6 @@ impl From<HeadVerdictKeys<'_>> for OwnedHeadVerdictKeys {
             expected_toolchain: head.expected_toolchain.to_string(),
         }
     }
-}
-
-impl CheckResultIdentity {
-    pub(crate) fn new(project_id: &str, check_name: &str, input_hash: &str) -> Self {
-        Self {
-            project_id: project_id.to_string(),
-            check_name: check_name.to_string(),
-            input_hash: input_hash.to_string(),
-        }
-    }
-}
-
-/// The immutable observation a run actually recorded, carried back from the write
-/// so a caller reports the row it produced instead of re-deriving a key and
-/// hoping a second lookup finds it.
-///
-/// Re-deriving is not a theoretical hazard. Legacy remote executors recorded an
-/// empty environment fingerprint, which deliberately cannot match a requesting
-/// machine's key. The recorder is the only reliable source of which row a run
-/// wrote, including those diagnostic-only legacy rows.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RecordedCheckObservation {
-    pub id: String,
-    /// The number the row took within its project: its citation,
-    /// `check-observations/{number}`.
-    pub number: u64,
-    /// When the source observation actually ran (Unix milliseconds). Cached aliases
-    /// carry the source instant so every citation describes the same evidence.
-    pub ran_at: i64,
-    /// The environment identity this observation and its commit alias are keyed
-    /// by. Empty for legacy remote executors, whose rows remain addressable by id
-    /// for diagnosis but cannot be reused.
-    pub environment_fingerprint: String,
-    /// The machine that produced the verdict: this run's, or for a reused
-    /// verdict the source observation's.
-    pub executor_id: Option<String>,
-    /// Whether this observation may suppress a later execution of the same
-    /// triple. False keeps red, incomplete, or fingerprint-less verdicts out of
-    /// the reuse path while still returning them to whoever asked for them.
-    pub reusable: bool,
 }
 
 fn revision_source(revision: &ConfigRevision) -> &'static str {
@@ -6201,7 +6154,7 @@ pub(crate) mod tests {
             "bun run test:rust",
             &format!(
                 "{}{artifact}",
-                crate::execution::check_parsers::RESULT_ARTIFACT_JSON_MARKER
+                cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER
             ),
         )
         .unwrap();

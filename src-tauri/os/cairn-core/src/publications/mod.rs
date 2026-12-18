@@ -131,7 +131,7 @@ pub fn validate(request: &StartRequest) -> Result<(), String> {
         other => {
             return Err(format!(
                 "`kind` must be executor, toolPin or desktopRelease, not `{other}`"
-            ))
+            ));
         }
     }
     if let Some(commit) = &request.commit {
@@ -1033,10 +1033,9 @@ async fn finish(actor: &Actor, publication: &Publication, summary: &str) -> Resu
 fn stopped_by_the_runner(result: &Result<CheckExecResult, CheckExecutionFailure>) -> bool {
     matches!(
         result,
-        Err(
-            CheckExecutionFailure::Cancelled(crate::fleet::CancelCause::RunnerStopping)
-                | CheckExecutionFailure::LeftRunning(_)
-        )
+        Err(CheckExecutionFailure::Cancelled(
+            cairn_fleet::execution_lifetime::CancelCause::RunnerStopping
+        ) | CheckExecutionFailure::LeftRunning(_))
     )
 }
 
@@ -1684,7 +1683,7 @@ async fn place_leg(
             run_context: None,
             status_board: Some(board),
             on_complete: None,
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            seat: cairn_fleet::seat::CheckSeat::Ordinary,
             publication: spec.custody,
         })
         .await;
@@ -2120,7 +2119,7 @@ mod tests {
                             results: std::collections::HashMap::from([(
                                 0,
                                 Err(CheckExecutionFailure::Cancelled(
-                                    crate::fleet::CancelCause::RunnerStopping,
+                                    cairn_fleet::execution_lifetime::CancelCause::RunnerStopping,
                                 )),
                             )]),
                             request: None,

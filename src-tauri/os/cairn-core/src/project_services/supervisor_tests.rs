@@ -4,12 +4,28 @@
 //! serves a few methods, drains, crashes, and hangs on request, and records
 //! every frame the runner sends. The database, bearers, gate, and log are real.
 
+use super::super::authority;
 pub use super::testing::*;
 use super::*;
-use crate::callback::types::McpCallbackRequest;
-use crate::project_services::authority::DelegatedScope;
-use crate::project_services::protocol::{CallerKind, Instrument};
-use crate::project_services::schedule;
+use cairn_common::protocol::CallbackRequest;
+use cairn_fleet::project_services::boot::{crashed, restart, start, stop};
+use cairn_fleet::project_services::calls::settle_answer;
+use cairn_fleet::project_services::machine;
+use cairn_fleet::project_services::protocol::{CallerFrame, CallerKind, Instrument};
+use cairn_fleet::project_services::runs::DelegatedScope;
+use cairn_fleet::project_services::schedule::{self, ScheduleRow};
+use cairn_fleet::project_services::sources::{
+    deploy, start_at_boot, start_project_launch_services,
+};
+use cairn_fleet::project_services::types::{
+    ServiceState, PLACEMENT_RETRIES, PLACEMENT_UNAVAILABLE,
+};
+use std::time::Instant;
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
 /// Echo for a slow call held open across a whole generation replacement
 /// (launching the next generation, draining this one, routing another call).
 /// A loaded runner stretches that past `ECHO`'s 5 s, and the call then fails
@@ -64,12 +80,20 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
 }
 
 async fn log_texts(h: &Harness, service: &str) -> Vec<String> {
-    crate::project_services::log::list(&h.orch.db.local, "p", "", service, None, None, Some(200))
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.text)
-        .collect()
+    cairn_fleet::project_services::log::list(
+        &h.orch.db.local,
+        "p",
+        "",
+        service,
+        None,
+        None,
+        Some(200),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| row.text)
+    .collect()
 }
 
 fn authority_of(frame: &Value) -> (String, String) {
@@ -524,7 +548,10 @@ async fn entering_failed_wakes_the_owning_thread() {
         assert_eq!(count(&h, FAILED_NOTICES).await, 0, "not before it fails");
         crashed(&h.orch, &cell, crash as u64, "crashed on purpose").await;
     }
-    assert_eq!(tutor().status(&h.orch).unwrap().state, ServiceState::Failed);
+    assert_eq!(
+        tutor().status(supervisor(&h.orch)).unwrap().state,
+        ServiceState::Failed
+    );
     assert_eq!(count(&h, FAILED_NOTICES).await, 1);
     let notice = h
         .orch
@@ -658,7 +685,7 @@ async fn outside_a_call_a_service_reaches_only_its_home_and_the_refusal_is_logge
         .await
         .unwrap();
     let standing = status(&h, "echo").run_id.unwrap();
-    let read = |paths: Value| McpCallbackRequest {
+    let read = |paths: Value| CallbackRequest {
         tool: "read_batch".into(),
         payload: json!({ "paths": paths }),
         run_id: Some(standing.clone()),
@@ -694,7 +721,7 @@ async fn a_page_call_reaches_only_its_threads_database_and_its_refusals_are_logg
     ));
     // What `judge` does with a page's submission: a code batch, admitted at
     // the gate (placement then decides where it may run).
-    let attempt = |tool: &str, payload: Value| McpCallbackRequest {
+    let attempt = |tool: &str, payload: Value| CallbackRequest {
         tool: tool.into(),
         payload,
         run_id: Some(run_id.clone()),
@@ -741,7 +768,7 @@ async fn an_undeclared_service_and_oversized_params_are_refused() {
         "unknown_service"
     );
     let mut big = request("echo", "echo", agent());
-    big.params = json!("x".repeat(MAX_PARAMS_BYTES + 1));
+    big.params = json!("x".repeat(cairn_fleet::project_services::protocol::MAX_PARAMS_BYTES + 1));
     assert_eq!(
         call(&h.orch, big).await.unwrap_err().code,
         "params_too_large"
@@ -864,12 +891,20 @@ fn tutor_request(method: &str, caller: CallerFrame) -> CallRequest {
     }
 }
 async fn tutor_log(h: &Harness) -> Vec<String> {
-    crate::project_services::log::list(&h.orch.db.local, "p", "t-1", "tutor", None, None, Some(200))
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.text)
-        .collect()
+    cairn_fleet::project_services::log::list(
+        &h.orch.db.local,
+        "p",
+        "t-1",
+        "tutor",
+        None,
+        None,
+        Some(200),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| row.text)
+    .collect()
 }
 /// The write is the deploy: no call, no start, and the service is running.
 /// Its standing run acts under its own home beneath the thread.
@@ -1006,7 +1041,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
             ..
         } if *thread == cairn_uri::ThreadHome::top("spanish")
     ));
-    let attempt = |tool: &str, payload: Value| McpCallbackRequest {
+    let attempt = |tool: &str, payload: Value| CallbackRequest {
         tool: tool.into(),
         payload,
         run_id: Some(run_id.clone()),
@@ -1155,7 +1190,7 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
             ..
         } if *thread == cairn_uri::ThreadHome::top("spanish")
     ));
-    let write_to = |target: &str| McpCallbackRequest {
+    let write_to = |target: &str| CallbackRequest {
         tool: "write".into(),
         payload: json!({"changes": [{"target": target, "mode": "create"}]}),
         run_id: Some(run_id.clone()),
@@ -1182,7 +1217,7 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
     // SDK calls inside it are held to this same delegation. The owning thread's
     // own call runs `code` items and its tool targets (MCP tools, a machine
     // service's included), each logged; a workflow is still refused.
-    let run_of = |item: Value| McpCallbackRequest {
+    let run_of = |item: Value| CallbackRequest {
         tool: "run".into(),
         payload: json!({"commands": [item]}),
         run_id: Some(run_id.clone()),
@@ -1480,10 +1515,11 @@ async fn scheduled_tutor_with_no_process(h: &Harness) -> i64 {
     )
     .await
     .unwrap();
-    let entries = crate::project_services::thread_store::package("tutor", TUTOR, &payload)
-        .unwrap()
-        .declaration
-        .schedule;
+    let entries =
+        cairn_fleet::project_services::declaration::thread_package("tutor", TUTOR, &payload)
+            .unwrap()
+            .declaration
+            .schedule;
     schedule::sync(
         &h.orch.db.local,
         "p",
@@ -1521,7 +1557,11 @@ async fn a_placement_refusal_is_retried_and_wakes_no_one() {
     assert_eq!(row.due_at(due), Some(due), "its claim was given back");
     assert_eq!(row.last_status, None, "and nothing was settled");
     assert_eq!(row.consecutive_failures, 0);
-    let retry = tutor().status(&h.orch).unwrap().placement_retries[&row.entry_key].clone();
+    let retry = tutor()
+        .status(supervisor(&h.orch))
+        .unwrap()
+        .placement_retries[&row.entry_key]
+        .clone();
     assert_eq!((retry.due, retry.refusals), (due, 1));
     assert!(retry.refusal.contains("no connected executor"), "{retry:?}");
 
@@ -1532,7 +1572,7 @@ async fn a_placement_refusal_is_retried_and_wakes_no_one() {
     assert_eq!(row.last_fired_occurrence_at, Some(due));
     assert_eq!(row.consecutive_failures, 0);
     assert!(tutor()
-        .status(&h.orch)
+        .status(supervisor(&h.orch))
         .unwrap()
         .placement_retries
         .is_empty());
@@ -1580,7 +1620,7 @@ async fn a_placement_refused_through_every_retry_fails_once_and_wakes_the_thread
         .unwrap();
     assert!(notice.contains("no connected executor"), "{notice}");
     assert!(tutor()
-        .status(&h.orch)
+        .status(supervisor(&h.orch))
         .unwrap()
         .placement_retries
         .is_empty());
@@ -1625,7 +1665,7 @@ async fn a_launch_failure_of_the_service_fails_its_occurrence_at_once() {
     );
     assert_eq!(count(&h, STREAK_NOTICES).await, 1);
     assert!(tutor()
-        .status(&h.orch)
+        .status(supervisor(&h.orch))
         .unwrap()
         .placement_retries
         .is_empty());
@@ -1658,7 +1698,11 @@ async fn an_ungranted_residency_is_retried_and_wakes_no_one() {
     assert_eq!(row.due_at(due), Some(due), "its claim was given back");
     assert_eq!(row.last_status, None);
     assert_eq!(row.consecutive_failures, 0);
-    let retry = tutor().status(&h.orch).unwrap().placement_retries[&row.entry_key].clone();
+    let retry = tutor()
+        .status(supervisor(&h.orch))
+        .unwrap()
+        .placement_retries[&row.entry_key]
+        .clone();
     assert_eq!((retry.due, retry.refusals), (due, 1));
     assert!(
         retry.refusal.contains("no executor is currently attached"),
@@ -1701,7 +1745,7 @@ async fn a_placement_refusing_the_declaration_fails_its_occurrence_at_once() {
     );
     assert_eq!(count(&h, STREAK_NOTICES).await, 1);
     assert!(tutor()
-        .status(&h.orch)
+        .status(supervisor(&h.orch))
         .unwrap()
         .placement_retries
         .is_empty());
@@ -1726,7 +1770,7 @@ async fn recorded_earlier(
     h: &Harness,
     owner: &ServiceOwner,
     service: &str,
-    entries: &[crate::project_services::declaration::ScheduleEntry],
+    entries: &[cairn_fleet::project_services::declaration::ScheduleEntry],
 ) {
     schedule::sync(
         &h.orch.db.local,
@@ -1761,13 +1805,14 @@ async fn a_thread_schedule_fires_at_boot_without_the_catch_up() {
     )
     .await
     .unwrap();
-    let entries = crate::project_services::thread_store::package("tutor", TUTOR, &payload)
-        .unwrap()
-        .declaration
-        .schedule;
+    let entries =
+        cairn_fleet::project_services::declaration::thread_package("tutor", TUTOR, &payload)
+            .unwrap()
+            .declaration
+            .schedule;
     recorded_earlier(&h, &spanish(), "tutor", &entries).await;
     assert!(
-        tutor().status(&h.orch).is_none(),
+        tutor().status(supervisor(&h.orch)).is_none(),
         "nothing runs before boot"
     );
 
@@ -1791,10 +1836,10 @@ async fn a_thread_schedule_fires_at_boot_without_the_catch_up() {
     assert_eq!(row.last_status.as_deref(), Some("ok"));
 
     // The project pass after the catch-up finalizes nothing boot started.
-    let run_id = tutor().status(&h.orch).unwrap().run_id.unwrap();
+    let run_id = tutor().status(supervisor(&h.orch)).unwrap().run_id.unwrap();
     start_project_launch_services(&h.orch).await;
     assert_eq!(
-        tutor().status(&h.orch).unwrap().state,
+        tutor().status(supervisor(&h.orch)).unwrap().state,
         ServiceState::Running
     );
     assert_eq!(
@@ -1849,10 +1894,11 @@ async fn a_held_owner_at_boot_holds_neither_another_owners_schedule_nor_its_serv
     .await;
     let payload = scheduled("echo");
     write(spanish(), "tutor", "spanish-session", payload.clone()).await;
-    let entries = crate::project_services::thread_store::package("tutor", TUTOR, &payload)
-        .unwrap()
-        .declaration
-        .schedule;
+    let entries =
+        cairn_fleet::project_services::declaration::thread_package("tutor", TUTOR, &payload)
+            .unwrap()
+            .declaration
+            .schedule;
     recorded_earlier(&h, &spanish(), "tutor", &entries).await;
     assert_eq!(
         crate::project_services::thread_store::owners(&h.orch.db.local)
@@ -1998,7 +2044,7 @@ async fn a_missing_repository_is_named_and_its_project_skipped() {
         )
         .await
         .unwrap();
-    crate::project_services::declaration::BaseTipSource::resolve(&h.orch, "p")
+    crate::project_services::resolve_base_tip(&h.orch, "p")
         .await
         .err()
         .expect("a missing repository has no base tip");
@@ -2044,7 +2090,7 @@ async fn a_page_of_the_thread_gets_no_tool_targets() {
     let (run_id, _) = authority_of(&h.host.frames_of("call")[0]);
     let refused = authority::refuse(
         &h.orch,
-        &McpCallbackRequest {
+        &CallbackRequest {
             tool: "run".into(),
             payload: json!({"commands": [{"target": "cairn://mcp/cairn-bugs/list_reports"}]}),
             run_id: Some(run_id),
@@ -2133,7 +2179,7 @@ fn fleet_manifest() -> String {
 }
 /// A pack `kit` declaring the fleet service `probe`, and the fake host seeing
 /// `machines` attached.
-async fn fleet_harness(machines: Vec<machine::MachineView>) -> MachineHarness {
+async fn fleet_harness(machines: Vec<MachineView>) -> MachineHarness {
     let h = harness().await;
     let pack = tempfile::tempdir().unwrap();
     let dir = pack.path().join("services/probe");
@@ -2142,7 +2188,7 @@ async fn fleet_harness(machines: Vec<machine::MachineView>) -> MachineHarness {
     h.source.packs.lock().unwrap().push((
         "kit".to_string(),
         Arc::new(
-            crate::project_services::pack_source::PackServiceSource::at_root(
+            cairn_fleet::project_services::pack_source::PackServiceSource::at_root(
                 "kit",
                 pack.path().to_path_buf(),
             ),
@@ -2156,8 +2202,8 @@ fn reporting(
     name: &str,
     target: &str,
     outcome: cairn_common::executor_protocol::MachineServiceInstallOutcome,
-) -> machine::MachineView {
-    machine::MachineView {
+) -> MachineView {
+    MachineView {
         floors_service_residents: true,
         name: name.to_string(),
         target: Some(target.to_string()),
@@ -2210,7 +2256,7 @@ async fn a_fleet_service_starts_no_resident() {
     ])
     .await;
     install_on_host(&m.h);
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     assert!(launched_on(&m.h).is_empty());
     assert!(machine_cell(&m.h, "local").is_none());
     assert!(machine_cell(&m.h, "fedora").is_none());
@@ -2230,7 +2276,7 @@ async fn a_fleet_services_state_on_each_machine_is_its_install_report() {
                 reason: "artifact unavailable".to_string(),
             },
         ),
-        machine::MachineView {
+        MachineView {
             floors_service_residents: true,
             name: "bginf-sp1".to_string(),
             target: Some("aarch64-unknown-linux-gnu".to_string()),
@@ -2379,7 +2425,7 @@ async fn a_selection_of_two_machines_starts_one_resident_on_each() {
     let m = machine_harness("none", &["alpha", "beta", "gamma"]).await;
     select(&m.h, "alpha");
     select(&m.h, "beta");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     assert_eq!(launched_on(&m.h), ["alpha", "beta"]);
     assert!(machine_cell(&m.h, "gamma").is_none());
 
@@ -2395,7 +2441,7 @@ async fn a_selection_of_two_machines_starts_one_resident_on_each() {
     assert_eq!(instance_state(&m.h, "alpha"), machine::InstanceState::Ready);
 
     // An unchanged row is a no-op.
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     assert_eq!(launched_on(&m.h).len(), 2);
 }
 #[tokio::test]
@@ -2403,9 +2449,9 @@ async fn removing_a_selection_drains_and_forgets_the_cell() {
     let m = machine_harness("none", &["alpha", "beta"]).await;
     select(&m.h, "alpha");
     select(&m.h, "beta");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     unselect(&m.h, "beta");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     eventually("beta's resident to end", || {
         m.h.host
             .native_ended
@@ -2428,7 +2474,7 @@ async fn removing_a_selection_drains_and_forgets_the_cell() {
 async fn a_renamed_machine_drains_its_old_cell_and_serves_under_its_new_name() {
     let m = machine_harness("none", &["alpha"]).await;
     select(&m.h, "alpha");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     crate::config::settings::mutate_fleet(
         &m.h.orch.config_dir,
         |config| {
@@ -2439,7 +2485,7 @@ async fn a_renamed_machine_drains_its_old_cell_and_serves_under_its_new_name() {
     )
     .unwrap();
     *m.h.host.machines.lock().unwrap() = Some(vec![view("delta")]);
-    machine::apply_machine_services(&m.h.orch, "machine renamed").await;
+    super::machine::apply_machine_services(&m.h.orch, "machine renamed").await;
     eventually("the old name's resident to end", || {
         m.h.host
             .native_ended
@@ -2461,7 +2507,7 @@ async fn a_renamed_machine_drains_its_old_cell_and_serves_under_its_new_name() {
 async fn a_selected_machine_that_is_away_starts_when_it_attaches() {
     let m = machine_harness("none", &["alpha"]).await;
     select(&m.h, "gamma");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     assert!(launched_on(&m.h).is_empty());
     assert_eq!(
         instance_state(&m.h, "gamma"),
@@ -2499,7 +2545,7 @@ async fn a_selected_machine_that_is_away_starts_when_it_attaches() {
 async fn a_machine_service_backs_off_and_fails_like_any_service() {
     let m = machine_harness("none", &["alpha"]).await;
     select(&m.h, "alpha");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     let cell = machine_cell(&m.h, "alpha").unwrap();
     let exit = m.h.host.native_exits.lock().unwrap()["alpha"].clone();
     exit.send((Some(3), false)).unwrap();
@@ -2541,7 +2587,7 @@ async fn a_machine_service_its_executor_will_not_admit_backs_off_without_failing
             ));
     }
     select(&m.h, "alpha");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     let cell = machine_cell(&m.h, "alpha").unwrap();
     assert_eq!(cell.state.lock().unwrap().status, ServiceState::Backoff);
     assert!(launched_on(&m.h).is_empty());
@@ -2563,7 +2609,7 @@ async fn a_machine_service_its_executor_will_not_admit_backs_off_without_failing
 async fn a_probe_that_does_not_answer_degrades_without_a_crash() {
     let m = machine_harness("none", &["alpha"]).await;
     select(&m.h, "alpha");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     let cell = machine_cell(&m.h, "alpha").unwrap();
     let incarnation = cell.serving().expect("it booted through its probe");
     assert!(m.h.host.probes.load(Ordering::Acquire) >= 1);
@@ -2596,7 +2642,7 @@ async fn a_probe_that_does_not_answer_degrades_without_a_crash() {
 async fn a_state_change_is_announced_once_and_an_unchanged_probe_not_at_all() {
     let m = machine_harness("none", &["alpha"]).await;
     select(&m.h, "alpha");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     let cell = machine_cell(&m.h, "alpha").unwrap();
     let incarnation = cell.serving().unwrap();
     // The boot's probe and the first pass's: from here the task sleeps, and
@@ -2647,7 +2693,7 @@ async fn a_native_resident_whose_first_probe_fails_does_not_boot() {
     let m = machine_harness("none", &["alpha"]).await;
     *m.h.host.probe_answer.lock().unwrap() = Some(Ok("not json".to_string()));
     select(&m.h, "alpha");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     let cell = machine_cell(&m.h, "alpha").unwrap();
     assert!(cell.serving().is_none());
     assert_eq!(
@@ -2677,7 +2723,7 @@ async fn an_instance_keeps_one_facade_and_each_connection_gets_a_fresh_process()
     let m = machine_harness("mcp-stdio", &["alpha", "beta"]).await;
     select(&m.h, "alpha");
     select(&m.h, "beta");
-    machine::apply_machine_services(&m.h.orch, "test").await;
+    super::machine::apply_machine_services(&m.h.orch, "test").await;
     let alpha = machine_cell(&m.h, "alpha").unwrap();
     let beta = machine_cell(&m.h, "beta").unwrap();
     let probe = machine::facade_for(&m.h.orch, &alpha).unwrap();
@@ -2799,7 +2845,7 @@ async fn a_deadline_before_dispatch_sends_nothing_and_ends_its_delegation() {
 
     // Delegation precedes admission: the queued call holds a live run.
     let standing = status(&h, "narrow").run_id.unwrap();
-    let job = crate::project_services::rows::ensure_service_job(
+    let job = cairn_fleet::project_services::rows::ensure_service_job(
         &h.orch.db.local,
         "p",
         &ServiceOwner::Project,
@@ -2934,11 +2980,15 @@ async fn a_service_calls_batch_is_named_by_its_project_request_address() {
     use crate::runs::batches::{detached, ledger};
     let h = harness().await;
     let db = &h.orch.db.local;
-    let job =
-        crate::project_services::rows::ensure_service_job(db, "p", &ServiceOwner::Project, "echo")
-            .await
-            .unwrap();
-    let run = crate::project_services::rows::mint_run(db, "p", &job)
+    let job = cairn_fleet::project_services::rows::ensure_service_job(
+        db,
+        "p",
+        &ServiceOwner::Project,
+        "echo",
+    )
+    .await
+    .unwrap();
+    let run = crate::project_services::mint_service_run(db, "p", &job)
         .await
         .unwrap();
     let request = "0d1a4f61-0000-4000-8000-0000000000aa";

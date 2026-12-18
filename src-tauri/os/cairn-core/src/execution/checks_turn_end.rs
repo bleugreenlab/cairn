@@ -33,7 +33,7 @@
 //! permissions: these are trusted, system-driven project-config commands read
 //! from the live main checkout — the identical trust basis as the write cadence.
 //! The decision itself lives with the batch submission, in
-//! [`crate::fleet::Fleet::CHECK_CADENCE_SANDBOX_MODE`], which both cadences share.
+//! [`cairn_fleet::check_declaration::CHECK_CADENCE_SANDBOX_MODE`], which both cadences share.
 //!
 //! This is load-bearing rather than incidental. macOS sandboxes do not nest, so a
 //! confined suite exits `71` the moment a test spawns its own `sandbox-exec`, and
@@ -1087,7 +1087,9 @@ pub(crate) fn attempt_interrupted_by_restart_sql(alias: &str) -> String {
     format!(
         "({alias}.state = 'failed' AND ({alias}.reason = '{interrupted}' OR {advanced} OR {stopped}))",
         interrupted = literal(RESTART_INTERRUPTED_REASON),
-        advanced = prefix(&format!("{RESTART_INTERRUPTED_REASON}{BRANCH_ADVANCE_SUFFIX}")),
+        advanced = prefix(&format!(
+            "{RESTART_INTERRUPTED_REASON}{BRANCH_ADVANCE_SUFFIX}"
+        )),
         stopped = prefix(RUNNER_STOP_CANCELLED_REASON),
     )
 }
@@ -1143,7 +1145,7 @@ fn cancelled_lanes(
                 Some(_)
                     if super::checks::StopEnding::of(outcome).ended_by_stop(runner_stopping) =>
                 {
-                    crate::fleet::CancelCause::RunnerStopping.sentence()
+                    cairn_fleet::execution_lifetime::CancelCause::RunnerStopping.sentence()
                 }
                 _ => return None,
             };
@@ -3449,7 +3451,7 @@ async fn run_turn_end_checks_inner(
                     // A turn-end request answers for one node's own tip, so no
                     // other request asks its question and there is nothing for
                     // it to displace.
-                    seat: crate::fleet::seat::CheckSeat::Ordinary,
+                    seat: cairn_fleet::seat::CheckSeat::Ordinary,
                     publication: None,
                 }
             })
@@ -3881,7 +3883,7 @@ async fn run_pin_bump_lane(
         scope.head.clone(),
         &lane.check,
         Some(&placement),
-        crate::execution::selection::RequestedSelection::Full,
+        cairn_fleet::check_declaration::RequestedSelection::Full,
     )
     .await?;
     let result = execute_check_contract(
@@ -3897,7 +3899,7 @@ async fn run_pin_bump_lane(
             ),
             node_kind: format!("pin-bump {}", lane.platform),
             owner_job_id: Some(scope.job_id.clone()),
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            seat: cairn_fleet::seat::CheckSeat::Ordinary,
         },
         false,
         std::sync::Arc::new(|_| {}),
@@ -4344,7 +4346,7 @@ fn now_unix_ms() -> u64 {
 /// ago it reached the fleet, the attempt it answers for, and the machine that
 /// claimed it.
 fn wave_header(status: &crate::orchestrator::TurnEndCheckRuntimeStatus, now: u64) -> String {
-    use crate::execution::checks_status::human_duration;
+    use cairn_core_base::duration::human_duration;
     let head = &status.plan.head[..status.plan.head.len().min(12)];
     let attempt = &status.attempt_id;
     match status.submitted_at_unix_ms {
@@ -4435,12 +4437,14 @@ enum ReviewWaitPhase {
 }
 
 fn deferral_line(unreviewed_ms: u64, phase: ReviewWaitPhase) -> String {
-    use crate::execution::checks_status::human_duration;
+    use cairn_core_base::duration::human_duration;
     let progress = match phase {
         ReviewWaitPhase::NodeWork => "The active wave is deferring to this node's own work.",
         ReviewWaitPhase::Preparing => "A wave is active and preparing to request fleet work.",
         ReviewWaitPhase::Unknown => "A wave is active, but its current wait could not be read.",
-        ReviewWaitPhase::NoWave => "No review wave is spawned; this is not an active node-work deferral or a fleet capacity queue.",
+        ReviewWaitPhase::NoWave => {
+            "No review wave is spawned; this is not an active node-work deferral or a fleet capacity queue."
+        }
     };
     format!(
         "Outstanding review wait: {} since node-work deferral began. {progress} \
@@ -4466,7 +4470,7 @@ pub async fn turn_end_checks_absence(orch: &Orchestrator, job_id: &str) -> Strin
 }
 
 async fn latest_attempt_absence(orch: &Orchestrator, job_id: &str) -> String {
-    use crate::execution::checks_status::human_duration;
+    use cairn_core_base::duration::human_duration;
     if let Some(status) = orch.turn_end_check_runtime_status(job_id) {
         let plan = &status.plan;
         let review_applies = plan.applicable_names.iter().any(|name| {
@@ -4481,7 +4485,7 @@ async fn latest_attempt_absence(orch: &Orchestrator, job_id: &str) -> String {
     let db = match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
         Ok(db) => db,
         Err(error) => {
-            return format!("No check results: the node's database is unreadable ({error}).")
+            return format!("No check results: the node's database is unreadable ({error}).");
         }
     };
     match current_turn_end_attempt(&db, job_id).await {

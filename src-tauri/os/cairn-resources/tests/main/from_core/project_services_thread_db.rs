@@ -1,6 +1,7 @@
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::project_services::*;
+use cairn_core::internal::project_services::mint_service_run;
+use cairn_fleet::project_services::{protocol, rows, testing, ServiceOwner};
 use serde_json::json;
 
 async fn change(
@@ -34,7 +35,7 @@ async fn a_run_under_a_deny_fence_gets_no_launch_ticket() {
     let job = rows::ensure_service_job(&db, "p", &ServiceOwner::Project, "judge")
         .await
         .unwrap();
-    let run_id = rows::mint_run(&db, "p", &job).await.unwrap();
+    let run_id = mint_service_run(&db, "p", &job).await.unwrap();
 
     change(
         &orch,
@@ -74,13 +75,13 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     let job = rows::ensure_service_job(&db, "p", &ServiceOwner::Project, "judge")
         .await
         .unwrap();
-    let register = |role: authority::ServiceRunRole| {
+    let register = |role: cairn_fleet::project_services::runs::ServiceRunRole| {
         let (db, job, orch) = (db.clone(), job.clone(), orch.clone());
         async move {
-            let run_id = rows::mint_run(&db, "p", &job).await.unwrap();
+            let run_id = mint_service_run(&db, "p", &job).await.unwrap();
             orch.project_services.runs.insert(
                 &run_id,
-                authority::ServiceRun {
+                cairn_fleet::project_services::runs::ServiceRun {
                     project_id: "p".into(),
                     project_key: "cairn".into(),
                     owner: ServiceOwner::Project,
@@ -93,20 +94,21 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
             run_id
         }
     };
-    let delegated = |kind, acting_for: &str| authority::ServiceRunRole::Delegated {
-        caller_kind: kind,
-        acting_for: acting_for.into(),
-        scope: authority::delegation_for(
-            &ServiceOwner::Project,
-            &protocol::CallerFrame {
-                kind,
-                acting_for: acting_for.into(),
-                agent: None,
-                viewer: None,
-                instrument: None,
-            },
-        ),
-    };
+    let delegated =
+        |kind, acting_for: &str| cairn_fleet::project_services::runs::ServiceRunRole::Delegated {
+            caller_kind: kind,
+            acting_for: acting_for.into(),
+            scope: cairn_fleet::project_services::runs::delegation_for(
+                &ServiceOwner::Project,
+                &protocol::CallerFrame {
+                    kind,
+                    acting_for: acting_for.into(),
+                    agent: None,
+                    viewer: None,
+                    instrument: None,
+                },
+            ),
+        };
     let run_id = register(delegated(
         protocol::CallerKind::Page,
         "cairn://p/cairn/prep",
@@ -180,7 +182,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     for role in [
         delegated(protocol::CallerKind::Page, "cairn://p/cairn/12/1/builder"),
         delegated(protocol::CallerKind::Agent, "cairn://p/cairn/12/1/builder"),
-        authority::ServiceRunRole::Standing,
+        cairn_fleet::project_services::runs::ServiceRunRole::Standing,
     ] {
         let shut = register(role.clone()).await;
         assert!(

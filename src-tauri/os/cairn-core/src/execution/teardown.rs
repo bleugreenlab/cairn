@@ -633,7 +633,7 @@ async fn release_job_environments(
     // A settling job holds no machine: its leases end with it, before its
     // environments, so the work they kept off the machine can land.
     for job_id in job_ids {
-        crate::fleet::leases::release_for_holder(orch, job_id).await;
+        cairn_fleet::leases::release_for_holder(orch, job_id).await;
     }
     let pending = match environments_pending(orch, db, job_ids).await {
         Ok(pending) => pending,
@@ -2342,7 +2342,10 @@ async fn release_confirms_pty_shutdown(
     use cairn_common::executor_protocol::{ResidencyOperation, ResidencyResult};
     match orch
         .fleet
-        .operate_residency(orch, ResidencyOperation::Release { fence })
+        .operate_residency(
+            orch.residency_ports().as_ref(),
+            ResidencyOperation::Release { fence },
+        )
         .await
     {
         ResidencyResult::Released { .. } => true,

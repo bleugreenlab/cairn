@@ -42,7 +42,7 @@ fn item_refusal(
         return Some(outside());
     };
     if item.mode != ChangeMode::Append
-        || !cairn_core::internal::callback::run_bearer::is_message_collection(&resource)
+        || !cairn_core_base::callback_binding::is_message_collection(&resource)
     {
         return Some(outside());
     }

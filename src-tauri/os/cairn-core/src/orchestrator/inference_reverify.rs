@@ -217,7 +217,7 @@ pub async fn start(
     let pool = super::inference_generate::detected_pool(orch, pool)?;
     let db = &orch.db.local;
     let pins = super::inference_pins::current();
-    let now = crate::fleet::unix_time_ms() as i64;
+    let now = cairn_fleet::unix_time_ms() as i64;
     let row = {
         let held = INVENTORY.lock().await;
         let inventory = load_inventory(db).await?;
@@ -481,7 +481,7 @@ pub async fn settle(db: &LocalDb, id: &str) -> Result<String, String> {
             .collect::<Vec<DeploymentId>>(),
         ..Removals::default()
     };
-    let now = crate::fleet::unix_time_ms() as i64;
+    let now = cairn_fleet::unix_time_ms() as i64;
     let why = match moved_profile(&m, &gate, &inventory, &verifications) {
         Ok((moved, verification)) => {
             let mut records = Inventory::default();
@@ -630,7 +630,7 @@ async fn fail(
 /// stopped orch left under way (a pass it had not moved yet moves now), and
 /// remove any ended re-verify's candidate still in the inventory.
 pub async fn recover(db: &LocalDb) -> Result<(), String> {
-    let booted = crate::fleet::unix_time_ms() as i64;
+    let booted = cairn_fleet::unix_time_ms() as i64;
     for m in load_moves(db).await? {
         if m.started_at >= booted {
             continue;

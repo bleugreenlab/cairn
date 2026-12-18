@@ -256,7 +256,7 @@ async fn acting_thread_id(
     db: &cairn_db::storage::LocalDb,
     project_id: &str,
 ) -> Option<String> {
-    use cairn_core::internal::project_services::authority::ServiceRunRole;
+    use cairn_fleet::project_services::runs::ServiceRunRole;
     if let Some(origin) = request.row_write_origin() {
         return Some(origin.owner_thread_id.clone());
     }

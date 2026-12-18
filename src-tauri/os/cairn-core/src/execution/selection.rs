@@ -17,6 +17,7 @@
 //! degrades the placeholder to an empty string — running the command as a
 //! whole-suite full run — rather than guessing a narrow set.
 
+use cairn_fleet::check_declaration::MemoryClass;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::config::project_settings::CheckCommand;
@@ -108,79 +109,6 @@ fn shell_command_is_well_formed(command: &str) -> bool {
 pub enum CheckScope {
     Full,
     Partial,
-}
-
-/// How much of a suite a check request asks to run.
-///
-/// The default is the change's own selection: a request on a branch revision
-/// plans what that branch's review lane would run, against the merge-base of
-/// the judged commit with its integration target, and runs only that. A
-/// revision its target already contains has no change to select from, so it
-/// runs the whole suite, as does a request that names `Full`. The planner's
-/// own widening (a check whose inputs the change misses, a placeholder it
-/// cannot narrow) still lands on the whole suite, by the plan's decision.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RequestedSelection {
-    #[default]
-    Related,
-    Full,
-}
-
-impl RequestedSelection {
-    /// The stored form: `None` for the default, so a row filed before the
-    /// column existed reads as the default it was filed under.
-    pub fn stored(self) -> Option<&'static str> {
-        match self {
-            Self::Related => None,
-            Self::Full => Some("full"),
-        }
-    }
-
-    pub fn from_stored(stored: Option<&str>) -> Self {
-        match stored {
-            Some("full") => Self::Full,
-            _ => Self::Related,
-        }
-    }
-}
-
-/// Which of a check's two learned resource profiles a run is placed by
-/// (`narrowMemoryClass` in docs/checks.md). Heavy is the check's own profile
-/// and every run's default; narrow is proven per run
-/// ([`crate::execution::inputs::ResolvedInputs::memory_class`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MemoryClass {
-    #[default]
-    Heavy,
-    Narrow,
-}
-
-/// What an ad-hoc Rust compile's crate graph proves about its memory class.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CompileClosure {
-    Narrow,
-    Reaches(String),
-    Unprovable,
-}
-
-impl CompileClosure {
-    pub(crate) fn memory_class(&self) -> MemoryClass {
-        match self {
-            Self::Narrow => MemoryClass::Narrow,
-            Self::Reaches(_) | Self::Unprovable => MemoryClass::Heavy,
-        }
-    }
-}
-
-impl MemoryClass {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            MemoryClass::Heavy => "heavy",
-            MemoryClass::Narrow => "narrow",
-        }
-    }
 }
 
 /// The decision for a single check: whether it applies to this change set and,
@@ -754,7 +682,7 @@ pub(crate) use cairn_common::check_slice::build_glob_set;
 // and the values it expands to are not the project's to choose: `{changedFiles}`
 // carries repository paths, and a path is named by whoever committed the file.
 // The assembled command runs through `bash -c` and, per
-// `Fleet::CHECK_CADENCE_SANDBOX_MODE`, unconfined — so expansion is a security
+// `cairn_fleet::check_declaration::CHECK_CADENCE_SANDBOX_MODE`, unconfined — so expansion is a security
 // boundary, not a formatting detail.
 //
 // Two separate things have to hold, because quoting alone secures neither:

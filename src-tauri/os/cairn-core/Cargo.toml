@@ -10,7 +10,9 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
+cairn-domain = { path = "../cairn-domain" }
 cairn-core-base = { path = "../cairn-core-base" }
+cairn-fleet = { path = "../cairn-fleet" }
 num-bigint = "0.4"
 num-rational = "0.4"
 cairn-attention = { path = "../cairn-attention" }
@@ -183,6 +185,7 @@ libc = "0.2"
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
+cairn-fleet = { path = "../cairn-fleet", features = ["test-utils"] }
 cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
 # Test binaries install the fixed test identity. Examples compute the real one
 # from their checkout (`install_checkout_identity`): never cairn-build-id here,
@@ -221,8 +224,8 @@ nix = { version = "0.29", features = ["signal", "socket", "uio"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [features]
-internal-api = []
-test-utils = ["cairn-core-base/test-utils", "cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils", "cairn-secret-store/test-utils", "cairn-storage/test-utils"]
+internal-api = ["cairn-fleet/internal-api"]
+test-utils = ["cairn-core-base/test-utils", "cairn-fleet/test-utils", "cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils", "cairn-secret-store/test-utils", "cairn-storage/test-utils"]
 
 [[example]]
 name = "compute_vibe_axes"
@@ -250,8 +253,4 @@ required-features = ["internal-api"]
 
 [[example]]
 name = "token_forecast_replay"
-required-features = ["internal-api"]
-
-[[example]]
-name = "execution_placement"
 required-features = ["internal-api"]

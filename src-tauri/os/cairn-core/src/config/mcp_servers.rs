@@ -65,7 +65,7 @@ impl McpServerConfigExt for McpServerConfig {
                         error: status
                             .detail
                             .unwrap_or_else(|| "OAuth credential store unavailable".to_string()),
-                    })
+                    });
                 }
                 _ => {}
             }
@@ -284,9 +284,9 @@ fn fleet_stdio(
     authored: &McpServerConfig,
     key: &MachineServiceKey,
     view: &super::machine_services::InstanceView,
-    launch: &crate::project_services::declaration::NativeLaunch,
+    launch: &cairn_fleet::project_services::declaration::NativeLaunch,
 ) -> McpServerConfig {
-    use crate::project_services::declaration::LaunchSource;
+    use cairn_fleet::project_services::declaration::LaunchSource;
     let mut config = authored.clone();
     config.transport = "stdio".to_string();
     config.command = Some(launch.program.clone());
@@ -802,7 +802,7 @@ mod tests {
     mod machine_service_gate {
         use super::*;
         use crate::config::machine_services::{InstanceView, MachineCandidate};
-        use crate::project_services::supervisor::machine::InstanceState;
+        use cairn_fleet::project_services::machine::InstanceState;
 
         const ENTRY: &str =
             "mcpServers:\n  probe-mcp:\n    type: machine-service\n    service: probe\n";
@@ -950,7 +950,7 @@ mod tests {
 
         fn fleet_snapshot(host: InstanceState) -> MachineServiceSnapshot {
             let launch = (host == InstanceState::Ready).then(|| {
-                crate::project_services::declaration::NativeLaunch::artifact(
+                cairn_fleet::project_services::declaration::NativeLaunch::artifact(
                     "/home/u/.cairn/tools/kit-probe-eb5765e715747cac/probe".to_string(),
                     vec!["serve".to_string()],
                     None,
@@ -1031,7 +1031,7 @@ mod tests {
                     view.override_command = Some("/opt/probe".to_string());
                     view.set_by = Some(set_by.clone());
                     view.launch = Some(
-                        crate::project_services::declaration::NativeLaunch::overriding(
+                        cairn_fleet::project_services::declaration::NativeLaunch::overriding(
                             "/opt/probe".to_string(),
                             vec!["serve".to_string()],
                             Some(set_by.clone()),

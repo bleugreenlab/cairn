@@ -2,9 +2,7 @@ use super::types::{McpRoute, RunSpec};
 use cairn_common::executor_protocol::{executor_names_match, ExecutorSelector};
 use cairn_config::fleet::MachineServiceKey;
 use cairn_core::config::machine_services::MachineCandidate;
-use cairn_core::internal::project_services::supervisor::machine::{
-    InstanceState, MachineServiceInstance,
-};
+use cairn_fleet::project_services::machine::{InstanceState, MachineServiceInstance};
 use std::collections::BTreeMap;
 
 pub(crate) fn serves(instance: &MachineServiceInstance) -> bool {
@@ -304,8 +302,8 @@ pub(crate) fn host_selector_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::gateway::McpToolDef;
     use cairn_core::internal::runs::batches::types::McpCallSpec;
+    use cairn_fleet::project_services::machine::McpToolDef;
 
     fn key() -> MachineServiceKey {
         "axon/axon".parse().unwrap()

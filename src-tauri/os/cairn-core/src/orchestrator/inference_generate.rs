@@ -29,7 +29,7 @@ use serde_json::Value;
 use super::inference::{load_inventory, Authoring, Removals};
 use super::inference_models::{weight_sources, Hub};
 use super::Orchestrator;
-use crate::fleet::pools::Pool;
+use cairn_fleet::pools::Pool;
 
 pub mod scope;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -61,7 +61,7 @@ pub const RUNNING: &str = "running";
 /// The latest health of every attached executor, by public name.
 pub fn executor_snapshots(orch: &Orchestrator) -> BTreeMap<String, ExecutorHealthSnapshot> {
     orch.fleet
-        .executor_health(crate::fleet::unix_time_ms())
+        .executor_health(cairn_fleet::unix_time_ms())
         .into_iter()
         .map(|snapshot| (snapshot.public_name.clone(), snapshot))
         .collect()
@@ -1280,9 +1280,9 @@ async fn owned_draft_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::pools::PoolMember;
     use crate::orchestrator::inference_models::tests::FakeHub;
     use crate::orchestrator::inference_models::{register, HUGGING_FACE};
+    use cairn_fleet::pools::PoolMember;
 
     fn bbs_hw() -> PoolHw {
         PoolHw {

@@ -712,7 +712,7 @@ fn group_results(
                             tracked_modifications: None,
                             node_scratch: None,
                         },
-                        &crate::fleet::CellAccount::default(),
+                        &cairn_fleet::execution_lifetime::CellAccount::default(),
                         Some(publication),
                     )
                 }

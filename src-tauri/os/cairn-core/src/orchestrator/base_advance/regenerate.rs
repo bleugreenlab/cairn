@@ -297,7 +297,7 @@ pub(crate) async fn record_install(
                         None => {
                             return Err(cairn_core_base::storage::DbError::internal(
                                 "the inserted regeneration has no id",
-                            ))
+                            ));
                         }
                     }
                 }
@@ -881,7 +881,7 @@ pub async fn merge_notes(
                     "whether `{branch}` carries stale declared outputs is unknown: {error}"
                 ),
                 operator: None,
-            }]
+            }];
         }
     };
     let Some(first) = rows.first() else {
@@ -1854,7 +1854,9 @@ pub(crate) fn request_owner_preparation(
             PreparationPurpose::OwnerCommit,
         );
         if let Err(refusal) = prepare_branch(&orch, request).await {
-            log::info!("the owner preparation a capture asked for on `{branch}` did not install: {refusal}");
+            log::info!(
+                "the owner preparation a capture asked for on `{branch}` did not install: {refusal}"
+            );
             REQUESTED
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1876,19 +1878,18 @@ impl RegenerationRunner for FleetRunner {
 }
 
 async fn regeneration_refusal(db: &LocalDb, home: &Path, project_id: &str) -> Option<String> {
-    let config =
-        match crate::config::project_source_context::ProjectSourceContext::load_in(
-            db, home, project_id,
-        )
-        .await
-        {
-            Ok(config) => config,
-            Err(error) => {
-                return Some(format!(
-                    "its regeneration rule did not run: the project's config source is unavailable: {error}"
-                ))
-            }
-        };
+    let config = match crate::config::project_source_context::ProjectSourceContext::load_in(
+        db, home, project_id,
+    )
+    .await
+    {
+        Ok(config) => config,
+        Err(error) => {
+            return Some(format!(
+                "its regeneration rule did not run: the project's config source is unavailable: {error}"
+            ));
+        }
+    };
     crate::config::project_settings::untrusted_checkout(&config.source()).map(|checkout| {
         crate::config::library::untrusted_config_reason(checkout, "Its regeneration rule")
     })
@@ -2060,7 +2061,7 @@ async fn run_lease(
             mutation_policy: MutationPolicy::AllowDelta,
             status_board: None,
             on_group_complete: None,
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            seat: cairn_fleet::seat::CheckSeat::Ordinary,
             publication: None,
         },
     )

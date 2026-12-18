@@ -1074,7 +1074,7 @@ fn not_placed_requests_result(
     created: i64,
     now: i64,
 ) -> String {
-    use crate::execution::checks_status::human_duration;
+    use cairn_core_base::duration::human_duration;
     let mut unplaced = Vec::new();
     let mut targets = Vec::new();
     for row in open {
@@ -1180,7 +1180,7 @@ fn not_placed_lanes_result(
     unplaced_ms: i64,
     elapsed_ms: i64,
 ) -> String {
-    use crate::execution::checks_status::human_duration;
+    use cairn_core_base::duration::human_duration;
     let targets: Vec<String> = lanes
         .iter()
         .filter_map(|lane| lane.request.clone())

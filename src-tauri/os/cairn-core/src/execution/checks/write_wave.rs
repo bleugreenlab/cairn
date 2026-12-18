@@ -1,4 +1,5 @@
 use cairn_config::project_source::ConfigRevision;
+use cairn_fleet::placement_state::clock_utc;
 mod durable;
 
 pub(super) async fn rearm_at_boot(orch: &Orchestrator) {
@@ -140,7 +141,7 @@ pub(super) fn verdict_survives_fix(
 
 pub(super) fn split_write_check_batch_outcome(
     outcome: CellOutcome,
-    account: &crate::fleet::CellAccount,
+    account: &cairn_fleet::execution_lifetime::CellAccount,
     expected: usize,
 ) -> (
     Vec<Result<CheckExecResult, CheckExecutionFailure>>,
@@ -1332,7 +1333,7 @@ pub(super) async fn drive_write_wave(
                 Err(error) => {
                     return Some(write_check_planning_infrastructure_failure(
                         &error.manual_diagnostic(&logical.commit_id),
-                    ))
+                    ));
                 }
             }
         }
@@ -1350,7 +1351,7 @@ pub(super) async fn drive_write_wave(
             Err(error) => {
                 return Some(write_check_planning_infrastructure_failure(
                     &error.manual_diagnostic(&logical.commit_id),
-                ))
+                ));
             }
         },
     };
@@ -1626,9 +1627,9 @@ pub(super) async fn drive_write_wave(
             tool_use_id: tool_use_id.to_string(),
             board: status_board.clone(),
             seat: if paced {
-                crate::fleet::seat::CheckSeat::Deferred
+                cairn_fleet::seat::CheckSeat::Deferred
             } else {
-                crate::fleet::seat::CheckSeat::Ordinary
+                cairn_fleet::seat::CheckSeat::Ordinary
             },
         })),
         Err(error) => {
@@ -2230,7 +2231,7 @@ pub(super) struct WriteWaveRequests {
     pub(super) cell_env: Vec<(String, String)>,
     pub(super) tool_use_id: String,
     pub(super) board: CheckStatusBoard,
-    pub(super) seat: crate::fleet::seat::CheckSeat,
+    pub(super) seat: cairn_fleet::seat::CheckSeat,
 }
 
 pub(super) struct LaneAt<'a> {
@@ -2436,12 +2437,12 @@ async fn fold_fixer_delta(
         Ok(None) => {
             return Err(FixerFoldFailure::Refused(
                 "Checks: \u{2717} write-check fold (logical branch is absent)".into(),
-            ))
+            ));
         }
         Err(error) => {
             return Err(FixerFoldFailure::Retryable(format!(
                 "resolve write-check logical branch: {error}"
-            )))
+            )));
         }
     };
     match crate::runs::branch::publication_authority(
@@ -2456,15 +2457,15 @@ async fn fold_fixer_delta(
         crate::runs::branch::PublicationAuthority::Retired(reason) => {
             return Err(FixerFoldFailure::Refused(format!(
                 "Checks: ✗ write-check fold (job retired before the fold's outcome was recorded; not determined. {reason})"
-            )))
+            )));
         }
         crate::runs::branch::PublicationAuthority::Frozen(reason) => {
             return Err(FixerFoldFailure::Refused(format!(
                 "Checks: ✗ write-check fold (the branch is in the merge queue; nothing folded. {reason})"
-            )))
+            )));
         }
         crate::runs::branch::PublicationAuthority::Unknown(reason) => {
-            return Err(FixerFoldFailure::Retryable(reason))
+            return Err(FixerFoldFailure::Retryable(reason));
         }
     }
     let withheld = crate::orchestrator::conflict_session::pending_conflict_paths(&db, &branch)

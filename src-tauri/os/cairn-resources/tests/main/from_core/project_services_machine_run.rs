@@ -1,6 +1,5 @@
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::project_services::supervisor::testing::*;
-use cairn_core::internal::project_services::supervisor::*;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -38,7 +37,7 @@ impl Drop for Unanswered<'_> {
 impl cairn_core::internal::gateway::McpGateway for PlacedCalls {
     async fn call_placed_tool_once(
         &self,
-        facade: Arc<dyn cairn_core::internal::gateway::PlacedFacade>,
+        facade: Arc<dyn cairn_fleet::project_services::machine::PlacedFacade>,
         tool: &str,
         _: Value,
         timeout_ms: Option<u32>,
@@ -141,7 +140,10 @@ async fn served_harness(
     }
     apply_machine_services_for_test(&m.h.orch, "test").await;
     for machine in serving {
-        assert_eq!(instance_state(&m.h, machine), machine::InstanceState::Ready);
+        assert_eq!(
+            instance_state(&m.h, machine),
+            cairn_fleet::project_services::machine::InstanceState::Ready
+        );
     }
     (m, resources, gateway)
 }
@@ -345,7 +347,7 @@ async fn a_machine_waiting_for_its_operator_takes_a_call_that_names_it() {
     assert!(
         matches!(
             instance_state(&m.h, "alpha"),
-            machine::InstanceState::WaitingForOperator { .. }
+            cairn_fleet::project_services::machine::InstanceState::WaitingForOperator { .. }
         ),
         "{:?}",
         instance_state(&m.h, "alpha")

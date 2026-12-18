@@ -1431,13 +1431,11 @@ pub(super) async fn bounded_candidate_is_due(
 /// Cairn work holds them, or the work that does is predicted to have let go
 /// already. An unforecastable occupancy is not room, and neither is a relief
 /// still ahead: the lane waits for the fact, not for a timer.
-pub(super) fn capacity_relief_is_due(
-    occupancy: &crate::fleet::occupancy::MachineOccupancy,
-) -> bool {
+pub(super) fn capacity_relief_is_due(occupancy: &cairn_fleet::occupancy::MachineOccupancy) -> bool {
     match occupancy {
-        crate::fleet::occupancy::MachineOccupancy::Idle => true,
-        crate::fleet::occupancy::MachineOccupancy::Predicted(forecast) => forecast.relief_ms == 0,
-        crate::fleet::occupancy::MachineOccupancy::Unforecastable => false,
+        cairn_fleet::occupancy::MachineOccupancy::Idle => true,
+        cairn_fleet::occupancy::MachineOccupancy::Predicted(forecast) => forecast.relief_ms == 0,
+        cairn_fleet::occupancy::MachineOccupancy::Unforecastable => false,
     }
 }
 

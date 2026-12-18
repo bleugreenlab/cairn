@@ -278,6 +278,25 @@ pub fn development_checkout_ancestor(holds: impl Fn(&std::path::Path) -> bool) -
     })
 }
 
+pub fn validate_bundle_file_path(path: &str) -> Result<(), String> {
+    let valid = !path.is_empty()
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "file path `{path}` is not valid: use segments of letters, digits, '.', '_' and '-' joined by '/', with no '.' or '..' segment"
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

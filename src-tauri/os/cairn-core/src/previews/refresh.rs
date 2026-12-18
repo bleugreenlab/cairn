@@ -12,9 +12,9 @@ use tokio::time::Instant;
 
 use super::lifecycle::newest_seed;
 use super::seed::{progress_path, SeedManifest, SeedProgress};
-use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
 use crate::orchestrator::Orchestrator;
 use crate::pressure::load_admission::{host_cpu_admission, AdmissionFuture, PostponedLine};
+use cairn_fleet::runner_events::{RunnerEvent, RunnerEventKind};
 
 pub const SEED_CPU_CHECK: Duration = Duration::from_secs(5 * 60);
 

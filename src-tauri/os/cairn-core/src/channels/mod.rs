@@ -453,7 +453,8 @@ pub async fn supervise_admission<L, C, F, Fut, R, W, WFut>(
     W: FnMut() -> WFut,
     WFut: std::future::Future<Output = ()>,
 {
-    let mut failures = crate::repeat_report::RepeatReporter::new(ADMISSION_REPORT_INTERVAL);
+    let mut failures =
+        cairn_core_base::repeat_report::RepeatReporter::new(ADMISSION_REPORT_INTERVAL);
     loop {
         let Some(config) = load() else {
             return;

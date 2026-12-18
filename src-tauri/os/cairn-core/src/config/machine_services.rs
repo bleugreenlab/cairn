@@ -6,9 +6,10 @@ use cairn_config::fleet::MachineServiceKey;
 use super::mcp_servers::{MachineVerdict, McpServerConfig, NotReady};
 use super::pack::{self, PackItemKind};
 use crate::orchestrator::Orchestrator;
-use crate::project_services::declaration::{NativeLaunch, Placement, Transport};
-use crate::project_services::pack_source::declared_machine_service;
-use crate::project_services::supervisor::machine::{self, InstanceState};
+use crate::project_services::supervisor::machine::attached_now;
+use cairn_fleet::project_services::declaration::{NativeLaunch, Placement, Transport};
+use cairn_fleet::project_services::machine::{self, InstanceState};
+use cairn_fleet::project_services::pack_source::declared_machine_service;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceView {
@@ -43,7 +44,7 @@ impl MachineServiceSnapshot {
 
     pub fn capture(orch: &Orchestrator) -> Self {
         let fleet = super::settings::load_fleet(&orch.config_dir);
-        let mut machines: BTreeMap<String, MachineCandidate> = machine::attached_now(orch)
+        let mut machines: BTreeMap<String, MachineCandidate> = attached_now(orch)
             .into_iter()
             .map(|view| {
                 let candidate = MachineCandidate {

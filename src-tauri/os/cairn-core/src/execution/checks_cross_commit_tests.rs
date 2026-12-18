@@ -143,7 +143,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         a.clone(),
         "smoke",
         None,
-        crate::execution::selection::RequestedSelection::Full,
+        cairn_fleet::check_declaration::RequestedSelection::Full,
     )
     .await
     .unwrap();
@@ -154,7 +154,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         b.clone(),
         "smoke",
         None,
-        crate::execution::selection::RequestedSelection::Full,
+        cairn_fleet::check_declaration::RequestedSelection::Full,
     )
     .await
     .unwrap();
@@ -216,6 +216,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     request.requesting_job_id = Some("manual-a".into());
     request.wait_horizon_unix_ms = u64::MAX;
     let mut item = batch_item("smoke", &input, &streams[0]);
+    item.manual_request_id = Some(handles[0].clone());
     item.process.args = vec![ca.plan.command.clone()];
     let ao = orch.clone();
     let mut raw_a = cairn_common::task::spawn(async move {
@@ -226,7 +227,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
                 item,
                 None,
                 None,
-                crate::fleet::seat::CheckSeat::Ordinary,
+                cairn_fleet::seat::CheckSeat::Ordinary,
             )
             .await
     });
@@ -255,7 +256,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     // Only cadence consumers have a boot adopter in this build. Admit a real
     // third consumer rather than pretending manual-only work survives shutdown.
     let raw_cadence = if crash {
-        let key = crate::fleet::purpose::PurposeKey::main_cadence("p", "smoke", "linux");
+        let key = cairn_fleet::purpose::PurposeKey::main_cadence("p", "smoke", "linux");
         let mut cadence = claim("running", "main_cadence");
         cadence.request_id = "cross-commit-cadence".into();
         cadence.attempt_id = "cross-commit-cadence-attempt".into();
@@ -297,7 +298,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
                     item,
                     None,
                     None,
-                    crate::fleet::seat::CheckSeat::Cadence {
+                    cairn_fleet::seat::CheckSeat::Cadence {
                         purpose: key,
                         standing_from_unix_ms: 0,
                     },
@@ -364,7 +365,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
                 tool_use_id: bstream,
                 node_kind: "manual-check".into(),
                 owner_job_id: None,
-                seat: crate::fleet::seat::CheckSeat::Ordinary,
+                seat: cairn_fleet::seat::CheckSeat::Ordinary,
             },
             true,
             Arc::new(|_| {}),

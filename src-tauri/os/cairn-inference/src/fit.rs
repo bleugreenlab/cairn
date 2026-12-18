@@ -14,6 +14,28 @@ use crate::profile::{
     ProfileOrigin, Requirements, Server, SystemRamBytes, VramBytes, WeightFile,
 };
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeploymentNeedBasis {
+    Measured,
+    Stated,
+    Predicted(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeploymentNeed {
+    pub per_machine: BTreeMap<String, u64>,
+    pub basis: DeploymentNeedBasis,
+}
+
+impl DeploymentNeed {
+    pub fn predicted(&self) -> Option<&str> {
+        match &self.basis {
+            DeploymentNeedBasis::Predicted(how) => Some(how),
+            _ => None,
+        }
+    }
+}
+
 const GIB: u64 = 1 << 30;
 pub const RESERVE_BYTES: u64 = 2 * GIB;
 pub const DISCRETE_USABLE: f64 = 0.90;

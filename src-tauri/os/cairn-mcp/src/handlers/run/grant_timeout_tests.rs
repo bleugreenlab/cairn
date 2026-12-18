@@ -32,11 +32,11 @@ struct AtCommit {
 
 enum Driven {
     Placement(Box<BatchAttempts>),
-    Dispatch(Box<cairn_core::internal::fleet::ExecutedRequest>),
+    Dispatch(Box<cairn_fleet::execution_lifetime::ExecutedRequest>),
 }
 
 impl Driven {
-    fn executed(self) -> cairn_core::internal::fleet::ExecutedRequest {
+    fn executed(self) -> cairn_fleet::execution_lifetime::ExecutedRequest {
         match self {
             Driven::Dispatch(executed) => *executed,
             Driven::Placement(_) => panic!("this case drives the dispatcher alone"),
@@ -230,7 +230,12 @@ async fn claim_to_commit(
         cairn_common::task::spawn(async move {
             Driven::Dispatch(Box::new(
                 orch.fleet
-                    .submit_bound_for_test(&orch, routed, batch(), control)
+                    .submit_bound_for_test(
+                        &orch,
+                        routed,
+                        batch(),
+                        &control.fleet_grant_binding(&orch),
+                    )
                     .await,
             ))
         })
@@ -305,7 +310,7 @@ async fn expiry_while_commit_in_flight_that_lands_restores_parked(
     bench: &mut Bench,
     failed_send: bool,
 ) {
-    let waiting_since = cairn_core::internal::fleet::unix_time_ms() - 60_000;
+    let waiting_since = cairn_fleet::unix_time_ms() - 60_000;
     let name = if failed_send { "failed-send" } else { "lands" };
     let at = claim_to_commit(bench, name, waiting_since, !failed_send).await;
     let mut at = if failed_send {
@@ -388,7 +393,12 @@ async fn expiry_while_commit_in_flight_that_lands_restores_parked(
         at.submitting = cairn_common::task::spawn(async move {
             Driven::Dispatch(Box::new(
                 orch.fleet
-                    .submit_bound_for_test(&orch, routed, batch(), control)
+                    .submit_bound_for_test(
+                        &orch,
+                        routed,
+                        batch(),
+                        &control.fleet_grant_binding(&orch),
+                    )
                     .await,
             ))
         });
@@ -467,13 +477,7 @@ async fn retire(orch: &Orchestrator, request_id: &str) {
 }
 
 async fn expiry_while_commit_in_flight_that_never_lands_changes_nothing(bench: &mut Bench) {
-    let at = claim_to_commit(
-        bench,
-        "fails",
-        cairn_core::internal::fleet::unix_time_ms() - 1_000,
-        false,
-    )
-    .await;
+    let at = claim_to_commit(bench, "fails", cairn_fleet::unix_time_ms() - 1_000, false).await;
     let before = (
         row(&bench.orch, &at.control.request_id).await,
         settlement_json(&bench.orch, &at.control.request_id).await,
@@ -507,13 +511,7 @@ async fn expiry_while_commit_in_flight_that_never_lands_changes_nothing(bench: &
 }
 
 async fn restart_after_landed_commit_before_restore_settles_lost(bench: &mut Bench) {
-    let at = claim_to_commit(
-        bench,
-        "restart",
-        cairn_core::internal::fleet::unix_time_ms() - 1_000,
-        false,
-    )
-    .await;
+    let at = claim_to_commit(bench, "restart", cairn_fleet::unix_time_ms() - 1_000, false).await;
     let mut at = expire_in_flight(bench, at).await;
     let landed = land(bench, &mut at).await;
     let request_id = at.control.request_id.clone();

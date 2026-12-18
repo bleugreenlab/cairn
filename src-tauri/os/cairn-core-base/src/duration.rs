@@ -18,6 +18,15 @@ pub fn parse_duration_ms(value: &str) -> Result<u64, String> {
         .ok_or_else(|| "duration too large".into())
 }
 
+pub fn human_duration(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3_599 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3_600, (seconds % 3_600) / 60),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_duration_ms;

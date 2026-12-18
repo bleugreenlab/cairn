@@ -5,8 +5,8 @@ use super::rules::{
 };
 use super::settings::{EffectiveSettings, MeasuredLoad, Ms, Setting, SettingOrigin};
 pub use super::testing::*;
-use crate::fleet::pools::{Pool, PoolKey};
 use crate::orchestrator::inference_control::LoadRow;
+use cairn_fleet::pools::{Pool, PoolKey};
 use cairn_inference::control::Phase;
 use cairn_inference::DeploymentId;
 use std::collections::{BTreeMap, BTreeSet};

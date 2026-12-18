@@ -2656,7 +2656,7 @@ pub(crate) const STOPPED_WHILE_RUNNING: &str = "its run was stopped while the ba
 pub(crate) async fn cancel_run_waits_for_stop(
     db: &LocalDb,
     run_id: &str,
-    cause: crate::authorization::handoff::WithdrawalCause,
+    cause: cairn_core_base::handoff::WithdrawalCause,
 ) -> Result<(), String> {
     let run_id = run_id.to_string();
     db.write(|c| {
@@ -7085,7 +7085,7 @@ mod tests {
         cancel_run_waits_for_stop(
             &orch.db.local,
             "run-1",
-            crate::authorization::handoff::WithdrawalCause::OperatorStop,
+            cairn_core_base::handoff::WithdrawalCause::OperatorStop,
         )
         .await
         .unwrap();

@@ -314,8 +314,8 @@ fn lane_env(
     for (key, value) in batch.env.iter().chain(&item.env) {
         overlay(&mut env, key, value.clone());
     }
-    crate::execution::checks::default_check_compile_env(&mut env);
-    for (content_env, file_env) in crate::execution::checks::CHECK_CONTENT_TRANSPORTS {
+    cairn_fleet::check_declaration::default_check_compile_env(&mut env);
+    for (content_env, file_env) in cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS {
         if let Some(position) = env.iter().position(|(key, _)| key == content_env) {
             let (_, contents) = env.remove(position);
             let path = scratch.join(file_env.to_ascii_lowercase());

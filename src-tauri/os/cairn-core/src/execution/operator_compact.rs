@@ -21,13 +21,14 @@
 //! failed part way can simply be pressed again.
 
 use crate::agent_process::process::{GoalPause, PauseIntent};
-use crate::authorization::handoff::{HandBackPolicy, Withdrawal, WithdrawalCause};
+use crate::authorization::handoff::{HandBackPolicy, Withdrawal};
 use crate::models::Run;
 use crate::orchestrator::lifecycle::{
     find_descendant_job_ids, kill_session_with_reason_launch_locked, settle_live_turn,
     TerminalPolicy, TurnSettlement, OPERATOR_COMPACT_EXIT_REASON,
 };
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::handoff::WithdrawalCause;
 use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -560,9 +561,10 @@ fn tear_down(
     // The cause ends only the session's run batches: a check lane at either
     // cadence is a verdict on a commit, not the session's own work.
     for job in &live.jobs {
-        report.batches_cancelled += orch
-            .fleet
-            .cancel_job_requests(job, crate::fleet::CancelCause::OperatorCompact);
+        report.batches_cancelled += orch.fleet.cancel_job_requests(
+            job,
+            cairn_fleet::execution_lifetime::CancelCause::OperatorCompact,
+        );
     }
 
     // Anything that went live between the first sweep and the kill — a goal

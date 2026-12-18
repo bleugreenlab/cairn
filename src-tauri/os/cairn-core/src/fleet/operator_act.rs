@@ -12,9 +12,10 @@ use cairn_common::executor_protocol::{
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use cairn_common::wire_vocabulary::CellPriority;
 
-use super::{output_guard, unix_time_ms, Fleet, RunnerCallbackContext, RunnerContextEntry};
+use super::{output_guard, Fleet, RunnerCallbackContext, RunnerContextEntry};
 use crate::operator_requests::fenced_command::{credential_floor_envelope, OperatorAct};
 use crate::orchestrator::Orchestrator;
+use cairn_fleet::unix_time_ms;
 
 /// The cell request an act becomes. Pinned to the accepted executor id, never
 /// selected by name, so a rename cannot retarget it; a machine that cannot
@@ -186,7 +187,8 @@ impl Fleet {
         // The act counts as its requester's own work, so a lease that
         // requester holds admits it (docs/executor.md, "Machine leases").
         // The node is the filing's recorded requester, never the act's text.
-        if let Some(job_id) = super::leases::job_for_node_uri(&orch.db.local, &act.act().node).await
+        if let Some(job_id) =
+            cairn_fleet::leases::job_for_node_uri(&orch.db.local, &act.act().node).await
         {
             request.owner = Some(cairn_common::executor_protocol::CellOwnerRef {
                 project_id: request.project_id.clone(),
@@ -197,7 +199,10 @@ impl Fleet {
         }
         let key = (request.request_id.clone(), request.attempt_id.clone());
         self.note_operator_grant_record(&key, act.grant_record().clone());
-        let outcome = match self.prepare_execution(orch, &mut request).await {
+        let outcome = match self
+            .prepare_execution(orch.residency_ports().as_ref(), &mut request)
+            .await
+        {
             Ok(prepared) => {
                 self.execute_prepared(orch, request.clone(), Some(batch), prepared)
                     .await

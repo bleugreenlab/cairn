@@ -1,6 +1,4 @@
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -17,157 +15,13 @@ use cairn_common::executor_protocol::{
 
 use super::owner::{self, NodeScratch};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::node_scratch::{merge, store};
+use cairn_core_base::node_scratch::{
+    merge,
+    plane::{uploads_root, UploadSession},
+    store,
+};
 
-const UPLOAD_TTL_MS: i64 = 60 * 60 * 1000;
 const MAX_CHANGES: usize = 1_000_000;
-
-struct UploadSession {
-    scratch_id: String,
-    executor_id: String,
-    generation: u64,
-    changes: Vec<ScratchChange>,
-    writer: String,
-    staging: PathBuf,
-    packs: Vec<PathBuf>,
-    created_at_ms: i64,
-}
-
-#[derive(Clone, Default)]
-pub struct ScratchPlaneState {
-    grants: Arc<Mutex<HashSet<(String, u64, String)>>>,
-    uploads: Arc<Mutex<HashMap<String, UploadSession>>>,
-    locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    subscribed: super::lifecycle::Subscribed,
-    throughput: Arc<Mutex<HashMap<String, f64>>>,
-}
-
-pub const UNMEASURED_REMOTE_BYTES_PER_SECOND: f64 = 10.0 * 1024.0 * 1024.0;
-pub const UNMEASURED_COLOCATED_BYTES_PER_SECOND: f64 = 100.0 * 1024.0 * 1024.0;
-const THROUGHPUT_WEIGHT: f64 = 0.3;
-const THROUGHPUT_MIN_BYTES: u64 = 256 * 1024;
-
-impl ScratchPlaneState {
-    pub fn observe_throughput(&self, executor_id: &str, bytes: u64, ms: u64) {
-        if bytes < THROUGHPUT_MIN_BYTES || ms == 0 {
-            return;
-        }
-        let observed = bytes as f64 / (ms as f64 / 1000.0);
-        let mut throughput = self.throughput.lock().unwrap();
-        let average = throughput.entry(executor_id.to_owned()).or_insert(observed);
-        *average = *average * (1.0 - THROUGHPUT_WEIGHT) + observed * THROUGHPUT_WEIGHT;
-    }
-
-    pub fn throughput(&self, executor_id: &str, colocated: bool) -> f64 {
-        self.throughput
-            .lock()
-            .unwrap()
-            .get(executor_id)
-            .copied()
-            .unwrap_or(if colocated {
-                UNMEASURED_COLOCATED_BYTES_PER_SECOND
-            } else {
-                UNMEASURED_REMOTE_BYTES_PER_SECOND
-            })
-    }
-
-    pub(super) fn subscribed(&self) -> &super::lifecycle::Subscribed {
-        &self.subscribed
-    }
-
-    pub fn authorize(&self, executor_id: &str, generation: u64, scratch_id: &str) {
-        self.grants.lock().unwrap().insert((
-            executor_id.to_owned(),
-            generation,
-            scratch_id.to_owned(),
-        ));
-    }
-
-    pub fn authorizes(&self, executor_id: &str, generation: u64, scratch_id: &str) -> bool {
-        self.grants.lock().unwrap().contains(&(
-            executor_id.to_owned(),
-            generation,
-            scratch_id.to_owned(),
-        ))
-    }
-
-    pub fn revoke_connection(&self, executor_id: &str, generation: u64) {
-        self.grants
-            .lock()
-            .unwrap()
-            .retain(|(executor, held, _)| executor != executor_id || *held != generation);
-        let abandoned: Vec<UploadSession> = {
-            let mut uploads = self.uploads.lock().unwrap();
-            let ids: Vec<String> = uploads
-                .iter()
-                .filter(|(_, upload)| {
-                    upload.executor_id == executor_id && upload.generation == generation
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| uploads.remove(&id))
-                .collect()
-        };
-        for upload in abandoned {
-            let _ = std::fs::remove_dir_all(upload.staging);
-        }
-    }
-
-    pub fn revoke_scratch(&self, scratch_id: &str) {
-        self.grants
-            .lock()
-            .unwrap()
-            .retain(|(_, _, held)| held != scratch_id);
-        self.locks.lock().unwrap().remove(scratch_id);
-    }
-
-    pub fn lock(&self, scratch_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks
-            .lock()
-            .unwrap()
-            .entry(scratch_id.to_owned())
-            .or_default()
-            .clone()
-    }
-
-    fn expire_uploads(&self, now_ms: i64) {
-        let expired: Vec<UploadSession> = {
-            let mut uploads = self.uploads.lock().unwrap();
-            let ids: Vec<String> = uploads
-                .iter()
-                .filter(|(_, upload)| upload.created_at_ms + UPLOAD_TTL_MS < now_ms)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| uploads.remove(&id))
-                .collect()
-        };
-        for upload in expired {
-            let _ = std::fs::remove_dir_all(upload.staging);
-        }
-    }
-
-    pub(crate) fn reclaim_orphaned_uploads(&self, config_dir: &Path) {
-        let live: HashSet<PathBuf> = self
-            .uploads
-            .lock()
-            .unwrap()
-            .values()
-            .map(|upload| upload.staging.clone())
-            .collect();
-        cairn_object_serve::reclaim_stale_entries(
-            &uploads_root(config_dir),
-            std::time::Duration::from_millis(UPLOAD_TTL_MS as u64),
-            "node scratch upload staging",
-            |path| live.contains(path),
-        );
-    }
-}
-
-fn uploads_root(config_dir: &Path) -> PathBuf {
-    store::store_root(config_dir).join(".uploads")
-}
 
 pub fn router(orch: Orchestrator) -> Router {
     Router::new()
@@ -482,7 +336,7 @@ async fn begin(
             };
             let upload_id = uuid::Uuid::new_v4().to_string();
             let staging = uploads_root(&orch.config_dir).join(&upload_id);
-            orch.object_plane.scratch.uploads.lock().unwrap().insert(
+            orch.object_plane.scratch.insert_upload(
                 upload_id.clone(),
                 UploadSession {
                     scratch_id: scratch.id,
@@ -507,20 +361,23 @@ fn session_paths(
     executor: &str,
     generation: u64,
 ) -> Result<(String, PathBuf), Refusal> {
-    let uploads = orch.object_plane.scratch.uploads.lock().unwrap();
-    let session = uploads.get(upload_id).ok_or_else(|| {
-        refuse(
-            StatusCode::NOT_FOUND,
-            format!("no write-back {upload_id} is in flight; begin again"),
-        )
-    })?;
-    if session.executor_id != executor || session.generation != generation {
-        return Err(refuse(
-            StatusCode::FORBIDDEN,
-            "that write-back belongs to another connection",
-        ));
-    }
-    Ok((session.scratch_id.clone(), session.staging.clone()))
+    orch.object_plane
+        .scratch
+        .upload(upload_id, |session| {
+            if session.executor_id != executor || session.generation != generation {
+                return Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    "that write-back belongs to another connection",
+                ));
+            }
+            Ok((session.scratch_id.clone(), session.staging.clone()))
+        })
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::NOT_FOUND,
+                format!("no write-back {upload_id} is in flight; begin again"),
+            )
+        })?
 }
 
 async fn upload_pack(
@@ -552,16 +409,7 @@ async fn upload_pack(
                 Ok(path)
             })
             .await?;
-            if let Some(session) = orch
-                .object_plane
-                .scratch
-                .uploads
-                .lock()
-                .unwrap()
-                .get_mut(&upload_id)
-            {
-                session.packs.push(path);
-            }
+            orch.object_plane.scratch.note_pack(&upload_id, path);
             Ok(StatusCode::NO_CONTENT)
         }
         .await,
@@ -581,20 +429,22 @@ async fn complete(
             let _held = lock.lock().await;
             let scratch = authorized_scratch(&orch, &executor, generation, &scratch_id).await?;
             let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
-            let (changes, writer, packs) = {
-                let uploads = orch.object_plane.scratch.uploads.lock().unwrap();
-                let session = uploads.get(&request.upload_id).ok_or_else(|| {
+            let (changes, writer, packs) = orch
+                .object_plane
+                .scratch
+                .upload(&request.upload_id, |session| {
+                    (
+                        session.changes.clone(),
+                        session.writer.clone(),
+                        session.packs.clone(),
+                    )
+                })
+                .ok_or_else(|| {
                     refuse(
                         StatusCode::NOT_FOUND,
                         "that write-back is no longer in flight",
                     )
                 })?;
-                (
-                    session.changes.clone(),
-                    session.writer.clone(),
-                    session.packs.clone(),
-                )
-            };
             let config_dir = orch.config_dir.clone();
             enum Folded {
                 Refused(cairn_common::executor_protocol::ScratchRefusal),
@@ -653,7 +503,7 @@ async fn complete(
                         refusal.merged_bytes,
                     )
                     .await;
-                    finish_upload(&orch, &request.upload_id);
+                    orch.object_plane.scratch.finish_upload(&request.upload_id);
                     return Ok(Json(ScratchUploadResult::Refused(refusal)));
                 }
                 Folded::Missing(missing) => {
@@ -682,7 +532,6 @@ async fn complete(
                 .map_err(|error| refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?
             };
             if !advanced {
-                // WHY: The write lock is process-local; another runner can still advance the head.
                 return Err(refuse(
                     StatusCode::CONFLICT,
                     "the node scratch head moved during this write-back; complete again",
@@ -714,7 +563,7 @@ async fn complete(
             if let Ok(Err(error)) | Err(error) = maintained.map_err(|e| e.to_string()) {
                 log::warn!("maintain node scratch store {}: {error}", scratch.id);
             }
-            finish_upload(&orch, &request.upload_id);
+            orch.object_plane.scratch.finish_upload(&request.upload_id);
             let head_seq = if Some(&head) == scratch.head_commit.as_ref() {
                 scratch.head_seq
             } else {
@@ -729,17 +578,4 @@ async fn complete(
         }
         .await,
     )
-}
-
-fn finish_upload(orch: &Orchestrator, upload_id: &str) {
-    let session = orch
-        .object_plane
-        .scratch
-        .uploads
-        .lock()
-        .unwrap()
-        .remove(upload_id);
-    if let Some(session) = session {
-        let _ = std::fs::remove_dir_all(session.staging);
-    }
 }

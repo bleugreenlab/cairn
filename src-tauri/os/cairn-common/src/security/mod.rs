@@ -38,7 +38,9 @@ pub const REDACTED: &str = "[REDACTED]";
 /// [`REDACTED`] as bytes, for byte-level scrubbing.
 pub const REDACTION_MARKER_BYTES: &[u8] = REDACTED.as_bytes();
 
+mod audience;
 pub mod crossing;
+pub use audience::LeaseAudience;
 pub mod sanitize;
 pub use crossing::{
     Crossing, DeliveredGrant, DeliverySlot, ObservedSafe, Sanitize, UndeliverableGrant,

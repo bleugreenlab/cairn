@@ -145,7 +145,7 @@ pub mod testing {
     }
 }
 
-pub(crate) use data::{compose, validate_file_path};
+pub(crate) use data::compose;
 pub use data::{validate_page_name, MAX_PAGE_BYTES, PAGE_ARTIFACT_TYPE};
 
 // WHY: The frame and headless host share this classic script so their loaders resolve relative imports identically.

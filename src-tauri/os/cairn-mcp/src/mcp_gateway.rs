@@ -32,11 +32,12 @@ use cairn_core::config::mcp_servers::{FleetLaunchMark, McpServerConfig};
 use cairn_core::internal::gateway::{
     McpCallOutcome, McpConnectionState, McpConnectionStatus, McpGateway, McpProcessExit,
     McpProgress, McpProgressSink, McpResourceDef, McpTaskOutcome, McpToolCallResult,
-    McpToolCatalog, McpToolDef, PlacedFacade, DEFAULT_MCP_TIMEOUT,
+    McpToolCatalog, DEFAULT_MCP_TIMEOUT,
 };
 use cairn_core::security::mcp_oauth as oauth;
 use cairn_core::security::mcp_oauth::store::Rejection;
 use cairn_core::security::{broker, BrokeredMcpConfig, BrokeredSecret, Sanitizer};
+use cairn_fleet::project_services::machine::{McpToolDef, PlacedFacade};
 
 use crate::legacy_sse::LegacySseTransport;
 

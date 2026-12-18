@@ -5,6 +5,14 @@ use super::testing::{
 };
 use super::*;
 use cairn_core_base::storage::RowExt;
+use cairn_fleet::check_declaration::{
+    check_batch_containment, check_process_batch, REVIEW_CHECK_SILENCE_BOUND_MS,
+    WRITE_CHECK_SILENCE_BOUND_MS,
+};
+use cairn_fleet::execution_lifetime::LeaderPreparation;
+use cairn_fleet::placement;
+use cairn_fleet::preparation;
+use cairn_fleet::{eligibility::PROJECT_CONFIG_REFUSAL, resource_profiles::narrow_identity};
 
 mod workspace_source;
 use cairn_common::executor_protocol::{
@@ -129,7 +137,7 @@ fn pending_listener_rotation_names_each_machine_and_its_presence_cause() {
 #[tokio::test]
 async fn a_successor_does_not_run_until_what_it_displaced_is_confirmed_dead() {
     let fleet = Fleet::default();
-    let key = purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
+    let key = cairn_fleet::purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
     let older: RequestIdentity = ("tip-x".into(), "tip-x-attempt".into());
     let newer: RequestIdentity = ("tip-x1".into(), "tip-x1-attempt".into());
 
@@ -184,7 +192,7 @@ async fn a_successor_does_not_run_until_what_it_displaced_is_confirmed_dead() {
 #[tokio::test]
 async fn an_item_displaced_while_waiting_to_dispatch_settles_instead_of_deadlocking() {
     let fleet = Fleet::default();
-    let key = purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
+    let key = cairn_fleet::purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
     let a: RequestIdentity = ("tip-a".into(), "a".into());
     let b: RequestIdentity = ("tip-b".into(), "b".into());
     let c: RequestIdentity = ("tip-c".into(), "c".into());
@@ -248,7 +256,7 @@ async fn an_item_displaced_while_waiting_to_dispatch_settles_instead_of_deadlock
 #[tokio::test(start_paused = true)]
 async fn a_debt_that_never_clears_refuses_rather_than_dispatching_beside_it() {
     let fleet = Fleet::default();
-    let key = purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
+    let key = cairn_fleet::purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
     let newer: RequestIdentity = ("tip-x1".into(), "attempt".into());
     fleet
         .purposes
@@ -286,7 +294,7 @@ async fn a_debt_that_never_clears_refuses_rather_than_dispatching_beside_it() {
 #[test]
 fn arming_a_newer_answer_retires_the_older_before_it_can_dispatch() {
     let fleet = Fleet::default();
-    let key = purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
+    let key = cairn_fleet::purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
     let older: RequestIdentity = ("tip-x".into(), "tip-x-attempt".into());
     let newer: RequestIdentity = ("tip-x1".into(), "tip-x1-attempt".into());
 
@@ -325,7 +333,7 @@ fn arming_a_newer_answer_retires_the_older_before_it_can_dispatch() {
 #[test]
 fn an_answer_older_than_the_live_one_never_becomes_the_live_one() {
     let fleet = Fleet::default();
-    let key = purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
+    let key = cairn_fleet::purpose::PurposeKey::main_cadence("project", "rust-tests", "linux");
     let newer: RequestIdentity = ("newer".into(), "newer-attempt".into());
     let older: RequestIdentity = ("older".into(), "older-attempt".into());
 
@@ -350,8 +358,8 @@ fn an_answer_older_than_the_live_one_never_becomes_the_live_one() {
     );
 }
 
-fn debt_key() -> purpose::PurposeKey {
-    purpose::PurposeKey::main_cadence("project", "rust-tests", "linux")
+fn debt_key() -> cairn_fleet::purpose::PurposeKey {
+    cairn_fleet::purpose::PurposeKey::main_cadence("project", "rust-tests", "linux")
 }
 
 /// An unconfirmed debt on `executor_id`: granted there, then abandoned by
@@ -919,7 +927,7 @@ async fn a_retired_joiner_ends_its_subscription_and_owes_the_execution_it_retire
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -1619,11 +1627,14 @@ fn the_closed_context_ledger_keys_by_digest_only() {
     let keys = pool.closed_runner_context_keys();
     assert_eq!(
         keys,
-        [relay_authority::ClosedRunnerContexts::key("context")]
+        [cairn_fleet::callback_sink::ClosedRunnerContexts::key(
+            "context"
+        )]
     );
-    assert!(keys.iter().all(|key| !key
-        .windows("context".len())
-        .any(|window| window == b"context")));
+    assert!(keys.iter().all(|key| {
+        !key.windows("context".len())
+            .any(|window| window == b"context")
+    }));
     assert!(authorize(&pool, 7)
         .unwrap_err()
         .starts_with("the batch that held this relay was cancelled at "));
@@ -1974,7 +1985,7 @@ async fn the_supervisors_verdict_that_a_machine_is_gone_resolves_its_held_work()
             ref diagnostic,
         } if diagnostic.contains("telemetry stalled")
     ));
-    assert!(pool.queue.len() == 0);
+    assert!(pool.queue.is_empty());
 }
 
 /// Dial `executor_id` in as a remote, as the transport does on every Hello.
@@ -2762,7 +2773,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
             feature: gate.describe().to_string(),
         }
     );
-    assert!(super::selection::waits_on_machine(reason));
+    assert!(cairn_fleet::eligibility::waits_on_machine(reason));
     assert!(reason.describe().starts_with(&format!(
         "speaks v{}; this needs v{}",
         gate.since() - 1,
@@ -2957,7 +2968,7 @@ async fn disconnected_lifetime_lease_is_unavailable_not_not_found() {
     let result = orch
         .fleet
         .operate_residency(
-            &orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::RefreshCheckout {
                 fence: ResidencyFence {
                     holder: ResidencyHolder::Job {
@@ -3190,7 +3201,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
         let (entry_id, waiter) = enqueue_entry(&pool, &key, None);
         let waiting = Waiting {
             entry_id: entry_id.clone(),
-            seat: crate::fleet::seat::Seat::cadence(now),
+            seat: cairn_fleet::seat::Seat::cadence(now),
             priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
             queued_at_unix_ms: now,
             sequence: 0,
@@ -3310,12 +3321,13 @@ fn acquisition_identity_is_held_by_the_queue_and_released_on_drop() {
         interactive: true,
         execution_residency: None,
         hosted_work: None,
-        seat: crate::fleet::seat::Seat::Ordinary,
+        seat: cairn_fleet::seat::Seat::Ordinary,
     };
     let (entry_id, _rx) = pool.queue.enqueue(new_entry(), unix_time_ms()).unwrap();
     assert!(pool.queue.enqueue(new_entry(), unix_time_ms()).is_err());
     let guard = EntryDropGuard {
-        pool: pool.clone(),
+        runtime: &pool.runtime,
+        host: &pool,
         request_id: identity.0.clone(),
         attempt_id: identity.1.clone(),
         entry_id,
@@ -3349,7 +3361,7 @@ async fn acquiring_one_environment_never_gates_another() {
                 interactive: true,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -3361,7 +3373,7 @@ async fn acquiring_one_environment_never_gates_another() {
     let answered = tokio::time::timeout(
         Duration::from_secs(5),
         orch.fleet.operate_residency(
-            &orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(unrelated),
             },
@@ -3621,15 +3633,15 @@ fn a_check_batch_carries_the_envelope_it_was_placed_on() {
     });
 
     assert_eq!(
-        Fleet::check_batch_containment(&request),
+        check_batch_containment(&request),
         Some(envelope.clone()),
         "the envelope placement matched on is the one the batch carries"
     );
-    let batch = Fleet::check_process_batch(
+    let batch = check_process_batch(
         Vec::new(),
         Some("ctx".into()),
-        Fleet::check_batch_containment(&request),
-        Fleet::WRITE_CHECK_SILENCE_BOUND_MS,
+        check_batch_containment(&request),
+        WRITE_CHECK_SILENCE_BOUND_MS,
     );
     assert_eq!(
         batch.containment,
@@ -3647,13 +3659,13 @@ fn a_check_batch_without_an_envelope_is_unchanged() {
         os: Some("macos".into()),
         ..ExecutorSelector::default()
     });
-    assert_eq!(Fleet::check_batch_containment(&request), None);
+    assert_eq!(check_batch_containment(&request), None);
 
-    let batch = Fleet::check_process_batch(
+    let batch = check_process_batch(
         Vec::new(),
         Some("ctx".into()),
-        Fleet::check_batch_containment(&request),
-        Fleet::WRITE_CHECK_SILENCE_BOUND_MS,
+        check_batch_containment(&request),
+        WRITE_CHECK_SILENCE_BOUND_MS,
     );
     assert_eq!(batch.containment, None);
 }
@@ -3877,14 +3889,14 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         companion_group: None,
     });
     let reason =
-        super::selection::stated_floor_rejection(&small, &demand).expect("refused outright");
-    assert!(!super::selection::waits_on_machine(&reason));
+        cairn_fleet::connection::stated_floor_rejection(&small, &demand).expect("refused outright");
+    assert!(!cairn_fleet::eligibility::waits_on_machine(&reason));
     assert_eq!(
         reason.describe(),
         "its caller stated a 64.0 GiB memory floor, and this machine admits at most 32.0 GiB"
     );
     assert_eq!(
-        super::selection::stated_floor_rejection(&small, &floored.reservation),
+        cairn_fleet::connection::stated_floor_rejection(&small, &floored.reservation),
         None
     );
 }
@@ -3921,12 +3933,12 @@ fn a_result_names_the_admission_to_state_or_correct() {
         ),
         ..base.clone()
     };
-    let note = |admission: Option<&super::selection::StatedBatchAdmission>,
+    let note = |admission: Option<&cairn_fleet::resource_profiles::StatedBatchAdmission>,
                 class: CellCommandClass,
                 peak: u64,
                 rustc: bool,
                 waited: Option<u64>| {
-        super::selection::admission_feedback(
+        cairn_fleet::resource_profiles::admission_feedback(
             admission,
             class,
             &reservation,
@@ -3964,7 +3976,7 @@ fn a_result_names_the_admission_to_state_or_correct() {
         None
     );
 
-    let stated = super::selection::StatedBatchAdmission {
+    let stated = cairn_fleet::resource_profiles::StatedBatchAdmission {
         floor_bytes: Some(64 * GIB),
         exclusive: true,
         companion_group: None,
@@ -4443,7 +4455,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
 /// names that suite; the same item unproved keeps cairn-core's.
 #[tokio::test]
 async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
-    use crate::execution::selection::CompileClosure;
+    use cairn_fleet::check_declaration::CompileClosure;
     const GIB: u64 = 1 << 30;
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("narrow-ad-hoc-charge.db").await);
     let mut capabilities = capabilities_with_cores(32);
@@ -4562,7 +4574,7 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
 
 #[tokio::test]
 async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
-    use crate::execution::selection::CompileClosure::{self, Narrow, Reaches, Unprovable};
+    use cairn_fleet::check_declaration::CompileClosure::{self, Narrow, Reaches, Unprovable};
     const SMALL: &str = "bgsrv-ub2";
     const LARGE: &str = "large";
     const TOTAL: u64 = 154 * GIB / 10;
@@ -4704,7 +4716,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
                     interactive: true,
                     execution_residency: None,
                     hosted_work: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
                 now,
             )
@@ -4867,14 +4879,14 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
         ..Default::default()
     });
     assert_eq!(
-        super::selection::executor_bound_rejection(&bounded, &request.resource_reservation),
+        cairn_fleet::connection::executor_bound_rejection(&bounded, &request.resource_reservation),
         None,
         "the 4 GiB statement alone runs under the bound"
     );
     let Some(PlacementRejectionReason::ExceedsExecutorMemoryBound {
         charge_bytes,
         bound_bytes,
-    }) = super::selection::executor_bound_rejection(&bounded, &resolved.reservation)
+    }) = cairn_fleet::connection::executor_bound_rejection(&bounded, &resolved.reservation)
     else {
         panic!(
             "the measured 30 GiB process is refused at the 20 GiB bound: {:?}",
@@ -4887,7 +4899,7 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
     // Without a bound the same charge has nothing to exceed.
     let (_, unbounded) = fleet_entry("unbounded", "linux", 0, &[]);
     assert_eq!(
-        super::selection::executor_bound_rejection(&unbounded, &resolved.reservation),
+        cairn_fleet::connection::executor_bound_rejection(&unbounded, &resolved.reservation),
         None
     );
 }
@@ -5066,7 +5078,7 @@ fn enqueue_entry(
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -5075,7 +5087,7 @@ fn enqueue_entry(
 
 /// A pure-verdict execution led by `leader`, with its own check and one
 /// other request's check coalesced onto it, under the identities
-/// [`Fleet::check_subscriber`] mints.
+/// [`cairn_fleet::coalescing::check_subscriber`] mints.
 fn dispatched_check(pool: &Fleet, leader: &RequestIdentity) -> (RequestIdentity, RequestIdentity) {
     let own = (format!("{}:check", leader.0), format!("{}:check", leader.1));
     let joined = (
@@ -5088,7 +5100,7 @@ fn dispatched_check(pool: &Fleet, leader: &RequestIdentity) -> (RequestIdentity,
             waiter,
             priority: CellPriority::ReviewCheck,
             requesting_job_id: None,
-            seat: crate::fleet::seat::Seat::Ordinary,
+            seat: cairn_fleet::seat::Seat::Ordinary,
         }
     };
     pool.in_flight.lock().unwrap().open(
@@ -5120,7 +5132,7 @@ fn enqueue_owned_entry(pool: &Fleet, key: &RequestIdentity) -> String {
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -5406,7 +5418,7 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             now,
         )
@@ -5751,7 +5763,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                     interactive: false,
                     execution_residency: None,
                     hosted_work: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
                 now,
             )
@@ -5928,7 +5940,7 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             now,
         )
@@ -5984,7 +5996,7 @@ async fn place_interactive(
                 interactive: true,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -6015,8 +6027,7 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
         StandingRoom,
     };
     const GIB: u64 = 1 << 30;
-    const CATALOGUE: &str =
-        "the operator credential operator_auth_secret in /Users/op/.cairn-dev-agent-cairn-1-builder-0";
+    const CATALOGUE: &str = "the operator credential operator_auth_secret in /Users/op/.cairn-dev-agent-cairn-1-builder-0";
     let pool = Fleet::default();
     let now = unix_time_ms();
     let (local_id, mut local) = fleet_entry_at(COLOCATED_EXECUTOR_ID, "macos", 0, &[], now);
@@ -6160,14 +6171,14 @@ fn a_refusal_inventory_names_the_nesting_state_only_for_work_that_needs_it() {
     let mut connections = HashMap::from([fleet_entry("mac", "macos", 0, &[])]);
     set_sandbox(&mut connections, "mac", Some(floored));
     let mut request = targeted_request("macos");
-    let plain = super::selection::known_executor_inventory(&connections, &request);
+    let plain = cairn_fleet::candidate_survey::known_executor_inventory(&connections, &request);
     assert!(!plain.contains("Seatbelt"), "{plain}");
     request
         .executor
         .as_mut()
         .unwrap()
         .requires_macos_nested_sandbox_write = true;
-    let nesting = super::selection::known_executor_inventory(&connections, &request);
+    let nesting = cairn_fleet::candidate_survey::known_executor_inventory(&connections, &request);
     assert!(
         nesting.contains("check-lane nested Seatbelt write=unavailable"),
         "{nesting}"
@@ -6215,7 +6226,7 @@ async fn detached_targeted_requests_wait_only_within_the_return_bound() {
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             now,
         )
@@ -6440,7 +6451,7 @@ fn resolved_process_batch(
         output_owners: Vec::new(),
         grant_widening: None,
         execution_residency: None,
-        request: crate::callback::types::McpCallbackRequest {
+        request: cairn_common::protocol::CallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/tmp".into(),
@@ -6588,7 +6599,7 @@ fn colocated_link_with_executing_leader(followers: usize) -> ColocatedLeaderLink
                 waiter: tx,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
         );
         follower_waiters.push((identity, rx));
@@ -6808,7 +6819,7 @@ fn an_offer_cooldown_passes_over_movable_work_but_not_pinned_work() {
     pool.lock_connections()
         .get_mut(COLOCATED_EXECUTOR_ID)
         .unwrap()
-        .offer_silence = Some(super::selection::OfferSilence::after(
+        .offer_silence = Some(cairn_fleet::eligibility::OfferSilence::after(
         None, now, 10_000, 60_000,
     ));
     let movable = spillable_request();
@@ -6946,7 +6957,7 @@ async fn an_assignment_delivered_before_a_strike_is_not_offered_into_its_cooldow
 
 #[test]
 fn offer_cooldowns_double_per_strike_and_stop_at_the_cap() {
-    use super::selection::{offer_cooldown_ms, OfferSilence, OFFER_COOLDOWN_BASE_MS};
+    use cairn_fleet::eligibility::{offer_cooldown_ms, OfferSilence, OFFER_COOLDOWN_BASE_MS};
     let base = OFFER_COOLDOWN_BASE_MS;
     assert_eq!(
         [1, 2, 3, 4, 40].map(|strikes| offer_cooldown_ms(strikes, base)),
@@ -7057,7 +7068,7 @@ async fn abandoning_a_stalled_link_resolves_started_subscribers_typed() {
             ..
         }
     ));
-    assert!(pool.queue.len() == 0);
+    assert!(pool.queue.is_empty());
     assert!(pool.pending_residency.lock().unwrap().is_empty());
     assert!(pool
         .pending_materialization_reads
@@ -7691,7 +7702,7 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         fenced_spawn: false,
     };
 
-    let outcome = pool.submit_execution(&orch, request, None).await;
+    let outcome = pool.submit_execution(&*orch, request, None).await;
     assert!(matches!(
         outcome,
         CellOutcome::Unavailable {
@@ -7817,7 +7828,8 @@ async fn wedged_submission_times_out_cancels_and_does_not_block_the_next_attempt
     // A wedged submission is one whose grant was delivered, so the guard
     // must cancel the work rather than withdraw a claim.
     let first_guard = EntryDropGuard {
-        pool: pool.clone(),
+        runtime: &pool.runtime,
+        host: &pool,
         request_id: first_key.0.clone(),
         attempt_id: first_key.1.clone(),
         entry_id: "entry-1".into(),
@@ -7883,7 +7895,7 @@ async fn dropped_coalesced_leader_publishes_terminal_outcome() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -7937,7 +7949,7 @@ async fn a_leader_that_panics_holding_the_registry_still_releases_its_subscriber
                 waiter: tx,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -7986,7 +7998,7 @@ async fn old_leader_completion_cannot_complete_a_recycled_result_key() {
                     waiter: tx_a,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -8021,7 +8033,7 @@ async fn old_leader_completion_cannot_complete_a_recycled_result_key() {
                     waiter: tx_b,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -8071,7 +8083,7 @@ async fn a_subscriber_waits_out_its_leaders_preparation() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -8168,7 +8180,7 @@ async fn live_command_process_disables_subscriber_acquisition_deadline() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -8225,32 +8237,32 @@ fn batch_confinement_follows_the_fence_dial_on_every_repository_shape() {
 
     for repository in [&live, &cell] {
         assert_eq!(
-            Fleet::batch_sandbox_mode(Some(Fence::Allow), repository),
+            cairn_fleet::preparation::batch_sandbox_mode(Some(Fence::Allow), repository),
             ProcessSandboxMode::CredentialFloor,
             "allow means no fence profile, on every repository shape, and \
                  never an agent batch that can read the operator credential"
         );
         assert_eq!(
-            Fleet::batch_sandbox_mode(None, repository),
+            cairn_fleet::preparation::batch_sandbox_mode(None, repository),
             ProcessSandboxMode::CredentialFloor,
             "a batch with no run identity has no fence, but it is still agent work"
         );
     }
 
     assert_eq!(
-        Fleet::batch_sandbox_mode(Some(Fence::Ask), &live),
+        cairn_fleet::preparation::batch_sandbox_mode(Some(Fence::Ask), &live),
         ProcessSandboxMode::ReadOnlyCheckout
     );
     assert_eq!(
-        Fleet::batch_sandbox_mode(Some(Fence::Deny), &live),
+        cairn_fleet::preparation::batch_sandbox_mode(Some(Fence::Deny), &live),
         ProcessSandboxMode::ReadOnlyCheckout
     );
     assert_eq!(
-        Fleet::batch_sandbox_mode(Some(Fence::Ask), &cell),
+        cairn_fleet::preparation::batch_sandbox_mode(Some(Fence::Ask), &cell),
         ProcessSandboxMode::Confined
     );
     assert_eq!(
-        Fleet::batch_sandbox_mode(Some(Fence::Deny), &cell),
+        cairn_fleet::preparation::batch_sandbox_mode(Some(Fence::Deny), &cell),
         ProcessSandboxMode::Confined
     );
 }
@@ -8285,8 +8297,7 @@ fn check_batches_materialize_content_environment() {
         environment: Default::default(),
     };
 
-    let batch =
-        Fleet::check_process_batch(vec![item], None, None, Fleet::WRITE_CHECK_SILENCE_BOUND_MS);
+    let batch = check_process_batch(vec![item], None, None, WRITE_CHECK_SILENCE_BOUND_MS);
     assert_eq!(batch.files.len(), 2);
     assert_eq!(batch.files[0].env, "CAIRN_CHECK_CHANGED_FILES");
     assert_eq!(batch.files[0].contents, "src/lib.rs");
@@ -8325,11 +8336,11 @@ fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
 /// its own to say so.
 #[test]
 fn check_process_batch_defaults_cargo_incremental_off() {
-    let batch = Fleet::check_process_batch(
+    let batch = check_process_batch(
         vec![env_only_check_item(Vec::new())],
         None,
         None,
-        Fleet::WRITE_CHECK_SILENCE_BOUND_MS,
+        WRITE_CHECK_SILENCE_BOUND_MS,
     );
     assert_eq!(
         batch.items[0].env,
@@ -8340,14 +8351,14 @@ fn check_process_batch_defaults_cargo_incremental_off() {
 /// A check that chose its own incremental mode keeps it, once.
 #[test]
 fn check_process_batch_preserves_an_explicit_cargo_incremental() {
-    let batch = Fleet::check_process_batch(
+    let batch = check_process_batch(
         vec![env_only_check_item(vec![(
             "CARGO_INCREMENTAL".into(),
             "1".into(),
         )])],
         None,
         None,
-        Fleet::REVIEW_CHECK_SILENCE_BOUND_MS,
+        REVIEW_CHECK_SILENCE_BOUND_MS,
     );
     assert_eq!(
         batch.items[0].env,
@@ -8375,11 +8386,11 @@ fn check_batches_discard_declared_duration_kill_budgets() {
         environment: Default::default(),
     };
 
-    let batch = Fleet::check_process_batch(
+    let batch = check_process_batch(
         vec![item("learned", 180_000), item("unmeasured", 900_000)],
         None,
         None,
-        Fleet::REVIEW_CHECK_SILENCE_BOUND_MS,
+        REVIEW_CHECK_SILENCE_BOUND_MS,
     );
 
     assert!(
@@ -8391,7 +8402,7 @@ fn check_batches_discard_declared_duration_kill_budgets() {
     assert!(batch
         .items
         .iter()
-        .all(|item| item.silence_bound_ms == Fleet::REVIEW_CHECK_SILENCE_BOUND_MS));
+        .all(|item| item.silence_bound_ms == REVIEW_CHECK_SILENCE_BOUND_MS));
 }
 
 #[tokio::test]
@@ -8622,7 +8633,7 @@ fn inspection_preserves_placement_and_reach_history_per_executor() {
     let make_decision = |id: &str, time, machines: &[&str]| {
         let mut request = targeted_request("linux");
         request.request_id = id.into();
-        selection::placement_decision(
+        cairn_fleet::placement_record::placement_decision(
             &request,
             time,
             None,
@@ -8668,12 +8679,14 @@ fn inspection_preserves_placement_and_reach_history_per_executor() {
         )
         .unwrap();
 
-    fleet.record_placement_decision(evicted);
+    fleet.runtime.record_placement_decision(evicted);
     for _ in 0..RECENT_PLACEMENT_DECISIONS - 5 {
-        fleet.record_placement_decision(make_decision("unattached", 0, &[]));
+        fleet
+            .runtime
+            .record_placement_decision(make_decision("unattached", 0, &[]));
     }
     for decision in [&refused, &tied, &newest, &refused, &waiting] {
-        fleet.record_placement_decision(decision.clone());
+        fleet.runtime.record_placement_decision(decision.clone());
     }
     // With identical sort keys the live row precedes newer history, even
     // when history also contains the live decision.
@@ -9325,7 +9338,7 @@ async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             now,
         )
@@ -9536,7 +9549,7 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
     entry.sender = sender;
     let generation = entry.generation;
     let selected = selected_executor(&entry);
-    let context = ReservationPlan::profile_context(&selected);
+    let context = selected.profile_context();
     // A fresh environment: nothing of the killed terminal is posted.
     let mut cell = materialization_read_cell("ub-home", "builder");
     cell.executor_id = "bgsrv-ub".into();
@@ -9592,7 +9605,7 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             orch.fleet
-                .operate_residency(&orch, start(key, Some(command))),
+                .operate_residency(orch.residency_ports().as_ref(), start(key, Some(command))),
         )
         .await
         .expect("the start settles");
@@ -9660,7 +9673,10 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
     let refused = format!(
         "{:?}",
         orch.fleet
-            .operate_residency(&orch, start("terminal:oversized", Some(command)))
+            .operate_residency(
+                orch.residency_ports().as_ref(),
+                start("terminal:oversized", Some(command))
+            )
             .await
     );
     assert!(
@@ -9673,8 +9689,10 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
     );
     let shell = tokio::time::timeout(
         Duration::from_secs(10),
-        orch.fleet
-            .operate_residency(&orch, start("terminal:shell", None)),
+        orch.fleet.operate_residency(
+            orch.residency_ports().as_ref(),
+            start("terminal:shell", None),
+        ),
     )
     .await
     .expect("the shell start settles");
@@ -9734,7 +9752,7 @@ async fn an_old_kill_still_posted_is_never_counted_again() {
         health.memory_record.oom_kills = vec![old.clone(), new];
     }
     let selected = selected_executor(&entry);
-    let context = ReservationPlan::profile_context(&selected);
+    let context = selected.profile_context();
     pool.lock_connections().insert(id, entry);
     // Day one: A's kill was learned when it happened.
     let suite_a = resource_profiles::suite_key(
@@ -9815,7 +9833,7 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
         health.memory_record.standing_bytes = Some(16 * GIB);
     }
     let selected = selected_executor(&entry);
-    let context = ReservationPlan::profile_context(&selected);
+    let context = selected.profile_context();
     pool.lock_connections().insert(id, entry);
     let request = provenance_request();
     let project = request.project_id.clone();
@@ -10218,7 +10236,7 @@ async fn joined(
     pool: &Fleet,
     request: &CellRequest,
     plan: Arc<ReservationPlan>,
-) -> mpsc::UnboundedReceiver<super::assignments::Delivery> {
+) -> mpsc::UnboundedReceiver<cairn_fleet::placement_state::Delivery> {
     let (entry, waiter) = pool
         .queue
         .enqueue(
@@ -10228,7 +10246,7 @@ async fn joined(
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -10247,11 +10265,11 @@ async fn joined(
 /// The machine the dispatcher next assigns from `deliveries`, or `None`
 /// when it assigns nothing within half a second.
 async fn assigned_within(
-    deliveries: &mut mpsc::UnboundedReceiver<super::assignments::Delivery>,
+    deliveries: &mut mpsc::UnboundedReceiver<cairn_fleet::placement_state::Delivery>,
 ) -> Option<String> {
     match tokio::time::timeout(Duration::from_millis(500), deliveries.recv()).await {
         Err(_) => None,
-        Ok(Some(super::assignments::Delivery::Assigned(assignment))) => {
+        Ok(Some(cairn_fleet::placement_state::Delivery::Assigned(assignment))) => {
             Some(assignment.executor_id)
         }
         Ok(other) => panic!("an assignment or nothing, not {other:?}"),
@@ -10583,7 +10601,7 @@ fn sole_selection(entry: &ExecutorConnectionState, request: &CellRequest) -> Pla
         colocated: entry.colocated,
         reason: PlacementReason::OnlyCandidate,
         tie_break: None,
-        readings: super::selection::placement_readings(&entry.health.machine),
+        readings: cairn_fleet::eligibility::placement_readings(&entry.health.machine),
         reservation: request.resource_reservation.clone(),
         reservation_rationale: unresolved_rationale(&request.resource_reservation),
         sync_cost: PlacementSyncCost::Unknown,
@@ -10689,7 +10707,7 @@ async fn place_through_dispatcher(
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -11096,7 +11114,7 @@ fn an_unplaced_retry_under_the_same_request_id_stays_suppressed() {
         executor_id: id.into(),
         reason,
     };
-    let decision = selection::placement_decision(
+    let decision = cairn_fleet::placement_record::placement_decision(
         &request,
         NOW,
         None,
@@ -11114,12 +11132,13 @@ fn an_unplaced_retry_under_the_same_request_id_stays_suppressed() {
             ),
         ],
     );
-    pool.record_placement_decision(decision);
+    pool.runtime.record_placement_decision(decision);
     // WHY: the reporter stamps with its own clock while recording, so `now`
     // must not be earlier than that stamp.
     let now = std::time::Instant::now();
     let guard = |granted_to: Option<&str>| EntryDropGuard {
-        pool: pool.clone(),
+        runtime: &pool.runtime,
+        host: &pool,
         request_id: request_id.clone(),
         attempt_id: request.attempt_id.clone(),
         entry_id: "e".into(),
@@ -11177,7 +11196,7 @@ fn structural_filters_log_at_debug_and_operational_blocks_at_warn() {
         executor_id: "m".into(),
         reason,
     };
-    let level = |reason| selection::placement_rejection_log_level(&row(reason));
+    let level = |reason| cairn_fleet::eligibility::placement_rejection_log_level(&row(reason));
     for structural in [
         PlacementRejectionReason::SelectorMismatch {
             requested: "os=macos".into(),
@@ -11696,7 +11715,7 @@ fn a_refusals_notices_name_only_machines_its_selector_names() {
     });
     let fleet = Fleet::default();
     *fleet.lock_connections() = connections;
-    let outcome = fleet.wait_horizon_outcome(&request, &[]);
+    let outcome = fleet.runtime.wait_horizon_outcome(&request, &[]);
     let CellOutcome::Unavailable {
         reason: CellUnavailableReason::NoMatchingExecutor { rejected },
         ..
@@ -11773,7 +11792,7 @@ fn placement_passes_over_a_drained_machine_without_asking_it() {
     let CellOutcome::Unavailable {
         diagnostic,
         reason: CellUnavailableReason::NoMatchingExecutor { rejected },
-    } = fleet.wait_horizon_outcome(&request, &[])
+    } = fleet.runtime.wait_horizon_outcome(&request, &[])
     else {
         panic!("a drained target must refuse at the horizon");
     };
@@ -11955,8 +11974,8 @@ fn engine_host(
 /// a missing, duplicated, stale or unreported rank never summed.
 #[test]
 fn a_resident_joins_only_its_own_named_ranks_live_usage() {
-    use super::models::resident_live_usage;
     use cairn_common::executor_protocol::EngineUsageMetric;
+    use cairn_fleet::health_snapshot::{resident_live_usage, ENGINE_USAGE_STALE_AFTER_MS};
     const NOW: u64 = 1_000_000;
     let window = (NOW - 6_000, NOW - 1_000);
     let resident = model_resident("healthy", 98);
@@ -12025,10 +12044,7 @@ fn a_resident_joins_only_its_own_named_ranks_live_usage() {
     }
 
     // A stale sample is not measured, however good it was.
-    let stale = engine_host(
-        NOW - super::models::ENGINE_USAGE_STALE_AFTER_MS - 1,
-        vec![one],
-    );
+    let stale = engine_host(NOW - ENGINE_USAGE_STALE_AFTER_MS - 1, vec![one]);
     let usage = resident_live_usage(&resident, &stale, NOW).unwrap();
     assert_eq!(usage.cpu, None);
     assert!(usage.gap(EngineUsageMetric::Membership).is_some());
@@ -12483,7 +12499,7 @@ fn remote_connection_history_is_bounded_and_newest_first() {
     let fleet = Fleet::default();
     fleet.declare_enrolled_remote("bglab-ub", "bglab-ub", "linux", "x86_64");
 
-    for generation in 1..=REMOTE_CONNECTION_TIMELINE_LIMIT as u64 + 3 {
+    for generation in 1..=cairn_fleet::enrollment::REMOTE_CONNECTION_TIMELINE_LIMIT as u64 + 3 {
         fleet.record_remote_connection_transition(
             "bglab-ub",
             RemoteConnectionTransition {
@@ -12501,7 +12517,7 @@ fn remote_connection_history_is_bounded_and_newest_first() {
     let remote = &fleet.unattached_enrolled_remotes()[0];
     assert_eq!(
         remote.connection_timeline.len(),
-        REMOTE_CONNECTION_TIMELINE_LIMIT
+        cairn_fleet::enrollment::REMOTE_CONNECTION_TIMELINE_LIMIT
     );
     assert_eq!(remote.connection_timeline[0].generation, Some(35));
     assert_eq!(
@@ -13426,7 +13442,7 @@ fn an_update_hold_admits_work_pinned_to_the_execution_home_it_already_hosts() {
 fn only_the_update_drain_admits_resident_work_and_only_alone() {
     let (executor_id, mut resident_home) = fleet_entry("bbs", "linux", 0, &[]);
     runtime_update_hold_fixture(&mut resident_home, true);
-    assert!(!drain_projection::protocol_refusal(
+    assert!(!cairn_fleet::admission_policy::protocol_refusal(
         &resident_home.drain_blockers
     ));
     let mut resident = targeted_request("linux");
@@ -13442,7 +13458,7 @@ fn only_the_update_drain_admits_resident_work_and_only_alone() {
     );
 
     published_drains_fixture(&mut resident_home, true, true);
-    assert!(drain_projection::protocol_refusal(
+    assert!(cairn_fleet::admission_policy::protocol_refusal(
         &resident_home.drain_blockers
     ));
     assert_eq!(
@@ -13457,7 +13473,7 @@ fn only_the_update_drain_admits_resident_work_and_only_alone() {
 
     let (_, mut operator_only) = fleet_entry("bbs", "linux", 0, &[]);
     published_drains_fixture(&mut operator_only, false, true);
-    assert!(drain_projection::protocol_refusal(
+    assert!(cairn_fleet::admission_policy::protocol_refusal(
         &operator_only.drain_blockers
     ));
     assert_eq!(
@@ -14751,7 +14767,7 @@ async fn executor_restart_reconfigures_a_reacquired_live_residency() {
     let result = orch
         .fleet
         .operate_residency(
-            &orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(request),
             },
@@ -14847,7 +14863,7 @@ async fn a_job_whose_machine_is_gone_acquires_again_on_a_live_one() {
     let result = orch
         .fleet
         .operate_residency(
-            &orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(request),
             },
@@ -14967,9 +14983,9 @@ async fn a_drain_between_claim_and_grant_releases_the_unstarted_machine_reservat
     request.pinned_executor_id = Some("remote".into());
     let submitting = {
         let orch = orch.clone();
-        cairn_common::task::spawn(
-            async move { orch.fleet.submit_execution(&orch, request, None).await },
-        )
+        cairn_common::task::spawn(async move {
+            orch.fleet.submit_execution(&*orch, request, None).await
+        })
     };
     let (offered, summary) = loop {
         match tokio::time::timeout(Duration::from_secs(30), remote.recv()).await {
@@ -15201,14 +15217,14 @@ async fn scratch_submission_with_stop(
     };
     let prepared = orch
         .fleet
-        .prepare_execution(orch, &mut request)
+        .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
         .expect("a scratch request prepares");
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         orch.fleet
             .execute_prepared_accounted(
-                &orch,
+                &*orch,
                 request,
                 Some(batch),
                 prepared,
@@ -15224,7 +15240,7 @@ async fn scratch_submission_with_stop(
 /// fake colocated machine; returns once the machine has claimed its offer.
 async fn claimed_operator_cell(
     orch: &Arc<Orchestrator>,
-    record: Option<crate::operator_requests::fenced_command::GrantRecord>,
+    record: Option<cairn_fleet::execution_lifetime::GrantRecord>,
 ) -> (
     tokio::task::JoinHandle<ExecutedRequest>,
     mpsc::UnboundedReceiver<ExecutorMessage>,
@@ -15261,14 +15277,14 @@ async fn claimed_operator_cell(
     };
     let prepared = orch
         .fleet
-        .prepare_execution(orch, &mut request)
+        .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
         .expect("a scratch request prepares");
     let submitting = {
         let orch = orch.clone();
         cairn_common::task::spawn(async move {
             orch.fleet
-                .execute_prepared_accounted(&orch, request, Some(batch), prepared, None, None)
+                .execute_prepared_accounted(&*orch, request, Some(batch), prepared, None, None)
                 .await
         })
     };
@@ -15312,12 +15328,9 @@ async fn granted_at(orch: &Orchestrator, attempt: &str) -> Option<i64> {
         .flatten()
 }
 
-fn record_before_send(
-    attempt: &str,
-    claim: &str,
-) -> crate::operator_requests::fenced_command::GrantRecord {
-    crate::operator_requests::fenced_command::GrantRecord::RecordBeforeSend(
-        crate::operator_requests::fenced_command::GrantMarker {
+fn record_before_send(attempt: &str, claim: &str) -> cairn_fleet::execution_lifetime::GrantRecord {
+    cairn_fleet::execution_lifetime::GrantRecord::RecordBeforeSend(
+        cairn_fleet::execution_lifetime::GrantMarker {
             attempt_id: attempt.into(),
             claim_id: claim.into(),
         },
@@ -15512,7 +15525,7 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
     let mut request = colocated_request("ordinary");
     let prepared = orch
         .fleet
-        .prepare_execution(&orch, &mut request)
+        .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
         .unwrap_or_else(|outcome| panic!("a colocated request prepares: {outcome:?}"));
     let ordinary = {
@@ -15520,7 +15533,7 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
         let batch = batch(ProcessSandboxMode::Unconfined, None);
         cairn_common::task::spawn(async move {
             orch.fleet
-                .execute_prepared_accounted(&orch, request, Some(batch), prepared, None, None)
+                .execute_prepared_accounted(&*orch, request, Some(batch), prepared, None, None)
                 .await
         })
     };
@@ -15571,7 +15584,7 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
     let mut request = colocated_request("operator-act");
     let prepared = orch
         .fleet
-        .prepare_execution(&orch, &mut request)
+        .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
         .unwrap_or_else(|outcome| panic!("a colocated request prepares: {outcome:?}"));
     // The batch an operator act sends, built by the function its submission
@@ -15621,7 +15634,7 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
         let batch = act_batch;
         cairn_common::task::spawn(async move {
             orch.fleet
-                .execute_prepared_accounted(&orch, request, Some(batch), prepared, None, None)
+                .execute_prepared_accounted(&*orch, request, Some(batch), prepared, None, None)
                 .await
         })
     };
@@ -15872,12 +15885,12 @@ async fn a_request_after_the_stop_is_refused_without_being_queued() {
     };
     let prepared = orch
         .fleet
-        .prepare_execution(&orch, &mut request)
+        .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
         .expect("a scratch request prepares");
     let executed = orch
         .fleet
-        .execute_prepared_accounted(&orch, request, None, prepared, None, None)
+        .execute_prepared_accounted(&*orch, request, None, prepared, None, None)
         .await;
 
     assert!(matches!(
@@ -15979,7 +15992,7 @@ fn snapshot_work_carries_each_running_attempts_stall_window() {
             windows_quiet_tree: None,
             quiet_window: Some(QuietWindow {
                 quiet_ms: 120_000,
-                silence_bound_ms: Fleet::REVIEW_CHECK_SILENCE_BOUND_MS,
+                silence_bound_ms: REVIEW_CHECK_SILENCE_BOUND_MS,
             }),
             scheduling: None,
         },
@@ -16001,7 +16014,7 @@ fn snapshot_work_carries_each_running_attempts_stall_window() {
                 held_request_key("r1", "a1"),
                 Some(rollout::Progress {
                     quiet_ms: 120_000,
-                    silence_bound_ms: Fleet::REVIEW_CHECK_SILENCE_BOUND_MS,
+                    silence_bound_ms: REVIEW_CHECK_SILENCE_BOUND_MS,
                     measured_at_unix_ms: 40,
                 })
             ),
@@ -16244,7 +16257,7 @@ fn the_account_of_a_claimed_attempt_reads_the_machines_own_lists() {
     let request = provenance_request();
     let key = (request.request_id.clone(), request.attempt_id.clone());
     let read = |snapshot: &FleetSnapshot, link_silent| {
-        account_of_claimed_attempt(snapshot, link_silent, &key)
+        cairn_fleet::execution_lifetime::account_of_claimed_attempt(snapshot, link_silent, &key)
     };
     let other = FleetSnapshot {
         executing_requests: vec![executing_fixture("someone-else")],
@@ -17391,7 +17404,7 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
                     waiter: first_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job-a".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             ),
             (
@@ -17400,7 +17413,7 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
                     waiter: second_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job-b".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             ),
         ]),
@@ -17440,7 +17453,7 @@ fn admit_request(registry: &mut InFlightRegistry, request: &CellRequest) -> (Coa
             waiter,
             priority: request.priority,
             requesting_job_id: request.requesting_job_id.clone(),
-            seat: crate::fleet::seat::Seat::Ordinary,
+            seat: cairn_fleet::seat::Seat::Ordinary,
         },
     )
 }
@@ -17647,7 +17660,7 @@ fn register_coalesced(
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: Some(job.into()),
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
         );
     }
@@ -17681,7 +17694,7 @@ async fn queued_check_withdrawal_race(case: QueuedWithdrawalCase) {
     request.request_id = "replace-me".into();
     request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
     let leader = (request.request_id.clone(), request.attempt_id.clone());
-    let subscriber = Fleet::check_subscriber(&request);
+    let subscriber = cairn_fleet::coalescing::check_subscriber(&request);
     let (own_tx, mut own_rx) = oneshot::channel();
     let (other_tx, mut other_rx) = oneshot::channel();
     let mut waiting = vec![(subscriber.clone(), own_tx, "job-a")];
@@ -17894,7 +17907,7 @@ async fn session_cut_spares_review_priority_work(cause: CancelCause) {
                     waiter,
                     priority,
                     requesting_job_id: Some("job".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             );
         }
@@ -17969,7 +17982,7 @@ fn claimed_work_cancelled_by(cause: CancelCause, ended: usize) {
                     interactive: false,
                     execution_residency: None,
                     hosted_work: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
             )
@@ -18186,7 +18199,7 @@ async fn a_follower_joining_a_cancelled_execution_learns_why() {
                     waiter: follower_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("other-job".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             );
         registry
@@ -18256,22 +18269,6 @@ async fn the_settling_binding_is_the_rebound_generation() {
 }
 
 #[test]
-fn the_first_cancel_cause_stands_and_the_ledger_stays_bounded() {
-    let mut causes = CancelCauses::default();
-    let first = ("first".to_string(), "attempt".to_string());
-    causes.record(first.clone(), CancelCause::Superseded);
-    causes.record(first.clone(), CancelCause::JobStopped);
-    assert_eq!(causes.take(&first), Some(CancelCause::Superseded));
-    assert_eq!(causes.take(&first), None);
-
-    for index in 0..=RECENT_CANCEL_CAUSES {
-        causes.record((index.to_string(), "a".into()), CancelCause::JobStopped);
-    }
-    assert_eq!(causes.causes.len(), RECENT_CANCEL_CAUSES);
-    assert_eq!(causes.take(&("0".to_string(), "a".to_string())), None);
-}
-
-#[test]
 fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcome() {
     let pool = Fleet::default();
     let (executor_tx, mut executor_rx) = mpsc::unbounded_channel();
@@ -18299,7 +18296,7 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
                     waiter: first_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -18330,7 +18327,7 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
             waiter: resubmit_tx,
             priority: CellPriority::ReviewCheck,
             requesting_job_id: Some("job".into()),
-            seat: crate::fleet::seat::Seat::Ordinary,
+            seat: cairn_fleet::seat::Seat::Ordinary,
         },
     );
     assert!(
@@ -18357,7 +18354,7 @@ fn register_held_subscriber(
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: Some("job".into()),
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -18513,7 +18510,7 @@ fn ownerless_preparing_leader_rewrites_stale_capacity_as_connected_stalled() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -18549,7 +18546,7 @@ async fn dropped_publication_guard_transfers_ownership() {
     let PublicationRole::Publisher(second) = coordination.acquire().await else {
         panic!("publication ownership should transfer");
     };
-    let recorded = crate::execution::cache::RecordedCheckObservation {
+    let recorded = cairn_domain::RecordedCheckObservation {
         id: "obs-published".to_string(),
         number: 1,
         ran_at: 1,
@@ -19465,7 +19462,7 @@ async fn residency_grant_on_remote(
     let request = residency_queue_request(job);
     let (result, ()) = tokio::join!(
         orch.fleet.operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(request.clone())
             }
@@ -19510,7 +19507,7 @@ async fn residency_stop_routed_to(
     let fence = residency_fence_of(cell);
     let (result, ()) = tokio::join!(
         orch.fleet.operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::StopProcess {
                 fence: fence.clone(),
                 process_key: "svc".into(),
@@ -19679,7 +19676,7 @@ async fn next_work_frame(
 /// stands and is entitled to hold room (tenet 1502).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
-    use crate::fleet::seat::{CheckSeat, Seat};
+    use cairn_fleet::seat::{CheckSeat, Seat};
     let temp = tempfile::tempdir().unwrap();
     let orch = test_orchestrator(temp.path()).await;
     let (sender, mut executor) = mpsc::unbounded_channel();
@@ -19692,6 +19689,7 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
         };
         request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
         let item = PureVerdictBatchItem {
+            manual_request_id: None,
             result_identity: result_identity(),
             process: cache_batch_item(Vec::new()),
         };
@@ -19710,7 +19708,7 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
                 None,
                 None,
                 CheckSeat::Cadence {
-                    purpose: purpose::PurposeKey::main_cadence("p", "smoke", "linux"),
+                    purpose: cairn_fleet::purpose::PurposeKey::main_cadence("p", "smoke", "linux"),
                     standing_from_unix_ms: ceiling,
                 },
             )
@@ -19768,7 +19766,7 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
 /// install the older, yielding combination over the review's lift.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() {
-    use crate::fleet::seat::{CheckSeat, Seat};
+    use cairn_fleet::seat::{CheckSeat, Seat};
     let temp = tempfile::tempdir().unwrap();
     let orch = test_orchestrator(temp.path()).await;
     let (sender, mut executor) = mpsc::unbounded_channel();
@@ -19781,6 +19779,7 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
     request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
     let leader = (request.request_id.clone(), request.attempt_id.clone());
     let item = PureVerdictBatchItem {
+        manual_request_id: None,
         result_identity: result_identity(),
         process: cache_batch_item(Vec::new()),
     };
@@ -19796,7 +19795,7 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
                 None,
                 None,
                 CheckSeat::Cadence {
-                    purpose: purpose::PurposeKey::main_cadence("p", "smoke", "linux"),
+                    purpose: cairn_fleet::purpose::PurposeKey::main_cadence("p", "smoke", "linux"),
                     standing_from_unix_ms: ceiling,
                 },
             )
@@ -19908,6 +19907,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
         };
         request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
         let item = PureVerdictBatchItem {
+            manual_request_id: None,
             result_identity: result_identity(),
             process: cache_batch_item(Vec::new()),
         };
@@ -19926,7 +19926,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
             tokio::select! {
                 _ = wave_orch
                     .fleet
-                    .submit_pure_verdict_check(&wave_orch, request, item, None, None, crate::fleet::seat::CheckSeat::Ordinary) => {
+                    .submit_pure_verdict_check(&wave_orch, request, item, None, None, cairn_fleet::seat::CheckSeat::Ordinary) => {
                     panic!("the wave is cancelled before its check settles")
                 }
                 _ = wave_cancelled => {}
@@ -19949,7 +19949,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
                 item,
                 None,
                 None,
-                crate::fleet::seat::CheckSeat::Ordinary,
+                cairn_fleet::seat::CheckSeat::Ordinary,
             )
             .await
     });
@@ -20095,6 +20095,7 @@ fn spawn_requested_check(
     };
     request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
     let item = PureVerdictBatchItem {
+        manual_request_id: None,
         result_identity: result_identity(),
         process: cache_batch_item(Vec::new()),
     };
@@ -20107,7 +20108,7 @@ fn spawn_requested_check(
                 item,
                 None,
                 None,
-                crate::fleet::seat::CheckSeat::Ordinary,
+                cairn_fleet::seat::CheckSeat::Ordinary,
             )
             .await
     })
@@ -20245,7 +20246,7 @@ async fn cancelling_the_only_request_on_a_queued_check_lane_withdraws_the_lane()
         ))
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while orch.fleet.queue.len() != 0 {
+        while !orch.fleet.queue.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -20279,12 +20280,13 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
                     &orch,
                     request,
                     PureVerdictBatchItem {
+                        manual_request_id: None,
                         result_identity: result_identity(),
                         process,
                     },
                     None,
-                    Some(board),
-                    crate::fleet::seat::CheckSeat::Ordinary,
+                    Some(Arc::new(board)),
+                    cairn_fleet::seat::CheckSeat::Ordinary,
                 )
                 .await
         }
@@ -20576,9 +20578,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     assert_eq!((rows[1].1, rows[1].2, rows[1].3), (GIB, 0, 0));
     let context = {
         let connections = orch.fleet.lock_connections();
-        ReservationPlan::profile_context(&selected_executor(
-            connections.get(COLOCATED_EXECUTOR_ID).unwrap(),
-        ))
+        selected_executor(connections.get(COLOCATED_EXECUTOR_ID).unwrap()).profile_context()
     };
     let cargo_test = cairn_common::executor_protocol::CellCommandClass::CargoTest;
     for package in ["cairn-core", "cairn-db"] {
@@ -20688,11 +20688,11 @@ async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
         };
         let item = |header: &str, class: &str, peak: u64| {
             ProcessBatchItemOutcome {
-                teardown: None,
+            teardown: None,
             header: header.into(),
             body: format!(
                 "{}{{\"schemaVersion\":1,\"parser\":\"nextest\",\"selection\":\"filtered\",\"memoryClass\":\"{class}\"}}",
-                crate::execution::check_parsers::RESULT_ARTIFACT_JSON_MARKER
+                cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER
             ),
             succeeded: true,
             suspended: false,
@@ -21021,7 +21021,7 @@ async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_i
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -21105,7 +21105,7 @@ async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy
                 interactive: false,
                 execution_residency: None,
                 hosted_work: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                seat: cairn_fleet::seat::Seat::Ordinary,
             },
             unix_time_ms(),
         )
@@ -21169,7 +21169,7 @@ async fn an_unanswered_offer_horizon_names_the_machine_in_outcome_and_rejection(
                     interactive: false,
                     execution_residency: None,
                     hosted_work: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
                 now,
             )
@@ -21186,7 +21186,9 @@ async fn an_unanswered_offer_horizon_names_the_machine_in_outcome_and_rejection(
             &request,
             &ActivePlacementPolicy::default_profile(),
             Some(&entry_id),
-            vec![pool.unanswered_offer_rejection("remote", &entry_id, now)],
+            vec![pool
+                .runtime
+                .unanswered_offer_rejection("remote", &entry_id, now)],
         );
         let CellOutcome::Unavailable { diagnostic, .. } = outcome else {
             panic!("an unanswered offer must expire: {outcome:?}");
@@ -21269,7 +21271,7 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
                     interactive: false,
                     execution_residency: None,
                     hosted_work: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
             )
@@ -21284,7 +21286,7 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         let outcome = if path == "timeout before withdrawal" {
-            let assignments::Delivery::Expired(rejected) =
+            let cairn_fleet::placement_state::Delivery::Expired(rejected) =
                 pool.assignment_timeout_delivery(&entry, &mut receiver)
             else {
                 panic!("the model still holds the room");
@@ -21294,7 +21296,7 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
         } else {
             pool.expire_placing(horizon);
             if path == "timeout after withdrawal" {
-                let assignments::Delivery::Expired(rejected) =
+                let cairn_fleet::placement_state::Delivery::Expired(rejected) =
                     pool.assignment_timeout_delivery(&entry, &mut receiver)
                 else {
                     panic!("the deadline delivered expiry");
@@ -21513,7 +21515,7 @@ fn a_leased_machine_admits_only_its_holders_non_check_work() {
     fleet.lock_connections().insert(id.clone(), entry);
     let decide = |request: &CellRequest| {
         let connections = fleet.lock_connections();
-        super::selection::candidate_rejection(
+        cairn_fleet::connection::candidate_rejection(
             connections.get("leased").unwrap(),
             PlacementScope::of(request),
             NOW,
@@ -21557,7 +21559,9 @@ fn a_leased_machine_admits_only_its_holders_non_check_work() {
             matches!(&reason, Some(PlacementRejectionReason::Leased { lease_id, .. }) if lease_id == "l1"),
             "{what} waits on the lease: {reason:?}"
         );
-        assert!(super::selection::waits_on_machine(reason.as_ref().unwrap()));
+        assert!(cairn_fleet::eligibility::waits_on_machine(
+            reason.as_ref().unwrap()
+        ));
     }
     assert!(fleet.withdraw_lease("leased", "l1"));
     assert_eq!(
@@ -21573,7 +21577,7 @@ fn a_leased_machine_admits_only_its_holders_non_check_work() {
 #[test]
 fn a_lease_is_quiet_only_on_reports_made_after_its_hold() {
     let fleet = Fleet::default();
-    let view = |baseline| super::leases::LeaseView {
+    let view = |baseline| cairn_fleet::drain_projection::LeaseView {
         lease: test_lease("l1", "quiet-box", "holder-job"),
         family: ["holder-job".to_string()].into_iter().collect(),
         warned: false,
@@ -21621,7 +21625,7 @@ fn a_lease_is_quiet_only_on_reports_made_after_its_hold() {
 fn a_holders_running_check_keeps_its_lease_from_quiet() {
     use cairn_common::wire_vocabulary::CellPriority;
     let fleet = Fleet::default();
-    let view = super::leases::LeaseView {
+    let view = cairn_fleet::drain_projection::LeaseView {
         lease: test_lease("l1", "busy-box", "holder-job"),
         family: ["holder-job".to_string()].into_iter().collect(),
         warned: false,
@@ -21671,12 +21675,12 @@ fn a_holders_running_check_keeps_its_lease_from_quiet() {
 /// after the deadline does not.
 #[test]
 fn holder_work_admitted_before_the_deadline_renews_a_lease_ticked_after_it() {
-    use super::leases::{expiry_step, ExpiryStep};
+    use cairn_fleet::leases::{expiry_step, ExpiryStep};
     let fleet = Fleet::default();
     let mut lease = test_lease("l1", "edge-box", "holder-job");
     lease.renewed_at_ms = 1_000;
     lease.expires_at_ms = 10_000;
-    let view = super::leases::LeaseView {
+    let view = cairn_fleet::drain_projection::LeaseView {
         lease: lease.clone(),
         family: ["holder-job".to_string()].into_iter().collect(),
         warned: false,
@@ -21750,7 +21754,7 @@ fn a_detached_leased_machine_keeps_non_holder_work_waiting_on_the_lease() {
     request.requesting_job_id = Some("someone-else".into());
     request.pinned_executor_id = Some("away".into());
     let mut machine = fleet_entry_enrolled("away");
-    let away = super::selection::detached_candidate_rejection(&machine, &request, NOW);
+    let away = cairn_fleet::candidate_survey::detached_candidate_rejection(&machine, &request, NOW);
     assert!(
         !matches!(away, PlacementRejectionReason::Leased { .. }),
         "{away:?}"
@@ -21761,13 +21765,15 @@ fn a_detached_leased_machine_keeps_non_holder_work_waiting_on_the_lease() {
         expires_at_unix_ms: NOW + 60_000,
         family: vec!["holder-job".into()],
     });
-    let leased = super::selection::detached_candidate_rejection(&machine, &request, NOW);
+    let leased =
+        cairn_fleet::candidate_survey::detached_candidate_rejection(&machine, &request, NOW);
     assert!(
         matches!(&leased, PlacementRejectionReason::Leased { lease_id, .. } if lease_id == "l1"),
         "{leased:?}"
     );
     request.requesting_job_id = Some("holder-job".into());
-    let holder = super::selection::detached_candidate_rejection(&machine, &request, NOW);
+    let holder =
+        cairn_fleet::candidate_survey::detached_candidate_rejection(&machine, &request, NOW);
     assert!(
         !matches!(holder, PlacementRejectionReason::Leased { .. }),
         "{holder:?}"
@@ -21887,7 +21893,9 @@ fn executor_pins_use_enrolled_names_and_remember_advertised_labels() {
     assert_eq!(reason("fedora"), Some(expected));
     assert_eq!(
         fleet.unknown_executor_name_diagnostic("fedora").as_deref(),
-        Some("Unknown executor.name 'fedora'. Enrolled names: bbs, bginf-halo, local. 'fedora' is advertised by 'bginf-halo'; use the enrolled name.")
+        Some(
+            "Unknown executor.name 'fedora'. Enrolled names: bbs, bginf-halo, local. 'fedora' is advertised by 'bginf-halo'; use the enrolled name."
+        )
     );
     assert!(matches!(
         reason("bbs-id"),
@@ -22147,15 +22155,11 @@ fn a_fresh_home_hosts_at_least_a_unit_and_is_charged_none() {
     let request = residency_queue_untargeted("thread");
     let placement = residency_placement_request_for_test(&request);
     assert_eq!(placement.resource_reservation.concurrency_units, 0);
-    let hosted = HostedWork::of_acquisition(&HomePrices::default(), &placement)
-        .expect("a job's home may spill");
+    let hosted = HostedWork::of_acquisition(None, &placement).expect("a job's home may spill");
     assert_eq!(hosted, HostedWork::floor());
     let mut pinned = placement.clone();
     pinned.placement_mobility = PlacementMobility::PinnedOrColocated;
-    assert_eq!(
-        HostedWork::of_acquisition(&HomePrices::default(), &pinned),
-        None
-    );
+    assert_eq!(HostedWork::of_acquisition(None, &pinned), None);
 
     let stated = cairn_common::executor_protocol::StatedAdmission {
         class: None,
@@ -22172,7 +22176,10 @@ fn a_fresh_home_hosts_at_least_a_unit_and_is_charged_none() {
         hosted_work: Some(batch.clone()),
         ..HomePrices::default()
     };
-    assert_eq!(HostedWork::of_acquisition(&prices, &placement), Some(batch));
+    assert_eq!(
+        HostedWork::of_acquisition(prices.hosted_work.as_ref(), &placement),
+        Some(batch)
+    );
     assert_eq!(
         prices
             .placement(&request)
@@ -22188,7 +22195,10 @@ fn a_fresh_home_hosts_at_least_a_unit_and_is_charged_none() {
         dev.pinned_executor_id.as_deref(),
         Some(COLOCATED_EXECUTOR_ID)
     );
-    assert_eq!(HostedWork::of_acquisition(&prices, &dev), None);
+    assert_eq!(
+        HostedWork::of_acquisition(prices.hosted_work.as_ref(), &dev),
+        None
+    );
 }
 
 /// A dev instance serves the operator's localhost, so it is offered its
@@ -22213,7 +22223,7 @@ async fn a_dev_instance_is_offered_only_its_colocated_machine_though_residents_f
         request.waiting_since_unix_ms = unix_time_ms();
         request.wait_horizon_unix_ms = unix_time_ms() + 10_000;
         let acquisition = orch.fleet.operate_residency(
-            &orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(request.clone()),
             },
@@ -22244,7 +22254,7 @@ async fn a_home_no_announced_machine_can_host_is_refused_at_once() {
         let refused = orch
             .fleet
             .operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone()),
                 },
@@ -22279,7 +22289,7 @@ async fn a_drained_home_is_acquired_again_past_a_machine_its_residents_fill() {
         let request = residency_queue_untargeted("thread");
         let acquire = || {
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone()),
                 },
@@ -22342,7 +22352,7 @@ async fn a_fresh_home_is_never_acquired_where_standing_residents_fill_the_machin
         let request = residency_queue_untargeted("thread");
         let (placed, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22400,7 +22410,7 @@ async fn a_home_named_to_a_full_machine_waits_there_and_is_refused_saying_why() 
         request.wait_horizon_unix_ms = unix_time_ms() + 1_500;
         let (refused, parked) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone()),
                 },
@@ -22450,7 +22460,7 @@ async fn a_platform_selector_never_acquires_a_home_on_another_platform() {
         request.executor = Some(on_platform("macos"));
         let (placed, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22482,7 +22492,7 @@ async fn a_selector_no_machine_satisfies_is_refused_by_name_and_acquires_nothing
         let refused = orch
             .fleet
             .operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone()),
                 },
@@ -22530,7 +22540,7 @@ async fn a_refused_first_grant_continues_to_the_next_machine_in_the_same_call() 
         let request = residency_queue_untargeted("thread");
         let (placed, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22582,7 +22592,7 @@ async fn every_machine_refusing_names_every_refusal_promptly() {
         request.wait_horizon_unix_ms = unix_time_ms() + 3_600_000;
         let (refused, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22643,7 +22653,7 @@ async fn a_refusal_that_does_not_withdraw_ends_the_acquisition() {
         let request = residency_queue_untargeted("thread");
         let (refused, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22688,7 +22698,7 @@ async fn a_named_selector_is_refused_without_withdrawing_the_machine() {
         let refusal = "provision residency checkout: Access is denied";
         let (refused, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22737,7 +22747,7 @@ async fn a_selector_with_one_matching_machine_asks_it_again_after_a_refusal() {
         let refusal = "provision residency checkout: Access is denied";
         let (refused, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22766,7 +22776,7 @@ async fn a_selector_with_one_matching_machine_asks_it_again_after_a_refusal() {
 
         let (placed, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22797,7 +22807,7 @@ async fn a_selector_that_runs_out_of_machines_names_both_and_keeps_the_last_aska
         request.executor = Some(on_platform("macos"));
         let (refused, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22842,7 +22852,7 @@ async fn a_selector_that_runs_out_of_machines_names_both_and_keeps_the_last_aska
 
         let (placed, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -22902,8 +22912,11 @@ async fn scratch_holder_acquisition_prefers_room_without_overriding_a_declared_s
                 "z-holder"
             };
             let (placed, ()) = tokio::join!(
-                orch.fleet
-                    .acquire_priced_home(&orch, request.clone(), prices),
+                orch.fleet.acquire_priced_home(
+                    orch.residency_ports().as_ref(),
+                    request.clone(),
+                    prices
+                ),
                 async {
                     if expected == "z-holder" {
                         residency_queue_accepts(
@@ -22966,8 +22979,11 @@ async fn a_scratch_affinity_guess_never_pins_a_home() {
             hosted_work: None,
         };
         let (placed, ()) = tokio::join!(
-            orch.fleet
-                .acquire_priced_home(&orch, request.clone(), prices),
+            orch.fleet.acquire_priced_home(
+                orch.residency_ports().as_ref(),
+                request.clone(),
+                prices
+            ),
             async {
                 residency_queue_refuses(
                     &orch.fleet,
@@ -23008,7 +23024,7 @@ async fn a_guess_does_not_send_a_job_back_to_the_machine_that_refused_its_home()
         let request = residency_queue_untargeted("thread");
         let (refused, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -23091,7 +23107,7 @@ async fn residency_reattachment_to_a_released_environment_is_placed_through_the_
         let request = residency_queue_request("released");
         let (first, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(request.clone())
                 }
@@ -23118,7 +23134,7 @@ async fn residency_reattachment_to_a_released_environment_is_placed_through_the_
         again.wait_horizon_unix_ms = unix_time_ms() + 10_000;
         let (second, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(again.clone())
                 }
@@ -23169,7 +23185,7 @@ async fn residency_queue_claim_then_route_persistence_failure_has_no_object_auth
             let mut orch = test_orchestrator(temp.path()).await;
             let route_parent = temp.path().join("route-parent");
             let route_path = route_parent.join("routes.json");
-            orch.fleet = Arc::new(Fleet::with_residency_route_path(route_path));
+            orch.replace_fleet_for_test(Arc::new(Fleet::with_residency_route_path(route_path)));
             let repository_path = temp.path().join("repository");
             std::fs::create_dir_all(&repository_path).unwrap();
             orch.db.local.execute_script(format!(
@@ -23194,7 +23210,7 @@ async fn residency_queue_claim_then_route_persistence_failure_has_no_object_auth
             orch.object_plane.revoke_request(&coordinate.request_id, &coordinate.attempt_id, "remote", generation);
             let (_machine_home, machine) = claiming_machine();
             let (result, (entry, summary)) = tokio::join!(
-                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(request) }),
+                orch.fleet.operate_residency(orch.residency_ports().as_ref(), ResidencyOperation::Acquire { request: Box::new(request) }),
                 async {
                     let (entry, summary) = match residency_queue_frame(&mut remote).await {
                         ExecutorMessage::Offer { entry_id, summary } => (entry_id, summary),
@@ -24366,7 +24382,7 @@ fn idle_memory_fallback_is_a_macos_machine_at_the_current_protocol() {
         entry
     };
     let eligibility =
-        |entry: &ExecutorConnectionState| super::selection::idle_fallback(entry, None);
+        |entry: &ExecutorConnectionState| cairn_fleet::connection::idle_fallback(entry, None);
     assert_eq!(eligibility(&machine("macos")), IdleFallback::Eligible);
     assert_eq!(eligibility(&machine("linux")), IdleFallback::Ineligible);
     let mut older = machine("macos");
@@ -24777,9 +24793,11 @@ async fn a_repair_that_is_not_durable_fails() {
     stopped
         .lock_connections()
         .extend([fleet_entry("bgsrv-ub2", "linux", 0, &[])]);
-    let (writer, writes) = mpsc::unbounded_channel();
-    drop(writes);
-    stopped.preparation_refusals.lock().unwrap().attach(writer);
+    stopped
+        .preparation_refusals
+        .lock()
+        .unwrap()
+        .attach_stopped_writer_for_test();
     stopped
         .clear_preparation_refusals("bgsrv-ub2")
         .await
@@ -24886,7 +24904,7 @@ async fn an_acquisition_judges_its_home_by_the_current_canonical_setup() {
     let result = orch
         .fleet
         .operate_residency(
-            &orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(request),
             },
@@ -24911,12 +24929,12 @@ async fn residency_queue_duplicate_horizon_names_live_entry_and_state() {
             let (generation, mut remote) = residency_queue_attach(&orch.fleet, "remote");
             let request = residency_queue_request("horizon");
             let (winner, ()) = tokio::join!(
-                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(request.clone()) }),
+                orch.fleet.operate_residency(orch.residency_ports().as_ref(), ResidencyOperation::Acquire { request: Box::new(request.clone()) }),
                 async {
                     let entry = residency_queue_offer(&mut remote).await;
                     let mut duplicate = request.clone();
                     duplicate.wait_horizon_unix_ms = unix_time_ms() + 30;
-                    let result = orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(duplicate) }).await;
+                    let result = orch.fleet.operate_residency(orch.residency_ports().as_ref(), ResidencyOperation::Acquire { request: Box::new(duplicate) }).await;
                     assert!(matches!(result, ResidencyResult::Failed { ref diagnostic, .. } if diagnostic.contains(&entry) && diagnostic.contains("Offered") && diagnostic.contains("wait horizon")), "{result:?}");
                     assert_eq!(orch.fleet.queue.len(), 1, "duplicate expiry must not remove winner");
                     orch.fleet.handle_executor_message("remote", generation, ExecutorMessage::Claim { entry_id: entry.clone() });
@@ -25032,7 +25050,7 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
         let orch = orch.clone();
         cairn_common::task::spawn(async move {
             orch.fleet
-                .submit_execution(&orch, request, Some(batch))
+                .submit_execution(&*orch, request, Some(batch))
                 .await
         })
     };
@@ -25115,7 +25133,7 @@ async fn a_standing_withdrawal_never_bars_a_machine_the_caller_names() {
         let untargeted = residency_queue_untargeted("thread");
         let (refused, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(untargeted.clone())
                 }
@@ -25146,7 +25164,7 @@ async fn a_standing_withdrawal_never_bars_a_machine_the_caller_names() {
         });
         let (placed, ()) = tokio::join!(
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Acquire {
                     request: Box::new(named.clone())
                 }
@@ -25177,8 +25195,11 @@ async fn a_thread_home_lands_off_platform_when_nothing_else_can_take_it() {
             hosted_work: None,
         };
         let (placed, ()) = tokio::join!(
-            orch.fleet
-                .acquire_priced_home(&orch, request.clone(), prices),
+            orch.fleet.acquire_priced_home(
+                orch.residency_ports().as_ref(),
+                request.clone(),
+                prices
+            ),
             residency_queue_accepts(&orch.fleet, "only", generation, &mut only)
         );
         assert!(
@@ -25245,8 +25266,11 @@ async fn a_thread_home_prefers_the_runners_platform_over_a_fresh_machine() {
             hosted_work: None,
         };
         let (placed, ()) = tokio::join!(
-            orch.fleet
-                .acquire_priced_home(&orch, request.clone(), prices),
+            orch.fleet.acquire_priced_home(
+                orch.residency_ports().as_ref(),
+                request.clone(),
+                prices
+            ),
             residency_queue_accepts(&orch.fleet, "b-runners", runner_generation, &mut runner)
         );
         assert!(
@@ -25329,7 +25353,12 @@ async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence(
         }
 
         let (placed, ()) = tokio::join!(
-            super::residency::acquire_service_residency(&orch, request.clone(), true, false),
+            super::residency::acquire_service_residency(
+                orch.residency_ports(),
+                request.clone(),
+                true,
+                false
+            ),
             residency_queue_accepts(&orch.fleet, "b-general", general_generation, &mut general)
         );
         assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
@@ -25358,10 +25387,14 @@ async fn a_fenced_service_no_machine_can_fence_is_refused_naming_landlock() {
         cannot_fence(&orch.fleet, COLOCATED_EXECUTOR_ID, MachineRole::General);
         let request = service_acquisition("thread:p:t-1:bugs");
 
-        let refused =
-            super::residency::acquire_service_residency(&orch, request.clone(), true, false)
-                .await
-                .expect_err("no machine can fence it");
+        let refused = super::residency::acquire_service_residency(
+            orch.residency_ports(),
+            request.clone(),
+            true,
+            false,
+        )
+        .await
+        .expect_err("no machine can fence it");
         assert!(
             refused.diagnostic.contains("Landlock"),
             "{}",
@@ -25385,7 +25418,7 @@ async fn a_service_home_on_a_machine_that_cannot_fence_is_rebuilt_where_one_can(
         let (home_generation, mut home) = residency_queue_attach(&orch.fleet, "a-home");
         let request = service_acquisition("thread:p:t-1:bugs");
         let (placed, ()) = tokio::join!(
-            super::residency::acquire_service_residency(&orch, request.clone(), false, false),
+            super::residency::acquire_service_residency(orch.residency_ports(), request.clone(), false, false),
             residency_queue_accepts(&orch.fleet, "a-home", home_generation, &mut home)
         );
         assert!(placed.is_ok());
@@ -25399,7 +25432,7 @@ async fn a_service_home_on_a_machine_that_cannot_fence_is_rebuilt_where_one_can(
             .is_some_and(|reason| reason.contains("Landlock")));
 
         let (placed, ()) = tokio::join!(
-            super::residency::acquire_service_residency(&orch, request.clone(), true, false),
+            super::residency::acquire_service_residency(orch.residency_ports(), request.clone(), true, false),
             residency_queue_accepts(&orch.fleet, "b-general", general_generation, &mut general)
         );
         assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
@@ -25432,7 +25465,12 @@ async fn a_service_acquisition_leaves_its_drained_home() {
         let (home_generation, mut home) = residency_queue_attach(&orch.fleet, "a-home");
         let request = service_acquisition("thread:p:t-1:bugs");
         let (placed, ()) = tokio::join!(
-            super::residency::acquire_service_residency(&orch, request.clone(), true, false),
+            super::residency::acquire_service_residency(
+                orch.residency_ports(),
+                request.clone(),
+                true,
+                false
+            ),
             residency_queue_accepts(&orch.fleet, "a-home", home_generation, &mut home)
         );
         assert!(placed.is_ok());
@@ -25449,7 +25487,12 @@ async fn a_service_acquisition_leaves_its_drained_home() {
             "a drained home will not start the service, fenced or not"
         );
         let (placed, ()) = tokio::join!(
-            super::residency::acquire_service_residency(&orch, request.clone(), true, false),
+            super::residency::acquire_service_residency(
+                orch.residency_ports(),
+                request.clone(),
+                true,
+                false
+            ),
             residency_queue_accepts(&orch.fleet, "b-general", general_generation, &mut general)
         );
         assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
@@ -25480,7 +25523,7 @@ async fn residency_stop_refusal(orch: &Orchestrator, cell: &PersistentCellState)
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::StopProcess {
                 fence: residency_fence_of(cell),
                 process_key: "svc".into(),
@@ -25575,7 +25618,7 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             orch.fleet.operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::StartProcess {
                     fence: residency_fence_of(&cell),
                     process_key: "oversized".into(),
@@ -26009,7 +26052,7 @@ fn grouped_history_changes_capacity_without_mutating_raw_memory() {
     );
     health.memory_record.standing_bytes = Some(110 * GIB);
     assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
+        cairn_fleet::connection::entry_process_capacity(&publisher),
         Some(18 * GIB)
     );
     let start = super::host_memory::elapsed_ms() - HOUR;
@@ -26037,7 +26080,7 @@ fn grouped_history_changes_capacity_without_mutating_raw_memory() {
         slot(boot_ms, 110 * GIB, 100 * GIB, 0);
     }
     assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
+        cairn_fleet::connection::entry_process_capacity(&publisher),
         Some(118 * GIB)
     );
     // Both siblings busy: 30 and 20 GiB of their own on 100 GiB used leaves
@@ -26046,7 +26089,7 @@ fn grouped_history_changes_capacity_without_mutating_raw_memory() {
     slot(HOUR + 5_000, 100 * GIB, 30 * GIB, 20 * GIB);
     slot(HOUR + 10_000, 10 * GIB, 0, 0);
     assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
+        cairn_fleet::connection::entry_process_capacity(&publisher),
         Some(78 * GIB)
     );
     assert_eq!(
@@ -26060,7 +26103,7 @@ fn grouped_history_changes_capacity_without_mutating_raw_memory() {
         ..Default::default()
     });
     assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
+        cairn_fleet::connection::entry_process_capacity(&publisher),
         Some(64 * GIB)
     );
     history
@@ -26068,7 +26111,7 @@ fn grouped_history_changes_capacity_without_mutating_raw_memory() {
         .unwrap()
         .invalidate_member("general", "disconnected");
     assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
+        cairn_fleet::connection::entry_process_capacity(&publisher),
         Some(18 * GIB)
     );
 }
@@ -26178,7 +26221,11 @@ fn shared_group_recovers_busy_work_then_waits_for_real_commitment_room() {
         connections.insert(id.to_string(), entry);
     }
     let fleet = Fleet {
-        host_memory_history: history,
+        runtime: Arc::new({
+            let mut runtime = FleetRuntime::default();
+            runtime.host_memory_history = history;
+            runtime
+        }),
         ..Default::default()
     };
     let mut dispatcher = super::dispatcher::Dispatcher::default();
@@ -26353,7 +26400,11 @@ fn a_poisoned_raw_standing_holds_the_publication_until_the_shared_hour_warms() {
             .collect();
     let generation = connections["general"].generation;
     let fleet = Fleet {
-        host_memory_history: history.clone(),
+        runtime: Arc::new({
+            let mut runtime = FleetRuntime::default();
+            runtime.host_memory_history = history.clone();
+            runtime
+        }),
         ..Default::default()
     };
     let mut dispatcher = super::dispatcher::Dispatcher::default();
@@ -26435,7 +26486,11 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
             .collect();
     let generation = connections["general"].generation;
     let fleet = Fleet {
-        host_memory_history: history.clone(),
+        runtime: Arc::new({
+            let mut runtime = FleetRuntime::default();
+            runtime.host_memory_history = history.clone();
+            runtime
+        }),
         ..Default::default()
     };
     let mut dispatcher = super::dispatcher::Dispatcher::default();
@@ -26627,15 +26682,15 @@ mod run_batch_stop {
     const REQUEST: &str = "run-batch-request";
     const ATTEMPT: &str = "run-batch-attempt";
 
-    struct Granted {
-        guard: EntryDropGuard,
+    struct Granted<'a> {
+        guard: EntryDropGuard<'a>,
         machine: mpsc::UnboundedReceiver<ExecutorMessage>,
         _waiter: tokio::sync::oneshot::Receiver<CellOutcome>,
     }
 
     /// The run batch granted to `executor_id`, with the guard its dispatch
     /// holds while it waits for the machine's answer.
-    fn granted(fleet: &Fleet, executor_id: &str) -> Granted {
+    fn granted<'a>(fleet: &'a Fleet, executor_id: &str) -> Granted<'a> {
         let machine = fleet.attach_unreported_machine_for_test(executor_id);
         let generation = fleet.link_generation(executor_id).unwrap();
         let mut request = fleet.cell_request_for_test(REQUEST);
@@ -26650,7 +26705,7 @@ mod run_batch_stop {
                     interactive: false,
                     execution_residency: None,
                     hosted_work: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    seat: cairn_fleet::seat::Seat::Ordinary,
                 },
                 unix_time_ms(),
             )
@@ -26670,7 +26725,8 @@ mod run_batch_stop {
         );
         Granted {
             guard: EntryDropGuard {
-                pool: fleet.clone(),
+                runtime: &fleet.runtime,
+                host: fleet,
                 request_id: REQUEST.into(),
                 attempt_id: ATTEMPT.into(),
                 entry_id,
@@ -26684,7 +26740,7 @@ mod run_batch_stop {
     }
 
     /// Stop the runner as the dispatch's stop arm does, then end the wait.
-    fn stop_and_drop(fleet: &Fleet, mut guard: EntryDropGuard) {
+    fn stop_and_drop(fleet: &Fleet, mut guard: EntryDropGuard<'_>) {
         fleet.runner_stop.begin(50);
         guard.cause = Some(WithdrawalCause::RunnerStopped(50));
         drop(guard);

@@ -963,9 +963,9 @@ const SITES: &[Site] = &[
         noted: Noted::Here,
     },
     Site {
-        file: "cairn-core/src/project_services/rows.rs",
+        file: "cairn-fleet/src/project_services/rows.rs",
         function: "mint_run",
-        noted: Noted::Here,
+        noted: Noted::ByAcrossFile("cairn-core/src/project_services/mod.rs", "mint_service_run"),
     },
     Site {
         file: "cairn-core/src/execution/jobs/mod.rs",

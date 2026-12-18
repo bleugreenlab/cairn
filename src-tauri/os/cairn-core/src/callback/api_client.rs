@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn the_run_less_allowlist_is_pinned() {
         assert_eq!(
-            crate::callback::run_bearer::RUN_LESS_TOOLS,
+            cairn_core_base::callback_binding::RUN_LESS_TOOLS,
             [
                 "read_batch",
                 "read_resource",

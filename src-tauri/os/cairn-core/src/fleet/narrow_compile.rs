@@ -20,15 +20,9 @@ use cairn_common::executor_protocol::{ProcessBatchExecution, ProcessBatchItem};
 
 use crate::config::project_settings::NarrowMemoryClass;
 use crate::execution::inputs::{TreeBlobs, TreeSnapshot};
-use crate::execution::selection::CompileClosure;
+use cairn_fleet::check_declaration::CompileClosure;
 
-/// The command line a batch item runs, as placement classifies and keys it.
-pub(super) fn item_command(item: &ProcessBatchItem) -> String {
-    std::iter::once(item.program.as_str())
-        .chain(item.args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+use cairn_fleet::check_declaration::item_command;
 
 /// Flags of a selecting compile that take a value and do not change which
 /// workspace crates it builds.

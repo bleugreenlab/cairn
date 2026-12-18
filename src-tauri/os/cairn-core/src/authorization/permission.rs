@@ -15,7 +15,7 @@ use crate::agent_process::process::GoalPauseOwner;
 use crate::authorization::handoff::issue_id_for_run_conn;
 pub use crate::authorization::handoff::{
     ensure_wait_resolved_successor, recompute_issue_status_for_issue, withdrawn_cause,
-    withdrawn_notice, HandoffClosed, WaitSuccessor, WithdrawalCause,
+    withdrawn_notice, WaitSuccessor,
 };
 pub(crate) use crate::authorization::handoff::{
     withdraw_permission_request, yield_turn_for_host, HandBack, HandBackPolicy, Handoff, Withdrawal,
@@ -30,6 +30,7 @@ use cairn_common::identity::{
     AppearanceSnapshot, AppearanceTransport, PrincipalPosition, PrincipalRef,
 };
 use cairn_common::ids;
+use cairn_core_base::handoff::WithdrawalCause;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
@@ -4386,7 +4387,7 @@ async fn retire_drifted_card(
     match supersede_drifted_card(orch, db, record).await {
         Ok(Some(replacement)) => {
             let notice = serde_json::json!({
-                "withdrawn": { "cause": super::handoff::WithdrawalCause::Superseded },
+                "withdrawn": { "cause": cairn_core_base::handoff::WithdrawalCause::Superseded },
                 HOLDER_DRIFT_KEY: drift,
                 REPLACED_BY_KEY: replacement,
             })
@@ -4462,7 +4463,7 @@ async fn supersede_drifted_card(
     // The superseded row names its replacement, so a wait that parks before
     // the broadcast notice reaches it still finds the card that owns its call.
     let withdrawn = serde_json::json!({
-        "withdrawn": { "cause": super::handoff::WithdrawalCause::Superseded },
+        "withdrawn": { "cause": cairn_core_base::handoff::WithdrawalCause::Superseded },
         REPLACED_BY_KEY: replacement,
     })
     .to_string();

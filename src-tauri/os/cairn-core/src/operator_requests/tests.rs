@@ -10341,7 +10341,7 @@ mod outcome_delivery {
         durable_suspend::cancel_run_waits_for_stop(
             &orch.db.local,
             "run",
-            crate::authorization::handoff::WithdrawalCause::OperatorStop,
+            cairn_core_base::handoff::WithdrawalCause::OperatorStop,
         )
         .await
         .unwrap();
@@ -10567,7 +10567,7 @@ mod outcome_delivery {
                 durable_suspend::cancel_run_waits_for_stop(
                     &orch.db.local,
                     "run",
-                    crate::authorization::handoff::WithdrawalCause::OperatorStop,
+                    cairn_core_base::handoff::WithdrawalCause::OperatorStop,
                 )
                 .await
                 .unwrap();

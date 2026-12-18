@@ -18,11 +18,14 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(test)]
 use cairn_common::executor_protocol::{
-    model_gpus, EngineMemoryReading, EngineMemoryState, GpuMemory, HostHealth,
-    MachineModelResident, PlacementRejectionReason, UnifiedAllocationSource,
+    EngineMemoryReading, EngineMemoryState, GpuMemory, HostHealth, MachineModelResident,
+    PlacementRejectionReason, UnifiedAllocationSource,
 };
+#[cfg(test)]
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
+use cairn_fleet::model_room::RunningBatch;
 use cairn_inference::control::gib;
 
 /// How long a reserving start lets the restartable batch work already on its
@@ -31,264 +34,6 @@ use cairn_inference::control::gib;
 /// ([`cairn_inference::control::FIT_WAIT_SECS`]), so preempted work has time to
 /// end and its memory to be measured free before the start gives up.
 pub const DRAIN_BOUND_SECS: u64 = 300;
-
-/// The memory a machine's GPUs hold: the GPU-attributed share on a
-/// unified-memory machine, VRAM used on discrete cards. `None` when no GPU
-/// memory was measured. Only the GPUs a model runs on count
-/// ([`model_gpus`]), so an integrated GPU's system memory is never added to a
-/// card's VRAM.
-///
-/// Always `None` on Apple silicon ([`apple_driver_gpu`]): its driver's counter
-/// does not count MLX's Metal buffers, so it reads a fraction of a gigabyte
-/// under a model of sixteen. A model there is measured by its own engine
-/// ([`deployment_held`]), never by this.
-pub fn gpu_allocated_bytes(host: &HostHealth) -> Option<u64> {
-    let MeasurementReading::Measured { value: devices } = &host.gpus.reading else {
-        return None;
-    };
-    if apple_driver_gpu(host) {
-        return None;
-    }
-    let mut allocated: Option<u64> = devices.is_empty().then_some(0);
-    for device in model_gpus(devices) {
-        match &device.memory {
-            MeasurementReading::Measured {
-                value: GpuMemory::Discrete { used_bytes, .. },
-            } => *allocated.get_or_insert(0) += used_bytes,
-            MeasurementReading::Measured {
-                value:
-                    GpuMemory::Unified {
-                        gpu_allocated_bytes: MeasurementReading::Measured { value: bytes },
-                        ..
-                    },
-            } => *allocated.get_or_insert(0) += bytes,
-            _ => {}
-        }
-    }
-    allocated
-}
-
-/// Whether a model on this machine runs on a GPU whose allocation reading is
-/// Apple's machine-wide driver counter.
-pub fn apple_driver_gpu(host: &HostHealth) -> bool {
-    let MeasurementReading::Measured { value: devices } = &host.gpus.reading else {
-        return false;
-    };
-    model_gpus(devices).iter().any(|device| {
-        matches!(
-            &device.memory,
-            MeasurementReading::Measured {
-                value: GpuMemory::Unified {
-                    source: UnifiedAllocationSource::AppleDriverInUse,
-                    ..
-                }
-            }
-        )
-    })
-}
-
-/// What one deployment's engine holds on a machine, attributed to it by its
-/// pid file ([`EngineMemoryReading`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attributed {
-    /// Every process of the engine was read.
-    Held(u64),
-    /// The engine has exited, or its pid now names another process.
-    Gone,
-    /// No reading says what it holds: the machine reports no engine memory,
-    /// the engine has no pid file, the file cannot identify it, or part of
-    /// its tree went unread. Never counted either way.
-    Unmeasured,
-}
-
-/// What `deployment`'s engine holds, from a machine's engine readings. The
-/// one way any consumer turns those readings into a deployment's memory.
-pub fn deployment_held(
-    engines: &Measurement<Vec<EngineMemoryReading>>,
-    deployment: &str,
-) -> Attributed {
-    let Some(engines) = engines.value() else {
-        return Attributed::Unmeasured;
-    };
-    let name = cairn_inference::render::container_name(deployment, 0);
-    let Some(engine) = engines.iter().find(|engine| engine.name == name) else {
-        return Attributed::Unmeasured;
-    };
-    match engine.state {
-        EngineMemoryState::Complete => engine
-            .complete_bytes()
-            .map_or(Attributed::Unmeasured, Attributed::Held),
-        EngineMemoryState::Gone | EngineMemoryState::PidReused => Attributed::Gone,
-        EngineMemoryState::Partial { .. } | EngineMemoryState::Unidentified => {
-            Attributed::Unmeasured
-        }
-    }
-}
-
-/// What the models on a machine hold, as [`resident_room`] takes it. On
-/// Apple silicon that is the sum of the unified residents' attributed engine
-/// memory, and `None` unless every one of them was read whole; elsewhere,
-/// what the GPUs hold ([`gpu_allocated_bytes`]).
-pub fn model_held_bytes(host: &HostHealth, residents: &[MachineModelResident]) -> Option<u64> {
-    if !apple_driver_gpu(host) {
-        return gpu_allocated_bytes(host);
-    }
-    residents
-        .iter()
-        .filter(|resident| resident.unified)
-        .map(
-            |resident| match deployment_held(&host.inference_engines, &resident.deployment) {
-                Attributed::Held(bytes) => Some(bytes),
-                Attributed::Gone | Attributed::Unmeasured => None,
-            },
-        )
-        .sum()
-}
-
-/// What the unified-memory residents on one machine take from batch work.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ResidentRoom {
-    /// The part of the loading models' footprints not yet allocated: memory
-    /// they are about to take, which the machine's measured free memory still
-    /// counts as free. A healthy model's memory is already in use and already
-    /// out of the measured free memory, so it holds back nothing more.
-    pub unmet_bytes: u64,
-    /// The memory evicting every one of them that may give way for room would
-    /// return. A pinned resident never does, so its memory is no relief: work
-    /// short of room beside it is an ordinary memory misfit.
-    pub held_bytes: u64,
-}
-
-/// The room `residents` take on a machine whose models hold `gpu_allocated`
-/// ([`model_held_bytes`]).
-pub fn resident_room(
-    residents: &[MachineModelResident],
-    gpu_allocated: Option<u64>,
-) -> ResidentRoom {
-    let unified: Vec<&MachineModelResident> = residents.iter().filter(|r| r.unified).collect();
-    if unified.is_empty() {
-        return ResidentRoom::default();
-    }
-    let (healthy, loading): (Vec<&MachineModelResident>, Vec<&MachineModelResident>) =
-        unified.iter().partition(|r| r.phase == "healthy");
-    let footprint =
-        |of: &[&MachineModelResident]| -> u64 { of.iter().filter_map(|r| r.held_bytes).sum() };
-    let healthy_footprint = footprint(&healthy);
-    let loading_footprint = footprint(&loading);
-    // What the loading models have taken so far: the GPU allocation beyond the
-    // healthy models' footprints. Unmeasured, it is read as nothing taken.
-    let loading_taken = gpu_allocated
-        .unwrap_or(0)
-        .saturating_sub(healthy_footprint)
-        .min(loading_footprint);
-    let unmet_bytes = loading_footprint - loading_taken;
-    // What eviction returns, counting only the unpinned: the healthy models'
-    // footprints (capped by what the GPUs hold beyond the pinned ones, or that
-    // whole reading when an unpinned footprint was never measured and every
-    // pinned one was) and what the loading ones have taken beyond the pinned
-    // loaders' footprints. Each unknown is read as less relief, never more.
-    let (pinned_healthy, free_healthy): (Vec<_>, Vec<_>) =
-        healthy.iter().copied().partition(|r| r.pinned);
-    let healthy_held = if free_healthy.is_empty() {
-        0
-    } else {
-        let free_footprint = footprint(&free_healthy);
-        let free_unmeasured = free_healthy.iter().any(|r| r.held_bytes.is_none());
-        let pinned_unmeasured = pinned_healthy.iter().any(|r| r.held_bytes.is_none());
-        match gpu_allocated {
-            Some(allocated) => {
-                let beyond_pins = allocated.saturating_sub(footprint(&pinned_healthy));
-                if free_unmeasured && !pinned_unmeasured {
-                    beyond_pins
-                } else {
-                    beyond_pins.min(free_footprint)
-                }
-            }
-            None => free_footprint,
-        }
-    };
-    let pinned_loading: Vec<_> = loading.iter().copied().filter(|r| r.pinned).collect();
-    let loading_held = if pinned_loading.len() == loading.len() {
-        0
-    } else {
-        loading_taken.saturating_sub(footprint(&pinned_loading))
-    };
-    ResidentRoom {
-        unmet_bytes,
-        held_bytes: healthy_held.saturating_add(loading_held),
-    }
-}
-
-/// Why a machine with `available_bytes` measured free cannot take work
-/// needing `demand_bytes` because of the model residents on it, or `None`
-/// when they are not the reason: it fits beside them, or evicting them would
-/// not make it fit (an ordinary memory misfit, which evicts nothing).
-pub fn resident_misfit(
-    available_bytes: u64,
-    demand_bytes: u64,
-    residents: &[MachineModelResident],
-    gpu_allocated: Option<u64>,
-) -> Option<PlacementRejectionReason> {
-    let room = resident_room(residents, gpu_allocated);
-    if room == ResidentRoom::default() {
-        return None;
-    }
-    let effective = available_bytes.saturating_sub(room.unmet_bytes);
-    let relieved = available_bytes.saturating_add(room.held_bytes);
-    if demand_bytes <= effective || demand_bytes > relieved {
-        return None;
-    }
-    // Name the resident in the way: one still taking room first, then the
-    // largest that would give way. With nothing loading, only eviction could
-    // make room, so a pinned resident is never the one named.
-    let named = residents
-        .iter()
-        .filter(|r| r.unified && (room.unmet_bytes > 0 || !r.pinned))
-        .max_by_key(|r| (r.phase != "healthy", r.held_bytes.unwrap_or(0)))?;
-    Some(model_resident_rejection(named, false))
-}
-
-/// Why a machine cannot take work whose memory has never been measured
-/// because of its model residents, or `None`. Nothing shows such work fits
-/// beside the room a loading model has reserved, so it is refused that room
-/// (fails closed, tenet 302), naming the loading model. So is a loading model
-/// whose footprint here is unknown (its need is a share of memory this machine
-/// has not reported). A healthy model holds back nothing, so the work runs
-/// beside it as before. The refusal waits for the model and is never grounds
-/// to evict it.
-pub fn unmeasured_misfit(
-    residents: &[MachineModelResident],
-    gpu_allocated: Option<u64>,
-) -> Option<PlacementRejectionReason> {
-    let loading = |r: &&MachineModelResident| r.unified && r.phase != "healthy";
-    let unknown = residents
-        .iter()
-        .filter(loading)
-        .any(|r| r.held_bytes.is_none());
-    if !unknown && resident_room(residents, gpu_allocated).unmet_bytes == 0 {
-        return None;
-    }
-    let named = residents
-        .iter()
-        .filter(loading)
-        .max_by_key(|r| r.held_bytes.unwrap_or(u64::MAX))?;
-    Some(model_resident_rejection(named, true))
-}
-
-fn model_resident_rejection(
-    named: &MachineModelResident,
-    demand_unmeasured: bool,
-) -> PlacementRejectionReason {
-    PlacementRejectionReason::ModelResident {
-        model: named.model.clone(),
-        phase: named.phase.clone(),
-        held_bytes: named.held_bytes.unwrap_or(0),
-        pinned: named.pinned,
-        leased: named.leased,
-        evictable_at_unix_ms: named.evictable_at_unix_ms,
-        demand_unmeasured,
-    }
-}
 
 /// What one machine has left for a deployment and what the deployment needs
 /// there, both in bytes of the same kind of memory (system RAM on a
@@ -355,22 +100,6 @@ pub fn fit(rooms: &BTreeMap<String, Room>) -> Fit {
     }
 }
 
-/// One batch running on a gang machine, as the fleet measures it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunningBatch {
-    pub request_id: String,
-    pub attempt_id: String,
-    /// Whether placement may stop it to make room: a check lane, which is run
-    /// again elsewhere. An agent turn never is (tenet 1323), nor is work that
-    /// states no check's priority.
-    pub restartable: bool,
-    /// The memory its whole process tree holds, as last measured. `None` is
-    /// unmeasured, which is never read as a conflict.
-    pub resident_bytes: Option<u64>,
-    /// Already stopped for this start, so its memory is on its way back.
-    pub preempted: bool,
-}
-
 /// One gang machine as the drain sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GangMachine {
@@ -411,7 +140,7 @@ pub enum Drain {
 }
 
 /// Drain a reserving start's machines. Placement already keeps new batches
-/// off the room the model has not taken ([`resident_misfit`]), so this decides
+/// off the room the model has not taken ([`cairn_fleet::model_room::resident_misfit`]), so this decides
 /// only about the work already there.
 ///
 /// The start goes on FIT, not on empty, and never waits for its machines to
@@ -585,6 +314,10 @@ fn duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_fleet::model_room::{
+        apple_driver_gpu, deployment_held, gpu_allocated_bytes, model_held_bytes, resident_misfit,
+        resident_room, unmeasured_misfit, Attributed, ResidentRoom,
+    };
 
     const T0: i64 = 1_000_000;
     const GIB: u64 = 1 << 30;

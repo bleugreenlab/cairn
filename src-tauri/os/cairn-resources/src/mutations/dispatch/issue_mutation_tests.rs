@@ -1855,8 +1855,7 @@ async fn a_payload_still_carrying_confirm_behaves_as_one_without_it() {
     assert!(!summary.contains("confirm"), "{summary}");
 }
 
-const CONFIRM_IGNORED: &str =
-    "`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.";
+const CONFIRM_IGNORED: &str = "`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.";
 
 /// A refusal has to be true of the whole write. A combined patch that renames
 /// the issue and marks it merged over an open PR must leave the title alone,
@@ -2498,11 +2497,11 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
         ),
     )
     .await;
-    let owner = cairn_core::internal::project_services::ServiceOwner::Thread {
+    let owner = cairn_fleet::project_services::ServiceOwner::Thread {
         id: child_id.clone(),
         home: cairn_uri::ThreadHome::parse_child("execution", "latency").unwrap(),
     };
-    let service_job = cairn_core::internal::project_services::rows::ensure_service_job(
+    let service_job = cairn_fleet::project_services::rows::ensure_service_job(
         &orch.db.local,
         &project_id,
         &owner,
@@ -2510,7 +2509,7 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     )
     .await
     .unwrap();
-    let service_run = cairn_core::internal::project_services::rows::mint_run(
+    let service_run = cairn_core::internal::project_services::mint_service_run(
         &orch.db.local,
         &project_id,
         &service_job,
@@ -5066,11 +5065,11 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     )
     .await
     .unwrap();
-    assert!(!notices
-        .iter()
-        .any(|notice| serde_json::to_value(notice).unwrap()["content"]
+    assert!(!notices.iter().any(|notice| {
+        serde_json::to_value(notice).unwrap()["content"]
             .as_str()
-            .is_some_and(|content| content.contains("channel and cc"))));
+            .is_some_and(|content| content.contains("channel and cc"))
+    }));
     let sibling_notices =
         cairn_core::messages::side_channel::peek_pending_side_channel_for_job_async(
             &orch.db.local,
@@ -5078,11 +5077,11 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
         )
         .await
         .unwrap();
-    assert!(sibling_notices
-        .iter()
-        .any(|notice| serde_json::to_value(notice).unwrap()["content"]
+    assert!(sibling_notices.iter().any(|notice| {
+        serde_json::to_value(notice).unwrap()["content"]
             .as_str()
-            .is_some_and(|content| content.contains("channel and cc"))));
+            .is_some_and(|content| content.contains("channel and cc"))
+    }));
     for recipient in [&cc_job, &other_job] {
         assert_eq!(orch.db.local.query_opt_i64(
             "SELECT COUNT(*) FROM message_recipients mr JOIN messages m ON m.id = mr.message_id WHERE mr.recipient_job_id = ?1 AND m.content = 'channel and cc'",

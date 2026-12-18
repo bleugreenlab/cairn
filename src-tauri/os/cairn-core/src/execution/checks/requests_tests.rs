@@ -570,7 +570,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
 
 #[tokio::test]
 async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
-    use crate::fleet::seat::CheckSeat;
+    use cairn_fleet::seat::CheckSeat;
     use seat::SeatReason::{MissingVerdictOnHandedOffHead, NotANodeHead};
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;
@@ -850,7 +850,7 @@ async fn a_carried_request_is_seated_on_its_carried_head() {
 }
 
 async fn carried_request_seat(bin: &str, busy: HeadBusy) {
-    use crate::fleet::seat::CheckSeat;
+    use cairn_fleet::seat::CheckSeat;
     use seat::SeatReason::MissingVerdictOnHandedOffHead;
     let fixture = declared_behind_base_fixture(bin).await;
     let orch = &fixture.orch;
@@ -951,7 +951,7 @@ async fn an_uncarried_request_is_seated_by_its_own_head() {
 }
 
 async fn uncarried_request_seat(bin: &str, busy: HeadBusy) {
-    use crate::fleet::seat::CheckSeat;
+    use cairn_fleet::seat::CheckSeat;
     let fixture = branch_fixture_from(
         bin,
         |repo| declare_suites(repo, "linux", "macos"),
@@ -1275,7 +1275,7 @@ async fn a_lane_left_running_at_shutdown_keeps_its_request_open() {
     else {
         panic!("an attached observation reads as complete");
     };
-    result.left_running = Some(crate::fleet::LeftRunningAttempt {
+    result.left_running = Some(cairn_fleet::execution_lifetime::LeftRunningAttempt {
         machine: "bginf-sp2".into(),
         request_id: "fleet-left".into(),
         attempt_id: "attempt-left".into(),
@@ -1470,7 +1470,7 @@ async fn a_request_the_fleet_cancelled_settles_cancelled() {
     let outcome = super::super::planning::record_cancelled_check(
         "j",
         "rust-tests",
-        crate::fleet::CancelCause::JobStopped,
+        cairn_fleet::execution_lifetime::CancelCause::JobStopped,
     );
     assert!(
         !outcome.output_tail.contains("runs again"),
@@ -2163,7 +2163,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
                 run_context: None,
                 status_board: None,
                 on_complete: None,
-                seat: crate::fleet::seat::CheckSeat::Ordinary,
+                seat: cairn_fleet::seat::CheckSeat::Ordinary,
                 publication: None,
             };
             file_check_request(
@@ -3555,7 +3555,7 @@ async fn check_request_drive_futures_stay_small() {
                 retry: false,
                 selection: RequestedSelection::Related,
                 check_request: None,
-                seat: super::super::ManualSeat::Chosen(crate::fleet::seat::CheckSeat::Ordinary),
+                seat: super::super::ManualSeat::Chosen(cairn_fleet::seat::CheckSeat::Ordinary),
             },
             progress,
         ),

@@ -46,8 +46,9 @@ use cairn_db::storage::RowExt;
 use cairn_uri::normalize_executor_name;
 use serde::{Deserialize, Serialize};
 
-use super::{unix_time_ms, FleetConfig, RemoteExecutorConfig, RemoteExecutorDeclaration};
+use super::{FleetConfig, RemoteExecutorConfig, RemoteExecutorDeclaration};
 use crate::orchestrator::Orchestrator;
+use cairn_fleet::unix_time_ms;
 
 /// How many finished enrollment operations are kept for inspection. Terminal
 /// records are evidence, not state: an operator wants the last few failures and
@@ -702,7 +703,7 @@ impl super::Fleet {
                     .sum(),
             },
             // Use the same liveness bound placement applies.
-            silence_ms: super::residency_routes::link_silence_ms(entry, now),
+            silence_ms: cairn_fleet::connection::link_silence_ms(entry, now),
         }
     }
 
@@ -1366,7 +1367,7 @@ pub async fn remove(
     }
     let executor_id = resolve_executor_reference(orch, reference)?;
     let name = public_name(orch, &executor_id);
-    let _no_lease_transitions = super::leases::hold_transitions().await;
+    let _no_lease_transitions = cairn_fleet::leases::hold_transitions().await;
     refuse_removal_while_leased(orch, &executor_id, &name)?;
     refuse_removal_while_occupied(orch, &executor_id, &name, acknowledged)?;
     let configured = mutate_fleet(orch, |config| {
@@ -1581,8 +1582,8 @@ pub async fn apply_placement_profile_config(
                     format!("; rollback also failed for {}", rollback_errors.join(", "))
                 };
                 return Err(format!(
-                "failed to apply placement profile {name} to executor {executor_id}: {error}{suffix}"
-            ));
+                    "failed to apply placement profile {name} to executor {executor_id}: {error}{suffix}"
+                ));
             }
         }
     }
@@ -1792,7 +1793,7 @@ pub struct ThreadDrainActor {
 
 pub async fn thread_drain_actor(
     orch: &Orchestrator,
-    request: &crate::callback::types::McpCallbackRequest,
+    request: &cairn_common::protocol::CallbackRequest,
 ) -> Result<ThreadDrainActor, String> {
     if request.origin.is_some()
         || request.run_id.as_deref().is_none_or(str::is_empty)
@@ -1906,7 +1907,7 @@ pub async fn set_thread_drain(
     enabled: bool,
     reason: Option<&str>,
     refs: &[String],
-    request: &crate::callback::types::McpCallbackRequest,
+    request: &cairn_common::protocol::CallbackRequest,
 ) -> Result<DrainOutcome, String> {
     cairn_config::drain::validate_drain_refs(refs)?;
     let actor = thread_drain_actor(orch, request).await?;
@@ -2120,7 +2121,7 @@ fn drain_outcome(
     DrainOutcome {
         name: public_name(orch, executor_id),
         enabled,
-        effective_effect: crate::fleet::drain_projection::effective_effect(&blockers),
+        effective_effect: cairn_fleet::admission_policy::effective_effect(&blockers),
         changed_records,
         remaining_records: remaining,
         // Publication enqueues the effective wire state synchronously. It does
@@ -2151,7 +2152,7 @@ pub struct DrainOutcome {
     /// for a drain enabled on an attached machine; an unattached one reports
     /// nothing to count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub residents: Option<crate::fleet::DrainResidents>,
+    pub residents: Option<cairn_fleet::residency_store::DrainResidents>,
 }
 
 impl DrainOutcome {
@@ -2180,7 +2181,9 @@ impl DrainOutcome {
             )
         };
         let mut text = match &self.application {
-            crate::fleet::DrainApplication::Published => format!("{held}. Committed state published; machine acknowledgment was not awaited."),
+            crate::fleet::DrainApplication::Published => format!(
+                "{held}. Committed state published; machine acknowledgment was not awaited."
+            ),
             crate::fleet::DrainApplication::Applied => format!("{held}."),
             crate::fleet::DrainApplication::HeldWithoutMachine { reason } => format!(
                 "{held}. The machine was not told because {reason}; the runner is holding this itself and will tell it when it attaches."
@@ -2255,8 +2258,7 @@ pub fn set_object_mirror(
 
 /// Rotate the active key, retaining the previous verifier during its grace period.
 pub fn rotate_object_grant_key(orch: &Orchestrator) -> Result<(), String> {
-    orch.object_plane
-        .grant_signer
+    orch.object_grant_signer
         .rotate(&orch.object_grant_issuer())?;
     orch.refresh_object_mirror_assignments(None);
     Ok(())
@@ -2360,7 +2362,7 @@ pub fn authorize_purpose_overlap(
     let executor_id = request.executor.as_deref().map(|reference| {
         resolve_executor_reference(orch, reference).unwrap_or_else(|_| reference.to_string())
     });
-    let key = crate::fleet::purpose::PurposeKey::from_persisted(request.purpose);
+    let key = cairn_fleet::purpose::PurposeKey::from_persisted(request.purpose);
     let settled = orch.fleet.authorize_purpose_overlap(
         &key,
         &(request.request_id, request.attempt_id),
@@ -2901,7 +2903,7 @@ fn artifact_program(
     target: Option<&str>,
 ) -> String {
     let native =
-        crate::project_services::pack_source::declared_machine_service(&orch.config_dir, key)
+        cairn_fleet::project_services::pack_source::declared_machine_service(&orch.config_dir, key)
             .and_then(|declared| declared.package.ok())
             .and_then(|package| package.declaration.native().cloned());
     let Some(native) = native else {
@@ -3225,7 +3227,7 @@ fn agent_writable_place(
             Err(error) => {
                 return Some(format!(
                     "no Cairn home Cairn can rule out: it could not list this machine's Cairn homes ({error})"
-                ))
+                ));
             }
         }
         roots.push((
@@ -3426,10 +3428,11 @@ fn machine_target(orch: &Orchestrator, executor_id: &str, machine: &str) -> Opti
 /// Whether `key` is a fleet service an installed pack declares: one whose row
 /// entry on a machine is only ever an override.
 fn is_fleet_service(orch: &Orchestrator, key: &cairn_config::fleet::MachineServiceKey) -> bool {
-    crate::project_services::pack_source::declared_machine_service(&orch.config_dir, key)
+    cairn_fleet::project_services::pack_source::declared_machine_service(&orch.config_dir, key)
         .and_then(|declared| declared.package.ok())
         .is_some_and(|package| {
-            package.declaration.placement == crate::project_services::declaration::Placement::Fleet
+            package.declaration.placement
+                == cairn_fleet::project_services::declaration::Placement::Fleet
         })
 }
 
@@ -3445,16 +3448,16 @@ fn check_selectable(
     selection: &cairn_config::fleet::MachineSelection,
 ) -> Result<(), String> {
     let Some(declared) =
-        crate::project_services::pack_source::declared_machine_service(&orch.config_dir, key)
+        cairn_fleet::project_services::pack_source::declared_machine_service(&orch.config_dir, key)
     else {
         let known: Vec<String> =
-            crate::project_services::pack_source::declared_machine_services(&orch.config_dir)
+            cairn_fleet::project_services::pack_source::declared_machine_services(&orch.config_dir)
                 .into_iter()
                 .map(|declared| declared.key.to_string())
                 .collect();
         return Err(format!(
             "{} (machine services installed: {})",
-            crate::project_services::pack_source::undeclared_reason(&orch.config_dir, key),
+            cairn_fleet::project_services::pack_source::undeclared_reason(&orch.config_dir, key),
             if known.is_empty() {
                 "none".to_string()
             } else {
@@ -3468,7 +3471,8 @@ fn check_selectable(
     if selection.override_command().is_some() {
         return Ok(());
     }
-    if package.declaration.placement == crate::project_services::declaration::Placement::Fleet {
+    if package.declaration.placement == cairn_fleet::project_services::declaration::Placement::Fleet
+    {
         return Err(format!(
             "{key} is delivered to every machine it ships for; there is nothing to install. A binary of the operator's own choosing can run in its place with the operator's approval (`override: {{command}}`), outside any agent-writable directory."
         ));
@@ -3807,8 +3811,8 @@ mod tests {
         ).await.unwrap();
     }
 
-    fn drain_request(run: &str) -> crate::callback::types::McpCallbackRequest {
-        crate::callback::types::McpCallbackRequest {
+    fn drain_request(run: &str) -> cairn_common::protocol::CallbackRequest {
+        cairn_common::protocol::CallbackRequest {
             run_id: Some(run.into()),
             tool: "write".into(),
             // Payload identity is deliberately irrelevant.
@@ -4297,7 +4301,7 @@ mod tests {
 
     #[tokio::test]
     async fn trusted_drains_service_run_cannot_borrow_its_callers_thread() {
-        use crate::project_services::authority::{DelegatedScope, ServiceRun, ServiceRunRole};
+        use cairn_fleet::project_services::runs::{DelegatedScope, ServiceRun, ServiceRunRole};
         let temp = tempfile::tempdir().unwrap();
         let orch = test_orchestrator(temp.path()).await;
         seed_drain_threads(&orch).await;
@@ -4306,7 +4310,7 @@ mod tests {
             ServiceRun {
                 project_id: "dp".into(),
                 project_key: "drains".into(),
-                owner: crate::project_services::ServiceOwner::Thread {
+                owner: cairn_fleet::project_services::ServiceOwner::Thread {
                     id: "ta".into(),
                     home: cairn_uri::ThreadHome::top("alpha"),
                 },
@@ -4314,7 +4318,7 @@ mod tests {
                 generation: 1,
                 default_branch: "main".into(),
                 role: ServiceRunRole::Delegated {
-                    caller_kind: crate::project_services::protocol::CallerKind::Agent,
+                    caller_kind: cairn_fleet::project_services::protocol::CallerKind::Agent,
                     acting_for: "cairn://p/drains/alpha".into(),
                     scope: DelegatedScope::Owner {
                         thread: cairn_uri::ThreadHome::top("alpha"),

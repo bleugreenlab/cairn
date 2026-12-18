@@ -146,7 +146,7 @@ async fn load_activity(
 }
 
 fn machines(orch: &Orchestrator) -> Vec<Machine> {
-    let now = cairn_core::internal::fleet::unix_time_ms();
+    let now = cairn_fleet::unix_time_ms();
     let mut values: Vec<_> = orch
         .fleet
         .inspect_executors(now)

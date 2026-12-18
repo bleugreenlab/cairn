@@ -28,6 +28,7 @@ cairn-symbols = { path = "../cairn-symbols" }
 ignore = "0.4"
 tracing = "0.1"
 cairn-codec = { path = "../cairn-codec" }
+cairn-object-serve = { path = "../cairn-object-serve" }
 cairn-tls = { path = "../cairn-tls" }
 cairn-sandbox = { path = "../cairn-sandbox" }
 cairn-uri = { path = "../cairn-uri" }

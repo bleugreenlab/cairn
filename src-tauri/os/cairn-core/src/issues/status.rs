@@ -1298,7 +1298,7 @@ fn record_resolution_settled(
     latency: ResolutionLatency,
     timings: SettlementTimings,
 ) {
-    use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
+    use cairn_fleet::runner_events::{RunnerEvent, RunnerEventKind};
     let steps: Vec<serde_json::Value> = timings
         .steps
         .iter()
@@ -1753,9 +1753,9 @@ async fn stop_jobs_left_on_closed_sessions(
         let cancelled = orch.fleet.cancel_job_requests(
             &job_id,
             match resolution {
-                Resolution::Merged => crate::fleet::CancelCause::IssueMerged,
-                Resolution::Closed => crate::fleet::CancelCause::IssueClosed,
-                Resolution::Done => crate::fleet::CancelCause::IssueDone,
+                Resolution::Merged => cairn_fleet::execution_lifetime::CancelCause::IssueMerged,
+                Resolution::Closed => cairn_fleet::execution_lifetime::CancelCause::IssueClosed,
+                Resolution::Done => cairn_fleet::execution_lifetime::CancelCause::IssueDone,
             },
         );
         if cancelled > 0 {

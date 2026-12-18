@@ -1440,14 +1440,14 @@ pub(crate) const FACTS_REPLACED: &str =
 
 pub(crate) fn record_accept_answer(
     orch: &Orchestrator,
-    kind: crate::fleet::runner_events::RunnerEventKind,
+    kind: cairn_fleet::runner_events::RunnerEventKind,
     request: &OperatorRequest,
     changes: &[cairn_common::requests::materiality::FactChange],
     cause: &str,
 ) {
     let fields: Vec<_> = changes.iter().map(|change| change.field).collect();
     orch.fleet.runner_events().record(
-        crate::fleet::runner_events::RunnerEvent::new(kind)
+        cairn_fleet::runner_events::RunnerEvent::new(kind)
             .cause(scrub_text(cause.to_string()))
             .detail(
                 json!({"request_id": request.id, "kind": request.kind.as_str(), "fields": fields}),
@@ -1459,7 +1459,7 @@ pub(crate) fn refused(orch: &Orchestrator, request: &OperatorRequest, why: Strin
     let why = scrub_text(why);
     record_accept_answer(
         orch,
-        crate::fleet::runner_events::RunnerEventKind::OperatorRequestAcceptRefused,
+        cairn_fleet::runner_events::RunnerEventKind::OperatorRequestAcceptRefused,
         request,
         &[],
         &why,
@@ -1475,7 +1475,7 @@ pub(crate) async fn changed(
 ) -> Result<AcceptOutcome, String> {
     record_accept_answer(
         orch,
-        crate::fleet::runner_events::RunnerEventKind::OperatorRequestAcceptChanged,
+        cairn_fleet::runner_events::RunnerEventKind::OperatorRequestAcceptChanged,
         request,
         &changes,
         &summary,

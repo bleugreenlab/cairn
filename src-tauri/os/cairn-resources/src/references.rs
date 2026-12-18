@@ -799,9 +799,7 @@ fn epoch_seconds_from_millis(millis: i64) -> i64 {
 }
 
 fn executor_preview(orch: &Orchestrator, cite: &Cite, name: &str) -> Option<ReferenceEntry> {
-    let executors = orch
-        .fleet
-        .inspect_executors(cairn_core::internal::fleet::unix_time_ms());
+    let executors = orch.fleet.inspect_executors(cairn_fleet::unix_time_ms());
     let executor = executors.iter().find(|executor| executor.name == name)?;
     let capabilities = &executor.health.advertisement.capabilities;
     Some(ReferenceEntry::Preview {

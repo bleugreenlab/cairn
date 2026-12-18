@@ -484,8 +484,8 @@ impl ResolvedInputs {
         &self,
         check: &CheckCommand,
         matched: &[String],
-    ) -> crate::execution::selection::MemoryClass {
-        use crate::execution::selection::MemoryClass;
+    ) -> cairn_fleet::check_declaration::MemoryClass {
+        use cairn_fleet::check_declaration::MemoryClass;
         let Some(declaration) = check.narrow_memory_class.as_ref() else {
             return MemoryClass::Heavy;
         };
@@ -792,12 +792,12 @@ pub(crate) fn selection_closure(
     snapshot: &TreeSnapshot<'_>,
     declaration: &crate::config::project_settings::NarrowMemoryClass,
     packages: Option<&BTreeSet<String>>,
-) -> crate::execution::selection::CompileClosure {
+) -> cairn_fleet::check_declaration::CompileClosure {
     let Some(graph) = project_graph(snapshot) else {
-        return crate::execution::selection::CompileClosure::Unprovable;
+        return cairn_fleet::check_declaration::CompileClosure::Unprovable;
     };
     let Some(rust) = graph.domain(Domain::Rust) else {
-        return crate::execution::selection::CompileClosure::Unprovable;
+        return cairn_fleet::check_declaration::CompileClosure::Unprovable;
     };
     match packages {
         Some(packages) => rust.selection_closure(declaration, packages),
@@ -1202,8 +1202,8 @@ impl DomainGraph {
         &self,
         declaration: &crate::config::project_settings::NarrowMemoryClass,
         selected: &BTreeSet<String>,
-    ) -> crate::execution::selection::CompileClosure {
-        use crate::execution::selection::CompileClosure;
+    ) -> cairn_fleet::check_declaration::CompileClosure {
+        use cairn_fleet::check_declaration::CompileClosure;
         if selected.is_empty()
             || declaration.excludes_crates.is_empty()
             || declaration
@@ -2470,7 +2470,7 @@ mod tests {
 
     #[test]
     fn a_selected_exclusion_does_not_erase_a_heavy_compile_proof() {
-        use crate::execution::selection::CompileClosure;
+        use cairn_fleet::check_declaration::CompileClosure;
         let fixture = real_workspace();
         let entries = fixture.entries();
         let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
@@ -2487,7 +2487,7 @@ mod tests {
 
     #[test]
     fn an_optional_dependency_is_not_proof_of_a_heavy_compile() {
-        use crate::execution::selection::CompileClosure;
+        use cairn_fleet::check_declaration::CompileClosure;
         let fixture = TreeFixture::new()
             .file(
                 "src-tauri/Cargo.toml",
@@ -3553,7 +3553,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
         check: &CheckCommand,
         extra_inputs: &HashMap<String, Vec<String>>,
         paths: &[&str],
-    ) -> crate::execution::selection::MemoryClass {
+    ) -> cairn_fleet::check_declaration::MemoryClass {
         let fixture = real_workspace();
         let entries = fixture.entries();
         let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
@@ -3628,7 +3628,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
 
     #[test]
     fn a_related_run_is_narrow_only_when_its_test_build_avoids_the_heavy_crates() {
-        use crate::execution::selection::MemoryClass;
+        use cairn_fleet::check_declaration::MemoryClass;
         let check = split_check();
         let none = HashMap::new();
         for narrow in [
@@ -3682,7 +3682,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
 
     #[test]
     fn an_extra_input_or_an_unprovable_declaration_keeps_a_run_heavy() {
-        use crate::execution::selection::MemoryClass;
+        use cairn_fleet::check_declaration::MemoryClass;
         let file = ["src-tauri/os/cairn-common/src/paths.rs"];
         let none = HashMap::new();
         // Another crate reads the file, so the runner selects that crate too.

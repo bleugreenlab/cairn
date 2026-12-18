@@ -827,7 +827,7 @@ impl EvidenceReconciliation {
 /// the lane's as the executor hands it back, both Summaries and the result line.
 #[cfg(test)]
 pub(crate) mod rerun_fixture {
-    use crate::execution::check_parsers::RESULT_ARTIFACT_JSON_MARKER;
+    use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
     use serde_json::json;
 
     pub(crate) const FLAKY: &str = "cairn-models::cairn_models$tests::flaky";
@@ -931,7 +931,8 @@ pub(crate) mod rerun_fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::check_parsers::{parse_check_output, RESULT_ARTIFACT_JSON_MARKER};
+    use crate::execution::check_parsers::parse_check_output;
+    use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
     use serde_json::json;
 
     const COMMAND: &str = "bun run test:rust:tiered {changedFiles}";

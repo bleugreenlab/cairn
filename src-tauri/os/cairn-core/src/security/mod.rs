@@ -133,8 +133,7 @@ pub use crossing::{
 // arrives with the re-export above.
 pub use cairn_common::security::sanitize::{RedactionPolicy, SanitizeMode, Sanitizer};
 pub use lease::{
-    leases, CredentialLease, LeaseAudience, LeaseBook, LeaseDenied, LeaseId, LeaseRecord,
-    LeaseTerms, Presented,
+    leases, CredentialLease, LeaseBook, LeaseDenied, LeaseId, LeaseRecord, LeaseTerms, Presented,
 };
 pub use registry::{
     Detection, Detections, RegistrationRefused, RegistrySnapshot, SecretGuard, SecretMetadata,

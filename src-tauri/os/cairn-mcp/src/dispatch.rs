@@ -1382,8 +1382,7 @@ mod generation_scope_tests {
         assert!(refusal.contains("belongs to run r-agent"), "{refusal}");
 
         let mut unpooled = pooled("thread-agent", "", "read_batch", serde_json::json!({}));
-        cairn_core::internal::callback::run_bearer::hold_to_machine_credential(&mut unpooled)
-            .unwrap();
+        cairn_core_base::callback_binding::hold_to_machine_credential(&mut unpooled).unwrap();
         assert_eq!(unpooled.thread_id, None);
         assert_eq!(unpooled.run_id, None);
     }
@@ -1392,7 +1391,7 @@ mod generation_scope_tests {
     async fn a_relayed_remote_call_is_scoped_by_the_run_its_relay_speaks_for() {
         use cairn_common::executor_protocol::{RelayAuthorization, ResidencyHolder};
         use cairn_common::wire_vocabulary::ResidentRelayId;
-        use cairn_core::internal::fleet::resident_relay::{
+        use cairn_fleet::resident_relay::{
             authorize_resident_relay, RegisteredAuthority, ResidentRelayCall,
         };
 
@@ -1426,6 +1425,7 @@ mod generation_scope_tests {
             let mut call = request("", "write", payload);
             call.run_id = claimed.map(str::to_string);
             authorize_resident_relay(
+                &mut orch.fleet.resident_relays(),
                 &orch,
                 "machine-b",
                 7,
@@ -1508,7 +1508,7 @@ mod resident_callback_tests {
             &orch,
             &holder,
             "old-shell",
-            cairn_core::internal::fleet::resident_relay::RegisteredAuthority::Run {
+            cairn_fleet::resident_relay::RegisteredAuthority::Run {
                 run_id: Some("r-1".into()),
             },
             Some("r-1"),

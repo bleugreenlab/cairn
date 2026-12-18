@@ -950,53 +950,11 @@ fn declared_unverified(clean: &str) -> Option<(String, String)> {
     Some((parser.to_string(), cap_chars(reason, MESSAGE_CHARS)))
 }
 
-/// The line prefix the executor writes a check's result file under.
-pub(crate) const RESULT_ARTIFACT_JSON_MARKER: &str = "CAIRN_CHECK_RESULT_JSON=";
-
-/// The structured result a runner script handed back through the executor, as
-/// the last `CAIRN_CHECK_RESULT_JSON=` line of the output, when it decodes to a
-/// schema this coordinator understands. The executor appends that line itself,
-/// after the child exits, so the last one is the executor's and an earlier one
-/// is something the command printed.
-fn structured_artifact(output: &str) -> Option<serde_json::Value> {
-    let json = output
-        .lines()
-        .rev()
-        .find_map(|line| line.trim().strip_prefix(RESULT_ARTIFACT_JSON_MARKER))?;
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    (value.get("schemaVersion")?.as_u64()? == 1).then_some(value)
-}
-
-/// Whether the runner declared that this run selected nothing to check.
-///
-/// True only for a structured result whose `selection` is `"empty"`, whichever
-/// runner wrote it. A missing or malformed result is not a declaration, so it
-/// answers false: absence of evidence about the selection is not evidence that
-/// nothing ran.
-pub(crate) fn declared_empty_selection(output: &str) -> bool {
-    structured_artifact(output)
-        .and_then(|value| {
-            value
-                .get("selection")
-                .and_then(|selection| selection.as_str())
-                .map(|selection| selection == "empty")
-        })
-        .unwrap_or(false)
-}
-
-/// The memory class the runner declared it compiled (`memoryClass` in its
-/// result file), which decides the profile a configured check's run teaches.
-/// `None` when the result is missing, malformed, or makes no declaration.
-pub(crate) fn declared_memory_class(
-    output: &str,
-) -> Option<crate::execution::selection::MemoryClass> {
-    use crate::execution::selection::MemoryClass;
-    match structured_artifact(output)?.get("memoryClass")?.as_str()? {
-        "narrow" => Some(MemoryClass::Narrow),
-        "heavy" => Some(MemoryClass::Heavy),
-        _ => None,
-    }
-}
+use cairn_fleet::check_declaration::structured_artifact;
+#[cfg(test)]
+use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
+#[cfg(test)]
+use cairn_fleet::check_declaration::{declared_empty_selection, declared_memory_class};
 
 /// Parse the result file. Only parsers this core understands are accepted: a
 /// per-test result from any [`TEST_RUNNER_PARSERS`] runner, or a
@@ -3474,7 +3432,7 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn the_trailing_result_declares_the_memory_class() {
-        use crate::execution::selection::MemoryClass;
+        use cairn_fleet::check_declaration::MemoryClass;
         let result = |class: &str| {
             format!(r#"{RESULT_ARTIFACT_JSON_MARKER}{{"schemaVersion":1,"memoryClass":"{class}"}}"#)
         };

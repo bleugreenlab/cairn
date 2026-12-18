@@ -134,7 +134,6 @@ impl OperatorAuthState {
     }
 }
 
-// WHY: Set Unix permissions at creation; chmod cannot take back a file descriptor opened before it.
 fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -329,7 +328,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap().len(), SECRET_LEN);
     }
 
-    // WHY: New exposure sites need review for credential reachability, not just a matching expected path.
     #[test]
     fn the_operator_credential_has_no_unexpected_exposure_sites() {
         const EXPECTED: &[&str] = &[

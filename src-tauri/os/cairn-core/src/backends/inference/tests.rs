@@ -442,7 +442,7 @@ fn availability_view(
     use crate::fleet::models::rules::Why;
     use crate::fleet::models::settings::{EffectiveSettings, MeasuredLoad};
     use crate::fleet::models::{DeploymentPlacement, ModelsView, PoolView, ResidentView};
-    let key = crate::fleet::pools::PoolKey::from("sparks");
+    let key = cairn_fleet::pools::PoolKey::from("sparks");
     let residents = phase
         .into_iter()
         .map(|phase| ResidentView {

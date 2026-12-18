@@ -1131,11 +1131,11 @@ async fn fleet_query_plan(db: &LocalDb, sql: &str) -> Vec<String> {
 #[tokio::test]
 async fn fleet_observation_queries_seek_their_windows() {
     let lanes_lost = fleet_sql(
-        include_str!("../../../../cairn-core/src/fleet/runner_events.rs"),
+        include_str!("../../../../cairn-fleet/src/runner_events.rs"),
         "const LANES_LOST_TO_GENERATION_END_SQL:",
     );
     let last_lane = fleet_sql(
-        include_str!("../../../../cairn-core/src/fleet/absence.rs"),
+        include_str!("../../../../cairn-fleet/src/absence.rs"),
         "async fn lane_in_db(",
     );
     let (_temp, db) = private_db().await;

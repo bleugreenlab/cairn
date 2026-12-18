@@ -56,6 +56,16 @@ pub struct CheckStatusBoard {
     pub(super) request: Arc<std::sync::Mutex<Option<String>>>,
 }
 
+impl cairn_fleet::CheckProgress for CheckStatusBoard {
+    fn transition(&self, index: usize, state: &str, annotation: Option<String>) {
+        CheckStatusBoard::transition(self, index, state, annotation);
+    }
+
+    fn note_output(&self, chunk: &str) {
+        CheckStatusBoard::note_output(self, chunk);
+    }
+}
+
 impl CheckStatusBoard {
     pub(super) fn new(plans: &[(CheckPlan, String)], notify: CheckStatusNotify) -> Self {
         Self {

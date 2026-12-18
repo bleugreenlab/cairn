@@ -83,53 +83,14 @@ use std::sync::Arc;
 
 use super::{check_adoptions, RequestIdentity};
 use super::{
-    compact_duration, lock_through_poison, unix_time_ms, CancelCause, Detachment, ExecutorMessage,
-    Fleet, FleetConfig, FleetSnapshot, PlacementStop, PURPOSE_OWES_DEATH,
-    RETIREMENT_CONFIRMATION_BUDGET,
+    lock_through_poison, Detachment, ExecutorMessage, Fleet, FleetConfig, FleetSnapshot,
+    PURPOSE_OWES_DEATH, RETIREMENT_CONFIRMATION_BUDGET,
 };
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::execution_lifetime::CancelCause;
+use cairn_fleet::{compact_duration, unix_time_ms};
 
-/// The question a dispatched work item answers.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PurposeKey(String);
-
-impl PurposeKey {
-    /// The standing question "what is this check's whole-suite verdict on this
-    /// project's default branch, on this platform" (one main-cadence lane).
-    ///
-    /// Deliberately free of the tip being attested: a newer tip is a newer
-    /// answer to the same question. The cadence itself never arms a successor
-    /// while a lane's run is live, so in practice this retires only a run an
-    /// earlier process left behind.
-    pub fn main_cadence(project_id: &str, check: &str, platform: &str) -> Self {
-        Self(format!("main-cadence:{project_id}:{check}:{platform}"))
-    }
-
-    /// A key as it was written to the debt journal, or as an operator named it.
-    pub(crate) fn from_persisted(key: String) -> Self {
-        Self(key)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// The suite and platform of a main-cadence question, or `None` for a key
-    /// that names some other question. Read from the end, because a project
-    /// id is the one part a caller does not choose the shape of.
-    pub fn main_cadence_lane(&self) -> Option<(&str, &str)> {
-        let rest = self.0.strip_prefix("main-cadence:")?;
-        let (rest, platform) = rest.rsplit_once(':')?;
-        let (_, check) = rest.rsplit_once(':')?;
-        Some((check, platform))
-    }
-}
-
-impl std::fmt::Display for PurposeKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+use cairn_fleet::purpose::{stamp, PurposeKey};
 
 /// Where a live item is in its lifecycle.
 ///
@@ -170,12 +131,6 @@ impl ItemPhase {
             Self::Dispatched => "after it was granted to a machine",
         }
     }
-}
-
-/// A unix-millisecond instant as an operator reads it.
-pub(crate) fn stamp(unix_ms: u64) -> String {
-    crate::clock::stamp_millis_with_seconds(unix_ms as i64)
-        .unwrap_or_else(|| format!("unix ms {unix_ms}"))
 }
 
 /// The machine an item was granted to, recorded at the grant.
@@ -1439,7 +1394,7 @@ impl Fleet {
         let failed_errors = errors.clone();
         // The task spawns nothing, so a runtime of its own is enough when the
         // caller has none.
-        crate::orchestrator::spawn_onto(
+        cairn_common::task::spawn_onto(
             tokio::runtime::Handle::try_current().ok().as_ref(),
             async move {
                 super::operator_adoptions::preload(&operator_adoptions, &db).await;
@@ -1659,35 +1614,6 @@ impl Fleet {
                     attempt_id: request.1.clone(),
                 },
             );
-        }
-    }
-
-    /// Batch cancellation also covers the gap before an attempt entered the
-    /// queue, when a request-addressed fleet cancel could not find it yet.
-    pub(super) async fn retired_or_stopped(
-        &self,
-        key: &RequestIdentity,
-        stop: Option<&PlacementStop>,
-    ) {
-        tokio::select! {
-            () = self.retired(key) => {}
-            () = async {
-                match stop {
-                    Some(stop) => stop.stopped().await,
-                    None => std::future::pending().await,
-                }
-            } => {}
-        }
-    }
-
-    /// Resolves once `key` has been retired, taking the retirement.
-    pub(super) async fn retired(&self, key: &RequestIdentity) {
-        loop {
-            let notified = self.retirements.notified();
-            if self.cancelled_leaders.lock().unwrap().remove(key) {
-                return;
-            }
-            notified.await;
         }
     }
 
@@ -1947,7 +1873,11 @@ impl Fleet {
             .check_claim(&debt.request)
             .filter(|_| self.adoption_owner(&debt.request).is_some())
         {
-            return format!("awaiting adoption on {} since {}; the lane re-arms when the machine reports or is removed; the operator may authorize the overlap with authorize_overlap", claim.machine, stamp(claim.granted_at_ms as u64));
+            return format!(
+                "awaiting adoption on {} since {}; the lane re-arms when the machine reports or is removed; the operator may authorize the overlap with authorize_overlap",
+                claim.machine,
+                stamp(claim.granted_at_ms as u64)
+            );
         }
         if placement.awaiting_post_boot_account {
             return format!(

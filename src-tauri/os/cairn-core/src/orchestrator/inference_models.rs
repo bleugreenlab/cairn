@@ -497,7 +497,7 @@ pub async fn resolve(
 }
 
 fn now_ms() -> i64 {
-    crate::fleet::unix_time_ms() as i64
+    cairn_fleet::unix_time_ms() as i64
 }
 
 fn model_of(read: &HfRepo, at: i64) -> Model {

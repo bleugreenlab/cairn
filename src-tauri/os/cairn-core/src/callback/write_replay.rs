@@ -2517,7 +2517,7 @@ mod tests {
                 tool_use_id: Some("shared-provider-id".into()),
                 ..Default::default()
             };
-            crate::callback::run_bearer::bind_request_to_run(&mut request, run_id).unwrap();
+            cairn_core_base::callback_binding::bind_request_to_run(&mut request, run_id).unwrap();
             let call = WriteCall {
                 run_id: request.run_id.unwrap(),
                 id: request.tool_use_id.unwrap(),

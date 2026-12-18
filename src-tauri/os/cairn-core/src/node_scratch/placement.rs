@@ -31,7 +31,7 @@ pub async fn estimate(orch: &Orchestrator, resolved: &ResolvedScratch) -> Scratc
     let plane = &orch.object_plane.scratch;
     let uncovered_ms = transfer_ms(
         scratch.head_bytes,
-        super::plane::UNMEASURED_REMOTE_BYTES_PER_SECOND,
+        cairn_core_base::node_scratch::plane::UNMEASURED_REMOTE_BYTES_PER_SECOND,
     );
     if scratch.head_commit.is_none() {
         return ScratchSyncEstimate::default();

@@ -70,6 +70,7 @@
 //! back to whole-tree keying: conservative (re-runs on any change), never a false
 //! reuse.
 
+use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -203,10 +204,9 @@ use planning::{
     slot_check_env, unmet_placement, GroupWait,
 };
 pub use planning::{verify_review_tree, ReviewTreeGateResult};
-pub(crate) use render::room_wait_clause;
 use render::{
-    check_dispatch, clock_utc, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
-    tail, write_check_attributions,
+    check_dispatch, describe_ms, live_node_base, narrate_dispatch, summary_annotation, tail,
+    write_check_attributions,
 };
 pub use render::{
     describe_decline, describe_machine_standing, describe_queued_hold, format_check_summary,
@@ -244,7 +244,7 @@ fn resolve_full_tree_plans(
                 Ok(command) => {
                     plan.command = command;
                     plan.scope = CheckScope::Full;
-                    plan.memory_class = crate::execution::selection::MemoryClass::Heavy;
+                    plan.memory_class = cairn_fleet::check_declaration::MemoryClass::Heavy;
                 }
                 Err(error) => {
                     plan.config_error = Some(format!(
@@ -435,7 +435,7 @@ fn without_executor_provenance(reason: &str) -> &str {
 /// checkout with no base ref at all, and a script that resolves its base from git
 /// can then only answer for the colocated cell. The fleet turns each `*_CONTENT`
 /// entry into a file named by the script-facing variable
-/// (`Fleet::check_process_batch`), which `scripts/lib/check-base.ts` reads.
+/// (`cairn_fleet::check_declaration::check_process_batch`), which `scripts/lib/check-base.ts` reads.
 ///
 /// The changed-file entry is present even when the diff is empty. The runner
 /// computed that diff, and an empty one is an answer, not an absence: omitting it
@@ -472,37 +472,6 @@ pub(crate) fn transport_paths(changed: &[GraphFileChange]) -> BTreeSet<&str> {
         .filter(|path| !path.is_empty())
         .collect()
 }
-
-/// Default `CARGO_INCREMENTAL=0` into a configured check process's environment,
-/// leaving an explicit value the check set itself untouched.
-///
-/// A check lane's cell last built some other revision more often than not, and
-/// on a crate the size of cairn-core rustc's incremental bookkeeping against
-/// state that does not match costs several times a plain compile, writes
-/// gigabytes of `incremental/`, and raises peak memory (see
-/// docs/measurements/check-compile-incremental-2026-12.md). Setting it here
-/// rather than in a project's wrapper script reaches raw `cargo` commands and
-/// any onboarded project's Rust checks too. Agent and developer builds never
-/// pass through here, so they keep cargo's incremental default.
-pub(crate) fn default_check_compile_env(env: &mut Vec<(String, String)>) {
-    const CARGO_INCREMENTAL: &str = "CARGO_INCREMENTAL";
-    if !env.iter().any(|(key, _)| key == CARGO_INCREMENTAL) {
-        env.push((CARGO_INCREMENTAL.to_string(), "0".to_string()));
-    }
-}
-
-/// Every `*_CONTENT` transport a check batch may carry, paired with the
-/// script-facing variable naming the file the fleet writes its content to.
-/// The fleet and the impact slice both read this one list, so a transport added
-/// here reaches the script whichever way the lane runs.
-pub(crate) const CHECK_CONTENT_TRANSPORTS: [(&str, &str); 3] = [
-    (CHANGED_FILES_CONTENT_ENV, "CAIRN_CHECK_CHANGED_FILES"),
-    (BASE_CONTENT_CONTENT_ENV, "CAIRN_CHECK_BASE_CONTENT"),
-    (
-        crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
-        crate::execution::lint_baseline::LINT_BASELINE_ENV,
-    ),
-];
 
 /// Whether a check compares the executor protocol against its base, and so needs
 /// the base-content bundle in its transport.
@@ -627,7 +596,9 @@ pub(crate) async fn resolve_check_repository(
         })
     }).await.map_err(|error| error.to_string())?;
     if resolved_project != project_id {
-        return Err(format!("check dispatch project mismatch: request names {project_id}, job names {resolved_project}"));
+        return Err(format!(
+            "check dispatch project mismatch: request names {project_id}, job names {resolved_project}"
+        ));
     }
     let repo = std::path::PathBuf::from(repo_path);
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
@@ -1267,7 +1238,7 @@ impl TryFrom<StoredCheckAdoptionRecordingPlan> for CheckAdoptionRecordingPlan {
             .map(ConfigRevision::InTreeCommit);
         let revision = match (stored.governing_revision, legacy) {
             (Some(typed), Some(legacy)) if typed != legacy => {
-                return Err("contradictory check recording provenance".into())
+                return Err("contradictory check recording provenance".into());
             }
             (Some(typed), _) => typed,
             (None, Some(legacy)) => legacy,
@@ -1395,7 +1366,7 @@ pub struct PlannedCheckRequest {
     /// Awaited with the request's result before it is returned.
     pub on_complete: Option<CheckGroupCompletion>,
     /// See [`PlannedCheckBatchRequest::seat`].
-    pub seat: crate::fleet::seat::CheckSeat,
+    pub seat: cairn_fleet::seat::CheckSeat,
     /// See [`PlannedCheckBatchRequest::publication`].
     pub publication: Option<crate::fleet::PublicationCustody>,
 }
@@ -1456,7 +1427,7 @@ pub(crate) struct PlannedCheckBatchRequest {
     /// rather than run beside it. One-off work asks its question once and is in
     /// competition with nothing; a deliberate one-off request also waits
     /// behind every other kind of work.
-    pub seat: crate::fleet::seat::CheckSeat,
+    pub seat: cairn_fleet::seat::CheckSeat,
     /// Set for a publication leg: placement offers it by role, and only to a
     /// measured publisher when it carries the release secret.
     pub publication: Option<crate::fleet::PublicationCustody>,
@@ -1491,12 +1462,10 @@ impl PlannedCheckBatchOutcome {
 use crate::execution::check_parsers::{
     extract_running_tests, format_failure_excerpt, format_failure_names, is_lint_parser,
     parse_check_output, reported_test, stream_tail, ParsedCheckResult, ReportedTest,
-    MAX_FAILURE_NAMES, RESULT_ARTIFACT_JSON_MARKER, RUST_LINT_PARSER,
+    MAX_FAILURE_NAMES, RUST_LINT_PARSER,
 };
 use crate::execution::lane_claims::{ClaimedElsewhere, LaneKey, WaveClaims};
-use crate::execution::selection::{
-    plan_checks, whole_suite_command, CheckPlan, CheckScope, RequestedSelection,
-};
+use crate::execution::selection::{plan_checks, whole_suite_command, CheckPlan, CheckScope};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::checks::CheckExecResult;
 use crate::runs::batches::types::{CheckStatusEntry, CheckStatusPayload};
@@ -1505,6 +1474,8 @@ use cairn_core_base::jj::{
 };
 use cairn_core_base::run_context::RunContext;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::check_declaration::RequestedSelection;
+use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
 
 /// Legacy configured duration value for the mid-turn `when:write` cadence.
 /// Retained while the schema still accepts `timeout`; check batches discard it
@@ -1516,8 +1487,6 @@ pub(crate) const DEFAULT_REVIEW_CHECK_TIMEOUT_MS: u32 = 1_800_000;
 /// Legacy normalization ceiling for the accepted `timeout` configuration value.
 const MAX_CHECK_TIMEOUT_MS: u32 = 3_600_000;
 
-const BASE_CONTENT_CONTENT_ENV: &str = "CAIRN_CHECK_BASE_CONTENT_CONTENT";
-const CHANGED_FILES_CONTENT_ENV: &str = "CAIRN_CHECK_CHANGED_FILES_CONTENT";
 const EXECUTOR_PROTOCOL_CHECK: &str = "executor-protocol";
 #[cfg(test)]
 const EXECUTOR_PROTOCOL_SOURCE: &str = "src-tauri/os/cairn-common/src/executor_protocol.rs";
@@ -1649,7 +1618,7 @@ fn executor_base_content_bundle(
 
 /// Normalize the legacy `timeout` configuration value. This value may still
 /// travel through planning for mixed-version compatibility, but
-/// `Fleet::check_process_batch` replaces it with the unbounded sentinel.
+/// `cairn_fleet::check_declaration::check_process_batch` replaces it with the unbounded sentinel.
 pub(crate) fn resolve_check_timeout_ms(check: Option<&CheckCommand>, default_ms: u32) -> u32 {
     match check.and_then(|c| c.timeout) {
         Some(secs) => secs.saturating_mul(1000).min(MAX_CHECK_TIMEOUT_MS),
@@ -2344,7 +2313,7 @@ fn diff_tree_entries_for_selector(
 #[derive(Clone)]
 pub struct CheckOutcome {
     pub(crate) consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
-    pub(crate) left_running: Option<crate::fleet::LeftRunningAttempt>,
+    pub(crate) left_running: Option<cairn_fleet::execution_lifetime::LeftRunningAttempt>,
     pub(crate) name: String,
     pub(crate) passed: bool,
     pub(crate) exit_code: Option<i32>,
@@ -2379,7 +2348,7 @@ pub struct CheckOutcome {
     /// compute. `None` is the honest
     /// answer when nothing was recorded — a suppressed triple never ran, and a
     /// failed write leaves the verdict standing without a durable row.
-    pub(crate) recorded: Option<crate::execution::cache::RecordedCheckObservation>,
+    pub(crate) recorded: Option<cairn_domain::RecordedCheckObservation>,
     /// Concrete cause when this verdict could not become reusable recorded
     /// evidence. This is producer-owned evidence; callers must not infer it from
     /// an empty environment fingerprint.
@@ -2387,7 +2356,7 @@ pub struct CheckOutcome {
     /// Why Cairn cancelled this check, when it did: the fleet's own cause, so
     /// a reader that must tell the runner's stop from any other cancellation
     /// never parses [`Self::not_recorded`].
-    pub(crate) cancelled: Option<crate::fleet::CancelCause>,
+    pub(crate) cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
 }
 
 impl CheckOutcome {
@@ -2565,7 +2534,7 @@ enum ObservedOn<'a> {
     Executor(&'a cairn_common::executor_protocol::CellExecutionMeta),
     /// A machine claimed the lane and its account of the run was lost; what it
     /// advertised when it claimed is all that is known about where it ran.
-    Claim(&'a crate::fleet::CellPlacement),
+    Claim(&'a cairn_fleet::execution_lifetime::CellPlacement),
     /// The coordinator's own process produced the result, with no executor
     /// between them.
     Coordinator,
@@ -2576,7 +2545,7 @@ enum ObservedOn<'a> {
 impl<'a> ObservedOn<'a> {
     fn resolve(
         provenance: Option<&'a cairn_common::executor_protocol::CellExecutionMeta>,
-        claim: Option<&'a crate::fleet::CellPlacement>,
+        claim: Option<&'a cairn_fleet::execution_lifetime::CellPlacement>,
         substrate_failed: bool,
     ) -> Self {
         match (provenance, claim) {
@@ -2633,7 +2602,7 @@ impl<'a> ObservedOn<'a> {
         };
         let here = self
             .is_coordinator()
-            .then(crate::fleet::ExecutorPlatform::this_process);
+            .then(cairn_fleet::execution_lifetime::ExecutorPlatform::this_process);
         (
             os.or_else(|| here.as_ref().map(|platform| platform.os.clone())),
             arch.or_else(|| here.map(|platform| platform.arch)),

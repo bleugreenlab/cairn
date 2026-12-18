@@ -988,7 +988,7 @@ async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor()
         &request_id,
         TOOL_USE,
         Some(TURN),
-        crate::authorization::handoff::WithdrawalCause::BatchSettled,
+        cairn_core_base::handoff::WithdrawalCause::BatchSettled,
         crate::authorization::handoff::HandBackPolicy::Resume,
     )
     .await

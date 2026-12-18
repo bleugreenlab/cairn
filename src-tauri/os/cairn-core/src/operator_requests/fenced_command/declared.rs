@@ -414,7 +414,7 @@ fn choose_executor(
     named: Option<&str>,
     toolchains: &[String],
 ) -> Result<ExecutorFloor, String> {
-    let inspections = orch.fleet.inspect_executors(crate::fleet::unix_time_ms());
+    let inspections = orch.fleet.inspect_executors(cairn_fleet::unix_time_ms());
     let fits = |inspection: &ExecutorInspection| -> Result<ExecutorFloor, String> {
         let floor = super::floor_of(inspection)?;
         let advertised = &inspection.health.advertisement.capabilities.toolchains;

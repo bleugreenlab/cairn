@@ -1754,7 +1754,7 @@ pub struct UnsteeredCall {
 
 impl UnsteeredCall {
     pub fn describe(&self, now_ms: i64) -> String {
-        let elapsed = crate::execution::checks_status::human_duration(
+        let elapsed = cairn_core_base::duration::human_duration(
             u64::try_from(now_ms.saturating_sub(self.since_ms)).unwrap_or(0),
         );
         let stage = if self.queued {

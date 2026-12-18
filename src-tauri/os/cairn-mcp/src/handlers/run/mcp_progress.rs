@@ -71,7 +71,7 @@ impl McpProgressRelay {
             run_id: run_context.map(|context| context.run_id.clone()),
             stream_id: stream_id.to_string(),
             batch: batch_request_id
-                .zip(super::checks::run_item_index(stream_id))
+                .zip(cairn_common::run_contract::run_item_index(stream_id))
                 .map(|(request_id, index)| (request_id.to_string(), index)),
             started_ms: chrono::Utc::now().timestamp_millis(),
             latest: Mutex::new(None),

@@ -844,7 +844,7 @@ fn exact_lane(suite: &str) -> cairn_core::internal::execution::checks::requests:
     cairn_core::internal::execution::checks::requests::SealedLane {
         lane_key: suite.into(),
         suite: suite.into(),
-        selection: cairn_core::internal::execution::selection::RequestedSelection::Full,
+        selection: cairn_fleet::check_declaration::RequestedSelection::Full,
         executor: None,
     }
 }

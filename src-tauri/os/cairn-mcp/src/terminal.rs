@@ -334,7 +334,7 @@ async fn rollback_terminal_creation(
         let release = orch
             .fleet
             .operate_residency(
-                orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Release {
                     fence: fence.clone(),
                 },
@@ -734,8 +734,8 @@ async fn restart_terminal_process(
         Ok(selector) => selector,
         Err(error) => {
             let reason = format!(
-                    "recovery refused: terminal `{slug}` was not started again because {error}. Nothing was started."
-                );
+                "recovery refused: terminal `{slug}` was not started again because {error}. Nothing was started."
+            );
             settle_terminal_as_lost(
                 orch,
                 &owner,
@@ -845,7 +845,7 @@ async fn restart_terminal_process(
         let reclaimed = orch
             .fleet
             .operate_residency(
-                orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Reclaim {
                     fence: fence.clone(),
                 },
@@ -860,7 +860,7 @@ async fn restart_terminal_process(
     let answer = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Renew {
                 fence: fence.clone(),
             },
@@ -1220,7 +1220,7 @@ async fn release_terminal_process(
     let stop = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::StopProcess {
                 fence: binding.fence.clone(),
                 process_key: binding.process_key.clone(),
@@ -1262,7 +1262,7 @@ async fn release_terminal_process(
         let release = orch
             .fleet
             .operate_residency(
-                orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::Release {
                     fence: binding.fence.clone(),
                 },
@@ -1317,7 +1317,7 @@ pub(crate) async fn resize_terminal_by_session(
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::ResizePty {
                 fence: binding.fence,
                 process_key: binding.process_key,
@@ -1501,12 +1501,12 @@ async fn persisted_terminal_binding_by_session(
         ("closing", BindingPurpose::Operate) => {
             return Err(TerminalBindingError::Closing {
                 session_id: session_id.to_string(),
-            })
+            });
         }
         ("recovering", _) => {
             return Err(TerminalBindingError::Unreachable {
                 session_id: session_id.to_string(),
-            })
+            });
         }
         _ => return Err(ended(exited_at)),
     }
@@ -1591,7 +1591,7 @@ pub async fn stop_terminal_by_session(
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::StopProcess {
                 fence: binding.fence,
                 process_key: binding.process_key,
@@ -1753,7 +1753,7 @@ async fn materialize_terminal_lease(
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::Acquire {
                 request: Box::new(request),
             },
@@ -1815,7 +1815,7 @@ async fn ensure_terminal_checkout_current(
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::RefreshCheckout {
                 fence: fence.clone(),
                 base_commit: tip.to_string(),
@@ -1923,7 +1923,7 @@ async fn terminal_residency_acquisition(
             job_id,
             &base_commit,
             wait_horizon_unix_ms,
-            cairn_core::internal::fleet::unix_time_ms(),
+            cairn_fleet::unix_time_ms(),
         )
         .await;
     }
@@ -3320,13 +3320,25 @@ pub async fn create_terminal_from_resource(
         ) => Ok(format!(
             "Started terminal {started}; subscribed to exit — end your turn to resume when it finishes ({uri})"
         )),
-        (TerminalWakeSpec::Output(phrase), Ok(TerminalWakeSubscriptionOutcome::ExitAlreadyQueued)) => Ok(format!(
+        (
+            TerminalWakeSpec::Output(phrase),
+            Ok(TerminalWakeSubscriptionOutcome::ExitAlreadyQueued),
+        ) => Ok(format!(
             "Started terminal {started}; it already exited before \"{phrase}\" appeared, so resume is queued for turn end ({uri})"
         )),
-        (TerminalWakeSpec::Output(phrase), Ok(TerminalWakeSubscriptionOutcome::OutputRegistered | TerminalWakeSubscriptionOutcome::OutputPersisted)) => Ok(format!(
+        (
+            TerminalWakeSpec::Output(phrase),
+            Ok(
+                TerminalWakeSubscriptionOutcome::OutputRegistered
+                | TerminalWakeSubscriptionOutcome::OutputPersisted,
+            ),
+        ) => Ok(format!(
             "Started terminal {started}; watching output for \"{phrase}\" (also wakes on exit) — end your turn to resume when it appears ({uri})"
         )),
-        (TerminalWakeSpec::Output(phrase), Ok(TerminalWakeSubscriptionOutcome::OutputAlreadyQueued)) => Ok(format!(
+        (
+            TerminalWakeSpec::Output(phrase),
+            Ok(TerminalWakeSubscriptionOutcome::OutputAlreadyQueued),
+        ) => Ok(format!(
             "Started terminal {started}; output \"{phrase}\" already appeared, so resume is queued for turn end ({uri})"
         )),
         (_, Err(error)) => Ok(format!(
@@ -3481,7 +3493,7 @@ fn spawn_terminal_heartbeat(orch: &Orchestrator, session_id: &str, fence: &Resid
             let renewed = heartbeat_orch
                 .fleet
                 .operate_residency(
-                    &heartbeat_orch,
+                    heartbeat_orch.residency_ports().as_ref(),
                     ResidencyOperation::Renew {
                         fence: heartbeat_fence.clone(),
                     },
@@ -3579,7 +3591,7 @@ async fn install_terminal_event_handler(
                 );
             }
             ResidentProcessEventKind::Output { sequence, data, .. } => {
-                let fresh = cairn_core::internal::fleet::output_guard::is_released_tail(sequence)
+                let fresh = cairn_fleet::output_guard::is_released_tail(sequence)
                     || event_stream
                         .lock()
                         .map_or(true, |mut stream| stream.accept(sequence));
@@ -4082,7 +4094,7 @@ pub(crate) async fn write_terminal_input_by_session(
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::WriteProcessInput {
                 fence: binding.fence,
                 process_key: binding.process_key,
@@ -6029,7 +6041,7 @@ mod terminal_finalize_tests {
             let followup = orch
                 .fleet
                 .operate_residency(
-                    &orch,
+                    orch.residency_ports().as_ref(),
                     ResidencyOperation::RefreshCheckout {
                         fence: fence.clone(),
                         base_commit: "followup".into(),
@@ -7675,7 +7687,7 @@ mod terminal_finalize_tests {
         let stopped = orch
             .fleet
             .operate_residency(
-                &orch,
+                orch.residency_ports().as_ref(),
                 ResidencyOperation::StopProcess {
                     fence: fence.clone(),
                     process_key: first.clone(),
@@ -7935,7 +7947,7 @@ mod terminal_finalize_tests {
         confirm_suspected_loss, judge_terminal_process, reconcile_running_terminal_liveness,
         ProcessLoss, ProcessLossWatch, ResidentTerminalBinding, TerminalLiveness,
     };
-    use cairn_core::internal::fleet::SnapshotReceipt;
+    use cairn_fleet::drain_projection::SnapshotReceipt;
 
     fn cell_holding(
         fence: &ResidencyFence,
@@ -8002,7 +8014,7 @@ mod terminal_finalize_tests {
                 if cell.cell_epoch != fence.cell_epoch
                     || residency.incarnation_id != fence.incarnation_id =>
             {
-                return failed(ResidencyFailureKind::StaleEpoch, "stale residency fence")
+                return failed(ResidencyFailureKind::StaleEpoch, "stale residency fence");
             }
             Some(residency) => residency.phase == ResidencyPhase::Active,
         };
@@ -8023,7 +8035,7 @@ mod terminal_finalize_tests {
                 return failed(
                     ResidencyFailureKind::InvalidState,
                     "only an active residency may be renewed",
-                )
+                );
             }
             _ => {}
         }
@@ -9500,11 +9512,12 @@ mod terminal_finalize_tests {
             payload: serde_json::json!({"paths": ["cairn:~"]}),
             ..Default::default()
         };
-        cairn_core::internal::fleet::resident_relay::authorize_resident_relay(
+        cairn_fleet::resident_relay::authorize_resident_relay(
+            &mut orch.fleet.resident_relays(),
             &orch,
             "colocated",
             executor.generation,
-            &cairn_core::internal::fleet::resident_relay::ResidentRelayCall {
+            &cairn_fleet::resident_relay::ResidentRelayCall {
                 relay_id: &relay_id,
                 holder: &fence.holder,
                 process_key: &session_id,

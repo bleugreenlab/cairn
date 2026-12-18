@@ -8,10 +8,12 @@
 //! and lands their deltas, which a restart ends, so its recovery reads the
 //! landing (`recover_lands`) rather than a cell.
 use super::*;
-use crate::operator_requests::fenced_command::{GrantMarker, GrantRecord};
 use cairn_common::requests::RequestKind;
 use cairn_core_base::storage::RowExt;
 use cairn_db::storage::requests as store;
+use cairn_fleet::execution_lifetime::GrantRecord;
+#[cfg(test)]
+use cairn_fleet::execution_lifetime::{GrantMarker, GRANT_MARK_BUDGET, STOPPING_MARK_FENCE};
 
 #[derive(Default)]
 pub(super) struct OperatorAdoptions {
@@ -35,14 +37,6 @@ pub(super) struct OperatorAdoptions {
     #[cfg(test)]
     grant_mark_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
-
-/// How long the write that records an operator act's grant may hold the
-/// machine's claim before the grant is abandoned (nothing is sent).
-const GRANT_MARK_BUDGET: Duration = Duration::from_secs(5);
-/// While the runner stops, how long it waits on that write, or on taking the
-/// record back, before leaving it: a stray record only makes the attempt read
-/// as possibly started, which is never carried.
-const STOPPING_MARK_FENCE: Duration = Duration::from_secs(1);
 
 struct OperatorClaim {
     executor_id: String,
@@ -165,7 +159,7 @@ fn moment(ms: u64, now_ms: u64) -> String {
         .unwrap_or_else(|| "an unknown time".into());
     format!(
         "{clock} ({})",
-        crate::execution::checks_status::human_duration(now_ms.saturating_sub(ms))
+        cairn_core_base::duration::human_duration(now_ms.saturating_sub(ms))
     )
 }
 
@@ -373,63 +367,6 @@ impl Fleet {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         self.operator_adoptions.lock().unwrap().grant_mark_gate = Some(gate.clone());
         gate
-    }
-
-    /// How long the grant record write may hold the machine's claim.
-    pub(super) fn grant_mark_budget(&self) -> Duration {
-        GRANT_MARK_BUDGET
-    }
-
-    /// Wait for a grant record write the placement abandoned, then take the
-    /// record back. Each wait is bounded, by the grant budget while the runner
-    /// runs and by the stopping fence from the moment it stops, so a wedged
-    /// database never strands the submission's runner context and consumer
-    /// slot, nor stalls shutdown; what is left behind is a stray record, the
-    /// conservative side (read as possibly started, never carried).
-    pub(super) async fn take_back_operator_grant<F>(
-        &self,
-        orch: &crate::orchestrator::Orchestrator,
-        marker: &GrantMarker,
-        marked_at: i64,
-        unfinished_write: Option<F>,
-    ) where
-        F: std::future::Future + Unpin,
-    {
-        if let Some(write) = unfinished_write {
-            let _ = self.bounded_cleanup(write).await;
-        }
-        let clear = crate::operator_requests::resolution::clear_unsent_mark(
-            orch,
-            &marker.attempt_id,
-            &marker.claim_id,
-            marked_at,
-        );
-        let cleared = self
-            .bounded_cleanup(clear)
-            .await
-            .unwrap_or_else(|| Err("the write did not finish within its bound".into()));
-        if let Err(error) = cleared {
-            log::warn!(
-                "request attempt {}'s grant record could not be taken back ({error}); it reads as possibly started and will not be carried",
-                marker.attempt_id
-            );
-        }
-    }
-
-    /// Await `work` for at most [`GRANT_MARK_BUDGET`] while the runner runs;
-    /// once it stops, whether before or during the wait, for at most
-    /// [`STOPPING_MARK_FENCE`] more. `None` means it was left unfinished.
-    async fn bounded_cleanup<F: std::future::Future>(&self, work: F) -> Option<F::Output> {
-        tokio::pin!(work);
-        if self.runner_stop.at().is_none() {
-            tokio::select! {
-                biased;
-                output = &mut work => return Some(output),
-                _ = self.runner_stop.stopped() => {}
-                () = tokio::time::sleep(GRANT_MARK_BUDGET) => return None,
-            }
-        }
-        tokio::time::timeout(STOPPING_MARK_FENCE, work).await.ok()
     }
 
     pub(super) fn owns_operator_act(&self, key: &RequestIdentity) -> bool {
@@ -1266,7 +1203,10 @@ mod tests {
         tokio::time::advance(Duration::from_secs(24 * 3600)).await;
         assert!(futures_util::poll!(wait.as_mut()).is_pending());
         drop(tx);
-        assert!(matches!(wait.await, dispatch::ClaimedWait::ChannelClosed));
+        assert!(matches!(
+            wait.await,
+            cairn_fleet::execution_lifetime::ClaimedWait::ChannelClosed
+        ));
 
         let fallback = executor_unavailable("transport closed".into());
         let adopted = fleet.await_operator_act_cell(&key, fallback);

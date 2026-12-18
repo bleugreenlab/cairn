@@ -36,8 +36,8 @@ pub mod testing {
     use super::requests::{Request, RequestId, RequestState};
     use super::rules::Acquirable;
     use super::settings::Ms;
-    use crate::fleet::pools::{Pool, PoolKey, PoolMember};
     use crate::orchestrator::inference_control::LoadRow;
+    use cairn_fleet::pools::{Pool, PoolKey, PoolMember};
     use cairn_inference::control::Phase;
     use cairn_inference::DeploymentId;
     use std::collections::{BTreeMap, BTreeSet};
@@ -216,16 +216,17 @@ pub use self::rules::{
 };
 use self::settings::{EffectiveSettings, MeasuredLoad, Ms};
 use self::store::StoredPin;
-use super::pools::{Pool, PoolKey, PoolMember};
 use super::{executor_public_name, Fleet};
-use crate::fleet::inference::Preemption;
 use crate::orchestrator::inference::load_inventory;
 use crate::orchestrator::inference_control::{
-    self, deployment_phases, load_history, Heads, LoadRow, MachineReading, Need,
+    self, deployment_phases, load_history, Heads, LoadRow, MachineReading,
 };
 use crate::orchestrator::inference_generate::promotion::Gate;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::execution_lifetime::Preemption;
+use cairn_fleet::pools::{Pool, PoolKey, PoolMember};
+use cairn_inference::fit::DeploymentNeed;
 
 /// How often the pass runs when nothing wakes it. It stands in for a timer
 /// set to the next window's end, and keeps every window to within seconds.
@@ -234,7 +235,7 @@ pub const PASS_INTERVAL: Duration = Duration::from_secs(5);
 const DEPARTURES_KEPT: usize = 20;
 
 fn now_ms() -> Ms {
-    crate::fleet::unix_time_ms() as Ms
+    cairn_fleet::unix_time_ms() as Ms
 }
 
 /// What the last pass knew, for the pages and the doors.
@@ -350,176 +351,6 @@ impl Fleet {
     }
 }
 
-/// How old an engine sample may be before a resident's live usage reads as
-/// not measured: three sampler periods, the age at which the machine's own
-/// readings read blind.
-pub const ENGINE_USAGE_STALE_AFTER_MS: u64 =
-    cairn_common::executor_protocol::MACHINE_SAMPLE_BLIND_AFTER_MS;
-
-/// What `resident`'s engines on the machine whose health is `host` are using
-/// now, joined by the exact engine names its rank assignment gives this
-/// machine. `None` from an executor that reports no engine usage at all.
-///
-/// Read when a health snapshot is built, never stored on the residents
-/// placement caches, so a new sample changes what a reader sees without ever
-/// reading as a changed resident. One rank is its record as sent. Several
-/// ranks on one machine are summed only where every rank was measured over
-/// the same window, each figure on its own; a missing, duplicated or stale
-/// rank withholds every sum and says which. GPU utilisation is never summed:
-/// it stays on each process.
-pub fn resident_live_usage(
-    resident: &MachineModelResident,
-    host: &cairn_common::executor_protocol::HostHealth,
-    now_unix_ms: u64,
-) -> Option<cairn_common::executor_protocol::EngineLiveUsage> {
-    use cairn_common::executor_protocol::{
-        EngineLiveUsage, EngineUsageGap, EngineUsageMetric, EngineUsageQuality,
-    };
-    use cairn_common::wire_vocabulary::{MeasurementGap, MeasurementReading};
-    let measurement = host.engine_live_usage.as_ref()?;
-    let withheld = |reason: MeasurementGap, detail: String| EngineLiveUsage {
-        measured_at_unix_ms: measurement.measured_at_unix_ms,
-        gaps: vec![EngineUsageGap {
-            metric: EngineUsageMetric::Membership,
-            reason,
-            detail: Some(detail),
-        }],
-        ..EngineLiveUsage::default()
-    };
-    let ranks = match &measurement.reading {
-        MeasurementReading::Measured { value } => value,
-        MeasurementReading::Unavailable { reason, detail } => {
-            return Some(withheld(
-                *reason,
-                detail
-                    .clone()
-                    .unwrap_or_else(|| reason.describe().to_string()),
-            ))
-        }
-    };
-    let age = measurement.age_ms(now_unix_ms);
-    if age > ENGINE_USAGE_STALE_AFTER_MS {
-        return Some(withheld(
-            MeasurementGap::NotSampled,
-            format!("the machine's last engine sample is {}s old", age / 1_000),
-        ));
-    }
-    if resident.engine_names.is_empty() {
-        return Some(withheld(
-            MeasurementGap::SamplingFailed,
-            "no rank of this deployment is assigned to this machine".into(),
-        ));
-    }
-    let mut found = Vec::with_capacity(resident.engine_names.len());
-    for name in &resident.engine_names {
-        let mut matching = ranks.iter().filter(|rank| &rank.name == name);
-        match (matching.next(), matching.next()) {
-            (Some(rank), None) => found.push(rank),
-            (None, _) => {
-                return Some(withheld(
-                    MeasurementGap::SamplingFailed,
-                    format!("no engine named {name} was found on this machine"),
-                ))
-            }
-            (Some(_), Some(_)) => {
-                return Some(withheld(
-                    MeasurementGap::SamplingFailed,
-                    format!("more than one engine is named {name} on this machine"),
-                ))
-            }
-        }
-    }
-    if let [only] = found.as_slice() {
-        return Some(only.usage.clone());
-    }
-    // Several local ranks: each figure summed only where every rank has it.
-    fn sum(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
-        values.sum()
-    }
-    let usages: Vec<&EngineLiveUsage> = found.iter().map(|rank| &rank.usage).collect();
-    let mut gaps: Vec<EngineUsageGap> = usages
-        .iter()
-        .flat_map(|usage| usage.gaps.iter().cloned())
-        .collect();
-    let first_cpu = usages[0].cpu;
-    let cpu = first_cpu.filter(|first| {
-        usages.iter().all(|usage| {
-            usage.cpu.is_some_and(|cpu| {
-                cpu.window_ms == first.window_ms
-                    && cpu.window_start_unix_ms == first.window_start_unix_ms
-                    && cpu.window_end_unix_ms == first.window_end_unix_ms
-            })
-        })
-    });
-    let cpu = cpu.map(|first| cairn_common::executor_protocol::EngineCpuWindow {
-        window_cpu_ms: usages
-            .iter()
-            .filter_map(|usage| usage.cpu)
-            .map(|cpu| cpu.window_cpu_ms)
-            .sum(),
-        ..first
-    });
-    let mut processes = Vec::new();
-    let mut process_listing_complete = true;
-    let mut duplicate_process = false;
-    for usage in &usages {
-        match &usage.gpu_processes {
-            Some(listed) => {
-                for process in listed {
-                    if processes.iter().any(
-                        |seen: &cairn_common::executor_protocol::EngineGpuProcess| {
-                            seen.device_uuid == process.device_uuid && seen.pid == process.pid
-                        },
-                    ) {
-                        duplicate_process = true;
-                    } else {
-                        processes.push(process.clone());
-                    }
-                }
-            }
-            None => process_listing_complete = false,
-        }
-    }
-    let mut gpu_memory_bytes = sum(usages.iter().map(|usage| usage.gpu_memory_bytes));
-    if duplicate_process {
-        gpu_memory_bytes = None;
-        gaps.push(EngineUsageGap {
-            metric: EngineUsageMetric::GpuMemory,
-            reason: MeasurementGap::SamplingFailed,
-            detail: Some("two ranks claim the same GPU process".into()),
-        });
-    }
-    if cpu.is_none() && usages.iter().all(|usage| usage.cpu.is_some()) {
-        gaps.push(EngineUsageGap {
-            metric: EngineUsageMetric::Cpu,
-            reason: MeasurementGap::SamplingFailed,
-            detail: Some("the ranks' CPU windows differ, so they are not summed".into()),
-        });
-    }
-    gaps.push(EngineUsageGap {
-        metric: EngineUsageMetric::GpuUtilization,
-        reason: MeasurementGap::UnsupportedPlatform,
-        detail: Some(
-            "several ranks: per-process SM samples stay on each process, never summed".into(),
-        ),
-    });
-    Some(EngineLiveUsage {
-        measured_at_unix_ms: usages
-            .iter()
-            .map(|usage| usage.measured_at_unix_ms)
-            .min()
-            .unwrap_or(measurement.measured_at_unix_ms),
-        quality: EngineUsageQuality::Sampled,
-        cpu,
-        resident_bytes: sum(usages.iter().map(|usage| usage.resident_bytes)),
-        unified_footprint_bytes: sum(usages.iter().map(|usage| usage.unified_footprint_bytes)),
-        gpu_memory_bytes,
-        gpu_utilization_millis: None,
-        gpu_processes: process_listing_complete.then_some(processes),
-        gaps,
-    })
-}
-
 /// What the pass needs of the fleet beyond the act side's [`Heads`].
 pub trait Host: Send + Sync {
     fn heads(&self) -> &dyn Heads;
@@ -598,7 +429,7 @@ fn need_of(
     history: &BTreeMap<DeploymentId, Vec<LoadRow>>,
     readings: &BTreeMap<String, MachineReading>,
     phase: Option<&Phase>,
-) -> Result<Need, String> {
+) -> Result<DeploymentNeed, String> {
     let deployment = inventory
         .deployments
         .get(id)
@@ -707,7 +538,7 @@ async fn drive(
     inventory: &Inventory,
     state: &State,
     phases: &BTreeMap<DeploymentId, Phase>,
-    needs: &BTreeMap<DeploymentId, Result<Need, String>>,
+    needs: &BTreeMap<DeploymentId, Result<DeploymentNeed, String>>,
     readings: &BTreeMap<String, MachineReading>,
     now: Ms,
 ) {
@@ -981,7 +812,7 @@ async fn pass_locked(
         }
     }
     let phases = deployment_phases(db).await?;
-    let needs: BTreeMap<DeploymentId, Result<Need, String>> = plan
+    let needs: BTreeMap<DeploymentId, Result<DeploymentNeed, String>> = plan
         .state
         .residents
         .keys()

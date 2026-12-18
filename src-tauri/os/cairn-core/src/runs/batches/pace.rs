@@ -8,8 +8,9 @@
 //! says so when none does.
 
 use super::types::ItemOutcome;
-use crate::fleet::{compact_duration, BatchPace};
 use cairn_common::executor_protocol::{ExecutionLoadContext, ProcessBatchItemOutcome};
+use cairn_fleet::compact_duration;
+use cairn_fleet::execution_lifetime::BatchPace;
 
 /// An item is slow when it ran at least this many times its expectation...
 const SLOW_FACTOR: u64 = 4;

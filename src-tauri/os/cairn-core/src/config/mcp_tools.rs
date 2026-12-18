@@ -1,3 +1,4 @@
+use cairn_fleet::project_services::machine::McpToolDef;
 use cairn_packs::server_config::{
     fingerprint_catalog_binding, CatalogBinding, CATALOG_BINDING_VERSION,
     MCP_CONFIG_FINGERPRINT_ALGORITHM, MCP_CONFIG_FINGERPRINT_ENCODING_VERSION,
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::credential_witness::CredentialMutationGuard;
-use crate::gateway::{McpToolCatalog, McpToolDef};
+use crate::gateway::McpToolCatalog;
 
 const STORE_FILENAME: &str = "mcp_tools.json";
 pub const DEFAULT_TTL_MS: u64 = 5 * 60 * 1_000;

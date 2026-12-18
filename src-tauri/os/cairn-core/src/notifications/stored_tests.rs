@@ -291,7 +291,7 @@ async fn withdraw(db: &LocalDb, prompt_id: &str) {
             crate::authorization::prompts::withdraw_prompt_conn(
                 conn,
                 &prompt_id,
-                crate::authorization::handoff::WithdrawalCause::OperatorStop,
+                cairn_core_base::handoff::WithdrawalCause::OperatorStop,
                 chrono::Utc::now().timestamp(),
                 &crate::agent_process::process::AgentProcessState::default(),
             )

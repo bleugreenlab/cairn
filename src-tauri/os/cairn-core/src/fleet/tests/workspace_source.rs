@@ -16,11 +16,11 @@ use crate::execution::checks::{
     checks_contract_at_commit, load_checks_contract_at_commit,
     load_checks_contract_at_commit_detailed, CommitChecksContractError,
 };
-use crate::project_services::supervisor::{OwnerSources, SourceProvider};
-use crate::project_services::ServiceOwner;
 use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{ListedStatus, Origin};
 use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
+use cairn_fleet::project_services::sources::{OwnerSources, SourceProvider};
+use cairn_fleet::project_services::ServiceOwner;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -258,7 +258,7 @@ async fn listed_ids(
     .await
     .unwrap();
     let services = OwnerSources
-        .open(orch, id, &ServiceOwner::Project)
+        .open(orch.as_ref(), id, &ServiceOwner::Project)
         .await
         .unwrap()
         .list()
@@ -390,7 +390,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     let pool = Fleet::default();
     let mut request = colocated_request("ws", &checkout, &commit);
     let prepared = pool
-        .prepare_execution(&orch, &mut request)
+        .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
         .unwrap_or_else(|outcome| panic!("dispatch refused the store config: {outcome:?}"));
     let config = prepared.executor_config.clone();
@@ -399,9 +399,12 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     // resolves HEAD with one git process, whatever the store holds.
     let census = head.repo_path().to_path_buf();
     let before = cairn_core_base::project_config_store::spawn_census::count(&census);
-    pool.prepare_execution(&orch, &mut colocated_request("ws", &checkout, &commit))
-        .await
-        .unwrap_or_else(|outcome| panic!("dispatch refused the store config: {outcome:?}"));
+    pool.prepare_execution(
+        orch.residency_ports().as_ref(),
+        &mut colocated_request("ws", &checkout, &commit),
+    )
+    .await
+    .unwrap_or_else(|outcome| panic!("dispatch refused the store config: {outcome:?}"));
     let spawned = cairn_core_base::project_config_store::spawn_census::count(&census) - before;
     assert!(
         spawned <= 2,
@@ -432,7 +435,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     ProjectConfigStore::initialize(&home, "bare", &creator()).unwrap();
     let mut bare_request = colocated_request("bare", &bare_checkout, &bare_commit);
     let bare_prepared = pool
-        .prepare_execution(&orch, &mut bare_request)
+        .prepare_execution(orch.residency_ports().as_ref(), &mut bare_request)
         .await
         .unwrap_or_else(|outcome| panic!("dispatch refused an empty store: {outcome:?}"));
     assert!(bare_prepared.executor_config.setup_commands.is_empty());
@@ -515,7 +518,10 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
         )
         .unwrap();
     let fleet = Fleet::default();
-    let prepared = fleet.prepare_execution(&orch, &mut request).await.unwrap();
+    let prepared = fleet
+        .prepare_execution(orch.residency_ports().as_ref(), &mut request)
+        .await
+        .unwrap();
     assert_eq!(
         prepared.executor_config.setup_commands,
         policy.setup_commands
@@ -531,12 +537,15 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
     let payload = request
         .env
         .iter()
-        .find(|(key, _)| key == crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV)
+        .find(|(key, _)| key == cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV)
         .unwrap();
     assert!(payload.1.contains("store-only/**"));
     assert!(!payload.1.contains("tree"));
     let mut live = colocated_request("sealed", &checkout, &code);
-    let current = fleet.prepare_execution(&orch, &mut live).await.unwrap();
+    let current = fleet
+        .prepare_execution(orch.residency_ports().as_ref(), &mut live)
+        .await
+        .unwrap();
     assert_eq!(
         current.executor_config.setup_commands,
         ["printf new > new-setup-ran"]
@@ -545,7 +554,7 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
     assert!(!live
         .env
         .iter()
-        .any(|(key, _)| key == crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV));
+        .any(|(key, _)| key == cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV));
     // Deleting a derived view is not losing a retained snapshot.
     std::fs::remove_dir_all(snapshot.definitions_root()).unwrap();
     let rebuilt = store.snapshot_at(snapshot.sha()).unwrap();
@@ -571,10 +580,10 @@ fn runner_helper_reads(checkout: &Path, sealed: Option<&str>) -> String {
         .current_dir(&repo)
         .env("HELPER", repo.join("scripts/lib/extra-inputs.ts"))
         .env("CHECKOUT", checkout)
-        .env_remove(crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV);
+        .env_remove(cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV);
     if let Some(sealed) = sealed {
         command.env(
-            crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV,
+            cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV,
             sealed,
         );
     }
@@ -594,8 +603,9 @@ fn runner_helper_reads(checkout: &Path, sealed: Option<&str>) -> String {
 /// refuses that cell once the seal is taken off it.
 #[tokio::test]
 async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inputs() {
-    use crate::execution::check_identity::{runner_inputs_json, CHECK_RUNNER_INPUTS_ENV};
+    use crate::execution::check_identity::runner_inputs_json;
     use crate::execution::checks::{job_verdict_request, JobVerdictTarget};
+    use cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV;
 
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -709,7 +719,10 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
         sealed_workspace_check: None,
         ..cell.clone()
     };
-    let prepared = fleet.prepare_execution(&orch, &mut cell).await.unwrap();
+    let prepared = fleet
+        .prepare_execution(orch.residency_ports().as_ref(), &mut cell)
+        .await
+        .unwrap();
     assert_eq!(
         prepared.executor_config.setup_commands,
         ["printf store > store-setup-ran"]
@@ -726,7 +739,10 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
     assert_eq!(sealed_reads.trim(), r#"{"store-crate":["store-only/**"]}"#);
 
     // The same verdict cell without its seal is refused, not prepared from HEAD.
-    match fleet.prepare_execution(&orch, &mut unsealed.clone()).await {
+    match fleet
+        .prepare_execution(orch.residency_ports().as_ref(), &mut unsealed.clone())
+        .await
+    {
         Err(CellOutcome::Unavailable { diagnostic, .. }) => {
             assert_eq!(diagnostic, Fleet::UNSEALED_WORKSPACE_CHECK)
         }

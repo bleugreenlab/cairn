@@ -4,6 +4,7 @@
 //! All orchestration functions take `&Orchestrator` instead of framework-specific
 //! handles (e.g. `&AppHandle`).
 
+use cairn_common::task::spawn_onto;
 pub mod account_events;
 pub mod account_manager;
 pub mod agents;
@@ -42,6 +43,8 @@ pub mod upstream_merge;
 pub mod upstream_sync;
 pub use decide::DecisionDiagnostic;
 pub mod docs;
+mod fleet_host;
+pub use fleet_host::ResidencyPorts;
 pub mod generation_cache;
 pub mod identity;
 pub mod image;
@@ -70,7 +73,7 @@ pub mod model_defaults;
 pub mod model_selection;
 pub mod models;
 mod models_aliases;
-pub mod object_plane;
+mod object_plane;
 pub mod parent_wake;
 pub(crate) mod pipe_floor;
 pub mod provider_pool;
@@ -767,7 +770,7 @@ impl OrchestratorBuilder {
         // runner-event journal attaches first, so its `runner_started` row is
         // the incarnation's first: that row is where this process's connection
         // generations begin, which is what makes them joinable at all.
-        let runner_incarnation = format!("runner-{}", crate::fleet::unix_time_ms());
+        let runner_incarnation = format!("runner-{}", cairn_fleet::unix_time_ms());
         // Its writer also pairs any previous incarnation's unclosed database
         // write stall before processing this process's queued transitions.
         fleet.attach_runner_event_journal(self.db.local.clone(), runner_incarnation.clone());
@@ -820,6 +823,22 @@ impl OrchestratorBuilder {
             let supply_changed = supply_changed.clone();
             Arc::new(move || supply_changed.notify_one())
         });
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let object_grant_signer = Arc::<object_plane::grant_signer::GrantSigner>::default();
+        let object_plane = Arc::new(cairn_core_base::object_plane::ObjectPlaneState::default());
+        let build_service_runtime =
+            Arc::<Mutex<HashMap<String, build_services::BuildServiceRuntimeDiagnostic>>>::default();
+        let residency_ports = Arc::new(ResidencyPorts {
+            fleet: fleet.clone(),
+            db: self.db.clone(),
+            config_dir: self.config_dir.clone(),
+            mcp_auth: self.mcp_auth.clone(),
+            object_plane: object_plane.clone(),
+            object_grant_signer: object_grant_signer.clone(),
+            anon_device_manager: anon_device_manager.clone(),
+            build_service_runtime: build_service_runtime.clone(),
+            runtime: runtime.clone(),
+        });
         let orchestrator = Orchestrator {
             db: self.db,
             remote_archive: self.remote_archive,
@@ -861,7 +880,9 @@ impl OrchestratorBuilder {
             start_attempts: Arc::default(),
             restart_resume_boot_pass_over: Arc::default(),
             fleet,
-            object_plane: Arc::new(crate::orchestrator::object_plane::ObjectPlaneState::default()),
+            residency_ports,
+            object_grant_signer,
+            object_plane,
             permission_responses: self.permission_responses,
             run_completions: self.run_completions,
             prompt_responses: self.prompt_responses,
@@ -892,7 +913,7 @@ impl OrchestratorBuilder {
             mcp_callback_port: self.mcp_callback_port,
             boot_at: self.boot_at,
             library: self.library,
-            runtime: tokio::runtime::Handle::try_current().ok(),
+            runtime,
             attached_ui: Arc::new(Mutex::new(AttachedUi::default())),
             vibe_state: self.vibe_state,
             embed_tx: Arc::new(Mutex::new(None)),
@@ -952,7 +973,7 @@ impl OrchestratorBuilder {
             upstream_sync: Arc::default(),
             build_service_children: Arc::new(Mutex::new(HashMap::new())),
             build_service_reconcile: Arc::new(Mutex::new(())),
-            build_service_runtime: Arc::new(Mutex::new(HashMap::new())),
+            build_service_runtime,
             compile_cache_service: Arc::new(RwLock::new(None)),
             codemap_refresh_in_flight: Arc::new(Mutex::new(HashSet::new())),
             session_reseed_fallback_attempted: Arc::new(Mutex::new(HashSet::new())),
@@ -1839,8 +1860,10 @@ pub struct Orchestrator {
     invoke_authority: Arc<std::sync::Mutex<Option<crate::operator_requests::InvokeAuthority>>>,
     /// Runner-owned persistent commit-addressed execution workspaces.
     pub fleet: Arc<crate::fleet::Fleet>,
+    residency_ports: Arc<ResidencyPorts>,
     /// Runtime-only object-channel credentials and staged managed-executor uploads.
-    pub object_plane: Arc<crate::orchestrator::object_plane::ObjectPlaneState>,
+    pub(crate) object_grant_signer: Arc<object_plane::grant_signer::GrantSigner>,
+    pub object_plane: Arc<cairn_core_base::object_plane::ObjectPlaneState>,
     /// Pool of long-lived Codex app-servers for EPHEMERAL CALLS (CAIRN-2549).
     /// Each pooled call is a `thread/start` on a shared process rather than a
     /// process of its own. Deliberately owned HERE and NOT in
@@ -2252,6 +2275,25 @@ fn default_host_memory() -> Arc<dyn crate::agent_process::memory::MemoryProbe> {
 }
 
 impl Orchestrator {
+    pub fn residency_ports(&self) -> &Arc<ResidencyPorts> {
+        &self.residency_ports
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_object_plane_for_test(
+        &mut self,
+        plane: Arc<cairn_core_base::object_plane::ObjectPlaneState>,
+    ) {
+        Arc::make_mut(&mut self.residency_ports).object_plane = plane.clone();
+        self.object_plane = plane;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_fleet_for_test(&mut self, fleet: Arc<crate::fleet::Fleet>) {
+        Arc::make_mut(&mut self.residency_ports).fleet = fleet.clone();
+        self.fleet = fleet;
+    }
+
     pub fn output_access(&self) -> cairn_core_base::execution_outputs::OutputAccess<'_> {
         cairn_core_base::execution_outputs::OutputAccess {
             db: &self.db,
@@ -3672,7 +3714,7 @@ impl Orchestrator {
         // The pass as a row, so its figures are one query rather than a log
         // search: `runner_events` where `kind = 'retention_pass'`.
         {
-            use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
+            use cairn_fleet::runner_events::{RunnerEvent, RunnerEventKind};
             self.fleet.runner_events().record(
                 RunnerEvent::new(RunnerEventKind::RetentionPass)
                     .cause(report.to_string())
@@ -4324,7 +4366,7 @@ impl Orchestrator {
     pub fn spawn_services_boot(&self) {
         let orch = self.clone();
         cairn_common::task::spawn(async move {
-            crate::project_services::supervisor::start_at_boot(&orch).await;
+            cairn_fleet::project_services::sources::start_at_boot(&orch).await;
         });
     }
 
@@ -4359,7 +4401,7 @@ impl Orchestrator {
             // After the catch-up, so project `launch` services start from the
             // base tip the runner has just brought current. Thread-owned
             // services started at boot (`spawn_services_boot`).
-            crate::project_services::supervisor::start_project_launch_services(&orch).await;
+            cairn_fleet::project_services::sources::start_project_launch_services(&orch).await;
             crate::orchestrator::base_branch_sync::spawn_base_branch_poll(&orch);
             // After the catch-up, so the store holds the commit this build came
             // from and the ancestry read can answer. Last, and paced, because
@@ -5210,40 +5252,6 @@ impl Orchestrator {
             );
         });
     }
-}
-
-/// Run `task` to completion in the background on `runtime`, or, given none, on
-/// a thread with a current-thread runtime of its own. Never blocks the caller.
-///
-/// Everything `task` spawns lands on the runtime `task` runs on, and is dropped
-/// mid-await when that runtime is. A runtime built here is dropped the moment
-/// `task` returns, so it suits only a task that spawns nothing meant to outlive
-/// it. Work that may spawn for others (a coalesced leader, a ref-retirement
-/// sweep) goes through [`Orchestrator::spawn_detached`], which supplies the
-/// orchestrator's own runtime. If the fallback runtime cannot be built, `task`
-/// never runs and `on_spawn_failure` is called in its place.
-#[track_caller]
-pub(crate) fn spawn_onto(
-    runtime: Option<&tokio::runtime::Handle>,
-    task: impl std::future::Future<Output = ()> + Send + 'static,
-    on_spawn_failure: impl FnOnce() + Send + 'static,
-) {
-    if let Some(runtime) = runtime {
-        cairn_common::task::spawn_on(runtime, task);
-        return;
-    }
-    std::thread::spawn(move || {
-        match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime.block_on(task),
-            Err(error) => {
-                log::error!("detached task: failed to build a runtime to run it on: {error}");
-                on_spawn_failure();
-            }
-        }
-    });
 }
 
 #[cfg(test)]

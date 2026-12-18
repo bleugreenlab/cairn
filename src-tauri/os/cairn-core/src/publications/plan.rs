@@ -113,7 +113,7 @@ pub(crate) fn builders_for(
             builders.avoid.push(machine.executor_id.clone());
             continue;
         }
-        match crate::fleet::publication_role_rejection(
+        match cairn_fleet::eligibility::publication_role_rejection(
             machine.role,
             machine.publish_isolation.as_ref(),
             &machine.publish_kinds,
@@ -152,8 +152,12 @@ pub(crate) fn settling_publishers(
         .filter(|machine| has_rust(machine))
         .filter(|machine| machine.role == MachineRole::PublishOnly)
         .filter(|machine| {
-            crate::fleet::publish_kind_refusal(machine.role, &machine.publish_kinds, custody.kind)
-                .is_none()
+            cairn_fleet::eligibility::publish_kind_refusal(
+                machine.role,
+                &machine.publish_kinds,
+                custody.kind,
+            )
+            .is_none()
         })
         .filter(|machine| {
             match machine

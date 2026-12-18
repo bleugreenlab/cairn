@@ -606,7 +606,8 @@ fn need_line(
     deployment: &Deployment,
     loads: Option<&Vec<LoadRow>>,
 ) -> String {
-    use cairn_core::internal::orchestrator::inference_control::{need_of, NeedBasis};
+    use cairn_core::internal::orchestrator::inference_control::need_of;
+    use cairn_inference::fit::DeploymentNeedBasis;
     const RESERVES: &str = "placement reserves this on each machine, and a start goes once each has this much free, draining only the checks that cover a shortfall";
     let need = need_of(
         &view.inventory,
@@ -641,13 +642,13 @@ fn need_line(
         ));
     }
     match &need.basis {
-        NeedBasis::Measured => format!(
+        DeploymentNeedBasis::Measured => format!(
             "- measured memory need: {each}; {RESERVES}\n"
         ),
-        NeedBasis::Stated => format!(
+        DeploymentNeedBasis::Stated => format!(
             "- memory need, as its profile states (`requirements.memory`): {each}; {RESERVES}, and its first load's measured footprint replaces it\n"
         ),
-        NeedBasis::Predicted(how) => format!(
+        DeploymentNeedBasis::Predicted(how) => format!(
             "- memory need, predicted because nothing is measured or stated: {each}, as {how}; {RESERVES}, and its first load's measured footprint replaces it\n"
         ),
     }
@@ -740,18 +741,16 @@ fn machine_line(
     let memory = match view.deployment_control.readings.get(machine.as_str()) {
         None => "no memory reading (not attached)".to_string(),
         Some(reading) => match reading.held(&deployment.id) {
-            cairn_core::internal::fleet::models::room::Attributed::Held(bytes) => {
+            cairn_fleet::model_room::Attributed::Held(bytes) => {
                 format!("its engine holds {} now", gib(bytes))
             }
-            cairn_core::internal::fleet::models::room::Attributed::Gone => {
+            cairn_fleet::model_room::Attributed::Gone => {
                 "its engine's recorded process is gone".to_string()
             }
-            cairn_core::internal::fleet::models::room::Attributed::Unmeasured => {
-                match reading.gpu_allocated_bytes {
-                    Some(bytes) => format!("GPU-allocated now {}", gib(bytes)),
-                    None => "its memory is unmeasured".to_string(),
-                }
-            }
+            cairn_fleet::model_room::Attributed::Unmeasured => match reading.gpu_allocated_bytes {
+                Some(bytes) => format!("GPU-allocated now {}", gib(bytes)),
+                None => "its memory is unmeasured".to_string(),
+            },
         },
     };
     format!(

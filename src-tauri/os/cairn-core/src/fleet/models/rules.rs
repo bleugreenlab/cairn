@@ -61,7 +61,7 @@ use serde::{Deserialize, Serialize};
 
 use super::requests::{Hold, HoldCause, Request, RequestId, RequestState, Wait};
 use super::settings::{relative, EffectiveSettings, Ms};
-use crate::fleet::pools::{Pool, PoolKey};
+use cairn_fleet::pools::{Pool, PoolKey};
 
 /// How long after a deployment placement released ended failed it is asked to
 /// stop again, so a head that cannot be reached is not sent a stop on every

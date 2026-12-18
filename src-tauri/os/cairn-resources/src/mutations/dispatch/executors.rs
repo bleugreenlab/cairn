@@ -550,22 +550,16 @@ pub(super) async fn dispatch(
                     );
                 }
                 if request.repaired == Some(true) {
-                    let epoch = cairn_core::internal::fleet::repair::mark_repaired(
-                        &orch.db.local,
-                        &executor_id,
-                    )
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
+                    let epoch = cairn_fleet::repair::mark_repaired(&orch.db.local, &executor_id)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
                     orch.fleet
                         .clear_preparation_refusals(&executor_id)
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
-                    let suites = cairn_core::internal::fleet::repair::forget_kills_on(
-                        &orch.db.local,
-                        &executor_id,
-                    )
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
+                    let suites = cairn_fleet::repair::forget_kills_on(&orch.db.local, &executor_id)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
                     applied.push(format!(
                         "declared repaired (repair {epoch}) — every check infrastructure-suppressed on this machine's environment or a fleet scope that includes it runs again, it is eligible again for projects it had failed to prepare, and the out-of-memory kills it held against {suites} suite(s) and their commands are forgotten; a MISSING build-prerequisite verdict still stands until the machine re-attaches"
                     ));

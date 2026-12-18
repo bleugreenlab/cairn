@@ -1,9 +1,11 @@
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::fleet::leases;
+use cairn_core::internal::fleet::leases::{lease_request, machine_of, unquiet};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_db::storage::executor_leases::{LeaseState, ReleaseCause};
+use cairn_fleet::drain_projection::LeaseView;
+use cairn_fleet::leases;
 use cairn_uri::CairnResource;
 
 #[derive(serde::Deserialize)]
@@ -67,7 +69,7 @@ pub(crate) async fn executor_lease_authority(
             "a lease is held by a node's work, and this request comes from no run".to_string(),
         ));
     };
-    let (executor_id, machine) = match leases::machine_of(orch, &name) {
+    let (executor_id, machine) = match machine_of(orch, &name) {
         Ok(found) => found,
         Err(error) => return Some(Prepared::Invalid(error)),
     };
@@ -82,7 +84,7 @@ pub(crate) async fn executor_lease_authority(
     {
         return None;
     }
-    Some(Prepared::Authority(leases::lease_request(
+    Some(Prepared::Authority(lease_request(
         orch,
         &executor_id,
         &machine,
@@ -92,7 +94,7 @@ pub(crate) async fn executor_lease_authority(
     )))
 }
 
-fn describe(view: &leases::LeaseView) -> String {
+fn describe(view: &LeaseView) -> String {
     let state = match view.lease.state {
         LeaseState::Active => "active (quiet)".to_string(),
         LeaseState::Quiescing => "quiescing: other work or model teardown is still finishing; start a benchmark only once it is active".to_string(),
@@ -121,7 +123,7 @@ pub(super) async fn dispatch(
         return Ok(None);
     };
     let fail = |error: String| build_failure(index, item, error);
-    let (executor_id, machine) = leases::machine_of(orch, name).map_err(fail)?;
+    let (executor_id, machine) = machine_of(orch, name).map_err(fail)?;
     let current = orch.fleet.active_lease(&executor_id);
     let operator = callback.is_desktop_operator();
     let asker = if operator {
@@ -137,7 +139,7 @@ pub(super) async fn dispatch(
                 .map_err(fail)?,
         ))
     };
-    let holds = |view: &leases::LeaseView| {
+    let holds = |view: &LeaseView| {
         asker
             .as_ref()
             .is_some_and(|(_, asker)| view.family.contains(&asker.job_id))
@@ -165,7 +167,7 @@ pub(super) async fn dispatch(
                     acquire.reason.trim()
                 )));
             }
-            let request = leases::lease_request(
+            let request = lease_request(
                 orch,
                 &executor_id,
                 &machine,
@@ -228,7 +230,7 @@ pub(super) async fn dispatch(
             };
             let mut said = format!("Acquired. {}", describe(&view));
             if view.lease.state == LeaseState::Quiescing {
-                if let Ok(still) = leases::unquiet(orch, &view).await {
+                if let Ok(still) = unquiet(orch, &view).await {
                     for line in still.batches.iter().chain(&still.inference) {
                         said.push_str(&format!("\n- still running: {line}"));
                     }

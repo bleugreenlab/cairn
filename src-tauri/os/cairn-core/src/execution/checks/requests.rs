@@ -9,7 +9,7 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_platform::stack::off_frame;
 
 use super::{ManualCheckError, ManualCheckProgressUpdate, ManualCheckRevision};
-pub use crate::execution::selection::RequestedSelection;
+use cairn_fleet::check_declaration::RequestedSelection;
 
 mod answered;
 mod delivery;
@@ -899,7 +899,9 @@ async fn carry_clause(orch: &Orchestrator, db: &LocalDb, owner: &str) -> Option<
         "commits"
     };
     let wave = match crate::execution::checks_turn_end::wave_active_at(db, owner, &head).await {
-        Ok(true) => "a review wave is active on this head. On an unchanged replay its unfinished lanes keep running against the original head; on a changed replay the wave is superseded and cancellation is requested. Those lanes do not directly answer for the new head",
+        Ok(true) => {
+            "a review wave is active on this head. On an unchanged replay its unfinished lanes keep running against the original head; on a changed replay the wave is superseded and cancellation is requested. Those lanes do not directly answer for the new head"
+        }
         Ok(false) => "no review wave is active on this head",
         Err(_) => "could not tell whether a review wave is active on this head",
     };
@@ -1362,7 +1364,7 @@ pub(super) async fn leave_for_next_boot(orch: &Orchestrator, db: &LocalDb, id: &
 async fn leave_running(
     db: &LocalDb,
     row: &CheckRequestRow,
-    left: &crate::fleet::LeftRunningAttempt,
+    left: &cairn_fleet::execution_lifetime::LeftRunningAttempt,
 ) {
     let waiting = format!(
         "left running on {} when its runner stopped at {}; the next runner adopts the lane and settles with what it produces",
@@ -1457,7 +1459,7 @@ async fn drive_fresh(
     };
     let seat = match &judge {
         Some(judge) => super::ManualSeat::Requested(judge),
-        None => super::ManualSeat::Chosen(crate::fleet::seat::CheckSeat::Ordinary),
+        None => super::ManualSeat::Chosen(cairn_fleet::seat::CheckSeat::Ordinary),
     };
     let (progress, writer) = progress_writer(orch, db.clone(), id.to_string());
     let result = off_frame(|| {
@@ -2699,11 +2701,14 @@ fn render_standing(row: &CheckRequestRow, include_refusal: bool) -> String {
             (Some(waiting), _) => waiting.clone(),
             (None, Some(machine)) => {
                 match row.diagnostic.as_deref().filter(|text| {
-                    text.starts_with("running on ") || text.starts_with("joined ")
-                }) {
-                    Some(diagnostic) => diagnostic.to_string(),
-                    None => format!("running on [{machine}](cairn://executors/{machine}), slot pending since {}", clock(row.state_since_ms)),
-                }
+                        text.starts_with("running on ") || text.starts_with("joined ")
+                    }) {
+                        Some(diagnostic) => diagnostic.to_string(),
+                        None => format!(
+                            "running on [{machine}](cairn://executors/{machine}), slot pending since {}",
+                            clock(row.state_since_ms)
+                        ),
+                    }
             }
             (None, None) => format!("running since {}", clock(row.state_since_ms)),
         },

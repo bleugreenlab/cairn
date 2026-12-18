@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cairn_fleet::project_services::machine::PlacedFacade;
 
 use crate::gateway::{
     McpCallOutcome, McpConnectionStatus, McpGateway, McpProgress, McpProgressSink, McpResourceDef,
-    McpTaskOutcome, McpToolCallResult, McpToolCatalog, PlacedFacade,
+    McpTaskOutcome, McpToolCallResult, McpToolCatalog,
 };
 use crate::security::{BrokeredMcpConfig, Crossing, DetectionReport, Sanitizer};
 
@@ -355,7 +356,6 @@ impl McpGateway for UntrustedGateway {
 mod tests {
     use super::*;
     use crate::config::mcp_servers::McpServerConfig;
-    use crate::gateway::McpToolDef;
     use crate::security::{registry, SecretCategory, SecretGuard, SecretId, SecretMaterial};
     use cairn_common::read::ImageBlock;
     use std::collections::HashMap;
@@ -402,7 +402,7 @@ mod tests {
         ) -> Result<McpToolCatalog, String> {
             Ok(McpToolCatalog {
                 protocol_version: None,
-                tools: vec![McpToolDef {
+                tools: vec![cairn_fleet::project_services::machine::McpToolDef {
                     name: "search".to_string(),
                     description: Some(serialized_echo()),
                     input_schema: serde_json::json!({

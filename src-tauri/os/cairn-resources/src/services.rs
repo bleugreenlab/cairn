@@ -5,12 +5,13 @@ use cairn_uri::{
 };
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::project_services::declaration::ServiceListing;
-use cairn_core::internal::project_services::log::{self, LogKind, LogRow};
-use cairn_core::internal::project_services::supervisor::{self, ServiceRef, ServiceStatus};
-use cairn_core::internal::project_services::{
-    project_id_for_key, schedule, thread_store, ServiceOwner, CONFINEMENT_NOTE,
-};
+use cairn_core::internal::project_services::supervisor;
+use cairn_core::internal::project_services::{project_id_for_key, thread_store, CONFINEMENT_NOTE};
+use cairn_fleet::project_services::declaration::ServiceListing;
+use cairn_fleet::project_services::log::{self, LogKind, LogRow};
+use cairn_fleet::project_services::state::ServiceRef;
+use cairn_fleet::project_services::types::ServiceStatus;
+use cairn_fleet::project_services::{schedule, ServiceOwner};
 
 const DEFAULT_LOG_LIMIT: usize = 100;
 const MAX_LOG_LIMIT: usize = 1_000;
@@ -313,7 +314,7 @@ async fn schedule_block(
             Some(retry) => format!(
                 "retrying ({} of {})",
                 retry.refusals,
-                supervisor::PLACEMENT_RETRIES
+                cairn_fleet::project_services::types::PLACEMENT_RETRIES
             ),
             None => row.last_status.as_deref().unwrap_or("-").to_string(),
         };
@@ -372,7 +373,7 @@ fn log_line(row: &LogRow) -> String {
     format!("- {when} [{}] g{} {}\n", row.kind, row.generation, row.text)
 }
 
-fn recent_calls(calls: &[supervisor::CallRecord]) -> String {
+fn recent_calls(calls: &[cairn_fleet::project_services::types::CallRecord]) -> String {
     if calls.is_empty() {
         return "None since this runner started.\n".to_string();
     }
@@ -455,7 +456,7 @@ pub(crate) async fn read_service(
                 listings.into_iter().find(|listing| listing.id == service),
             )
         });
-    let status = target.status(orch);
+    let status = target.status(&orch.project_services.supervisor);
     let mut out = format!("# Service `{service}` — {project}\n\n");
     match &declared {
         Ok((revision, Some(listing))) => match &listing.declaration {
@@ -504,13 +505,13 @@ pub(crate) async fn read_thread_service(
                     return Err(format!(
                         "`version` must be a positive integer, not `{}`",
                         param.value
-                    ))
+                    ));
                 }
             },
             other => {
                 return Err(format!(
                     "Query parameter `{other}` is not supported on a thread service"
-                ))
+                ));
             }
         }
     }
@@ -536,7 +537,7 @@ pub(crate) async fn read_thread_service(
             None => "null".to_string(),
         });
     }
-    let status = target.status(orch);
+    let status = target.status(&orch.project_services.supervisor);
     let serving = serving_version(&db, &target.owner, service, status.as_ref()).await;
     let mut out = format!("# Service `{service}` — {uri}\n\n");
     match &row {
@@ -560,8 +561,7 @@ pub(crate) async fn read_thread_service(
             out.push_str(&format!(
                 "\n- Source: {}\n- Entry: {}\n",
                 short(&row.source_hash),
-                text("entry")
-                    .unwrap_or(cairn_core::internal::project_services::declaration::DEFAULT_ENTRY)
+                text("entry").unwrap_or(cairn_fleet::project_services::declaration::DEFAULT_ENTRY)
             ));
             if let Some(files) = row.data.get("files").and_then(serde_json::Value::as_object) {
                 out.push_str("- Files:");
@@ -609,7 +609,7 @@ pub(crate) async fn read_status(
         Ok(target) => target,
         Err(error) => return Err(error),
     };
-    let status = target.status(orch);
+    let status = target.status(&orch.project_services.supervisor);
     let serving = match owning_db(orch, &target).await {
         Ok(db) => serving_version(&db, &target.owner, service, status.as_ref()).await,
         Err(_) => None,
@@ -654,7 +654,7 @@ pub(crate) async fn log_page(
                     return Err(format!(
                         "`since` must be unix milliseconds, not `{}`",
                         param.value
-                    ))
+                    ));
                 }
             },
             "offset" => match param.value.parse::<usize>() {
@@ -663,7 +663,7 @@ pub(crate) async fn log_page(
                     return Err(format!(
                         "`offset` must be a non-negative integer, not `{}`",
                         param.value
-                    ))
+                    ));
                 }
             },
             "limit" => match param.value.parse::<usize>() {
@@ -672,7 +672,7 @@ pub(crate) async fn log_page(
                     return Err(format!(
                         "`limit` must be a positive integer, not `{}`",
                         param.value
-                    ))
+                    ));
                 }
             },
             "kind" => match LogKind::parse(&param.value) {
@@ -681,13 +681,13 @@ pub(crate) async fn log_page(
                     return Err(format!(
                         "`kind` must be lifecycle, stderr, or call, not `{}`",
                         param.value
-                    ))
+                    ));
                 }
             },
             other => {
                 return Err(format!(
                     "Query parameter `{other}` is not supported on a service log"
-                ))
+                ));
             }
         }
     }

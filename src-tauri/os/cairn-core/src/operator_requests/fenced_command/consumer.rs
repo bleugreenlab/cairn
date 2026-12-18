@@ -17,7 +17,7 @@ use cairn_common::requests::{
 use cairn_db::storage::requests as store;
 
 use super::declared::{self, Standing};
-use super::{filed_sandbox, GrantMarker, GrantRecord, OperatorAct, ACTOR, KIND};
+use super::{filed_sandbox, OperatorAct, ACTOR, KIND};
 use crate::node_scratch::NodeScratch;
 use crate::operator_requests::registry::{
     ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer,
@@ -28,6 +28,7 @@ use crate::orchestrator::landing::transaction::{
     land_request_commit, RequestCheckout, RequestLandingError,
 };
 use crate::orchestrator::Orchestrator;
+use cairn_fleet::execution_lifetime::{GrantMarker, GrantRecord};
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 

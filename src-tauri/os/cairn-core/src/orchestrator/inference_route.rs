@@ -49,8 +49,8 @@ use super::Orchestrator;
 use crate::fleet::models::requests::RequestState;
 use crate::fleet::models::settings::Ms;
 use crate::fleet::models::{self, RequestHandle};
-use crate::fleet::pools::PoolKey;
 use cairn_core_base::storage::run_db_blocking;
+use cairn_fleet::pools::PoolKey;
 
 /// How long one engine probe may take.
 const MEASURE_TIMEOUT: Duration = Duration::from_secs(3);

@@ -16,13 +16,13 @@ use serde_json::Value;
 
 use super::handoff::{
     answerer_label, issue_id_for_run, recompute_issue_status_for_issue, yield_turn_for_host,
-    WithdrawalCause,
 };
 use crate::runs::host_wait_successor::{
     continue_into_host_wait_successor, ensure_host_wait_successor_conn, record_resume_error,
     start_inline_host_wait_successor, HostWaitAnswer, HostWaitContinuation, HostWaitKind,
     HostWaitSuccessor,
 };
+use cairn_core_base::handoff::WithdrawalCause;
 
 /// What the agent reads for a question that outlived the inline budget.
 ///

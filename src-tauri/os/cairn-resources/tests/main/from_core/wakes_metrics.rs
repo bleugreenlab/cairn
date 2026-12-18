@@ -297,8 +297,8 @@ async fn metric_projection_bounds_trends_and_seeks_past_reading_ties() {
 #[tokio::test]
 async fn a_services_push_follows_its_owner_by_id_not_by_name() {
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
-    use cairn_core::internal::project_services::authority::{ServiceRun, ServiceRunRole};
-    use cairn_core::internal::project_services::ServiceOwner;
+    use cairn_fleet::project_services::runs::{ServiceRun, ServiceRunRole};
+    use cairn_fleet::project_services::ServiceOwner;
 
     let (orch, db) = fixture("metrics-service-owner.db").await;
     let request = thread_read_request("run-exec");

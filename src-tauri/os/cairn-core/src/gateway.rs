@@ -18,9 +18,9 @@
 
 use async_trait::async_trait;
 use cairn_common::read::ImageBlock;
+use cairn_fleet::project_services::machine::{McpToolDef, PlacedFacade};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::security::BrokeredMcpConfig;
 
@@ -143,29 +143,6 @@ fn count(value: f64) -> String {
 /// caller keeps only the latest.
 pub type McpProgressSink = Arc<dyn Fn(McpProgress) + Send + Sync>;
 
-/// A bidirectional byte stream suitable for an MCP client transport.
-pub trait DuplexIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
-
-impl<T> DuplexIo for T where T: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
-
-/// Factory for a machine-local MCP facade reached through service placement.
-///
-/// The gateway asks for a stream only when its machine-scoped pool has no live
-/// connection. Core owns placement; transport owns the MCP protocol lifecycle.
-#[async_trait]
-pub trait PlacedFacade: Send + Sync {
-    /// Stable identity used by the gateway connection pool.
-    fn key(&self) -> &str;
-
-    /// What a person calls the facade in the gateway's own diagnostics.
-    fn label(&self) -> String {
-        self.key().to_string()
-    }
-
-    /// Open a fresh byte stream to the facade process on that machine.
-    async fn open(&self) -> Result<Box<dyn DuplexIo>, String>;
-}
-
 /// The result of a proxied external MCP `tools/call`.
 ///
 /// `text` is the flattened textual content. `images` carries any image content
@@ -228,21 +205,6 @@ pub enum McpTaskOutcome {
     Complete(McpToolCallResult),
     Failed { message: String },
     Cancelled,
-}
-
-/// A tool advertised by an external MCP server.
-///
-/// These definitions are untrusted server content. They may be persisted in
-/// the bound catalog store and returned by authorized resource reads, but never
-/// rendered into trusted prompt instructions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct McpToolDef {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// JSON Schema for the tool's arguments (the `inputSchema`), surfaced so the
-    /// agent can construct a correct `run` payload.
-    pub input_schema: serde_json::Value,
 }
 
 /// A complete `tools/list` catalog and its server-provided cache hints.

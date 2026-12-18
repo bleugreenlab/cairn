@@ -32,10 +32,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
 use crate::orchestrator::Orchestrator;
 use crate::resume_timing::ResumeTimingEvent;
 use cairn_core_base::storage::{run_db_blocking, RowExt};
+use cairn_fleet::runner_events::{RunnerEvent, RunnerEventKind};
 
 /// A tail that takes at least this long from its turn's settle to its end is
 /// recorded as a `turn_end_tail_slow` runner event. Ordinary days produce a few

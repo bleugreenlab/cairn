@@ -93,7 +93,7 @@ impl Orchestrator {
             log::info!("{line}");
         }
         if !dry_run {
-            use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
+            use cairn_fleet::runner_events::{RunnerEvent, RunnerEventKind};
             self.fleet.runner_events().record(
                 RunnerEvent::new(RunnerEventKind::ClaudeTranscriptRetention)
                     .cause(line)

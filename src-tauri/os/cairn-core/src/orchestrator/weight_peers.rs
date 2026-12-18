@@ -3,7 +3,7 @@
 //!
 //! Just before a start is sent to its head, every pinned file the head does
 //! not already hold is matched against what the other attached machines
-//! report holding ([`crate::fleet::inference::Holdings`]): the same repo,
+//! report holding ([`cairn_fleet::model_room::Holdings`]): the same repo,
 //! revision (or a ref resolving to the held commit) and path, at exactly the
 //! pinned size. Holders are ranked by how many of the start's files they
 //! hold, so one holder serves most of them and one reach probe covers them,
@@ -27,7 +27,7 @@ use cairn_inference::render::cache_dir;
 use cairn_inference::InferenceProfile;
 
 use super::inference_control::Heads;
-use crate::fleet::inference::{Holdings, PeerHolder};
+use cairn_fleet::model_room::{Holdings, PeerHolder};
 
 /// How many holders each file is offered from.
 pub(crate) const HOLDERS_PER_FILE: usize = 2;

@@ -1,3 +1,10 @@
+use cairn_core_base::callback_binding::{bind_request_to_run, constant_time_eq};
+
+#[cfg(test)]
+use cairn_core_base::callback_binding::{
+    hold_to_machine_credential, hold_to_run_less_process, RUN_LESS_TOOLS,
+};
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +20,9 @@ use cairn_models::session::mcp::{McpServer, McpTransport};
 use crate::orchestrator::Orchestrator;
 use crate::security::broker::CredentialSource;
 use crate::security::lease::{
-    leases, CredentialLease, LeaseAudience, LeaseDenied, LeaseId, LeaseTerms, Presented,
+    leases, CredentialLease, LeaseDenied, LeaseId, LeaseTerms, Presented,
 };
+use cairn_common::security::LeaseAudience;
 
 pub fn bearer_for_attachment(
     orch: &Orchestrator,
@@ -93,27 +101,6 @@ pub fn relay_audience(executor_id: &str) -> LeaseAudience {
     LeaseAudience::process(format!("executor-relay:{executor_id}"))
 }
 
-// WHY: Codex stamps a thread even on non-pooled calls; discard it so that it cannot reattribute the authenticated run.
-pub fn bind_request_to_run(
-    request: &mut crate::callback::types::McpCallbackRequest,
-    run_id: &str,
-) -> Result<(), String> {
-    request.thread_id = None;
-    match request
-        .run_id
-        .as_deref()
-        .filter(|claimed| !claimed.is_empty())
-    {
-        Some(claimed) if claimed != run_id => Err(format!(
-            "this credential speaks for run {run_id}, and the request claims run {claimed}"
-        )),
-        _ => {
-            request.run_id = Some(run_id.to_string());
-            Ok(())
-        }
-    }
-}
-
 pub const POOLED_CODEX_RUN_SENTINEL: &str = "codex-pooled-app-server";
 
 pub fn bind_request_to_pool_thread(
@@ -172,125 +159,12 @@ pub fn bind_request(
     }
 }
 
-pub(crate) const RUN_LESS_TOOLS: &[&str] = &[
-    "read_batch",
-    "read_resource",
-    "read_issue_resource",
-    "watch",
-    "process_info",
-];
-
-fn lone_append(
-    request: &crate::callback::types::McpCallbackRequest,
-) -> Option<(cairn_uri::CairnResource, &serde_json::Value)> {
-    if request.tool != "write" {
-        return None;
-    }
-    let batch = request.payload.as_object()?;
-    let unset = |key: &str, value: &serde_json::Value| {
-        key == "changes"
-            || key == cairn_common::protocol::CALLBACK_ORIGIN_KEY
-            || value.is_null()
-            || (key != "commit_msg" && *value == serde_json::Value::Bool(false))
-    };
-    if !batch.iter().all(|(key, value)| unset(key, value)) {
-        return None;
-    }
-    let [change] = batch.get("changes")?.as_array()?.as_slice() else {
-        return None;
-    };
-    let change = change.as_object()?;
-    if change
-        .keys()
-        .any(|key| !matches!(key.as_str(), "target" | "mode" | "payload"))
-        || change.get("mode")?.as_str()? != "append"
-    {
-        return None;
-    }
-    let target = cairn_uri::parse_uri(change.get("target")?.as_str()?)?;
-    Some((target, change.get("payload")?))
-}
-
-pub(crate) fn lone_content_append(
-    request: &crate::callback::types::McpCallbackRequest,
-) -> Option<cairn_uri::CairnResource> {
-    let (target, payload) = lone_append(request)?;
-    let payload = payload.as_object()?;
-    (payload.len() == 1 && payload.get("content").is_some_and(|c| c.is_string())).then_some(target)
-}
-
-pub fn is_message_collection(target: &cairn_uri::CairnResource) -> bool {
-    use cairn_uri::CairnResource as R;
-    match target {
-        R::IssueMessages { .. } | R::NodeMessages { .. } | R::TaskMessages { .. } => true,
-        R::Thread { path, .. } => matches!(
-            path.iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice(),
-            ["messages"] | ["task", _, "messages"]
-        ),
-        _ => false,
-    }
-}
-
-fn hold_run_less(
-    request: &mut crate::callback::types::McpCallbackRequest,
-    holder: &str,
-    also_admits: impl Fn(&crate::callback::types::McpCallbackRequest) -> bool,
-) -> Result<(), String> {
-    request.thread_id = None;
-    if let Some(claimed) = request
-        .run_id
-        .as_deref()
-        .filter(|claimed| !claimed.is_empty())
-    {
-        return Err(format!(
-            "{holder} speaks for no run, and the request claims run {claimed}"
-        ));
-    }
-    let admitted = RUN_LESS_TOOLS.contains(&request.tool.as_str())
-        || lone_content_append(request).is_some_and(|target| is_message_collection(&target))
-        || also_admits(request);
-    if !admitted {
-        return Err(format!(
-            "{holder} speaks for no run: it can read cairn:// resources, watch, and post a \
-             message to a /messages collection, not make this `{}` call. Make it from a Cairn \
-             run, or as the operator in the desktop app",
-            request.tool
-        ));
-    }
-    request.run_id = None;
-    request.origin = Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal);
-    Ok(())
-}
-
-pub fn hold_to_machine_credential(
-    request: &mut crate::callback::types::McpCallbackRequest,
-) -> Result<(), String> {
-    hold_run_less(request, "the machine credential", |_| false)
-}
-
-pub fn hold_to_run_less_process(
-    request: &mut crate::callback::types::McpCallbackRequest,
-) -> Result<(), String> {
-    hold_run_less(request, "this process", |request| {
-        lone_append(request).is_some_and(|(target, payload)| {
-            matches!(target, cairn_uri::CairnResource::DevLaunchTicket)
-                && payload
-                    .as_object()
-                    .is_some_and(|payload| payload.is_empty())
-        })
-    })
-}
-
 const AGENT_MCP_ROLE: &str = "agent-mcp";
 
 const BEARER_LIFETIME_SECS: i64 = 30 * 24 * 60 * 60;
 
 const TOMBSTONE_RETENTION_SECS: i64 = 24 * 60 * 60;
 
-// WHY: The scrub registry is process-wide, so independent books must never reuse a registration identity.
 static BEARER_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> i64 {
@@ -338,16 +212,6 @@ fn strip_port(host: &str) -> &str {
 
 fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
-}
-
-pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |difference, (l, r)| difference | (l ^ r))
-        == 0
 }
 
 fn format_time(at: i64) -> String {
@@ -720,7 +584,6 @@ impl RunBearerBook {
         Ok(scope)
     }
 
-    // WHY: Drop lineage roots under the book lock before publishing revocation so a new connection cannot be admitted in between.
     #[cfg(unix)]
     fn drop_roots(state: &mut BookState, scope: &BearerScope) {
         drop(state.roots.remove(scope));

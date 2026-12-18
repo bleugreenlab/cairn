@@ -1,114 +1,28 @@
 //! The object-plane inventory is evidence from one enrolled link, never a
 //! fact carried over to its replacement.
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use cairn_common::executor_protocol::{
-    BlobServing, ExecutorMessage, GitObjectFormat, ObjectServeOutcome, ObjectTransferCoordinate,
-    RepositoryIdentity, EXECUTOR_PROGRESS_FRESHNESS_MS,
+    BlobServing, ExecutorMessage, GitObjectFormat, ObjectServeOutcome, RepositoryIdentity,
+    EXECUTOR_PROGRESS_FRESHNESS_MS,
 };
 use cairn_common::identity::PrincipalRef;
 use cairn_common::object_grant::{proof_key_thumbprint, ObjectGrantRefusal, ALG_ED25519};
 use cairn_config::fleet::{FleetConfig, ObjectMirrorSettings};
 
-use super::{
-    link_clock, residency_routes::judge_link, unix_time_ms, ExecutorConnectionState, Fleet,
-};
-use crate::orchestrator::{
-    object_plane::{ObjectPlaneState, REPLICATION_TTL},
-    Orchestrator,
-};
+use super::{link_clock, ExecutorConnectionState, Fleet};
+use crate::orchestrator::Orchestrator;
+use cairn_core_base::object_plane::{ObjectPlaneState, REPLICATION_TTL};
+use cairn_fleet::connection::judge_link;
+use cairn_fleet::unix_time_ms;
 
 const COALESCE_FOR: Duration = Duration::from_millis(250);
-const MAX_PENDING_PER_MIRROR: usize = 4096;
-
-#[derive(Default)]
-pub(super) struct ObjectLink(Mutex<LinkState>);
-
-#[derive(Default)]
-struct LinkState {
-    revoked: bool,
-    opt_out_sent: bool,
-    proof_jkt: Option<String>,
-    mirror: Option<Mirror>,
-    /// This link was assigned as a mirror at some point in its generation.
-    /// Opt-out takes `mirror`, ending routes and replication, but the revoked
-    /// mirror then flushes the outcomes of grants it was already serving; its
-    /// authenticated reports are journaled until the generation ends.
-    drains_reports: bool,
-}
-
-struct Mirror {
-    caps: ObjectMirrorSettings,
-    keys: Vec<cairn_common::object_grant::VerifyingKey>,
-    serving: Option<BlobServing>,
-    holdings: HashMap<RepositoryIdentity, HashSet<String>>,
-    pending: HashMap<RepositoryIdentity, BTreeMap<String, Replication>>,
-    flush_scheduled: bool,
-}
-
-enum Replication {
-    Queued,
-    InFlight {
-        coordinate: ObjectTransferCoordinate,
-        expires: Instant,
-    },
-}
-
-impl Mirror {
-    fn holds(&self, repository: &RepositoryIdentity, commit: &str) -> bool {
-        self.holdings
-            .get(repository)
-            .is_some_and(|held| held.contains(commit))
-    }
-
-    fn enqueue(&mut self, repository: &RepositoryIdentity, commit: &str) -> bool {
-        let now = Instant::now();
-        self.pending.retain(|_, commits| {
-            commits.retain(|_, state| !matches!(state, Replication::InFlight { expires, .. } if *expires <= now));
-            !commits.is_empty()
-        });
-        if self.holds(repository, commit)
-            || self.pending.values().map(BTreeMap::len).sum::<usize>() >= MAX_PENDING_PER_MIRROR
-        {
-            return false;
-        }
-        let commits = self.pending.entry(repository.clone()).or_default();
-        if commits.contains_key(commit) {
-            return false;
-        }
-        commits.insert(commit.to_owned(), Replication::Queued);
-        !std::mem::replace(&mut self.flush_scheduled, true)
-    }
-
-    fn acknowledge(
-        &mut self,
-        plane: &ObjectPlaneState,
-        repository: &RepositoryIdentity,
-        commit: &str,
-    ) {
-        if let Some(commits) = self.pending.get_mut(repository) {
-            if let Some(Replication::InFlight { coordinate, .. }) = commits.remove(commit) {
-                revoke_pull(plane, &coordinate);
-            }
-            if commits.is_empty() {
-                self.pending.remove(repository);
-            }
-        }
-    }
-}
-
-fn revoke_pull(plane: &ObjectPlaneState, coordinate: &ObjectTransferCoordinate) {
-    plane.revoke_request(
-        &coordinate.request_id,
-        &coordinate.attempt_id,
-        &coordinate.executor_id,
-        coordinate.connection_generation,
-    );
-}
+use cairn_fleet::object_link::{revoke_pull, Mirror, Replication};
 
 #[derive(Clone)]
 pub(super) struct MirrorOptIn {
@@ -124,7 +38,7 @@ impl MirrorOptIn {
 
     fn permits(&self, entry: &ExecutorConnectionState, repository: &RepositoryIdentity) -> bool {
         self.matches(entry)
-            && super::requirements::projects_serve(&self.projects, &repository.project_id)
+            && cairn_fleet::eligibility::projects_serve(&self.projects, &repository.project_id)
     }
 }
 
@@ -177,35 +91,6 @@ fn valid_serving(serving: &BlobServing) -> bool {
 }
 
 impl Fleet {
-    pub(super) fn attach_object_route(
-        &self,
-        orch: &Orchestrator,
-        request: &cairn_common::executor_protocol::CellRequest,
-        selected: &super::SelectedExecutor,
-        message: &mut ExecutorMessage,
-    ) -> Option<crate::orchestrator::object_plane::PendingObjectRoute> {
-        if selected.colocated {
-            return None;
-        }
-        let routes = match message {
-            ExecutorMessage::Granted { object_routes, .. }
-            | ExecutorMessage::ResidencyRequest { object_routes, .. } => object_routes,
-            _ => return None,
-        };
-        let pending =
-            orch.mint_object_routes(request, &selected.executor_id, selected.generation, routes)?;
-        // An optional route must not make a previously valid launch too big.
-        if super::drain_projection::validate_launch_frame(message).is_err() {
-            match message {
-                ExecutorMessage::Granted { object_routes, .. }
-                | ExecutorMessage::ResidencyRequest { object_routes, .. } => object_routes.clear(),
-                _ => unreachable!(),
-            }
-            return None;
-        }
-        Some(pending)
-    }
-
     pub(super) fn hydrate_object_mirrors(&self, config: &FleetConfig) {
         *self.object_mirror_settings.lock().unwrap() = Some(
             config
@@ -498,19 +383,36 @@ impl Fleet {
     }
 }
 
+impl Fleet {
+    pub(crate) fn schedule_object_replication(
+        &self,
+        plane: &std::sync::Arc<ObjectPlaneState>,
+        runtime: Option<&tokio::runtime::Handle>,
+        repository: &RepositoryIdentity,
+        commit: &str,
+    ) {
+        let queued = self.queue_replication(repository, commit);
+        if !queued.is_empty() {
+            let fleet = self.clone();
+            let plane = plane.clone();
+            cairn_common::task::spawn_onto(
+                runtime,
+                async move {
+                    tokio::time::sleep(COALESCE_FOR).await;
+                    for (id, generation) in queued {
+                        fleet.send_replication(&plane, &id, generation);
+                    }
+                },
+                || {},
+            );
+        }
+    }
+}
+
 impl Orchestrator {
     pub fn replicate_object_commit(&self, repository: &RepositoryIdentity, commit: &str) {
-        let queued = self.fleet.queue_replication(repository, commit);
-        if !queued.is_empty() {
-            let fleet = self.fleet.clone();
-            let plane = self.object_plane.clone();
-            self.spawn_detached(async move {
-                tokio::time::sleep(COALESCE_FOR).await;
-                for (id, generation) in queued {
-                    fleet.send_replication(&plane, &id, generation);
-                }
-            });
-        }
+        self.residency_ports()
+            .replicate_object_commit(repository, commit);
     }
 
     /// The fleet's inspections, each assigned mirror's carrying its grant
@@ -564,11 +466,7 @@ impl Orchestrator {
             None => return,
         };
         let keys = if configured_mirrors {
-            match self
-                .object_plane
-                .grant_signer
-                .keys(&self.object_grant_issuer())
-            {
+            match self.object_grant_signer.keys(&self.object_grant_issuer()) {
                 Ok(keys) => Some(keys),
                 Err(error) => {
                     log::warn!("Object mirror signing is unavailable: {error}");
@@ -662,12 +560,12 @@ mod tests {
         selected_executor,
         tests::{fleet_entry_at, targeted_request, test_orchestrator},
     };
-    use crate::orchestrator::object_plane::grant_events::GrantEventJournal;
     use cairn_common::executor_protocol::{
         ObjectServeEvent, RepositoryLocator, ResidencyFence, ResidencyHolder, ResidencyOperation,
         ResidencyRuntimeConfig,
     };
     use cairn_common::object_grant::VerifyingKey;
+    use cairn_core_base::object_plane::grant_events::GrantEventJournal;
     use tokio::sync::mpsc;
 
     const MIRROR: &str = "mirror";
@@ -918,7 +816,7 @@ mod tests {
         let mut orch = test_orchestrator(dir.path()).await;
         let mut plane = ObjectPlaneState::default();
         plane.grant_events = GrantEventJournal::with_capacity(1);
-        orch.object_plane = std::sync::Arc::new(plane);
+        orch.replace_object_plane_for_test(std::sync::Arc::new(plane));
         let _requester = attach(&orch.fleet, REQUESTER);
         let registered = || {
             orch.fleet.lock_connections()[REQUESTER]
@@ -965,11 +863,10 @@ mod tests {
         let mut orch = test_orchestrator(dir.path()).await;
         let mut plane = ObjectPlaneState::default();
         plane.grant_events = GrantEventJournal::with_capacity(1);
-        orch.object_plane = std::sync::Arc::new(plane);
+        orch.replace_object_plane_for_test(std::sync::Arc::new(plane));
         crate::security::secret_store::open_for_test();
         let keys = orch
-            .object_plane
-            .grant_signer
+            .object_grant_signer
             .keys(&orch.object_grant_issuer())
             .unwrap();
         let _mirror = attach(&orch.fleet, MIRROR);
@@ -1013,7 +910,12 @@ mod tests {
         let mut message = frame();
         let pending = orch
             .fleet
-            .attach_object_route(&orch, &request, &selected, &mut message)
+            .attach_object_route(
+                orch.residency_ports().as_ref(),
+                &request,
+                &selected,
+                &mut message,
+            )
             .unwrap();
         let ExecutorMessage::ResidencyRequest { object_routes, .. } = &message else {
             unreachable!();
@@ -1025,7 +927,12 @@ mod tests {
         let mut unrouted = frame();
         assert!(orch
             .fleet
-            .attach_object_route(&orch, &request, &selected, &mut unrouted)
+            .attach_object_route(
+                orch.residency_ports().as_ref(),
+                &request,
+                &selected,
+                &mut unrouted
+            )
             .is_none());
         selected.sender.send(unrouted).unwrap();
         assert!(
@@ -1045,7 +952,12 @@ mod tests {
         let mut message = frame();
         let pending = orch
             .fleet
-            .attach_object_route(&orch, &request, &selected, &mut message)
+            .attach_object_route(
+                orch.residency_ports().as_ref(),
+                &request,
+                &selected,
+                &mut message,
+            )
             .unwrap();
         selected.sender.send(message).unwrap();
         pending.delivered(&orch.object_plane);

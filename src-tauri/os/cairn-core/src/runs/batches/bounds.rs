@@ -1,28 +1,6 @@
 //! Time bounds shared by routed batches and host invocations.
 
-/// The largest kill bound a `run` item may carry. "Too long" has exactly one
-/// authority — the batch ceiling — and this is that ceiling expressed as an
-/// item budget, so an item can never be killed by a quieter bound underneath the
-/// one the batch already enforces.
-pub const MAX_RUN_ITEM_TIMEOUT_MS: u32 = cairn_common::run_contract::RUN_BATCH_CEILING_MS;
-
-/// The single clamp that turns a requested `timeout` into a real kill bound.
-///
-/// `None` means "run to completion": the item is bounded only by the batch
-/// ceiling, which is the same loud guard a never-exiting command already hits.
-/// An explicit value is honored up to that ceiling and never converted into
-/// anything else.
-///
-/// Every layer that needs an item's budget routes through here — the executor
-/// batch, the host-local item, the REPL send — so the maximum the schema
-/// advertises is provably the maximum enforced. Three layers once answered this
-/// question independently with two different answers, and the smallest of them
-/// discarded a full test suite's output at eleven minutes.
-pub fn clamp_run_item_timeout_ms(requested: Option<u32>) -> u32 {
-    requested
-        .unwrap_or(MAX_RUN_ITEM_TIMEOUT_MS)
-        .min(MAX_RUN_ITEM_TIMEOUT_MS)
-}
+use cairn_common::run_contract::{clamp_run_item_timeout_ms, RUN_BATCH_CEILING_MS};
 
 /// The largest kill bound a host item that cannot suspend may carry: a decide,
 /// a REPL send, or an executor action.
@@ -41,7 +19,7 @@ pub const MAX_HOST_ITEM_TIMEOUT_MS: u32 = cairn_common::run_contract::RUN_GRACE_
 
 /// The ordering between the two item bounds is the whole point, so it is checked
 /// at compile time rather than by a test that could be deleted.
-const _: () = assert!(MAX_HOST_ITEM_TIMEOUT_MS < MAX_RUN_ITEM_TIMEOUT_MS);
+const _: () = assert!(MAX_HOST_ITEM_TIMEOUT_MS < RUN_BATCH_CEILING_MS);
 
 /// The clamp for the kill bound of a host item that cannot suspend. `None` is
 /// preserved rather than filled, so a caller with a meaningful default of its

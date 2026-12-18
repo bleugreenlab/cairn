@@ -74,7 +74,7 @@ pub fn executor_edge_refused(
 ) -> Result<EdgeWitness, String> {
     let inspection = orch
         .fleet
-        .inspect_executors(crate::fleet::unix_time_ms())
+        .inspect_executors(cairn_fleet::unix_time_ms())
         .into_iter()
         .find(|inspection| inspection.name == executor_name)
         .ok_or_else(|| {

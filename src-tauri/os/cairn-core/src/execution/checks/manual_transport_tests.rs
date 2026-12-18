@@ -269,7 +269,7 @@ fn lint_entry(env: &[(String, String)], parser: &str) -> serde_json::Value {
     let document: serde_json::Value = serde_json::from_str(
         value(
             env,
-            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
+            cairn_fleet::check_declaration::LINT_BASELINE_CONTENT_ENV,
         )
         .expect("a branch lint lane carries its base"),
     )
@@ -353,7 +353,7 @@ async fn a_branch_rust_lint_lane_reads_rust_lint_rows_only() {
     let document: serde_json::Value = serde_json::from_str(
         value(
             &env,
-            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
+            cairn_fleet::check_declaration::LINT_BASELINE_CONTENT_ENV,
         )
         .unwrap(),
     )
@@ -510,7 +510,7 @@ async fn a_lint_run_of_the_base_itself_ships_the_own_base_document() {
     let document: serde_json::Value = serde_json::from_str(
         value(
             &env,
-            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
+            cairn_fleet::check_declaration::LINT_BASELINE_CONTENT_ENV,
         )
         .expect("a lint run of its own base ships the own-base document"),
     )

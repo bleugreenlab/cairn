@@ -84,7 +84,7 @@ async fn send(
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::WriteProcessInput {
                 fence: session.fence.clone(),
                 process_key: session.process_key.clone(),

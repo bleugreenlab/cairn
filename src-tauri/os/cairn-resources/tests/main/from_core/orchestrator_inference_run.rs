@@ -1,8 +1,8 @@
 use cairn_core::internal::fleet::models;
 use cairn_core::internal::fleet::models::requests::RequestState;
-use cairn_core::internal::fleet::pools::PoolKey;
 use cairn_core::internal::orchestrator::inference::now_ms;
 use cairn_core::internal::orchestrator::inference_run::*;
+use cairn_fleet::pools::PoolKey;
 use cairn_inference::DeploymentId;
 
 #[tokio::test(flavor = "multi_thread")]

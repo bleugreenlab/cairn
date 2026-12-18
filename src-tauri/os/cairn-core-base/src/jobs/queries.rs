@@ -12,6 +12,25 @@ use cairn_db::storage::address_lookup;
 use cairn_db::turso::{params, Value};
 use serde::Serialize;
 
+pub async fn job_id_for_run(db: &LocalDb, run_id: &str) -> Option<String> {
+    let run_id = run_id.to_string();
+    db.read(|conn| {
+        let run_id = run_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT job_id FROM runs WHERE id = ?1 LIMIT 1",
+                    params![run_id.as_str()],
+                )
+                .await?;
+            crate::storage::next_opt_text(&mut rows, 0).await
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[derive(Debug, Clone)]
 pub struct ImplementationInfo {
     pub job_id: String,

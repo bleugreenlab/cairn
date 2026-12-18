@@ -180,7 +180,7 @@ pub async fn spawn_workflow_process(
             wait_horizon_unix_ms: crate::fleet::default_wait_horizon_unix_ms(
                 &crate::config::settings::load_fleet(&orch.config_dir),
             ),
-            waiting_since_unix_ms: crate::fleet::unix_time_ms(),
+            waiting_since_unix_ms: cairn_fleet::unix_time_ms(),
         },
     )
     .await
@@ -212,7 +212,7 @@ pub async fn spawn_workflow_process(
     let session_id = params.session_id.clone();
     let event_output_name = output_name.clone();
     let subscription_slot = Arc::new(Mutex::new(
-        None::<crate::fleet::ResidentProcessSubscription>,
+        None::<cairn_fleet::resident_relay::ResidentProcessSubscription>,
     ));
     let event_subscription = subscription_slot.clone();
     let subscription = orch.fleet.subscribe_resident_process_events(move |event| {
@@ -310,7 +310,7 @@ pub async fn spawn_workflow_process(
     let result = orch
         .fleet
         .operate_residency(
-            orch,
+            orch.residency_ports().as_ref(),
             ResidencyOperation::StartProcess {
                 fence: fence.clone(),
                 process_key: params.run_id.clone(),
@@ -430,7 +430,7 @@ pub(crate) fn workflow_runtime_env(
         placed,
         holder,
         run_id,
-        crate::fleet::resident_relay::RegisteredAuthority::Run {
+        cairn_fleet::resident_relay::RegisteredAuthority::Run {
             run_id: Some(run_id.to_string()),
         },
         vec![
@@ -766,8 +766,9 @@ mod launch_env_tests {
         ) {
             return;
         }
-        let socket = crate::fleet::service_placement::tests::name_callback_socket();
-        let (orch, config) = crate::fleet::service_placement::tests::attached_orchestrator().await;
+        let socket = crate::fleet::service_placement_testing::tests::name_callback_socket();
+        let (orch, config) =
+            crate::fleet::service_placement_testing::tests::attached_orchestrator().await;
         let repo = config.path().join("repository");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);

@@ -398,7 +398,7 @@ async fn cold_compact_withdraws_permission_and_question() {
     assert_eq!(status, "withdrawn");
     assert_eq!(
         cairn_core::internal::authorization::permission::withdrawn_cause(response.as_deref()),
-        Some(cairn_core::internal::authorization::handoff::WithdrawalCause::OperatorCompact)
+        Some(cairn_core_base::handoff::WithdrawalCause::OperatorCompact)
     );
     assert_eq!(
         text(&db, "SELECT withdrawn_cause FROM prompts WHERE id = 'q-1'")

@@ -8,6 +8,7 @@ pub const BACKEND_OWNED: BackendOwnedPaths = BackendOwnedPaths {
         "packages/ui/src/actions/types.ts",
         "packages/runtime-files.json",
         "scripts/cache-wrapper.sh",
+        "scripts/check-runner-isolation.ps1",
         "scripts/check-runner-isolation.sh",
         "scripts/check-runner-isolation.ps1",
         "scripts/db-census-clone.c",
@@ -316,7 +317,10 @@ mod tests {
         let mut test = std::collections::HashSet::new();
         let mut index = 0;
         while index < lines.len() {
-            if lines[index].trim() != "#[cfg(test)]" {
+            if !matches!(
+                lines[index].trim(),
+                "#[cfg(test)]" | "#[cfg(any(test, feature = \"test-utils\"))]"
+            ) {
                 index += 1;
                 continue;
             }

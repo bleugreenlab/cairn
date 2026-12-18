@@ -6,7 +6,7 @@ use std::sync::{LazyLock, Mutex};
 use cairn_common::batch_progress::{ProgressFields, ProgressSnapshot, ProgressView};
 use serde::{Deserialize, Serialize};
 
-use crate::fleet::batch_progress::SampledProgress;
+use cairn_fleet::batch_progress::SampledProgress;
 pub use series::{
     Axis, MetricSeries, SeriesDelta, SeriesPoint, SeriesView, MAX_POINTS, MAX_SERIES_ITEMS,
 };
@@ -113,7 +113,7 @@ impl Tracker {
         if let Some(sampled) = sampled {
             let mut present = HashSet::new();
             for reported in &sampled.items {
-                let Some(item) = super::checks::run_item_index(&reported.stream_id)
+                let Some(item) = cairn_common::run_contract::run_item_index(&reported.stream_id)
                     .and_then(|index| u32::try_from(index).ok())
                 else {
                     continue;

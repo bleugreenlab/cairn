@@ -18,7 +18,7 @@ use cairn_db::turso::params;
 
 use crate::config::mcp_servers::FleetLaunchMark;
 use crate::orchestrator::Orchestrator;
-use crate::project_services::declaration::{LaunchSource, NativeLaunch};
+use cairn_fleet::project_services::declaration::{LaunchSource, NativeLaunch};
 
 /// Which of the two paths launched the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +59,7 @@ impl MachineServiceLaunch {
     /// A resident the supervisor started for `service_key` on `machine`.
     pub(crate) fn resident(service_key: &str, machine: &str, native: &NativeLaunch) -> Self {
         Self {
-            at_ms: crate::fleet::unix_time_ms(),
+            at_ms: cairn_fleet::unix_time_ms(),
             machine: machine.to_string(),
             service_key: service_key.to_string(),
             path: LaunchPath::Resident,
@@ -77,7 +77,7 @@ impl MachineServiceLaunch {
     /// A fleet entry the gateway spawned as `program` for `session`.
     pub fn gateway(mark: &FleetLaunchMark, program: &str, session: Option<&str>) -> Self {
         Self {
-            at_ms: crate::fleet::unix_time_ms(),
+            at_ms: cairn_fleet::unix_time_ms(),
             machine: mark.machine.clone(),
             service_key: mark.service_key.clone(),
             path: LaunchPath::FleetGateway,
@@ -224,7 +224,7 @@ pub(crate) async fn recorded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_services::declaration::NativeLaunch;
+    use cairn_fleet::project_services::declaration::NativeLaunch;
 
     /// One row per resident start and per gateway spawn, with its source,
     /// confinement and, for the gateway, its session; the latest is named.

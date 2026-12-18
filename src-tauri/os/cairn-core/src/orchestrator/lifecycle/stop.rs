@@ -330,8 +330,8 @@ pub enum ExternalStop {
 }
 
 impl ExternalStop {
-    fn withdrawal_cause(self) -> crate::authorization::handoff::WithdrawalCause {
-        use crate::authorization::handoff::WithdrawalCause;
+    fn withdrawal_cause(self) -> cairn_core_base::handoff::WithdrawalCause {
+        use cairn_core_base::handoff::WithdrawalCause;
         match self {
             Self::Operator => WithdrawalCause::OperatorStop,
             Self::ProviderChange => WithdrawalCause::ProviderChange,
@@ -1559,13 +1559,13 @@ pub(crate) async fn revoke_for_resolution(
                 drop(rows);
                 let cause = match resolution {
                     crate::transitions::Resolution::Merged => {
-                        crate::authorization::handoff::WithdrawalCause::IssueMerged
+                        cairn_core_base::handoff::WithdrawalCause::IssueMerged
                     }
                     crate::transitions::Resolution::Closed => {
-                        crate::authorization::handoff::WithdrawalCause::IssueClosed
+                        cairn_core_base::handoff::WithdrawalCause::IssueClosed
                     }
                     crate::transitions::Resolution::Done => {
-                        crate::authorization::handoff::WithdrawalCause::IssueDone
+                        cairn_core_base::handoff::WithdrawalCause::IssueDone
                     }
                 };
                 for job in &prompting {
@@ -1723,9 +1723,15 @@ pub(crate) async fn revoke_for_resolution(
         orch.fleet.cancel_job_requests(
             job,
             match resolution {
-                crate::transitions::Resolution::Merged => crate::fleet::CancelCause::IssueMerged,
-                crate::transitions::Resolution::Closed => crate::fleet::CancelCause::IssueClosed,
-                crate::transitions::Resolution::Done => crate::fleet::CancelCause::IssueDone,
+                crate::transitions::Resolution::Merged => {
+                    cairn_fleet::execution_lifetime::CancelCause::IssueMerged
+                }
+                crate::transitions::Resolution::Closed => {
+                    cairn_fleet::execution_lifetime::CancelCause::IssueClosed
+                }
+                crate::transitions::Resolution::Done => {
+                    cairn_fleet::execution_lifetime::CancelCause::IssueDone
+                }
             },
         );
     }
@@ -2099,7 +2105,7 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
                     let (_, forwards) = crate::authorization::prompts::withdraw_job_prompts_conn(
                         conn,
                         &job_id,
-                        crate::authorization::handoff::WithdrawalCause::OperatorStop,
+                        cairn_core_base::handoff::WithdrawalCause::OperatorStop,
                         now,
                         &process_state,
                     )
@@ -2124,7 +2130,7 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
                             conn,
                             &run_id,
                             now,
-                            crate::authorization::handoff::WithdrawalCause::OperatorStop,
+                            cairn_core_base::handoff::WithdrawalCause::OperatorStop,
                         )
                         .await?;
                     }
@@ -2539,8 +2545,10 @@ fn stop_session_with_pause_intent(
         // result.
         if let Some(job_id) = job_id_for_run(orch, run_id) {
             let cause = match reason {
-                StopReason::Replacement => crate::fleet::CancelCause::MessageEdited,
-                _ => crate::fleet::CancelCause::JobStopped,
+                StopReason::Replacement => {
+                    cairn_fleet::execution_lifetime::CancelCause::MessageEdited
+                }
+                _ => cairn_fleet::execution_lifetime::CancelCause::JobStopped,
             };
             let cancelled = orch.fleet.cancel_job_requests(&job_id, cause);
             if cancelled > 0 {

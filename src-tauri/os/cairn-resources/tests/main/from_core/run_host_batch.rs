@@ -399,7 +399,8 @@ async fn an_inline_cancel_retains_its_batch_page_without_a_wait_or_a_notice() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
-    use cairn_core::internal::project_services::{rows, ServiceOwner};
+    use cairn_fleet::project_services::rows;
+    use cairn_fleet::project_services::ServiceOwner;
     let orch = env().await;
     let db = &orch.db.local;
     db.execute_script(
@@ -425,7 +426,9 @@ async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
     let job = rows::ensure_service_job(db, "p", &ServiceOwner::Project, "echo")
         .await
         .unwrap();
-    let service_run = rows::mint_run(db, "p", &job).await.unwrap();
+    let service_run = cairn_core::internal::project_services::mint_service_run(db, "p", &job)
+        .await
+        .unwrap();
 
     let mut request = call_request(json!({
         "executor": {"name": "no-such-machine"},

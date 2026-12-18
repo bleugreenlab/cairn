@@ -4656,7 +4656,7 @@ async fn executors_fleet_page(
     match resource_json_format(params, "the executors collection", &[]) {
         Err(error) => Err(error),
         Ok(json) => {
-            let captured_at = cairn_core::internal::fleet::unix_time_ms();
+            let captured_at = cairn_fleet::unix_time_ms();
             let executors = orch.inspect_executors(captured_at);
             let warming_up = orch.fleet_warming_up(executors.len(), captured_at);
             let enrolled = orch.fleet.unattached_enrolled_remotes();
@@ -4714,7 +4714,7 @@ async fn executors_fleet_page(
                 executors.iter().any(|executor| executor.colocated),
                 captured_at,
             ));
-            let runner_events = cairn_core::internal::fleet::runner_events::load_window(
+            let runner_events = cairn_fleet::runner_events::load_window(
                 &orch.db.local,
                 captured_at.saturating_sub(60 * 60 * 1_000),
             )
@@ -4845,7 +4845,7 @@ async fn executor_page(
             if let Some(error) = projection_error {
                 return Err(error.to_string());
             }
-            let captured_at = cairn_core::internal::fleet::unix_time_ms();
+            let captured_at = cairn_fleet::unix_time_ms();
             let executors = orch.inspect_executors(captured_at);
             let enrolled = orch.fleet.unattached_enrolled_remotes();
             let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
@@ -5154,8 +5154,7 @@ fn render_help(params: &[QueryParam]) -> String {
 }
 
 fn render_machine_services(orch: &Orchestrator, name: &str) -> String {
-    let instances =
-        cairn_core::internal::project_services::supervisor::machine::instances_on(orch, name);
+    let instances = cairn_fleet::project_services::machine::instances_on(orch, name);
     let servers =
         cairn_core::config::mcp_servers::machine_service_server_names(&orch.config_dir, None);
     machine_services_section(name, &instances, &servers)
@@ -5163,7 +5162,7 @@ fn render_machine_services(orch: &Orchestrator, name: &str) -> String {
 
 fn machine_services_section(
     name: &str,
-    instances: &[cairn_core::internal::project_services::supervisor::machine::MachineServiceInstance],
+    instances: &[cairn_fleet::project_services::machine::MachineServiceInstance],
     servers: &std::collections::BTreeMap<cairn_config::fleet::MachineServiceKey, Vec<String>>,
 ) -> String {
     if instances.is_empty() {
@@ -5211,22 +5210,21 @@ fn render_machine_services_overview(
     orch: &Orchestrator,
     publishers: &[cairn_common::executor_protocol::FleetPublisher],
 ) -> String {
-    let keys = cairn_core::internal::project_services::supervisor::machine::selected_keys(orch);
+    let keys = cairn_fleet::project_services::machine::selected_keys(orch);
     let lines: Vec<(
         String,
-        Vec<cairn_core::internal::project_services::supervisor::machine::MachineServiceInstance>,
+        Vec<cairn_fleet::project_services::machine::MachineServiceInstance>,
     )> = keys
         .into_iter()
         .map(|key| {
-            let instances =
-                cairn_core::internal::project_services::supervisor::machine::instances(orch, &key)
-                    .into_iter()
-                    .filter(|instance| {
-                        !publishers
-                            .iter()
-                            .any(|publisher| publisher.name == instance.machine)
-                    })
-                    .collect();
+            let instances = cairn_fleet::project_services::machine::instances(orch, &key)
+                .into_iter()
+                .filter(|instance| {
+                    !publishers
+                        .iter()
+                        .any(|publisher| publisher.name == instance.machine)
+                })
+                .collect();
             (key.to_string(), instances)
         })
         .collect();
@@ -5236,7 +5234,7 @@ fn render_machine_services_overview(
 fn machine_services_overview(
     lines: &[(
         String,
-        Vec<cairn_core::internal::project_services::supervisor::machine::MachineServiceInstance>,
+        Vec<cairn_fleet::project_services::machine::MachineServiceInstance>,
     )],
 ) -> String {
     if lines.is_empty() {
@@ -5313,10 +5311,10 @@ mod tests {
 
     fn instance(
         machine: &str,
-        state: cairn_core::internal::project_services::supervisor::machine::InstanceState,
+        state: cairn_fleet::project_services::machine::InstanceState,
         provenance: &str,
-    ) -> cairn_core::internal::project_services::supervisor::machine::MachineServiceInstance {
-        cairn_core::internal::project_services::supervisor::machine::MachineServiceInstance {
+    ) -> cairn_fleet::project_services::machine::MachineServiceInstance {
+        cairn_fleet::project_services::machine::MachineServiceInstance {
             key: "axon/axon".parse().unwrap(),
             machine: machine.into(),
             state,
@@ -5324,7 +5322,7 @@ mod tests {
             installed_version: None,
             override_command: None,
             set_by: None,
-            catalog: vec![cairn_core::internal::gateway::McpToolDef {
+            catalog: vec![cairn_fleet::project_services::machine::McpToolDef {
                 name: "look".into(),
                 description: None,
                 input_schema: serde_json::json!({}),
@@ -5339,7 +5337,7 @@ mod tests {
 
     #[test]
     fn the_executor_page_says_what_runs_where_it_came_from_and_its_state() {
-        use cairn_core::internal::project_services::supervisor::machine::InstanceState;
+        use cairn_fleet::project_services::machine::InstanceState;
         let servers = std::collections::BTreeMap::from([(
             "axon/axon".parse().unwrap(),
             vec!["axon".to_string()],

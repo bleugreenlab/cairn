@@ -76,7 +76,7 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
                     format!(
                         "held ({}): {}",
                         format!("{:?}", closure.reason).to_lowercase(),
-                        cairn_core::internal::fleet::queue::closure_detail(closure)
+                        cairn_fleet::queue::closure_detail(closure)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -170,7 +170,7 @@ pub(crate) async fn read_request_as(
             let rows = match summaries(&db, many).await {
                 Ok(rows) => rows,
                 Err(error) => {
-                    return Err(format!("Unable to list the requests `{id}` names: {error}"))
+                    return Err(format!("Unable to list the requests `{id}` names: {error}"));
                 }
             };
             let run = run_row(&db, id).await.ok().flatten();
@@ -1799,7 +1799,9 @@ fn handoff_end(facts: &Facts, context: &Context) -> Option<EndFact> {
                     .or_else(|| permission.successor_end_reason.clone()),
                 ..ended(
                     "lost",
-                    format!("{answered}, and its continuation turn `{turn}` ended `{state}` without starting"),
+                    format!(
+                        "{answered}, and its continuation turn `{turn}` ended `{state}` without starting"
+                    ),
                     None,
                     "run_batch_requests, permission_requests, turns",
                 )

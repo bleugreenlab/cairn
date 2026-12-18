@@ -2294,7 +2294,7 @@ impl NodeQuestionRow {
                 cause
                     .as_deref()
                     .and_then(|cause| {
-                        serde_json::from_value::<cairn_core::internal::authorization::handoff::WithdrawalCause>(
+                        serde_json::from_value::<cairn_core_base::handoff::WithdrawalCause>(
                             serde_json::Value::String(cause.to_string()),
                         )
                         .ok()
@@ -2543,9 +2543,9 @@ pub(super) async fn read_question(
                 let sentence = cause
                     .as_deref()
                     .and_then(|cause| {
-                        serde_json::from_value::<
-                            cairn_core::internal::authorization::handoff::WithdrawalCause,
-                        >(serde_json::Value::String(cause.to_string()))
+                        serde_json::from_value::<cairn_core_base::handoff::WithdrawalCause>(
+                            serde_json::Value::String(cause.to_string()),
+                        )
                         .ok()
                     })
                     .map(|cause| cause.sentence())

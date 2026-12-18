@@ -39,12 +39,11 @@ use super::scope::{classify, CandidateScope, GitTree, ScopeConfig};
 use super::screen::{self, CandidateIdentity, MemberScreen, ScreenMember, TextualCandidate};
 use super::seal::{self, SealRefusal, SealedCandidate};
 use crate::config::project_settings::{MergeQueueSettings, SizingSignal};
-use crate::execution::checks::requests::{
-    ExactBaseFiling, MergeQueueBatchSubmission, RequestedSelection, SealedLane,
-};
+use crate::execution::checks::requests::{ExactBaseFiling, MergeQueueBatchSubmission, SealedLane};
 use crate::orchestrator::landing::transaction::{self as landing, BatchPublication};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::check_declaration::RequestedSelection;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;

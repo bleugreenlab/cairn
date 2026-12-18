@@ -18,8 +18,8 @@ use cairn_core::channels::{
     OperatorPresence, OutboundAsk, OutboundMessage, PollSelectionChange, ResolvedQuestionMessage,
     SentIds,
 };
-use cairn_core::internal::fleet::service_placement::ServiceLease;
 use cairn_core_base::services::{ProcessSpawner, SpawnConfig};
+use cairn_fleet::service_placement::ServiceLease;
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const PLACED_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -402,7 +402,7 @@ impl IMessageExecutor for PlacedProcessExecutor {
     }
 
     fn placement_health(&self) -> Option<ChannelHealth> {
-        use cairn_core::internal::fleet::service_placement::ServicePlacementHealth;
+        use cairn_fleet::service_placement::ServicePlacementHealth;
 
         match self.lease.health() {
             ServicePlacementHealth::Ready => None,
@@ -465,9 +465,7 @@ impl IMessageExecutor for PlacedProcessExecutor {
             .start_resident(
                 PLACED_WATCH_KEY,
                 PLACED_WATCH_ROLE,
-                &cairn_core::internal::fleet::service_placement::ResidentLaunch::command(
-                    "imsg", args,
-                ),
+                &cairn_fleet::service_placement::ResidentLaunch::command("imsg", args),
             )
             .await
             .map_err(|error| error.to_string())?;

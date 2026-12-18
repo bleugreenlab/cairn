@@ -75,7 +75,7 @@ fn request() -> PlannedCheckRequest {
         run_context: None,
         status_board: None,
         on_complete: None,
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
+        seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
     }
 }
@@ -186,7 +186,7 @@ async fn file_fixture(
         retry: false,
         requester_ref: "wave".into(),
         requester_job_id: Some("j".into()),
-        selection: super::super::RequestedSelection::Related,
+        selection: cairn_fleet::check_declaration::RequestedSelection::Related,
         paced_origin: false,
     };
     let id = filing_id("p", key);
@@ -1231,7 +1231,7 @@ fn exact_transport() -> Vec<(String, String)> {
             format!("{}✓\u{0}\"", "x".repeat(1 << 20)),
         ),
         (
-            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV.into(),
+            cairn_fleet::check_declaration::LINT_BASELINE_CONTENT_ENV.into(),
             String::new(),
         ),
     ]
@@ -1257,7 +1257,7 @@ async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
         .env
         .iter()
         .filter(|(name, _)| {
-            crate::execution::checks::CHECK_CONTENT_TRANSPORTS
+            cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS
                 .iter()
                 .any(|(content, _)| name == content)
         })
@@ -1327,7 +1327,7 @@ async fn a_refiling_launches_the_filed_transport_not_its_recomputation() {
         .env
         .iter()
         .filter(|(name, _)| {
-            crate::execution::checks::CHECK_CONTENT_TRANSPORTS
+            cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS
                 .iter()
                 .any(|(content, _)| name == content)
         })
@@ -1381,7 +1381,7 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
     assert_eq!(recovered.item.sealed_workspace_check, Some(seal.clone()));
     request.item = recovered.item;
     request.item.env.push((
-        crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV.into(),
+        cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV.into(),
         "unsealed override".into(),
     ));
     let wire = super::super::super::build_check_batch_wire(
@@ -1397,7 +1397,7 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
         .process
         .env
         .iter()
-        .filter(|(name, _)| name == crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV)
+        .filter(|(name, _)| name == cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV)
         .map(|(_, value)| value.as_str())
         .collect();
     assert_eq!(payloads, vec![seal.runner_inputs.as_str()]);

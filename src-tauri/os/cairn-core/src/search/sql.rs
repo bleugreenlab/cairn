@@ -1627,16 +1627,16 @@ mod tests {
         use cairn_common::wire_vocabulary::ResidentRelayId;
         use cairn_db::storage::served_api::ServedApiClient;
 
-        use crate::callback::{api_client, run_bearer};
+        use crate::callback::api_client;
 
         let read_request = || McpCallbackRequest {
             tool: "read_batch".into(),
             ..Default::default()
         };
         let mut local = read_request();
-        run_bearer::hold_to_machine_credential(&mut local).unwrap();
+        cairn_core_base::callback_binding::hold_to_machine_credential(&mut local).unwrap();
         let mut relay = read_request();
-        run_bearer::hold_to_run_less_process(&mut relay).unwrap();
+        cairn_core_base::callback_binding::hold_to_run_less_process(&mut relay).unwrap();
         relay.origin = Some(DispatchOrigin::RelayedRunLessProcess(RelayedProcess {
             relay_id: ResidentRelayId("relay".into()),
             process_key: "terminal".into(),

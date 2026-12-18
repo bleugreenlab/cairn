@@ -40,6 +40,19 @@ pub const RUN_BATCH_CEILING_MS: u32 = 6 * 60 * 60 * 1_000;
 /// and the enforced one cannot drift apart.
 pub const RUN_BATCH_CEILING_HOURS: u32 = RUN_BATCH_CEILING_MS / (60 * 60 * 1_000);
 
+pub fn run_item_stream_id(tool_use_id: &str, index: usize) -> String {
+    format!("{tool_use_id}:{index}")
+}
+
+pub fn run_item_index(stream_id: &str) -> Option<usize> {
+    stream_id.rsplit_once(':')?.1.parse().ok()
+}
+pub fn clamp_run_item_timeout_ms(requested: Option<u32>) -> u32 {
+    requested
+        .unwrap_or(RUN_BATCH_CEILING_MS)
+        .min(RUN_BATCH_CEILING_MS)
+}
+
 /// One `run` item as the declared-need formula sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclaredItem {

@@ -33,7 +33,7 @@ use cairn_inference::control::{
     self, Allocation, AllocationWatch, FailureCause, LoadOutcome, Observation, Phase, Report,
     Request, START_TIMEOUT_SECS, STOPPED_HEALTH_WAIT_SECS, STOP_TIMEOUT_SECS,
 };
-use cairn_inference::fit::predict_need;
+use cairn_inference::fit::{predict_need, DeploymentNeed, DeploymentNeedBasis};
 use cairn_inference::render::render;
 use cairn_inference::{
     unknown_address, AcceleratorFamily, Address, Addresses, Deployment, DeploymentId,
@@ -45,10 +45,13 @@ use super::inference_generate::promotion::{self, Gate};
 use super::inference_keys;
 use super::inference_route;
 use super::Orchestrator;
-use crate::fleet::inference::{BlobAck, Holdings, PeerHolder, Preemption};
-use crate::fleet::models::room::{deployment_held, gpu_allocated_bytes, Attributed, RunningBatch};
-use crate::fleet::{DeploymentReportReceived, Fleet};
+use crate::fleet::Fleet;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::execution_lifetime::Preemption;
+use cairn_fleet::model_room::{
+    deployment_held, gpu_allocated_bytes, Attributed, BlobAck, DeploymentReportReceived, Holdings,
+    PeerHolder, RunningBatch,
+};
 
 /// How often the task looks at every deployment it controls.
 pub const TICK: Duration = Duration::from_secs(5);
@@ -62,7 +65,7 @@ const LOADS_KEPT: i64 = 50;
 const PROBE_PREFIX: &str = "probe-";
 
 fn now_ms() -> i64 {
-    crate::fleet::unix_time_ms() as i64
+    cairn_fleet::unix_time_ms() as i64
 }
 
 fn new_command_id(kind: &str) -> String {
@@ -210,7 +213,7 @@ impl Heads for Fleet {
     }
 
     fn readings(&self) -> BTreeMap<String, MachineReading> {
-        self.executor_health(crate::fleet::unix_time_ms())
+        self.executor_health(cairn_fleet::unix_time_ms())
             .iter()
             .map(|snapshot| (snapshot.public_name.clone(), MachineReading::of(snapshot)))
             .collect()
@@ -233,7 +236,7 @@ impl Heads for Fleet {
     }
 
     fn peer_holders(&self, target: &str) -> Option<(Option<Arc<Holdings>>, Vec<PeerHolder>)> {
-        Fleet::peer_holders(self, target)
+        cairn_fleet::runtime::FleetRuntime::peer_holders(self, target)
     }
 
     fn grant_blobs(
@@ -456,37 +459,6 @@ pub fn last_footprint(
         .unwrap_or_default()
 }
 
-/// Where a deployment's memory need comes from.
-#[derive(Debug, Clone, PartialEq)]
-pub enum NeedBasis {
-    /// Its newest load, settled.
-    Measured,
-    /// Its profile's `requirements.memory`.
-    Stated,
-    /// Predicted from what its profile runs, with how.
-    Predicted(String),
-}
-
-/// What a deployment needs on each of its machines, in the memory placement
-/// compares (system memory on a unified machine, VRAM on a discrete card). A
-/// machine is missing only when its need is a share of a memory it has not
-/// reported.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Need {
-    pub per_machine: BTreeMap<String, u64>,
-    pub basis: NeedBasis,
-}
-
-impl Need {
-    /// How it was predicted, when it was.
-    pub fn predicted(&self) -> Option<&str> {
-        match &self.basis {
-            NeedBasis::Predicted(how) => Some(how),
-            _ => None,
-        }
-    }
-}
-
 /// While loading or awaiting admission, the last attributed peak raises the ordinary
 /// need; once healthy, only the settled need remains. No peak is estimated.
 /// A deployment's ordinary need on each of its machines: its newest measured load when
@@ -503,7 +475,7 @@ pub fn need_of(
     loads: Option<&Vec<LoadRow>>,
     phase: Option<&Phase>,
     total_of: impl Fn(&str) -> Option<u64>,
-) -> Result<Need, String> {
+) -> Result<DeploymentNeed, String> {
     let mut need = settled_need(inventory, deployment, loads, total_of)?;
     if !matches!(phase, Some(Phase::Healthy { .. })) {
         if let Some(peak) = loads.into_iter().flatten().find_map(LoadRow::peak_evidence) {
@@ -515,7 +487,7 @@ pub fn need_of(
                         .or_default();
                     if *peak > *bytes {
                         *bytes = *peak;
-                        need.basis = NeedBasis::Measured;
+                        need.basis = DeploymentNeedBasis::Measured;
                     }
                 }
             }
@@ -529,7 +501,7 @@ fn settled_need(
     deployment: &Deployment,
     loads: Option<&Vec<LoadRow>>,
     total_of: impl Fn(&str) -> Option<u64>,
-) -> Result<Need, String> {
+) -> Result<DeploymentNeed, String> {
     let profile = inventory.profiles.get(&deployment.profile);
     let measured = last_footprint(loads, profile.is_some_and(requires_attributed_footprint));
     if !measured.is_empty()
@@ -538,18 +510,18 @@ fn settled_need(
             .iter()
             .all(|machine| measured.contains_key(machine.as_str()))
     {
-        return Ok(Need {
+        return Ok(DeploymentNeed {
             per_machine: measured,
-            basis: NeedBasis::Measured,
+            basis: DeploymentNeedBasis::Measured,
         });
     }
     let profile = profile
         .ok_or_else(|| format!("its profile {} is not in the inventory", deployment.profile))?;
     let machines = deployment.machines.iter().map(MachineName::as_str);
     if let Some(stated) = control::stated_need(profile) {
-        return Ok(Need {
+        return Ok(DeploymentNeed {
             per_machine: machines.map(|m| (m.to_string(), stated)).collect(),
-            basis: NeedBasis::Stated,
+            basis: DeploymentNeedBasis::Stated,
         });
     }
     let model = inventory.models.get(&profile.model.name).or_else(|| {
@@ -559,11 +531,11 @@ fn settled_need(
             .find(|model| model.name.eq_ignore_ascii_case(&profile.model.name))
     });
     let predicted = predict_need(profile, model, &super::inference_pins::current())?;
-    Ok(Need {
+    Ok(DeploymentNeed {
         per_machine: machines
             .filter_map(|m| Some((m.to_string(), predicted.bytes_on(total_of(m))?)))
             .collect(),
-        basis: NeedBasis::Predicted(predicted.describe()),
+        basis: DeploymentNeedBasis::Predicted(predicted.describe()),
     })
 }
 
@@ -2416,7 +2388,7 @@ pub(crate) mod tests {
         };
         for legacy in [None, Some(FootprintSource::GpuReading)] {
             let need = need(&inventory, vec![settled(LEGACY, legacy)]);
-            assert_eq!(need.basis, NeedBasis::Stated, "{legacy:?}");
+            assert_eq!(need.basis, DeploymentNeedBasis::Stated, "{legacy:?}");
             assert_eq!(need.per_machine[STUDIO], 34_000_000_000);
         }
         let attributed = need(
@@ -2426,19 +2398,19 @@ pub(crate) mod tests {
                 settled(LEGACY, None),
             ],
         );
-        assert_eq!(attributed.basis, NeedBasis::Measured);
+        assert_eq!(attributed.basis, DeploymentNeedBasis::Measured);
         assert_eq!(attributed.per_machine[STUDIO], ENGINE);
 
         // Off Apple a GPU reading is the evidence it always was.
         let mut elsewhere = Inventory::default();
         elsewhere.insert_profile(profile(QWEN, 1));
         let gpu = need(&elsewhere, vec![settled(LEGACY, None)]);
-        assert_eq!(gpu.basis, NeedBasis::Measured);
+        assert_eq!(gpu.basis, DeploymentNeedBasis::Measured);
     }
     #[test]
     fn load_peak_is_reserved_until_healthy() {
-        use crate::fleet::models::room::{resident_misfit, resident_room};
         use cairn_common::executor_protocol::MachineModelResident;
+        use cairn_fleet::model_room::{resident_misfit, resident_room};
         let mut inventory = Inventory::default();
         inventory.insert_profile(apple(QWEN));
         let deployment = deployment(QWEN, &[STUDIO]);
@@ -2636,7 +2608,7 @@ pub(crate) mod tests {
         let qwen = &inventory.deployments[&DeploymentId::from(QWEN)];
         let loads = load_history(&db).await.unwrap();
         let need = need_of(&inventory, qwen, loads.get(&qwen.id), None, |_| None).unwrap();
-        assert_eq!(need.basis, NeedBasis::Stated);
+        assert_eq!(need.basis, DeploymentNeedBasis::Stated);
 
         let mut measured_engine = engine(QWEN, EngineMemoryState::Complete, Some(ENGINE));
         measured_engine.peak_bytes = Some(ENGINE + (8 << 30));
@@ -2650,7 +2622,7 @@ pub(crate) mod tests {
         );
         let loads = load_history(&db).await.unwrap();
         let need = need_of(&inventory, qwen, loads.get(&qwen.id), None, |_| None).unwrap();
-        assert_eq!(need.basis, NeedBasis::Measured);
+        assert_eq!(need.basis, DeploymentNeedBasis::Measured);
         assert_eq!(need.per_machine[SP1], ENGINE + (8 << 30));
         assert_eq!(
             loads[&qwen.id][0].peak_evidence().unwrap()[SP1],

@@ -128,7 +128,7 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                                 .map(|act| {
                                     format!(
                                         " It can hold it for up to its {} timeout.",
-                                        crate::execution::checks_status::human_duration(
+                                        cairn_core_base::duration::human_duration(
                                             act.timeout_ms
                                         )
                                     )

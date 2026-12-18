@@ -66,10 +66,10 @@ impl MergeQueueRowLane {
         })
     }
 
-    pub(crate) fn seat(&self, project_id: &str) -> crate::fleet::seat::CheckSeat {
-        crate::fleet::seat::CheckSeat::MergeQueue {
+    pub(crate) fn seat(&self, project_id: &str) -> cairn_fleet::seat::CheckSeat {
+        cairn_fleet::seat::CheckSeat::MergeQueue {
             recovery: self.recovery,
-            cell: crate::fleet::seat::MergeQueueCell {
+            cell: cairn_fleet::seat::MergeQueueCell {
                 affinity_key: cell_key(project_id, &self.lane),
                 companion_group: (self.isolation == MergeQueueIsolation::Batch)
                     .then(|| companion_group(project_id, &self.batch_id)),
@@ -209,7 +209,7 @@ async fn lane_producer(
     lane: &MergeQueueRowLane,
 ) -> crate::execution::checks::CheckRunProducer {
     let mut seat = lane.seat(project_id);
-    if let crate::fleet::seat::CheckSeat::MergeQueue { cell, .. } = &mut seat {
+    if let cairn_fleet::seat::CheckSeat::MergeQueue { cell, .. } = &mut seat {
         cell.warm_executor = warm_executor(orch, db, project_id, &lane.lane, id).await;
     }
     let consumer = if lane.batch_id.starts_with(EXACT_BASE_BATCH_PREFIX) {

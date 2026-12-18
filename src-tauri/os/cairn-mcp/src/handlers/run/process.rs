@@ -542,8 +542,7 @@ async fn run_machine_service_call(
             format!("MCP call '{server}/{tool}' was not routed to a machine"),
         );
     };
-    let instances =
-        cairn_core::internal::project_services::supervisor::machine::instances(orch, &key);
+    let instances = cairn_fleet::project_services::machine::instances(orch, &key);
     let Some(instance) = instances
         .iter()
         .find(|instance| instance.machine == machine)

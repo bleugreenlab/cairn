@@ -8,7 +8,8 @@ use cairn_common::executor_protocol::{
 };
 use tokio::time::Instant;
 
-use crate::fleet::{unix_time_ms, Fleet};
+use crate::fleet::Fleet;
+use cairn_fleet::unix_time_ms;
 
 const SATURATION: f64 = StallInstrumentPolicy::CPU_DEFAULT.entry;
 const PROBE_BOUND: Duration = Duration::from_secs(2);

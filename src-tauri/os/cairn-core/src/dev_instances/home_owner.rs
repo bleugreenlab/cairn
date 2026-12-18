@@ -164,7 +164,9 @@ fn admit(
             "has no creator record, so it predates them and is the operator's".to_string()
         }
         Creator::Unreadable(why) => {
-            format!("has a creator record that cannot be read ({why}), so it is treated as the operator's")
+            format!(
+                "has a creator record that cannot be read ({why}), so it is treated as the operator's"
+            )
         }
     };
     let own_branch = "To run your own work, launch your own branch: `bun dev:instance --branch <your branch>`, or `bun dev:instance` from your own checkout.";
@@ -290,7 +292,7 @@ mod tests {
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("t.db"))
                 .await
                 .unwrap();
-        crate::project_services::testing::seed_project(&local).await;
+        cairn_fleet::project_services::testing::seed_project(&local).await;
         let search =
             Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
         OrchestratorBuilder::new(

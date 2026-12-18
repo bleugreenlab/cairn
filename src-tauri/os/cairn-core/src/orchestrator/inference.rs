@@ -679,7 +679,7 @@ pub fn profile_capabilities(
 }
 
 pub async fn load_view(orch: &Orchestrator) -> Result<InferenceView, String> {
-    let captured_at = crate::fleet::unix_time_ms();
+    let captured_at = cairn_fleet::unix_time_ms();
     let mut executors: BTreeMap<String, bool> = orch
         .fleet
         .unattached_enrolled_remotes()

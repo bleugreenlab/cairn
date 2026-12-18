@@ -1,17 +1,15 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use cairn_common::executor_protocol::{ExecutorMessage, NodeScratchReplica};
 
 use super::owner::{self, NodeScratch};
 use crate::fleet::{Fleet, NodeScratchEvent};
-use crate::orchestrator::object_plane::ObjectPlaneState;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::node_scratch::store;
+use cairn_core_base::object_plane::ObjectPlaneState;
 
-// WHY: The fleet owns the subscription, so its captured state cannot own the fleet.
 #[derive(Clone)]
 struct Lifecycle {
     db: Arc<DbState>,
@@ -30,18 +28,12 @@ impl Lifecycle {
 }
 
 pub fn ensure_subscribed(orch: &Orchestrator) {
-    if orch
-        .object_plane
-        .scratch
-        .subscribed()
-        .swap(true, Ordering::SeqCst)
-    {
+    if !orch.object_plane.scratch.claim_subscription() {
         return;
     }
     let lifecycle = Lifecycle::of(orch);
     orch.fleet
         .subscribe_node_scratch_events(move |fleet, event| {
-            // WHY: Ready can trigger a write-back before asynchronous reconciliation runs.
             if let NodeScratchEvent::Advertised {
                 executor_id,
                 generation,
@@ -208,7 +200,6 @@ pub async fn close_scratch(orch: &Orchestrator, scratch: &NodeScratch) {
         Ok(Err(error)) => log::warn!("delete node scratch store {}: {error}", scratch.id),
         Err(error) => log::warn!("delete node scratch store {}: {error}", scratch.id),
     }
-    // WHY: A replica can be advertised before its first write-back records it.
     let mut holders: Vec<String> = owner::replicas(local, &scratch.id)
         .await
         .unwrap_or_default()
@@ -314,7 +305,6 @@ pub async fn close_ended(orch: &Orchestrator) -> usize {
     closed
 }
 
-// WHY: Unchanged advertisements do not trigger reconciliation after a failed deletion.
 pub async fn retry_closed(orch: &Orchestrator) -> usize {
     let local = &orch.db.local;
     let closed = match owner::closed_all(local).await {
@@ -370,15 +360,6 @@ pub async fn close_for_thread(orch: &Orchestrator, thread_id: &str) {
             }
         }
         Err(error) => log::warn!("list node scratches of thread {thread_id}: {error}"),
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct Subscribed(Arc<AtomicBool>);
-
-impl Subscribed {
-    pub fn swap(&self, value: bool, ordering: Ordering) -> bool {
-        self.0.swap(value, ordering)
     }
 }
 

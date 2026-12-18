@@ -241,12 +241,12 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("replay_comparisons", "projects"),
     owned_by(
         "executor_reach_history",
-        "cairn-core fleet::runner_events",
+        "cairn-fleet runner_events",
         "one latest report and endpoint union per machine; deleted on enrollment removal",
     ).budget(16),
     owned_by(
         "runner_events",
-        "cairn-core fleet::runner_events",
+        "cairn-fleet runner_events",
         "14 days or 200,000 rows; request subscription adoption events: 30 days",
     ),
     keep("backup_instance", MARKER),
@@ -277,12 +277,12 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     owned_by(
         "command_outcome_history",
-        "cairn-core fleet::reliability",
+        "cairn-fleet reliability",
         "finished-at window",
     ),
     owned_by(
         "service_log",
-        "cairn-core project_services::log",
+        "cairn-fleet project_services::log",
         "newest 5,000 rows per service",
     ),
     owned_by(
@@ -328,7 +328,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     owned_by(
         "executor_preparation_refusals",
-        "cairn-core fleet::preparation",
+        "cairn-fleet preparation",
         "cleared when the executor prepares",
     ),
     owned_by(

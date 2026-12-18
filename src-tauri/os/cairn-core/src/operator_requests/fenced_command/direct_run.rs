@@ -133,7 +133,7 @@ impl DirectRun {
                 "fenced_command: ran directly through run ({label}) on {executor} from {home} in project {}",
                 self.project_id
             );
-            use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
+            use cairn_fleet::runner_events::{RunnerEvent, RunnerEventKind};
             orch.fleet.runner_events().record(
                 RunnerEvent::new(RunnerEventKind::FencedCommandRanDirectly)
                     .cause(format!("{home}: {label} on {executor}"))

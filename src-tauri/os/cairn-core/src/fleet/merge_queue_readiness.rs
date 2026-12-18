@@ -104,14 +104,16 @@ impl Fleet {
         for CheckBatchWire { mut request, items } in lanes {
             let [item] = <[_; 1]>::try_from(items)
                 .map_err(|_| "a merge-queue lane runs exactly one suite".to_string())?;
-            let batch = Self::verdict_process_batch(&request, item.process, None);
-            let prepared = Box::pin(self.prepare_request(orch, &mut request))
-                .await
-                .map_err(|outcome| match outcome {
-                    CellOutcome::Unavailable { diagnostic, .. } => diagnostic,
-                    other => format!("{other:?}"),
-                })?;
-            let plan = Self::prepared_plan(&mut request, Some(&batch), &prepared)?;
+            let batch =
+                cairn_fleet::check_declaration::verdict_process_batch(&request, item.process, None);
+            let prepared =
+                Box::pin(self.prepare_request(orch.residency_ports().as_ref(), &mut request))
+                    .await
+                    .map_err(|outcome| match outcome {
+                        CellOutcome::Unavailable { diagnostic, .. } => diagnostic,
+                        other => format!("{other:?}"),
+                    })?;
+            let plan = prepared.plan(&mut request, Some(&batch))?;
             let figured = self
                 .figure(&request, Some(&plan), false, None, None, None)
                 .await;
@@ -209,7 +211,7 @@ impl Fleet {
         let context = {
             let connections = self.lock_connections();
             let entry = connections.get(id).expect("the machine is attached");
-            super::selection::ReservationPlan::context_for(
+            cairn_fleet::reservation_plan::ReservationPlan::context_for(
                 &entry.identity.device_id,
                 &entry.identity.executor_id,
                 &entry.advertisement.capabilities,

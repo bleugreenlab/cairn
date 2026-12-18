@@ -17,7 +17,7 @@
 //! the loop rather than bounding it. Written only against the fleet's wire
 //! surface so the same file runs against the code before the dispatcher.
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cairn_common::executor_protocol::{
     Allowance, AnnouncedRoom, CompileSlots, CpuPressure, DiskRoom, MachineMemory, MachineVolume,
@@ -178,7 +178,7 @@ async fn offers_over_the_window(
     });
     let waiting = cairn_common::task::spawn({
         let orch = orch.clone();
-        async move { orch.fleet.submit(&orch, request).await }
+        async move { orch.fleet.submit(&*orch, request).await }
     });
     tokio::time::sleep(WINDOW).await;
     let offered = offers.load(Ordering::SeqCst);

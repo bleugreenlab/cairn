@@ -1336,7 +1336,8 @@ async fn simultaneous_inline_child_prompts_each_take_their_own_answer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inline_child_prompt_is_withdrawn_at_its_deadline_and_never_parks() {
-    use cairn_core::internal::authorization::permission::{withdrawn_cause, WithdrawalCause};
+    use cairn_core::internal::authorization::permission::withdrawn_cause;
+    use cairn_core_base::handoff::WithdrawalCause;
     let (_temp, db, orch) = inline_child_fixture().await;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1300);
@@ -1378,7 +1379,8 @@ async fn an_inline_child_prompt_is_withdrawn_at_its_deadline_and_never_parks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_inline_child_wait_withdraws_its_prompt() {
-    use cairn_core::internal::authorization::permission::{withdrawn_cause, WithdrawalCause};
+    use cairn_core::internal::authorization::permission::withdrawn_cause;
+    use cairn_core_base::handoff::WithdrawalCause;
     let (_temp, db, orch) = inline_child_fixture().await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let child = spawn_inline_child(&orch, "cb-child-dropped", deadline);

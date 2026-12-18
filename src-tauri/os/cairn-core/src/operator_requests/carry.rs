@@ -65,7 +65,7 @@ fn waiting_for(orch: &Orchestrator, accepted: &RequestAcceptance) -> Option<Stri
     let executor_id = &fenced.act.executor_id;
     let ready = orch
         .fleet
-        .inspect_executors(crate::fleet::unix_time_ms())
+        .inspect_executors(cairn_fleet::unix_time_ms())
         .into_iter()
         .find(|inspection| &inspection.health.identity.executor_id == executor_id)
         .is_some_and(|inspection| {

@@ -7,10 +7,11 @@ use cairn_common::executor_protocol::{
 };
 use cairn_common::wire_vocabulary::CellPriority;
 
-use crate::fleet::placement::{classify_residency_failure, PlacementRefusal};
-use crate::fleet::{HomePrices, HostedWork};
-use crate::orchestrator::Orchestrator;
+use crate::orchestrator::{Orchestrator, ResidencyPorts};
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::candidate::HostedWork;
+use cairn_fleet::placement::{classify_residency_failure, PlacementRefusal};
+use cairn_fleet::residency_store::HomePrices;
 
 /// How long a job's execution environment outlives an owner that stopped
 /// answering. Job teardown releases the residency deterministically, so this
@@ -84,7 +85,7 @@ pub async fn job_residency_request(
         // job's, and the budget measures the batch's own wait for room once the
         // home is in hand.
         wait_horizon_unix_ms,
-        waiting_since_unix_ms: waiting_since_unix_ms.min(crate::fleet::unix_time_ms()),
+        waiting_since_unix_ms: waiting_since_unix_ms.min(cairn_fleet::unix_time_ms()),
     })
 }
 
@@ -216,7 +217,7 @@ pub async fn live_checkout_residency_request(
         },
         priority: CellPriority::AgentInteractive,
         wait_horizon_unix_ms,
-        waiting_since_unix_ms: crate::fleet::unix_time_ms(),
+        waiting_since_unix_ms: cairn_fleet::unix_time_ms(),
     })
 }
 
@@ -265,7 +266,8 @@ pub async fn acquire_job_residency(
     prices.required_peer_features = required_peer_features.to_vec();
     prices.fenced_spawn = fenced_spawn;
     prices.hosted_work = Some(hosted_work);
-    let fence = acquire_with_logging(orch, request, true, prices).await?;
+    let fence =
+        acquire_with_logging(orch.residency_ports().as_ref(), request, true, prices).await?;
     let _ = renew(orch, &fence).await;
     Ok(fence)
 }
@@ -321,7 +323,7 @@ pub async fn job_residency_acquisition(
                 job_id,
                 &base_commit,
                 wait_horizon_unix_ms,
-                crate::fleet::unix_time_ms(),
+                cairn_fleet::unix_time_ms(),
             )
             .await
         }
@@ -369,7 +371,7 @@ pub async fn acquire(
     orch: &Orchestrator,
     request: ResidencyAcquireRequest,
 ) -> Result<ResidencyFence, PlacementRefusal> {
-    acquire_with_logging(orch, request, true, HomePrices::default()).await
+    acquire_with_logging(orch.residency_ports(), request, true, HomePrices::default()).await
 }
 
 /// Acquire a service's residency, only on a machine that can fence when its
@@ -379,7 +381,7 @@ pub async fn acquire(
 /// ambient service own failure reporting so they can collapse an unchanged
 /// outage instead of amplifying it on every probe.
 pub(crate) async fn acquire_service_residency(
-    orch: &Orchestrator,
+    ports: &ResidencyPorts,
     request: ResidencyAcquireRequest,
     fenced_spawn: bool,
     log_failure: bool,
@@ -388,17 +390,20 @@ pub(crate) async fn acquire_service_residency(
         fenced_spawn,
         ..HomePrices::default()
     };
-    acquire_with_logging(orch, request, log_failure, prices).await
+    acquire_with_logging(ports, request, log_failure, prices).await
 }
 
 async fn acquire_with_logging(
-    orch: &Orchestrator,
+    ports: &ResidencyPorts,
     request: ResidencyAcquireRequest,
     log_failure: bool,
     prices: HomePrices,
 ) -> Result<ResidencyFence, PlacementRefusal> {
     let holder = request.holder.clone();
-    let result = orch.fleet.acquire_priced_home(orch, request, prices).await;
+    let result = ports
+        .fleet
+        .acquire_priced_home(ports, request, prices)
+        .await;
     let cell = match result {
         ResidencyResult::State { cell } => cell,
         // Only `Acquire` reaches here, and it materializes nothing.
@@ -406,7 +411,7 @@ async fn acquire_with_logging(
         ResidencyResult::CheckoutHeld { .. } => {
             return Err(PlacementRefusal::structural(
                 "acquisition returned a held checkout refresh",
-            ))
+            ));
         }
         // An acquisition failure reaches the agent verbatim through the surface
         // that asked for the environment, so it carries the diagnostic sentence
@@ -427,7 +432,7 @@ async fn acquire_with_logging(
             let verdict = classify_residency_failure(
                 &kind,
                 cell_outcome.as_deref(),
-                orch.fleet.residency_link_restoration(&holder),
+                ports.fleet.residency_link_restoration(&holder),
             );
             // The stage label says where acquisition stopped; the placement
             // sentence underneath it says why, naming the machines and what
@@ -452,7 +457,7 @@ async fn acquire_with_logging(
         ResidencyResult::Released { .. } => {
             return Err(PlacementRefusal::structural(
                 "its execution environment was released while it was being acquired",
-            ))
+            ));
         }
     };
     let residency = cell.residency.as_ref().ok_or_else(|| {
@@ -466,11 +471,11 @@ async fn acquire_with_logging(
 }
 
 async fn operation(
-    orch: &Orchestrator,
+    ports: &ResidencyPorts,
     operation: ResidencyOperation,
     action: &str,
 ) -> Result<ResidencyResult, String> {
-    let result = orch.fleet.operate_residency(orch, operation).await;
+    let result = ports.fleet.operate_residency(ports, operation).await;
     match result {
         ResidencyResult::State { .. } | ResidencyResult::Released { .. } => Ok(result),
         other => Err(format!("execution environment {action} failed: {other:?}")),
@@ -495,7 +500,7 @@ pub(crate) async fn refreshed_cell(
     commit: &str,
 ) -> Result<cairn_common::executor_protocol::PersistentCellState, String> {
     match operation(
-        orch,
+        orch.residency_ports(),
         ResidencyOperation::RefreshCheckout {
             fence: fence.clone(),
             base_commit: commit.to_string(),
@@ -514,8 +519,15 @@ pub(crate) async fn refreshed_cell(
 }
 
 pub async fn renew(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), String> {
+    renew_with_ports(orch.residency_ports(), fence).await
+}
+
+pub(crate) async fn renew_with_ports(
+    ports: &ResidencyPorts,
+    fence: &ResidencyFence,
+) -> Result<(), String> {
     operation(
-        orch,
+        ports,
         ResidencyOperation::Renew {
             fence: fence.clone(),
         },
@@ -534,11 +546,11 @@ pub async fn renew(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), St
 /// terminal process releasing behind a reclaim that already happened. Reporting
 /// that as a failure produces log noise that hides the failures that matter.
 async fn teardown(
-    orch: &Orchestrator,
+    ports: &ResidencyPorts,
     operation: ResidencyOperation,
     action: &str,
 ) -> Result<(), String> {
-    match orch.fleet.operate_residency(orch, operation).await {
+    match ports.fleet.operate_residency(ports, operation).await {
         ResidencyResult::State { .. } | ResidencyResult::Released { .. } => Ok(()),
         ResidencyResult::Failed {
             kind: ResidencyFailureKind::NotFound,
@@ -557,8 +569,16 @@ pub async fn stop(
     fence: &ResidencyFence,
     process_key: &str,
 ) -> Result<(), String> {
+    stop_with_ports(orch.residency_ports(), fence, process_key).await
+}
+
+pub(crate) async fn stop_with_ports(
+    ports: &ResidencyPorts,
+    fence: &ResidencyFence,
+    process_key: &str,
+) -> Result<(), String> {
     teardown(
-        orch,
+        ports,
         ResidencyOperation::StopProcess {
             fence: fence.clone(),
             process_key: process_key.to_string(),
@@ -569,8 +589,15 @@ pub async fn stop(
 }
 
 pub async fn release(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), String> {
+    release_with_ports(orch.residency_ports(), fence).await
+}
+
+pub(crate) async fn release_with_ports(
+    ports: &ResidencyPorts,
+    fence: &ResidencyFence,
+) -> Result<(), String> {
     teardown(
-        orch,
+        ports,
         ResidencyOperation::Release {
             fence: fence.clone(),
         },
@@ -799,24 +826,15 @@ impl ResidentLanding {
     }
 }
 
-/// Where a resident process's callbacks to this runner go.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResidentCallback {
-    /// The process shares this runner's machine and calls its loopback.
-    Direct { url: String },
-    /// The process is on another machine and calls its executor's relay.
-    Relayed { executor_id: String },
-}
+use cairn_fleet::project_services::types::ResidentCallback;
 
-impl ResidentCallback {
-    /// The audience a run bearer is minted for when its holder calls back
-    /// this way.
-    pub(crate) fn audience(&self) -> Result<crate::security::LeaseAudience, String> {
-        match self {
-            Self::Direct { url } => crate::callback::run_bearer::audience_for_url(url),
-            Self::Relayed { executor_id } => {
-                Ok(crate::callback::run_bearer::relay_audience(executor_id))
-            }
+pub(crate) fn resident_callback_audience(
+    callback: &ResidentCallback,
+) -> Result<cairn_common::security::LeaseAudience, String> {
+    match callback {
+        ResidentCallback::Direct { url } => crate::callback::run_bearer::audience_for_url(url),
+        ResidentCallback::Relayed { executor_id } => {
+            Ok(crate::callback::run_bearer::relay_audience(executor_id))
         }
     }
 }
@@ -824,29 +842,6 @@ impl ResidentCallback {
 /// This runner's own callback endpoint, as a process on its machine reaches it.
 pub(crate) fn runner_callback_url(orch: &Orchestrator) -> String {
     format!("http://127.0.0.1:{}/api/mcp", orch.mcp_callback_port)
-}
-
-/// The one decision a project service's launch makes about its callback, from
-/// the executor it is placed on.
-///
-/// Every placed service is relayed, this runner's own colocated executor
-/// included, as terminals, REPLs and workflows are. The executor holds the
-/// service's bearer and attaches it to what the service sends on its lineage
-/// callback socket, so on macOS and Linux no bearer sits in the service's
-/// launch environment. A service with no placement is answered `Direct`, and a
-/// leased start refuses it as unplaced rather than launch it with its bearer.
-pub(crate) fn resident_callback(
-    orch: &Orchestrator,
-    placed_executor: Option<&str>,
-) -> ResidentCallback {
-    match placed_executor {
-        Some(executor_id) => ResidentCallback::Relayed {
-            executor_id: executor_id.to_string(),
-        },
-        None => ResidentCallback::Direct {
-            url: runner_callback_url(orch),
-        },
-    }
 }
 
 const CALLBACK_URL_ENV: &str = "CAIRN_CALLBACK_URL";
@@ -896,8 +891,8 @@ pub fn route_resident_callbacks(
 pub fn resident_authority(
     owner_job: Option<&str>,
     run_id: Option<&str>,
-) -> crate::fleet::resident_relay::RegisteredAuthority {
-    use crate::fleet::resident_relay::RegisteredAuthority;
+) -> cairn_fleet::resident_relay::RegisteredAuthority {
+    use cairn_fleet::resident_relay::RegisteredAuthority;
     match owner_job {
         Some(job_id) => RegisteredAuthority::Job {
             job_id: job_id.to_string(),
@@ -919,7 +914,7 @@ pub(crate) fn route_resident_callbacks_on(
     placed: Option<&str>,
     holder: &ResidencyHolder,
     process_key: &str,
-    authority: crate::fleet::resident_relay::RegisteredAuthority,
+    authority: cairn_fleet::resident_relay::RegisteredAuthority,
     mut env: Vec<(String, String)>,
 ) -> Result<RoutedResidentEnv, String> {
     let executor_id = match placed {
@@ -1275,9 +1270,9 @@ pub mod resident_callback_testing {
         orch: &Orchestrator,
         holder: &ResidencyHolder,
         key: &str,
-        authority: crate::fleet::resident_relay::RegisteredAuthority,
+        authority: cairn_fleet::resident_relay::RegisteredAuthority,
         claimed_run: Option<&str>,
-    ) -> Result<crate::callback::types::McpCallbackRequest, String> {
+    ) -> Result<cairn_common::protocol::CallbackRequest, String> {
         let placed = orch.fleet.residency_route_executor(holder);
         let routed = route_resident_callbacks_on(
             orch,
@@ -1301,7 +1296,7 @@ pub mod resident_callback_testing {
             .unwrap();
         let mut payload = serde_json::json!({ "paths": ["cairn:~/todos"] });
         cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
-        let mut request = crate::callback::types::McpCallbackRequest {
+        let mut request = cairn_common::protocol::CallbackRequest {
             cwd: "/tmp".into(),
             run_id: claimed_run.map(str::to_string),
             tool: "read_batch".into(),
@@ -1310,11 +1305,12 @@ pub mod resident_callback_testing {
         };
         let authorization =
             cairn_common::executor_protocol::RelayAuthorization(format!("Bearer {capability}"));
-        crate::fleet::resident_relay::authorize_resident_relay(
+        cairn_fleet::resident_relay::authorize_resident_relay(
+            &mut orch.fleet.resident_relays(),
             orch,
             "local",
             1,
-            &crate::fleet::resident_relay::ResidentRelayCall {
+            &cairn_fleet::resident_relay::ResidentRelayCall {
                 relay_id: &relay_id,
                 holder,
                 process_key: key,
@@ -1343,7 +1339,7 @@ mod resident_callback_tests {
             None,
             &holder(),
             "shell",
-            crate::fleet::resident_relay::RegisteredAuthority::Run {
+            cairn_fleet::resident_relay::RegisteredAuthority::Run {
                 run_id: Some("r-1".into()),
             },
             runner_env(&orch),

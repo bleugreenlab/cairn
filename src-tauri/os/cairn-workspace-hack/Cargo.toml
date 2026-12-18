@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: bded190eafb66d936d8068fded93b084dafecfba04bb3cc45021363a01316427
+# inputs-fingerprint: 8bd066ab9e28eee4fa1e70e74fff028ec13f8cc2f03609ee60180be19ef0afaa
 
 [package]
 name = "cairn-workspace-hack"
@@ -33,6 +33,7 @@ ws-cairn-config = ["dep:cairn-config", "cairn-config/test-utils"]
 ws-cairn-core = ["dep:cairn-core", "cairn-core/internal-api", "cairn-core/test-utils"]
 ws-cairn-core-base = ["dep:cairn-core-base", "cairn-core-base/test-utils"]
 ws-cairn-db = ["dep:cairn-db", "cairn-db/test-utils"]
+ws-cairn-fleet = ["dep:cairn-fleet", "cairn-fleet/internal-api", "cairn-fleet/test-utils"]
 ws-cairn-inference = ["dep:cairn-inference", "cairn-inference/test-utils"]
 ws-cairn-mcp = ["dep:cairn-mcp", "cairn-mcp/test-utils"]
 ws-cairn-models = ["dep:cairn-models", "cairn-models/test-utils"]
@@ -57,6 +58,7 @@ cairn-config = { path = "../cairn-config", optional = true, default-features = f
 cairn-core = { path = "../cairn-core", optional = true, default-features = false }
 cairn-core-base = { path = "../cairn-core-base", optional = true, default-features = false }
 cairn-db = { path = "../cairn-db", optional = true, default-features = false }
+cairn-fleet = { path = "../cairn-fleet", optional = true, default-features = false }
 cairn-inference = { path = "../cairn-inference", optional = true, default-features = false }
 cairn-mcp = { path = "../cairn-mcp", optional = true, default-features = false }
 cairn-models = { path = "../cairn-models", optional = true, default-features = false }

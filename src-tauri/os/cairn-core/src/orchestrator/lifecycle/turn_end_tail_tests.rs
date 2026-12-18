@@ -11,10 +11,10 @@ use super::warm_completion_tests::{
     register_warm_process, seed_top_level_run, test_db, test_orchestrator, turn_state,
 };
 use super::watchdog_recovery::test_hooks::{self, Seam};
-use crate::fleet::runner_events::RunnerEventKind;
 use crate::orchestrator::lifecycle::transition_to_warm_state;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, RowExt};
+use cairn_fleet::runner_events::RunnerEventKind;
 
 const HOLD: Duration = Duration::from_secs(10);
 

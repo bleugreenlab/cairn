@@ -442,7 +442,7 @@ pub fn outdated_home_note(home: &str, alternative: &str, detail: &str) -> String
 /// selector: a selector says where the batch was asked to go, not where it ran.
 pub fn ran_on_line(
     orch: &Orchestrator,
-    claimed: Option<&crate::fleet::CellPlacement>,
+    claimed: Option<&cairn_fleet::execution_lifetime::CellPlacement>,
     outcome: &CellOutcome,
     detached_from: Option<&str>,
     node_default: bool,

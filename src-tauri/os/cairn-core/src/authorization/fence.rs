@@ -823,8 +823,8 @@ pub(crate) fn fenced_item_selection(
     let count = items.len();
     let index = match stream_id {
         Some(stream_id) => {
-            let index = crate::runs::batches::checks::run_item_index(stream_id)?;
-            if crate::runs::batches::checks::run_item_stream_id(
+            let index = cairn_common::run_contract::run_item_index(stream_id)?;
+            if cairn_common::run_contract::run_item_stream_id(
                 request.tool_use_id.as_deref()?,
                 index,
             ) != stream_id
@@ -999,7 +999,7 @@ pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<F
     // A project service runs merged code on behalf of whoever calls it, so its
     // fence is fixed: never a prompt, never allowed. It has no execution
     // snapshot to fall through to, and must not reach the refusals below.
-    if agent_config_id.as_deref() == Some(crate::project_services::SERVICE_AGENT_CONFIG) {
+    if agent_config_id.as_deref() == Some(cairn_fleet::project_services::SERVICE_AGENT_CONFIG) {
         return Ok(Fence::Deny);
     }
 

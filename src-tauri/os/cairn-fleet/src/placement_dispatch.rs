@@ -1,0 +1,3483 @@
+use crate::{
+    connection::{
+        candidate_rejection, entry_process_capacity, executor_public_name, model_room_rejection,
+        ExecutorConnectionState,
+    },
+    dispatcher::{Dispatcher, Effects, Unpinned},
+    eligibility::{peer_protocol_rejection, PlacementScope},
+    placement_state::{release_form, Delivery, Pending, PlacementState},
+    runtime::FleetRuntime,
+    unix_time_ms,
+};
+use cairn_common::executor_protocol::{
+    AnnouncedRoom, CellRequest, CompileSlots, HostPressureCondition, Need, RepositoryLocator,
+    RoomShort,
+};
+use cairn_common::executor_protocol::{ExecutorMessage, PlacementRejectionReason};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The last look at one pair before it is assigned: the runner's own
+/// eligibility read again now, and the room model residents hold. A machine
+/// refused only for a resident's room, with measured demand, is noted for
+/// the model pass, which may evict an idle resident there.
+fn admit_pair(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    pending: &HashMap<String, Pending>,
+    entry_id: &str,
+    executor_id: &str,
+    now_unix_ms: u64,
+    room_refusals: &mut Vec<String>,
+    refused_on: &mut Vec<String>,
+) -> bool {
+    let (Some(pending), Some(machine)) = (pending.get(entry_id), connections.get(executor_id))
+    else {
+        return false;
+    };
+    // A warmth-pinned entry may be released to any machine that could take
+    // it with the pin lifted; its home is judged the same way.
+    let released = pending
+        .warm_home
+        .as_ref()
+        .and_then(|_| release_form(&pending.request));
+    let scope = PlacementScope::of(released.as_ref().unwrap_or(&pending.request));
+    if candidate_rejection(machine, scope, now_unix_ms).is_some() {
+        refused_on.push(executor_id.to_string());
+        return false;
+    }
+    let pinned_here = pending.request.pinned_executor_id.as_deref() == Some(executor_id);
+    let demand = pending
+        .resolved
+        .get(executor_id)
+        .map_or(&pending.request.resource_reservation, |resolved| {
+            &resolved.reservation
+        });
+    // The last look: an executor that predates a feature the work needs is
+    // turned away here as in its candidate status.
+    if peer_protocol_rejection(machine.peer_protocol, scope).is_some() {
+        refused_on.push(executor_id.to_string());
+        return false;
+    }
+    match model_room_rejection(machine, Some(demand), pinned_here) {
+        None => true,
+        Some(reason) => {
+            if matches!(
+                reason,
+                PlacementRejectionReason::ModelResident {
+                    demand_unmeasured: false,
+                    ..
+                }
+            ) {
+                room_refusals.push(executor_public_name(machine));
+            }
+            refused_on.push(executor_id.to_string());
+            false
+        }
+    }
+}
+
+/// Carry out a decision: each assignment to its entry's task, each expiry,
+/// each released hold to its machine. The entries whose task has gone, for
+/// the caller to withdraw from the dispatcher.
+fn carry_out<H>(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    placing: &mut PlacementState<H>,
+    effects: Effects,
+) -> Vec<String> {
+    let mut gone = Vec::new();
+    for assignment in effects.assigned {
+        let entry_id = assignment.entry_id.clone();
+        let charge_id = assignment.shared_charge_id;
+        if let Some(id) = charge_id {
+            placing
+                .core
+                .shared_memory
+                .bind_grant_id(id, uuid::Uuid::new_v4().to_string());
+        }
+        if let (Some(id), Some(pending)) = (charge_id, placing.pending.get(&entry_id)) {
+            placing.core.shared_memory.bind_attempt(
+                id,
+                (
+                    pending.request.request_id.clone(),
+                    pending.request.attempt_id.clone(),
+                ),
+            );
+        }
+        let delivered = placing.pending.get(&entry_id).is_some_and(|pending| {
+            pending
+                .deliveries
+                .send(Delivery::Assigned(assignment))
+                .is_ok()
+        });
+        if !delivered {
+            // The assignment never reached a sender: definitive no-offer proof.
+            if let Some(id) = charge_id {
+                abandon_shared_assignment(&mut placing.core, id);
+            }
+            placing.pending.remove(&entry_id);
+            gone.push(entry_id);
+        }
+    }
+    for entry_id in effects.expired {
+        let rejected = placing.expiring.remove(&entry_id).unwrap_or_default();
+        if let Some(pending) = placing.pending.remove(&entry_id) {
+            let _ = pending.deliveries.send(Delivery::Expired(rejected));
+        }
+    }
+    for (entry_id, executor_id, generation) in effects.released {
+        placing
+            .core
+            .shared_memory
+            .release_headroom(&entry_id, &executor_id, generation);
+        release_headroom(connections, &entry_id, &executor_id, Some(generation));
+    }
+    for release in effects.unpinned {
+        let Some(pending) = placing.pending.remove(&release.entry_id) else {
+            continue;
+        };
+        let home = pending.warm_home.clone().unwrap_or_default();
+        let shortfall = home_shortfall(
+            connections,
+            &placing.core,
+            &pending,
+            &home,
+            &release,
+            unix_time_ms(),
+        );
+        let name_of = |id: &str| {
+            connections
+                .get(id)
+                .map_or_else(|| id.to_string(), executor_public_name)
+        };
+        let _ = pending.deliveries.send(Delivery::Released {
+            home: name_of(&home),
+            executor_name: name_of(&release.executor_id),
+            executor_id: release.executor_id,
+            shortfall,
+        });
+    }
+    gone
+}
+
+/// Run one dispatcher mutator with `admit` reading `connections`.
+fn decide<H>(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    placing: &mut PlacementState<H>,
+    now: u64,
+    room_refusals: &mut Vec<String>,
+    refused_on: &mut Vec<String>,
+    act: impl FnOnce(&mut Dispatcher, Admit<'_>, u64) -> Effects,
+) -> Effects {
+    let PlacementState { core, pending, .. } = placing;
+    let mut admit = |entry_id: &str, executor_id: &str| {
+        admit_pair(
+            connections,
+            pending,
+            entry_id,
+            executor_id,
+            now,
+            room_refusals,
+            refused_on,
+        )
+    };
+    act(core, &mut admit, now)
+}
+
+fn release_headroom(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    entry_id: &str,
+    executor_id: &str,
+    generation: Option<u64>,
+) {
+    if let Some(machine) = connections
+        .get(executor_id)
+        .filter(|machine| generation.is_none_or(|generation| machine.generation == generation))
+    {
+        let _ = machine.sender.send(ExecutorMessage::ReleaseHeadroom {
+            entry_id: entry_id.to_string(),
+        });
+    }
+}
+
+/// The admit closure every mutator is handed.
+pub type Admit<'a> = &'a mut dyn FnMut(&str, &str) -> bool;
+
+pub fn abandon_shared_assignment(core: &mut Dispatcher, id: u64) {
+    let designated = core
+        .shared_memory
+        .obligations()
+        .find(|o| o.id == id)
+        .is_some_and(|o| core.reserved_on(&o.entry_id) == Some(o.executor_id.as_str()));
+    if designated {
+        core.shared_memory.set_headroom(id, true);
+    }
+    core.shared_memory.abandon_ungranted(id);
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    /// Run one dispatcher mutator under the placement lock, with `admit`
+    /// reading `connections`, and carry out what it decided. The caller holds
+    /// the connection lock, which comes first.
+    pub fn dispatch_locked(
+        &self,
+        connections: &HashMap<String, ExecutorConnectionState>,
+        placing: &mut PlacementState<H>,
+        act: impl FnOnce(&mut Dispatcher, Admit<'_>, u64) -> Effects,
+    ) -> Vec<String> {
+        let now = unix_time_ms();
+        self.refresh_shared_host_budgets(connections, &mut placing.core, now);
+        let mut room_refusals = Vec::new();
+        let mut refused_on = Vec::new();
+        let mut effects = decide(
+            connections,
+            placing,
+            now,
+            &mut room_refusals,
+            &mut refused_on,
+            act,
+        );
+        loop {
+            // An entry assigned after its task had gone was never offered:
+            // it leaves, giving back what its assignment took. It has no
+            // task to be assigned to again, so this ends.
+            let gone = carry_out(connections, placing, effects);
+            if gone.is_empty() {
+                break;
+            }
+            effects = decide(
+                connections,
+                placing,
+                now,
+                &mut room_refusals,
+                &mut refused_on,
+                |core, mut admit, now| {
+                    let mut effects = Effects::default();
+                    for entry_id in &gone {
+                        effects.absorb(core.withdraw(entry_id, now, &mut admit));
+                    }
+                    effects
+                },
+            );
+        }
+        placing.admit_refused.extend(refused_on);
+        let work = placing.core.take_work();
+        self.counters
+            .placement_work(work.passes, work.fit_evaluations);
+        #[cfg(any(test, feature = "internal-api"))]
+        if START_OPEN {
+            let stranded = placing.core.stranded(now);
+            assert!(
+                stranded.is_empty(),
+                "waiting entries fit an announced room they were never offered: {stranded:?}"
+            );
+        }
+        room_refusals
+    }
+}
+
+/// Why a warmth-pinned entry's home could not take it on the pass that
+/// released it, in the words its account row would have used.
+fn home_shortfall(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    core: &Dispatcher,
+    pending: &Pending,
+    home: &str,
+    release: &Unpinned,
+    now: u64,
+) -> cairn_common::executor_protocol::HomeShortfall {
+    use cairn_common::executor_protocol::HomeShortfall;
+    if release.home_clamped {
+        if let Some(ceiling) = pending
+            .resolved
+            .get(home)
+            .and_then(|resolved| resolved.memory_fit.ceiling())
+        {
+            return HomeShortfall::Ceiling(ceiling);
+        }
+    }
+    let Some(machine) = connections.get(home) else {
+        return HomeShortfall::Unavailable(format!("{home} is not connected"));
+    };
+    let name = executor_public_name(machine);
+    if let Some(excluded) = pending
+        .excluded
+        .iter()
+        .find(|rejection| rejection.executor_id == home)
+    {
+        return HomeShortfall::Unavailable(format!("{name}: {}", excluded.reason.describe()));
+    }
+    match candidate_rejection(machine, PlacementScope::of(&pending.request), now) {
+        Some(reason) if away_for_now(&reason) => {
+            return HomeShortfall::Unavailable(drain_sentence(&name, &machine.drain_blockers));
+        }
+        Some(reason) => {
+            return HomeShortfall::Unavailable(format!("{name}: {}", reason.describe()));
+        }
+        None => {}
+    }
+    HomeShortfall::Unavailable(match (core.room(home), release.home_need.as_ref()) {
+        (None, _) => format!("{name} has announced no room since it attached"),
+        (Some((_, _, left)), Some(need)) => match cairn_common::executor_protocol::fits(left, need)
+        {
+            Err(short) => format!(
+                "no room on {name} fits it: needs {}",
+                describe_room_short(&short, need, left)
+            ),
+            Ok(()) => format!("{name} turned it away on this pass"),
+        },
+        (Some(_), None) => format!("{name} cannot take it now"),
+    })
+}
+
+/// A host-pressure condition in a few words.
+fn condition_words(condition: &HostPressureCondition) -> String {
+    match condition {
+        HostPressureCondition::MemoryAvailable { .. } => "memory available".into(),
+        HostPressureCondition::DiskFree { .. } => "disk free".into(),
+        HostPressureCondition::ResidentOccupancy { process_count, .. } => {
+            format!("{process_count} resident process(es)")
+        }
+        HostPressureCondition::CpuUtilization {
+            utilization,
+            attribution,
+            ..
+        } => {
+            let mut text = format!("cpu at {:.0}%", utilization * 100.0);
+            if let Some(detail) = attribution
+                .as_ref()
+                .and_then(|value| value.describe(unix_time_ms()))
+            {
+                text.push_str(&format!("; {detail}"));
+            }
+            text
+        }
+        HostPressureCondition::CpuLoweredWait { wait, .. } => wait.describe(),
+        HostPressureCondition::MemoryStall { .. } => "memory stall".into(),
+        HostPressureCondition::DiskWriteStall { device, .. } => {
+            format!("write stall on {device}")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+pub fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> String {
+    use cairn_common::executor_protocol::describe_gib;
+    match short {
+        RoomShort::Capacity => {
+            let short = room.capacity_short(need);
+            let mut parts = Vec::new();
+            if short.compile_slot {
+                parts.push(format!(
+                    "1 compile slot, {} of {} free",
+                    room.free_slots(),
+                    room.slots.slots
+                ));
+            }
+            if short.cores {
+                let cores = room.cores_for(need);
+                parts.push(format!(
+                    "{} unit(s), {} of {} free",
+                    need.cores,
+                    cores.free(),
+                    cores.limit
+                ));
+            }
+            if let Some(budget) = room.memory_budget.filter(|_| short.memory_budget) {
+                parts.push(format!(
+                    "{} of memory budget, {} free",
+                    describe_gib(need.budget_memory_bytes),
+                    describe_gib(budget.free())
+                ));
+            }
+            if let Some(budget) = room.disk_budget.filter(|_| short.disk_budget) {
+                parts.push(format!(
+                    "{} of disk budget, {} free",
+                    describe_gib(need.disk_bytes),
+                    describe_gib(budget.free())
+                ));
+            }
+            if parts.is_empty() {
+                // A shortfall judged against another room than this one.
+                parts.push("capacity this room now has".into());
+            }
+            parts.join("; ")
+        }
+        // `fits` words a compile held behind a lane that runs alone as a
+        // memory shortfall whose floor counts that lane's charge; the hold,
+        // not the memory figures, is what the request waits on.
+        RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+            alone_beside: Some(hold),
+            ..
+        }) => format!("its alone hold to clear ({})", hold.describe()),
+        RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+            available_bytes,
+            floor_bytes,
+            owed_bytes,
+            ..
+        }) => format!(
+            "{} of memory, {} available less {} owed",
+            describe_gib(*floor_bytes),
+            describe_gib(*available_bytes),
+            describe_gib(*owed_bytes)
+        ),
+        RoomShort::Disk(HostPressureCondition::DiskFree {
+            inodes: Some(inodes),
+            ..
+        }) => format!("free inodes: {}", inodes.describe()),
+        RoomShort::Disk(HostPressureCondition::DiskFree {
+            free_bytes,
+            floor_bytes,
+            ..
+        }) => format!(
+            "{} of build volume above its floor, {} free, floor {}",
+            describe_gib(need.disk_bytes),
+            describe_gib(*free_bytes),
+            describe_gib(*floor_bytes)
+        ),
+        RoomShort::Memory(condition) | RoomShort::Disk(condition) => condition_words(condition),
+        RoomShort::Pressure(conditions) => format!(
+            "its host pressure to clear ({})",
+            conditions
+                .iter()
+                .map(condition_words)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        RoomShort::Closed(closure) => format!(
+            "it to reopen: {}",
+            closure
+                .detail
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", closure.reason))
+        ),
+        RoomShort::Provisioning(hold) => format!(
+            "its provisioning of {} (request {}) to end",
+            hold.project_id, hold.request_id
+        ),
+    }
+}
+
+/// A drained machine, named by what holds it from new admission.
+pub fn drain_sentence(
+    name: &str,
+    blockers: &[cairn_common::executor_protocol::DrainBlocker],
+) -> String {
+    if blockers.is_empty() {
+        return format!("{name} drained, refusing new work");
+    }
+    let held: Vec<String> = blockers
+        .iter()
+        .map(|blocker| {
+            format!(
+                "{} generation {}: {}{}",
+                blocker.owner,
+                blocker.generation,
+                blocker.reason,
+                blocker
+                    .estimate
+                    .as_ref()
+                    .map(|estimate| format!("; estimate {estimate}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    format!("{name} held from new admission: {}", held.join(", "))
+}
+
+/// A rejection only the machine's drain makes: an operator or the update
+/// rollout lifts it, and the machine is then what it was before.
+pub fn away_for_now(reason: &PlacementRejectionReason) -> bool {
+    matches!(
+        reason,
+        PlacementRejectionReason::Drained | PlacementRejectionReason::UpdatePending { .. }
+    )
+}
+
+/// Whether `request` is a lane that needs a nested Seatbelt write, whose
+/// eligible Macs depend on one another ([`crate::candidate_survey::nested_sandbox_preference`]).
+pub fn needs_nesting(request: &CellRequest) -> bool {
+    request
+        .executor
+        .as_ref()
+        .is_some_and(|selector| selector.requires_macos_nested_sandbox_write)
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    /// A truthful refusal or uncertain timeout routes locally, but only the
+    /// separate causal hooks above may release a shared lifetime charge.
+    pub fn dispatcher_declined(
+        &self,
+        entry_id: &str,
+        executor_id: &str,
+        refused: impl FnOnce(Vec<String>),
+    ) {
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        let seq = placing.core.room(executor_id).map_or(0, |(seq, _, _)| seq);
+        refused(
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                core.decline(entry_id, executor_id, seq, now, &mut admit)
+            }),
+        );
+    }
+
+    /// An offer came back that the machine never heard: the entry waits again
+    /// as it stands, and the room the offer took is given back.
+    pub fn dispatcher_requeued(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        refused(
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                core.requeue(entry_id, now, &mut admit)
+            }),
+        );
+    }
+
+    /// The entries `executor_id`'s link `generation` was asked to hold room
+    /// for ([`Dispatcher::reserved_on_link`]).
+    pub fn reserved_on_link(&self, executor_id: &str, generation: u64) -> Vec<String> {
+        self.lock_placing()
+            .core
+            .reserved_on_link(executor_id, generation)
+    }
+
+    /// A machine claimed the entry: it leaves the dispatcher, and room held
+    /// for it elsewhere is released.
+    pub fn dispatcher_claimed(
+        &self,
+        entry_id: &str,
+        executor_id: &str,
+        refused: impl FnOnce(Vec<String>),
+    ) {
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        placing.pending.remove(entry_id);
+        refused(
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                core.claimed(entry_id, executor_id, now, &mut admit)
+            }),
+        );
+    }
+
+    /// A machine announced its room. The caller holds the connection lock.
+    ///
+    /// Each room closure that holds a waiting entry there is journaled
+    /// against it ([`crate::queue::ExecutionQueue::journal_room_closures`]).
+    /// When `admit` last turned work away there, the frame takes the place of
+    /// the post that would have walked the machine again
+    /// (`machine_facts_posted`), so a frame repeating its figures,
+    /// which matches nothing of itself, walks it.
+    pub fn dispatcher_room(
+        &self,
+        connections: &HashMap<String, ExecutorConnectionState>,
+        executor_id: &str,
+        generation: u64,
+        announcement: (u64, AnnouncedRoom),
+        refused: impl FnOnce(Vec<String>),
+        room_changed: impl FnOnce(),
+    ) -> bool {
+        let (seq, room) = announcement;
+        let mut placing = self.lock_placing();
+        if placing.core.generation(executor_id) != Some(generation) {
+            placing
+                .attached_at
+                .insert(executor_id.to_string(), unix_time_ms());
+        }
+        if placing.core.generation(executor_id) == Some(generation)
+            && placing
+                .core
+                .room(executor_id)
+                .is_some_and(|(held_seq, _, _)| held_seq >= seq)
+        {
+            return false;
+        }
+        let slots_moved = placing
+            .core
+            .room(executor_id)
+            .is_none_or(|(_, held, _)| held.slots != room.slots);
+        // Learned tree figures and the charged reservation are priced at a
+        // slot width. Do not offer a figure from the previous width while
+        // its off-lock refresh is in flight.
+        let repricing: Vec<_> = if slots_moved {
+            placing
+                .pending
+                .iter()
+                .filter_map(|(id, pending)| {
+                    pending.plan.as_ref()?;
+                    let mut candidates = placing.core.candidates(id)?.clone();
+                    candidates.get_mut(executor_id)?.away = true;
+                    Some((id.clone(), candidates))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let needs_refigure = !repricing.is_empty();
+        let turned_away = placing.admit_refused.remove(executor_id);
+        refused(
+            self.dispatch_locked(connections, &mut placing, |core, mut admit, now| {
+                let mut effects = core.attach_link(executor_id, generation, now, &mut admit);
+                for (id, candidates) in repricing {
+                    effects.absorb(core.set_candidates(&id, candidates, now, &mut admit));
+                }
+                let repeats = core
+                    .room(executor_id)
+                    .is_some_and(|(_, held, _)| *held == room);
+                effects.absorb(core.set_room(executor_id, generation, seq, room, now, &mut admit));
+                if turned_away && repeats {
+                    effects.absorb(core.rewalk(executor_id, now, &mut admit));
+                }
+                effects
+            }),
+        );
+        let holds: Vec<_> = placing
+            .core
+            .waiting_on(executor_id)
+            .into_iter()
+            .map(|(id, _)| {
+                let closures = placing.core.holds_on(&id, executor_id);
+                (id, executor_id.to_string(), generation, closures)
+            })
+            .collect();
+        drop(placing);
+        // After the room is accepted, so a probe woken by this reads it.
+        room_changed();
+        self.queue.journal_room_closures(&holds, unix_time_ms());
+        needs_refigure
+    }
+
+    /// A machine's link was made. It has no room until it announces; what
+    /// each waiting entry needs there is worked out now.
+    pub fn dispatcher_attached(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        placement_facts: impl FnOnce(&ExecutorConnectionState) -> u64,
+        refused: impl FnOnce(Vec<String>),
+        room_changed: impl FnOnce(),
+    ) -> bool {
+        {
+            let connections = self.connections.lock();
+            let facts = connections
+                .get(executor_id)
+                .filter(|entry| entry.generation == generation)
+                .map(placement_facts);
+            let mut placing = self.lock_placing();
+            if placing.core.generation(executor_id) != Some(generation) {
+                placing
+                    .attached_at
+                    .insert(executor_id.to_string(), unix_time_ms());
+            }
+            refused(
+                self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                    core.attach_link(executor_id, generation, now, &mut admit)
+                }),
+            );
+            room_changed();
+            match facts {
+                Some(facts) => placing.facts.insert(executor_id.to_string(), facts),
+                None => placing.facts.remove(executor_id),
+            };
+            !placing.pending.is_empty()
+        }
+    }
+
+    /// A machine's link ended: entries holding room there look elsewhere,
+    /// and its offers, back in the queue, wait again.
+    pub fn dispatcher_detached(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        released_offers: &[String],
+        refused: impl FnOnce(Vec<String>),
+    ) -> bool {
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        if placing.core.generation(executor_id) == Some(generation) {
+            placing.facts.remove(executor_id);
+            placing.admit_refused.remove(executor_id);
+            placing.attached_at.remove(executor_id);
+        }
+        refused(
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                let mut effects = core.detach(executor_id, generation, now, &mut admit);
+                for entry_id in released_offers {
+                    effects.absorb(core.requeue(entry_id, now, &mut admit));
+                }
+                effects
+            }),
+        );
+        // A Mac that could nest leaving may let a floored one take a lane.
+        let nesting = placing
+            .pending
+            .values()
+            .any(|pending| needs_nesting(&pending.request) || pending.restart_dependent);
+        drop(placing);
+        drop(connections);
+        nesting
+    }
+}
+
+use crate::{placement_facts::HardKeyFacts, resource_profiles};
+
+pub type Epoch = (u64, Option<u64>, Option<CompileSlots>, u64);
+
+pub fn epoch(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    facts: &HashMap<String, u64>,
+    executor_id: &str,
+) -> Option<Epoch> {
+    connections.get(executor_id).map(|machine| {
+        (
+            machine.generation,
+            facts.get(executor_id).copied(),
+            machine.room.as_ref().map(|held| held.room.slots),
+            placement_facts(machine),
+        )
+    })
+}
+
+pub fn clears_with_time(reason: &PlacementRejectionReason) -> bool {
+    matches!(
+        reason,
+        PlacementRejectionReason::ConnectionStale { .. }
+            | PlacementRejectionReason::OfferUnanswered { .. }
+            | PlacementRejectionReason::RunnerNotListening { .. }
+            | PlacementRejectionReason::PipeDegraded { .. }
+    )
+}
+
+pub fn hard_key_facts(
+    machine: &ExecutorConnectionState,
+    resolved: &resource_profiles::ResolvedResourceProfile,
+) -> HardKeyFacts {
+    HardKeyFacts {
+        total_bytes: machine
+            .health
+            .machine
+            .memory
+            .value()
+            .map(|memory| memory.total_bytes),
+        standing_bytes: crate::connection::effective_standing_bytes(
+            machine,
+            crate::host_memory::elapsed_ms(),
+        ),
+        memory_budget_bytes: machine.advertisement.capabilities.memory_budget_bytes,
+        bound_bytes: crate::connection::executor_memory_bound(machine),
+        context: format!(
+            "{}:{}",
+            machine.identity.device_id, machine.identity.executor_id
+        ),
+        kernel_kills: crate::connection::kernel_kills_for_memory(
+            &machine.advertisement.capabilities.os,
+        ),
+        memory_fit_demand_bytes: resolved.memory_fit_demand_bytes,
+        memory_fit_floor_bytes: resolved.memory_fit_floor_bytes,
+    }
+}
+
+pub fn preferred_here(request: &CellRequest, machine: &ExecutorConnectionState) -> bool {
+    let executor_id = machine.identity.executor_id.as_str();
+    let affinity_ms = request.home_affinity.as_ref().map_or(0, |affinity| {
+        affinity.price_ms(executor_id, &machine.advertisement.capabilities.os)
+    });
+    let scratch_ms = request
+        .scratch_sync
+        .as_ref()
+        .map_or(0, |estimate| estimate.ms_for(executor_id));
+    if request.home_affinity.is_some() || request.scratch_sync.is_some() {
+        return affinity_ms.saturating_add(scratch_ms) == 0;
+    }
+    machine
+        .warm_roots
+        .holds(&request.repository.identity(), &request.base_commit)
+}
+
+pub fn offered_repository(request: &CellRequest, colocated: bool) -> RepositoryLocator {
+    if colocated || matches!(request.repository, RepositoryLocator::ScratchOnly { .. }) {
+        return request.repository.clone();
+    }
+    let identity = request.repository.identity();
+    RepositoryLocator::ManagedObjects {
+        project_id: identity.project_id,
+        repository_id: identity.repository_id,
+        object_format: identity.object_format,
+    }
+}
+
+pub fn placement_facts(entry: &ExecutorConnectionState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!(
+        "{:?}|{:?}|{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        entry.advertisement.capabilities,
+        entry.machine_role,
+        entry.drained,
+        entry.drain_blockers,
+        entry.update_hold,
+        entry.model_residents,
+        {
+            let mut refused: Vec<&String> = entry.preparation_refusals.keys().collect();
+            refused.sort();
+            refused
+        },
+        entry
+            .health
+            .build_volume
+            .as_ref()
+            .map(|volume| volume.is_absent()),
+        entry
+            .health
+            .machine
+            .memory
+            .value()
+            .map(|memory| memory.total_bytes),
+        entry.health.memory_record.standing_bytes,
+        entry.sender.is_closed(),
+    )
+    .hash(&mut hasher);
+    // WHY: Shared history can change fit while every raw posted fact stays equal.
+    crate::connection::effective_standing_bytes(entry, crate::host_memory::elapsed_ms())
+        .hash(&mut hasher);
+    entry_process_capacity(entry).hash(&mut hasher);
+    hasher.finish()
+}
+
+struct PlacementSnapshot {
+    machines: Vec<(ExecutorConnectionState, bool, bool)>,
+    seen: HashMap<String, Epoch>,
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    fn figure_snapshot(
+        &self,
+        request: &CellRequest,
+        only: Option<&str>,
+        now: u64,
+    ) -> PlacementSnapshot {
+        use crate::candidate_survey::nested_sandbox_preference;
+        use crate::eligibility::{nested_sandbox_fit, waits_on_machine, NestedSandboxFit};
+        let connections = self.connections.lock();
+        let seen: HashMap<String, Epoch> = {
+            let placing = self.lock_placing();
+            connections
+                .keys()
+                .filter(|id| only.is_none_or(|only| only == id.as_str()))
+                .filter_map(|id| epoch(&connections, &placing.facts, id).map(|at| (id.clone(), at)))
+                .collect()
+        };
+        let scope = PlacementScope::of(request);
+        // WHY: The credential-floor waiver applies only when no eligible Mac can nest.
+        let ordered: Vec<&ExecutorConnectionState> = connections.values().collect();
+        let nests_elsewhere = !nested_sandbox_preference(&ordered, scope, now).is_empty();
+        let machines = connections
+            .values()
+            .filter(|entry| only.is_none_or(|id| id == entry.identity.executor_id))
+            .filter(|entry| {
+                !nests_elsewhere
+                    || scope.selector.is_none_or(|selector| {
+                        nested_sandbox_fit(&entry.advertisement.capabilities, selector)
+                            != NestedSandboxFit::Waivable
+                    })
+            })
+            .filter_map(|entry| match candidate_rejection(entry, scope, now) {
+                None => Some((entry.clone(), false, false)),
+                Some(reason) if clears_with_time(&reason) => Some((entry.clone(), false, false)),
+                Some(reason) if away_for_now(&reason) => {
+                    Some((entry.clone(), true, waits_on_machine(&reason)))
+                }
+                Some(_) => None,
+            })
+            .collect();
+        PlacementSnapshot { machines, seen }
+    }
+}
+
+pub struct FigureCandidate<'a> {
+    pub machine: &'a ExecutorConnectionState,
+    pub request: &'a CellRequest,
+    pub resolved: Option<&'a resource_profiles::ResolvedResourceProfile>,
+    pub evidence: Option<&'a crate::placement_record::PlacementReplayInputs>,
+    pub interactive: bool,
+    pub execution_residency: Option<&'a cairn_common::executor_protocol::ResidencyFence>,
+    pub hosted_work: Option<&'a crate::candidate::HostedWork>,
+    pub away: bool,
+    pub returns: bool,
+}
+
+enum FiguredCandidate {
+    Excluded(Box<cairn_common::executor_protocol::PlacementRejection>),
+    Away,
+    Candidate(crate::dispatcher::Candidate),
+}
+
+fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
+    use crate::candidate::{assemble_candidate, CandidateInputs};
+    use crate::connection::{executor_bound_rejection, hard_process_refusal, idle_fallback};
+    use crate::dispatcher::HardKey;
+    use crate::eligibility::pipe_floor_work;
+    use crate::placement_facts::candidate_hard_key;
+    use cairn_common::executor_protocol::PlacementRejection;
+    let FigureCandidate {
+        machine,
+        request,
+        resolved,
+        evidence,
+        interactive,
+        execution_residency,
+        hosted_work,
+        away,
+        returns,
+    } = input;
+    let executor_id = machine.identity.executor_id.as_str();
+    let reservation = resolved.map_or(&request.resource_reservation, |resolved| {
+        &resolved.reservation
+    });
+    if let Some(reason) = hard_process_refusal(machine, resolved)
+        .or_else(|| executor_bound_rejection(machine, reservation))
+        .or_else(|| {
+            resource_profiles::stated_floor_rejection(
+                machine.advertisement.capabilities.memory_budget_bytes,
+                reservation,
+            )
+        })
+        .or_else(|| peer_protocol_rejection(machine.peer_protocol, PlacementScope::of(request)))
+    {
+        return FiguredCandidate::Excluded(Box::new(PlacementRejection {
+            unreadable_memory: Vec::new(),
+            drain_blockers: Vec::new(),
+            prediction: None,
+            executor_name: executor_public_name(machine),
+            executor_id: executor_id.to_string(),
+            reason,
+        }));
+    }
+    // WHY: An update keeps a candidate in the comparison but an operator drain does not.
+    if away && !returns {
+        return FiguredCandidate::Away;
+    }
+    let resident_here = execution_residency
+        .is_some_and(|fence| fence.is_active_among(&request.project_id, &machine.snapshot.cells));
+    let provisions = cairn_common::executor_protocol::admission_provisions(
+        &offered_repository(request, machine.colocated),
+        resident_here,
+    );
+    let idle_fallback = idle_fallback(machine, resolved);
+    FiguredCandidate::Candidate(assemble_candidate(CandidateInputs {
+        reservation,
+        command_class: request.command_class,
+        admission_kind: crate::eligibility::admission_kind(request),
+        interactive,
+        work: pipe_floor_work(request),
+        needs_build_volume: cairn_common::executor_protocol::needs_build_volume(
+            &offered_repository(request, machine.colocated),
+        ),
+        provisions: provisions.then_some(request.project_id.as_str()),
+        slots: CompileSlots::net(
+            machine
+                .advertisement
+                .capabilities
+                .admission_concurrency_budget(),
+            machine
+                .room
+                .as_ref()
+                .map_or(0, |held| held.room.standing.cores),
+        ),
+        warm: preferred_here(request, machine),
+        key: evidence.map_or_else(HardKey::default, |input| {
+            candidate_hard_key(Some(&input.process_evidence), input.hard_key.as_inputs())
+        }),
+        away,
+        idle_fallback,
+        executor_id,
+        scratch_holder_executor_id: request
+            .scratch_sync
+            .as_ref()
+            .and_then(|estimate| estimate.holder_executor_id.as_deref()),
+        publication: request.publication.is_some(),
+        work_class: request.placement_work_class,
+        machine_role: machine.machine_role,
+        hosted: hosted_work,
+    }))
+}
+
+#[derive(Default)]
+pub struct Figured {
+    pub restart_dependent: bool,
+    pub restart: Option<crate::preference_inputs::RestartFigures>,
+    pub candidates: HashMap<String, crate::dispatcher::Candidate>,
+    pub resolved: HashMap<String, resource_profiles::ResolvedResourceProfile>,
+    pub excluded: Vec<cairn_common::executor_protocol::PlacementRejection>,
+    pub away: Vec<String>,
+    pub seen: HashMap<String, Epoch>,
+}
+
+struct PlacementPricing<'a> {
+    pub request: &'a CellRequest,
+    pub plan: Option<&'a crate::reservation_plan::ReservationPlan>,
+    pub interactive: bool,
+    pub execution_residency: Option<&'a cairn_common::executor_protocol::ResidencyFence>,
+    pub hosted_work: Option<&'a crate::candidate::HostedWork>,
+    pub machines: Vec<(ExecutorConnectionState, bool, bool)>,
+    pub seen: HashMap<String, Epoch>,
+    pub lane: Option<(String, String)>,
+    pub entry_id: Option<String>,
+    pub bound: u64,
+    pub now: u64,
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    async fn price_placement_snapshot(&self, input: PlacementPricing<'_>) -> Figured {
+        use crate::{
+            connection::candidate_warmth, placement_record::PlacementReplayInputs,
+            preference_inputs,
+        };
+        use cairn_platform::stack::off_frame;
+        let PlacementPricing {
+            request,
+            plan,
+            interactive,
+            execution_residency,
+            hosted_work,
+            machines,
+            seen,
+            lane,
+            entry_id,
+            bound,
+            now,
+        } = input;
+        let mut figured = Figured {
+            restart_dependent: lane.is_some(),
+            seen,
+            ..Figured::default()
+        };
+        let mut process_evidence = std::collections::BTreeMap::new();
+        for (machine, away, returns) in &machines {
+            let executor_id = machine.identity.executor_id.clone();
+            let resolved = match plan {
+                Some(plan) => {
+                    let duration_context = resource_profiles::DurationContext {
+                        class: request.command_class,
+                        warmth: candidate_warmth(machine, request, now).for_lookup(),
+                        now_unix_ms: now,
+                    };
+                    let mut resolved = off_frame(|| {
+                        plan.resolve_for(
+                            request,
+                            &machine.identity.device_id,
+                            &executor_id,
+                            &machine.advertisement.capabilities,
+                            machine
+                                .room
+                                .as_ref()
+                                .map_or(0, |held| held.room.standing.cores),
+                            duration_context,
+                        )
+                    })
+                    .await;
+                    process_evidence.insert(
+                        executor_id.clone(),
+                        PlacementReplayInputs {
+                            process_evidence: resolved.process_evidence.clone(),
+                            hard_key: hard_key_facts(machine, &resolved),
+                        },
+                    );
+                    self.record_memory_lookup_failures(&mut resolved, &executor_id);
+                    Some(resolved)
+                }
+                None => None,
+            };
+            match figure_candidate(FigureCandidate {
+                machine,
+                request,
+                resolved: resolved.as_ref(),
+                evidence: process_evidence.get(&executor_id),
+                interactive,
+                execution_residency,
+                hosted_work,
+                away: *away,
+                returns: *returns,
+            }) {
+                FiguredCandidate::Excluded(rejection) => {
+                    figured.excluded.push(*rejection);
+                    continue;
+                }
+                FiguredCandidate::Away => {
+                    figured.away.push(executor_id);
+                    continue;
+                }
+                FiguredCandidate::Candidate(candidate) => {
+                    figured.candidates.insert(executor_id.clone(), candidate);
+                }
+            }
+            if let Some(resolved) = resolved {
+                figured.resolved.insert(executor_id, resolved);
+            }
+        }
+        self.queue
+            .record_process_evidence(request, &process_evidence, unix_time_ms());
+        if let Some(lane) = lane {
+            figured.restart = preference_inputs::apply_restart_preferences(
+                preference_inputs::RestartPreferenceInputs {
+                    lane,
+                    machines: &machines,
+                    candidates: &mut figured.candidates,
+                    resolved: &figured.resolved,
+                    request,
+                    plan,
+                    entry_id: entry_id.as_deref(),
+                    bound,
+                    now,
+                },
+            )
+            .await;
+        }
+        if let Some(plan) = plan {
+            self.counters.needs_worked_out(plan.take_needs_worked_out());
+        }
+        figured
+    }
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub async fn run_placing_deadlines(&self, tick: impl Fn(), expire: impl Fn(u64)) {
+        use std::time::Duration;
+        let mut shared_history = tokio::time::interval(Duration::from_secs(5));
+        shared_history.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let next = self.lock_placing().core.next_deadline();
+            let deadline = async {
+                match next {
+                    Some(at) => {
+                        tokio::time::sleep(Duration::from_millis(at.saturating_sub(unix_time_ms())))
+                            .await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = self.runner_stop.stopped() => return,
+                () = self.placing_deadline.notified() => {}
+                _ = shared_history.tick() => tick(),
+                () = deadline => {
+                    if START_OPEN && std::mem::take(&mut self.lock_placing().panic_at_deadline) {
+                        panic!("injected into the placement deadline task");
+                    }
+                    expire(unix_time_ms());
+                }
+            }
+        }
+    }
+
+    pub fn expire_placing(
+        &self,
+        now: u64,
+        account: impl Fn(
+            &HashMap<String, ExecutorConnectionState>,
+            &PlacementState<H>,
+            &str,
+            &HashMap<String, crate::queue::EntryDecline>,
+            Option<&str>,
+        ) -> Vec<cairn_common::executor_protocol::PlacementRejection>,
+        refused: impl FnOnce(Vec<String>),
+    ) {
+        loop {
+            // WHY: Read the queue before locking placement; retry if an entry joined in that window.
+            let entry_ids = self.lock_placing().core.expiring(now);
+            let inputs: HashMap<_, _> = entry_ids
+                .into_iter()
+                .map(|entry_id| {
+                    let input = self
+                        .queue
+                        .with_entry(&entry_id, |entry| {
+                            (
+                                entry.declined.clone(),
+                                entry.state.executor_id().map(str::to_string),
+                            )
+                        })
+                        .unwrap_or_default();
+                    (entry_id, input)
+                })
+                .collect();
+            let connections = self.connections.lock();
+            let mut placing = self.lock_placing();
+            let expiring = placing.core.expiring(now);
+            if expiring
+                .iter()
+                .any(|entry_id| !inputs.contains_key(entry_id))
+            {
+                continue;
+            }
+            for entry_id in expiring {
+                let (declines, offered_to) = &inputs[&entry_id];
+                let rejected = account(
+                    &connections,
+                    &placing,
+                    &entry_id,
+                    declines,
+                    offered_to.as_deref(),
+                );
+                placing.expiring.insert(entry_id, rejected);
+            }
+            refused(
+                self.dispatch_locked(&connections, &mut placing, |core, mut admit, _| {
+                    core.deadline_reached(now, &mut admit)
+                }),
+            );
+            placing.expiring.clear();
+            return;
+        }
+    }
+}
+
+pub fn entry_holds(
+    core: &Dispatcher,
+    entry_id: &str,
+) -> Vec<(
+    String,
+    String,
+    u64,
+    Vec<cairn_common::executor_protocol::RoomClosure>,
+)> {
+    core.holds_of(entry_id)
+        .into_iter()
+        .map(|(executor_id, generation, closures)| {
+            (entry_id.to_string(), executor_id, generation, closures)
+        })
+        .collect()
+}
+
+pub type RefigureWork = (
+    String,
+    Arc<CellRequest>,
+    Option<Arc<crate::reservation_plan::ReservationPlan>>,
+    bool,
+    Option<cairn_common::executor_protocol::ResidencyFence>,
+    Option<crate::candidate::HostedWork>,
+);
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    fn snapshot_refigure_work(&self, learned: bool, dependent_only: bool) -> Vec<RefigureWork> {
+        self.lock_placing()
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                !dependent_only || pending.restart_dependent || needs_nesting(&pending.request)
+            })
+            .filter(|(_, pending)| {
+                !learned
+                    || pending
+                        .plan
+                        .as_ref()
+                        .is_some_and(|plan| Some(plan.needs_stamp()) != pending.stamp)
+            })
+            .map(|(entry_id, pending)| {
+                (
+                    entry_id.clone(),
+                    pending.request.clone(),
+                    pending.plan.clone(),
+                    pending.interactive,
+                    pending.execution_residency.clone(),
+                    pending.hosted_work.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn commit_refigured(
+        &self,
+        entry_id: &str,
+        figured: Figured,
+        learned: bool,
+        stamp: Option<crate::profile_reads::NeedsStamp>,
+        refused: impl FnOnce(Vec<String>),
+    ) {
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        let Some(current) = placing.core.candidates(entry_id).cloned() else {
+            return;
+        };
+        // WHY: Each machine epoch protects its newer placement figures from an older snapshot.
+        let fresh: std::collections::HashSet<&String> = figured
+            .seen
+            .iter()
+            .filter(|(id, at)| epoch(&connections, &placing.facts, id) == Some(**at))
+            .map(|(id, _)| id)
+            .collect();
+        if figured.restart_dependent
+            && (fresh.len() != figured.seen.len() || connections.len() != figured.seen.len())
+        {
+            drop(placing);
+            drop(connections);
+            // WHY: Restart preference spans machines, so a stale epoch invalidates the whole comparison.
+            return;
+        }
+        let Some(pending) = placing.pending.get_mut(entry_id) else {
+            return;
+        };
+        pending.restart_dependent = figured.restart_dependent;
+        pending.restart = figured.restart;
+        if learned {
+            pending.stamp = stamp;
+        }
+        pending.resolved.retain(|id, _| !fresh.contains(id));
+        pending.resolved.extend(
+            figured
+                .resolved
+                .into_iter()
+                .filter(|(id, _)| fresh.contains(id)),
+        );
+        pending
+            .excluded
+            .retain(|rejection| !fresh.contains(&rejection.executor_id));
+        pending.excluded.extend(
+            figured
+                .excluded
+                .into_iter()
+                .filter(|rejection| fresh.contains(&rejection.executor_id)),
+        );
+        let mut next = current.clone();
+        next.retain(|id, _| !fresh.contains(id));
+        next.extend(
+            figured
+                .candidates
+                .into_iter()
+                .filter(|(id, _)| fresh.contains(id)),
+        );
+        if next == current {
+            return;
+        }
+        refused(
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                core.set_candidates(entry_id, next, now, &mut admit)
+            }),
+        );
+        let holds = entry_holds(&placing.core, entry_id);
+        drop(placing);
+        drop(connections);
+        self.queue.journal_room_closures(&holds, unix_time_ms());
+    }
+}
+
+struct PlacementJoin<'a> {
+    pub entry_id: &'a str,
+    pub request: &'a CellRequest,
+    pub plan: Option<Arc<crate::reservation_plan::ReservationPlan>>,
+    pub figured: Figured,
+    pub refusal: Option<(
+        cairn_common::executor_protocol::CellOutcome,
+        Option<cairn_common::executor_protocol::PlacementDecision>,
+    )>,
+    pub stamp: Option<crate::profile_reads::NeedsStamp>,
+    pub interactive: bool,
+    pub execution_residency: Option<cairn_common::executor_protocol::ResidencyFence>,
+    pub hosted_work: Option<crate::candidate::HostedWork>,
+    pub queued_at: u64,
+    pub sequence: u64,
+    pub planned_reserve_from: u64,
+    pub now: u64,
+}
+
+enum JoinedPlacement {
+    Stale,
+    Refused(Box<PlacementRefusal>),
+    Joined(tokio::sync::mpsc::UnboundedReceiver<Delivery>),
+}
+
+struct PlacementRefusal {
+    outcome: cairn_common::executor_protocol::CellOutcome,
+    decision: Option<cairn_common::executor_protocol::PlacementDecision>,
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    fn join_figured(
+        &self,
+        join: PlacementJoin<'_>,
+        seat: impl FnOnce() -> crate::seat::Seat,
+        refused: impl FnOnce(Vec<String>),
+    ) -> JoinedPlacement {
+        use crate::{dispatcher::Waiting, seat::Seat};
+        use tokio::sync::mpsc;
+        let PlacementJoin {
+            entry_id,
+            request,
+            plan,
+            figured,
+            refusal,
+            stamp,
+            interactive,
+            execution_residency,
+            hosted_work,
+            queued_at,
+            sequence,
+            planned_reserve_from,
+            now,
+        } = join;
+        let horizon = request.wait_horizon_unix_ms;
+        let identity = (request.request_id.clone(), request.attempt_id.clone());
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        let fresh = connections.len() == figured.seen.len()
+            && connections
+                .keys()
+                .all(|id| epoch(&connections, &placing.facts, id) == figured.seen.get(id).copied());
+        if !fresh {
+            return JoinedPlacement::Stale;
+        }
+        if let Some((outcome, decision)) = refusal {
+            return JoinedPlacement::Refused(Box::new(PlacementRefusal { outcome, decision }));
+        }
+        if !PlacementScope::of(request).targeted() && !figured.candidates.is_empty() {
+            let never = figured.candidates.iter().all(|(executor_id, candidate)| {
+                placing.core.room(executor_id).is_some_and(|(_, room, _)| {
+                    let capacity = room.capacity();
+                    cairn_common::executor_protocol::fits(&capacity, &candidate.need).is_err()
+                        || candidate.hosted.as_ref().is_some_and(|hosted| {
+                            cairn_common::executor_protocol::fits(&capacity, hosted).is_err()
+                        })
+                })
+            });
+            if never {
+                let need = figured
+                    .candidates
+                    .values()
+                    .next()
+                    .map(|candidate| {
+                        format!("{:?}", candidate.hosted.as_ref().unwrap_or(&candidate.need))
+                    })
+                    .unwrap_or_default();
+                return JoinedPlacement::Refused(Box::new(PlacementRefusal { outcome: crate::placement_record::executor_unavailable(format!(
+                        "this work can never fit any announced machine while standing residents remain, even after running commands end: needs {need}"
+                    )), decision: None }));
+            }
+        }
+        // WHY: Reseating also takes the placement lock, so a new subscriber cannot be lost during join.
+        let seat = seat();
+        placing.seat_reads += 1;
+        let seat_read = placing.seat_reads;
+        let reserve_from = match (seat, seat.entitled_from()) {
+            (
+                Seat::Cadence {
+                    answers_ordinary: true,
+                    ..
+                },
+                Some(entitled_from),
+            ) if !interactive => entitled_from.max(now).min(planned_reserve_from),
+            (_, Some(entitled_from)) if !interactive => entitled_from.max(now),
+            _ => planned_reserve_from,
+        };
+        let (deliveries, receiver) = mpsc::unbounded_channel();
+        let warm_home = release_form(request).and(request.pinned_executor_id.clone());
+        placing.pending.insert(
+            entry_id.to_string(),
+            Pending {
+                restart_dependent: figured.restart_dependent,
+                restart: figured.restart,
+                request: Arc::new(request.clone()),
+                plan,
+                interactive,
+                execution_residency,
+                hosted_work,
+                resolved: figured.resolved,
+                stamp,
+                reserve_from_unix_ms: reserve_from,
+                excluded: figured.excluded,
+                warm_home: warm_home.clone(),
+                deliveries,
+            },
+        );
+        let waiting = Waiting {
+            entry_id: entry_id.to_string(),
+            seat,
+            priority: request.priority,
+            queued_at_unix_ms: queued_at,
+            sequence,
+            horizon_unix_ms: horizon,
+            reserve_from_unix_ms: reserve_from,
+            candidates: figured.candidates,
+            may_spill: request.placement_mobility.may_spill()
+                && request.pinned_executor_id.is_none()
+                && request
+                    .executor
+                    .as_ref()
+                    .is_none_or(|selector| selector.name.is_none()),
+            warm_home,
+        };
+        refused(
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                core.enqueue(waiting, now, &mut admit)
+            }),
+        );
+        let holds = entry_holds(&placing.core, entry_id);
+        drop(placing);
+        drop(connections);
+        self.queue.set_seat(&identity, seat, seat_read);
+        self.queue.journal_room_closures(&holds, unix_time_ms());
+        self.placing_deadline.notify_one();
+        JoinedPlacement::Joined(receiver)
+    }
+}
+
+use crate::placement_state::{
+    CheckCandidateStatus, CheckDispatchDecline, CheckPlacementAccount, CheckPlacementCandidate,
+    PinnedPlacement, SupersededDecline,
+};
+use crate::{candidate_survey::survey_candidates, dispatcher::Candidate, queue};
+use cairn_common::executor_protocol::{EnrolledRemote, PlacementRejection};
+use std::collections::HashSet;
+
+pub struct MachineRow {
+    pub executor_id: String,
+    drain_blockers: Vec<cairn_common::executor_protocol::DrainBlocker>,
+    room_short: Option<PlacementRejectionReason>,
+    pub candidate: CheckPlacementCandidate,
+}
+
+impl MachineRow {
+    pub fn recorded(&self, now: u64) -> PlacementRejection {
+        self.rejection(
+            self.room_short
+                .clone()
+                .unwrap_or_else(|| self.candidate.status.rejection_reason(now)),
+        )
+    }
+
+    pub fn rejection(&self, reason: PlacementRejectionReason) -> PlacementRejection {
+        PlacementRejection {
+            unreadable_memory: self.candidate.unreadable_memory.clone(),
+            drain_blockers: self.drain_blockers.clone(),
+            prediction: None,
+            executor_name: self.candidate.executor_name.clone(),
+            executor_id: self.executor_id.clone(),
+            reason,
+        }
+    }
+}
+fn short_of_memory(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> bool {
+    match short {
+        RoomShort::Capacity => room.capacity_short(need).memory_budget,
+        RoomShort::Memory(_) => true,
+        _ => false,
+    }
+}
+pub fn standing_shortfall<'a>(
+    candidate: &'a Candidate,
+    capacity: &AnnouncedRoom,
+) -> Option<(RoomShort, &'a Need)> {
+    use cairn_common::executor_protocol::fits;
+    candidate
+        .hosted
+        .as_ref()
+        .and_then(|hosted| fits(capacity, hosted).err().map(|short| (short, hosted)))
+        .or_else(|| {
+            fits(capacity, &candidate.need)
+                .err()
+                .map(|short| (short, &candidate.need))
+        })
+}
+pub fn standing_words(short: &RoomShort, need: &Need, capacity: &AnnouncedRoom) -> String {
+    format!(
+        "{}; this work can never fit here while standing residents remain",
+        describe_room_short(short, need, capacity)
+    )
+}
+pub fn room_short_reason(short: &RoomShort, need: &Need) -> Option<PlacementRejectionReason> {
+    match short {
+        RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+            available_bytes,
+            floor_bytes,
+            owed_bytes,
+            alone_beside: None,
+            ..
+        }) => Some(PlacementRejectionReason::InsufficientMemory {
+            required_bytes: *floor_bytes,
+            available_bytes: available_bytes.saturating_sub(*owed_bytes),
+        }),
+        RoomShort::Disk(HostPressureCondition::DiskFree {
+            free_bytes,
+            floor_bytes,
+            inodes: None,
+        }) => Some(PlacementRejectionReason::InsufficientVolume {
+            required_bytes: need.disk_bytes.saturating_add(*floor_bytes),
+            free_bytes: *free_bytes,
+        }),
+        _ => None,
+    }
+}
+fn describe_hold(hold: &cairn_common::executor_protocol::HeadroomRoomHold) -> String {
+    use cairn_common::executor_protocol::describe_gib;
+    format!(
+        "{} unit(s), {} memory, {} disk{}",
+        hold.cores,
+        describe_gib(hold.memory_bytes),
+        describe_gib(hold.disk_bytes),
+        if hold.protected { ", protected" } else { "" }
+    )
+}
+pub struct AccountRows {
+    pub rows: Vec<MachineRow>,
+    pinned_elsewhere: Vec<String>,
+}
+pub fn account_rows<H>(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    unattached: &[EnrolledRemote],
+    placing: &PlacementState<H>,
+    entry_id: &str,
+    declines: &HashMap<String, queue::EntryDecline>,
+    offered_to: Option<&str>,
+    now: u64,
+) -> Option<AccountRows> {
+    let pending = placing.pending.get(entry_id)?;
+    let core = &placing.core;
+    let candidates = core.candidates(entry_id)?;
+    let scope = PlacementScope::of(&pending.request);
+    let name_of = |executor_id: &str| {
+        connections
+            .get(executor_id)
+            .map_or_else(|| executor_id.to_string(), executor_public_name)
+    };
+    let superseded = |executor_id: &str, name: &str, standing: bool| {
+        let decline = declines.get(executor_id).filter(|_| !standing)?;
+        Some(SupersededDecline {
+            decline: CheckDispatchDecline::from_entry(name, decline),
+            current_seq: core.room(executor_id).map(|(seq, _, _)| seq),
+        })
+    };
+    let mut rows = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ids: Vec<&String> = candidates.keys().collect();
+    ids.sort();
+    for executor_id in ids {
+        seen.insert(executor_id.clone());
+        let name = name_of(executor_id);
+        let machine = connections
+            .get(executor_id.as_str())
+            .filter(|machine| core.generation(executor_id) == Some(machine.generation));
+        let room = core.room(executor_id);
+        let standing = core
+            .declined_at(entry_id, executor_id)
+            .filter(|_| core.refusal_stands(entry_id, executor_id));
+        let mut drain_blockers = Vec::new();
+        let mut room_short = None;
+        let away = connections.get(executor_id.as_str()).and_then(|machine| {
+            candidate_rejection(machine, scope, now)
+                .filter(away_for_now)
+                .map(|reason| (machine, reason))
+        });
+        let status = match (machine, away) {
+            (_, Some((away, reason))) => {
+                drain_blockers.clone_from(&away.drain_blockers);
+                CheckCandidateStatus::Away {
+                    sentence: drain_sentence(&name, &away.drain_blockers),
+                    reason,
+                }
+            }
+            (None, None) => {
+                CheckCandidateStatus::NotOffered(PlacementRejectionReason::ConnectionClosed)
+            }
+            (Some(_), None) if offered_to == Some(executor_id.as_str()) => {
+                CheckCandidateStatus::Offered
+            }
+            (Some(machine), None) => match candidate_rejection(machine, scope, now) {
+                Some(PlacementRejectionReason::ConnectionStale { .. }) => {
+                    CheckCandidateStatus::LinkStale {
+                        since_unix_ms: machine.last_progress_unix_ms,
+                    }
+                }
+                Some(reason) => CheckCandidateStatus::NotOffered(reason),
+                None => match room {
+                    None => CheckCandidateStatus::RoomNotAnnounced {
+                        attached_at_unix_ms: placing.attached_at.get(executor_id).copied(),
+                    },
+                    Some((seq, announced, left)) => {
+                        if let Some(declined) = standing {
+                            match declines.get(executor_id.as_str()).filter(|decline| {
+                                core.generation(executor_id) == Some(decline.generation)
+                            }) {
+                                Some(decline) => CheckCandidateStatus::Declined(
+                                    CheckDispatchDecline::from_entry(&name, decline),
+                                ),
+                                None => {
+                                    CheckCandidateStatus::OfferUndelivered { room_seq: declined }
+                                }
+                            }
+                        } else if core.reserved_on(entry_id) == Some(executor_id.as_str()) {
+                            CheckCandidateStatus::HoldingRoom {
+                                room_seq: seq,
+                                hold: announced
+                                    .holds
+                                    .iter()
+                                    .find(|hold| hold.entry_id == entry_id)
+                                    .map(describe_hold),
+                            }
+                        } else if let Some(room_seq) = core.hold_lost(entry_id, executor_id) {
+                            CheckCandidateStatus::HoldLost { room_seq }
+                        } else {
+                            match core.shortfall(entry_id, executor_id, now) {
+                                Some(Err(_))
+                                    if core.kept_after_second_refusal(
+                                        entry_id,
+                                        executor_id,
+                                        now,
+                                    ) =>
+                                {
+                                    CheckCandidateStatus::RefusedTwice { room_seq: seq }
+                                }
+                                Some(Err(short)) => {
+                                    let candidate = &candidates[executor_id];
+                                    let need = &candidate.need;
+                                    let capacity = announced.capacity();
+                                    let never = standing_shortfall(candidate, &capacity);
+                                    room_short = match &never {
+                                        Some((_, judged)) if !std::ptr::eq(*judged, need) => None,
+                                        _ => room_short_reason(&short, need),
+                                    };
+                                    let (needs, memory, never_fits) = match never {
+                                        Some((capacity_short, judged)) => (
+                                            standing_words(&capacity_short, judged, &capacity),
+                                            short_of_memory(&capacity_short, judged, &capacity),
+                                            true,
+                                        ),
+                                        None => (
+                                            describe_room_short(&short, need, left),
+                                            short_of_memory(&short, need, left),
+                                            false,
+                                        ),
+                                    };
+                                    let needs = match pending
+                                        .resolved
+                                        .get(executor_id)
+                                        .filter(|_| memory)
+                                    {
+                                        Some(resolved) => {
+                                            format!("{needs} ({})", resolved.memory_basis())
+                                        }
+                                        None => needs,
+                                    };
+                                    let needs =
+                                        if core.fallback_awaits_peer(entry_id, executor_id, now) {
+                                            format!("{needs}; {}", fallback_awaits_peer_words())
+                                        } else {
+                                            needs
+                                        };
+                                    CheckCandidateStatus::NoRoomFits {
+                                        needs,
+                                        never_fits,
+                                        room_seq: seq,
+                                        since_unix_ms: core.room_since(executor_id).unwrap_or(0),
+                                    }
+                                }
+                                _ => {
+                                    let held_off = core.held_off_by(entry_id, executor_id, now);
+                                    let demand = pending.resolved.get(executor_id).map_or(
+                                        &pending.request.resource_reservation,
+                                        |resolved| &resolved.reservation,
+                                    );
+                                    let pinned_here = pending.request.pinned_executor_id.as_deref()
+                                        == Some(executor_id.as_str());
+                                    match (
+                                        held_off,
+                                        model_room_rejection(machine, Some(demand), pinned_here),
+                                    ) {
+                                        (Some(better), _) => CheckCandidateStatus::WaitsFor {
+                                            executor_name: name_of(better),
+                                            room_seq: seq,
+                                            first_room: core.first_room_wait(
+                                                entry_id,
+                                                executor_id,
+                                                now,
+                                            ),
+                                        },
+                                        (None, Some(reason)) => {
+                                            CheckCandidateStatus::NotOffered(reason)
+                                        }
+                                        (None, None) => {
+                                            CheckCandidateStatus::Fits { room_seq: seq }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+        };
+        rows.push(MachineRow {
+            executor_id: executor_id.clone(),
+            drain_blockers,
+            room_short,
+            candidate: CheckPlacementCandidate {
+                unreadable_memory: pending
+                    .resolved
+                    .get(executor_id)
+                    .map(|resolved| resolved.rationale.unreadable_memory.clone())
+                    .unwrap_or_default(),
+                superseded: superseded(executor_id, &name, standing.is_some()),
+                executor_name: name,
+                status,
+            },
+        });
+    }
+    let surveyed = match survey_candidates(connections, unattached, &pending.request, now) {
+        Ok(survey) => survey.rejected,
+        Err(failure) => failure.rejected,
+    };
+    let mut pinned_elsewhere = Vec::new();
+    for rejection in pending.excluded.iter().chain(surveyed.iter()) {
+        if !seen.insert(rejection.executor_id.clone()) {
+            continue;
+        }
+        if matches!(
+            rejection.reason,
+            PlacementRejectionReason::PinMismatch { .. }
+        ) {
+            pinned_elsewhere.push(rejection.executor_name.clone());
+            continue;
+        }
+        let machine = connections.get(&rejection.executor_id);
+        let mut drain_blockers = rejection.drain_blockers.clone();
+        if drain_blockers.is_empty() {
+            if let Some(machine) = machine {
+                drain_blockers.clone_from(&machine.drain_blockers);
+            }
+        }
+        let status = match &rejection.reason {
+            reason @ (PlacementRejectionReason::Drained
+            | PlacementRejectionReason::UpdatePending { .. }) => CheckCandidateStatus::Away {
+                sentence: drain_sentence(&rejection.executor_name, &drain_blockers),
+                reason: reason.clone(),
+            },
+            PlacementRejectionReason::ConnectionStale { silence_ms, .. } => {
+                CheckCandidateStatus::LinkStale {
+                    since_unix_ms: machine.map_or(now.saturating_sub(*silence_ms), |machine| {
+                        machine.last_progress_unix_ms
+                    }),
+                }
+            }
+            reason => CheckCandidateStatus::NotOffered(reason.clone()),
+        };
+        rows.push(MachineRow {
+            executor_id: rejection.executor_id.clone(),
+            drain_blockers,
+            room_short: None,
+            candidate: CheckPlacementCandidate {
+                unreadable_memory: rejection.unreadable_memory.clone(),
+                superseded: superseded(&rejection.executor_id, &rejection.executor_name, false),
+                executor_name: rejection.executor_name.clone(),
+                status,
+            },
+        });
+    }
+    Some(AccountRows {
+        rows,
+        pinned_elsewhere,
+    })
+}
+
+pub fn fallback_awaits_peer_words() -> String {
+    let feature = cairn_common::executor_protocol::PeerFeature::IdleMemoryFallback;
+    format!(
+        "idle, this machine would take it alone past its memory, but its executor must speak v{} for {}",
+        feature.since(),
+        feature.describe()
+    )
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn placement_account(
+        &self,
+        entry_id: &str,
+        declines: &HashMap<String, queue::EntryDecline>,
+        offered_to: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Option<CheckPlacementAccount> {
+        let unattached = self.unattached_enrolled_remotes();
+        let (request_id, attempt_id, rows, pinned) = {
+            let connections = self.connections.lock();
+            let placing = self.lock_placing();
+            let request = placing.pending.get(entry_id)?.request.clone();
+            let account = account_rows(
+                &connections,
+                &unattached,
+                &placing,
+                entry_id,
+                declines,
+                offered_to,
+                now_unix_ms,
+            )?;
+            let pinned = request.pinned_executor_id.as_deref().map(|id| {
+                let executor_name = connections
+                    .get(id)
+                    .map(executor_public_name)
+                    .or_else(|| {
+                        unattached
+                            .iter()
+                            .find(|machine| machine.executor_id == id)
+                            .map(|machine| machine.name.clone())
+                    })
+                    .unwrap_or_else(|| id.to_string());
+                PinnedPlacement {
+                    executor_name,
+                    passed_over: account.pinned_elsewhere,
+                    binding: cairn_common::executor_protocol::PinBasis::binding(
+                        request.pin_basis.as_ref(),
+                    )
+                    .map(str::to_string),
+                    warmth: cairn_common::executor_protocol::PinBasis::is_warmth(
+                        request.pin_basis.as_ref(),
+                    ),
+                }
+            });
+            (
+                request.request_id.clone(),
+                request.attempt_id.clone(),
+                account.rows,
+                pinned,
+            )
+        };
+        let minute = now_unix_ms - now_unix_ms % 60_000;
+        let machines = rows
+            .into_iter()
+            .map(|mut row| {
+                if let CheckCandidateStatus::Away {
+                    reason: PlacementRejectionReason::UpdatePending { .. },
+                    sentence,
+                } = &mut row.candidate.status
+                {
+                    *sentence = self.update_wait_sentence(
+                        &row.executor_id,
+                        &row.candidate.executor_name,
+                        minute,
+                    );
+                }
+                row.candidate
+            })
+            .collect();
+        Some(CheckPlacementAccount {
+            request_id,
+            attempt_id,
+            machines,
+            pinned,
+        })
+    }
+    pub fn waiting_rejections(&self, entry_id: &str) -> Vec<PlacementRejection> {
+        let unattached = self.unattached_enrolled_remotes();
+        let (declines, offered_to) = self
+            .queue
+            .with_entry(entry_id, |entry| {
+                (
+                    entry.declined.clone(),
+                    entry.state.executor_id().map(str::to_string),
+                )
+            })
+            .unwrap_or_default();
+        let now = unix_time_ms();
+        let mut rejected: Vec<PlacementRejection> = {
+            let connections = self.connections.lock();
+            let placing = self.lock_placing();
+            account_rows(
+                &connections,
+                &unattached,
+                &placing,
+                entry_id,
+                &declines,
+                offered_to.as_deref(),
+                now,
+            )
+            .map(|account| account.rows)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| row.recorded(now))
+            .collect()
+        };
+        self.stamp_update_bounds(&mut rejected);
+        rejected
+    }
+}
+
+pub struct PendingSharedGrant<'a, const START_OPEN: bool, H> {
+    runtime: &'a FleetRuntime<START_OPEN, H>,
+    charge_id: Option<u64>,
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn hold_shared_grant(
+        &self,
+        charge_id: Option<u64>,
+    ) -> PendingSharedGrant<'_, START_OPEN, H> {
+        PendingSharedGrant {
+            runtime: self,
+            charge_id,
+        }
+    }
+    pub fn abandon_pending_shared_grant(&self, id: u64) {
+        abandon_shared_assignment(&mut self.lock_placing().core, id);
+    }
+}
+
+impl<const START_OPEN: bool, H> PendingSharedGrant<'_, START_OPEN, H> {
+    pub fn delivered(&mut self) {
+        self.charge_id = None;
+    }
+}
+
+impl<const START_OPEN: bool, H> Drop for PendingSharedGrant<'_, START_OPEN, H> {
+    fn drop(&mut self) {
+        if let Some(id) = self.charge_id {
+            self.runtime.abandon_pending_shared_grant(id);
+        }
+    }
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn leave_dispatcher(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        placing.pending.remove(entry_id);
+        // WHY: A claimed offer keeps its charge; the queue is read after locking placement.
+        let claimed_by = match self.queue.state_of(entry_id) {
+            Some(queue::EntryState::Claimed { executor_id, .. }) => Some(executor_id),
+            _ => None,
+        };
+        refused(
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                match &claimed_by {
+                    Some(executor_id) => core.claimed(entry_id, executor_id, now, &mut admit),
+                    None => core.withdraw(entry_id, now, &mut admit),
+                }
+            }),
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferAnswer {
+    Claimed,
+    Requeued,
+    Expired,
+    Gone,
+}
+
+fn describe_bound(ms: u64) -> String {
+    if ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn wait_horizon_outcome(
+        &self,
+        request: &CellRequest,
+        declined: &[PlacementRejection],
+    ) -> CellOutcome {
+        let connections = self.connections.lock().clone();
+        let unattached = self.unattached_enrolled_remotes();
+        let rejected = horizon_rows(&connections, &unattached, request, declined, unix_time_ms());
+        horizon_outcome(&connections, &unattached, request, &rejected)
+    }
+
+    pub fn recorded_declines(&self, entry_id: &str) -> Vec<PlacementRejection> {
+        let declined = self
+            .queue
+            .with_entry(entry_id, |entry| entry.declined.clone())
+            .unwrap_or_default();
+        let mut rows: Vec<PlacementRejection> = declined
+            .into_iter()
+            .map(|(executor_id, decline)| PlacementRejection {
+                unreadable_memory: Vec::new(),
+                drain_blockers: Vec::new(),
+                executor_name: self
+                    .executor_public_name(&executor_id)
+                    .unwrap_or_else(|| executor_id.clone()),
+                executor_id,
+                reason: crate::eligibility::declined_rejection(&decline),
+                prediction: None,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.executor_id.cmp(&b.executor_id));
+        rows
+    }
+
+    pub fn take_offer_probe<F: FnOnce(&str)>(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        entry_id: &str,
+        pinned: bool,
+        now_unix_ms: u64,
+        released: F,
+    ) -> Result<Option<OfferProbe<'_, START_OPEN, H, F>>, OfferProbeBlocked> {
+        if pinned {
+            return Ok(None);
+        }
+        let mut connections = self.connections.lock();
+        let Some(entry) = connections
+            .get_mut(executor_id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return Ok(None);
+        };
+        let Some(silence) = entry.offer_silence else {
+            return Ok(None);
+        };
+        if silence.holds_at(now_unix_ms) {
+            return Err(OfferProbeBlocked);
+        }
+        match &entry.offer_probe {
+            Some(held) if held != entry_id => Err(OfferProbeBlocked),
+            _ => {
+                entry.offer_probe = Some(entry_id.to_string());
+                Ok(Some(OfferProbe {
+                    runtime: self,
+                    executor_id: executor_id.to_owned(),
+                    generation,
+                    entry_id: entry_id.to_owned(),
+                    released: Some(released),
+                }))
+            }
+        }
+    }
+
+    fn release_offer_probe(&self, executor_id: &str, generation: u64, entry_id: &str) -> bool {
+        self.connections
+            .lock()
+            .get_mut(executor_id)
+            .filter(|entry| entry.generation == generation)
+            .is_some_and(|entry| {
+                if entry.offer_probe.as_deref() == Some(entry_id) {
+                    entry.offer_probe = None;
+                    true
+                } else {
+                    false
+                }
+            })
+    }
+
+    pub fn unanswered_offer_rejection(
+        &self,
+        executor_id: &str,
+        entry_id: &str,
+        horizon_unix_ms: u64,
+    ) -> PlacementRejection {
+        let offered_at = match self.queue.state_of(entry_id) {
+            Some(queue::EntryState::Offered { at_unix_ms, .. }) => Some(at_unix_ms),
+            _ => None,
+        };
+        let account = match offered_at {
+            Some(at) => format!(
+                "offered to this machine {}s before the wait horizon; no answer had arrived when the horizon came",
+                horizon_unix_ms.saturating_sub(at) / 1_000
+            ),
+            None => "offered to this machine; no answer had arrived when the wait horizon came"
+                .to_string(),
+        };
+        PlacementRejection {
+            unreadable_memory: Vec::new(),
+            drain_blockers: Vec::new(),
+            prediction: None,
+            executor_id: executor_id.into(),
+            executor_name: self
+                .executor_public_name(executor_id)
+                .unwrap_or_else(|| executor_id.into()),
+            reason: PlacementRejectionReason::WaitingForRoom { account },
+        }
+    }
+
+    pub fn offer_answers(&self, executor_id: &str, generation: u64) -> Option<u64> {
+        self.connections
+            .lock()
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation)
+            .map(|entry| entry.offer_answers)
+    }
+
+    pub async fn await_offer_answer(
+        &self,
+        entry_id: &str,
+        horizon_unix_ms: u64,
+        schedule_cooldown: impl FnOnce(&str, u64, OfferSilence),
+        refused: impl FnOnce(Vec<String>),
+    ) -> OfferAnswer {
+        let Some(wake) = self.queue.wake_of(entry_id) else {
+            return OfferAnswer::Gone;
+        };
+        loop {
+            let notified = wake.notified();
+            let Some((state, claim_deferred)) = self.queue.offer_wait_state(entry_id) else {
+                return OfferAnswer::Gone;
+            };
+            if claim_deferred {
+                notified.await;
+                continue;
+            }
+            let now = unix_time_ms();
+            match state {
+                queue::EntryState::Claimed { .. } => return OfferAnswer::Claimed,
+                queue::EntryState::Queued => return OfferAnswer::Requeued,
+                queue::EntryState::Offered {
+                    executor_id,
+                    generation,
+                    at_unix_ms,
+                } => {
+                    if now >= horizon_unix_ms {
+                        return OfferAnswer::Expired;
+                    }
+                    let answer_timeout_ms = self.offer_answer_timeout_ms();
+                    let unanswered_at = at_unix_ms.saturating_add(answer_timeout_ms);
+                    if now >= unanswered_at {
+                        // WHY: A claim racing the expiry wins; a later answer must not charge the link.
+                        let answers_seen = self.offer_answers(&executor_id, generation);
+                        let recorded = self.queue.expire_offer(
+                            entry_id,
+                            &executor_id,
+                            generation,
+                            at_unix_ms,
+                            format!(
+                                "the machine did not answer the offer within {}",
+                                describe_bound(answer_timeout_ms)
+                            ),
+                            now,
+                        );
+                        if matches!(recorded, queue::DeclineRecord::Recorded { .. }) {
+                            if let Some(silence) = answers_seen.and_then(|answers_seen| {
+                                self.offer_went_unanswered(
+                                    &executor_id,
+                                    generation,
+                                    answers_seen,
+                                    now,
+                                )
+                            }) {
+                                schedule_cooldown(&executor_id, generation, silence);
+                            }
+                            self.dispatcher_declined(entry_id, &executor_id, refused);
+                            return OfferAnswer::Requeued;
+                        }
+                        continue;
+                    }
+                    let until = unanswered_at.min(horizon_unix_ms);
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(until.saturating_sub(now).max(1)),
+                        notified,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+use crate::connection::judge_link;
+use crate::eligibility::{OfferSilence, OFFER_COOLDOWN_BASE_MS};
+use crate::link_clock;
+use cairn_common::executor_protocol::EXECUTOR_PROGRESS_FRESHNESS_MS;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const OFFER_ANSWER_TIMEOUT_MS: u64 = 10_000;
+const INGEST_BACKLOG_EXCUSE_MS: u64 = 2_000;
+
+#[derive(Debug, Default)]
+pub(crate) struct OfferTimings {
+    answer_timeout_ms: AtomicU64,
+    cooldown_base_ms: AtomicU64,
+}
+
+fn offer_miss_is_the_peers(entry: &ExecutorConnectionState, now_unix_ms: u64) -> bool {
+    let (phase, phase_age_ms) = entry
+        .link_clock
+        .ingest_state(link_clock::monotonic_now_ns());
+    matches!(
+        judge_link(entry, now_unix_ms, EXECUTOR_PROGRESS_FRESHNESS_MS),
+        link_clock::LinkJudgement::Fresh
+    ) && !entry.link_clock.heartbeat_pending()
+        && (phase == link_clock::IngestPhase::Idle || phase_age_ms < INGEST_BACKLOG_EXCUSE_MS)
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    fn offer_answer_timeout_ms(&self) -> u64 {
+        match self.offer_timings.answer_timeout_ms.load(Ordering::Relaxed) {
+            0 => OFFER_ANSWER_TIMEOUT_MS,
+            ms => ms,
+        }
+    }
+
+    fn offer_cooldown_base_ms(&self) -> u64 {
+        match self.offer_timings.cooldown_base_ms.load(Ordering::Relaxed) {
+            0 => OFFER_COOLDOWN_BASE_MS,
+            ms => ms,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn shorten_offer_timings_for_test(
+        &self,
+        answer: std::time::Duration,
+        cooldown_base: std::time::Duration,
+    ) {
+        self.offer_timings
+            .answer_timeout_ms
+            .store(answer.as_millis() as u64, Ordering::Relaxed);
+        self.offer_timings
+            .cooldown_base_ms
+            .store(cooldown_base.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn offer_went_unanswered(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        answers_seen: u64,
+        now_unix_ms: u64,
+    ) -> Option<OfferSilence> {
+        let answer_timeout_ms = self.offer_answer_timeout_ms();
+        let base_ms = self.offer_cooldown_base_ms();
+        let silence = {
+            let mut connections = self.connections.lock();
+            let entry = connections
+                .get_mut(executor_id)
+                .filter(|entry| entry.generation == generation)?;
+            if entry.offer_answers != answers_seen {
+                log::info!(
+                    "executor_id={executor_id} generation={generation} answered an offer after the runner gave up on one; no cooldown charged"
+                );
+                return None;
+            }
+            if !offer_miss_is_the_peers(entry, now_unix_ms) {
+                log::info!(
+                    "executor_id={executor_id} generation={generation} left an offer unanswered while the runner's side of its link was behind; no cooldown charged"
+                );
+                return None;
+            }
+            let silence =
+                OfferSilence::after(entry.offer_silence, now_unix_ms, answer_timeout_ms, base_ms);
+            entry.offer_silence = Some(silence);
+            silence
+        };
+        log::warn!(
+            "executor_id={executor_id} generation={generation} {}",
+            silence.rejection().describe()
+        );
+        Some(silence)
+    }
+
+    pub fn offer_cooldown_is_current(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        until_unix_ms: u64,
+    ) -> bool {
+        self.connections
+            .lock()
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.offer_silence)
+            .is_some_and(|silence| silence.until_unix_ms == until_unix_ms)
+    }
+}
+
+use crate::candidate_survey::{absent_enrolled_inventory, known_executor_inventory};
+use crate::connection::matches_selector;
+use cairn_common::executor_protocol::CellOutcome;
+
+pub fn horizon_rows(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    unattached: &[EnrolledRemote],
+    request: &CellRequest,
+    rows: &[PlacementRejection],
+    now_unix_ms: u64,
+) -> Vec<PlacementRejection> {
+    let (usable, surveyed): (Vec<(String, String)>, _) =
+        match survey_candidates(connections, unattached, request, now_unix_ms) {
+            Ok(survey) => (
+                survey
+                    .usable
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.identity.executor_id.clone(),
+                            executor_public_name(entry),
+                        )
+                    })
+                    .collect(),
+                survey.rejected,
+            ),
+            Err(failure) => (Vec::new(), failure.rejected),
+        };
+    crate::placement_record::horizon_rows(surveyed, rows, usable)
+}
+
+pub fn horizon_outcome(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    unattached: &[EnrolledRemote],
+    request: &CellRequest,
+    rejected: &[PlacementRejection],
+) -> CellOutcome {
+    crate::placement_record::horizon_outcome(
+        request,
+        rejected,
+        |id, selector| {
+            connections
+                .get(id)
+                .map(|entry| matches_selector(entry, selector))
+        },
+        || known_executor_inventory(connections, request),
+        || absent_enrolled_inventory(connections, unattached, request),
+    )
+}
+
+use crate::connection::SelectedExecutor;
+use cairn_common::executor_protocol::{
+    DeclineReason, HeadroomAuthorization, PlacementDecision, PlacementOutcome,
+};
+
+pub struct PlacementOffer<'a> {
+    pub entry_id: &'a str,
+    pub request: &'a CellRequest,
+    pub selected: &'a SelectedExecutor,
+    pub headroom: Option<HeadroomAuthorization>,
+    pub shared_charge_id: Option<u64>,
+}
+
+enum OfferSend {
+    Skipped(OfferAnswer),
+    Failed,
+    Sent,
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    fn send_placement_offer(
+        &self,
+        offer: PlacementOffer<'_>,
+        decision: &mut PlacementDecision,
+        room_refused: impl Fn(Vec<String>),
+    ) -> OfferSend {
+        let PlacementOffer {
+            entry_id,
+            request: attempt_request,
+            selected,
+            headroom,
+            shared_charge_id,
+        } = offer;
+        let executor_name = self
+            .executor_public_name(&selected.executor_id)
+            .unwrap_or_else(|| selected.executor_id.clone());
+        if !self.queue.offer(
+            entry_id,
+            &selected.executor_id,
+            &executor_name,
+            selected.generation,
+            unix_time_ms(),
+        ) {
+            return if matches!(
+                self.queue.state_of(entry_id),
+                Some(queue::EntryState::Queued)
+            ) {
+                self.dispatcher_requeued(entry_id, &room_refused);
+                OfferSend::Skipped(OfferAnswer::Requeued)
+            } else {
+                OfferSend::Skipped(OfferAnswer::Gone)
+            };
+        }
+        let summary = self.queue.with_entry(entry_id, |entry| {
+            entry.summary(
+                attempt_request,
+                attempt_request
+                    .learned_estimate
+                    .as_ref()
+                    .and_then(|estimate| estimate.upper_duration_ms),
+            )
+        });
+        let grant_id = shared_charge_id.and_then(|id| {
+            self.shared_memory_grant_id(id, entry_id, &selected.executor_id, selected.generation)
+        });
+        let summary = summary.and_then(|mut summary| {
+            if shared_charge_id.is_some() && grant_id.is_none() {
+                return None;
+            }
+            summary.headroom = headroom;
+            summary.shared_memory_grant_id = grant_id;
+            Some(summary)
+        });
+        let reserving = summary
+            .as_ref()
+            .is_some_and(|summary| summary.headroom.is_some());
+        let reached = summary.is_some_and(|summary| {
+            match self.send_new_admission(
+                &selected.executor_id,
+                selected.generation,
+                &selected.sender,
+                attempt_request,
+                crate::admission_policy::resident_work(attempt_request, &selected.executor_id),
+                ExecutorMessage::Offer {
+                    entry_id: entry_id.to_owned(),
+                    summary,
+                },
+            ) {
+                Ok(()) => true,
+                Err(error) => {
+                    if !error.blockers.is_empty() {
+                        decision.outcome = PlacementOutcome::Refused {
+                            diagnostic: error.diagnostic,
+                        };
+                        decision.rejected.push(PlacementRejection {
+                            unreadable_memory: Vec::new(),
+                            executor_name: executor_name.clone(),
+                            executor_id: selected.executor_id.clone(),
+                            reason: error.reason,
+                            prediction: None,
+                            drain_blockers: error.blockers,
+                        });
+                    }
+                    false
+                }
+            }
+        });
+        if reached {
+            self.counters.offer(reserving);
+        }
+        if !reached {
+            if let PlacementOutcome::Refused { diagnostic } = &decision.outcome {
+                self.queue.retract_unsent_offer(
+                    entry_id,
+                    &selected.executor_id,
+                    selected.generation,
+                    diagnostic,
+                    unix_time_ms(),
+                );
+                self.dispatcher_requeued(entry_id, &room_refused);
+                return OfferSend::Failed;
+            }
+            let recorded = self.queue.decline(
+                entry_id,
+                &selected.executor_id,
+                selected.generation,
+                DeclineReason::Unknown,
+                Some("the link closed before the offer reached the machine".into()),
+                None,
+                unix_time_ms(),
+            );
+            if matches!(recorded, queue::DeclineRecord::Recorded { .. }) {
+                self.dispatcher_declined(entry_id, &selected.executor_id, &room_refused);
+            }
+            return OfferSend::Failed;
+        }
+        OfferSend::Sent
+    }
+}
+
+#[derive(Debug)]
+pub struct OfferProbeBlocked;
+
+pub struct OfferProbe<'a, const START_OPEN: bool, H, F: FnOnce(&str)> {
+    runtime: &'a FleetRuntime<START_OPEN, H>,
+    executor_id: String,
+    generation: u64,
+    entry_id: String,
+    released: Option<F>,
+}
+
+impl<const START_OPEN: bool, H, F: FnOnce(&str)> Drop for OfferProbe<'_, START_OPEN, H, F> {
+    fn drop(&mut self) {
+        if self
+            .runtime
+            .release_offer_probe(&self.executor_id, self.generation, &self.entry_id)
+        {
+            if let Some(released) = self.released.take() {
+                released(&self.executor_id);
+            }
+        }
+    }
+}
+
+pub trait PlacementOfferObserver: Sync {
+    fn probe_released(&self, executor: &str);
+    fn schedule_cooldown(&self, executor: &str, generation: u64, silence: OfferSilence);
+    fn room_refused(&self, machines: Vec<String>);
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub async fn offer_once(
+        &self,
+        offer: PlacementOffer<'_>,
+        decision: &mut PlacementDecision,
+        observer: &impl PlacementOfferObserver,
+    ) -> OfferAnswer {
+        let PlacementOffer {
+            entry_id,
+            request,
+            selected,
+            ..
+        } = offer;
+        let pinned = request.pinned_executor_id.as_deref() == Some(selected.executor_id.as_str());
+        let _probe = match self.take_offer_probe(
+            &selected.executor_id,
+            selected.generation,
+            entry_id,
+            pinned,
+            unix_time_ms(),
+            |executor| observer.probe_released(executor),
+        ) {
+            Ok(probe) => probe,
+            Err(_) => {
+                self.dispatcher_requeued(entry_id, |machines| observer.room_refused(machines));
+                return OfferAnswer::Requeued;
+            }
+        };
+        match self.send_placement_offer(offer, decision, |machines| observer.room_refused(machines))
+        {
+            OfferSend::Skipped(answer) => return answer,
+            OfferSend::Failed => {
+                self.record_binding_chain(decision, entry_id);
+                self.record_placement_decision(decision.clone());
+                return OfferAnswer::Requeued;
+            }
+            OfferSend::Sent => {}
+        }
+        let answer = self
+            .await_offer_answer(
+                entry_id,
+                request.wait_horizon_unix_ms,
+                |executor, generation, silence| {
+                    observer.schedule_cooldown(executor, generation, silence)
+                },
+                |machines| observer.room_refused(machines),
+            )
+            .await;
+        self.record_binding_chain(decision, entry_id);
+        self.record_placement_decision(decision.clone());
+        answer
+    }
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn room_taken_first_on(
+        &self,
+        identity: &crate::RequestIdentity,
+        now_unix_ms: u64,
+        precedence: impl FnOnce() -> queue::CadencePrecedence,
+    ) -> Vec<String> {
+        let precedence = precedence();
+        if !precedence.contains_key(identity) {
+            return Vec::new();
+        }
+        let machines: HashMap<String, (u64, String)> = self
+            .connections
+            .lock()
+            .iter()
+            .map(|(executor_id, entry)| {
+                (
+                    executor_id.clone(),
+                    (entry.generation, executor_public_name(entry)),
+                )
+            })
+            .collect();
+        let generations = machines
+            .iter()
+            .map(|(executor_id, (generation, _))| (executor_id.clone(), *generation))
+            .collect();
+        let mut names: Vec<String> = self
+            .queue
+            .room_taken_first_on(identity, &generations, now_unix_ms, &precedence)
+            .into_iter()
+            .filter_map(|executor_id| machines.get(&executor_id).map(|(_, name)| name.clone()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn room_line(
+        &self,
+        executor_id: &str,
+        now_unix_ms: u64,
+        precedence: impl FnOnce() -> queue::CadencePrecedence,
+    ) -> queue::RoomLine {
+        let Some(generation) = self
+            .connections
+            .lock()
+            .get(executor_id)
+            .map(|entry| entry.generation)
+        else {
+            return queue::RoomLine::default();
+        };
+        let precedence = precedence();
+        self.queue
+            .room_line(executor_id, generation, now_unix_ms, &precedence)
+    }
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn machine_facts_posted(
+        &self,
+        executor_id: &str,
+        refused: impl FnOnce(Vec<String>),
+    ) -> bool {
+        let connections = self.connections.lock();
+        let Some(facts) = connections.get(executor_id).map(placement_facts) else {
+            return false;
+        };
+        let mut placing = self.lock_placing();
+        if placing.pending.is_empty() {
+            placing.facts.insert(executor_id.to_string(), facts);
+            return false;
+        }
+        if placing.admit_refused.remove(executor_id) {
+            refused(
+                self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                    core.rewalk(executor_id, now, &mut admit)
+                }),
+            );
+        }
+        placing.facts.insert(executor_id.to_string(), facts) != Some(facts)
+    }
+
+    pub fn rewalk_shared_memory_members(
+        &self,
+        members: &[String],
+        refused: impl FnOnce(Vec<String>),
+    ) {
+        if members.is_empty() {
+            return;
+        }
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        refused(
+            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+                let mut effects = Effects::default();
+                for member in members {
+                    effects.absorb(core.rewalk(member, now, &mut admit));
+                }
+                effects
+            }),
+        );
+    }
+}
+
+use crate::{
+    candidate_survey::{refused_placement, PlacementFailure},
+    eligibility::waits_on_machine,
+    placement_record::{executor_unavailable, RequestTarget},
+};
+use cairn_common::executor_protocol::ExecutorSubstrateState;
+
+// WHY: Cadence stall classification matches this diagnostic in persisted test output.
+pub const NO_COLOCATED_EXECUTOR: &str =
+    "no colocated executor is configured, enrolled, or being supervised";
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn refusal_at_join(
+        &self,
+        request: &CellRequest,
+        figured: &Figured,
+        now: u64,
+        policy: impl Fn() -> cairn_common::executor_protocol::PlacementPolicyEvidence,
+        pipe_floor_refuses: impl FnOnce() -> bool,
+    ) -> Option<(CellOutcome, Option<PlacementDecision>)> {
+        // WHY: Enrollment takes the connection lock itself; read it before the survey acquires that lock.
+        let unattached = self.unattached_enrolled_remotes();
+        let (surveyed, outside) = {
+            let connections = self.connections.lock();
+            let surveyed =
+                survey_candidates(&connections, &unattached, request, now).map(|survey| {
+                    let waits = survey
+                        .rejected
+                        .iter()
+                        .any(|rejection| waits_on_machine(&rejection.reason));
+                    let colocated_refused = survey.rejected.iter().any(|rejection| {
+                        connections
+                            .get(&rejection.executor_id)
+                            .is_some_and(|entry| entry.colocated)
+                    });
+                    (waits, colocated_refused.then_some(survey.rejected))
+                });
+            let refused: Vec<&PlacementRejection> = match &surveyed {
+                Ok((_, Some(rejected))) => rejected.iter().collect(),
+                Ok((_, None)) => Vec::new(),
+                Err(failure) => failure.rejected.iter().collect(),
+            };
+            let outside = crate::placement_record::outside_target(
+                &RequestTarget::of(request),
+                refused.into_iter().chain(&figured.excluded),
+                |id, selector| {
+                    connections
+                        .get(id)
+                        .map(|entry| matches_selector(entry, selector))
+                },
+            );
+            (surveyed, outside)
+        };
+        let (something_to_wait_for, refused_everywhere) = match surveyed {
+            Ok(surveyed) => surveyed,
+            Err(failure) => {
+                let refused = refused_placement(request, now, policy(), None, failure, &outside);
+                return Some((
+                    CellOutcome::Unavailable {
+                        reason: refused.reason,
+                        diagnostic: refused.diagnostic,
+                    },
+                    Some(refused.decision),
+                ));
+            }
+        };
+        if !figured.candidates.is_empty() || !figured.away.is_empty() {
+            return None;
+        }
+        if something_to_wait_for
+            || figured
+                .excluded
+                .iter()
+                .any(|rejection| waits_on_machine(&rejection.reason))
+        {
+            return None;
+        }
+        if !figured.excluded.is_empty() {
+            let rejected = figured.excluded.clone();
+            let machines = rejected
+                .iter()
+                .map(|rejection| {
+                    format!(
+                        "{}: {}",
+                        rejection.executor_name,
+                        rejection.reason.describe()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let floor_only = rejected.iter().all(|rejection| {
+                matches!(
+                    rejection.reason,
+                    cairn_common::executor_protocol::PlacementRejectionReason::StatedFloorExceedsBudget { .. }
+                )
+            });
+            let diagnostic = if floor_only {
+                format!(
+                    "no attached machine admits this work's stated memory floor, so nothing ran: {machines}. Lower `admission.memory` to what the work needs, or name a machine that admits it with `executor`."
+                )
+            } else {
+                format!("no attached machine can hold one process of this work: {machines}")
+            };
+            let refused = refused_placement(
+                request,
+                now,
+                policy(),
+                None,
+                PlacementFailure {
+                    diagnostic,
+                    rejected,
+                },
+                &outside,
+            );
+            return Some((
+                CellOutcome::Unavailable {
+                    reason: refused.reason,
+                    diagnostic: refused.diagnostic,
+                },
+                Some(refused.decision),
+            ));
+        }
+        if PlacementScope::of(request).targeted() {
+            return None;
+        }
+        if let Some(rejected) = refused_everywhere {
+            let diagnostic = format!(
+                "no attached machine can take this work: {}",
+                rejected
+                    .iter()
+                    .map(|rejection| format!(
+                        "{}: {}",
+                        rejection.executor_name,
+                        rejection.reason.describe()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            let refused = refused_placement(
+                request,
+                now,
+                policy(),
+                None,
+                PlacementFailure {
+                    diagnostic,
+                    rejected,
+                },
+                &outside,
+            );
+            return Some((
+                CellOutcome::Unavailable {
+                    reason: refused.reason,
+                    diagnostic: refused.diagnostic,
+                },
+                Some(refused.decision),
+            ));
+        }
+        let colocated = self.colocated_substrate();
+        let generation_held = colocated
+            .as_ref()
+            .filter(|evidence| evidence.state == ExecutorSubstrateState::GenerationHeld)
+            .and_then(|evidence| evidence.diagnostic.clone());
+        let transient = colocated
+            .filter(|evidence| {
+                evidence.state != ExecutorSubstrateState::GenerationHeld
+                    && now.saturating_sub(evidence.last_progress_unix_ms)
+                        <= EXECUTOR_PROGRESS_FRESHNESS_MS
+            })
+            .filter(|_| !pipe_floor_refuses());
+        if transient.is_some() {
+            return None;
+        }
+        Some((
+            executor_unavailable(generation_held.unwrap_or_else(|| NO_COLOCATED_EXECUTOR.into())),
+            None,
+        ))
+    }
+}
+
+pub struct FigureRequest<'a> {
+    pub request: &'a CellRequest,
+    pub plan: Option<&'a crate::reservation_plan::ReservationPlan>,
+    pub interactive: bool,
+    pub execution_residency: Option<&'a cairn_common::executor_protocol::ResidencyFence>,
+    pub hosted_work: Option<&'a crate::candidate::HostedWork>,
+    pub only: Option<&'a str>,
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub async fn figure(
+        &self,
+        input: FigureRequest<'_>,
+        cadence_lane: impl FnOnce(&crate::RequestIdentity) -> Option<(String, String)>,
+        after_snapshot: impl FnOnce() -> Option<futures_util::future::BoxFuture<'static, ()>>,
+    ) -> Figured {
+        let FigureRequest {
+            request,
+            plan,
+            interactive,
+            execution_residency,
+            hosted_work,
+            only,
+        } = input;
+        let released = release_form(request);
+        let request = released.as_ref().unwrap_or(request);
+        let now = unix_time_ms();
+        let identity = (request.request_id.clone(), request.attempt_id.clone());
+        let lane = cadence_lane(&identity);
+        let entry_id = lane.as_ref().and_then(|_| {
+            self.queue
+                .with_entry_by_identity(&identity, |entry| entry.id.clone())
+        });
+        let only = only.filter(|_| lane.is_none());
+        let bound = if lane.is_some() {
+            self.runner_events.placement_restart_bound().await
+        } else {
+            crate::runner_events::RESTART_BOUND_CEILING_MS
+        };
+        let PlacementSnapshot { machines, seen } = self.figure_snapshot(request, only, now);
+        if let Some(hook) = after_snapshot() {
+            hook.await;
+        }
+        self.price_placement_snapshot(PlacementPricing {
+            request,
+            plan,
+            interactive,
+            execution_residency,
+            hosted_work,
+            machines,
+            seen,
+            lane,
+            entry_id,
+            bound,
+            now,
+        })
+        .await
+    }
+
+    pub async fn refigure(
+        &self,
+        only: Option<&str>,
+        learned: bool,
+        dependent_only: bool,
+        cadence_lane: impl Fn(&crate::RequestIdentity) -> Option<(String, String)>,
+        after_snapshot: impl Fn() -> Option<futures_util::future::BoxFuture<'static, ()>>,
+        room_refused: impl Fn(Vec<String>),
+    ) {
+        let entries = self.snapshot_refigure_work(learned, dependent_only);
+        for (entry_id, request, plan, interactive, residency, hosted_work) in entries {
+            // WHY: Nested sandbox eligibility on one Mac can depend on every other Mac.
+            let only = only.filter(|_| !needs_nesting(&request));
+            let stamp = plan.as_ref().map(|plan| plan.needs_stamp());
+            let figured = self
+                .figure(
+                    FigureRequest {
+                        request: &request,
+                        plan: plan.as_deref(),
+                        interactive,
+                        execution_residency: residency.as_ref(),
+                        hosted_work: hosted_work.as_ref(),
+                        only,
+                    },
+                    &cadence_lane,
+                    &after_snapshot,
+                )
+                .await;
+            self.commit_refigured(&entry_id, figured, learned, stamp, &room_refused);
+        }
+    }
+
+    fn record_memory_lookup_failures(
+        &self,
+        resolved: &mut resource_profiles::ResolvedResourceProfile,
+        executor_id: &str,
+    ) {
+        for failure in &resolved.process_evidence.unreadable_memory {
+            if !resolved.rationale.unreadable_memory.contains(failure) {
+                resolved.rationale.unreadable_memory.push(failure.clone());
+            }
+        }
+        for failure in &resolved.rationale.unreadable_memory {
+            self.runner_events
+                .memory_evidence_unreadable(failure, executor_id);
+        }
+    }
+}
+
+pub trait PlacementJoinHost: Sync {
+    fn ensure_placing_task(&self);
+    fn cadence_lane(&self, identity: &crate::RequestIdentity) -> Option<(String, String)>;
+    fn after_snapshot(&self) -> Option<futures_util::future::BoxFuture<'static, ()>>;
+    fn refusal_policy(
+        &self,
+        request: &CellRequest,
+    ) -> cairn_common::executor_protocol::PlacementPolicyEvidence;
+    fn pipe_floor_refuses(&self, request: &CellRequest, now: u64) -> bool;
+    fn seat(&self, identity: &crate::RequestIdentity) -> crate::seat::Seat;
+    fn room_refused(&self, rooms: Vec<String>);
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    #[allow(clippy::result_large_err)]
+    pub async fn join_dispatcher(
+        &self,
+        entry_id: &str,
+        request: &CellRequest,
+        plan: Option<Arc<crate::reservation_plan::ReservationPlan>>,
+        host: &impl PlacementJoinHost,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Delivery>, CellOutcome> {
+        host.ensure_placing_task();
+        let now = unix_time_ms();
+        let cancelled = || CellOutcome::Cancelled {
+            request_id: request.request_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+        };
+        let (interactive, execution_residency, hosted_work, queued_at, sequence) = self
+            .queue
+            .with_entry(entry_id, |entry| {
+                (
+                    entry.interactive,
+                    entry.execution_residency.clone(),
+                    entry.hosted_work.clone(),
+                    entry.queued_at_unix_ms(),
+                    entry.sequence(),
+                )
+            })
+            .ok_or_else(cancelled)?;
+        let horizon = request.wait_horizon_unix_ms;
+        let planned_reserve_from = if interactive {
+            horizon
+        } else {
+            self.queue
+                .headroom_plan(entry_id, now)
+                .map_or(horizon, |plan| plan.reserve_from_unix_ms)
+        };
+        let identity = (request.request_id.clone(), request.attempt_id.clone());
+        loop {
+            let figured = self
+                .figure(
+                    FigureRequest {
+                        request,
+                        plan: plan.as_deref(),
+                        interactive,
+                        execution_residency: execution_residency.as_ref(),
+                        hosted_work: hosted_work.as_ref(),
+                        only: None,
+                    },
+                    |identity| host.cadence_lane(identity),
+                    || host.after_snapshot(),
+                )
+                .await;
+            let stamp = plan.as_ref().map(|plan| plan.needs_stamp());
+            let now = unix_time_ms();
+            let released = release_form(request);
+            let effective = released.as_ref().unwrap_or(request);
+            let refusal = self.refusal_at_join(
+                effective,
+                &figured,
+                now,
+                || host.refusal_policy(effective),
+                || host.pipe_floor_refuses(effective, now),
+            );
+            match self.join_figured(
+                PlacementJoin {
+                    entry_id,
+                    request,
+                    plan: plan.clone(),
+                    figured,
+                    refusal,
+                    stamp,
+                    interactive,
+                    execution_residency: execution_residency.clone(),
+                    hosted_work: hosted_work.clone(),
+                    queued_at,
+                    sequence,
+                    planned_reserve_from,
+                    now,
+                },
+                || host.seat(&identity),
+                |rooms| host.room_refused(rooms),
+            ) {
+                JoinedPlacement::Stale => {
+                    if !matches!(
+                        self.queue.state_of(entry_id),
+                        Some(queue::EntryState::Queued)
+                    ) {
+                        return Err(cancelled());
+                    }
+                    if unix_time_ms() >= horizon {
+                        return Err(self.refuse_at_horizon(
+                            request,
+                            Some(entry_id),
+                            Vec::new(),
+                            || host.refusal_policy(request),
+                        ));
+                    }
+                }
+                JoinedPlacement::Refused(refusal) => {
+                    let PlacementRefusal { outcome, decision } = *refusal;
+                    if let Some(mut decision) = decision {
+                        self.stamp_update_bounds(&mut decision.rejected);
+                        self.record_placement_decision(decision);
+                    }
+                    return Err(outcome);
+                }
+                JoinedPlacement::Joined(receiver) => return Ok(receiver),
+            }
+        }
+    }
+
+    pub fn refuse_at_horizon(
+        &self,
+        request: &CellRequest,
+        entry_id: Option<&str>,
+        mut rejected: Vec<PlacementRejection>,
+        policy: impl FnOnce() -> cairn_common::executor_protocol::PlacementPolicyEvidence,
+    ) -> CellOutcome {
+        if let Some(entry_id) = entry_id {
+            rejected = crate::eligibility::account_from_journal(
+                rejected,
+                &self.recorded_declines(entry_id),
+            );
+        }
+        let connections = self.connections.lock().clone();
+        let unattached = self.unattached_enrolled_remotes();
+        let rejected = horizon_rows(
+            &connections,
+            &unattached,
+            request,
+            &rejected,
+            unix_time_ms(),
+        );
+        let outcome = horizon_outcome(&connections, &unattached, request, &rejected);
+        if let CellOutcome::Unavailable { diagnostic, .. } = &outcome {
+            let mut decision = crate::placement_record::placement_decision(
+                request,
+                unix_time_ms(),
+                Some(policy()),
+                None,
+                PlacementOutcome::Refused {
+                    diagnostic: diagnostic.clone(),
+                },
+                rejected,
+            );
+            if let Some(entry_id) = entry_id {
+                self.record_binding_chain(&mut decision, entry_id);
+            }
+            self.record_placement_decision(decision);
+        }
+        outcome
+    }
+}
+
+use crate::connection::{process_demand_record, selected_executor};
+use crate::eligibility::placement_readings;
+use crate::placement_facts::unresolved_rationale;
+use cairn_common::executor_protocol::{
+    CellUnavailableReason, ObservationReuse, PlacementReason, PlacementSelection, PlacementSyncCost,
+};
+
+#[derive(Debug)]
+pub struct Placement {
+    pub shared_charge_id: Option<u64>,
+    pub selected: SelectedExecutor,
+    pub reservation: Option<resource_profiles::ResolvedResourceProfile>,
+    pub decision: PlacementDecision,
+    pub above_ceiling: Option<crate::execution_lifetime::AboveMemoryCeiling>,
+    pub headroom: Option<cairn_common::executor_protocol::HeadroomAuthorization>,
+    pub admission: cairn_common::executor_protocol::AdmissionMode,
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    #[allow(clippy::result_large_err)]
+    pub async fn await_assignment(
+        &self,
+        entry_id: &str,
+        request: &CellRequest,
+        plan: Option<&Arc<crate::reservation_plan::ReservationPlan>>,
+        deliveries: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Delivery>>,
+        host: &impl PlacementJoinHost,
+    ) -> Result<Placement, CellOutcome> {
+        loop {
+            let joined = deliveries.is_some();
+            if !joined {
+                *deliveries = Some(
+                    self.join_dispatcher(entry_id, request, plan.cloned(), host)
+                        .await?,
+                );
+            }
+            let receiver = deliveries.as_mut().expect("joined above");
+            let remaining = request.wait_horizon_unix_ms.saturating_sub(unix_time_ms());
+            let delivery = match tokio::time::timeout(
+                std::time::Duration::from_millis(remaining),
+                receiver.recv(),
+            )
+            .await
+            {
+                Ok(delivery) => delivery,
+                Err(_) => Some(self.assignment_timeout_delivery(entry_id, receiver)),
+            };
+            match delivery {
+                Some(Delivery::Assigned(assignment)) => {
+                    match self.placement_for(entry_id, request, &assignment, || {
+                        host.refusal_policy(request)
+                    }) {
+                        Some(placement) => return Ok(placement),
+                        None => {
+                            if let Some(id) = assignment.shared_charge_id {
+                                self.abandon_pending_shared_grant(id);
+                            }
+                            self.dispatcher_declined(entry_id, &assignment.executor_id, |rooms| {
+                                host.room_refused(rooms)
+                            });
+                        }
+                    }
+                }
+                Some(Delivery::Expired(mut rejected)) => {
+                    self.stamp_update_bounds(&mut rejected);
+                    self.leave_dispatcher(entry_id, |rooms| host.room_refused(rooms));
+                    return Err(
+                        self.refuse_at_horizon(request, Some(entry_id), rejected, || {
+                            host.refusal_policy(request)
+                        }),
+                    );
+                }
+                Some(Delivery::Released {
+                    home,
+                    executor_id,
+                    executor_name,
+                    shortfall,
+                }) => {
+                    self.leave_dispatcher(entry_id, |rooms| host.room_refused(rooms));
+                    log::info!(
+                        "placement: entry {entry_id} released from its warm home {home} to {executor_name}: {}",
+                        shortfall.describe()
+                    );
+                    return Err(CellOutcome::Unavailable {
+                        diagnostic: format!(
+                            "{home} could not take this work ({}); {executor_name} can, and nothing binds it to {home}",
+                            shortfall.describe()
+                        ),
+                        reason: CellUnavailableReason::HomeCannotPlace {
+                            home,
+                            alternative_executor_id: executor_id,
+                            alternative_executor_name: executor_name,
+                            shortfall,
+                        },
+                    });
+                }
+                None => {
+                    *deliveries = None;
+                    if !matches!(
+                        self.queue.state_of(entry_id),
+                        Some(queue::EntryState::Queued)
+                    ) {
+                        return Err(CellOutcome::Cancelled {
+                            request_id: request.request_id.clone(),
+                            attempt_id: request.attempt_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn assignment_timeout_delivery(
+        &self,
+        entry_id: &str,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Delivery>,
+    ) -> Delivery {
+        // WHY: A queued dispatcher delivery wins over the timeout snapshot.
+        let rejected = self.waiting_rejections(entry_id);
+        receiver.try_recv().unwrap_or(Delivery::Expired(rejected))
+    }
+
+    fn placement_for(
+        &self,
+        entry_id: &str,
+        request: &CellRequest,
+        assignment: &crate::dispatcher::Assignment,
+        policy: impl FnOnce() -> cairn_common::executor_protocol::PlacementPolicyEvidence,
+    ) -> Option<Placement> {
+        let unattached = self.unattached_enrolled_remotes();
+        let declines = self
+            .queue
+            .with_entry(entry_id, |entry| entry.declined.clone())
+            .unwrap_or_default();
+        let now = unix_time_ms();
+        let connections = self.connections.lock();
+        let machine = connections.get(&assignment.executor_id).filter(|machine| {
+            machine.generation == assignment.generation && !machine.sender.is_closed()
+        })?;
+        let placing = self.lock_placing();
+        let pending = placing.pending.get(entry_id)?;
+        let chosen_name = executor_public_name(machine);
+        let rows = account_rows(
+            &connections,
+            &unattached,
+            &placing,
+            entry_id,
+            &declines,
+            None,
+            now,
+        )
+        .map(|account| account.rows)
+        .unwrap_or_default();
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(capture) = &placing.candidate_capture {
+            capture.lock().unwrap().push(format!(
+                "{} / {} -> {chosen_name}: {:#?}",
+                request.request_id,
+                request.attempt_id,
+                rows.iter().map(|row| &row.candidate).collect::<Vec<_>>()
+            ));
+        }
+        let mut rejected: Vec<PlacementRejection> = rows
+            .into_iter()
+            .filter(|row| row.executor_id != assignment.executor_id)
+            .map(|row| match row.candidate.status {
+                CheckCandidateStatus::Fits { .. } => {
+                    row.rejection(PlacementRejectionReason::OutrankedBy {
+                        executor_name: chosen_name.clone(),
+                    })
+                }
+                _ => row.recorded(now),
+            })
+            .collect();
+        let restart = pending.restart.clone();
+        let resolved = pending.resolved.get(&assignment.executor_id).cloned();
+        let headroom = assignment.authorized.then_some(HeadroomAuthorization {
+            reserve_from_unix_ms: pending.reserve_from_unix_ms,
+            forecast_ms: None,
+        });
+        let candidates = placing.core.candidates(entry_id).map_or(0, HashMap::len);
+        let need = placing
+            .core
+            .candidates(entry_id)
+            .and_then(|candidates| candidates.get(&assignment.executor_id))
+            .map(|candidate| format!("{:?}", candidate.need))
+            .unwrap_or_default();
+        let room = placing
+            .core
+            .room(&assignment.executor_id)
+            .map(|(seq, room, _)| format!("#{seq} {room:?}"))
+            .unwrap_or_default();
+        drop(placing);
+        let executor_name = executor_public_name(machine);
+        let scope = PlacementScope::of(request);
+        let reason = if request.pinned_executor_id.is_some()
+            && cairn_common::executor_protocol::PinBasis::is_warmth(request.pin_basis.as_ref())
+        {
+            PlacementReason::Warm
+        } else if request.pinned_executor_id.is_some() {
+            PlacementReason::Pinned
+        } else if candidates == 1 {
+            PlacementReason::OnlyCandidate
+        } else if !scope.targeted() && !request.placement_mobility.may_spill() {
+            PlacementReason::ColocatedHome
+        } else {
+            PlacementReason::FirstWithRoom
+        };
+        log::debug!(
+            "placement: entry {entry_id} assigned to {executor_name}{}: first machine with room; room {room}, need {need}",
+            if assignment.reserve {
+                " to hold room"
+            } else {
+                ""
+            }
+        );
+        let selection = PlacementSelection {
+            executor_name,
+            executor_id: machine.identity.executor_id.clone(),
+            colocated: machine.colocated,
+            reason,
+            tie_break: None,
+            readings: placement_readings(&machine.health.machine),
+            reservation: resolved.as_ref().map_or_else(
+                || request.resource_reservation.clone(),
+                |resolved| resolved.reservation.clone(),
+            ),
+            reservation_rationale: resolved.as_ref().map_or_else(
+                || unresolved_rationale(&request.resource_reservation),
+                |resolved| resolved.rationale.clone(),
+            ),
+            sync_cost: PlacementSyncCost::Unknown,
+            object_transfer: None,
+            observation_reuse: if machine.colocated {
+                ObservationReuse::Colocated
+            } else {
+                ObservationReuse::UntrustedRemoteEnvironment
+            },
+            prediction: None,
+            memory_ceiling: resolved
+                .as_ref()
+                .and_then(|resolved| resolved.memory_fit.ceiling()),
+            process_fit_waived: None,
+            nested_sandbox_waived: None,
+            restart_exposure: restart.as_ref().map(|restart| {
+                restart.record(machine.colocated, &executor_public_name(machine), &rejected)
+            }),
+            process_demand: resolved
+                .as_ref()
+                .and_then(|resolved| process_demand_record(&resolved.process_evidence, machine)),
+            cache_distance: None,
+        };
+        let selected = selected_executor(machine);
+        drop(connections);
+        self.stamp_update_bounds(&mut rejected);
+        let decision = crate::placement_record::placement_decision(
+            request,
+            now,
+            Some(policy()),
+            None,
+            PlacementOutcome::Selected(Box::new(selection)),
+            rejected,
+        );
+        Some(Placement {
+            admission: assignment.admission,
+            shared_charge_id: assignment.shared_charge_id,
+            selected,
+            reservation: resolved,
+            decision,
+            above_ceiling: None,
+            headroom,
+        })
+    }
+}

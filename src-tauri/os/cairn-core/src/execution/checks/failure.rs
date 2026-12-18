@@ -11,7 +11,10 @@ pub(crate) enum StopEnding {
 impl StopEnding {
     pub(crate) fn of(outcome: &CheckOutcome) -> Self {
         if let Some(cause) = &outcome.cancelled {
-            return if matches!(cause, crate::fleet::CancelCause::RunnerStopping) {
+            return if matches!(
+                cause,
+                cairn_fleet::execution_lifetime::CancelCause::RunnerStopping
+            ) {
                 Self::CancelledByStop
             } else {
                 Self::NotTheStop
@@ -34,9 +37,9 @@ impl StopEnding {
 
     pub(crate) fn of_result<T>(result: &Result<T, CheckExecutionFailure>) -> Self {
         match result {
-            Err(CheckExecutionFailure::Cancelled(crate::fleet::CancelCause::RunnerStopping)) => {
-                Self::CancelledByStop
-            }
+            Err(CheckExecutionFailure::Cancelled(
+                cairn_fleet::execution_lifetime::CancelCause::RunnerStopping,
+            )) => Self::CancelledByStop,
             _ => Self::NotTheStop,
         }
     }
@@ -255,7 +258,7 @@ pub(super) fn tail_lines(text: &str, budget: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NoStart {
     Substrate(SubstrateFailureShape),
-    Cancelled(crate::fleet::CancelCause),
+    Cancelled(cairn_fleet::execution_lifetime::CancelCause),
 }
 
 #[cfg(test)]
@@ -293,7 +296,7 @@ pub(super) fn no_start(reason: &cairn_common::executor_protocol::CellUnavailable
         }
         CellUnavailableReason::HomeCannotPlace { .. } => Substrate(Shape::NoMachine),
         CellUnavailableReason::RunnerStopping { .. } => {
-            NoStart::Cancelled(crate::fleet::CancelCause::RunnerStopping)
+            NoStart::Cancelled(cairn_fleet::execution_lifetime::CancelCause::RunnerStopping)
         }
         CellUnavailableReason::ClaimedAttemptSilent { .. } => Substrate(Shape::OutcomeUnknown),
         CellUnavailableReason::Provisioning
@@ -410,8 +413,8 @@ pub(super) fn deadline_shape(
     host_pressure: Option<&cairn_common::executor_protocol::HostPressureEvidence>,
     substrate: Option<&cairn_common::executor_protocol::ExecutorSubstrateEvidence>,
 ) -> SubstrateFailureShape {
-    use crate::fleet::placement::{pressure_relieves_itself, substrate_is_working};
     use cairn_common::executor_protocol::HostPressureCondition;
+    use cairn_fleet::placement::{pressure_relieves_itself, substrate_is_working};
     let working = substrate.is_some_and(|evidence| substrate_is_working(evidence.state));
     let relieving = host_pressure.is_some_and(pressure_relieves_itself);
     if working || relieving {
@@ -471,7 +474,7 @@ pub struct SubstrateFailure {
     pub(super) build_service_implicated: bool,
     pub(super) waited_on: Option<String>,
     pub(super) elapsed_ms: Option<i64>,
-    pub(super) placement: Option<Box<crate::fleet::CellPlacement>>,
+    pub(super) placement: Option<Box<cairn_fleet::execution_lifetime::CellPlacement>>,
     pub(super) provenance: Option<Box<cairn_common::executor_protocol::CellExecutionMeta>>,
 }
 
@@ -489,12 +492,15 @@ impl SubstrateFailure {
         }
     }
 
-    pub(crate) fn on_machine(mut self, placement: crate::fleet::CellPlacement) -> Self {
+    pub(crate) fn on_machine(
+        mut self,
+        placement: cairn_fleet::execution_lifetime::CellPlacement,
+    ) -> Self {
         self.placement = Some(Box::new(placement));
         self
     }
 
-    pub(crate) fn placement(&self) -> Option<&crate::fleet::CellPlacement> {
+    pub(crate) fn placement(&self) -> Option<&cairn_fleet::execution_lifetime::CellPlacement> {
         self.placement.as_deref()
     }
 
@@ -571,14 +577,14 @@ impl SubstrateFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CheckExecutionFailure {
-    LeftRunning(crate::fleet::LeftRunningAttempt),
+    LeftRunning(cairn_fleet::execution_lifetime::LeftRunningAttempt),
     Process(String),
     Substrate(SubstrateFailure),
     Suppressed(Box<SuppressedCheck>),
     NotPlaceable(String),
     UnknownExecutorName(String),
     ConfigUnreadable(String),
-    Cancelled(crate::fleet::CancelCause),
+    Cancelled(cairn_fleet::execution_lifetime::CancelCause),
 }
 
 impl CheckExecutionFailure {
@@ -1993,7 +1999,7 @@ pub(super) fn stopped_command_failure(
     stop: &cairn_common::executor_protocol::CommandStop,
     output: &str,
     provenance: cairn_common::executor_protocol::CellExecutionMeta,
-    account: &crate::fleet::CellAccount,
+    account: &cairn_fleet::execution_lifetime::CellAccount,
 ) -> CheckExecutionFailure {
     let failure = match stop {
         cairn_common::executor_protocol::CommandStop::Silent { .. } => SubstrateFailure::new(
@@ -2028,16 +2034,20 @@ pub(super) fn capitalized(text: &str) -> String {
     }
 }
 
-pub(super) fn cancel_cause(account: &crate::fleet::CellAccount) -> crate::fleet::CancelCause {
+pub(super) fn cancel_cause(
+    account: &cairn_fleet::execution_lifetime::CellAccount,
+) -> cairn_fleet::execution_lifetime::CancelCause {
     account
         .cancel_cause
         .clone()
-        .unwrap_or(crate::fleet::CancelCause::Unrecorded)
+        .unwrap_or(cairn_fleet::execution_lifetime::CancelCause::Unrecorded)
 }
 
-pub(super) fn cancelled_check(cause: crate::fleet::CancelCause) -> CheckExecutionFailure {
+pub(super) fn cancelled_check(
+    cause: cairn_fleet::execution_lifetime::CancelCause,
+) -> CheckExecutionFailure {
     match cause {
-        crate::fleet::CancelCause::Preempted(preemption) => {
+        cairn_fleet::execution_lifetime::CancelCause::Preempted(preemption) => {
             CheckExecutionFailure::Substrate(SubstrateFailure::new(
                 SubstrateFailureShape::CommandPreempted,
                 format!("{}.", capitalized(&preemption.sentence())),
@@ -2057,9 +2067,11 @@ pub(super) fn check_result_from_delivery(
             &submitted.account,
             Some(submitted.publication),
         ),
-        Err(CoalescedWaitError::Refused(outcome)) => {
-            check_result_from_cell_outcome(*outcome, &crate::fleet::CellAccount::default(), None)
-        }
+        Err(CoalescedWaitError::Refused(outcome)) => check_result_from_cell_outcome(
+            *outcome,
+            &cairn_fleet::execution_lifetime::CellAccount::default(),
+            None,
+        ),
         Err(CoalescedWaitError::Cancelled(cause)) => Err(cancelled_check(cause)),
         Err(CoalescedWaitError::LeaderVanished) => Err(CheckExecutionFailure::substrate(
             SubstrateFailureShape::RunnerFault,
@@ -2074,7 +2086,7 @@ pub(super) fn check_result_from_delivery(
 
 pub(crate) fn check_result_from_cell_outcome(
     outcome: CellOutcome,
-    account: &crate::fleet::CellAccount,
+    account: &cairn_fleet::execution_lifetime::CellAccount,
     publication: Option<crate::fleet::PublicationCoordination>,
 ) -> Result<CheckExecResult, CheckExecutionFailure> {
     match (
@@ -2090,7 +2102,7 @@ pub(crate) fn check_result_from_cell_outcome(
 
 pub(super) fn outcome_result(
     outcome: CellOutcome,
-    account: &crate::fleet::CellAccount,
+    account: &cairn_fleet::execution_lifetime::CellAccount,
     publication: Option<crate::fleet::PublicationCoordination>,
 ) -> Result<CheckExecResult, CheckExecutionFailure> {
     if let Some(attempt) = account.left_running.clone() {

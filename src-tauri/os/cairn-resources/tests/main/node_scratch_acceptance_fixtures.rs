@@ -18,13 +18,13 @@ use base64::Engine;
 use cairn_codec::transfer::{content_sha256, validate_pack_bytes};
 use cairn_common::executor_protocol::{DeltaUploadReceipt, ObjectTransferCoordinate};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::orchestrator::object_plane::log_runner_fetch_outcome;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeSnapshot, RecipeTrigger, TriggerContext,
     TriggerType,
 };
 use cairn_core_base::db::DbState;
+use cairn_core_base::object_plane::log_runner_fetch_outcome;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::services::{RealProcessSpawner, RealPtyFactory};
 use cairn_core_base::storage::{LocalDb, SearchIndex};

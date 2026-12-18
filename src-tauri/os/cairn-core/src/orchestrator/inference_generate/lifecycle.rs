@@ -658,7 +658,7 @@ pub async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
                     let (_, mooted) = crate::authorization::prompts::withdraw_prompt_conn(
                         conn,
                         id,
-                        crate::authorization::handoff::WithdrawalCause::OperatorStop,
+                        cairn_core_base::handoff::WithdrawalCause::OperatorStop,
                         now,
                         &process_state,
                     )

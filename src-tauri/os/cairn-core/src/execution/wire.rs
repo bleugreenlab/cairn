@@ -6,9 +6,12 @@
 
 use crate::config::project_settings::{CheckCommand, CheckResourceClass};
 use crate::execution::checks::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
-use crate::execution::selection::MemoryClass;
 use crate::fleet::{
     CellPriority, CellRequest, CommandResourceIdentity, MutationPolicy, PureVerdictBatchItem,
+};
+use cairn_fleet::check_declaration::MemoryClass;
+use cairn_fleet::check_declaration::{
+    check_placement_work_class, configured_check_resource_key, heaviest_command_class,
 };
 use sha2::{Digest, Sha256};
 
@@ -67,7 +70,7 @@ fn resource_identity(input: &CheckResourceIdentityInput) -> CommandResourceIdent
             };
             return match memory_class {
                 MemoryClass::Heavy => identity,
-                MemoryClass::Narrow => crate::fleet::narrow_identity(&identity),
+                MemoryClass::Narrow => cairn_fleet::resource_profiles::narrow_identity(&identity),
             };
         }
         CheckResourceIdentityInput::Checkpoint { name, command } => {
@@ -94,45 +97,6 @@ pub(crate) fn check_resource_identity(name: &str, check: &CheckCommand) -> Comma
     })
 }
 
-pub(crate) fn configured_check_resource_key(name: &str, check: &CheckCommand) -> String {
-    fn field(hasher: &mut Sha256, value: &str) {
-        hasher.update(value.len().to_be_bytes());
-        hasher.update(value.as_bytes());
-    }
-    fn option(hasher: &mut Sha256, value: Option<&str>) {
-        field(hasher, value.unwrap_or("<none>"));
-    }
-    fn strings(hasher: &mut Sha256, values: Option<&[String]>) {
-        let mut values = values.unwrap_or_default().to_vec();
-        values.sort();
-        field(hasher, &values.len().to_string());
-        for value in values {
-            field(hasher, &value);
-        }
-    }
-
-    let mut hasher = Sha256::new();
-    field(&mut hasher, "check-resource-v1");
-    field(&mut hasher, name);
-    field(&mut hasher, &check.command);
-    strings(&mut hasher, check.impact.as_deref());
-    field(&mut hasher, check.policy.as_str());
-    field(&mut hasher, check.when.as_str());
-    field(&mut hasher, check.resource_class.as_str());
-    option(
-        &mut hasher,
-        check.timeout.map(|value| value.to_string()).as_deref(),
-    );
-    if let Some(selector) = check.executor.as_ref() {
-        field(&mut hasher, "executor");
-        option(&mut hasher, selector.name.as_deref());
-        option(&mut hasher, selector.os.as_deref());
-        strings(&mut hasher, Some(&selector.required_toolchains));
-    } else {
-        field(&mut hasher, "no-executor");
-    }
-    format!("{:x}", hasher.finalize())
-}
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOwnerRef, ExecutorSelector, PlacementMobility, PlacementWorkClass,
     ProcessBatchExecution, ProcessBatchItem, RepositoryLocator, ResourceReservation,
@@ -161,26 +125,11 @@ pub(crate) fn batch_placement_mobility(policy: &MutationPolicy) -> PlacementMobi
     }
 }
 
-/// The placement class a check batch of this priority is. One answer, read by
-/// the request this module builds and by every caller that asks placement's
-/// eligibility question before a request exists.
-pub(crate) fn check_placement_work_class(
-    priority: CellPriority,
-) -> crate::fleet::PlacementWorkClass {
-    use crate::fleet::PlacementWorkClass;
-    match priority {
-        CellPriority::ReviewCheck => PlacementWorkClass::ReviewChecks,
-        CellPriority::WriteCheck | CellPriority::AgentInteractive => {
-            PlacementWorkClass::WriteChecks
-        }
-    }
-}
-
 /// The placement class of a planned check batch: a merge-queue lane by its
 /// seat, every other batch by its priority ([`check_placement_work_class`]).
 pub(crate) fn batch_placement_work_class(
     priority: CellPriority,
-    seat: &crate::fleet::seat::CheckSeat,
+    seat: &cairn_fleet::seat::CheckSeat,
 ) -> crate::fleet::PlacementWorkClass {
     match seat.merge_queue_cell() {
         Some(_) => crate::fleet::PlacementWorkClass::MergeQueue,
@@ -293,7 +242,8 @@ pub(crate) fn build_check_batch_wire(
         .items
         .iter()
         .map(|item| PureVerdictBatchItem {
-            result_identity: crate::execution::cache::CheckResultIdentity::new(
+            manual_request_id: None,
+            result_identity: cairn_domain::CheckResultIdentity::new(
                 &batch.project_id,
                 &item.name,
                 &item.input_hash,
@@ -310,10 +260,10 @@ pub(crate) fn build_check_batch_wire(
                     let mut env = item.env.clone();
                     if let Some(sealed) = &item.sealed_workspace_check {
                         env.retain(|(key, _)| {
-                            key != crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV
+                            key != cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV
                         });
                         env.push((
-                            crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV.into(),
+                            cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV.into(),
                             sealed.runner_inputs.clone(),
                         ));
                     }
@@ -446,27 +396,6 @@ pub(crate) fn batch_command_class(items: &[PlannedCheckBatchItem]) -> CellComman
             .iter()
             .map(|item| CellCommandClass::classify(&item.command)),
     )
-}
-
-/// The admission class of combined work, independent of request construction.
-pub(crate) fn heaviest_command_class(
-    classes: impl IntoIterator<Item = CellCommandClass>,
-) -> CellCommandClass {
-    fn weight(class: CellCommandClass) -> u8 {
-        match class {
-            CellCommandClass::Other => 0,
-            CellCommandClass::Typecheck => 1,
-            CellCommandClass::Vitest => 2,
-            CellCommandClass::Build => 3,
-            CellCommandClass::ReleaseBuild | CellCommandClass::CargoCheck => 4,
-            CellCommandClass::CargoClippy => 5,
-            CellCommandClass::CargoTest => 6,
-        }
-    }
-    classes
-        .into_iter()
-        .max_by_key(|class| weight(*class))
-        .unwrap_or_default()
 }
 
 fn unix_time_ms() -> u64 {

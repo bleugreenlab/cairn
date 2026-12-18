@@ -24,7 +24,7 @@ async fn restart_settles_closed_unclaimed_receipts_without_closing_live_writers(
     .await
     .unwrap();
 
-    let sweep = crate::fleet::queue::expire_previous_incarnations(&db, "runner-new")
+    let sweep = cairn_fleet::queue::expire_previous_incarnations(&db, "runner-new")
         .await
         .unwrap();
     assert_eq!((sweep.incarnations_closed, sweep.entries_expired), (1, 0));

@@ -4,12 +4,13 @@ use super::super::{build_failure, mode_name, payload_str};
 use super::append_payload;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::project_services::protocol::{CallerFrame, CallerKind};
-use cairn_core::internal::project_services::supervisor::{
-    self, CallRequest, ServiceRef, ServiceState, ServiceStatus,
-};
+use cairn_core::internal::project_services::supervisor;
 use cairn_core::internal::project_services::thread_store;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_fleet::project_services::boot::{self, Deleted};
+use cairn_fleet::project_services::protocol::{CallerFrame, CallerKind};
+use cairn_fleet::project_services::state::ServiceRef;
+use cairn_fleet::project_services::types::{CallRequest, ServiceState, ServiceStatus};
 use cairn_uri::CairnResource;
 
 const MAX_REPORTED_VALUE_BYTES: usize = 64 * 1024;
@@ -143,46 +144,50 @@ fn deploy_report(
     status: Option<&ServiceStatus>,
 ) -> String {
     let version = written.version;
-    let state =
-        match status {
-            None => format!("Version {version} is stored and has not started."),
-            Some(status) if status.sticky_stop => format!(
-                "The service is stopped explicitly, so version {version} waits: patch \
+    let state = match status {
+        None => format!("Version {version} is stored and has not started."),
+        Some(status) if status.sticky_stop => format!(
+            "The service is stopped explicitly, so version {version} waits: patch \
              {{action:\"start\"}} to serve it."
-            ),
-            Some(status)
-                if status.state == ServiceState::Running
-                    && status.source_hash.as_deref() == Some(written.source_hash.as_str()) =>
-            {
-                format!(
-                    "Version {version} is serving as generation {} on {}.",
-                    status.generation.unwrap_or_default(),
-                    status.executor.as_deref().unwrap_or("its executor")
-                )
-            }
-            Some(status) if status.state == ServiceState::UpdateFailed => format!(
+        ),
+        Some(status)
+            if status.state == ServiceState::Running
+                && status.source_hash.as_deref() == Some(written.source_hash.as_str()) =>
+        {
+            format!(
+                "Version {version} is serving as generation {} on {}.",
+                status.generation.unwrap_or_default(),
+                status.executor.as_deref().unwrap_or("its executor")
+            )
+        }
+        Some(status) if status.state == ServiceState::UpdateFailed => format!(
             "Version {version} did not start: {}. Generation {} keeps serving the version before \
              it (state update_failed).",
-            status.last_error.as_deref().unwrap_or("no reason was recorded"),
+            status
+                .last_error
+                .as_deref()
+                .unwrap_or("no reason was recorded"),
             status.generation.unwrap_or_default()
         ),
-            Some(status) => match &status.last_error {
-                Some(error) if status.generation.is_none() => {
-                    format!("Version {version} did not start: {error}. Nothing is serving.")
-                }
-                _ => format!(
-                    "State {}{}.",
-                    status.state.as_str(),
-                    status
-                        .generation
-                        .map_or(String::new(), |g| format!(", generation {g}"))
-                ),
-            },
-        };
-    format!("{state} Boot errors, protocol violations, and stderr are at {uri}/log; status at {uri}/status.")
+        Some(status) => match &status.last_error {
+            Some(error) if status.generation.is_none() => {
+                format!("Version {version} did not start: {error}. Nothing is serving.")
+            }
+            _ => format!(
+                "State {}{}.",
+                status.state.as_str(),
+                status
+                    .generation
+                    .map_or(String::new(), |g| format!(", generation {g}"))
+            ),
+        },
+    };
+    format!(
+        "{state} Boot errors, protocol violations, and stderr are at {uri}/log; status at {uri}/status."
+    )
 }
 
-fn delete_report(uri: &str, deleted: &supervisor::Deleted, pages: &[String]) -> String {
+fn delete_report(uri: &str, deleted: &Deleted, pages: &[String]) -> String {
     let counted = |count: i64, one: &str, many: &str| {
         format!("{count} {}", if count == 1 { one } else { many })
     };
@@ -301,13 +306,13 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let outcome = match action {
-                "start" => supervisor::start(orch, &target, &actor.who).await,
-                "stop" => supervisor::stop(orch, &target, &actor.who).await,
-                _ => supervisor::restart(orch, &target, &actor.who).await,
+                "start" => boot::start(orch, &target, &actor.who).await,
+                "stop" => boot::stop(orch, &target, &actor.who).await,
+                _ => boot::restart(orch, &target, &actor.who).await,
             };
             outcome.map_err(|error| build_failure(index, item, error.to_string()))?;
             let state = target
-                .status(orch)
+                .status(&orch.project_services.supervisor)
                 .map_or("stopped", |status| status.state.as_str());
             format!("Service {service}: {action} done; state {state}")
         }
@@ -356,7 +361,8 @@ pub(super) async fn dispatch(
                     written.version
                 )));
             }
-            let status = supervisor::deploy(orch, &target, &actor.who).await;
+            let status =
+                cairn_fleet::project_services::sources::deploy(orch, &target, &actor.who).await;
             format!(
                 "Service written ({uri}, version {}). {}",
                 written.version,
@@ -375,13 +381,11 @@ pub(super) async fn dispatch(
                     "Would stop and delete service {uri} with its versions, schedule, and log"
                 )));
             }
-            let deleted = supervisor::delete(orch, &target, &actor.who)
+            let deleted = boot::delete(orch, &target, &actor.who)
                 .await
                 .map_err(|error| build_failure(index, item, error.to_string()))?;
             let thread = match &target.owner {
-                cairn_core::internal::project_services::ServiceOwner::Thread { home, .. } => {
-                    home.path()
-                }
+                cairn_fleet::project_services::ServiceOwner::Thread { home, .. } => home.path(),
                 _ => String::new(),
             };
             let pages = cairn_core::pages::pages_declaring_service(

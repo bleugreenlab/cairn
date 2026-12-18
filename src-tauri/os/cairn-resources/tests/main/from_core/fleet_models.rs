@@ -15,12 +15,12 @@ mod host {
         request_with, status_with, store, unload_with, view_with, DeploymentUse, Host,
         ModelPlacement, PinTarget,
     };
-    use cairn_core::internal::fleet::pools::Pool;
     use cairn_core::internal::orchestrator::inference_control::testing::{
         phase, profile, sparks_db, FakeHeads, DSV4F, QWEN, SP1, SP2,
     };
     use cairn_core::internal::orchestrator::inference_control::Heads;
     use cairn_core_base::storage::LocalDb;
+    use cairn_fleet::pools::Pool;
     use cairn_inference::DeploymentId;
 
     const GIB: u64 = 1 << 30;
@@ -146,7 +146,7 @@ mod host {
                 .unwrap()
                 .models
         };
-        let now = cairn_core::internal::fleet::unix_time_ms() as i64;
+        let now = cairn_fleet::unix_time_ms() as i64;
         let requested = now - 75_000;
         for (phase, label) in [
             (Phase::Stopped { since_ms: now }, "loadable"),
@@ -183,11 +183,11 @@ mod host {
             );
             *orch.fleet.models.book.lock().await = host.models.book.lock().await.clone();
 
-            let before = cairn_core::internal::fleet::unix_time_ms() as i64;
+            let before = cairn_fleet::unix_time_ms() as i64;
             let models = read();
             let model = models.iter().find(|model| model.model == DSV4F).unwrap();
             let availability = model.availability.as_ref().unwrap();
-            let after = cairn_core::internal::fleet::unix_time_ms() as i64;
+            let after = cairn_fleet::unix_time_ms() as i64;
             match (label, availability) {
                 (
                     "loadable",
@@ -250,10 +250,7 @@ mod host {
             if label == "loading" {
                 let elapsed = encoded["availability"]["elapsedMs"].as_u64().unwrap();
                 assert!((before - requested) as u64 <= elapsed);
-                assert!(
-                    elapsed
-                        <= (cairn_core::internal::fleet::unix_time_ms() as i64 - requested) as u64
-                );
+                assert!(elapsed <= (cairn_fleet::unix_time_ms() as i64 - requested) as u64);
             }
             assert_eq!(orch.cached_model_catalog_for_test("inference"), cached);
         }
@@ -851,7 +848,7 @@ mod host {
             .await
             .unwrap();
         assert_eq!(
-            stored[&cairn_core::internal::fleet::pools::PoolKey::from(SPARKS)]
+            stored[&cairn_fleet::pools::PoolKey::from(SPARKS)]
                 .warm_model
                 .as_deref(),
             Some("dsv4f-tp2")

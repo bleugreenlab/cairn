@@ -98,7 +98,7 @@ impl RunFailure {
             ),
             Self::DispatchedWithoutResult(batch) => format!(
                 "{RUN_OUTCOME_UNKNOWN}: {}",
-                batch.describe(crate::clock::host(), crate::fleet::unix_time_ms())
+                batch.describe(crate::clock::host(), cairn_fleet::unix_time_ms())
             ),
             Self::NotPublished(detail) => format!("{RUN_NOT_PUBLISHED}: {detail}"),
             Self::Cancelled(None) => format!("{RUN_CANCELLED} before it finished."),
@@ -117,7 +117,7 @@ impl RunFailure {
 
 /// A batch granted to a machine that produced no result for it.
 pub struct BatchWithoutResult {
-    pub(crate) grant: crate::fleet::GrantWithoutResult,
+    pub(crate) grant: cairn_fleet::execution_lifetime::GrantWithoutResult,
     /// What ended the wait, in the words of whoever composed the outcome.
     pub(crate) detail: String,
     /// Whether the batch carried a `commit_msg`, which was never applied.
@@ -174,7 +174,7 @@ impl BatchWithoutResult {
 pub fn unexecuted_failure(
     handle: &str,
     detail: String,
-    grant_without_result: Option<crate::fleet::GrantWithoutResult>,
+    grant_without_result: Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
     commits: bool,
 ) -> RunFailure {
     let detail = format!("{detail}\n\nLifecycle: `{handle}`.");
@@ -203,7 +203,7 @@ pub fn unexecuted_failure(
 pub fn failure_without_result(
     handle: &str,
     outcome: &CellOutcome,
-    grant_without_result: Option<crate::fleet::GrantWithoutResult>,
+    grant_without_result: Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
     commits: bool,
     ceiling: Option<String>,
 ) -> Option<RunFailure> {
@@ -402,7 +402,7 @@ pub struct PlacementNotes {
     /// What the machine had learned to expect of each item, read before this
     /// run was learned from, so the result can say when an item ran far past
     /// it. Only a completed batch carries it.
-    pub pace: Option<crate::fleet::BatchPace>,
+    pub pace: Option<cairn_fleet::execution_lifetime::BatchPace>,
     /// The batch ran on a cell of its own because another batch occupied its
     /// job's home. True of the placement, so it rides on every outcome.
     pub hermetic: Option<String>,
@@ -450,7 +450,7 @@ impl PlacementNotes {
 pub fn settled_failure_text(
     handle: &str,
     outcome: &CellOutcome,
-    grant_without_result: Option<crate::fleet::GrantWithoutResult>,
+    grant_without_result: Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
     commits: bool,
     ceiling: Option<String>,
     notes: &PlacementNotes,
@@ -470,7 +470,7 @@ pub fn settled_failure_text(
 fn settled_failure(
     handle: &str,
     outcome: &CellOutcome,
-    grant_without_result: Option<crate::fleet::GrantWithoutResult>,
+    grant_without_result: Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
     commits: bool,
     ceiling: Option<String>,
     notes: &PlacementNotes,
@@ -598,7 +598,7 @@ pub async fn settle_routed_run_batch(
     settlement: &RunBatchSettlement,
     residence: BatchResidence,
     outcome: CellOutcome,
-    grant_without_result: Option<crate::fleet::GrantWithoutResult>,
+    grant_without_result: Option<cairn_fleet::execution_lifetime::GrantWithoutResult>,
     ceiling: Option<String>,
     mut notes: PlacementNotes,
 ) -> SettledRunBatch {
@@ -608,7 +608,7 @@ pub async fn settle_routed_run_batch(
         // settling it. Composing "this run could not execute" for a machine
         // that was merely busy is the defect CAIRN-3258 removed.
         debug_assert!(
-            !crate::fleet::placement::classify_unavailable(reason, orch.fleet.link_restoration())
+            !cairn_fleet::placement::classify_unavailable(reason, orch.fleet.link_restoration())
                 .is_capacity(),
             "a capacity-shaped placement failure was settled as a run failure: {diagnostic}"
         );
@@ -967,7 +967,7 @@ pub mod testing {
     }
 
     pub fn grant_left_without_result(outcome: &CellOutcome) -> bool {
-        crate::fleet::grant_left_without_result(outcome)
+        cairn_fleet::execution_lifetime::grant_left_without_result(outcome)
     }
 
     pub async fn release_branch(orch: &Orchestrator, settlement: &RunBatchSettlement) {
@@ -1151,23 +1151,28 @@ fn environment_rebuild_note(orch: &Orchestrator, s: &RunBatchSettlement) -> Opti
     Some(environment_rebuild_text(&eviction))
 }
 
-pub(crate) fn environment_rebuild_text(eviction: &crate::fleet::EnvironmentEviction) -> String {
+pub(crate) fn environment_rebuild_text(
+    eviction: &cairn_fleet::residency_store::EnvironmentEviction,
+) -> String {
     let why = match &eviction.cause {
-        crate::fleet::EvictionCause::Disconnected { absent_ms } => format!(
+        cairn_fleet::residency_store::EvictionCause::Disconnected { absent_ms } => format!(
             "disconnected {} ago and did not come back",
-            crate::fleet::describe_quiet_ms(*absent_ms)
+            cairn_fleet::residency_store::describe_quiet_ms(*absent_ms)
         ),
-        crate::fleet::EvictionCause::Silent { silent_ms, .. } => format!(
+        cairn_fleet::residency_store::EvictionCause::Silent { silent_ms, .. } => format!(
             "stopped answering for {} while still connected",
-            crate::fleet::describe_quiet_ms(*silent_ms)
+            cairn_fleet::residency_store::describe_quiet_ms(*silent_ms)
         ),
-        crate::fleet::EvictionCause::CannotPrepareProject { project_id, detail } => {
+        cairn_fleet::residency_store::EvictionCause::CannotPrepareProject {
+            project_id,
+            detail,
+        } => {
             format!("cannot prepare cells for {project_id} ({detail})")
         }
-        crate::fleet::EvictionCause::Drained => {
+        cairn_fleet::residency_store::EvictionCause::Drained => {
             "is drained by an operator and nothing live held the environment there".to_string()
         }
-        crate::fleet::EvictionCause::CannotFence { detail } => {
+        cairn_fleet::residency_store::EvictionCause::CannotFence { detail } => {
             format!("cannot run fenced processes ({detail})")
         }
     };
@@ -1175,7 +1180,7 @@ pub(crate) fn environment_rebuild_text(eviction: &crate::fleet::EnvironmentEvict
         // Released only because nothing was live in it, so there were no
         // processes to lose, and saying "terminals or REPLs" would send the
         // agent looking for ones that never existed.
-        (crate::fleet::EvictionCause::Drained, []) => {
+        (cairn_fleet::residency_store::EvictionCause::Drained, []) => {
             "uncommitted files and installed packages".to_string()
         }
         (_, []) => {
@@ -2446,8 +2451,10 @@ mod failure_contract_tests {
 
     /// The cairn/4912 specimen's shape: a batch granted to a remote machine
     /// that then stopped accounting for it.
-    fn specimen_grant(connection_drops: Option<usize>) -> crate::fleet::GrantWithoutResult {
-        crate::fleet::GrantWithoutResult {
+    fn specimen_grant(
+        connection_drops: Option<usize>,
+    ) -> cairn_fleet::execution_lifetime::GrantWithoutResult {
+        cairn_fleet::execution_lifetime::GrantWithoutResult {
             executor_name: "bgsrv-ub".to_string(),
             granted_at_unix_ms: SPECIMEN_GRANTED_AT,
             connection_drops,
@@ -2560,9 +2567,9 @@ mod failure_contract_tests {
     /// rather than a generic "terminals or REPLs".
     #[test]
     fn the_rebuild_note_names_the_cause_and_the_processes_lost() {
-        let silent = crate::fleet::EnvironmentEviction {
+        let silent = cairn_fleet::residency_store::EnvironmentEviction {
             executor: "bbs".into(),
-            cause: crate::fleet::EvictionCause::Silent {
+            cause: cairn_fleet::residency_store::EvictionCause::Silent {
                 silent_ms: 303_000,
                 generation: 1,
             },

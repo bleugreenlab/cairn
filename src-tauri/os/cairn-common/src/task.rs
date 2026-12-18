@@ -177,6 +177,31 @@ pub fn snapshot(handle: &Handle, limit: usize) -> Snapshot {
     }
 }
 
+// WHY: Tasks that spawn work meant to outlive them require a caller-owned runtime.
+#[track_caller]
+pub fn spawn_onto(
+    runtime: Option<&tokio::runtime::Handle>,
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+    on_spawn_failure: impl FnOnce() + Send + 'static,
+) {
+    if let Some(runtime) = runtime {
+        spawn_on(runtime, task);
+        return;
+    }
+    std::thread::spawn(move || {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(task),
+            Err(error) => {
+                log::error!("detached task: failed to build a runtime to run it on: {error}");
+                on_spawn_failure();
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

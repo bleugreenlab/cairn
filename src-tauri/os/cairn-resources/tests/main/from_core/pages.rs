@@ -1403,7 +1403,7 @@ async fn an_agent_reader_is_recorded_as_the_viewer() {
 #[tokio::test]
 async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
     use cairn_common::protocol::{DispatchOrigin, RelayedProcess};
-    use cairn_core::internal::callback::{api_client, run_bearer};
+    use cairn_core::internal::callback::api_client;
 
     let (orch, _) = seeded().await;
     let uri = "cairn://p/prj/roadmap/pages/board";
@@ -1419,7 +1419,7 @@ async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
         tool: "read_batch".into(),
         ..request()
     };
-    run_bearer::hold_to_machine_credential(&mut session_token).unwrap();
+    cairn_core_base::callback_binding::hold_to_machine_credential(&mut session_token).unwrap();
     let relayed = McpCallbackRequest {
         origin: Some(DispatchOrigin::RelayedRunLessProcess(RelayedProcess {
             relay_id: cairn_common::wire_vocabulary::ResidentRelayId("relay".into()),

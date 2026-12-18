@@ -40,7 +40,7 @@ use super::Orchestrator;
 use crate::fleet::models::requests::{Request, RequestState};
 use crate::fleet::models::settings::SettingOrigin;
 use crate::fleet::models::{self, ModelsView, PinTarget, PoolView};
-use crate::fleet::pools::PoolKey;
+use cairn_fleet::pools::PoolKey;
 
 /// Who the page acts as.
 pub const OPERATOR: &str = "operator";
@@ -341,7 +341,7 @@ pub(crate) struct MachineFacts {
     /// Total and free bytes of the memory a model lives in.
     pub memory: Option<(u64, u64)>,
     /// What the machine's GPUs hold now; never Apple's driver counter
-    /// ([`crate::fleet::models::room::gpu_allocated_bytes`]).
+    /// ([`cairn_fleet::model_room::gpu_allocated_bytes`]).
     pub gpu_allocated_bytes: Option<u64>,
     /// The memory each native engine on it holds, attributed to it.
     pub engines: Measurement<Vec<EngineMemoryReading>>,
@@ -390,7 +390,7 @@ impl MachineFacts {
             gpu,
             family,
             memory,
-            gpu_allocated_bytes: crate::fleet::models::room::gpu_allocated_bytes(&snapshot.host),
+            gpu_allocated_bytes: cairn_fleet::model_room::gpu_allocated_bytes(&snapshot.host),
             engines: snapshot.host.inference_engines.clone(),
         }
     }
@@ -684,8 +684,8 @@ impl Sources<'_> {
             let attributed: Option<u64> = holders
                 .iter()
                 .map(|id| {
-                    match crate::fleet::models::room::deployment_held(&facts.engines, id.as_str()) {
-                        crate::fleet::models::room::Attributed::Held(bytes) => Some(bytes),
+                    match cairn_fleet::model_room::deployment_held(&facts.engines, id.as_str()) {
+                        cairn_fleet::model_room::Attributed::Held(bytes) => Some(bytes),
                         _ => None,
                     }
                 })
@@ -1429,7 +1429,7 @@ async fn with_sources<T>(
     let models = models::view(orch).await?;
     let machines: BTreeMap<String, MachineFacts> = orch
         .fleet
-        .executor_health(crate::fleet::unix_time_ms())
+        .executor_health(cairn_fleet::unix_time_ms())
         .iter()
         .map(|snapshot| (snapshot.public_name.clone(), MachineFacts::of(snapshot)))
         .collect();
@@ -1476,7 +1476,7 @@ async fn with_sources<T>(
         pins: &pins,
         reverify: &reverify,
         candidates: &candidates,
-        now: crate::fleet::unix_time_ms() as i64,
+        now: cairn_fleet::unix_time_ms() as i64,
     }))
 }
 
@@ -1972,7 +1972,7 @@ mod tests {
     use crate::fleet::models::rules::{Pin, Why};
     use crate::fleet::models::settings::{EffectiveSettings, MeasuredLoad};
     use crate::fleet::models::{DeploymentPlacement, RequestView, ResidentView};
-    use crate::fleet::pools::PoolMember;
+    use cairn_fleet::pools::PoolMember;
 
     const GIB: u64 = 1 << 30;
     const DSV4: &str = "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp";

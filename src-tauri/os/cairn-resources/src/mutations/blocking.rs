@@ -2552,7 +2552,7 @@ mod non_blocking_question_tests {
                     cairn_core::internal::authorization::prompts::withdraw_job_prompts_conn(
                         conn,
                         "j-th",
-                        cairn_core::internal::authorization::handoff::WithdrawalCause::OperatorStop,
+                        cairn_core_base::handoff::WithdrawalCause::OperatorStop,
                         9,
                         &process_state,
                     )

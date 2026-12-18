@@ -384,21 +384,27 @@ async fn ambient_status(
         .unwrap_or_default();
     let mut statuses = Vec::with_capacity(conversations.len());
     for (conversation, project) in conversations {
-        let (consuming_routes, detail) =
-            match ambient_consuming_routes(orch, provider_id, &conversation, &project).await {
-                Ok(routes) if routes.is_empty() => (
-                    routes,
-                    Some(format!(
-                        "No route consumes this channel; messages are logged to {}/events but not routed.",
-                        cairn_uri::build_project_uri(&project)
-                    )),
-                ),
-                Ok(routes) => (routes, None),
-                Err(error) => (
-                    Vec::new(),
-                    Some(format!("Could not read this project's routes: {error}")),
-                ),
-            };
+        let (consuming_routes, detail) = match ambient_consuming_routes(
+            orch,
+            provider_id,
+            &conversation,
+            &project,
+        )
+        .await
+        {
+            Ok(routes) if routes.is_empty() => (
+                routes,
+                Some(format!(
+                    "No route consumes this channel; messages are logged to {}/events but not routed.",
+                    cairn_uri::build_project_uri(&project)
+                )),
+            ),
+            Ok(routes) => (routes, None),
+            Err(error) => (
+                Vec::new(),
+                Some(format!("Could not read this project's routes: {error}")),
+            ),
+        };
         statuses.push(AmbientConversationStatus {
             project,
             conversation,
@@ -616,13 +622,13 @@ async fn spawn_imessage(
         );
     };
     let executor: Arc<dyn imessage::IMessageExecutor> =
-        match cairn_core::internal::fleet::service_placement::acquire_service_lease(
-            &orch,
-            cairn_core::internal::fleet::service_placement::ServiceIdentity {
+        match cairn_fleet::service_placement::acquire_service_lease(
+            orch.residency_ports().clone(),
+            cairn_fleet::service_placement::ServiceIdentity {
                 id: "channel-imessage",
                 label: "iMessage channel",
             },
-            cairn_core::internal::fleet::service_placement::named_executor(name),
+            cairn_fleet::service_placement::named_executor(name),
             ResidencyFootprint {
                 memory_bytes: 64 * 1024 * 1024,
                 disk_growth_bytes: 64 * 1024 * 1024,
@@ -858,7 +864,9 @@ mod tests {
         assert_eq!(state, "degraded");
         assert_eq!(
             detail.as_deref(),
-            Some("Cards are not being pinned: Missing Permissions in Discord channel 42 (cairn://p/cairn/4704). Grant the bot MANAGE_MESSAGES on that channel and its parent category; cards keep updating unpinned meanwhile.")
+            Some(
+                "Cards are not being pinned: Missing Permissions in Discord channel 42 (cairn://p/cairn/4704). Grant the bot MANAGE_MESSAGES on that channel and its parent category; cards keep updating unpinned meanwhile."
+            )
         );
     }
 

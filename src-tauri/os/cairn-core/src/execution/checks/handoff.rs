@@ -378,7 +378,7 @@ pub(crate) async fn file_wave(
                             requester_ref: requester.clone(),
                             requester_job_id: Some(job_id.to_string()),
                             cadence: Some(cadence),
-                            selection: requests::RequestedSelection::Related,
+                            selection: cairn_fleet::check_declaration::RequestedSelection::Related,
                             paced_origin: false,
                         },
                     )

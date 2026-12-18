@@ -23,15 +23,8 @@ pub(super) fn describe_waited(value_ms: u64) -> String {
     }
 }
 
-pub(super) fn clock_utc(unix_ms: u64) -> String {
-    i64::try_from(unix_ms)
-        .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map_or_else(
-            || format!("{unix_ms}ms"),
-            |at| at.format("%H:%M:%SZ").to_string(),
-        )
-}
+use cairn_fleet::placement_state::clock_utc;
+use cairn_fleet::placement_state::room_wait_clause;
 
 pub(super) fn decline_reason_words(
     reason: cairn_common::executor_protocol::DeclineReason,
@@ -48,7 +41,7 @@ pub(super) fn decline_reason_words(
     }
 }
 
-pub fn describe_decline(decline: &crate::fleet::CheckDispatchDecline) -> String {
+pub fn describe_decline(decline: &cairn_fleet::placement_state::CheckDispatchDecline) -> String {
     let reason = decline_reason_words(decline.reason);
     let mut words = match decline
         .detail
@@ -64,7 +57,9 @@ pub fn describe_decline(decline: &crate::fleet::CheckDispatchDecline) -> String 
     format!("{} ({words})", decline.executor_name)
 }
 
-pub(super) fn describe_declines(declines: &[crate::fleet::CheckDispatchDecline]) -> Option<String> {
+pub(super) fn describe_declines(
+    declines: &[cairn_fleet::placement_state::CheckDispatchDecline],
+) -> Option<String> {
     (!declines.is_empty()).then(|| {
         let named: Vec<String> = declines.iter().map(describe_decline).collect();
         format!("declined by {}", named.join(", "))
@@ -72,8 +67,8 @@ pub(super) fn describe_declines(declines: &[crate::fleet::CheckDispatchDecline])
 }
 
 pub fn describe_queued_hold(
-    declines: &[crate::fleet::CheckDispatchDecline],
-    placement: Option<&crate::fleet::CheckPlacementAccount>,
+    declines: &[cairn_fleet::placement_state::CheckDispatchDecline],
+    placement: Option<&cairn_fleet::placement_state::CheckPlacementAccount>,
     turn: Option<&String>,
 ) -> Option<String> {
     let candidates = match placement {
@@ -84,53 +79,8 @@ pub fn describe_queued_hold(
     (!held.is_empty()).then(|| held.join("; "))
 }
 
-pub(crate) fn room_wait_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String> {
-    use crate::fleet::CheckCandidateStatus;
-    Some(match status {
-        CheckCandidateStatus::Offered => "offered it, unanswered".to_string(),
-        CheckCandidateStatus::OfferUndelivered { room_seq } => {
-            format!("the offer under its room #{room_seq} did not reach it")
-        }
-        CheckCandidateStatus::NoRoomFits {
-            needs,
-            room_seq,
-            since_unix_ms,
-            ..
-        } => format!(
-            "no announced room fits: needs {needs} (room #{room_seq}, since {})",
-            clock_utc(*since_unix_ms)
-        ),
-        CheckCandidateStatus::RefusedTwice { room_seq } => {
-            format!("refused twice under its current room #{room_seq}; waiting for it to announce")
-        }
-        CheckCandidateStatus::HoldingRoom { room_seq, hold } => match hold {
-            Some(hold) => format!("holding room for it ({hold}; room #{room_seq})"),
-            None => format!(
-                "asked to hold room for it; its answer is not yet announced (room #{room_seq})"
-            ),
-        },
-        CheckCandidateStatus::HoldLost { room_seq } => format!(
-            "dropped the room it held for it (room #{room_seq} lacks it); asked again once its figures change"
-        ),
-        CheckCandidateStatus::RoomNotAnnounced {
-            attached_at_unix_ms,
-        } => match attached_at_unix_ms {
-            Some(at) => format!("has not announced room (attached {})", clock_utc(*at)),
-            None => "has not announced room".to_string(),
-        },
-        CheckCandidateStatus::Fits { room_seq } => {
-            format!("its room #{room_seq} fits; offered on its next announcement")
-        }
-        CheckCandidateStatus::Declined(_)
-        | CheckCandidateStatus::LinkStale { .. }
-        | CheckCandidateStatus::Away { .. }
-        | CheckCandidateStatus::WaitsFor { .. }
-        | CheckCandidateStatus::NotOffered(_) => return None,
-    })
-}
-
-fn held_off_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String> {
-    use crate::fleet::CheckCandidateStatus;
+fn held_off_clause(status: &cairn_fleet::placement_state::CheckCandidateStatus) -> Option<String> {
+    use cairn_fleet::placement_state::CheckCandidateStatus;
     Some(match status {
         CheckCandidateStatus::LinkStale { since_unix_ms } => {
             format!("link stale since {}", clock_utc(*since_unix_ms))
@@ -154,7 +104,7 @@ fn held_off_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String
     })
 }
 
-fn pinned_clause(pin: &crate::fleet::PinnedPlacement) -> String {
+fn pinned_clause(pin: &cairn_fleet::placement_state::PinnedPlacement) -> String {
     if pin.warmth {
         return format!(
             "preferring {}, where its working tree is warm, and released to another machine whenever {} cannot take it",
@@ -172,10 +122,10 @@ fn pinned_clause(pin: &crate::fleet::PinnedPlacement) -> String {
 }
 
 pub fn describe_machine_standing(
-    account: &crate::fleet::CheckPlacementAccount,
+    account: &cairn_fleet::placement_state::CheckPlacementAccount,
     executor_name: &str,
 ) -> Option<String> {
-    use crate::fleet::CheckCandidateStatus;
+    use cairn_fleet::placement_state::CheckCandidateStatus;
     if let Some(pin) = account
         .pinned
         .as_ref()
@@ -204,10 +154,10 @@ pub fn describe_machine_standing(
 }
 
 pub(super) fn describe_placement_account(
-    account: &crate::fleet::CheckPlacementAccount,
-    declines: &[crate::fleet::CheckDispatchDecline],
+    account: &cairn_fleet::placement_state::CheckPlacementAccount,
+    declines: &[cairn_fleet::placement_state::CheckDispatchDecline],
 ) -> String {
-    use crate::fleet::CheckCandidateStatus;
+    use cairn_fleet::placement_state::CheckCandidateStatus;
     let mut offered = Vec::new();
     let mut declined = Vec::new();
     let mut each = Vec::new();
@@ -337,10 +287,10 @@ impl DispatchNarrator {
         narrator
     }
 
-    pub(super) fn note_phase(&mut self, phase: &crate::fleet::CheckDispatchPhase) {
+    pub(super) fn note_phase(&mut self, phase: &cairn_fleet::placement_state::CheckDispatchPhase) {
         match phase {
-            crate::fleet::CheckDispatchPhase::Running { .. } => self.claimed = true,
-            crate::fleet::CheckDispatchPhase::Placing { .. } if self.claimed => {
+            cairn_fleet::placement_state::CheckDispatchPhase::Running { .. } => self.claimed = true,
+            cairn_fleet::placement_state::CheckDispatchPhase::Placing { .. } if self.claimed => {
                 self.claimed = false;
                 self.first_forecast = None;
                 self.unpredictable = false;
@@ -384,7 +334,7 @@ impl DispatchNarrator {
         dispatch: &crate::fleet::CheckDispatch,
         now_unix_ms: u64,
     ) -> CheckPhaseStatus {
-        use crate::fleet::CheckDispatchPhase;
+        use cairn_fleet::placement_state::CheckDispatchPhase;
         let joined = dispatch.joined.as_deref();
         let joined_prefix = joined
             .map(|owner| format!("joined {owner}'s run; "))
@@ -500,7 +450,7 @@ pub(super) async fn narrate_dispatch<T>(
                 };
                 let now = unix_time_ms_for_checks();
                 narrator.note_phase(&dispatch.phase);
-                if matches!(dispatch.phase, crate::fleet::CheckDispatchPhase::Placing { .. })
+                if matches!(dispatch.phase, cairn_fleet::placement_state::CheckDispatchPhase::Placing { .. })
                     && narrator.wait_is_stale(now)
                 {
                     narrator.absorb_wait(refresh_wait(), now);
@@ -862,7 +812,6 @@ pub(super) fn tail(s: &str, max_chars: usize) -> String {
     s.chars().skip(count - max_chars).collect()
 }
 
-// WHY: Use the live fork point: the stored job base does not follow a base advance.
 pub(super) async fn live_node_base(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await

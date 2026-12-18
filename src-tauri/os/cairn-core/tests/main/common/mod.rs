@@ -677,14 +677,15 @@ async fn answer_resident(
             .into_response();
     };
     let authorization = RelayAuthorization(authorization);
-    let call = cairn_core::internal::fleet::resident_relay::ResidentRelayCall {
+    let call = cairn_fleet::resident_relay::ResidentRelayCall {
         relay_id: &relay_id,
         holder: &holder,
         process_key: &process_key,
         process_generation,
         authorization: &authorization,
     };
-    if let Err(diagnostic) = cairn_core::internal::fleet::resident_relay::authorize_resident_relay(
+    if let Err(diagnostic) = cairn_fleet::resident_relay::authorize_resident_relay(
+        &mut relay.orch.fleet.resident_relays(),
         &relay.orch,
         relay.executor_id,
         relay.generation.load(Ordering::Acquire),
