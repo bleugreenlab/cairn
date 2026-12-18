@@ -1,11 +1,3 @@
-//! Database queries for the Cohere embedding storage model.
-//!
-//! Two stores:
-//! - `resource_embeddings`: persisted corpus vectors (artifacts, issues, skills)
-//!   keyed by canonical cairn:// URI. Queried in-engine for recall.
-//! - `event_vibes`: persisted per-event vibe color. The event vector itself is
-//!   transient — computed by the async worker, used to assign a color, discarded.
-
 use std::collections::HashMap;
 
 use crate::config::slugify_resource_segment;
@@ -28,19 +20,12 @@ pub struct ResourceEmbeddingRecord {
 pub struct EventVibeRecord {
     pub event_id: String,
     pub css_color: String,
-    /// PHASE coordinate in [0,1] (0 = explore, 1 = ship).
     pub phase: f32,
-    /// FRICTION coordinate in [0,1] (0 = smooth, 1 = post-error friction).
     pub friction: f32,
     pub model: String,
     pub created_at: i64,
-    /// Row revision assigned from the local embedding-write index edge.
-    /// This records surviving color writes, not removal history. Skyline cache
-    /// invalidation uses the session-local mutation revisions and tombstones.
     pub revision: i64,
 }
-
-// ===== resource_embeddings =====
 
 pub async fn upsert_resource_embedding_async(
     db: &LocalDb,
@@ -52,8 +37,6 @@ pub async fn upsert_resource_embedding_async(
     upsert_resource_embedding(db, uri, embedding_bytes, model, dims, None).await
 }
 
-/// Persist a document vector and the hash of its full source text together.
-/// Readers keep the previous row until this replacement succeeds.
 pub async fn upsert_resource_embedding_for_text_async(
     db: &LocalDb,
     uri: &str,
@@ -106,13 +89,6 @@ async fn upsert_resource_embedding(
     .await
 }
 
-/// Get persisted vibe records for an ordered session rotation lineage.
-///
-/// The caller supplies lineage ids from oldest to newest. Each parameterized
-/// query is bounded to one session, and concatenating its event-ordered rows
-/// preserves deterministic lineage event order without loading transient
-/// semantic vectors or broadening the single-session query's contract. The
-/// lineage's sources are resolved once, up front.
 pub async fn get_event_vibes_for_session_lineage_async(
     db: &LocalDb,
     session_ids: &[String],
@@ -170,8 +146,6 @@ pub async fn get_resource_embedding_async(
     .await
 }
 
-/// `uri`'s stored vector when it is of `key`'s space; `None` when absent, a
-/// marker, or of another model or width.
 pub async fn resource_vector_in_space_async(
     db: &LocalDb,
     uri: &str,
@@ -202,8 +176,6 @@ pub async fn count_resource_embeddings_async(db: &LocalDb) -> DbResult<i64> {
     })
     .await
 }
-
-// ===== event_vibes =====
 
 pub async fn upsert_event_vibe_async(
     db: &LocalDb,
@@ -257,16 +229,7 @@ async fn upsert_event_vibe_conn(
         }
     };
     let now = chrono::Utc::now().timestamp();
-    // Preserve row identity with an upsert. The row revision comes from the
-    // surviving index edge; the session-local mutation metadata below separately
-    // records every skyline change, including deletion and ownership moves.
-    //
-    // `ORDER BY revision DESC LIMIT 1` rather than `MAX(revision)`: the
-    // embed worker persists a batch one row at a time, so this subquery runs
-    // once per vibe. `MAX(indexed_col)` walks the index in this engine instead
-    // of seeking its edge, which would make a batch of M vibes against N
-    // existing ones cost O(M*N). Ordering down to the edge is the form that
-    // seeks (docs/database.md), and `idx_event_vibes_revision` is what it seeks.
+    // WHY: Turso scans the index for MAX(revision); descending LIMIT 1 seeks its edge on each vibe write.
     conn.execute(
         "INSERT INTO event_vibes(
              event_id, session_id, css_color, phase, friction, model, created_at, revision
@@ -322,14 +285,6 @@ async fn upsert_event_vibe_conn(
     Ok(())
 }
 
-/// Resolve a persisted vibe\'s skyline scope as `(session_id, issue_id, thread_id)`.
-///
-/// These are read together because a vibe emit must scope to exactly one
-/// owner: an issue job carries `issue_id`, a thread's session or spawned task
-/// carries `thread_id`, and reading them separately could describe a job that
-/// never existed. Session scope comes from the persisted vibe, not optional
-/// position metadata: finalized-stream embed jobs need not carry a position.
-/// Missing owners still degrade to the corresponding broad invalidation roots.
 pub(crate) async fn skyline_scope_for_event_async(
     db: &LocalDb,
     event_id: &str,
@@ -358,12 +313,6 @@ pub(crate) async fn skyline_scope_for_event_async(
     .await
 }
 
-/// A session's vibes in its events' order.
-///
-/// A session archived out of the hot table has no hot `event_vibes` rows and
-/// no hot events to order them by, so it is answered from its pack, which
-/// carries both. The archive keeps its skyline counters unchanged, and this is
-/// what lets a skyline rebuilt after archive colour the same bars.
 pub async fn get_event_vibes_for_session_async(
     db: &LocalDb,
     session_id: &str,
@@ -392,8 +341,6 @@ async fn session_vibes(
     .await
 }
 
-/// Vibes by event id, from the hot table only: an event id alone names no run
-/// or session, so it cannot locate an archived event's pack.
 pub async fn get_event_vibes_for_events_async(
     db: &LocalDb,
     event_ids: &[String],
@@ -402,13 +349,6 @@ pub async fn get_event_vibes_for_events_async(
         return Ok(Vec::new());
     }
 
-    // One batched read on the event_vibes PRIMARY KEY (event_id), replacing the
-    // former per-event N+1 loop (one round-trip per id). Chunked to stay clear
-    // of the SQL bind-variable limit for large id sets; every chunk's rows merge
-    // into one map, then we emit in the caller's input order. Output is
-    // byte-for-byte identical to the old loop: input order preserved, ids
-    // without a vibe skipped, and a repeated input id yields its row once per
-    // occurrence.
     const CHUNK: usize = 500;
 
     let fetched: Vec<EventVibeRecord> = db
@@ -435,7 +375,6 @@ pub async fn get_event_vibes_for_events_async(
         })
         .await?;
 
-    // event_id is the table PRIMARY KEY, so at most one row per id.
     let by_id: HashMap<&str, &EventVibeRecord> =
         fetched.iter().map(|r| (r.event_id.as_str(), r)).collect();
 
@@ -445,13 +384,6 @@ pub async fn get_event_vibes_for_events_async(
         .collect())
 }
 
-// ===== session_positions (live semantic position) =====
-//
-// `sessions.current_pos` held these before the model became a setting. The
-// column is still in the schema but dormant: nothing reads or writes it.
-
-/// Persist a session's live position vector (little-endian f32 bytes),
-/// folded in `model` at `dims`.
 pub(crate) async fn set_session_position_async(
     db: &LocalDb,
     session_id: &str,
@@ -479,8 +411,6 @@ pub(crate) async fn set_session_position_async(
     .map(|_| ())
 }
 
-/// Read a session's persisted live position, if one was folded in `model` at
-/// `dims`. A position from another space is not a position in this one.
 pub(crate) async fn get_session_position_async(
     db: &LocalDb,
     session_id: &str,
@@ -496,11 +426,6 @@ pub(crate) async fn get_session_position_async(
     .await
 }
 
-/// Resolve the node URI a session rolls its summary centroid up into.
-///
-/// Job sessions resolve to `cairn://p/PROJECT/NUMBER/EXEC/NODE`. Returns `None`
-/// when the session is unknown or its components can't be assembled (the live
-/// position still works without an owner URI — only the summary is skipped).
 pub(crate) async fn resolve_session_owner_uri_async(
     db: &LocalDb,
     session_id: &str,
@@ -518,7 +443,6 @@ pub(crate) async fn resolve_session_owner_uri_async(
         params![session_id.as_str()],
         |row| {
             if row.opt_text(0)?.is_some() {
-                // Job session → node URI.
                 let key = row.opt_text(1)?;
                 let number = row.opt_i64(2)?.map(|n| n as i32);
                 let seq = row.opt_i64(3)?.map(|n| n as i32);
@@ -544,8 +468,6 @@ pub(crate) async fn resolve_session_owner_uri_async(
     .map(Option::flatten)
 }
 
-// ===== row mappers =====
-
 fn resource_from_row(row: &Row) -> DbResult<ResourceEmbeddingRecord> {
     Ok(ResourceEmbeddingRecord {
         uri: row.text(0)?,
@@ -558,7 +480,6 @@ fn resource_from_row(row: &Row) -> DbResult<ResourceEmbeddingRecord> {
     })
 }
 
-/// A packed `event_vibes` row as the record a hot row reads as.
 fn packed_vibe_record(vibe: &PackedVibe) -> DbResult<EventVibeRecord> {
     let row = &vibe.row;
     let text = |column: &str| {
@@ -624,7 +545,6 @@ mod tests {
     async fn a_session_position_round_trips_within_its_space_only() {
         let db = migrated_db().await;
 
-        // Unset → None.
         assert_eq!(
             get_session_position_async(&db, "sess-1", "m1", 3)
                 .await
@@ -645,7 +565,6 @@ mod tests {
             vec![0.6_f32, 0.8, -0.25]
         );
 
-        // Another model, another width, or another session: no position.
         for (session, model, dims) in [("sess-1", "m2", 3), ("sess-1", "m1", 4), ("nope", "m1", 3)]
         {
             assert_eq!(
@@ -708,8 +627,6 @@ mod tests {
         );
     }
 
-    /// The original per-event implementation, kept verbatim as a test oracle so
-    /// the batched query is provably output-equivalent to the loop it replaced.
     async fn vibes_per_event_loop(db: &LocalDb, event_ids: &[String]) -> Vec<EventVibeRecord> {
         db.read(|conn| {
             let event_ids = event_ids.to_vec();
@@ -735,8 +652,6 @@ mod tests {
         .unwrap()
     }
 
-    // f32 fields compared by bit pattern: same stored row, so exact, and no
-    // float-equality lint.
     fn as_tuples(records: &[EventVibeRecord]) -> Vec<(String, String, u32, u32, String, i64)> {
         records
             .iter()
@@ -757,8 +672,6 @@ mod tests {
     async fn vibes_for_events_batched_matches_per_event_loop() {
         let db = migrated_db().await;
 
-        // event_vibes.event_id has a FOREIGN KEY onto events(id), so seed a run
-        // and the parent events before inserting vibes.
         exec(
             &db,
             "INSERT INTO runs(id, created_at, updated_at) VALUES ('run-1', 1, 1)",
@@ -776,7 +689,6 @@ mod tests {
         )
         .await;
 
-        // Seed vibes for several events.
         let seeded = ["e1", "e2", "e3", "e4", "e5"];
         for (i, id) in seeded.iter().enumerate() {
             upsert_event_vibe_async(
@@ -792,8 +704,6 @@ mod tests {
             .unwrap();
         }
 
-        // Input mixes out-of-insertion order, an id with no vibe ("ghost"), and a
-        // duplicate id ("e2") — exactly the positional cases the old loop handled.
         let input: Vec<String> = ["e3", "ghost", "e1", "e2", "e5", "e2"]
             .iter()
             .map(ToString::to_string)
@@ -803,8 +713,6 @@ mod tests {
         let oracle = vibes_per_event_loop(&db, &input).await;
         assert_eq!(as_tuples(&batched), as_tuples(&oracle));
 
-        // Spell out the contract the oracle encodes: input order kept, ghost
-        // skipped, duplicate e2 emitted twice.
         assert_eq!(
             batched
                 .iter()
@@ -814,10 +722,6 @@ mod tests {
         );
     }
 
-    /// A skyline rebuilt after archive (its cache dropped) is built from the
-    /// lineage's events and its vibe map, so both must read the same from the
-    /// pack as they did hot. A cached skyline is answered from the cache when
-    /// its watermarks are unchanged, and archiving moves none of them.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_archived_sessions_vibes_and_skyline_events_read_the_same_from_its_pack() {
         use cairn_db::storage::history_pack::testing::{
@@ -827,7 +731,6 @@ mod tests {
             cairn_core_base::storage::migrated_test_db("vibes-archived.db").await,
         );
         let names = seed_fixture_execution(&db, "vibes").await;
-        // A second session's vibe, ordered after the first's in the lineage.
         db.execute(
             "INSERT INTO event_vibes(event_id, css_color, phase, friction, model, created_at,
                                      session_id)

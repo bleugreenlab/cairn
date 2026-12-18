@@ -1,15 +1,3 @@
-//! Embedding storage, vibe coloring, and the async embed worker.
-//!
-//! Embeddings are produced by the models facet's `embed` verb, through the
-//! one door every consumer shares ([`embedder`]): Cairn's cloud gateway
-//! (Cohere Embed v4) today. Assistant event text is embedded at store time by
-//! an async worker, used to assign a vibe color (persisted in `event_vibes`),
-//! then discarded. Corpus resources (issues, skills, artifacts)
-//! persist their vectors in `resource_embeddings` for in-engine recall.
-//! Colouring needs axes learned in the active model's space: Cohere v4's ship
-//! bundled, and any other model's are learned from history by
-//! [`vibe_recompute`].
-
 pub mod embedder;
 pub mod position;
 pub mod queries;
@@ -38,15 +26,8 @@ pub use vibe_recompute::VibeAxesProgress;
 pub use vibes::{AxisSet, VibeState};
 pub use worker::{spawn_embed_worker, EmbedJob};
 
-/// The most any one text sends, in bytes, whatever its kind: a turn, an event,
-/// a resource, a tenet, a query.
-///
-/// Generous enough to carry a substantial exchange, bounded so one runaway
-/// text (an artifact can run to 130,000 characters) cannot dominate a
-/// request. [`embedder::FacetEmbedder`] applies it to every text it is given.
 pub const EMBED_TEXT_BUDGET: usize = 16_000;
 
-/// Truncate to at most `max_bytes`, never splitting a character.
 pub(crate) fn truncate_chars(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
@@ -60,8 +41,6 @@ pub(crate) fn truncate_chars(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Extract embeddable text from a TranscriptEvent JSON string.
-/// Combines content and thinking fields, separated by newline.
 pub fn extract_embeddable_text(data_json: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(data_json).ok()?;
     let content = value.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -75,10 +54,6 @@ pub fn extract_embeddable_text(data_json: &str) -> Option<String> {
     }
 }
 
-/// Extract the structural change signal from a TranscriptEvent JSON string:
-/// the `commit_msg` plus each touched `target` (paths/URIs only — never file
-/// contents) across every `write` tool-use in the event. Returns `None` when
-/// the event has no `write` tool-use or yields no signal text.
 pub(crate) fn extract_change_signal_text(data_json: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(data_json).ok()?;
     let tool_uses = value.get("toolUses").and_then(|t| t.as_array())?;
@@ -95,7 +70,6 @@ pub(crate) fn extract_change_signal_text(data_json: &str) -> Option<String> {
         let Some(input) = tool.get("input") else {
             continue;
         };
-        // The tool input may be a JSON object or a JSON-encoded string.
         let input_obj = if input.is_string() {
             match serde_json::from_str::<serde_json::Value>(input.as_str().unwrap_or("")) {
                 Ok(v) => v,
@@ -107,7 +81,6 @@ pub(crate) fn extract_change_signal_text(data_json: &str) -> Option<String> {
 
         if let Some(msg) = input_obj.get("commit_msg").and_then(|m| m.as_str()) {
             let msg = msg.trim();
-            // "^" amends the previous commit and carries no new signal.
             if !msg.is_empty() && msg != "^" {
                 parts.push(msg.to_string());
             }

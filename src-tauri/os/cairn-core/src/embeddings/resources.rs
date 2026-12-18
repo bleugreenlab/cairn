@@ -1,42 +1,3 @@
-//! The resource-recall corpus, and the sweep that keeps it embedded.
-//!
-//! `resource_embeddings` holds one vector per resource, keyed by its canonical
-//! URI. Each family has one producer that embeds it as it changes, and one
-//! text builder here that producer and sweep share, so a re-embed writes
-//! exactly the vector the producer would have:
-//!
-//! | Family | Producer | Rebuilt by |
-//! |---|---|---|
-//! | issue `cairn://p/K/N` | issue create and update (title or description) | this sweep |
-//! | node or task artifact (latest version of each) | artifact write | this sweep |
-//! | tenet `cairn://p/K/tenets/N` (approved) | the tenet evidence worker, lazily | this sweep |
-//! | skill `cairn://skills/ID` | skill create and update (description) | this sweep, with consent |
-//! | node summary (owner centroid) | the embed worker, from live events | live events only |
-//!
-//! A node summary is folded from event vectors that are discarded once
-//! folded, so it cannot be rebuilt; after a model switch it regrows from the
-//! node's next events and is not counted as progress.
-//!
-//! ## The sweep
-//!
-//! After a switch every vector is gone, and an idle install would otherwise
-//! never get its corpus back: producers only fire on change. The sweep walks
-//! the corpus kind by kind, prioritizing live then open issues, and embeds
-//! whatever has no vector in the active space, plus stale issue text hashes for
-//! live-execution issues only. It is resumable: a walk holds its position in memory,
-//! each embedding call is persisted before the next is sent, and a failed
-//! call leaves the walk where it was, so a failure costs one call. Once a
-//! walk finishes it counts the corpus for status, and the next one starts
-//! after `REWALK_SECS`, which catches anything a producer missed.
-//!
-//! It answers the same two questions the turn sweep does (see
-//! [`super::turns::Scope`]): without consent only resources created at or
-//! after this install's boundary are embedded, and skills, which carry no
-//! timestamp, only with consent.
-//!
-//! A resource whose text is empty gets a `dims = 0` marker, model-independent
-//! like a turn tombstone, so it is not reconsidered while it stays empty.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,33 +11,20 @@ use super::turns::{gate_wait, install_boundary};
 use super::{queries, vector};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// Resources considered per step.
 const PAGE: usize = 64;
-/// Ceiling on resources per embedding call.
 const CHUNK: usize = 64;
-/// Ceiling on characters per embedding call: the unit a failure costs.
 const CHUNK_CHARS: usize = 48_000;
-/// The wait once a walk has nothing left to do.
 const IDLE_SECS: u64 = 60;
-/// The wait between steps that embedded something, so a re-embed does not
-/// monopolise the provider live embedding shares.
 const BACKLOG_PAUSE_SECS: u64 = 2;
-/// How long a finished walk stands before the corpus is walked again.
 const REWALK_SECS: u64 = 1800;
-/// The wait after a storage failure or an unreadable boundary.
 const RETRY_SECS: u64 = 300;
 
-/// One resource as it is embedded: where its vector is stored, and the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceTarget {
     pub uri: String,
     pub text: String,
 }
 
-// ===== the one text and URI builder per kind =====
-
-/// One shared issue vector for overlap retrieval and seed tenet relevance.
-/// Keep the full description: only the embedding door applies an offer's cap.
 pub fn issue_embed_text(title: &str, description: Option<&str>) -> String {
     crate::execution::placement::context::sanitize(&format!(
         "{title}\n{}",
@@ -84,13 +32,10 @@ pub fn issue_embed_text(title: &str, description: Option<&str>) -> String {
     ))
 }
 
-/// An artifact's vector lives at its producing job's home plus the name it is
-/// stored under (its type when it was written through the generic alias).
 pub fn artifact_embed_uri_at(home: &str, output_name: Option<&str>, artifact_type: &str) -> String {
     format!("{home}/{}", output_name.unwrap_or(artifact_type))
 }
 
-/// [`artifact_embed_uri_at`] from the job's home, when the job is addressable.
 pub async fn artifact_embed_uri(
     db: &LocalDb,
     job_id: &str,
@@ -102,17 +47,14 @@ pub async fn artifact_embed_uri(
         .map(|home| artifact_embed_uri_at(&home, output_name, artifact_type)))
 }
 
-/// An artifact embeds the prose fields its type carries; empty when none.
 pub fn artifact_text(artifact_type: &str, data: &serde_json::Value) -> String {
     super::artifact_embed_text(artifact_type, data).unwrap_or_default()
 }
 
-/// A skill embeds its description.
 pub fn skill_embed_text(description: &str) -> String {
     description.to_string()
 }
 
-/// A workspace skill's vector lives at `cairn://skills/{id}`.
 pub fn skill_embed_target(skill_id: &str, description: &str) -> ResourceTarget {
     ResourceTarget {
         uri: cairn_uri::build_skill_uri(skill_id, &[]),
@@ -120,17 +62,10 @@ pub fn skill_embed_target(skill_id: &str, description: &str) -> ResourceTarget {
     }
 }
 
-// ===== where the corpus lives =====
-
-/// What the sweep walks: the databases holding issues, artifacts and tenets,
-/// and the skills on disk. The orchestrator in production.
 #[async_trait]
 pub trait ResourceSource: Send + Sync {
-    /// The private database and every open team replica.
     async fn corpus_dbs(&self) -> Vec<Arc<LocalDb>>;
-    /// Every workspace skill, as it is embedded.
     fn skills(&self) -> Vec<ResourceTarget>;
-    /// Canonical issue ingress; the sweep never owns an issue provider call.
     fn issue_sender(&self) -> Option<super::worker::EmbedSender>;
 }
 
@@ -144,8 +79,6 @@ enum Kind {
 
 const KINDS: [Kind; 4] = [Kind::Issues, Kind::Artifacts, Kind::Tenets, Kind::Skills];
 
-/// What remains of the current kind in the current database, newest first:
-/// row ids still to be read, or targets already built.
 enum Queue {
     Ids(VecDeque<String>),
     Targets(VecDeque<ResourceTarget>),
@@ -167,7 +100,6 @@ impl Queue {
     }
 }
 
-/// One walk over the corpus, in one space and one consent scope.
 struct Walk {
     generation: u64,
     since: Option<i64>,
@@ -175,10 +107,8 @@ struct Walk {
     db: usize,
     kind: usize,
     queue: Option<Queue>,
-    /// Job homes already resolved this walk; many artifacts share a job.
     homes: HashMap<String, Option<String>>,
     tally: ResourceProgress,
-    /// Live issue URIs read from the owning database for the current page.
     live_issues: HashSet<String>,
 }
 
@@ -216,8 +146,6 @@ impl Walk {
         }
     }
 
-    /// The next page of targets and how many queue entries it consumed, or
-    /// `None` once every kind of every database has been walked.
     async fn page(
         &mut self,
         source: &dyn ResourceSource,
@@ -258,14 +186,12 @@ impl Walk {
         }
     }
 
-    /// Consume what the last page took.
     fn advance(&mut self, taken: usize) {
         if let Some(queue) = self.queue.as_mut() {
             queue.pop(taken);
         }
     }
 
-    /// Everything of `kind` in `db` within the walk's scope, newest first.
     async fn load(
         &mut self,
         db: &LocalDb,
@@ -289,8 +215,6 @@ impl Walk {
             ),
             Kind::Artifacts => Queue::Ids(latest_artifacts(db, since).await?.into()),
             Kind::Tenets => Queue::Targets(approved_tenets(db, self.since).await?.into()),
-            // Skills are files, not rows: walked once, with the private
-            // database, and only with consent, having no timestamp.
             Kind::Skills if self.db == 0 && self.since.is_none() => {
                 Queue::Targets(source.skills().into())
             }
@@ -298,8 +222,6 @@ impl Walk {
         })
     }
 
-    /// The targets for `ids` of `kind`, in `ids`' order. A row whose URI
-    /// cannot be built (its job no longer addressable) is left out.
     async fn targets(
         &mut self,
         db: &LocalDb,
@@ -399,27 +321,12 @@ impl Walk {
     }
 }
 
-/// Every job-bound artifact version, read wholly from the covering index
-/// `idx_artifacts_embedding_scan` (named, so a plan that reads the wide table
-/// rows cannot return silently). `storage::migrations` pins this text's plan
-/// and bytecode on a fresh and an upgraded database, and the
-/// `latest_artifacts_*` tests here pin it too.
+// WHY: INDEXED BY keeps this scan on the covering index; the migration tests pin its plan and bytecode.
 const ARTIFACT_VERSIONS_SQL: &str =
     "SELECT id, job_id, COALESCE(output_name, artifact_type), version, created_at, rowid
        FROM artifacts INDEXED BY idx_artifacts_embedding_scan
       WHERE job_id IS NOT NULL";
 
-/// The head of every artifact chain, keyed by job and
-/// `COALESCE(output_name, artifact_type)`, that was created at or after
-/// `since`, newest first.
-///
-/// The head is chosen over all history and only then tested against `since`:
-/// a chain whose highest version predates the boundary contributes nothing,
-/// even if a lower version was written after it. Picking heads in Rust over
-/// one index-only walk is cheaper on this engine than a correlated "no higher
-/// version" probe per row, which fetches table columns for each outer row.
-/// Equal versions go to the lower rowid whatever order the index yields them
-/// in; rowid is only this database's tie-break, not an artifact identity.
 async fn latest_artifacts(db: &LocalDb, since: i64) -> DbResult<Vec<String>> {
     let rows = db
         .query_all(ARTIFACT_VERSIONS_SQL, (), |row| {
@@ -433,7 +340,6 @@ async fn latest_artifacts(db: &LocalDb, since: i64) -> DbResult<Vec<String>> {
             ))
         })
         .await?;
-    // (version, rowid, created_at, id) of each chain's head so far.
     let mut latest: HashMap<(String, String), (i64, i64, i64, String)> = HashMap::new();
     for (id, job_id, name, version, created_at, rowid) in rows {
         let candidate = (version, rowid, created_at, id);
@@ -458,8 +364,6 @@ async fn latest_artifacts(db: &LocalDb, since: i64) -> DbResult<Vec<String>> {
     Ok(kept.into_iter().map(|(_, id)| id).collect())
 }
 
-/// Every approved tenet in `db`, newest first, as the evidence worker embeds
-/// it.
 async fn approved_tenets(db: &LocalDb, since: Option<i64>) -> DbResult<Vec<ResourceTarget>> {
     let projects = db
         .query_all("SELECT id FROM projects", (), |row| row.text(0))
@@ -495,23 +399,16 @@ async fn approved_tenets(db: &LocalDb, since: Option<i64>) -> DbResult<Vec<Resou
     Ok(tenets.into_iter().map(|(_, target)| target).collect())
 }
 
-/// What one page came to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Settled {
-    /// Resources with text: the ones progress counts.
     eligible: u64,
-    /// Of those, holding a vector of the space now.
     embedded: u64,
-    /// Embedded by this page.
     sent: u64,
-    /// Keep the bounded page until its canonical worker writes are visible.
     pending: bool,
 }
 
-/// Why a page stopped short.
 #[derive(Debug, Clone, PartialEq)]
 enum PageFailure {
-    /// Not configured, paused, or the provider failed: the gate decides.
     Gate,
     Storage(String),
 }
@@ -527,8 +424,6 @@ pub(crate) fn is_issue_uri(uri: &str) -> bool {
     })
 }
 
-/// Bring one page into `key`'s space: mark the empty, embed the rest that
-/// have no vector there, persisting each call as it returns.
 async fn settle_page(
     keeper: &SpaceKeeper,
     generation: u64,
@@ -572,9 +467,6 @@ async fn settle_page(
             continue;
         }
         settled.eligible += 1;
-        // Inactive issue vectors remain usable; only live work spends provider
-        // capacity refreshing an existing vector's source hash. Missing vectors
-        // in this space are still populated for the entire corpus.
         let in_space = row.is_some_and(|(model, dims, text_hash)| {
             *model == key.model
                 && *dims > 0
@@ -592,7 +484,6 @@ async fn settle_page(
                 .map_err(|error| PageFailure::Storage(error.to_string()))?;
             settled.pending = true;
         } else {
-            // Direct issue embedding is only available to isolated text/sweep tests.
             #[cfg(not(test))]
             if is_issue_uri(&target.uri) {
                 return Err(PageFailure::Storage(
@@ -623,10 +514,6 @@ async fn settle_page(
         let texts: Vec<String> = chunk.iter().map(|target| target.text.clone()).collect();
         match embed(texts).await {
             Ok(embedded) => store(keeper, generation, chunk, &embedded, &mut settled).await?,
-            // A text the provider will not take, however the facet cuts it,
-            // must hold up neither the resources batched with it nor the walk.
-            // The call is asked again resource by resource, and one refused on
-            // its own stays without a vector until the next walk asks again.
             Err(EmbedFailure::Rejected(reason)) => {
                 for target in chunk {
                     let alone = if chunk.len() == 1 {
@@ -659,8 +546,6 @@ async fn settle_page(
     Ok(settled)
 }
 
-/// Write each target's vector from `embedded`, with the hash of the text it
-/// was embedded from, in order, and count them.
 async fn store(
     keeper: &SpaceKeeper,
     generation: u64,
@@ -688,8 +573,6 @@ async fn store(
     Ok(())
 }
 
-/// Split targets into calls bounded by count and by characters. A single
-/// target always forms a call: the door caps each text.
 fn chunks(targets: &[ResourceTarget]) -> Vec<&[ResourceTarget]> {
     let mut out = Vec::new();
     let (mut start, mut chars) = (0, 0);
@@ -708,28 +591,19 @@ fn chunks(targets: &[ResourceTarget]) -> Vec<&[ResourceTarget]> {
     out
 }
 
-/// What one step of the sweep did, and so how long to wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A page was settled; `sent` resources were embedded by it.
     Worked { sent: u64 },
-    /// A walk finished and counted the corpus.
     Finished,
-    /// Nothing to do now.
     Idle,
-    /// The operator paused the backfill. The walk keeps its place.
     Paused,
-    /// Wait this long, in seconds.
     Wait(u64),
 }
 
-/// The sweep's state between steps. Held by its task; a test drives it
-/// step by step.
 pub(crate) struct ResourceSweep {
     keeper: Arc<SpaceKeeper>,
     source: Arc<dyn ResourceSource>,
     walk: Option<Walk>,
-    /// When the last walk finished, and in which space and scope.
     finished: Option<(u64, Option<i64>, Instant)>,
 }
 
@@ -743,10 +617,7 @@ impl ResourceSweep {
         }
     }
 
-    /// Settle one page of the walk, starting a walk when one is due.
     pub(crate) async fn step(&mut self, consented: bool) -> Step {
-        // Every resource this walks to is history, the issue page it sends
-        // the worker included; producers embed what changes now.
         if self.keeper.holds_backfill().await {
             return Step::Paused;
         }
@@ -828,9 +699,6 @@ impl ResourceSweep {
     }
 }
 
-/// Run the resource sweep forever on the current tokio runtime. Each loop
-/// reconciles the space first, like the turn sweep, so a switch starts the
-/// walk over within one step.
 pub fn spawn_resource_sweep(
     keeper: Arc<SpaceKeeper>,
     consented: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -895,8 +763,6 @@ mod tests {
 
     const HOME: &str = "cairn://p/prj/42/1/builder";
 
-    /// A project with an addressable node, three described issues, a plan in
-    /// two versions and an empty return.
     async fn corpus(name: &str) -> Arc<LocalDb> {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         db.execute_script(
@@ -932,7 +798,6 @@ mod tests {
         (ResourceSweep::new(keeper.clone(), source), keeper)
     }
 
-    /// Step until the walk finishes, returning every step.
     async fn walk(sweep: &mut ResourceSweep, consented: bool) -> Vec<Step> {
         let mut steps = Vec::new();
         for _ in 0..50 {
@@ -980,7 +845,6 @@ mod tests {
             .iter()
             .all(|call| (call.corpus, call.purpose) == (Corpus::Resources, Purpose::Document)));
 
-        // Each URI is the one its producer's builder derives.
         assert_eq!(
             artifact_embed_uri(&db, "job-main", Some("plan"), "plan")
                 .await
@@ -992,7 +856,6 @@ mod tests {
             artifact_text("plan", &serde_json::json!({"title": "new"})),
             "new"
         );
-        // In URI order, as `stored` reads them.
         let expected = vec![
             ("cairn://p/prj/1".to_string(), "m".to_string(), 4),
             ("cairn://p/prj/2".to_string(), "m".to_string(), 4),
@@ -1012,8 +875,6 @@ mod tests {
             "the empty return is not eligible"
         );
 
-        // A finished walk rests; a fresh one finds nothing to send, and the
-        // empty artifact's marker is not retried.
         assert_eq!(sweep.step(true).await, Step::Idle);
         let (mut again, again_keeper) = sweep_over(db.clone(), stub.clone());
         assert_eq!(walk(&mut again, true).await.last(), Some(&Step::Finished));
@@ -1027,8 +888,6 @@ mod tests {
         );
     }
 
-    /// The operator's pause holds the sweep between pages, and resuming
-    /// continues the same walk rather than starting it again.
     #[tokio::test(flavor = "current_thread")]
     async fn a_paused_backfill_holds_the_walk_and_resumes_where_it_stopped() {
         let db = corpus("resources-paused.db").await;
@@ -1062,10 +921,6 @@ mod tests {
             .all(|call| call.lane == crate::embeddings::Lane::Background));
     }
 
-    /// While every deployment of the selected model is down the catalog has
-    /// no offer for it. The resources its producers could not embed meanwhile
-    /// wait: nothing is purged, nothing is embedded with another model, and
-    /// the sweep embeds them with the selected model once it is back.
     #[tokio::test(flavor = "current_thread")]
     async fn resources_wait_while_the_selected_model_is_down_and_embed_with_it_when_it_returns() {
         let db = corpus("resources-outage.db").await;
@@ -1109,7 +964,6 @@ mod tests {
             .unwrap();
         }
         let stub = Arc::new(StubEmbed::new("m", 4));
-        // The first page's calls: three bounded texts, then the fourth.
         stub.script(vec![None, Some(EmbedFailure::Failed("HTTP 500".into()))]);
         let (mut sweep, keeper) = sweep_over(db.clone(), stub.clone());
         keeper.reconcile(Trigger::Startup).await.unwrap();
@@ -1165,9 +1019,7 @@ mod tests {
             Some((3, 3))
         );
 
-        // Consent widens the scope at once, without waiting out the rest.
         assert_eq!(walk(&mut sweep, true).await.last(), Some(&Step::Finished));
-        // The narrow walk made one call per kind: issues, artifacts.
         let widened: Vec<String> = stub.calls()[2..]
             .iter()
             .flat_map(|call| call.texts.clone())
@@ -1212,9 +1064,6 @@ mod tests {
         );
     }
 
-    /// `corpus` plus a second job and the chains `latest_artifacts` has to
-    /// tell apart. Rows are inserted in this order, so each later row has a
-    /// larger rowid.
     async fn chains(name: &str) -> Arc<LocalDb> {
         let db = corpus(name).await;
         db.execute_script(
@@ -1273,8 +1122,6 @@ mod tests {
         );
     }
 
-    /// The walk reads index entries only: no cursor on the `artifacts` table,
-    /// no seek from an index entry into it, no sorter.
     #[tokio::test(flavor = "current_thread")]
     async fn latest_artifacts_reads_only_its_covering_index() {
         let db = corpus("resources-latest-plan.db").await;
@@ -1351,7 +1198,6 @@ mod tests {
         assert_eq!(issue_embed_text("Title only", None), "Title only\n");
     }
 
-    /// Hold the provider open while a second reader looks at the stored row.
     struct HeldEmbed {
         stub: StubEmbed,
         entered: tokio::sync::Notify,
@@ -1467,7 +1313,6 @@ mod tests {
                 );
             }
         }
-        // Fresh source hashes skip provider calls. A changed title invalidates it.
         assert_eq!(
             settle_page(
                 &keeper,
@@ -1509,7 +1354,6 @@ mod tests {
         let stub = Arc::new(StubEmbed::new("m", 2));
         let (_, keeper) = sweep_over(db.clone(), stub.clone());
         keeper.reconcile(Trigger::Startup).await.unwrap();
-        // Running is not enough: superseded, withdrawn and resolved work is not live.
         db.execute_script(
             "INSERT INTO executions(id,recipe_id,issue_id,status,lifecycle,started_at,seq)
              VALUES ('superseded','recipe','i1','running','superseded',1,1),
@@ -1530,7 +1374,6 @@ mod tests {
             model: "m".into(),
             dims: Some(2),
         };
-        // Null and mismatched hashes both remain unchanged on inactive issues.
         for (index, target) in targets.iter().enumerate() {
             if index == 0 {
                 queries::upsert_resource_embedding_async(&db, &target.uri, &old, "m", 2)
@@ -1577,7 +1420,6 @@ mod tests {
                 }
             );
         }
-        // All these cases still require a vector, regardless of issue liveness.
         for (number, existing) in [
             (101, None),
             (102, Some(("old-model", 2))),
@@ -1661,7 +1503,6 @@ mod tests {
             .send(EmbedJob::resource(&target.uri, target.text.clone()))
             .unwrap();
         held.entered.notified().await;
-        // A timed-out reader does not cancel the worker's request.
         tokio::time::pause();
         let started = tokio::time::Instant::now();
         for _ in 0..4 {
@@ -1709,7 +1550,6 @@ mod tests {
             .pending
         );
 
-        // An edit queued while the old call is held prevents its stale write.
         db.execute(
             "UPDATE issues SET title='Old',description='edit' WHERE id='i1'",
             (),
@@ -1736,7 +1576,6 @@ mod tests {
                 issue_embed_text("New", Some("edit")),
             ))
             .unwrap();
-        // A stale sweep snapshot arriving after B must not suppress B.
         sender
             .send(EmbedJob::resource(&old.uri, old.text.clone()))
             .unwrap();
@@ -1790,7 +1629,6 @@ mod tests {
         db.execute("UPDATE issues SET description=NULL WHERE id='i2'", ())
             .await
             .unwrap();
-        // More than a page of open issues: the old live issue must still lead.
         for n in 0..PAGE {
             db.execute("INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES (?1,'project-1',?2,'Open','active',1000,1000)", params![format!("extra-{n}"), n as i64 + 100]).await.unwrap();
         }

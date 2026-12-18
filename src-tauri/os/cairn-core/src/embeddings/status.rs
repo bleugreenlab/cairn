@@ -1,16 +1,3 @@
-//! The one answer to "where is embedding at?", for the Settings page, the
-//! `cairn://models/embeddings` resource and agents alike.
-//!
-//! It reads three things that already exist rather than keeping a status of
-//! its own: the selection and consent (the setting and the account), the
-//! health gate (`super::embedder`), and how much of each corpus holds a
-//! vector of the active space, counted within the consent scope. The turn
-//! count is SQL over an index; the resource count is the resource sweep's
-//! last walk (`super::resources`), because artifact and memory URIs are
-//! derived and cannot be counted in SQL. Whether the active model has vibe
-//! axes yet, and how far learning them is, is the recompute's last report
-//! (`super::vibe_recompute`).
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::embedder::{Corpus, EmbedHealth, EmbedSpace};
@@ -18,34 +5,25 @@ use super::space::{ResourceProgress, SpaceKeeper};
 use super::turns::TurnProgress;
 use super::vibe_recompute::VibeAxesProgress;
 
-/// Where embedding is.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum EmbeddingState {
-    /// History is still being embedded into the active space.
     Running,
-    /// The provider failed; nothing is sent until `retry_at`.
     #[serde(rename_all = "camelCase")]
     Paused {
         since: Option<i64>,
         last_error: Option<String>,
         retry_at: i64,
     },
-    /// History is still short of the active space, and the operator paused
-    /// the backfill: new turns, producers' writes and queries still embed.
     BackfillPaused,
-    /// Every eligible turn and resource holds a vector of the active space,
-    /// and the space's vibe axes are not being learned.
     Complete,
     NotSet,
     Verifying,
-    /// The selection cannot be embedded with on this device.
     Unavailable {
         reason: String,
     },
 }
 
-/// The health gate as a status read shows it. Times are epoch milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthStatus {
@@ -58,21 +36,14 @@ pub struct HealthStatus {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbeddingStatus {
-    /// The model, as `provider/model`.
     pub selection: Option<String>,
-    /// Whether history that predates this install is in scope.
     pub consented: bool,
-    /// The space the selection embeds into, when it resolves.
     pub space: Option<EmbedSpace>,
     pub health: HealthStatus,
-    /// Whether the operator paused the history backfill, whatever the state.
     pub backfill_paused: bool,
     pub state: EmbeddingState,
-    /// `None` when the selection does not resolve.
     pub turns: Option<TurnProgress>,
-    /// `None` until the resource sweep has walked the corpus in this space.
     pub resources: Option<ResourceProgress>,
-    /// Vibe colour axes for this space; `None` until the recompute has looked.
     pub vibes: Option<VibeAxesProgress>,
 }
 
@@ -81,7 +52,6 @@ fn millis(at: SystemTime) -> i64 {
         .map_or(0, |since| since.as_millis() as i64)
 }
 
-/// What the counts and the gate add up to.
 #[allow(clippy::too_many_arguments)]
 fn state_of(
     space: Option<&EmbedSpace>,
@@ -120,8 +90,6 @@ fn state_of(
     }
 }
 
-/// The status of `keeper`'s stores for the selection `selection`.
-/// `unavailable` says why, when the selection cannot be embedded with.
 pub async fn embedding_status(
     keeper: &SpaceKeeper,
     selection: Option<&str>,
@@ -314,8 +282,6 @@ mod tests {
             EmbeddingState::Complete
         );
 
-        // An operator's pause reads as such while history is short, gives
-        // way to a provider outage, and says nothing once history is done.
         let held = |turns: TurnProgress, health: &EmbedHealth| {
             state_of(
                 Some(&space()),

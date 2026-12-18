@@ -1,26 +1,3 @@
-//! The semantic lane's resident turn vectors: one [`TurnIndex`] per vector
-//! space, covering every project.
-//!
-//! A query scans the whole index, so it has to be in memory, and it has to be
-//! there before anyone asks: loading tens of thousands of 2,048-wide vectors
-//! takes seconds, which is not a wait a search can absorb. So the index is
-//! loaded and kept current in the background (`SemanticSearch::spawn_keeper`
-//! in `embeddings::turns`), and a query reads whatever snapshot is published.
-//!
-//! The rows live in fixed-size chunks of L2-normalised `f32`, beside parallel
-//! columns holding each row's interned project, turn, session, job, sequence
-//! and rowid. A snapshot is immutable; the next one shares every chunk it did
-//! not change. Appending new rows copies at most the last, partly filled
-//! chunk, so the background refresh never copies the arena and a query never
-//! waits on it. Normalising once at load leaves the scan a dot product.
-//!
-//! `turn_embeddings` is tiered: its rows go when their execution is evicted.
-//! The refresh therefore checks membership as well as reading rows above the
-//! highest rowid it holds, marks the rows that left as dead, and compacts once
-//! enough are dead, so the index stays bounded by the hot window. It also
-//! takes rows that appeared below that rowid, which a deferred turn's in-place
-//! update produces.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -32,24 +9,16 @@ use super::turns::ScoredTurn;
 use super::vector;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// Rows per chunk. A chunk of 2,048-wide rows is 8 MiB, the most one refresh
-/// copies.
 const CHUNK_ROWS: usize = 1024;
 
-/// Rows read per query while loading.
 const PAGE_ROWS: i64 = 2048;
 
-/// Dead rows tolerated before the index is compacted: this many, or an
-/// eighth of the rows, whichever is more.
 const COMPACT_MIN: usize = 256;
 
-/// Below this many rows the scan stays on one thread.
 const PARALLEL_MIN_ROWS: usize = 8192;
 
-/// The most threads one scan uses.
 const MAX_SCAN_THREADS: usize = 8;
 
-/// One stored turn vector as read from `turn_embeddings`.
 #[derive(Debug, Clone)]
 pub struct StoredTurn {
     pub rowid: i64,
@@ -71,7 +40,6 @@ struct TurnRef {
 
 #[derive(Debug, Clone, Default)]
 struct Chunk {
-    /// `rows * dims` values, each row of unit length.
     vectors: Vec<f32>,
     rowids: Vec<i64>,
     projects: Vec<u32>,
@@ -84,36 +52,26 @@ impl Chunk {
     }
 }
 
-/// A scored row, before its strings are cloned.
 struct Candidate {
     similarity: f32,
     chunk: u32,
     row: u32,
 }
 
-/// One immutable snapshot of a space's turn vectors.
 #[derive(Debug, Clone)]
 pub struct TurnIndex {
     space: VectorKey,
-    /// The embedding space's generation it was built in.
     generation: u64,
-    /// The width every row has: the space's, or the first row's when the
-    /// space does not say.
     dims: usize,
     chunks: Vec<Arc<Chunk>>,
-    /// Interned project ids; a turn with no project is the empty id.
     projects: Arc<Vec<String>>,
-    /// One bit per row position: set when the row left `turn_embeddings`.
     dead: Arc<Vec<u64>>,
     dead_rows: usize,
-    /// Live rows per interned project.
     counts: Arc<HashMap<u32, usize>>,
-    /// The highest rowid read.
     high_water: i64,
 }
 
 impl TurnIndex {
-    /// An index of nothing yet, in `space`.
     pub fn empty(space: VectorKey, generation: u64) -> Self {
         Self {
             dims: space.dims.map_or(0, |dims| dims as usize),
@@ -140,13 +98,11 @@ impl TurnIndex {
         self.high_water
     }
 
-    /// Whether a query embedded in `active` can be compared against it.
     pub fn serves(&self, active: &VectorKey) -> bool {
         self.space.model == active.model
             && (active.dims.is_none() || active.dims == self.space.dims)
     }
 
-    /// Live rows.
     pub fn len(&self) -> usize {
         self.positions() - self.dead_rows
     }
@@ -155,7 +111,6 @@ impl TurnIndex {
         self.len() == 0
     }
 
-    /// Bytes the vectors occupy.
     pub fn vector_bytes(&self) -> usize {
         self.chunks
             .iter()
@@ -163,7 +118,6 @@ impl TurnIndex {
             .sum()
     }
 
-    /// Whether any live row belongs to `project` (any project when `None`).
     pub fn holds(&self, project: Option<&str>) -> bool {
         match project {
             None => !self.is_empty(),
@@ -193,7 +147,6 @@ impl TurnIndex {
                 .is_some_and(|word| word & (1 << (position % 64)) != 0)
     }
 
-    /// The rowids of every live row.
     pub fn rowids(&self) -> HashSet<i64> {
         let mut out = HashSet::with_capacity(self.len());
         let mut position = 0;
@@ -208,8 +161,6 @@ impl TurnIndex {
         out
     }
 
-    /// Append `rows`, normalising each. A row of another width than the
-    /// index's is skipped: it cannot be compared.
     pub fn extend(&mut self, rows: Vec<StoredTurn>) {
         if rows.is_empty() {
             return;
@@ -240,8 +191,6 @@ impl TurnIndex {
                     ..Chunk::default()
                 }));
             }
-            // A chunk the published snapshot shares is copied here, once:
-            // only the last chunk is ever written.
             let chunk = Arc::make_mut(self.chunks.last_mut().expect("a chunk was just ensured"));
             chunk.vectors.extend(vector::normalised(&row.embedding));
             chunk.rowids.push(row.rowid);
@@ -257,15 +206,12 @@ impl TurnIndex {
         self.recount();
     }
 
-    /// This index with `rows` appended.
     pub fn with_rows(&self, rows: Vec<StoredTurn>) -> Self {
         let mut next = self.clone();
         next.extend(rows);
         next
     }
 
-    /// This index without the rows whose rowids are in `gone`, compacted once
-    /// enough are dead.
     pub fn without(&self, gone: &HashSet<i64>) -> Self {
         if gone.is_empty() {
             return self.clone();
@@ -292,7 +238,6 @@ impl TurnIndex {
         next
     }
 
-    /// A copy holding only the live rows.
     fn compacted(&self) -> Self {
         let mut next = Self {
             chunks: Vec::new(),
@@ -338,13 +283,6 @@ impl TurnIndex {
         self.counts = Arc::new(counts);
     }
 
-    /// The live rows most similar to `query`, best first, ties broken by turn
-    /// id so equal similarities always come back in one order. Only rows of
-    /// `project` count when it is given, and only positive similarities.
-    /// `top_k: None` keeps every one.
-    ///
-    /// Every chunk is scored, across threads once the index is large enough;
-    /// strings are cloned only for the rows returned.
     pub fn top(
         &self,
         query: &[f32],
@@ -382,8 +320,6 @@ impl TurnIndex {
                         continue;
                     }
                     let similarity = vector::dot(&query, values);
-                    // A negative similarity is actively opposed, never a
-                    // candidate.
                     if similarity > 0.0 {
                         out.push(Candidate {
                             similarity,
@@ -443,14 +379,12 @@ impl TurnIndex {
         &self.chunks[candidate.chunk as usize].turns[candidate.row as usize].turn_id
     }
 
-    /// Best first: higher similarity, then the lower turn id.
     fn order(&self, a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         b.similarity
             .total_cmp(&a.similarity)
             .then_with(|| self.turn_id(a).cmp(self.turn_id(b)))
     }
 
-    /// Keep the best `top_k` of `candidates`, unordered.
     fn keep_best(&self, candidates: &mut Vec<Candidate>, top_k: Option<usize>) {
         if let Some(top_k) = top_k.filter(|top_k| candidates.len() > *top_k) {
             candidates.select_nth_unstable_by(top_k - 1, |a, b| self.order(a, b));
@@ -485,9 +419,6 @@ fn space_params(space: &VectorKey) -> Vec<Value> {
     ]
 }
 
-/// Up to one page of `space`'s vectors above `after`, in rowid order.
-/// Tombstones (`dims = 0`), deferred markers and other spaces' rows are never
-/// read: two models' vectors are not comparable, even at one width.
 pub async fn load_page(db: &LocalDb, space: &VectorKey, after: i64) -> DbResult<Vec<StoredTurn>> {
     let mut params = space_params(space);
     params.push(Value::Integer(after));
@@ -500,7 +431,6 @@ pub async fn load_page(db: &LocalDb, space: &VectorKey, after: i64) -> DbResult<
     .await
 }
 
-/// Every one of `space`'s vectors above `after`.
 pub async fn load_after(db: &LocalDb, space: &VectorKey, after: i64) -> DbResult<Vec<StoredTurn>> {
     let mut out = Vec::new();
     let mut after = after;
@@ -514,7 +444,6 @@ pub async fn load_after(db: &LocalDb, space: &VectorKey, after: i64) -> DbResult
     }
 }
 
-/// The rowid of every one of `space`'s vectors.
 pub async fn load_rowids(db: &LocalDb, space: &VectorKey) -> DbResult<HashSet<i64>> {
     let rows = db
         .query_all(
@@ -527,7 +456,6 @@ pub async fn load_rowids(db: &LocalDb, space: &VectorKey) -> DbResult<HashSet<i6
     Ok(rows.into_iter().collect())
 }
 
-/// `space`'s vectors with these rowids.
 pub async fn load_rows(
     db: &LocalDb,
     space: &VectorKey,
@@ -551,7 +479,6 @@ pub async fn load_rows(
     Ok(out)
 }
 
-/// The index for `space` as `db` holds it now, read page by page.
 pub async fn load(db: &LocalDb, space: &VectorKey, generation: u64) -> DbResult<TurnIndex> {
     let mut index = TurnIndex::empty(space.clone(), generation);
     let mut after = 0;
@@ -588,7 +515,6 @@ mod tests {
         }
     }
 
-    /// A deterministic spread of rows over two projects.
     fn rows(count: i64) -> Vec<StoredTurn> {
         (1..=count)
             .map(|rowid| {
@@ -603,7 +529,6 @@ mod tests {
             .collect()
     }
 
-    /// The ranking by brute force: every row's cosine, sorted.
     fn brute_force(
         rows: &[StoredTurn],
         query: &[f32],
@@ -632,7 +557,6 @@ mod tests {
     #[test]
     fn top_k_is_the_brute_force_ranking_on_one_thread_and_on_many() {
         let query = [0.3, 0.9, 0.2];
-        // Below and above the parallel threshold, across several chunks.
         for count in [500, (PARALLEL_MIN_ROWS + 3 * CHUNK_ROWS) as i64] {
             let all = rows(count);
             let mut index = TurnIndex::empty(space(), 0);

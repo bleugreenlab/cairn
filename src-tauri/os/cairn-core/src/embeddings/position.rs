@@ -1,45 +1,15 @@
-//! Session semantic position — pure math (CAIRN-1138).
-//!
-//! Two granularities, both maintained in-memory by the embed worker from the
-//! event vectors it would otherwise discard:
-//!
-//! - **Live position** (`SessionLive`): per-session, dual-timescale EMA over
-//!   event embeddings with pivot detection. Recency-biased — it answers "where
-//!   is this session right now?" Persisted to `session_positions`, keyed by
-//!   the `(model, dims)` it was folded in.
-//! - **Summary centroid** (`OwnerAccum`): per-node/chat, a substance-weighted
-//!   running mean (`sum` + total `weight`). A durable post-hoc signpost —
-//!   "what was this node about, overall?" Persisted to `resource_embeddings`
-//!   at the node/chat URI.
-//!
-//! This module is pure: no DB, no network, no clock beyond the `Instant`s the
-//! worker passes in. Everything here is unit-testable with fixed vectors.
-//!
-//! The constants in [`PositionConfig::default`] are **provisional calibration**
-//! — reasonable starting points, expected to be tuned against real sessions.
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::vector::cosine_similarity;
 
-/// Which feed an event came from. Drives the substance weight (at the enqueue
-/// site) and, in the worker, whether the event also receives a vibe color
-/// (`Agent` and `User` events are colored).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionKind {
-    /// User turn — high weight, colored. Strong topical signal.
     User,
-    /// Agent content/thinking — the conceptual feed. Colored.
     Agent,
-    /// `write` tool-use — structural signal (commit message + touched
-    /// targets, never file contents). No vibe color.
     Change,
 }
 
-/// Position metadata attached to an `EmbedJob::Event` at the enqueue site,
-/// where the session id, feed kind, and token counts are known. `weight` is the
-/// precomputed substance weight (see [`PositionConfig::weight_for`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PositionMeta {
     pub(crate) session_id: String,
@@ -57,33 +27,19 @@ impl PositionMeta {
     }
 }
 
-/// Calibration knobs for the position engine.
-///
-/// PROVISIONAL — the defaults are reasonable starting points, not tuned values.
 #[derive(Debug, Clone)]
 pub struct PositionConfig {
-    /// EMA rate for the fast (recent) timescale.
     alpha_fast: f32,
-    /// EMA rate for the slow (anchor) timescale.
     alpha_slow: f32,
-    /// Below this cosine(slow, event) the slow anchor is treated as stale and
-    /// re-anchors faster (a topic pivot).
     pivot_threshold: f32,
-    /// Multiplier applied to `alpha_slow` when a pivot is detected.
     pivot_boost: f32,
-    /// Role multiplier for user-turn substance weight.
     role_user: f32,
-    /// Role multiplier for agent-content substance weight.
     role_agent: f32,
-    /// Role multiplier for change-signal substance weight.
     role_change: f32,
 }
 
 impl Default for PositionConfig {
     fn default() -> Self {
-        // PROVISIONAL calibration constants. Cohere Embed v4 vectors sit in a
-        // tight cone (cosines cluster high), so the pivot threshold is set well
-        // below the typical similarity rather than at a geometric midpoint.
         Self {
             alpha_fast: 0.45,
             alpha_slow: 0.12,
@@ -105,15 +61,11 @@ impl PositionConfig {
         }
     }
 
-    /// Substance weight = substance units (token count, or a length estimate
-    /// when token counts are absent) times the role multiplier.
     pub(crate) fn weight_for(&self, kind: PositionKind, tokens: Option<i32>, text: &str) -> f32 {
         substance_units(tokens, text) * self.role_multiplier(kind)
     }
 }
 
-/// Estimate an event's substance in token-ish units: prefer a real token count,
-/// else ~4 characters per token. Floored at 1.0 so every event contributes.
 fn substance_units(tokens: Option<i32>, text: &str) -> f32 {
     let raw = match tokens {
         Some(t) if t > 0 => t as f32,
@@ -122,7 +74,6 @@ fn substance_units(tokens: Option<i32>, text: &str) -> f32 {
     raw.max(1.0)
 }
 
-/// L2-normalize, returning the input unchanged when it is all-zeros or empty.
 fn normalize(v: &[f32]) -> Vec<f32> {
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm == 0.0 {
@@ -136,13 +87,10 @@ fn lerp(a: &[f32], b: &[f32], t: f32) -> Vec<f32> {
     a.iter().zip(b).map(|(x, y)| x + (y - x) * t).collect()
 }
 
-/// One session's live position: dual-timescale EMA over event vectors.
 #[derive(Debug, Clone)]
 pub struct SessionLive {
     fast: Vec<f32>,
     slow: Vec<f32>,
-    /// Resolved node/chat URI this session rolls up into, if known. `None`
-    /// means the summary centroid can't be routed (live position still works).
     owner_uri: Option<String>,
     last_seen: Instant,
     dirty: bool,
@@ -159,16 +107,12 @@ impl SessionLive {
         }
     }
 
-    /// Fold an event vector into the live position. Returns the new current_pos.
     fn fold(&mut self, v: &[f32], cfg: &PositionConfig, now: Instant) -> Vec<f32> {
         let v = normalize(v);
         if self.fast.is_empty() || self.slow.is_empty() {
-            // First event seeds both timescales directly.
             self.fast = v.clone();
             self.slow = v;
         } else {
-            // Pivot: if the slow anchor disagrees with this event, let it
-            // re-anchor faster so the position tracks a topic switch.
             let slow_sim = cosine_similarity(&self.slow, &v);
             let alpha_slow = if slow_sim < cfg.pivot_threshold {
                 (cfg.alpha_slow * cfg.pivot_boost).min(1.0)
@@ -183,8 +127,6 @@ impl SessionLive {
         self.current_pos()
     }
 
-    /// `current_pos = norm(fast + slow)`. Falls back to whichever timescale is
-    /// populated when only one is (shouldn't happen after the first fold).
     fn current_pos(&self) -> Vec<f32> {
         match (self.fast.is_empty(), self.slow.is_empty()) {
             (true, true) => Vec::new(),
@@ -202,7 +144,6 @@ impl SessionLive {
         }
     }
 
-    /// Seed both timescales from a persisted position (resume continuity).
     fn seed(&mut self, pos: &[f32]) {
         let p = normalize(pos);
         self.fast = p.clone();
@@ -210,7 +151,6 @@ impl SessionLive {
     }
 }
 
-/// One node/chat's summary: substance-weighted vector sum (`centroid = norm(sum)`).
 #[derive(Debug, Clone)]
 pub struct OwnerAccum {
     sum: Vec<f32>,
@@ -242,34 +182,22 @@ impl OwnerAccum {
         self.dirty = true;
     }
 
-    /// The raw weighted sum, persisted as-is so reload is lossless. Its
-    /// direction is the centroid (`norm(sum)`); `vector_distance_cos` is
-    /// scale-invariant, so storing the unnormalized sum is equivalent to the
-    /// centroid for recall while preserving accumulated weight across eviction
-    /// and restart.
     fn summary_vector(&self) -> Vec<f32> {
         self.sum.clone()
     }
 }
 
-/// Vectors flushed out of the engine on eviction or shutdown.
 #[derive(Debug, Default, PartialEq)]
 pub struct EvictionFlush {
-    /// `(session_id, current_pos)` to persist to `session_positions`.
     pub(crate) sessions: Vec<(String, Vec<f32>)>,
-    /// `(owner_uri, centroid)` to upsert into `resource_embeddings`.
     pub(crate) owners: Vec<(String, Vec<f32>)>,
-    /// The `(model, dims)` the centroids are stored under.
     pub(crate) space: Option<(String, u32)>,
 }
 
-/// In-memory position state across all live sessions and their owning nodes/chats.
 pub(crate) struct PositionEngine {
     sessions: HashMap<String, SessionLive>,
     owners: HashMap<String, OwnerAccum>,
     cfg: PositionConfig,
-    /// The `(model, dims)` of the vectors folded so far: what a centroid is
-    /// labelled with when it is stored.
     space: Option<(String, u32)>,
 }
 
@@ -283,10 +211,6 @@ impl PositionEngine {
         }
     }
 
-    /// Record the `(model, dims)` of the vectors about to be folded. Vectors
-    /// from another space than the ones already folded are not comparable
-    /// with them, so a change drops every position and centroid held,
-    /// unflushed: they belong to a space that is being purged.
     pub(crate) fn note_space(&mut self, model: &str, dims: u32) {
         let changed = self
             .space
@@ -302,7 +226,6 @@ impl PositionEngine {
         self.space = Some((model.to_string(), dims));
     }
 
-    /// The `(model, dims)` of the vectors folded so far.
     pub(crate) fn space(&self) -> Option<(String, u32)> {
         self.space.clone()
     }
@@ -311,11 +234,6 @@ impl PositionEngine {
         self.sessions.contains_key(session_id)
     }
 
-    /// Register a session ahead of its first fold, attaching its resolved owner
-    /// URI and optionally seeding from a persisted position. A non-empty seed
-    /// (resume) sets `fast = slow = norm(seed)`. The owner summary is NOT seeded
-    /// here — it reloads from its own persisted vector via [`PositionEngine::seed_owner`],
-    /// so idle gaps and restarts resume the running mean rather than resetting it.
     pub(crate) fn register_session(
         &mut self,
         session_id: &str,
@@ -334,10 +252,6 @@ impl PositionEngine {
         self.owners.contains_key(uri)
     }
 
-    /// Reload a node/chat summary accumulator from its persisted raw sum. Lets
-    /// idle eviction and app restarts resume the substance-weighted running
-    /// mean instead of resetting it to post-gap activity. The reloaded state is
-    /// not marked dirty (it already equals what's persisted).
     pub(crate) fn seed_owner(&mut self, uri: &str, sum: Vec<f32>, now: Instant) {
         if sum.is_empty() {
             return;
@@ -354,9 +268,6 @@ impl PositionEngine {
         );
     }
 
-    /// Fold an event vector into a registered session's live position and its
-    /// owner's summary centroid. Returns the new current_pos for persisting, or
-    /// `None` if the session was never registered.
     pub(crate) fn fold(
         &mut self,
         session_id: &str,
@@ -375,7 +286,6 @@ impl PositionEngine {
         Some(pos)
     }
 
-    /// Drain dirty live positions for per-batch persistence, clearing the flag.
     pub(crate) fn take_dirty_sessions(&mut self) -> Vec<(String, Vec<f32>)> {
         let mut out = Vec::new();
         for (id, live) in self.sessions.iter_mut() {
@@ -387,7 +297,6 @@ impl PositionEngine {
         out
     }
 
-    /// Drain dirty summary centroids for the coarser upsert timer, clearing the flag.
     pub(crate) fn take_dirty_owners(&mut self) -> Vec<(String, Vec<f32>)> {
         let mut out = Vec::new();
         for (uri, accum) in self.owners.iter_mut() {
@@ -399,8 +308,6 @@ impl PositionEngine {
         out
     }
 
-    /// Evict sessions and owners idle for at least `ttl`, returning their final
-    /// vectors for one last persist.
     pub(crate) fn evict_idle(&mut self, now: Instant, ttl: Duration) -> EvictionFlush {
         let stale_sessions: Vec<String> = self
             .sessions
@@ -435,7 +342,6 @@ impl PositionEngine {
         }
     }
 
-    /// Drain everything for a final flush (channel close / shutdown).
     pub(crate) fn drain_all(&mut self) -> EvictionFlush {
         let sessions = self
             .sessions
@@ -466,9 +372,7 @@ mod tests {
     #[test]
     fn substance_units_prefers_tokens_then_length_floored() {
         assert_eq!(substance_units(Some(120), ""), 120.0);
-        // 8 chars / 4 = 2.0
         assert_eq!(substance_units(None, "abcdefgh"), 2.0);
-        // Floor at 1.0 for tiny/empty events.
         assert_eq!(substance_units(None, ""), 1.0);
         assert_eq!(substance_units(Some(0), "abcd"), 1.0);
     }
@@ -496,7 +400,6 @@ mod tests {
         let cfg = PositionConfig::default();
         let now = Instant::now();
 
-        // With a near-orthogonal second event, the slow anchor should be boosted.
         let mut boosted = PositionEngine::new(cfg.clone());
         boosted.register_session("s", None, None, now);
         boosted.fold("s", &[1.0, 0.0], 1.0, now);
@@ -504,8 +407,6 @@ mod tests {
         let slow_boosted = boosted.sessions["s"].slow.clone();
         let sim_boosted = cosine_similarity(&slow_boosted, &[0.0, 1.0]);
 
-        // A near-identical second event stays below the pivot threshold and
-        // moves the slow anchor only at the base rate.
         let mut calm = PositionEngine::new(cfg);
         calm.register_session("s", None, None, now);
         calm.fold("s", &[1.0, 0.0], 1.0, now);
@@ -513,8 +414,6 @@ mod tests {
         let slow_calm = calm.sessions["s"].slow.clone();
         let sim_calm = cosine_similarity(&slow_calm, &[0.0, 1.0]);
 
-        // The pivot event pulls the slow anchor far more toward the new
-        // direction than the calm event does.
         assert!(sim_boosted > 0.4, "boosted slow sim {sim_boosted}");
         assert!(sim_calm < 0.2, "calm slow sim {sim_calm}");
     }
@@ -538,22 +437,16 @@ mod tests {
             Some(vec![0.0, 5.0]),
             now,
         );
-        // Live position seeded to norm([0,5]) = [0,1].
         assert!(approx(&engine.sessions["s"].current_pos(), &[0.0, 1.0]));
-        // The owner summary is NOT seeded from current_pos — it reloads from its
-        // own persisted vector via seed_owner.
         assert!(engine.owners.is_empty());
     }
 
     #[test]
     fn summary_survives_evict_reload_losslessly() {
-        // Accumulated history is preserved across evict → reload because the raw
-        // weighted sum (not the unit centroid) is what's persisted. This is the
-        // fix for idle gaps resetting a node's summary to post-gap activity.
         let now = Instant::now();
         let mut engine = PositionEngine::new(PositionConfig::default());
         engine.register_session("s", Some("o".to_string()), None, now);
-        engine.fold("s", &[1.0, 0.0], 10.0, now); // heavy history toward [1,0]
+        engine.fold("s", &[1.0, 0.0], 10.0, now);
         let flush = engine.evict_idle(now, Duration::from_secs(0));
         let (_, persisted) = &flush.owners[0];
         assert!(
@@ -561,12 +454,10 @@ mod tests {
             "persisted raw sum {persisted:?}"
         );
 
-        // A fresh engine reloads the raw sum; a light event nudges it only slightly.
         let mut reloaded = PositionEngine::new(PositionConfig::default());
         reloaded.register_session("s2", Some("o".to_string()), None, now);
         reloaded.seed_owner("o", persisted.clone(), now);
         reloaded.fold("s2", &[0.0, 1.0], 1.0, now);
-        // norm([10,1]) — still dominated by reloaded history, not reset.
         let c = normalize(&reloaded.owners["o"].sum);
         assert!(c[0] > 0.95, "reloaded history should dominate, got {c:?}");
     }
@@ -579,7 +470,6 @@ mod tests {
         engine.fold("s", &[1.0, 0.0], 1.0, now);
         assert_eq!(engine.take_dirty_sessions().len(), 1);
         assert_eq!(engine.take_dirty_owners().len(), 1);
-        // Second drain with no new folds is empty.
         assert!(engine.take_dirty_sessions().is_empty());
         assert!(engine.take_dirty_owners().is_empty());
     }
@@ -590,7 +480,6 @@ mod tests {
         let now = Instant::now();
         engine.register_session("s", Some("owner".to_string()), None, now);
         engine.fold("s", &[1.0, 0.0], 1.0, now);
-        // ttl 0 → everything is at least 0 old → evicted.
         let flush = engine.evict_idle(now, Duration::from_secs(0));
         assert_eq!(flush.sessions.len(), 1);
         assert_eq!(flush.owners.len(), 1);

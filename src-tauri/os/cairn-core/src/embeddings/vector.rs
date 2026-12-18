@@ -1,14 +1,7 @@
-//! Pure vector helpers shared across embedding code.
-//!
-//! No model dependency — these survive the fastembed removal and back both the
-//! event-vibe path and the corpus recall path.
-
-/// Serialize an f32 embedding vector to little-endian bytes for BLOB storage.
 pub fn to_bytes(embedding: &[f32]) -> Vec<u8> {
     embedding.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
-/// Deserialize little-endian bytes back to an f32 vector.
 pub fn from_bytes(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
@@ -18,11 +11,6 @@ pub fn from_bytes(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Cosine similarity between two equal-length vectors.
-/// Returns a value in [-1.0, 1.0]; 0.0 if either vector is all zeros.
-/// The dot product of two equally long vectors: their cosine when both are
-/// of unit length. Eight running sums let the compiler vectorise it, which a
-/// single `f32` accumulator forbids.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut sums = [0.0f32; 8];
     let (a_lanes, a_rest) = a.as_chunks::<8>();
@@ -36,7 +24,6 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum::<f32>() + rest
 }
 
-/// `embedding` scaled to unit length; a zero vector stays zero.
 pub fn normalised(embedding: &[f32]) -> Vec<f32> {
     let norm = dot(embedding, embedding).sqrt();
     if norm == 0.0 {

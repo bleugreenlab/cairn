@@ -936,6 +936,13 @@ change: a refresh copies at most the last, partly filled chunk, and a query
 reads whatever snapshot is published without waiting on the keeper. Before
 the first load finishes the lane declines as warming.
 
+A separate 256-entry cache holds query vectors, not ranked results. The lane
+checks embedding health and a compatible published snapshot with vectors in
+scope before consulting the cache. Entries are keyed by selection generation,
+vector space, and exact query text. On a miss, the lane caches a successful
+query embedding only after checking its model and width against the snapshot
+and guarding the selection generation. Ranking still uses the current snapshot.
+
 ### One sweep serves both live and historical
 
 Because there is one construction there is one code path. A sweep pass takes

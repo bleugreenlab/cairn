@@ -1,63 +1,25 @@
-//! Vibe coloring: behavioral 2-axis color assignment from Cohere-space embeddings.
-//!
-//! Each assistant message is projected onto two orthogonal, behaviorally-grounded
-//! contrast axes learned from the real event corpus (96k+ assistant events,
-//! embedded with the production `cohere.embed-v4:0`):
-//!
-//! - **PHASE** (run-phase explore → ship): low = exploration/investigation,
-//!   high = completion/shipping. Linear-probe CV-AUC 0.905.
-//! - **FRICTION** (post-error tool-use friction): low = smooth, high = recovering
-//!   from tool errors. CV-AUC 0.875, orthogonal to PHASE (cos −0.006).
-//!
-//! Each projection is **percentile-rank-normalized** against the empirical corpus
-//! distribution — the embedding cone makes absolute cosine useless for saturation
-//! — into `[0,1]`, then mapped to an OKLCH color: PHASE drives the base hue
-//! (indigo → green) and FRICTION bends the hue toward red while raising chroma and
-//! darkening lightness, so tool-use friction *pops* in the skyline.
-//!
-//! Axes are directions in one model's space at one width. The Cohere v4 set
-//! is bundled as `vibe_axes.json` (regenerate with
-//! `examples/compute_vibe_axes.rs`); every other model's set is learned from
-//! the workspace's own history ([`super::vibe_recompute`]) and stored in
-//! `vibe_axes`. [`VibeState`] holds every set it knows, and an event is
-//! coloured only by the set of the space its vector came from.
-
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
 use super::vector::cosine_similarity;
 
-// ===== color ramp constants (provisional / tunable) =====
-//
-// PHASE sets the base hue along the indigo→green arc; FRICTION pulls it toward
-// red and raises chroma + darkens lightness so friction stands out.
-const H_EXPLORE: f32 = 265.0; // indigo/blue at phase01 = 0 (explore)
-const H_SHIP: f32 = 150.0; // green at phase01 = 1 (ship)
-const H_FRICTION: f32 = 28.0; // red target as friction rises
-const W_HUE: f32 = 0.85; // max fraction of the way to red at friction01 = 1
-const C_CALM: f32 = 0.06; // chroma at friction01 = 0 (muted phase hue)
-const C_HOT: f32 = 0.21; // chroma at friction01 = 1 (friction pops)
-const L_CALM: f32 = 0.72; // lightness at friction01 = 0
-const L_HOT: f32 = 0.62; // lightness at friction01 = 1 (slightly darker/alarming)
+const H_EXPLORE: f32 = 265.0;
+const H_SHIP: f32 = 150.0;
+const H_FRICTION: f32 = 28.0;
+const W_HUE: f32 = 0.85;
+const C_CALM: f32 = 0.06;
+const C_HOT: f32 = 0.21;
+const L_CALM: f32 = 0.72;
+const L_HOT: f32 = 0.62;
 
-/// A behaviorally-grounded contrast axis: a unit direction in embedding space
-/// plus the empirical percentile breakpoints of corpus projections onto it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VibeAxis {
-    /// Axis name (`"phase"` | `"friction"`).
     pub name: String,
-    /// Unit contrast vector (`norm(mean(pos) - mean(neg))`), as wide as the
-    /// space it was learned in.
     pub vector: Vec<f32>,
-    /// 101 sorted breakpoints `p0..=p100` of the empirical projection
-    /// distribution, used to percentile-rank a new projection into `[0,1]`.
     pub percentiles: Vec<f32>,
 }
 
-/// The axes of one space: the model and width they were learned in. The
-/// bundled file, a stored `vibe_axes` row and the offline regenerator's output
-/// all have this shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AxisSet {
     pub model: String,
@@ -66,47 +28,30 @@ pub struct AxisSet {
 }
 
 impl AxisSet {
-    /// The bundled Cohere v4 set; `None` (logged) if it does not parse.
     pub fn bundled() -> Option<Self> {
         serde_json::from_str(BUNDLED_AXES)
             .map_err(|e| log::error!("Failed to parse bundled vibe axes: {e}"))
             .ok()
     }
 
-    /// An axis by name.
     pub fn axis(&self, name: &str) -> Option<&VibeAxis> {
         self.axes.iter().find(|a| a.name == name)
     }
 
-    /// Whether this set colours vectors stored under `model` at `dims`. An
-    /// unknown width (an offer that does not state it before asking) matches
-    /// on the model alone.
     pub fn covers(&self, model: &str, dims: Option<u32>) -> bool {
         self.model == model && dims.is_none_or(|dims| dims == self.dims)
     }
 }
 
-/// The result of assigning a vibe to an event: a CSS color plus the two
-/// percentile-ranked axis coordinates (persisted alongside the color, so richer
-/// frontend rendering can use them later).
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VibeAssignment {
     event_id: String,
     pub(crate) css_color: String,
-    /// PHASE coordinate in `[0,1]` (0 = explore, 1 = ship).
     pub(crate) phase: f32,
-    /// FRICTION coordinate in `[0,1]` (0 = smooth, 1 = post-error friction).
     pub(crate) friction: f32,
 }
 
-/// Every axis set known, ready for assignment: the bundled one, those stored
-/// in `vibe_axes`, and any the recompute adds while the app runs. A set is
-/// expected to hold a `phase` and a `friction` axis.
-///
-/// The axes are directions in one model's space at one width, the ones they
-/// were learned in. A vector from a space with no set projects onto any other
-/// set as noise, so it is not coloured at all (callers fall back to neutral).
 pub struct VibeState {
     sets: RwLock<Vec<AxisSet>>,
 }
@@ -116,20 +61,15 @@ pub(crate) fn axis_key(provider: &str, model: &str, dims: Option<u32>) -> String
     format!("axis:v1:{}:{provider}:{model}:{width}", provider.len())
 }
 
-/// Cohere-space contrast axes + percentile tables generated offline.
-/// Regenerate with `cargo run --example compute_vibe_axes --features internal-api`.
 const BUNDLED_AXES: &str = include_str!("vibe_axes.json");
 
 impl VibeState {
-    /// No sets at all: nothing is coloured until one is inserted.
     pub fn empty() -> Self {
         Self {
             sets: RwLock::new(Vec::new()),
         }
     }
 
-    /// Seeded with the bundled Cohere v4 set. A bundle that does not parse
-    /// leaves it empty, which colours nothing rather than panicking.
     pub fn from_bundled() -> Self {
         let state = Self::empty();
         if let Some(mut bundle) = AxisSet::bundled() {
@@ -149,15 +89,12 @@ impl VibeState {
         state
     }
 
-    /// Add `set`, replacing any set of the same model and width.
     pub fn insert(&self, set: AxisSet) {
         let mut sets = self.sets.write().unwrap_or_else(|e| e.into_inner());
         sets.retain(|held| !(held.model == set.model && held.dims == set.dims));
         sets.push(set);
     }
 
-    /// Whether a set colours vectors stored under `model` at `dims` (see
-    /// [`AxisSet::covers`]).
     pub fn covers(&self, model: &str, dims: Option<u32>) -> bool {
         self.sets
             .read()
@@ -166,10 +103,6 @@ impl VibeState {
             .any(|set| set.covers(model, dims))
     }
 
-    /// Assign a vibe color to a single embedding stored under `key`. Returns
-    /// `None` when no set was learned in the embedding's space, or the set
-    /// lacks the `phase` or `friction` axis (color falls back to neutral
-    /// upstream).
     pub(crate) fn assign_one(
         &self,
         event_id: &str,
@@ -185,9 +118,6 @@ impl VibeState {
         let phase_axis = set.axis("phase")?;
         let friction_axis = set.axis("friction")?;
 
-        // The axis is a unit vector and `cosine_similarity` normalizes the
-        // embedding, so this is the normalized projection the percentile tables
-        // were built from.
         let phase = percentile_rank(
             cosine_similarity(embedding, &phase_axis.vector),
             &phase_axis.percentiles,
@@ -206,10 +136,6 @@ impl VibeState {
     }
 }
 
-/// Map a projection value to its rank in `[0,1]` within the empirical percentile
-/// breakpoints (`breaks[i]` is the i-th percentile, `i` in `0..=100`). Clamps to
-/// the observed range, then linearly interpolates between the two bracketing
-/// percentiles. Returns 0.0 for a degenerate (< 2 point) table.
 fn percentile_rank(x: f32, breaks: &[f32]) -> f32 {
     if breaks.len() < 2 {
         return 0.0;
@@ -221,9 +147,6 @@ fn percentile_rank(x: f32, breaks: &[f32]) -> f32 {
     if x >= breaks[last] {
         return 1.0;
     }
-    // `breaks` is sorted ascending. `partition_point` returns the count of
-    // elements strictly less than `x` = the index of the first element >= `x`.
-    // Since `breaks[0] < x < breaks[last]`, `i` is in `1..=last`.
     let i = breaks.partition_point(|&b| b < x);
     let b0 = breaks[i - 1];
     let b1 = breaks[i];
@@ -235,10 +158,6 @@ fn percentile_rank(x: f32, breaks: &[f32]) -> f32 {
     ((i - 1) as f32 + frac) / last as f32
 }
 
-/// Map percentile-ranked PHASE and FRICTION coordinates (both in `[0,1]`) to
-/// OKLCH `(lightness, chroma, hue)`. PHASE sets the base hue (explore indigo →
-/// ship green); FRICTION bends the hue toward red and raises chroma while
-/// darkening lightness so tool-use friction stands out.
 fn color_components(phase01: f32, friction01: f32) -> (f32, f32, f32) {
     let phase01 = phase01.clamp(0.0, 1.0);
     let friction01 = friction01.clamp(0.0, 1.0);
@@ -249,14 +168,11 @@ fn color_components(phase01: f32, friction01: f32) -> (f32, f32, f32) {
     (light, chroma, hue)
 }
 
-/// Generate a CSS `oklch()` string for the given axis coordinates.
 fn color_for(phase01: f32, friction01: f32) -> String {
     let (light, chroma, hue) = color_components(phase01, friction01);
     format!("oklch({:.2} {:.3} {:.0})", light, chroma, hue)
 }
 
-/// Interpolate between two hue angles along the shorter arc, returning a value in
-/// `[0,360)`.
 fn shortarc_lerp(a: f32, b: f32, t: f32) -> f32 {
     let delta = ((b - a + 540.0) % 360.0) - 180.0;
     (a + delta * t).rem_euclid(360.0)
@@ -266,8 +182,6 @@ fn shortarc_lerp(a: f32, b: f32, t: f32) -> f32 {
 mod tests {
     use super::*;
 
-    /// A 101-point linear ramp from `lo` to `hi`, like a percentile table whose
-    /// rank is `(x - lo) / (hi - lo)`.
     fn ramp(lo: f32, hi: f32) -> Vec<f32> {
         (0..=100)
             .map(|i| lo + (hi - lo) * (i as f32 / 100.0))
@@ -342,7 +256,6 @@ mod tests {
                 &vector
             )
             .is_some());
-        // Same width, another model: its projection would be noise.
         assert!(state
             .assign_one("evt", &key("qwen/qwen3-embedding-4b", 1536), &vector)
             .is_none());
@@ -388,7 +301,6 @@ mod tests {
         let ship = state.assign_one("e", &key("qwen", 2), &[1.0, 0.0]).unwrap();
         assert!((ship.phase - 1.0).abs() < 1e-3);
 
-        // Inserting the same space again replaces its set.
         state.insert(qwen(vec![-1.0, 0.0]));
         let flipped = state.assign_one("e", &key("qwen", 2), &[1.0, 0.0]).unwrap();
         assert!(flipped.phase < 1e-3);
@@ -396,8 +308,6 @@ mod tests {
 
     #[test]
     fn assign_one_orders_phase_and_friction() {
-        // Synthetic orthogonal axes: phase along x, friction along y, each with a
-        // symmetric [-1,1] percentile ramp so rank ~ (proj + 1) / 2.
         let state = synthetic(vec![
             VibeAxis {
                 name: "phase".into(),
@@ -412,24 +322,19 @@ mod tests {
         ]);
         let space = key("m", 2);
 
-        // High phase (points along +x), neutral friction.
         let ship = state.assign_one("ship", &space, &[1.0, 0.0]).unwrap();
-        // Low phase (points along -x).
         let explore = state.assign_one("explore", &space, &[-1.0, 0.0]).unwrap();
         assert!(ship.phase > explore.phase);
         assert!((ship.phase - 1.0).abs() < 1e-3);
         assert!(explore.phase < 1e-3);
-        // Neutral friction (orthogonal to y) ranks mid.
         assert!((ship.friction - 0.5).abs() < 1e-2);
 
-        // High friction (points along +y) vs smooth (-y).
         let stuck = state.assign_one("stuck", &space, &[0.0, 1.0]).unwrap();
         let smooth = state.assign_one("smooth", &space, &[0.0, -1.0]).unwrap();
         assert!(stuck.friction > smooth.friction);
         assert!((stuck.friction - 1.0).abs() < 1e-3);
         assert!(smooth.friction < 1e-3);
 
-        // Friction raises chroma: the stuck event's color is more saturated.
         let (_, c_stuck, _) = color_components(stuck.phase, stuck.friction);
         let (_, c_smooth, _) = color_components(smooth.phase, smooth.friction);
         assert!(c_stuck > c_smooth);

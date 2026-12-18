@@ -1,38 +1,3 @@
-//! Async embedding worker.
-//!
-//! Drains `EmbedJob`s in small batches and routes them by variant:
-//!
-//! - `Event`: embed the text once, then use the resulting vector for up to two
-//!   purposes before discarding it. First, a **vibe color** — only for agent
-//!   content (`PositionKind::Agent`, or the legacy vibe-only replay path with no
-//!   position metadata), persisted in `event_vibes`, skipped when no vibe
-//!   axes are available. Second, **session position** — when the event
-//!   carries `PositionMeta`, fold the vector into the in-memory `PositionEngine`:
-//!   a per-session live position (persisted to `session_positions` each
-//!   batch) and a per-node/chat summary (persisted to `resource_embeddings` on a
-//!   coarse timer and on idle eviction). The vector itself is never persisted —
-//!   only the color and the folded state.
-//! - `ResetSpace`: the embedding space changed (see [`super::space`]); drop
-//!   every in-memory position and centroid without flushing them.
-//!
-//! Folded state belongs to one vector space. A position or centroid is seeded
-//! only from a stored row of the engine's space, and written only while that
-//! is still the selected offer's space, so a switch never mixes two models
-//! into one centroid.
-//! - `Resource`: embed the text and persist the vector in `resource_embeddings`
-//!   keyed by canonical cairn:// URI, for in-engine corpus recall. Independent
-//!   of vibe centroids.
-//! - `ResourceDelete`: remove the `resource_embeddings` row for a URI (no
-//!   network call).
-//!
-//! Per-URI ordering is preserved because all variants flow through one channel.
-//!
-//! The per-turn embedding sweep behind search's semantic lane starts alongside
-//! this worker (see `Orchestrator::start_embed_worker`) as a sibling task
-//! rather than another arm of this loop: it walks history in bounded passes,
-//! and this loop owes each incoming event its color and position fold promptly.
-//! See [`super::turns`].
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,32 +17,27 @@ use cairn_core_base::routing;
 use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::LocalDb;
 
-/// A unit of embedding work.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EmbedJob {
-    /// Embed event text. Color agent events; fold position when `position` is
-    /// present; discard the vector.
     Event {
         event_id: String,
         text: String,
-        /// Position metadata. `None` = vibe-only (legacy replay/recovery path):
-        /// the event is colored but contributes nothing to session position,
-        /// which avoids double-counting on re-embed.
         position: Option<PositionMeta>,
     },
-    /// Embed a corpus resource and persist its vector under `uri`.
-    Resource { uri: String, text: String },
-    /// Canonical issue work owns its deduplication claim through persistence.
-    Issue { request: Arc<IssueRequest> },
-    /// Remove the persisted vector for `uri`.
-    ResourceDelete { uri: String },
-    /// The stores moved to another vector space: forget every position held.
+    Resource {
+        uri: String,
+        text: String,
+    },
+    Issue {
+        request: Arc<IssueRequest>,
+    },
+    ResourceDelete {
+        uri: String,
+    },
     ResetSpace,
 }
 
 impl EmbedJob {
-    /// Build a resource job from `uri` and `text`, choosing a delete when the
-    /// text is empty or whitespace-only (e.g. a description cleared to blank).
     pub fn resource(uri: &str, text: String) -> Self {
         if text.trim().is_empty() {
             EmbedJob::ResourceDelete {
@@ -92,22 +52,16 @@ impl EmbedJob {
     }
 }
 
-/// Issue requests queued or in flight, by URI and source hash, each with
-/// whether anyone asked for it interactively.
 #[derive(Debug, Default)]
 struct IssueRequests {
     pending: HashMap<(String, String), Arc<AtomicBool>>,
 }
 
-/// Lifetime of one canonical issue request, independent of its readers' deadlines.
 #[derive(Debug)]
 pub struct IssueRequest {
     uri: String,
     text: String,
     hash: String,
-    /// Asked for by a producer or a reader rather than only by the resource
-    /// sweep. A sweep request that an interactive one coalesces into is
-    /// raised, so the filing is not left in the background lane.
     interactive: Arc<AtomicBool>,
     requests: Arc<Mutex<IssueRequests>>,
 }
@@ -127,7 +81,6 @@ impl Drop for IssueRequest {
     }
 }
 
-/// The single ingress for issue producers, sweep repairs and placement readers.
 #[derive(Clone)]
 pub struct EmbedSender {
     tx: tokio::sync::mpsc::UnboundedSender<EmbedJob>,
@@ -146,13 +99,10 @@ impl EmbedSender {
         )
     }
 
-    /// Queue `job` for someone who is waiting on it: a producer's write, a
-    /// filing's overlap check, a live event.
     pub fn send(&self, job: EmbedJob) -> Result<(), tokio::sync::mpsc::error::SendError<EmbedJob>> {
         self.enqueue(job, Lane::Interactive)
     }
 
-    /// Queue `job` for the resource sweep, which nobody waits on.
     pub(crate) fn send_background(
         &self,
         job: EmbedJob,
@@ -197,7 +147,6 @@ impl EmbedSender {
 }
 
 impl EmbedJob {
-    /// Whether only the resource sweep is waiting on this job.
     fn is_background(&self) -> bool {
         matches!(self, EmbedJob::Issue { request } if !request.interactive.load(Ordering::SeqCst))
     }
@@ -205,15 +154,9 @@ impl EmbedJob {
 
 const MAX_BATCH: usize = 64;
 const DEBOUNCE_MS: u64 = 50;
-/// How often to sweep for idle sessions and flush summary centroids.
 const IDLE_CHECK_SECS: u64 = 30;
-/// A session/owner untouched for this long is finalized and evicted.
 const IDLE_TTL_SECS: u64 = 300;
 
-/// Spawn the worker on the current tokio runtime. Exits when the channel closes.
-///
-/// `vibe_state` is optional: when absent, `Event` jobs are still embedded (and
-/// still fold into session position) but not colored.
 pub fn spawn_embed_worker(
     mut rx: UnboundedReceiver<EmbedJob>,
     embedder: Arc<dyn Embed>,
@@ -231,7 +174,6 @@ pub fn spawn_embed_worker(
             tokio::select! {
                 maybe_first = rx.recv() => {
                     let Some(first) = maybe_first else {
-                        // Channel closed: final flush of all in-memory state.
                         if let Ok(_guard) = embedder.guard_generation(engine_generation).await {
                             let active = embedder.active(Corpus::Resources);
                             apply_flush(&dbs.local, engine.drain_all(), active.as_ref()).await;
@@ -251,12 +193,6 @@ pub fn spawn_embed_worker(
                             }
                         }
                     }
-                    // The sweep's issue page goes in the background lane on a
-                    // task of its own, so the events and filings behind it in
-                    // the channel are not held for the whole page. It holds no
-                    // position state, and an issue vector is written only for
-                    // the text the issue still has, so order across the two
-                    // does not matter.
                     let (background, batch): (Vec<_>, Vec<_>) =
                         batch.into_iter().partition(EmbedJob::is_background);
                     let generation = embedder.generation();
@@ -306,8 +242,6 @@ pub fn spawn_embed_worker(
                     }
                 }
                 _ = idle.tick() => {
-                    // Finalize idle sessions/owners, then upsert summary
-                    // centroids for still-active owners on this coarse cadence.
                     let Ok(_guard) = embedder.guard_generation(engine_generation).await else {
                         continue;
                     };
@@ -327,7 +261,6 @@ pub fn spawn_embed_worker(
     });
 }
 
-/// A job that needs an embedding produced (Event or Resource).
 enum EmbedTarget {
     Event {
         event_id: String,
@@ -386,7 +319,6 @@ async fn process_batch(
     batch: Vec<EmbedJob>,
 ) {
     let db = dbs.local.as_ref();
-    // Deletes need no embedding — apply them directly.
     let mut targets: Vec<EmbedTarget> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     for job in batch {
@@ -408,7 +340,6 @@ async fn process_batch(
                     log::warn!("Failed to delete resource embedding for {}: {}", uri, e);
                 }
             }
-            // Nothing to embed, and one blank text would refuse the batch.
             EmbedJob::Event { text, .. } | EmbedJob::Resource { text, .. }
                 if text.trim().is_empty() => {}
             EmbedJob::Event {
@@ -537,11 +468,9 @@ async fn process_batch(
                                 }
                             }
                         }
-                        // Fold into session position (live + summary).
                         if let Some(meta) = position {
                             fold_event(engine, db, meta, vector).await;
                         }
-                        // Vector intentionally discarded after color + fold.
                     }
                     EmbedTarget::Issue { request } => {
                         if !issue_source_matches(dbs, request).await
@@ -586,17 +515,12 @@ async fn process_batch(
                 }
             }
 
-            // Flush live positions touched this batch (naturally debounced by
-            // the batch cadence). Summary centroids flush on the coarser timer.
             let space = (model.clone(), dims);
             for (session_id, pos) in engine.take_dirty_sessions() {
                 persist_current_pos(db, &session_id, &pos, &space).await;
             }
         }
-        // Not configured: colors stay neutral, vectors unwritten, and no
-        // position is built (nothing to fold).
         Err(EmbedFailure::Unconfigured | EmbedFailure::Superseded) => {}
-        // The gate has logged the outage once; this batch is dropped.
         Err(
             failure @ (EmbedFailure::Paused { .. }
             | EmbedFailure::Failed(_)
@@ -617,8 +541,6 @@ async fn process_batch(
     }
 }
 
-/// Color agent content and user turns (plus the legacy vibe-only replay path
-/// with no metadata); never color change signals.
 fn should_color(position: &Option<PositionMeta>) -> bool {
     position
         .as_ref()
@@ -646,18 +568,6 @@ async fn persist_event_vibe_for_event(
     Ok(event_db)
 }
 
-/// Fold one event vector into the engine, lazily registering the session on
-/// first sight. Registration resolves the owning node/chat URI and seeds the
-/// live position from any persisted position — one code path covering both
-/// fresh start (no persisted position) and resume (position reloaded rather
-/// than rebuilt). The owner summary is reloaded from its own persisted raw sum
-/// so idle gaps and restarts resume the running mean instead of resetting it.
-/// Both seeds are taken only from rows of the engine's space; a row from
-/// another is ignored, and overwritten by the next flush.
-///
-/// A transient error resolving the owner skips this event (it will retry on the
-/// next one) rather than caching a `None` owner for the session's lifetime,
-/// which would permanently disable its summary.
 async fn fold_event(
     engine: &mut PositionEngine,
     db: &LocalDb,
@@ -685,19 +595,13 @@ async fn fold_event(
             .ok()
             .flatten()
             .map(|bytes| vector::from_bytes(&bytes));
-        // Reload the owner's accumulated summary on first sight (idle eviction
-        // or restart cleared it from memory) so its history is not lost. A
-        // transient read error here defers the event (retry next) rather than
-        // starting the accumulator empty — which would later upsert a partial
-        // history over the good persisted sum (the same corruption as a reset).
-        // Ok(None) is the legitimate "no prior summary yet" case.
+        // WHY: Treating a reload error as an empty centroid would overwrite the persisted history on flush.
         if let Some(uri) = owner_uri.as_deref() {
             if !engine.has_owner(uri) {
                 match queries::get_resource_embedding_async(db, uri).await {
                     Ok(Some(record)) if record.model == model && record.dims == dims as i32 => {
                         engine.seed_owner(uri, vector::from_bytes(&record.embedding), now);
                     }
-                    // Absent, or another space's: the summary starts afresh.
                     Ok(_) => {}
                     Err(e) => {
                         log::warn!(
@@ -715,8 +619,6 @@ async fn fold_event(
     engine.fold(&meta.session_id, vector, meta.weight, now);
 }
 
-/// The engine's space, when it is still the selected offer's: state folded
-/// in a space the stores have since left is not written back.
 fn current_space<'a>(
     space: Option<&'a (String, u32)>,
     active: Option<&VectorKey>,
@@ -728,8 +630,6 @@ fn current_space<'a>(
         .flatten()
 }
 
-/// Persist the flushed sessions and owner centroids from an eviction/drain,
-/// when they are of the selected offer's space (`active`).
 async fn apply_flush(db: &LocalDb, flush: EvictionFlush, active: Option<&VectorKey>) {
     let Some(space) = current_space(flush.space.as_ref(), active) else {
         return;
@@ -752,9 +652,6 @@ async fn persist_current_pos(db: &LocalDb, session_id: &str, pos: &[f32], space:
     }
 }
 
-/// Store owner centroids under `space`, the `(model, dims)` of the vectors
-/// folded into them. With no space known nothing was folded, so there is
-/// nothing new to store.
 async fn upsert_owner_summaries(
     db: &LocalDb,
     owners: Vec<(String, Vec<f32>)>,
@@ -847,8 +744,6 @@ mod tests {
         source.answer(vec![Ok(())]);
         let embedder = source.embedder();
 
-        // A 130,000-character artifact of two-byte characters, a 50,000-character
-        // event, and a blank event that would otherwise refuse the batch.
         let artifact = "é".repeat(130_000);
         let event = "x".repeat(50_000);
         let removed = "cairn://skills/deleted";

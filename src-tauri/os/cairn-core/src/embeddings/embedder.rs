@@ -1,62 +1,3 @@
-//! The one door cairn-core embeds through, and the health gate in front of it.
-//!
-//! Every consumer (the turn sweep, search's query, the embed worker's events,
-//! resources and owner centroids, tenet evidence) embeds through [`Embed`].
-//! One selected offer answers for all of them, every text is held to one
-//! budget ([`super::EMBED_TEXT_BUDGET`]), and one gate decides whether a
-//! request is sent at all.
-//!
-//! ## The gate
-//!
-//! A provider that fails is left alone: the wait starts at [`FIRST_PAUSE`],
-//! doubles with each failed probe up to [`MAX_PAUSE`], and is never shorter
-//! than the provider's own `Retry-After`. While it waits, every consumer is
-//! told [`EmbedFailure::Paused`] and nothing is sent. Consumers failing
-//! together count as one failure, because a failure inside an open wait does
-//! not double it again. The first failure of an outage logs one warning on the
-//! [`HEALTH_TARGET`] target, and the first success after it logs one line, so
-//! an outage reads as two log lines rather than one per attempt. Retrying a
-//! transient failure inside one call is the facet's job (`cairn_models::embed`);
-//! the gate only paces calls.
-//!
-//! Two outcomes say nothing about the provider and leave the gate alone. A
-//! request refused as written ([`EmbedFailure::Rejected`]) is about its input.
-//! An offer this device holds no credential for ([`EmbedFailure::Unconfigured`])
-//! is an install that never signed in, which is not an outage: it is silent.
-//!
-//! The gate never falls back to another offer. Vectors from two models are not
-//! comparable, so a second model would be a second corpus.
-//!
-//! The gate's state lives in memory, in one [`EmbedGate`] the orchestrator
-//! holds, and [`Embed::health`] is the only way to read it.
-//!
-//! ## Lanes
-//!
-//! Every call names its [`Lane`]: interactive when someone is waiting on it
-//! (a search query, a new turn, a filing's overlap check), background when
-//! nobody is (the history walks, the resource sweep, learning vibe axes,
-//! tenet evidence). An interactive call is never queued on this side: it is
-//! admitted and sent at once, whatever is in flight. A background call is
-//! cut into the requests the facet would send
-//! ([`cairn_models::embed::request_ranges`]), and each request is admitted
-//! only while no interactive call is in flight and no other background
-//! request is. So the client never has more than one background request out,
-//! but an interactive call can still meet that one, and whatever it carries,
-//! queued ahead of it on the provider. Nothing here bounds that wait: a
-//! caller that cannot afford it bounds its own ([`Embed::embed_query`], which
-//! search calls with its deadline). A slot is held until the request settles,
-//! not until its caller stops waiting: the provider is busy until then
-//! either way.
-//!
-//! ## Queries
-//!
-//! [`Embed::embed_query`] is the interactive call with a deadline: one
-//! attempt, no retry, no wait for a model to load, and a request that times
-//! out at the deadline. A deployment that is not ready declines
-//! ([`EmbedFailure::NotReady`]); it never falls back to another model, since
-//! that would be another vector space. Neither a decline nor a deadline that
-//! ran out says the provider failed, so neither touches the gate.
-
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,38 +12,23 @@ pub use cairn_models::interface::embed::Purpose;
 
 use super::{truncate_chars, EMBED_TEXT_BUDGET};
 
-/// The log target the gate's outage and recovery lines are written to.
 pub const HEALTH_TARGET: &str = "embeddings::health";
-/// The wait after an outage's first failure.
 const FIRST_PAUSE: Duration = Duration::from_secs(30);
-/// The longest wait between probes of a provider that keeps failing.
 const MAX_PAUSE: Duration = Duration::from_secs(30 * 60);
 
-/// Who is waiting on an embedding call, which decides its place in the
-/// gate's queue. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
-    /// Someone is waiting: sent at once, ahead of any background request
-    /// not yet in flight.
     Interactive,
-    /// Nobody is waiting: one request in flight at a time, and only while
-    /// no interactive call is.
     Background,
 }
 
-/// Which stored corpus a request's vectors join. Each asks for its own width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Corpus {
-    /// Per-turn vectors behind search's semantic lane.
     Turns,
-    /// Recall vectors (issues, skills, artifacts, tenets, owner
-    /// centroids) and the event vectors folded into them.
     Resources,
 }
 
 impl Corpus {
-    /// The width this corpus asks for: a preference, so an offer that cannot
-    /// return it answers at its native width and that is what is stored.
     pub fn width(self) -> Width {
         Width::Preferred(match self {
             Self::Turns => 256,
@@ -111,18 +37,12 @@ impl Corpus {
     }
 }
 
-/// What a corpus's vectors are stored as: the model, and the width when it
-/// is known before asking (`None` when the offer does not state its native
-/// width).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorKey {
     pub model: String,
     pub dims: Option<u32>,
 }
 
-/// The vector space every stored vector shares: the offer that makes them and
-/// the width each corpus is stored at (`None` when the offer does not state
-/// it before asking). Recorded in `embedding_state`; see [`super::space`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbedSpace {
@@ -133,7 +53,6 @@ pub struct EmbedSpace {
 }
 
 impl EmbedSpace {
-    /// The key `corpus`'s vectors are stored under in this space.
     pub fn key(&self, corpus: Corpus) -> VectorKey {
         VectorKey {
             model: self.model.clone(),
@@ -145,44 +64,25 @@ impl EmbedSpace {
     }
 }
 
-/// One vector per text, in input order, and what they are stored under.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Embedded {
     pub vectors: Vec<Vec<f32>>,
     pub model: String,
-    /// The width measured on the reply, equal for every vector.
     pub dims: u32,
 }
 
-/// Why no vectors came back.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EmbedFailure {
-    /// The gate is closed after a failure; nothing was sent.
-    Paused {
-        retry_at: SystemTime,
-    },
-    /// The provider or the offer failed. The gate is now closed, and has
-    /// logged the outage once.
+    Paused { retry_at: SystemTime },
     Failed(String),
-    /// The request was refused as written (no texts, an empty text). It says
-    /// nothing about the provider, so nothing is paused.
     Rejected(String),
-    /// The selected offer has no credential on this device. Nothing was sent
-    /// and nothing is logged.
     Unconfigured,
     Superseded,
-    /// A query found the selected model's deployment not ready to serve.
-    /// Nothing was sent; the gate is untouched.
     NotReady(String),
-    /// A query did not embed within the deadline its caller gave. The gate
-    /// is untouched: a short deadline running out says nothing about the
-    /// provider's health.
     TimedOut(Duration),
 }
 
 impl EmbedFailure {
-    /// Whether this is about the provider rather than the request: a caller
-    /// that counts attempts against its input must not count these.
     pub fn is_provider_outcome(&self) -> bool {
         !matches!(self, Self::Rejected(_))
     }
@@ -212,24 +112,16 @@ impl fmt::Display for EmbedFailure {
     }
 }
 
-/// The gate's state, as a status read shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EmbedHealth {
-    /// Whether the selected offer has what it needs to be called. False is
-    /// "not configured", never "unavailable".
     pub configured: bool,
-    /// When the current outage began.
     pub unavailable_since: Option<SystemTime>,
     pub last_error: Option<String>,
-    /// When the next request may be sent.
     pub retry_at: Option<SystemTime>,
 }
 
-/// The door every embedding consumer uses.
 #[async_trait]
 pub trait Embed: Send + Sync {
-    /// Embed `texts` into `corpus`, each capped at the shared budget, in
-    /// `lane`'s place in the queue.
     async fn embed(
         &self,
         lane: Lane,
@@ -251,9 +143,6 @@ pub trait Embed: Send + Sync {
         self.embed(lane, corpus, purpose, texts).await
     }
 
-    /// Embed one search query into `corpus` within `within`: interactive,
-    /// one attempt, no wait for a model to load. Past `within` it answers
-    /// [`EmbedFailure::TimedOut`].
     async fn embed_query(
         &self,
         corpus: Corpus,
@@ -279,10 +168,7 @@ pub trait Embed: Send + Sync {
         }
         self.embed_query(corpus, text, within).await
     }
-    /// What `corpus` is stored as now; `None` when no offer is selected.
     fn active(&self, corpus: Corpus) -> Option<VectorKey>;
-    /// The space the selected offer embeds into; `None` when the selection
-    /// does not resolve to an offer (provider absent, no credential).
     fn space(&self) -> Option<EmbedSpace>;
     fn space_state(&self) -> Option<&super::space::SpaceState> {
         None
@@ -308,41 +194,28 @@ pub trait Embed: Send + Sync {
         }
     }
 
-    /// Whether a request would be sent now: configured, and not paused.
     fn ready(&self) -> bool;
-    /// Whether a background request is in flight now. Search records it
-    /// beside a query's timing, to tell a query queued behind background work
-    /// on the provider from a slow provider.
     fn background_in_flight(&self) -> bool {
         false
     }
     fn health(&self) -> EmbedHealth;
-    /// Forget any outage: the selection changed, so the old provider's
-    /// failures say nothing about the new one.
     fn reset_health(&self);
 }
 
-/// The selected offer, as the gate needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedEmbedOffer {
-    /// The catalog provider serving it (`cairn`, `ollama`, `custom-…`).
     pub provider: String,
-    /// The id stored vectors are labelled with.
     pub model: String,
     pub capabilities: EmbeddingCapabilities,
 }
 
-/// Where the gate's requests go: the one selected embedding offer.
 pub trait EmbedSource: Send + Sync {
     fn space_state(&self) -> Option<&super::space::SpaceState> {
         None
     }
 
-    /// The selection as an operator would name it (`cairn/cohere-embed-v4`).
     fn selection(&self) -> Option<String>;
-    /// Whether this device holds what the selected offer needs to be called.
     fn configured(&self) -> bool;
-    /// The selected offer, when the selection resolves to one.
     fn offer(&self) -> Option<SelectedEmbedOffer>;
     fn space(&self) -> Option<EmbedSpace> {
         self.offer().map(|offer| EmbedSpace {
@@ -352,15 +225,12 @@ pub trait EmbedSource: Send + Sync {
             model: offer.model,
         })
     }
-    /// Embed `request` on the selected offer. Blocking: it posts.
     fn embed(
         &self,
         selection: &str,
         request: &EmbedRequest,
         cancel: &AtomicBool,
     ) -> Result<Embeddings, EmbedError>;
-    /// Embed `request` once, within `within`, without waiting for the
-    /// offer's deployment to become ready. Blocking.
     fn embed_once(
         &self,
         selection: &str,
@@ -373,24 +243,20 @@ pub trait EmbedSource: Send + Sync {
     }
 }
 
-/// Why [`EmbedSource::embed_once`] produced nothing.
 #[derive(Debug)]
 pub enum Once {
-    /// The deployment is not ready; nothing was sent.
     NotReady(String),
     Failed(EmbedError),
 }
 
 #[derive(Debug, Default)]
 struct HealthState {
-    /// Failed probes in this outage; the wait doubles with each.
     failures: u32,
     unavailable_since: Option<SystemTime>,
     last_error: Option<String>,
     retry_at: Option<SystemTime>,
 }
 
-/// A change worth one log line.
 #[derive(Debug, Clone, PartialEq)]
 enum Transition {
     Unavailable {
@@ -404,12 +270,9 @@ enum Transition {
     },
 }
 
-/// What is in flight in each lane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Lanes {
-    /// Interactive calls admitted and not yet settled.
     interactive: usize,
-    /// Whether a background request is admitted and not yet settled.
     background: bool,
 }
 
@@ -419,8 +282,6 @@ impl Lanes {
     }
 }
 
-/// A place in one of the gate's lanes, given back when dropped: move it into
-/// whatever settles the request.
 #[derive(Debug)]
 pub struct LaneSlot {
     gate: Arc<EmbedGate>,
@@ -437,8 +298,6 @@ impl Drop for LaneSlot {
     }
 }
 
-/// The pause/backoff state and the lanes every consumer shares. One per
-/// orchestrator.
 #[derive(Debug)]
 pub struct EmbedGate {
     state: Mutex<HealthState>,
@@ -457,9 +316,6 @@ impl Default for EmbedGate {
 }
 
 impl EmbedGate {
-    /// Take a place in `lane`: at once for an interactive call, and for a
-    /// background request once no interactive call and no other background
-    /// request is admitted. Dropping the future while it waits takes nothing.
     pub async fn admit(self: &Arc<Self>, lane: Lane) -> LaneSlot {
         match lane {
             Lane::Interactive => self.lanes.send_modify(|lanes| lanes.interactive += 1),
@@ -475,8 +331,6 @@ impl EmbedGate {
                     if taken {
                         break;
                     }
-                    // The sender lives as long as `self`, so this only ends
-                    // when the lanes may admit a background request.
                     let _ = changes
                         .wait_for(Lanes::background_may_start)
                         .await
@@ -496,14 +350,10 @@ impl EmbedGate {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// When the gate is closed at `now`, the instant it opens.
     fn closed_until(&self, now: SystemTime) -> Option<SystemTime> {
         self.state().retry_at.filter(|at| *at > now)
     }
 
-    /// Record a failure at `now`. A failure inside an open wait (another
-    /// consumer's request, sent before the first failure closed the gate)
-    /// does not double it again.
     fn fail(
         &self,
         now: SystemTime,
@@ -532,7 +382,6 @@ impl EmbedGate {
         (retry_at, transition)
     }
 
-    /// Record a success at `now`, clearing any outage.
     fn succeed(&self, now: SystemTime) -> Option<Transition> {
         let mut state = self.state();
         let since = state.unavailable_since;
@@ -553,8 +402,6 @@ impl EmbedGate {
         }
     }
 
-    /// Clear the gate in place, open and with no outage on record. Silent:
-    /// the outage belonged to a selection that is no longer in use.
     pub fn reset(&self) {
         let mut current = self
             .current
@@ -583,8 +430,6 @@ impl RoutedSelection {
     }
 }
 
-/// [`Embed`] over the facet's `embed` verb, through one [`EmbedSource`],
-/// behind one [`EmbedGate`].
 pub struct FacetEmbedder {
     source: Arc<dyn EmbedSource>,
     gate: Arc<EmbedGate>,
@@ -596,10 +441,6 @@ impl FacetEmbedder {
     }
 }
 
-/// Record how a request went on the gate, log any change of state, and turn
-/// the facet's answer into the door's. Runs on the request's own blocking
-/// task, so a caller that stops waiting (search's deadline) still leaves the
-/// gate knowing.
 fn settle(
     selected: &RoutedSelection,
     gate: &EmbedGate,
@@ -651,7 +492,6 @@ fn settle(
     }
 }
 
-/// The one log line a change of state is worth.
 fn report(selection: &str, transition: Transition) {
     {
         match transition {
@@ -675,14 +515,6 @@ fn report(selection: &str, transition: Transition) {
     }
 }
 
-/// The most one text may carry, in bytes, on `capabilities` for `purpose`:
-/// the shared budget, or the offer's own per-request character bound when it
-/// is smaller, less the instruction prefix the facet puts in front of it.
-///
-/// A text over the offer's bound is refused by the provider every time it is
-/// sent, which would wedge a newest-first sweep on it; cutting it here is
-/// what keeps a smaller offer usable. Bytes bound characters from above, so a
-/// byte budget under a character bound always fits.
 fn text_budget(capabilities: Option<&EmbeddingCapabilities>, purpose: Purpose) -> usize {
     let Some(capabilities) = capabilities else {
         return EMBED_TEXT_BUDGET;
@@ -703,8 +535,6 @@ fn text_budget(capabilities: Option<&EmbeddingCapabilities>, purpose: Purpose) -
     bound.saturating_sub(prefix).max(1)
 }
 
-/// `texts` as they are sent: each cut to `budget` bytes on a character
-/// boundary. No texts, or a text with nothing but whitespace, is refused here.
 fn capped(texts: Vec<String>, budget: usize) -> Result<Vec<String>, EmbedFailure> {
     if texts.is_empty() {
         return Err(EmbedFailure::Rejected("there are no texts to embed".into()));
@@ -750,8 +580,6 @@ impl FacetEmbedder {
         Ok(selected)
     }
 
-    /// Send `texts` as one call in `lane`: admitted to the lane first, then
-    /// sent unless the gate closed while it waited.
     async fn send(
         &self,
         selected: &RoutedSelection,
@@ -781,7 +609,6 @@ impl FacetEmbedder {
         .await
         {
             Ok(settled) => settled,
-            // The request panicked before it could settle; record it here.
             Err(error) => settle(
                 selected,
                 &self.gate,
@@ -793,9 +620,6 @@ impl FacetEmbedder {
     }
 }
 
-/// How a query's one attempt went, on the gate: a deadline that ran out or a
-/// deployment not ready leaves it alone, and everything else settles as any
-/// request does.
 fn settle_once(
     selected: &RoutedSelection,
     gate: &EmbedGate,
@@ -861,9 +685,6 @@ impl Embed for FacetEmbedder {
             let result = source.embed_once(&selected.name, &request, within, &selected.retired);
             settle_once(&selected, &gate, result, within)
         });
-        // Resolving the route is bounded by nothing below this, so the
-        // caller's deadline is held here too; the attempt still settles the
-        // gate on its own task.
         match tokio::time::timeout(within, attempt).await {
             Ok(Ok(settled)) => settled,
             Ok(Err(error)) => Err(EmbedFailure::Failed(format!(
@@ -901,8 +722,6 @@ impl Embed for FacetEmbedder {
         if !self.source.configured() {
             return Err(EmbedFailure::Unconfigured);
         }
-        // A background call goes one provider request at a time, so the
-        // lanes are asked again between its requests.
         let whole = || std::iter::once(0..texts.len()).collect::<Vec<_>>();
         let ranges = match (lane, offer.as_ref()) {
             (Lane::Background, Some(offer)) => {
@@ -964,9 +783,6 @@ impl Embed for FacetEmbedder {
     }
 }
 
-/// The Cairn gateway reached with a device token held by the caller, outside
-/// any workspace: the door offline tools working on a copy of a database
-/// embed through. Its gate is its own.
 #[cfg(feature = "internal-api")]
 pub fn gateway_embedder(device_token: String) -> Arc<dyn Embed> {
     let api = cairn_core_base::api::ApiConfig::default();
@@ -1027,7 +843,6 @@ fn rfc3339(at: SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// A duration as an operator reads it: `11h 2m`, `4m 10s`, `30s`.
 fn span(duration: Duration) -> String {
     let seconds = duration.as_secs();
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -1038,8 +853,6 @@ fn span(duration: Duration) -> String {
     }
 }
 
-/// An [`Embed`] for tests: deterministic vectors for one `(model, dims)`, a
-/// scriptable failure per call, and a record of every request.
 #[cfg(test)]
 pub(crate) mod stub {
     use std::collections::VecDeque;
@@ -1050,22 +863,16 @@ pub(crate) mod stub {
 
     use super::*;
 
-    /// An [`EmbedSource`] answering from a script and recording every request
-    /// it was sent: drives a real [`FacetEmbedder`], gate and text budget
-    /// included. Its vectors are the gateway's model, three wide.
     pub(crate) struct ScriptedSource {
         selection: String,
         pub configured: AtomicBool,
-        /// When set, the next request blocks until its sender sends or drops.
         held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        /// What the offer declares; the gateway's unless a test says otherwise.
         pub capabilities: Mutex<EmbeddingCapabilities>,
         replies: Mutex<VecDeque<Result<(), EmbedError>>>,
         sent: Mutex<Vec<EmbedRequest>>,
     }
 
     impl ScriptedSource {
-        /// `selection` names the test, so its log lines are its own.
         pub(crate) fn new(selection: &str) -> Arc<Self> {
             Arc::new(Self {
                 selection: selection.to_string(),
@@ -1081,8 +888,6 @@ pub(crate) mod stub {
             self.replies.lock().unwrap().extend(replies);
         }
 
-        /// Hold the next request in flight until the returned sender sends
-        /// or is dropped.
         pub(crate) fn hold(&self) -> std::sync::mpsc::Sender<()> {
             let (release, held) = std::sync::mpsc::channel();
             *self.held.lock().unwrap() = Some(held);
@@ -1093,7 +898,6 @@ pub(crate) mod stub {
             self.sent.lock().unwrap().clone()
         }
 
-        /// A real embedder over this source, behind a gate of its own.
         pub(crate) fn embedder(self: &Arc<Self>) -> FacetEmbedder {
             FacetEmbedder::new(self.clone(), Arc::new(EmbedGate::default()))
         }
@@ -1140,7 +944,6 @@ pub(crate) mod stub {
         }
     }
 
-    /// One request the stub received.
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) struct Call {
         pub lane: Lane,
@@ -1149,7 +952,6 @@ pub(crate) mod stub {
         pub texts: Vec<String>,
     }
 
-    /// The offer a [`StubEmbed`] answers as.
     #[derive(Debug, Clone)]
     struct StubOffer {
         provider: String,
@@ -1158,9 +960,7 @@ pub(crate) mod stub {
     }
 
     pub(crate) struct StubEmbed {
-        /// The selected offer; `None` is a selection that does not resolve.
         offer: Mutex<Option<StubOffer>>,
-        /// Answers for the next calls, in order; `None` succeeds.
         script: Mutex<VecDeque<Option<EmbedFailure>>>,
         calls: Mutex<Vec<Call>>,
         vectors: std::collections::HashMap<String, Vec<f32>>,
@@ -1184,7 +984,6 @@ pub(crate) mod stub {
             }
         }
 
-        /// Script exact vectors by text, falling back to the length vector.
         pub(crate) fn with_vectors(
             mut self,
             vectors: std::collections::HashMap<String, Vec<f32>>,
@@ -1196,7 +995,6 @@ pub(crate) mod stub {
             self
         }
 
-        /// Switch the selected offer, as a settings change would.
         pub(crate) fn set_space(&self, provider: &str, model: &str, dims: u32) {
             *self.offer.lock().unwrap() = Some(StubOffer {
                 provider: provider.to_string(),
@@ -1205,7 +1003,6 @@ pub(crate) mod stub {
             });
         }
 
-        /// Make the selection unresolvable: a provider gone, a token missing.
         pub(crate) fn set_unresolved(&self) {
             *self.offer.lock().unwrap() = None;
         }
@@ -1218,25 +1015,20 @@ pub(crate) mod stub {
             self.offer.lock().unwrap().clone()
         }
 
-        /// A stub on an install with no embedding credential.
         pub(crate) fn unconfigured() -> Self {
             let stub = Self::cohere();
             stub.configured.store(false, Ordering::SeqCst);
             stub
         }
 
-        /// A stub labelled as the Cairn gateway's vectors are.
         pub(crate) fn cohere() -> Self {
             Self::new("cohere-embed-v4", 1536)
         }
 
-        /// Answer the next calls with these outcomes, in order.
         pub(crate) fn script(&self, outcomes: Vec<Option<EmbedFailure>>) {
             self.script.lock().unwrap().extend(outcomes);
         }
 
-        /// Close or open the gate: while paused, `ready` is false and every
-        /// call answers `Paused` without being recorded.
         pub(crate) fn set_paused(&self, paused: bool) {
             *self.paused.lock().unwrap() = paused;
         }
@@ -1245,7 +1037,6 @@ pub(crate) mod stub {
             self.calls.lock().unwrap().clone()
         }
 
-        /// The vector a text embeds to: its byte length, then ones.
         pub(crate) fn vector(&self, text: &str) -> Vec<f32> {
             if let Some(vector) = self.vectors.get(text) {
                 return vector.clone();
@@ -1365,7 +1156,6 @@ mod tests {
             .await
     }
 
-    /// Let the next request through as if its wait had elapsed.
     fn elapse(gate: &EmbedGate) {
         gate.state().retry_at = Some(SystemTime::UNIX_EPOCH);
     }
@@ -1400,7 +1190,6 @@ mod tests {
         assert!(health.last_error.unwrap().contains("HTTP 500"));
         assert!(!embedder.ready());
 
-        // Before the wait is over, nothing is sent.
         for _ in 0..3 {
             assert!(matches!(
                 embed_one(&embedder).await,
@@ -1409,7 +1198,6 @@ mod tests {
         }
         assert_eq!(source.sent().len(), 1);
 
-        // Probes that keep failing log nothing more.
         for _ in 0..3 {
             elapse(&gate);
             source.answer(vec![Err(http(500, None))]);
@@ -1418,7 +1206,6 @@ mod tests {
         let logged = lines("gate-outage");
         assert_eq!(logged.len(), 1, "{logged:?}");
 
-        // The first success clears the outage and says so once.
         elapse(&gate);
         source.answer(vec![Ok(()), Ok(())]);
         let embedded = embed_one(&embedder).await.unwrap();
@@ -1447,14 +1234,10 @@ mod tests {
         source.answer(vec![Err(http(500, None))]);
         let (embedder, _) = gated(&source);
 
-        // Search's deadline: the caller drops the call while it is in flight.
-        // The source is held, so the deadline always comes first.
         let cut = tokio::time::timeout(Duration::from_millis(50), embed_one(&embedder)).await;
         assert!(cut.is_err(), "the call outlasted the deadline");
         assert_eq!(embedder.health().unavailable_since, None, "still in flight");
 
-        // The request finishes on its own and settles the gate. The log line
-        // is written after the gate's state, so it is the end state to await.
         release.send(()).unwrap();
         for _ in 0..500 {
             if !lines("gate-cancelled").is_empty() {
@@ -1487,8 +1270,6 @@ mod tests {
     async fn retry_after_is_the_shortest_wait() {
         let source = Scripted::new("gate-retry-after");
         let (embedder, _) = gated(&source);
-        // The gateway's throttle asks for 60 s; the facet hands it back
-        // rather than sleeping on it, and the gate honours it.
         source.answer(vec![Err(http(429, Some(600)))]);
         embed_one(&embedder).await.unwrap_err();
         assert!(wait(&embedder.health()) >= Duration::from_secs(600));
@@ -1499,7 +1280,6 @@ mod tests {
         let source = Scripted::new("gate-concurrent");
         let gate = Arc::new(EmbedGate::default());
         let now = SystemTime::now();
-        // Three consumers each sent before the first failure closed the gate.
         for _ in 0..3 {
             gate.fail(now, "HTTP 500", None);
         }
@@ -1519,7 +1299,6 @@ mod tests {
             embed_one(&embedder).await,
             Err(EmbedFailure::Rejected("text 0 is too long".into()))
         );
-        // An empty text is refused before anything is sent.
         assert!(matches!(
             embedder
                 .embed(
@@ -1555,7 +1334,6 @@ mod tests {
         let source = Scripted::new("gate-caps");
         let (embedder, _) = gated(&source);
         source.answer(vec![Ok(())]);
-        // A three-byte character straddles the budget.
         let long = format!(
             "{}✓{}",
             "a".repeat(EMBED_TEXT_BUDGET - 1),
@@ -1615,10 +1393,6 @@ mod tests {
         assert_eq!(sent[1].texts[0].len(), 1000 - "q: ".len());
     }
 
-    /// One embedding server: it serves one request at a time, in the order
-    /// they reach it, and holds the first until released. Records the first
-    /// text of each request it served, and the most background requests
-    /// (texts not starting with `q`) it ever had at once.
     struct OneServer {
         serving: std::sync::Mutex<()>,
         served: std::sync::Mutex<Vec<String>>,
@@ -1637,7 +1411,6 @@ mod tests {
             Some(SelectedEmbedOffer {
                 provider: "cairn".into(),
                 model: "cohere-embed-v4".into(),
-                // One text per request, so a call of n texts is n requests.
                 capabilities: EmbeddingCapabilities {
                     limits: cairn_models::types::embedding::BatchLimits {
                         max_texts: Some(1),
@@ -1682,9 +1455,6 @@ mod tests {
         }
     }
 
-    /// A query meets a background request held on the provider: it is
-    /// admitted at once, its caller has an answer within the deadline, and a
-    /// deadline running out pauses nobody.
     #[tokio::test(flavor = "multi_thread")]
     async fn background_embedding_cannot_hold_a_query_past_the_deadline() {
         let (release, held) = std::sync::mpsc::channel();
@@ -1794,8 +1564,6 @@ mod tests {
         let gate = Arc::new(EmbedGate::default());
         let embedder = Arc::new(FacetEmbedder::new(server.clone(), gate.clone()));
 
-        // Two walks with history to embed, each call four requests long:
-        // enough to keep the server busy for as long as they are allowed.
         let walk = |prefix: &'static str| {
             let embedder = embedder.clone();
             cairn_common::task::spawn(async move {
@@ -1809,7 +1577,6 @@ mod tests {
         let (turns, resources) = (walk("t"), walk("r"));
         until(|| server.served.lock().unwrap().len() == 1).await;
 
-        // A search query arrives while the server holds a background request.
         let query = {
             let embedder = embedder.clone();
             cairn_common::task::spawn(async move {
@@ -1861,7 +1628,6 @@ mod tests {
                 ..EmbedHealth::default()
             }
         );
-        // The next failure is the first of a new outage.
         source.answer(vec![Err(http(500, None))]);
         embed_one(&embedder).await.unwrap_err();
         assert_eq!(wait(&embedder.health()), FIRST_PAUSE);

@@ -1,87 +1,3 @@
-//! Learning vibe axes for whichever embedding model is active, from this
-//! workspace's own history.
-//!
-//! Axes are directions in one model's space ([`super::vibes`]). Cohere v4's
-//! ship bundled; any other model's are learned here the first time it is
-//! active, and stored in `vibe_axes` keyed by `(model, dims)`, so switching
-//! back to a model finds its axes and learns nothing again. Until a set
-//! exists, new events in that space get no colour; colours already stored
-//! (`event_vibes`) are never touched, because the axes are defined by
-//! behaviour, so a colour from one model means about what it does in another.
-//!
-//! ## One recompute
-//!
-//! Per-event vectors are discarded once coloured, so learning axes means
-//! embedding a sample of history again:
-//!
-//! 1. **Sample.** Visit runs in random order, label each assistant event that
-//!    carries prose by where it sits in its run ([`super::vibe_axes`]), and
-//!    keep a uniform reservoir per class plus one regardless of class for the
-//!    percentile population. Uniform over the visited runs' events, the
-//!    reservoirs do not over-weight short runs; visiting at least
-//!    [`Budget::min_runs`] runs keeps one long run from being a whole class.
-//!    The drawn sample is written to `vibe_axis_samples` in one transaction.
-//! 2. **Embed.** Chunk by chunk through the shared [`super::Embed`] door,
-//!    behind its health gate, as documents in the resource corpus (the space
-//!    the embed worker colours events in), each chunk's vectors persisted
-//!    before the next is sent. A restart resumes at the first row without a
-//!    vector; a failure costs one chunk. Chunks are paced ([`Budget::pause`])
-//!    so the re-embed sweeps running beside a switch keep most of the
-//!    provider.
-//! 3. **Compute** ([`super::vibe_axes::compute_axes`]), store the set, delete
-//!    the sample, and hand the set to the live [`VibeState`].
-//!
-//! ## How big a sample
-//!
-//! The shipped axes separate their classes with cross-validated AUC 0.905
-//! (PHASE) and 0.875 (FRICTION): `d' = sqrt(2) * probit(AUC)` of about 1.85
-//! and 1.63 standard deviations along the axis, where corpus projections
-//! spread about 0.10, so the class means sit about `|delta| = 0.17` apart. A
-//! mean-difference axis estimated from `n` unit vectors per class is off by
-//! noise of squared norm about `2 * tr(S) / n`, where `tr(S)`, the
-//! within-class variance, is about `1 - |mean|^2`, near 0.65 for an embedding
-//! cone. Its cosine with the true axis is then about
-//! `|delta| / sqrt(|delta|^2 + 1.3 / n)`, and the AUC it keeps about
-//! `probit^-1(d' * cos / sqrt(2))`:
-//!
-//! | n per class | cosine | PHASE AUC | FRICTION AUC |
-//! |---|---|---|---|
-//! | 50 | 0.73 | 0.83 | 0.80 |
-//! | 100 | 0.83 | 0.86 | 0.83 |
-//! | 400 | 0.95 | 0.89 | 0.86 |
-//! | 800 | 0.97 | 0.90 | 0.87 |
-//!
-//! So [`Budget::DEFAULT`] aims for 400 per class, within about 0.01 AUC of
-//! the shipped axes, and refuses below 100, where an axis has lost about a
-//! third of its separation and falls away quickly.
-//!
-//! Measured on 2026-10-28, that estimate is optimistic. A recompute on Cohere v4
-//! over a copy of a mature workspace drew 199/172 events for PHASE and 100/672
-//! for FRICTION. Its axes had cosine 0.66 and 0.58 with the shipped ones,
-//! where the table predicts about 0.85. Either the noise is several times what
-//! the estimate assumes, or part of the gap is drift between the research
-//! corpus the bundle came from and today's history; a cosine with the shipped
-//! axes cannot tell the two apart. Read as noise alone, 400 per class gives
-//! about 0.75. The projection spreads did match the shipped tables closely.
-//! `compute_vibe_axes --split-half` tells the two causes apart.
-//!
-//! The percentile population is 1,000 events, which puts a rank within about 1.6 points at the median
-//! (`sqrt(0.25 / 1000)`). Classes overlap, so one recompute embeds at most
-//! about 2,600 texts; free on a local server, cents on a remote one.
-//!
-//! ## Not enough history
-//!
-//! A workspace whose history cannot fill every class to the minimum stores
-//! nothing; its colours stay neutral, the progress says so with the counts
-//! found, and the sample is drawn again after [`NOT_ENOUGH_RETRY_SECS`] as
-//! history grows.
-//!
-//! ## Consent
-//!
-//! History is sent to the provider, so the sample is scoped like the turn
-//! sweep's: every run with consent, and without it only runs with a turn at
-//! or after this install's boundary (see [`super::turns::Scope`]).
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -105,33 +21,19 @@ use super::vibes::{AxisSet, VibeState};
 use super::{extract_embeddable_text, vector};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// The log target a recompute reports on.
 pub const VIBES_TARGET: &str = "embeddings::vibes";
-/// The wait between checks once the active space has axes, or has no offer.
 const IDLE_SECS: u64 = 60;
-/// The wait after a storage failure.
 const RETRY_SECS: u64 = 300;
-/// How long a "not enough history" verdict stands before sampling again.
 const NOT_ENOUGH_RETRY_SECS: u64 = 3600;
 
-/// How much one recompute samples, and the least it trusts. See the module
-/// docs for why [`Budget::DEFAULT`] is what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
-    /// Events kept per class.
     pub per_class: usize,
-    /// Events kept regardless of class, for the percentile tables.
     pub distribution: usize,
-    /// Fewer embedded events than this in any class, or in the percentile
-    /// population, and no axes are stored.
     pub min_per_class: u64,
-    /// Runs visited before the reservoirs may be called full.
     pub min_runs: usize,
-    /// Runs visited at most.
     pub max_runs: usize,
-    /// Texts per embedding call.
     pub chunk: usize,
-    /// The wait after each embedded chunk.
     pub pause: Duration,
 }
 
@@ -147,18 +49,15 @@ impl Budget {
     };
 }
 
-/// Where learning the active space's axes stands.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum VibeAxesProgress {
-    /// The active space has axes; new events are coloured.
     Ready,
-    /// Drawing the sample from history.
     Sampling,
-    /// Embedding the sample: `embedded` of `total` events hold a vector.
-    Embedding { embedded: u64, total: u64 },
-    /// History is too thin to trust: `counts` is what was found, each class
-    /// needs `needed`. Sampled again at `retry_at` (epoch milliseconds).
+    Embedding {
+        embedded: u64,
+        total: u64,
+    },
     #[serde(rename_all = "camelCase")]
     NotEnoughHistory {
         counts: ClassCounts,
@@ -167,8 +66,6 @@ pub enum VibeAxesProgress {
     },
 }
 
-/// Run the recompute forever on the current tokio runtime, beside the
-/// re-embed sweeps. `consented` is `Orchestrator::history_consented`.
 pub fn spawn_vibe_axes_recompute(
     keeper: Arc<SpaceKeeper>,
     vibes: Arc<VibeState>,
@@ -183,15 +80,6 @@ pub fn spawn_vibe_axes_recompute(
     });
 }
 
-/// Step until the active space's axes are learned or refused: the offline
-/// regenerator (`examples/compute_vibe_axes.rs`) runs exactly the app's
-/// recompute this way, over a copy of a workspace database. It stops at the
-/// first provider failure rather than waiting out the gate, because an
-/// offline run must not keep spending a quota the operator's own install
-/// needs. A stopped run's sample, with whatever was embedded, stays in the
-/// copy and a rerun resumes from it; once a set is stored, `store_axes`
-/// deletes the sample in the same transaction, by design, so a finished run
-/// leaves no per-event vectors behind.
 pub async fn learn_until_settled(
     keeper: &SpaceKeeper,
     vibes: &VibeState,
@@ -217,12 +105,6 @@ pub async fn learn_until_settled(
     }
 }
 
-/// Draw and embed a sample exactly as the recompute does, then return it
-/// rather than computing and storing a set: the regenerator's `--split-half`
-/// measurement, which must store nothing. The sample stays in
-/// `vibe_axis_samples`, so a later recompute over the same copy reuses its
-/// vectors. Stops at the first provider failure, like
-/// [`learn_until_settled`].
 pub async fn embed_sample(
     keeper: &SpaceKeeper,
     consented: bool,
@@ -278,8 +160,6 @@ fn now_millis() -> i64 {
         .map_or(0, |since| since.as_millis() as i64)
 }
 
-/// One look at the active space: learn its axes if it has none. Returns how
-/// long to wait before the next look, in seconds.
 pub(crate) async fn step(
     keeper: &SpaceKeeper,
     vibes: &VibeState,
@@ -367,7 +247,6 @@ pub(crate) async fn step(
             NOT_ENOUGH_RETRY_SECS
         }
         Ok(Outcome::Wait(seconds)) => seconds,
-        // `Finish::Store` never hands the sample back.
         Ok(Outcome::Superseded | Outcome::Embedded(_)) => 1,
         Err(error) => {
             log::warn!(target: VIBES_TARGET, "vibe axes: storage failed: {error}");
@@ -376,27 +255,20 @@ pub(crate) async fn step(
     }
 }
 
-/// What a recompute does once its sample is embedded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Finish {
-    /// Compute the set, store it, and drop the sample: the app.
     Store,
-    /// Hand the embedded sample back and store nothing: a measurement.
     Return,
 }
 
 enum Outcome {
     Stored(AxisSet),
-    /// The embedded sample, under [`Finish::Return`].
     Embedded(Vec<Sample>),
     NotEnough(ClassCounts),
-    /// The provider is paused, or refused; come back after this many seconds.
     Wait(u64),
-    /// The space changed under the recompute; look again.
     Superseded,
 }
 
-/// One sampled event as `vibe_axis_samples` holds it.
 #[derive(Debug, Clone, PartialEq)]
 struct SampleRow {
     event_id: String,
@@ -406,8 +278,6 @@ struct SampleRow {
     dims: Option<u32>,
 }
 
-/// The space a recompute learns for, as the keeper held it when the recompute
-/// began; once the keeper's generation moves on, the recompute is superseded.
 struct Target<'a> {
     axes_key: &'a str,
     embedder: &'a dyn Embed,
@@ -464,8 +334,6 @@ async fn recompute(
             .iter()
             .filter_map(|id| texts.get(id).map(|text| (id.clone(), text.clone())))
             .unzip();
-        // An event gone, or archived and carrying no prose once restored,
-        // leaves the sample.
         let unreadable: Vec<String> = pending.into_iter().filter(|id| !ids.contains(id)).collect();
         if !unreadable.is_empty() {
             let Some(_guard) = keeper.guard(generation).await else {
@@ -498,7 +366,6 @@ async fn recompute(
                 if reply.model != model {
                     return Ok(Outcome::Superseded);
                 }
-                // A width that moved mid-sample is a new space: start over.
                 if rows
                     .iter()
                     .any(|row| row.dims.is_some_and(|dims| dims != reply.dims))
@@ -527,10 +394,6 @@ async fn recompute(
             ) => {
                 return Ok(Outcome::Wait(gate_wait(embedder)));
             }
-            // Refused as written: this offer will not embed these events, and
-            // asking again would be refused again, so they leave the sample.
-            // Should the offer refuse everything, the sample drains to below
-            // the minimum and reads as not enough history.
             Err(EmbedFailure::Rejected(reason)) => {
                 log::warn!(
                     target: VIBES_TARGET,
@@ -581,9 +444,6 @@ async fn recompute(
     }
 }
 
-// ===== sampling =====
-
-/// A uniform sample of at most `cap` of everything offered (Algorithm R).
 struct Reservoir<T> {
     cap: usize,
     seen: usize,
@@ -616,26 +476,18 @@ impl<T> Reservoir<T> {
     }
 }
 
-/// One event of a run, as labelling needs it.
 struct Step {
     id: String,
     is_error: bool,
-    /// An assistant event that carries (or, archived, may carry) prose.
     candidate: bool,
 }
 
-/// Draw a labelled sample from the runs in scope.
 async fn draw_sample(
     db: &LocalDb,
     since: Option<i64>,
     budget: Budget,
     rng: &mut StdRng,
 ) -> DbResult<Vec<SampleRow>> {
-    // An archived run's events are no longer hot, so `run_steps` would read it
-    // as empty and the sample would silently shrink by every run archived.
-    // Its colours are kept with it; the sample is drawn from the runs whose
-    // events can still be read.
-    // Qualified: inside the predicate a bare `run_id` names the mapping's own.
     let archived = |run: &str| {
         if db.has_evicted_history() {
             archived_run_sql(db, run)
@@ -667,7 +519,6 @@ async fn draw_sample(
     };
     runs.shuffle(rng);
 
-    // Reservoirs per class: phase +/-, friction +/-.
     let mut classes: [Reservoir<(String, RunPosition)>; 4] =
         std::array::from_fn(|_| Reservoir::new(budget.per_class));
     let mut distribution = Reservoir::new(budget.distribution);
@@ -700,7 +551,6 @@ async fn draw_sample(
         tokio::task::yield_now().await;
     }
 
-    // An event drawn by several reservoirs is embedded once.
     let mut chosen: HashMap<String, (RunPosition, bool)> = HashMap::new();
     for (event_id, position) in classes.into_iter().flat_map(|reservoir| reservoir.kept) {
         chosen.entry(event_id).or_insert((position, false));
@@ -722,12 +572,6 @@ async fn draw_sample(
     Ok(rows)
 }
 
-/// Every event of `run_id` in order, reading only what labelling needs: a
-/// stored event's error flag and whether it has prose come from SQL, so a
-/// large tool result is never loaded; an archived tool result or assistant
-/// event is restored to read them. Most of a mature workspace's history is
-/// archived, so treating an archived assistant event as prose unread would
-/// draw a sample that is mostly tool calls with nothing to embed.
 async fn run_steps(db: &LocalDb, run_id: &str) -> DbResult<Vec<Step>> {
     let rows = db
         .query_all(
@@ -784,8 +628,6 @@ async fn run_steps(db: &LocalDb, run_id: &str) -> DbResult<Vec<Step>> {
         .collect())
 }
 
-/// The sample's id locator and hot bodies are one indexed statement per page.
-/// Source selection is primed once across all selected runs, after release.
 fn vibe_events_sql(count: usize) -> String {
     let placeholders = (1..=count)
         .map(|index| format!("?{index}"))
@@ -822,12 +664,6 @@ async fn load_events(
         .collect())
 }
 
-/// The embeddable text of each of `ids` that has any.
-///
-/// A sample names its events by id alone, so each event's run is looked up from
-/// its hot row. An event with no hot row leaves the sample, whether it was
-/// deleted or evicted, which is what the sample already does with an event it
-/// cannot read.
 async fn load_texts(db: &LocalDb, ids: &[String]) -> DbResult<HashMap<String, String>> {
     let mut texts = HashMap::new();
     let mut history = HistoryReader::new(db);
@@ -841,8 +677,6 @@ async fn load_texts(db: &LocalDb, ids: &[String]) -> DbResult<HashMap<String, St
     }
     Ok(texts)
 }
-
-// ===== storage =====
 
 async fn load_samples(db: &LocalDb, model: &str) -> DbResult<Vec<SampleRow>> {
     db.query_all(
@@ -943,8 +777,6 @@ async fn clear_samples(db: &LocalDb, model: &str) -> DbResult<()> {
     Ok(())
 }
 
-/// Store `set` under its `(model, dims)`, replacing any set there, and drop
-/// the sample it was learned from, in one transaction.
 async fn store_axes(db: &LocalDb, set: &AxisSet, counts: &ClassCounts) -> DbResult<()> {
     let axes = serde_json::to_string(set).unwrap_or_default();
     let counts = serde_json::to_string(counts).unwrap_or_default();
@@ -971,8 +803,6 @@ async fn store_axes(db: &LocalDb, set: &AxisSet, counts: &ClassCounts) -> DbResu
     .await
 }
 
-/// Every set stored in `vibe_axes`, for [`VibeState`] at startup. A row that
-/// does not parse is skipped (and logged): its space recomputes.
 pub async fn load_stored_axes(db: &LocalDb) -> DbResult<Vec<AxisSet>> {
     let rows = db
         .query_all("SELECT model, dims, axes FROM vibe_axes", (), |row| {
@@ -1040,8 +870,6 @@ mod tests {
         archive_for_test(&db).await;
         seed_hot_tail(&db, "sample").await;
 
-        // One run per draw: were the archived runs still listed, some seeds
-        // would spend the draw on a run with no hot events and come back empty.
         let budget = Budget {
             min_runs: 1,
             max_runs: 1,
@@ -1062,7 +890,6 @@ mod tests {
         }
     }
 
-    /// Seed run `run_id` with one event per `(event_type, data)`, in order.
     async fn seed_run(db: &LocalDb, run_id: &str, events: &[(&str, serde_json::Value)]) {
         db.execute(
             "INSERT INTO runs(id, project_id, status, session_id, created_at, updated_at)
@@ -1089,8 +916,6 @@ mod tests {
         }
     }
 
-    /// A 40-event run alternating assistant prose and tool results, with
-    /// errored results at 11 and 31: every class has members in every run.
     async fn seed_history(db: &LocalDb, runs: usize) {
         for run in 0..runs {
             let events: Vec<(&str, serde_json::Value)> = (0..40)
@@ -1129,7 +954,6 @@ mod tests {
             panic!("{:?}", keeper.vibe_progress());
         };
         assert_eq!(needed, BUDGET.min_per_class);
-        // One run holds two events after an error, below the minimum of 4.
         assert_eq!(counts.friction_positive, 2);
         assert_eq!(counts.phase_positive, 3);
         assert!(!vibes.covers("local-m", Some(4)));
@@ -1140,7 +964,6 @@ mod tests {
             0
         );
 
-        // The verdict stands until its retry time rather than resampling.
         let wait = step(&keeper, &vibes, true, BUDGET, &mut rng()).await;
         assert!(wait > 60 && wait <= NOT_ENOUGH_RETRY_SECS, "{wait}");
     }
@@ -1230,7 +1053,6 @@ mod tests {
             ],
         )
         .await;
-        // Marked archived with an inline form that is no zstd payload.
         db.execute("UPDATE events SET storage_mode = 'zstd'", ())
             .await
             .unwrap();

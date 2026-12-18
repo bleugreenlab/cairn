@@ -1,15 +1,5 @@
-//! Prose extraction for corpus resources.
-//!
-//! Resources are embedded as-is (no fenced-code stripping). For artifacts, the
-//! embeddable text is the concatenation of the prose fields that carry meaning
-//! for recall, selected per artifact type. Unknown/custom types fall back to
-//! joining all top-level string values.
-
 use serde_json::Value;
 
-/// Build the embeddable text for an artifact of `artifact_type` from its `data`
-/// JSON. Returns `None` when no prose is present (an empty result should enqueue
-/// a delete rather than an upsert).
 pub(crate) fn artifact_embed_text(artifact_type: &str, data: &Value) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     match artifact_type {
@@ -52,7 +42,6 @@ pub(crate) fn artifact_embed_text(artifact_type: &str, data: &Value) -> Option<S
             push_str(&mut parts, data, "content");
         }
         _ => {
-            // Unknown/custom type: join all top-level string values.
             if let Some(obj) = data.as_object() {
                 for value in obj.values() {
                     if let Some(text) = non_empty_str(value) {
@@ -108,7 +97,6 @@ mod tests {
             "flag": true
         });
         let text = artifact_embed_text("custom", &data).unwrap();
-        // Order of object keys is preserved by serde_json; both strings present.
         assert!(text.contains("alpha"));
         assert!(text.contains("beta"));
         assert!(!text.contains('3'));

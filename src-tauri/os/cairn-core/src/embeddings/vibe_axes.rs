@@ -1,48 +1,18 @@
-//! Learning the vibe axes from history: the one implementation both the
-//! in-app recompute ([`super::vibe_recompute`]) and the offline regenerator
-//! (`examples/compute_vibe_axes.rs`) call.
-//!
-//! An axis is a behavioural contrast between two classes of assistant events,
-//! told apart by where each sits in its run, never by a human label:
-//!
-//! | Axis | Positive | Negative |
-//! |---|---|---|
-//! | PHASE (explore to ship) | `run_progress > 0.85` | `run_progress < 0.15` |
-//! | FRICTION (smooth to recovering) | an errored tool result at most 2 events behind | the nearest one at least 15 behind, or none |
-//!
-//! The axis is the unit mean-difference vector `norm(mean(pos) - mean(neg))`
-//! of the classes' unit-normalised embeddings. Its percentile table is the
-//! 101-point empirical distribution of a separate, unbiased draw of events
-//! projected onto it: the classes are the tails of the run by construction,
-//! so they cannot stand in for the population a new event is ranked against.
-//!
-//! Because the labels come from the transcript alone, the axes mean the same
-//! thing in every model's space, which is why a colour from one model and a
-//! colour from the next can sit side by side in one skyline.
-
 use serde::{Deserialize, Serialize};
 
 use super::vibes::{AxisSet, VibeAxis};
 
-/// The PHASE axis's name.
 pub const PHASE: &str = "phase";
-/// The FRICTION axis's name.
 pub const FRICTION: &str = "friction";
 
-/// Where an event sits in its run, measured in event steps over every event
-/// the run recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunPosition {
-    /// `0.0` at the run's first event, `1.0` at its last.
     pub run_progress: f64,
-    /// Steps back to the nearest errored tool result; `None` when there is none.
     pub dist_prev_error: Option<i64>,
-    /// Steps forward to the nearest errored tool result; `None` when there is none.
     pub dist_next_error: Option<i64>,
 }
 
-/// Which class of a contrast an event falls in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Positive,
@@ -50,7 +20,6 @@ pub enum Side {
 }
 
 impl RunPosition {
-    /// PHASE: ship (late in the run) against explore (early in it).
     pub fn phase(&self) -> Option<Side> {
         if self.run_progress > 0.85 {
             Some(Side::Positive)
@@ -61,8 +30,6 @@ impl RunPosition {
         }
     }
 
-    /// FRICTION: just after a tool error against far from any. An event with
-    /// no error behind it is as smooth as one can be.
     pub fn friction(&self) -> Option<Side> {
         match self.dist_prev_error {
             Some(distance) if distance <= 2 => Some(Side::Positive),
@@ -73,8 +40,6 @@ impl RunPosition {
     }
 }
 
-/// The position of every event of one run, given in order whether each is an
-/// errored tool result.
 pub fn run_positions(errors: &[bool]) -> Vec<RunPosition> {
     let n = errors.len();
     let progress = |i: usize| {
@@ -109,17 +74,13 @@ pub fn run_positions(errors: &[bool]) -> Vec<RunPosition> {
         .collect()
 }
 
-/// One embedded event the axes are learned from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub vector: Vec<f32>,
     pub position: RunPosition,
-    /// Drawn without regard to its class, so it may stand in the percentile
-    /// table's population.
     pub in_distribution: bool,
 }
 
-/// How many events each class and the percentile population hold.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassCounts {
@@ -131,7 +92,6 @@ pub struct ClassCounts {
 }
 
 impl ClassCounts {
-    /// Count `samples` into their classes.
     pub fn of<'a>(samples: impl IntoIterator<Item = (&'a RunPosition, bool)>) -> Self {
         let mut counts = Self::default();
         for (position, in_distribution) in samples {
@@ -156,7 +116,6 @@ impl ClassCounts {
         }
     }
 
-    /// Whether every class, and the percentile population, holds `min`.
     pub fn enough(&self, min: u64) -> bool {
         [
             self.phase_positive,
@@ -170,13 +129,9 @@ impl ClassCounts {
     }
 }
 
-/// Why no axes were learned.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AxesError {
-    /// A class, or the percentile population, holds fewer than `needed`
-    /// events: a contrast that thin is mostly noise.
     TooFew { counts: ClassCounts, needed: u64 },
-    /// The samples are not all one width, so they are not one space.
     MixedWidths,
 }
 
@@ -197,9 +152,6 @@ impl std::fmt::Display for AxesError {
     }
 }
 
-/// Learn the PHASE and FRICTION axes of `model`'s space from `samples`,
-/// refusing when any class or the percentile population holds fewer than
-/// `min_per_class`.
 pub fn compute_axes(
     model: &str,
     samples: &[Sample],
@@ -264,9 +216,6 @@ pub fn compute_axes(
     })
 }
 
-/// The cosine between two axis sets' same-named axes, in `[PHASE, FRICTION]`
-/// order; `None` for an axis either lacks or at mismatched widths. How the
-/// offline regenerator checks a recompute against the shipped axes.
 pub fn axis_agreement(a: &AxisSet, b: &AxisSet) -> [Option<f32>; 2] {
     [PHASE, FRICTION].map(|name| {
         let (x, y) = (a.axis(name)?, b.axis(name)?);
@@ -287,7 +236,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// The element-wise mean of `vectors`; empty for none.
 fn mean(vectors: &[Vec<f32>]) -> Vec<f32> {
     let Some(first) = vectors.first() else {
         return Vec::new();
@@ -302,7 +250,6 @@ fn mean(vectors: &[Vec<f32>]) -> Vec<f32> {
     sum.iter().map(|total| total / n).collect()
 }
 
-/// The unit mean-difference vector `norm(mean(positive) - mean(negative))`.
 fn contrast_axis(positive: &[Vec<f32>], negative: &[Vec<f32>]) -> Vec<f32> {
     let difference: Vec<f32> = mean(positive)
         .iter()
@@ -312,8 +259,6 @@ fn contrast_axis(positive: &[Vec<f32>], negative: &[Vec<f32>]) -> Vec<f32> {
     unit(&difference)
 }
 
-/// The 101 breakpoints `p0..=p100` of ascending `sorted`, interpolated
-/// linearly between ranks as numpy's default percentile is.
 fn percentile_table(sorted: &[f32]) -> Vec<f32> {
     (0..=100)
         .map(|p| percentile(sorted, p as f32 / 100.0))
@@ -347,8 +292,6 @@ mod tests {
         }
     }
 
-    /// Three dimensions: x is PHASE (ship +x, explore -x), y is FRICTION
-    /// (after an error +y, smooth -y), z a shared offset every vector carries.
     fn fixed_samples(per_class: usize) -> Vec<Sample> {
         let mut samples = Vec::new();
         for i in 0..per_class {
@@ -383,7 +326,6 @@ mod tests {
             assert!(axis.percentiles.windows(2).all(|w| w[0] <= w[1]));
         }
 
-        // The learned set colours a ship event greener than an explore one.
         let state = VibeState::empty();
         state.insert(set);
         let key = VectorKey {
@@ -401,7 +343,6 @@ mod tests {
     #[test]
     fn too_few_in_any_class_is_refused_with_the_counts() {
         let mut samples = fixed_samples(10);
-        // Drop every friction-positive event but two.
         let mut kept = 0;
         samples.retain(|sample| {
             if sample.position.friction() == Some(Side::Positive) {

@@ -1,62 +1,3 @@
-//! Per-turn semantic vectors: the corpus the search semantic lane retrieves
-//! over, and the sweep that keeps it current.
-//!
-//! ## Why a turn
-//!
-//! A turn is the smallest stretch of a conversation that holds a complete
-//! exchange — an ask and its answer. The two stores either side of it are the
-//! wrong grain for "where did we discuss this?": `resource_embeddings` folds a
-//! whole session into one vector, so a long session blurs every topic it
-//! touched, while a single event is a fragment of a thought whose vocabulary
-//! only makes sense beside its neighbors.
-//!
-//! ## Why the turn's text, not a pool of its events' vectors
-//!
-//! The embed worker already computes a vector per event, so pooling those would
-//! be free on the live path. It is the wrong choice anyway, because the corpus
-//! has to be built ONE way. Nothing persisted those per-event vectors, so
-//! backfilling history by pooling would mean re-embedding every historical
-//! event individually — more gateway calls than one per turn, not fewer, since
-//! a turn holds many events. Pairing a pooled live path with a
-//! single-embedding backfill instead would put two differently-constructed
-//! vector families into one cosine-comparable space, and a query vector can
-//! only be compared honestly against one construction.
-//!
-//! Embedding the turn's text also gives the model the turn as one document —
-//! the question and its answer together — rather than a centroid that drifts
-//! toward the corpus mean as a turn grows, which is exactly where a hotspot
-//! matters most.
-//!
-//! ## One pass for live and history
-//!
-//! Because there is one construction there is one code path: [`embed_pending`]
-//! takes turns that have ended and carry no vector yet, and embeds them. Live
-//! and history differ only in where a pass looks, and both look through cursors
-//! over `turns` in arrival (rowid) order, recorded in `embedding_state` so a
-//! restart resumes rather than rescans:
-//!
-//! - The **forward** walk ([`Scope::Live`]) reads the turns that arrived since
-//!   its head, so a turn becomes searchable within a loop of ending.
-//! - The **backward** walk ([`Scope::History`]) starts where the forward walk
-//!   began and reads history newest-first, once per embedding space, then
-//!   stops.
-//! - A turn either walk passes before it can be settled — still running, or its
-//!   call or write failed — joins the **open set**, which the forward walk
-//!   re-reads every pass. A turn that outlives a newer one is therefore picked
-//!   up when it ends, without rescanning history to find it.
-//!
-//! Rowids are allocated at insert but become visible at commit, so a turn can
-//! appear below one that is already visible. The forward walk therefore never
-//! moves its head over a turn younger than [`VISIBILITY_GRACE_SECS`]: it
-//! re-reads those every pass until they are old enough that every turn
-//! allocated before them has committed.
-//!
-//! Every turn behind a cursor is settled, outside the consent scope, or open,
-//! so a pass reads at most [`WALK_WINDOW`] rows plus the open set: what it costs
-//! follows the work it finds, not the size of history. A switch of embedding
-//! space clears the cursors in the transaction that purges the old vectors
-//! ([`SpaceKeeper::reconcile`]), and the walks start over.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -72,116 +13,34 @@ use cairn_core_base::storage::events::history::{
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Value};
 
-/// Ceiling on turns per embedding call.
 const EMBED_BATCH: usize = 16;
 
-/// Ceiling on characters per embedding call.
-///
-/// A call is also the unit the sweep persists: each finished call's vectors
-/// are written before the next is sent, so a failure costs one call, never the
-/// pass. Batching by count alone would make that unit enormous when sixteen
-/// turns all sit at the per-turn budget; the facet bounds what one provider
-/// request carries on its own, so this only bounds what one failure loses.
 const EMBED_BATCH_CHARS: usize = 48_000;
 
-/// Turns considered by one sweep pass. One pass is one bounded unit of work;
-/// history is walked by repeating passes, not by one long one.
 pub const SWEEP_LIMIT: usize = 64;
 
-/// How long to wait after a pass that found nothing. This is the steady-state
-/// cadence, so it also bounds how stale the lane can be: a turn becomes
-/// semantically searchable within about a minute of ending.
 const SWEEP_IDLE_SECS: u64 = 60;
 
-/// How long to wait between passes while there is still history to walk. Short
-/// enough that a first backfill finishes in well under an hour, long enough
-/// that it does not monopolize the gateway that live embedding shares.
 const SWEEP_BACKLOG_PAUSE_SECS: u64 = 2;
 
-/// How long to wait when the install boundary cannot be read or recorded:
-/// a database problem, which the next loop retries.
 const BOUNDARY_RETRY_SECS: u64 = 300;
 
-/// How long a consumer that cannot set a refused input aside waits after the
-/// provider refused a request as written.
-///
-/// A refusal is about the input, so the gate stays open and would let the
-/// consumer come straight back to the same refusal. The walks never wait it
-/// out: they ask a refused call again item by item and defer the item
-/// refused on its own, so one text cannot hold up the rest.
 pub(crate) const REJECTED_PAUSE_SECS: u64 = 300;
 
-/// `dims` marking a turn whose prose could not be established — an archived
-/// event that did not reconstruct — or whose prose the provider refused to
-/// embed on its own, however the facet cut it.
-///
-/// It has to be a ROW, not just a counter in the pass summary. The walks move
-/// past every turn they read, so an unreadable turn left unmarked would be
-/// lost behind the cursor; held in the open set instead it would be re-read
-/// every loop, when its blobs arrive, if ever, on the timescale of archival
-/// restores. The marker settles it as far as the walks are concerned and hands
-/// it to [`Scope::Deferred`], which retries every marked turn on the slow
-/// cadence.
-///
-/// Distinct from the `dims = 0` tombstone because it means the opposite thing:
-/// a tombstone is a settled answer, this is an unsettled one. Both are excluded
-/// from retrieval by `dims > 0`.
-///
-/// The marker is written once, when the turn is first found unreadable. A
-/// retry that still cannot read it writes nothing: the retry walks a cursor
-/// over turn ids, so nothing about the row has to change for the walk to move
-/// on, and a pass that embeds nothing leaves no trace.
 const DEFERRED_DIMS: i32 = -1;
 
-/// How often the deferred turns are retried, after the first retry at start
-/// and after a switch.
 const DEFERRED_RETRY_SECS: u64 = 1800;
 
-/// Rows one walk step reads from `turns`, at most. With [`OPEN_REVISIT`] it
-/// bounds what a pass costs however much history exists; a first walk over a
-/// large history is many cheap passes on the backlog cadence, not one long one.
 pub(crate) const WALK_WINDOW: usize = 1024;
 
-/// Open turns re-read per pass, at most. The open set holds the turns running
-/// now plus the odd failed write, so this is a guard, not a working limit: any
-/// beyond it wait for a later pass. A turn re-read and kept moves to the back,
-/// so the set rotates and none waits behind the ones that never settle.
 const OPEN_REVISIT: usize = 256;
 
-/// How long a turn may run and still be held open. A turn running this long
-/// is orphaned in practice (a crash mid-turn leaves its row `running`, and
-/// nothing ends it), so it leaves the open set rather than being re-read for
-/// the life of the install. One that does end later stays without a vector.
 const OPEN_HORIZON_SECS: i64 = 24 * 60 * 60;
 
-/// How young a turn must be for the forward head to stop short of it.
-///
-/// `turns` writes run as concurrent MVCC transactions, which take a rowid when
-/// they insert and become visible when they commit, so a turn can become
-/// visible below the head after a newer one moved it there. Turns created
-/// within this long are re-read each pass instead of passed. Their cost is the
-/// turns that arrived in the last minute, and it closes the gap for every
-/// transaction that inserts a turn and commits within this long.
 const VISIBILITY_GRACE_SECS: i64 = 60;
 
-/// Event types whose prose describes what a turn was ABOUT.
-///
-/// Tool results are excluded deliberately: they are bulk (file contents,
-/// command output, search results) that would swamp the turn's actual subject,
-/// and they are the same rows the embed worker has always declined to embed.
-/// `text` is the legacy spelling of an assistant message.
 const CONTENT_EVENT_TYPES: &[&str] = &["assistant", "user", "text"];
 
-/// An SQL predicate over `turns t`: the turn's history was archived out of the
-/// hot table into a pack, resolved as the history seam resolves a turn, through
-/// its run's mapping or, for a turn with no run, its session's.
-///
-/// Such a turn is not the sweep's to settle. Its events are no longer hot, so
-/// reading them here would find no prose and tombstone it, and its vector, if
-/// it had one when it was packed, is already kept. So the walks pass over it
-/// as they pass a settled turn, the deferred retry leaves its marker alone, and
-/// neither count calls it pending. Constant false until this database has
-/// archived anything, so an install with no archive pays nothing for it.
 fn archived_turn_sql(db: &LocalDb) -> String {
     if !db.has_evicted_history() {
         return "0".to_string();
@@ -193,7 +52,6 @@ fn archived_turn_sql(db: &LocalDb) -> String {
     )
 }
 
-/// A turn awaiting a vector, with the coordinates the stored row denormalizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTurn {
     pub turn_id: String,
@@ -203,7 +61,6 @@ pub struct PendingTurn {
     pub sequence: i32,
 }
 
-/// One turn's vector as the query path reads it back.
 #[derive(Debug, Clone)]
 pub struct TurnVector {
     pub turn_id: String,
@@ -213,35 +70,19 @@ pub struct TurnVector {
     pub embedding: Vec<f32>,
 }
 
-/// What one sweep pass did, for the caller's log line.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SweepSummary {
-    /// Turns that received a vector.
     pub embedded: usize,
-    /// Turns recorded as carrying no embeddable prose.
     pub tombstoned: usize,
-    /// Turns left pending because whether they carry prose could not be
-    /// established — an archived event that did not reconstruct. Recording
-    /// those as empty would erase them from the corpus permanently.
     pub deferred: usize,
-    /// Turns still pending after this pass — true means there is more work, so
-    /// the caller can keep passes coming.
     pub remaining: bool,
-    /// The last turn the pass considered, in its scope's order: where a
-    /// [`Scope::Deferred`] walk resumes.
     pub last_turn: Option<String>,
-    /// Rows the pass read from `turns` to choose its work: the measure of
-    /// what choosing cost, bounded by [`WALK_WINDOW`] plus [`OPEN_REVISIT`].
     pub examined: usize,
 }
 
-/// Why a sweep pass stopped short.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SweepError {
-    /// Embedding failed or is paused. The gate has already logged the outage;
-    /// the turns not reached stay pending.
     Embedding(EmbedFailure),
-    /// Reading the pass's turns failed.
     Storage(String),
 }
 
@@ -254,97 +95,27 @@ impl std::fmt::Display for SweepError {
     }
 }
 
-/// Why a pass gave up, which decides how long the sweep waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassFailure {
-    /// The provider failed or the gate is closed: wait for the gate.
     Gate,
-    /// The provider refused the request as written: wait
-    /// [`REJECTED_PAUSE_SECS`].
     Refused,
-    /// Storage failed: retry on the backlog cadence.
     Storage,
 }
 
-/// Which turns a sweep pass will consider.
-///
-/// Two independent questions decide a pass, and conflating them strands turns:
-///
-/// - **Consent.** Uploading transcripts that predate this install is
-///   irreversible, so [`ALL`] requires consent: a connected account,
-///   or an embedding model the operator chose
-///   (`Orchestrator::history_consented`). A turn this
-///   install watched happen is different in kind: the embed worker already puts
-///   every live event's text through the same gateway everywhere, which is how
-///   vibe colors exist when logged out, so persisting the vector changes what
-///   is KEPT, not what is sent.
-/// - **Correctness.** A turn can miss the pass that reaches it — still running
-///   at the time, unreadable, or its call or write failed. The walks keep such
-///   a turn in their open set, or behind a deferral marker when it could not
-///   be read, rather than counting on a later rescan to find it. Recovering it
-///   is not a history upload and needs no account: it is a turn this install
-///   already walked past.
-///
-/// `floor` is the walks' answer to the first question: `None` with consent,
-/// so every turn is in scope, and otherwise this install's participation
-/// boundary, below which a turn is passed over. Gaining consent restarts the
-/// backward walk so that the turns it passed over are reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    /// The forward walk: turns that arrived since its head, then the open set.
-    Live { floor: Option<i64> },
-    /// The backward walk: history newest-first from where it last stopped,
-    /// once per embedding space.
-    History { floor: Option<i64> },
-    /// Turns an earlier pass could not read, retried. They carry a marker row
-    /// so the walks treat them as settled; see [`DEFERRED_DIMS`].
-    ///
-    /// `since` floors the retry at this install's boundary when no account is
-    /// connected. A turn is deferred because an archived event would not
-    /// reconstruct, and archival is what makes a turn old, so this population
-    /// is overwhelmingly pre-boundary — the very transcripts [`ALL`] is
-    /// gated to protect. Like every other scope, it has to answer both
-    /// questions above, not just the correctness one.
-    ///
-    /// Walked in turn-id order from just past `after`, so successive passes
-    /// rotate through every deferred turn without writing anything to mark
-    /// where they have been. The caller holds the cursor and starts over when
-    /// a page comes back short.
+    Live {
+        floor: Option<i64>,
+    },
+    History {
+        floor: Option<i64>,
+    },
     Deferred {
         since: Option<i64>,
         after: Option<String>,
     },
 }
 
-/// Run the sweep forever on the current tokio runtime.
-///
-/// This is its own task rather than another arm of the embed worker's select
-/// loop, because a first backfill walks tens of thousands of turns and that
-/// must not stall the live coloring and position folding the worker owes each
-/// incoming event.
-///
-/// The loop is self-pacing: while the backward walk has history left, or a
-/// pass filled its page, it comes straight back for another pass, and once it
-/// is caught up it settles onto the idle cadence, which is also the freshness
-/// bound for newly ended turns. A caught-up loop reads the rows that arrived
-/// since the last one and the open set, and nothing else.
-/// `consented` is `Orchestrator::history_consented`: a connected account or
-/// an explicitly chosen model, never merely a usable gateway token. Every
-/// install registers an anonymous device token, so a token alone says
-/// nothing about consent; see [`Scope`].
-///
-/// Each loop starts by reconciling the stored space with the selected offer
-/// ([`SpaceKeeper::reconcile`]), so a model switch, from any source, is
-/// noticed within one loop; a switch starts the walk over.
-///
-/// A failed pass waits out the embedding gate (see
-/// [`super::embedder`]) rather than a cadence of its own: every consumer is
-/// paused by the same outage, for the same time.
-///
-/// While the operator has paused the backfill
-/// ([`SpaceKeeper::backfill_paused`]) only the forward walk runs: the
-/// backward walk and the deferred retry keep their cursors and take no step,
-/// so resuming continues where they stopped.
 pub fn spawn_turn_embedding_sweep(
     keeper: Arc<SpaceKeeper>,
     consented: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -358,14 +129,10 @@ pub fn spawn_turn_embedding_sweep(
     });
 }
 
-/// The turn sweep's state between loops. Held by its task; a test drives it
-/// loop by loop.
 pub(crate) struct TurnSweep {
     keeper: Arc<SpaceKeeper>,
     generation: u64,
-    /// When the deferred retry last ran: `None` runs it on the next loop.
     last_retry: Option<std::time::Instant>,
-    /// Where the deferred retry resumes; held here, never written.
     deferred_after: Option<String>,
 }
 
@@ -379,14 +146,11 @@ impl TurnSweep {
         }
     }
 
-    /// One loop of the sweep; returns how many seconds to rest before the
-    /// next.
     pub(crate) async fn step(&mut self, consented: bool) -> u64 {
         let db = self.keeper.db().clone();
         let embedder = self.keeper.embedder().clone();
         let embedder = embedder.as_ref();
         match self.keeper.reconcile(Trigger::Sweep).await {
-            // No offer to embed with: nothing to do until there is one.
             Ok(Reconciled::Unresolved) => return SWEEP_IDLE_SECS,
             Ok(Reconciled::Unchanged | Reconciled::Recorded | Reconciled::Switched) => {}
             Err(error) => {
@@ -402,23 +166,17 @@ impl TurnSweep {
             self.deferred_after = None;
         }
 
-        // Everything below is scoped by this boundary, so an install that
-        // has not established one yet does nothing at all rather than
-        // guessing. Re-read each loop because establishing it can fail.
         let Some(boundary) = install_boundary(&db).await else {
             return BOUNDARY_RETRY_SECS;
         };
         if embedder.active(Corpus::Turns).is_none() {
             return SWEEP_IDLE_SECS;
         }
-        // Asked once, so every pass of a loop answers it the same way.
         let floor = (!consented).then_some(boundary);
         let paused = self.keeper.holds_backfill().await;
 
         let mut backlog = false;
         let mut failed: Option<u64> = None;
-        // Forward first, so a turn that just ended becomes searchable ahead
-        // of anything the backward walk is still reaching.
         let scopes = if paused {
             vec![Scope::Live { floor }]
         } else {
@@ -433,16 +191,6 @@ impl TurnSweep {
             }
         }
 
-        // Retry whatever could not be read before. Bounded and out of the
-        // way: these carry marker rows, so the walks pass over them.
-        //
-        // Floored by the same consent decision as the walks, and not merely
-        // for symmetry: a turn is deferred because an archived event would
-        // not reconstruct, and archival is what makes a turn old, so the
-        // deferred population is overwhelmingly PRE-boundary. Unfloored,
-        // disconnecting an account would leave this quietly retrying uploads
-        // of exactly the transcripts the gate exists to protect. Being
-        // history, it waits out a pause too.
         let retry_due = self
             .last_retry
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(DEFERRED_RETRY_SECS));
@@ -453,7 +201,6 @@ impl TurnSweep {
                 after: self.deferred_after.clone(),
             };
             match run_pass(&db, embedder, deferred).await {
-                // A short page is the end of the walk: start over.
                 Ok(summary) => {
                     self.deferred_after = summary.remaining.then_some(summary.last_turn).flatten();
                 }
@@ -471,7 +218,6 @@ impl TurnSweep {
     }
 }
 
-/// How long a sweep waits after a pass failed this way.
 fn failure_wait(embedder: &dyn Embed, failure: PassFailure) -> u64 {
     match failure {
         PassFailure::Gate => gate_wait(embedder),
@@ -480,8 +226,6 @@ fn failure_wait(embedder: &dyn Embed, failure: PassFailure) -> u64 {
     }
 }
 
-/// How long a failed pass waits: until the embedding gate opens, and never
-/// less than the backlog pause.
 pub(crate) fn gate_wait(embedder: &dyn Embed) -> u64 {
     embedder
         .health()
@@ -492,22 +236,6 @@ pub(crate) fn gate_wait(embedder: &dyn Embed) -> u64 {
         })
 }
 
-/// When this install began participating in the transcript, established once on
-/// first sweep and never moved. `None` means it is not established yet, so the
-/// caller must do nothing this loop and try again.
-///
-/// Everything at or after it is this install's own region, which is reconciled
-/// regardless of account. Everything before it is pre-existing history, which
-/// is not uploaded without one.
-///
-/// Every read here is matched rather than flattened, because the boundary is
-/// durable and a wrong one is not recoverable. A failed read must never look
-/// like an empty `turns` table: both would yield `0`, and while `0` is exactly
-/// right for a fresh install with nothing to protect, on an existing workspace
-/// it means "all of history is in scope" — permanently inverting the operator's
-/// ruling on the strength of one transient error. The seed row already
-/// distinguishes the states: NULL is "not established", which is what a failure
-/// must leave behind.
 pub(crate) async fn install_boundary(db: &LocalDb) -> Option<i64> {
     match db
         .query_one(
@@ -518,7 +246,6 @@ pub(crate) async fn install_boundary(db: &LocalDb) -> Option<i64> {
         .await
     {
         Ok(Some(boundary)) => return Some(boundary),
-        // NULL: never established, so fall through and establish it.
         Ok(None) => {}
         Err(error) => {
             log::warn!("turn embeddings: reading the install boundary failed: {error}");
@@ -526,9 +253,6 @@ pub(crate) async fn install_boundary(db: &LocalDb) -> Option<i64> {
         }
     }
 
-    // First sweep on this install. Anchor to the newest turn that already
-    // exists: everything up to here predates our participation. No turns at
-    // all legitimately means zero — there is no history to protect.
     let newest = match db
         .query_one("SELECT MAX(created_at) FROM turns", (), |row| {
             row.opt_i64(0)
@@ -554,8 +278,6 @@ pub(crate) async fn install_boundary(db: &LocalDb) -> Option<i64> {
     Some(newest)
 }
 
-/// Run one pass, logging what it did; the summary says whether work remains
-/// in that scope.
 async fn run_pass(
     db: &LocalDb,
     embedder: &dyn Embed,
@@ -574,11 +296,7 @@ async fn run_pass(
             }
             Ok(summary)
         }
-        // Embedding is not configured on this device. The lane stays as
-        // sparse as it is and search keeps answering from the full-text index
-        // alone.
         Ok(None) => Ok(SweepSummary::default()),
-        // A provider outage is logged once by the gate, not once per pass.
         Err(SweepError::Embedding(failure)) if failure.is_provider_outcome() => {
             log::debug!("turn embeddings ({scope:?}) stopped: {failure}");
             Err(PassFailure::Gate)
@@ -594,29 +312,12 @@ async fn run_pass(
     }
 }
 
-/// Embed the newest turns in `scope` that have ended and have no vector yet.
-///
-/// Returns `Ok(None)` when embedding is not configured on this device: nothing
-/// is read, nothing is written, and the semantic lane simply stays as sparse as
-/// it was. That is the silent degrade — search falls back to full text.
-///
-/// An embedding failure stops the pass where it is. Each finished call's
-/// vectors are already written, and every turn not reached stays pending. That
-/// is the point: a tombstone must mean "swept successfully, no prose found"
-/// and nothing else, because nothing ever clears one.
-///
-/// A walk pass records where it got to however it ends, once its turns have
-/// been read: every turn it chose and did not settle joins the open set, so
-/// moving the cursor past it loses nothing.
 pub async fn embed_pending(
     db: &LocalDb,
     embedder: &dyn Embed,
     scope: Scope,
     limit: usize,
 ) -> Result<Option<SweepSummary>, SweepError> {
-    // Ask the cheap question first. Discovering a closed gate at the call
-    // would mean loading and reconstructing a page of turns on every pass, for
-    // as long as an outage lasts, to learn nothing.
     if !embedder.ready() {
         let health = embedder.health();
         if !health.configured {
@@ -627,15 +328,11 @@ pub async fn embed_pending(
         }));
     }
 
-    // What a settled turn's row is labelled with. Asked once, so a switch
-    // mid-pass cannot write one pass's rows under two models.
     let generation = embedder.generation();
     let Some(key) = embedder.active(Corpus::Turns) else {
         return Ok(None);
     };
     let retrying = matches!(scope, Scope::Deferred { .. });
-    // A turn that just ended is what someone searching now is looking for;
-    // the history behind it waits its turn.
     let lane = match scope {
         Scope::Live { .. } => Lane::Interactive,
         Scope::History { .. } | Scope::Deferred { .. } => Lane::Background,
@@ -648,8 +345,6 @@ pub async fn embed_pending(
             let page = load_deferred_turns(db, since, after, limit)
                 .await
                 .map_err(loading)?;
-            // The cursor moves over the whole page, archived turns included,
-            // so a page of them still advances the retry.
             let summary = SweepSummary {
                 remaining: page.len() == limit,
                 examined: page.len(),
@@ -705,8 +400,6 @@ pub async fn embed_pending(
                 next.keep_open(&turn.turn_id);
             }
         }
-        // A failure to record costs a re-read, never a turn: the next pass
-        // starts from wherever the walk was last recorded.
         if let Err(error) = commit_walk(db, epoch, &next).await {
             let error = SweepError::Storage(format!("recording the walk: {error}"));
             outcome?;
@@ -717,12 +410,6 @@ pub async fn embed_pending(
     Ok(outcome?.then_some(summary))
 }
 
-/// Settle `pending`: embed the turns that carry prose, tombstone those that
-/// carry none, and mark those whose prose could not be read. Every turn that
-/// now holds a row in the active space is added to `settled`.
-///
-/// `Ok(false)` means embedding was switched off mid-pass, and the turns not
-/// reached were left as they were.
 #[allow(clippy::too_many_arguments)]
 async fn settle(
     db: &LocalDb,
@@ -738,10 +425,6 @@ async fn settle(
     if pending.is_empty() {
         return Ok(true);
     }
-    // A read failure here must NOT reach the tombstone path below. Reporting
-    // "these turns have no text" when the truth is "I could not tell you" would
-    // erase a page of history from the corpus permanently, and the only trace
-    // would be a log line.
     let prose = load_turn_texts(db, pending)
         .await
         .map_err(|error| SweepError::Storage(format!("loading turn text: {error}")))?;
@@ -756,9 +439,6 @@ async fn settle(
                 texts.insert(turn.turn_id.clone(), found.text.clone());
                 with_text.push(turn);
             }
-            // Nothing extractable, and an archived event that did not
-            // reconstruct could be the reason. Its blobs may arrive later, so
-            // this is recorded as unsettled rather than as an answer.
             Some(found) if found.uncertain => deferred.push(turn),
             _ => empty.push(turn),
         }
@@ -771,8 +451,6 @@ async fn settle(
         defer(db, turn, model, retrying, summary, settled).await;
     }
 
-    // A turn of pure tool results has nothing to embed. Record that fact so the
-    // turn is not reconsidered by every future pass.
     for turn in &empty {
         if let Err(error) = upsert_turn_vector(db, turn, &[], model, 0).await {
             log::warn!(
@@ -810,14 +488,7 @@ async fn settle(
                 };
                 store(db, chunk, &embedded, summary, settled).await;
             }
-            // Embedding was switched off mid-pass: leave every remaining turn
-            // pending and say so, rather than tombstoning turns we simply
-            // could not reach.
             Err(EmbedFailure::Unconfigured | EmbedFailure::Superseded) => return Ok(false),
-            // A text the provider will not take, however the facet cuts it,
-            // must hold up neither the turns batched with it nor the walk
-            // behind them. The call is asked again turn by turn, and a turn
-            // refused on its own is deferred to the slow retry.
             Err(EmbedFailure::Rejected(reason)) => {
                 for (turn, text) in chunk.iter().zip(batch) {
                     if embedder.generation() != generation {
@@ -866,7 +537,6 @@ async fn settle(
     Ok(true)
 }
 
-/// Write each turn's vector from `embedded`, in order.
 async fn store(
     db: &LocalDb,
     turns: &[PendingTurn],
@@ -889,9 +559,6 @@ async fn store(
     }
 }
 
-/// Hand `turn` to the slow retry with a [`DEFERRED_DIMS`] marker. A turn
-/// reached through its marker (`retrying`) already carries one, and
-/// rewriting it would record a write for a pass that embedded nothing.
 async fn defer(
     db: &LocalDb,
     turn: &PendingTurn,
@@ -904,8 +571,6 @@ async fn defer(
         summary.deferred += 1;
         return;
     }
-    // Rows that carry no vector are labelled with the model they were swept
-    // for, like every other row.
     if let Err(error) = upsert_turn_vector(db, turn, &[], model, DEFERRED_DIMS).await {
         log::warn!(
             "turn embeddings: deferral for {} failed: {error}",
@@ -917,11 +582,6 @@ async fn defer(
     }
 }
 
-/// Split turns into gateway calls bounded by BOTH count and total characters.
-///
-/// A single turn always forms a batch even if it alone exceeds the character
-/// bound, because the per-turn budget already caps it and a turn that could
-/// never be batched could never be embedded.
 fn batches<'a>(
     turns: &'a [PendingTurn],
     texts: &HashMap<String, String>,
@@ -946,36 +606,20 @@ fn batches<'a>(
     batches
 }
 
-/// A turn is settled in the space `?1` (model) / `?2` (width, or NULL) when it
-/// has a vector of that model and width, or a model-independent marker. A
-/// vector of another model is not settled: it is a stray, written by a call
-/// in flight across a switch, and the turn is embedded again over it.
 const SETTLED: &str = "te.dims <= 0 OR (te.model = ?1 AND (?2 IS NULL OR te.dims = ?2))";
 
-/// Which way a walk step moves through `turns`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
-    /// Up from the head: the turns that arrived since.
     Forward,
-    /// Down from the tail: history, newest first, so a workspace's useful
-    /// history becomes searchable before its archaeology.
     Backward,
 }
 
-/// Where the walks stand in the recorded space, as `embedding_state` keeps it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct WalkState {
-    /// The highest rowid the forward walk has read; `None` until a walk has
-    /// started in this space.
     head: Option<i64>,
-    /// The backward walk reads rowids below this; `0` once it has reached the
-    /// oldest turn.
     tail: Option<i64>,
-    /// Turns behind a cursor that were not settled when it passed them.
     open: Vec<String>,
-    /// Whether every pass so far had history consent.
     consented: bool,
-    /// Bumped by every reset; a record carrying an older one is discarded.
     epoch: i64,
 }
 
@@ -987,32 +631,23 @@ impl WalkState {
     }
 }
 
-/// One walk step's choice of work, and the state to record once it is done.
 struct WalkPlan {
     pending: Vec<PendingTurn>,
     next: WalkState,
-    /// The epoch the state was read at.
     epoch: i64,
     examined: usize,
     remaining: bool,
 }
 
-/// A row of `turns` as a walk reads it.
 struct WalkRow {
     rowid: i64,
     turn: PendingTurn,
-    /// `pending` or `running`: it can still gain events, so embedding it now
-    /// would capture half a thought. Every other state is terminal.
     in_flight: bool,
     created_at: i64,
-    /// Holds a row in the active space: a vector, a tombstone or a deferral.
     settled: bool,
-    /// Its history was archived; see [`archived_turn_sql`].
     archived: bool,
 }
 
-/// The columns a walk reads, filtered and ordered by `filter`. Binds `?1`
-/// and `?2` for [`SETTLED`]; `filter` binds from `?3`.
 fn walk_sql(db: &LocalDb, filter: &str) -> String {
     let archived = archived_turn_sql(db);
     format!(
@@ -1027,10 +662,8 @@ fn walk_sql(db: &LocalDb, filter: &str) -> String {
     )
 }
 
-/// A forward step: the rowid seek above the head.
 const FORWARD: &str = "WHERE t.rowid > ?3 ORDER BY t.rowid ASC LIMIT ?4";
 
-/// A backward step: the rowid seek below the tail.
 const BACKWARD: &str = "WHERE t.rowid < ?3 ORDER BY t.rowid DESC LIMIT ?4";
 
 fn walk_row(row: &cairn_db::turso::Row) -> DbResult<WalkRow> {
@@ -1069,9 +702,6 @@ async fn load_walk(db: &LocalDb) -> DbResult<WalkState> {
             Ok(WalkState {
                 head: row.opt_i64(0)?,
                 tail: row.opt_i64(1)?,
-                // Written only by `commit_walk`, so this does not fail; were
-                // it to, the open turns are found again by the next walk of
-                // the space rather than never.
                 open: serde_json::from_str(&open).unwrap_or_default(),
                 consented: row.i64(3)? != 0,
                 epoch: row.i64(4)?,
@@ -1081,7 +711,6 @@ async fn load_walk(db: &LocalDb) -> DbResult<WalkState> {
     .await
 }
 
-/// Record `next`, unless the walks were reset since `epoch` was read.
 async fn commit_walk(db: &LocalDb, epoch: i64, next: &WalkState) -> DbResult<()> {
     let open = serde_json::to_string(&next.open).unwrap_or_else(|_| "[]".to_string());
     db.execute(
@@ -1095,15 +724,6 @@ async fn commit_walk(db: &LocalDb, epoch: i64, next: &WalkState) -> DbResult<()>
     .map(|_| ())
 }
 
-/// The state a pass walks from: started if no walk has been, restarted below
-/// the head if consent was gained since the last pass, and with the head
-/// lowered if the turns it stood on are gone.
-///
-/// A new walk's forward cursor starts at the newest turn older than
-/// [`VISIBILITY_GRACE_SECS`] and its backward cursor just above it, so between
-/// them they cover every turn exactly once. Nothing is written here; the pass
-/// records the state when it is done, and one that fails first simply starts
-/// again.
 async fn begin_walk(
     db: &LocalDb,
     mut state: WalkState,
@@ -1111,12 +731,6 @@ async fn begin_walk(
     now: i64,
 ) -> DbResult<WalkState> {
     if let Some(head) = state.head {
-        // The newest turns were deleted. After a restart the rowid allocator
-        // seeds from the largest rowid left, so new turns would reuse rowids
-        // at or below the head and the forward walk would never read them.
-        // Seen before they climb back to the head, lowering it reaches them;
-        // turns inserted between a restart and the first pass can still land
-        // there unseen.
         let newest = db
             .query_one("SELECT COALESCE(MAX(rowid), 0) FROM turns", (), |row| {
                 row.i64(0)
@@ -1133,9 +747,6 @@ async fn begin_walk(
         state.open.clear();
         state.consented = consented;
     } else if consented && !state.consented {
-        // The walk passed over pre-boundary turns without consent. Walking
-        // history again reaches them; everything it already settled is a
-        // probe each.
         state.tail = state.head.map(|head| head + 1);
         state.consented = true;
     } else if !consented {
@@ -1144,16 +755,12 @@ async fn begin_walk(
     Ok(state)
 }
 
-/// The clock in the seconds `created_at` holds.
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64)
 }
 
-/// The newest rowid a head may stand on: that of the newest turn created
-/// before the grace period, or `0`. Reads down from the top of `turns` only as
-/// far as the turns created within it.
 async fn settled_head(db: &LocalDb, now: i64) -> DbResult<i64> {
     db.query_one(
         "SELECT COALESCE((SELECT rowid FROM turns WHERE created_at <= ?1
@@ -1164,13 +771,6 @@ async fn settled_head(db: &LocalDb, now: i64) -> DbResult<i64> {
     .await
 }
 
-/// Choose one walk step's turns: at most `limit` ended turns without a row in
-/// `key`'s space, reading at most [`WALK_WINDOW`] rows, plus (forward) up to
-/// [`OPEN_REVISIT`] open turns.
-///
-/// `floor` is the consent floor; see [`Scope`]. A turn below it is passed over
-/// without being recorded anywhere, which is what gaining consent restarts the
-/// backward walk for. `now` is the clock, in the seconds `created_at` holds.
 async fn plan_walk(
     db: &LocalDb,
     key: &VectorKey,
@@ -1184,8 +784,6 @@ async fn plan_walk(
     let mut next = begin_walk(db, loaded, floor.is_none(), now).await?;
     let in_scope = |created_at: i64| floor.is_none_or(|floor| created_at >= floor);
     let orphaned = |created_at: i64| created_at < now - OPEN_HORIZON_SECS;
-    // Carried apart from `next.open` so the turns this step newly passes are
-    // not read a second time below.
     let carried = match direction {
         Direction::Forward => std::mem::take(&mut next.open),
         Direction::Backward => Vec::new(),
@@ -1214,8 +812,6 @@ async fn plan_walk(
         let window_full = rows.len() == WALK_WINDOW;
 
         let mut stopped = false;
-        // Whether the cursor still moves: the forward head stops at the first
-        // young turn, and every row from there is read again next pass.
         let mut passing = true;
         for row in rows {
             if plan.pending.len() == limit {
@@ -1235,7 +831,6 @@ async fn plan_walk(
                 continue;
             }
             if row.in_flight {
-                // Not yet passed, it is read again anyway.
                 if passing && !orphaned(row.created_at) {
                     plan.next.keep_open(&row.turn.turn_id);
                 }
@@ -1243,8 +838,6 @@ async fn plan_walk(
             }
             plan.pending.push(row.turn);
         }
-        // A window the head stopped inside is read again from the young turn
-        // on, so there is no more to come back for until they age.
         plan.remaining = stopped || (window_full && passing);
         if direction == Direction::Backward && !plan.remaining {
             plan.next.tail = Some(0);
@@ -1271,7 +864,6 @@ async fn plan_walk(
             .into_iter()
             .map(|row| (row.turn.turn_id.clone(), row))
             .collect();
-        // A young turn the window just read is already chosen.
         let chosen: HashSet<String> = plan
             .pending
             .iter()
@@ -1279,12 +871,9 @@ async fn plan_walk(
             .collect();
         let mut kept = Vec::new();
         for turn_id in revisit {
-            // A turn packed away or deleted has nothing left to embed.
             let Some(row) = found.remove(turn_id) else {
                 continue;
             };
-            // Out of scope, consent was lost since it was opened. Gaining it
-            // again restarts the backward walk, which reaches it.
             if row.settled || row.archived || !in_scope(row.created_at) || chosen.contains(turn_id)
             {
                 continue;
@@ -1313,16 +902,11 @@ async fn plan_walk(
     Ok(plan)
 }
 
-/// A deferred turn as the retry reads it.
 struct DeferredRow {
     turn: PendingTurn,
-    /// Its history was archived; see [`archived_turn_sql`].
     archived: bool,
 }
 
-/// Deferred turns from just past `after` in turn-id order, floored at
-/// `since`. Seeks `idx_turn_embeddings_deferred`, which holds only the
-/// markers, so a page costs its own rows rather than the index up to them.
 async fn load_deferred_turns(
     db: &LocalDb,
     since: Option<i64>,
@@ -1352,9 +936,6 @@ async fn load_deferred_turns(
     .await
 }
 
-/// The deferred page's statement. The marker value is a literal, not a bound
-/// parameter, because a partial index is only chosen for a term that matches
-/// its predicate as written.
 fn deferred_sql(db: &LocalDb) -> String {
     let archived = archived_turn_sql(db);
     format!(
@@ -1368,12 +949,6 @@ fn deferred_sql(db: &LocalDb) -> String {
     )
 }
 
-/// Assemble each turn's embeddable text from its content events.
-///
-/// Archived events reconstruct first — a compressed row's inline `data` holds a
-/// stub, and embedding the stub would poison the vector with storage
-/// bookkeeping instead of the conversation. This mirrors what the search index
-/// does before indexing an archived event.
 async fn load_turn_texts(
     db: &LocalDb,
     turns: &[PendingTurn],
@@ -1395,14 +970,6 @@ async fn load_turn_texts(
             .filter(|text| !text.is_empty());
         match text {
             Some(text) => parts.entry(turn_id).or_default().push(text),
-            // An archived event yielding nothing is in doubt only when its
-            // stored form would not decode. The archived shapes a content event
-            // takes (`zstd`, and a `gitcoord` write) keep their prose in the
-            // compressed remainder, so decoding it settles the question: a
-            // restored tool call with no prose has none. A write `Degraded` by
-            // an unresolvable commit lost only its regenerated diff, never its
-            // prose. Counting every archived event as doubt instead left
-            // tool-call-only turns deferred and retried forever.
             None => {
                 let entry = uncertain.entry(turn_id).or_insert(false);
                 *entry |= outcome == cairn_core_base::storage::Reconstruction::Undecodable;
@@ -1431,16 +998,11 @@ async fn load_turn_texts(
     Ok(prose)
 }
 
-/// A turn's embeddable text, and whether its absence can be trusted.
 struct TurnProse {
     text: String,
-    /// The turn yielded no text AND held an archived event whose stored form
-    /// would not decode, so "no prose" may really be "could not read". Never
-    /// tombstone on this.
     uncertain: bool,
 }
 
-/// A turn's most representative content event, for rendering a result row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnExcerpt {
     pub event_id: String,
@@ -1448,16 +1010,6 @@ pub struct TurnExcerpt {
     pub text: String,
 }
 
-/// The most substantial content event of each turn, with a plain excerpt.
-///
-/// The semantic lane retrieves a whole turn, but a result row shows a passage.
-/// The turn's longest content event is its most representative one, and using
-/// it also gives the row the event id every other transcript result carries,
-/// so a semantic hit addresses its conversation exactly like a text hit does.
-///
-/// A turn whose history was archived keeps its vector, so it can still be
-/// retrieved; its events are read from its pack through the history seam,
-/// which reconstructs and gates them as a hot read does.
 pub async fn turn_excerpts(
     db: &LocalDb,
     turn_ids: &[String],
@@ -1466,9 +1018,6 @@ pub async fn turn_excerpts(
     if turn_ids.is_empty() {
         return HashMap::new();
     }
-    // A failure here drops the affected hits from the lane, which degrades the
-    // answer to full text. That is safe in a way the sweep's equivalent is not:
-    // nothing is persisted, so the next search simply tries again.
     let archived = match archived_turns(db, turn_ids).await {
         Ok(archived) => archived,
         Err(error) => {
@@ -1535,8 +1084,6 @@ pub async fn turn_excerpts(
     best
 }
 
-/// Which of `turn_ids` had their history archived. One statement on the turns'
-/// primary key, and none on a database that has archived nothing.
 async fn archived_turns(db: &LocalDb, turn_ids: &[String]) -> DbResult<HashSet<String>> {
     if turn_ids.is_empty() || !db.has_evicted_history() {
         return Ok(HashSet::new());
@@ -1565,9 +1112,6 @@ async fn archived_turns(db: &LocalDb, turn_ids: &[String]) -> DbResult<HashSet<S
     Ok(archived)
 }
 
-/// Load the content events of each turn in sequence order, paired with the turn
-/// they belong to. Turns bind [`cairn_db::sql::IN_LIST_CHUNK`] at a time; a
-/// turn's events all come from one chunk, so each turn stays in order.
 async fn load_turn_events(
     db: &LocalDb,
     turn_ids: &[String],
@@ -1598,15 +1142,6 @@ async fn load_turn_events(
     Ok(events)
 }
 
-/// The statement [`load_turn_events`] runs for `turn_count` turns: turn ids
-/// bound first, then [`CONTENT_EVENT_TYPES`].
-///
-/// The unary `+` keeps `event_type` out of index selection. Given a long turn
-/// list, Turso otherwise seeks `idx_events_type_run` on the type list, which
-/// walks every content event in the database (seconds on a production
-/// workspace) instead of the few thousand events the turns hold. `INDEXED BY
-/// idx_events_turn_id` does not help: under the hint the planner scans the
-/// whole index rather than seeking each listed turn.
 fn turn_events_sql(turn_count: usize) -> String {
     use crate::runs::queries::EVENT_COLUMNS;
 
@@ -1627,13 +1162,6 @@ fn turn_events_sql(turn_count: usize) -> String {
     )
 }
 
-/// Join `parts` under a character budget, sharing it fairly.
-///
-/// Head-truncating the joined text would keep only a turn's opening, and a
-/// turn's conclusion is often where its subject is actually named. So short
-/// parts are kept whole and the remaining budget is divided among the long
-/// ones: every part of the turn is represented, and no single long message
-/// crowds the rest out.
 fn fit_to_budget(parts: Vec<String>, budget: usize) -> String {
     const SEPARATOR: &str = "\n\n";
     if parts.is_empty() {
@@ -1645,9 +1173,6 @@ fn fit_to_budget(parts: Vec<String>, budget: usize) -> String {
         return parts.join(SEPARATOR);
     }
 
-    // Water-fill shortest first: each pass offers an equal share of what is
-    // left, and whatever a short part does not use raises the share for the
-    // parts still to be allotted.
     let mut order: Vec<usize> = (0..parts.len()).collect();
     order.sort_by_key(|index| parts[*index].len());
     let mut allowance = vec![0usize; parts.len()];
@@ -1667,8 +1192,6 @@ fn fit_to_budget(parts: Vec<String>, budget: usize) -> String {
         .join(SEPARATOR)
 }
 
-/// Persist one turn's vector under `model`. An empty `embedding` with
-/// `dims = 0` is the tombstone for a turn that carried no embeddable prose.
 async fn upsert_turn_vector(
     db: &LocalDb,
     turn: &PendingTurn,
@@ -1703,14 +1226,6 @@ async fn upsert_turn_vector(
     .map(|_| ())
 }
 
-/// Every stored span vector in `key`'s space, optionally narrowed to one
-/// project.
-///
-/// Tombstones (`dims = 0`) are excluded — they record a sweep, not a vector.
-/// So is every vector of another model or width: two models' vectors are not
-/// comparable even at one width, so only the query's own space is read, and
-/// a switch degrades to "fewer semantic hits" until the sweep refills it,
-/// never to nonsense similarities.
 #[cfg(test)]
 pub(crate) async fn load_vectors(
     db: &LocalDb,
@@ -1747,9 +1262,6 @@ pub(crate) async fn load_vectors(
     }
 }
 
-// ===== retrieval =====
-
-/// One turn ranked against a query by cosine similarity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredTurn {
     pub turn_id: String,
@@ -1759,28 +1271,16 @@ pub struct ScoredTurn {
     pub similarity: f32,
 }
 
-/// Why the semantic lane gave nothing. A blended search answered from text
-/// alone says so in one line ([`Decline::line`]), and `search_reads` records
-/// which ([`Decline::as_str`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decline {
-    /// No embedding offer has a credential on this device.
     Unconfigured,
-    /// The embedding gate is closed after provider failures until `retry_at`.
     Paused { retry_at: SystemTime },
-    /// The query did not embed within `bound` of the search starting.
     Slow { bound: Duration },
-    /// The selected model's deployment is not ready to serve.
     NotReady,
-    /// The resident index of the active space is still loading.
     Warming,
-    /// The scope holds no vectors in the active space.
     NoVectors,
-    /// No stored turn is positively similar to the query.
     NoMatch,
-    /// A filter the lane cannot express (`role=`, `in=title`) stood it down.
     Filtered,
-    /// The embed, or resolving the hits, failed.
     Failed,
 }
 
@@ -1799,7 +1299,6 @@ impl Decline {
         }
     }
 
-    /// The line a blended search answered from text alone carries.
     pub fn line(self) -> String {
         let why = match self {
             Self::Unconfigured => "no embedding model is configured on this device".to_string(),
@@ -1826,28 +1325,18 @@ impl Decline {
     }
 }
 
-/// Where one [`SemanticSearch::rank_turns`] call spent its time.
 #[derive(Debug, Clone, Default)]
 pub struct LaneTiming {
-    /// When the query was handed to the embedder.
     pub embed_started: Option<std::time::Instant>,
     pub embed_ms: Option<u64>,
-    /// Taking the published index; a read never loads it.
     pub vector_load_ms: Option<u64>,
     pub scan_ms: Option<u64>,
-    /// Whether the index of the active space was not yet loaded.
     pub cold: bool,
-    /// Whether a background embedding request was in flight when the query
-    /// was sent.
     pub background_in_flight: bool,
     pub decline: Option<Decline>,
-    /// The query's embedding and the space it is in, once it embedded: a
-    /// stored search keeps it, so later analysis can tell a query asked
-    /// again in other words without embedding it again.
     pub query_vector: Option<QueryVector>,
 }
 
-/// One embedded query and the model space it was embedded in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryVector {
     pub values: Vec<f32>,
@@ -1855,66 +1344,24 @@ pub struct QueryVector {
     pub dims: u32,
 }
 
-/// Whole milliseconds since `since`.
 pub fn elapsed_ms(since: std::time::Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// How long the meaning lane of a blended search may take, from the moment
-/// the search starts: past it the text lane's answer is returned alone, with
-/// the line saying so. It bounds the query's embed, which is the only phase
-/// that waits on anything; the scan of the resident index is arithmetic.
-/// Set above the query embed's measured p99 on the live deployment.
 pub const SEMANTIC_DEADLINE: Duration = Duration::from_millis(400);
 
-/// How often the keeper reads the vectors stored since its index was built.
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 
-/// Every this many refreshes the keeper also checks which rows left
-/// `turn_embeddings` (about every ten minutes).
 const MEMBERSHIP_EVERY: u32 = 20;
 
-/// Query vectors remembered, newest first: a repeated query (paging, a
-/// palette re-render, a re-run) is neither embedded nor varied again.
 const QUERY_VECTORS: usize = 256;
 
-// This lane cannot tell you whether it found anything, and does not try.
-//
-// A dense retriever always returns nearest neighbors, and the geometry of
-// "nearest" looks the same whether or not the query has a real answer. Both
-// obvious guards were measured against this workspace's history, and both
-// failed:
-//
-// - Absolute similarity. A nonsense query's best hit scored 0.308 while
-//   genuine matches for a real query scored as low as 0.287. Cosine magnitude
-//   tracks the query's own shape, not relevance, so scores are comparable
-//   within a query and not across queries.
-// - Prominence above the corpus. Normalizing to a z-score over the query's own
-//   distribution fares no better: `asdfjkl qwertyuiop` peaked at +4.75 standard
-//   deviations, above most genuine matches for a real query. The distributions
-//   are simply the same shape.
-//
-// So there is no threshold to tune, and the judgment is made where the evidence
-// exists: `crate::search` uses this lane only when the text index found
-// something. A query whose words appear nowhere in the corpus gets silence,
-// which is both the honest answer and the one search already gave.
-
-/// The semantic lane's read side: the resident [`TurnIndex`] of the active
-/// space, the query vectors it has embedded, and the ranking of one against
-/// the other.
-///
-/// The index is loaded and kept current in the background
-/// ([`Self::spawn_keeper`]); a query reads the snapshot published when it
-/// starts and never waits on a load. Before the first load finishes, or while
-/// a switch of space reloads it, the lane declines with [`Decline::Warming`].
 pub struct SemanticSearch {
     index: std::sync::RwLock<Option<Arc<TurnIndex>>>,
-    /// One refresh at a time.
     refreshing: tokio::sync::Mutex<()>,
     queries: std::sync::Mutex<std::collections::VecDeque<RememberedQuery>>,
 }
 
-/// A query's vector, by the space and the text it was embedded from.
 type RememberedQuery = (u64, VectorKey, String, Arc<Vec<f32>>);
 
 impl Default for SemanticSearch {
@@ -1932,7 +1379,6 @@ impl SemanticSearch {
         }
     }
 
-    /// The published index, if one is loaded.
     pub fn snapshot(&self) -> Option<Arc<TurnIndex>> {
         self.index
             .read()
@@ -1947,10 +1393,6 @@ impl SemanticSearch {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = index.map(Arc::new);
     }
 
-    /// Keep the index of the active space loaded and current for as long as
-    /// the process runs: a first load, a refresh every [`REFRESH_EVERY`], a
-    /// membership check every [`MEMBERSHIP_EVERY`] refreshes, and a full
-    /// reload whenever the space or its generation changes.
     pub fn spawn_keeper(self: &Arc<Self>, keeper: Arc<SpaceKeeper>) {
         let search = self.clone();
         cairn_common::task::spawn(async move {
@@ -1971,10 +1413,6 @@ impl SemanticSearch {
         });
     }
 
-    /// Bring the published index up to date with `db` for `space` at
-    /// `generation`: load it whole when none is held for them, else append the
-    /// rows stored since, and with `membership` also drop the rows that left
-    /// and take any that appeared below the highest rowid held.
     pub async fn refresh(
         &self,
         db: &LocalDb,
@@ -1991,8 +1429,6 @@ impl SemanticSearch {
             .snapshot()
             .filter(|index| index.space() == &space && index.generation() == generation);
         let Some(current) = current else {
-            // Another space's copy compares with nothing a query now embeds,
-            // so it goes before the new one is read: never two resident.
             self.publish(None);
             let started = std::time::Instant::now();
             let index = turn_index::load(db, &space, generation).await?;
@@ -2050,19 +1486,6 @@ impl SemanticSearch {
         queries.truncate(QUERY_VECTORS);
     }
 
-    /// Rank stored turns against `query`, best first, within `project_id`
-    /// (every project when `None`).
-    ///
-    /// `Err` is the lane declining, and every decline is the same instruction
-    /// to the caller: serve the text answer unchanged, and say why. The query
-    /// is embedded once, before `deadline` or not at all; nothing here waits
-    /// on the index loading.
-    ///
-    /// It does NOT judge whether its answer is any good; it cannot. See the
-    /// note on that above.
-    ///
-    /// `top_k: None` returns every turn with a positive similarity. `timing`
-    /// receives where the call spent its time and any decline.
     pub async fn rank_turns(
         &self,
         embedder: &dyn Embed,
@@ -2110,7 +1533,6 @@ impl SemanticSearch {
             timing.cold = true;
             return Err(Decline::Warming);
         };
-        // Nothing to compare against: answer without sending the query.
         if !index.holds(project_id) {
             return Err(Decline::NoVectors);
         }
@@ -2121,8 +1543,6 @@ impl SemanticSearch {
                 let started = std::time::Instant::now();
                 timing.embed_started = Some(started);
                 let within = deadline.saturating_duration_since(started);
-                // Asymmetric embedding is the validated retrieval win: the
-                // corpus is embedded as documents, the query as a query.
                 let embedded = if within.is_zero() {
                     Err(EmbedFailure::TimedOut(within))
                 } else {
@@ -2144,7 +1564,6 @@ impl SemanticSearch {
                         EmbedFailure::Failed(_) | EmbedFailure::Rejected(_) => Decline::Failed,
                     }
                 })?;
-                // The space moved between reading the index and the answer.
                 if !index.serves(&VectorKey {
                     model: embedded.model.clone(),
                     dims: Some(embedded.dims),
@@ -2184,7 +1603,6 @@ impl SemanticSearch {
         Ok(scored)
     }
 
-    /// A search over `db`'s vectors in `embedder`'s space, loaded.
     #[cfg(test)]
     pub(crate) async fn loaded(db: &LocalDb, embedder: &dyn Embed) -> Self {
         let search = Self::new();
@@ -2196,11 +1614,6 @@ impl SemanticSearch {
     }
 }
 
-/// How many turns have never been considered in `key`'s space. Excludes
-/// turns already settled (a vector of that space or a tombstone), turns
-/// marked deferred, which are retried through [`Scope::Deferred`] rather than
-/// counted here, and archived turns, which the sweep never takes. Not on any
-/// hot path.
 pub async fn pending_count(db: &LocalDb, key: &VectorKey) -> DbResult<i64> {
     let archived = archived_turn_sql(db);
     db.query_one(
@@ -2217,30 +1630,14 @@ pub async fn pending_count(db: &LocalDb, key: &VectorKey) -> DbResult<i64> {
     .await
 }
 
-/// The turn corpus's progress through one space, within a consent scope.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnProgress {
-    /// Turns holding a vector of the space.
     pub embedded: u64,
-    /// Ended turns with prose to embed: neither tombstoned (no prose) nor
-    /// deferred (prose not readable yet).
     pub eligible: u64,
-    /// Turns whose prose could not be read yet, retried on the slow cadence.
     pub deferred: u64,
 }
 
-/// [`TurnProgress`] for `key`'s space over turns created at or after `since`
-/// (`None`: all of them, when history is consented).
-///
-/// Every count is read from `idx_turn_embeddings_space`, never from the
-/// vector rows (see the migration that adds it). A row exists only for a
-/// turn that had ended when it was swept, so the consented counts need no
-/// join; the scoped ones join from the `turns.created_at` range.
-///
-/// An archived turn not settled in this space is left out of the ended turns:
-/// the sweep will never settle it, so counting it would hold the corpus short
-/// of complete for good. One that is settled counts as its row says.
 pub async fn turn_progress(
     db: &LocalDb,
     key: &VectorKey,
@@ -2295,9 +1692,6 @@ mod tests {
 
     #[test]
     fn a_long_part_is_trimmed_while_short_ones_survive_whole() {
-        // The budget cannot hold everything, so the long part gives way — but
-        // the short parts, which cost almost nothing, are kept intact. A plain
-        // head truncation of the joined text would have dropped them entirely.
         let parts = vec![
             "short".to_string(),
             "x".repeat(500),
@@ -2335,13 +1729,9 @@ mod tests {
             .map(|turn| (turn.turn_id.clone(), "x".repeat(EMBED_BATCH_CHARS / 2 + 1)))
             .collect();
 
-        // Four turns is well under the count ceiling, but two of them already
-        // overflow the request.
         let batches = batches(&turns, &texts);
         assert_eq!(batches.len(), 4);
     }
-
-    // ===== database-backed =====
 
     use crate::embeddings::embedder::stub::StubEmbed;
 
@@ -2349,18 +1739,14 @@ mod tests {
         cairn_core_base::storage::migrated_test_db("cairn-turn-embeddings-turso.db").await
     }
 
-    /// An install with no embedding credential at all.
     fn tokenless_client() -> StubEmbed {
         StubEmbed::unconfigured()
     }
 
-    /// A working embedder, labelling vectors as the gateway's.
     fn tokened_client() -> StubEmbed {
         StubEmbed::cohere()
     }
 
-    /// The gateway's space at any width: the key the seeded rows below,
-    /// stored at toy widths, belong to.
     fn cohere_any() -> VectorKey {
         VectorKey {
             model: "cohere-embed-v4".to_string(),
@@ -2368,10 +1754,8 @@ mod tests {
         }
     }
 
-    /// The backward walk with consent: every turn, newest first.
     const ALL: Scope = Scope::History { floor: None };
 
-    /// The turns a pass in `scope` would take, without taking them.
     async fn load_pending_turns(
         db: &LocalDb,
         scope: Scope,
@@ -2405,7 +1789,6 @@ mod tests {
         load_pending_turns(db, scope, &cohere_any(), limit).await
     }
 
-    /// One pass that must succeed and find embedding configured.
     async fn pass(db: &LocalDb, embedder: &dyn Embed, scope: Scope) -> SweepSummary {
         embed_pending(db, embedder, scope, SWEEP_LIMIT)
             .await
@@ -2426,7 +1809,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Seed one turn with `events` as `(event_type, content)`, at `created_at`.
     async fn seed_turn(
         db: &LocalDb,
         turn_id: &str,
@@ -2437,8 +1819,6 @@ mod tests {
         seed_turn_row(db, turn_id, None, state, created_at, events).await;
     }
 
-    /// [`seed_turn`] at a chosen rowid: a turn whose rowid was allocated
-    /// before a turn that became visible first.
     async fn seed_turn_at(db: &LocalDb, turn_id: &str, rowid: i64, created_at: i64) {
         let events = [("assistant", "prose")];
         seed_turn_row(db, turn_id, Some(rowid), "complete", created_at, &events).await;
@@ -2503,10 +1883,7 @@ mod tests {
         seed_project(&db).await;
         seed_turn(&db, "turn-old", "complete", 100, &[("assistant", "a")]).await;
         seed_turn(&db, "turn-new", "complete", 300, &[("assistant", "b")]).await;
-        // Still in flight: it can gain more events, so embedding it now would
-        // capture half a thought.
         seed_turn(&db, "turn-live", "running", 400, &[("assistant", "c")]).await;
-        // Already embedded.
         seed_turn(&db, "turn-done", "complete", 200, &[("assistant", "d")]).await;
         upsert_turn_vector(
             &db,
@@ -2534,7 +1911,6 @@ mod tests {
     async fn a_tombstoned_turn_is_never_reconsidered() {
         let db = migrated_db().await;
         seed_project(&db).await;
-        // Nothing but a tool result: no prose to embed, ever.
         seed_turn(
             &db,
             "turn-tools",
@@ -2553,7 +1929,6 @@ mod tests {
         assert_eq!(summary.embedded, 0);
         assert_eq!(pending_count(&db, &cohere_any()).await.unwrap(), 0);
 
-        // The tombstone is not a vector: the scan must not return it.
         assert!(load_vectors(&db, Some("project-1"), &cohere_any())
             .await
             .unwrap()
@@ -2573,9 +1948,6 @@ mod tests {
         )
         .await;
 
-        // The silent degrade: no token, no call, no tombstone. The turn must
-        // stay pending so it is picked up once a token exists — recording it as
-        // empty would lose it permanently.
         assert_eq!(
             embed_pending(&db, &tokenless_client(), ALL, 10)
                 .await
@@ -2590,10 +1962,6 @@ mod tests {
         let db = migrated_db().await;
         seed_project(&db).await;
         seed_turn(&db, "turn-1", "complete", 100, &[("assistant", "a")]).await;
-        // Force the read to fail. A discarded error here would be
-        // indistinguishable from an empty `turns` table, and both would yield
-        // 0 — which on a workspace with history means "all of it is in scope",
-        // permanently, from one transient error.
         db.execute_batch("DROP TABLE embedding_state")
             .await
             .unwrap();
@@ -2603,8 +1971,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_fresh_install_with_no_turns_legitimately_has_a_zero_boundary() {
-        // The value an error must never be confused with: zero is correct here
-        // precisely because there is no history to protect.
         let db = migrated_db().await;
         assert_eq!(install_boundary(&db).await, Some(0));
     }
@@ -2633,10 +1999,6 @@ mod tests {
             .unwrap();
         }
 
-        // Deferrals come from archived events that would not reconstruct, and
-        // archival is what makes a turn old — so this population is mostly
-        // pre-boundary. Unfloored, it would retry uploading exactly the
-        // transcripts the account gate protects.
         let floored = pending(
             &db,
             Scope::Deferred {
@@ -2665,12 +2027,8 @@ mod tests {
         seed_project(&db).await;
         seed_turn(&db, "turn-before", "complete", 100, &[("assistant", "a")]).await;
 
-        // Anchored to what already existed: everything up to here predates
-        // this install's participation.
         assert_eq!(install_boundary(&db).await, Some(100));
 
-        // A turn arriving later must not move it, or the region needing
-        // reconciliation would shrink out from under the turns inside it.
         seed_turn(&db, "turn-after", "complete", 500, &[("assistant", "b")]).await;
         assert_eq!(install_boundary(&db).await, Some(100));
     }
@@ -2679,9 +2037,6 @@ mod tests {
     async fn an_unreadable_turn_is_never_tombstoned() {
         let db = migrated_db().await;
         seed_project(&db).await;
-        // An archived event whose reconstruction failed yields no text, which
-        // is indistinguishable from having none. Tombstoning it would erase a
-        // recoverable turn from the corpus forever.
         seed_turn(&db, "turn-archived", "complete", 100, &[("assistant", "")]).await;
         db.execute(
             "UPDATE events SET storage_mode = 'zstd' WHERE turn_id = 'turn-archived'",
@@ -2697,19 +2052,15 @@ mod tests {
         assert_eq!(summary.deferred, 1);
         assert_eq!(summary.tombstoned, 0);
 
-        // Retryable, but through its own scope — not by sitting in the page.
         let retryable = pending(&db, retry_from(None), 10).await.unwrap();
         assert_eq!(retryable.len(), 1);
         assert_eq!(retryable[0].turn_id, "turn-archived");
-        // And not a vector: a deferral is an unsettled answer, not a hit.
         assert!(load_vectors(&db, None, &cohere_any())
             .await
             .unwrap()
             .is_empty());
     }
 
-    /// Archive one event of `turn_id` as a real `zstd` row: the original `data`
-    /// compressed into `data_blob`, a label stub left inline.
     async fn archive_as_zstd(db: &LocalDb, event_id: &str, original: &str) {
         let blob = cairn_core_base::storage::compress(original.as_bytes()).unwrap();
         db.execute(
@@ -2726,9 +2077,6 @@ mod tests {
     async fn an_archived_turn_that_restores_without_prose_is_settled_not_deferred() {
         let db = migrated_db().await;
         seed_project(&db).await;
-        // A turn of pure tool calls, archived cleanly. Its blob decodes, so
-        // "no prose" is an answer, not doubt; deferring it would rotate it
-        // through every reconcile forever without ever embedding anything.
         seed_turn(&db, "turn-tools", "complete", 100, &[("assistant", "")]).await;
         archive_as_zstd(
             &db,
@@ -2776,10 +2124,6 @@ mod tests {
     async fn a_deferred_turn_does_not_block_the_sweep_from_reaching_older_ones() {
         let db = migrated_db().await;
         seed_project(&db).await;
-        // The newest turn is unreadable. The walk is newest-first, so a
-        // deferral that stayed in its page would head every subsequent one
-        // forever — fill the page with them and the sweep never reaches
-        // anything else.
         seed_turn(
             &db,
             "turn-older",
@@ -2790,15 +2134,12 @@ mod tests {
         .await;
         seed_unreadable(&db, "turn-unreadable", 300).await;
 
-        // One pass, page size one: it can only reach the unreadable turn.
         let first = embed_pending(&db, &tokened_client(), ALL, 1)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(first.deferred, 1);
 
-        // The next pass must get PAST it. This is the claim that matters: the
-        // deferral left the page rather than re-forming it.
         let second = embed_pending(&db, &tokened_client(), ALL, 1)
             .await
             .unwrap()
@@ -2811,14 +2152,10 @@ mod tests {
     async fn a_turn_still_running_when_the_walk_passes_it_is_embedded_once_it_ends() {
         let db = migrated_db().await;
         seed_project(&db).await;
-        // The long turn was still running when the walk reached it, and a
-        // shorter, newer turn ended first. In Cairn this is ordinary: a node's
-        // turn is routinely outlived by the sub-agent turns it spawned.
         seed_turn(
             &db,
             "turn-long",
             "running",
-            // Recent: a turn running past the horizon is let go as orphaned.
             unix_now() - 7200,
             &[("assistant", "substance")],
         )
@@ -2832,15 +2169,11 @@ mod tests {
         )
         .await;
         let embedder = tokened_client();
-        // No account: recovering it must not need one, or an install that
-        // never signed in would lose its longest turns permanently.
         let floor = Some(0);
 
         let walked = pass(&db, &embedder, Scope::History { floor }).await;
         assert_eq!(walked.embedded, 1);
         assert!(!walked.remaining, "the history walk is done");
-        // Nothing rescans history now. The forward walk re-reads only the open
-        // turn, for as long as it runs.
         let waiting = pass(&db, &embedder, Scope::Live { floor }).await;
         assert_eq!((waiting.embedded, waiting.examined), (0, 1));
 
@@ -2857,10 +2190,6 @@ mod tests {
         assert_eq!(idle.examined, 0, "settled, it leaves the open set");
     }
 
-    /// The history-pack fixture execution, archived out of the hot table by the
-    /// real evictor, with a hot session of the same job seeded beside it after.
-    /// `turn-1` (holding a vector of model `m`) and `turn-2` are archived;
-    /// `turn-3` and the run-less `turn-runless` are hot.
     async fn archived_fixture(name: &str) -> LocalDb {
         use cairn_db::storage::history_pack::testing::{
             archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
@@ -2907,8 +2236,6 @@ mod tests {
             .unwrap()
             .into_iter()
             .collect();
-        // The archived turns are as the archive left them: turn-1's vector
-        // kept, turn-2 with no tombstone written over its missing prose.
         assert_eq!(rows.get("turn-1"), Some(&("m".to_string(), 1)));
         assert!(!rows.contains_key("turn-2"), "{rows:?}");
         assert!(rows.contains_key("turn-3") && rows.contains_key("turn-runless"));
@@ -2920,8 +2247,6 @@ mod tests {
             "archived turns the sweep will never settle do not hold the corpus short"
         );
 
-        // A deferral on an archived turn is left alone by the retry, which
-        // still moves its cursor past it.
         let marked = PendingTurn {
             turn_id: "turn-2".to_string(),
             session_id: "sess-2".to_string(),
@@ -3002,8 +2327,6 @@ mod tests {
             excerpt.text,
             "the substantial answer that carries the subject"
         );
-        // The tool result is longer than everything, and still excluded: it is
-        // bulk, not subject.
         assert!(!excerpt.text.contains("noise"));
     }
 
@@ -3046,7 +2369,6 @@ mod tests {
         );
     }
 
-    /// The unfloored deferred retry, resuming after `after`.
     fn retry_from(after: Option<&str>) -> Scope {
         Scope::Deferred {
             since: None,
@@ -3054,7 +2376,6 @@ mod tests {
         }
     }
 
-    /// A turn whose one archived event did not reconstruct.
     async fn seed_unreadable(db: &LocalDb, turn_id: &str, created_at: i64) {
         seed_turn(db, turn_id, "complete", created_at, &[("assistant", "")]).await;
         db.execute(
@@ -3069,7 +2390,6 @@ mod tests {
         db.query_one(sql, (), |row| row.i64(0)).await.unwrap()
     }
 
-    /// Seed `turn_id`'s vector directly, in `model` at `dims`.
     async fn seed_vector(db: &LocalDb, turn_id: &str, model: &str, embedding: &[f32]) {
         upsert_turn_vector(
             db,
@@ -3097,11 +2417,6 @@ mod tests {
         .join("\n")
     }
 
-    /// A semantic search loads excerpts for up to a full page of turns. The
-    /// turns hold a few thousand events between them; the database holds
-    /// millions of content events. Probing the turn index visits the former,
-    /// while seeking `idx_events_type_run` on the type list walks the latter,
-    /// and Turso picks that plan once the turn list grows long.
     #[tokio::test(flavor = "current_thread")]
     async fn excerpts_for_a_full_page_of_turns_seek_the_turn_index() {
         let db = migrated_db().await;
@@ -3121,11 +2436,6 @@ mod tests {
         );
     }
 
-    /// A walk step seeks `turns` by rowid from its cursor, and its settled
-    /// test reads `model` and `dims`, which sit after the vector blob: from the
-    /// table that walks overflow pages for every turn probed, so the covering
-    /// index keeps the probe off the row. The deferred page seeks the index
-    /// that holds only the markers.
     #[tokio::test(flavor = "current_thread")]
     async fn a_walk_step_seeks_by_rowid_and_probes_only_the_space_index() {
         let db = migrated_db().await;
@@ -3161,8 +2471,6 @@ mod tests {
         seed_turn(&db, "turn-new", "complete", 300, &[("assistant", "b")]).await;
         seed_turn(&db, "turn-stray", "complete", 200, &[("assistant", "a")]).await;
         seed_vector(&db, "turn-new", "m2", &[1.0, 0.0, 0.0]).await;
-        // Written by a call in flight across the switch from m1, at the same
-        // width: comparable by length, meaningless by content.
         seed_vector(&db, "turn-stray", "m1", &[1.0, 0.0, 0.0]).await;
         let m2 = VectorKey {
             model: "m2".into(),
@@ -3188,7 +2496,6 @@ mod tests {
         );
         assert_eq!(pending_count(&db, &m2).await.unwrap(), 1);
 
-        // The ranker compares only within the query's space.
         let embedder = StubEmbed::new("m2", 3);
         let ranked = SemanticSearch::loaded(&db, &embedder)
             .await
@@ -3206,7 +2513,6 @@ mod tests {
             ranked.into_iter().map(|t| t.turn_id).collect::<Vec<_>>(),
             ["turn-new"]
         );
-        // And the resident copy is per space: m1's search sees only m1.
         let m1 = StubEmbed::new("m1", 3);
         let ranked = SemanticSearch::loaded(&db, &m1)
             .await
@@ -3230,9 +2536,6 @@ mod tests {
         std::time::Instant::now() + Duration::from_secs(60)
     }
 
-    /// A ranking records where its time went and why it gave nothing: it
-    /// declines while the index is not loaded rather than loading it, and
-    /// answers from the index once the keeper has.
     #[tokio::test(flavor = "current_thread")]
     async fn a_ranking_records_its_phases_and_why_it_declined() {
         let db = migrated_db().await;
@@ -3276,7 +2579,6 @@ mod tests {
         assert!(warm.scan_ms.is_some());
         assert_eq!(warm.decline, None);
 
-        // The same query again is not embedded again.
         let sent = embedder.calls().len();
         let mut again = LaneTiming::default();
         assert!(rank(&search, &embedder, "anything", &mut again)
@@ -3294,7 +2596,6 @@ mod tests {
         assert_eq!(paused.scan_ms, None);
         embedder.set_paused(false);
 
-        // A project with nothing embedded declines without sending.
         let sent = embedder.calls().len();
         let mut empty = LaneTiming::default();
         assert_eq!(
@@ -3325,9 +2626,6 @@ mod tests {
         );
     }
 
-    /// The keeper's refresh appends what was stored since, drops what left
-    /// `turn_embeddings`, and reloads whole when the space's generation
-    /// moves; a query in between reads the last snapshot, never a load.
     #[tokio::test(flavor = "current_thread")]
     async fn the_index_follows_the_table_and_a_reload_never_blocks_a_query() {
         let db = migrated_db().await;
@@ -3363,8 +2661,6 @@ mod tests {
             .rowids()
             .contains(&rowid_of_vector(&db, "turn-a").await.unwrap_or(-1)));
 
-        // A refresh in flight holds the snapshot a query reads, not the
-        // query: with the refresh lock taken, a ranking still answers.
         let guard = search.refreshing.lock().await;
         let ranked = search
             .rank_turns(
@@ -3393,7 +2689,6 @@ mod tests {
         assert!(!Arc::ptr_eq(&before, &after));
     }
 
-    /// A [`StubEmbed`] whose every call takes `delay`.
     struct SlowEmbed(StubEmbed, Duration);
 
     #[async_trait::async_trait]
@@ -3479,8 +2774,6 @@ mod tests {
         seed_turn(&db, "turn-c", "complete", 300, &[("assistant", "c")]).await;
         let embedder = tokened_client();
         let refused = || Some(EmbedFailure::Rejected("too long".into()));
-        // The batch is refused; asked again turn by turn, newest first, only
-        // the poisoned turn is.
         embedder.script(vec![refused(), None, refused(), None]);
         let summary = embed_pending(&db, &embedder, ALL, 10)
             .await
@@ -3506,8 +2799,6 @@ mod tests {
         assert_eq!(pending_count(&db, &cohere_any()).await.unwrap(), 0);
         assert!(embedder.ready(), "a refusal pauses nobody else");
 
-        // The slow retry asks again, alone, and a refusal there leaves the
-        // marker as it was rather than failing the pass.
         embedder.script(vec![refused()]);
         let retry = embed_pending(
             &db,
@@ -3540,11 +2831,8 @@ mod tests {
         let before = turn_progress(&db, &key, None).await.unwrap();
         assert_eq!((before.embedded, before.eligible), (0, 6));
 
-        // One page of two, then the rest: the counts follow each call.
         embed_pending(&db, &embedder, ALL, 2).await.unwrap();
         let after_one = turn_progress(&db, &key, None).await.unwrap();
-        // The newest two are the unreadable turn (deferred) and the tool turn
-        // (tombstoned): neither is eligible.
         assert_eq!(
             (after_one.embedded, after_one.eligible, after_one.deferred),
             (0, 4, 1)
@@ -3556,10 +2844,8 @@ mod tests {
         let done = turn_progress(&db, &key, None).await.unwrap();
         assert_eq!((done.embedded, done.eligible, done.deferred), (4, 4, 1));
 
-        // Without consent only this install's own region counts.
         let scoped = turn_progress(&db, &key, Some(300)).await.unwrap();
         assert_eq!((scoped.embedded, scoped.eligible), (3, 3));
-        // Another space has embedded nothing.
         let other = VectorKey {
             model: "m2".into(),
             dims: Some(1536),
@@ -3589,10 +2875,6 @@ mod tests {
         );
     }
 
-    /// A local embedder with every deployment down has no offer in the
-    /// catalog, and one whose deployment fails to load answers with a
-    /// failure. Either way the turns wait, untouched, and are embedded with
-    /// the selected model once a deployment is back: never with another.
     #[tokio::test(flavor = "current_thread")]
     async fn turns_wait_while_the_selected_model_is_down_and_embed_with_it_when_it_returns() {
         const MODEL: &str = "nvidia/Nemotron-3-Embed-8B-BF16";
@@ -3625,8 +2907,6 @@ mod tests {
         );
         assert_eq!(pending_count(&db, &key).await.unwrap(), 2);
 
-        // The failed pass left them in the open set, which the forward walk
-        // re-reads every pass.
         let summary = embed_pending(&db, &embedder, Scope::Live { floor: None }, SWEEP_LIMIT)
             .await
             .unwrap()
@@ -3648,7 +2928,6 @@ mod tests {
     async fn a_failed_call_keeps_the_calls_before_it_and_leaves_the_rest_pending() {
         let db = migrated_db().await;
         seed_project(&db).await;
-        // Three calls' worth: 16, 16, then 1.
         for index in 0..(2 * EMBED_BATCH as i64 + 1) {
             seed_turn(
                 &db,
@@ -3741,7 +3020,6 @@ mod tests {
         assert_eq!(rows().await, before, "two retries wrote nothing");
         assert!(embedder.calls().is_empty());
 
-        // A turn that has become readable is embedded over its marker.
         db.execute(
             "UPDATE events SET storage_mode = NULL, data = '{\"content\":\"recovered\"}'
               WHERE turn_id = 'turn-b'",
@@ -3778,7 +3056,6 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // The sweep loop's own cursor handling, page size two.
         let mut after: Option<String> = None;
         let mut pages: Vec<Vec<String>> = Vec::new();
         for _ in 0..4 {
@@ -3802,8 +3079,6 @@ mod tests {
         );
     }
 
-    /// Seed `count` ended turns in bulk, created from `created_at` up, each
-    /// tombstoned when `settled`.
     async fn seed_bulk(db: &LocalDb, prefix: &str, count: usize, created_at: i64, settled: bool) {
         let ids: Vec<usize> = (0..count).collect();
         for chunk in ids.chunks(500) {
@@ -3842,15 +3117,11 @@ mod tests {
         let db = migrated_db().await;
         seed_project(&db).await;
         let embedder = tokened_client();
-        // An install without consent, boundary at 1000. Below it, a backlog
-        // the sweep may never take: the shape of the one that never drained.
-        // Above it, a history several windows deep, all of it settled.
         let floor = Some(1000);
         let (held, history) = (300, 3 * WALK_WINDOW + 100);
         seed_bulk(&db, "held", held, 100, false).await;
         seed_bulk(&db, "done", history, 1000, true).await;
 
-        // The first walk over it: a window per pass, never the whole table.
         let mut passes = 0;
         loop {
             let summary = pass(&db, &embedder, Scope::History { floor }).await;
@@ -3863,9 +3134,6 @@ mod tests {
         }
         assert_eq!(passes, (held + history).div_ceil(WALK_WINDOW));
 
-        // Caught up, with the backlog still there: the sweep idles, and an
-        // idle pass reads nothing at all. The cursors are re-read from the
-        // database by every pass, as after a restart.
         for _ in 0..3 {
             for scope in [Scope::Live { floor }, Scope::History { floor }] {
                 let summary = pass(&db, &embedder, scope.clone()).await;
@@ -3881,8 +3149,6 @@ mod tests {
             held as i64
         );
 
-        // New turns cost what they are: three that ended and one still running.
-        // An hour old: past the visibility grace, within the open horizon.
         let at = unix_now() - 3600;
         for (index, turn) in ["new-a", "new-b", "new-c"].into_iter().enumerate() {
             let created_at = at + index as i64;
@@ -3923,8 +3189,6 @@ mod tests {
             keeper.reconcile(Trigger::Sweep).await.unwrap(),
             Reconciled::Switched
         );
-        // A pass that read the state before the switch cannot put its
-        // cursors back over the reset.
         commit_walk(&db, before_switch.epoch, &before_switch)
             .await
             .unwrap();
@@ -3967,7 +3231,6 @@ mod tests {
         let mut sweep = TurnSweep::new(keeper.clone());
         let embedded = || count_rows(&db, "SELECT COUNT(*) FROM turn_embeddings WHERE dims > 0");
 
-        // One loop: the backward walk embeds a pass of history.
         sweep.step(true).await;
         assert_eq!(embedded().await, SWEEP_LIMIT as i64);
         assert!(stub
@@ -4066,9 +3329,6 @@ mod tests {
         assert_eq!(pass(&db, &embedder, ALL).await.embedded, 1);
         let head = load_walk(&db).await.unwrap().head.unwrap();
 
-        // Two turns insert concurrently. The first takes the lower rowid but
-        // commits after the second, so a pass between the commits sees only
-        // the higher one.
         let now = unix_now();
         seed_turn_at(&db, "turn-second", head + 2, now).await;
         let between = pass(&db, &embedder, Scope::Live { floor: None }).await;
@@ -4095,8 +3355,6 @@ mod tests {
         assert_eq!(pass(&db, &embedder, ALL).await.embedded, 2);
         let reused = rowid_of(&db, "turn-b").await;
 
-        // The newest turn is deleted, and after a restart the allocator hands
-        // its rowid out again.
         db.execute_script(
             "DELETE FROM events WHERE turn_id = 'turn-b';
              DELETE FROM turn_embeddings WHERE turn_id = 'turn-b';
@@ -4119,7 +3377,6 @@ mod tests {
         let db = migrated_db().await;
         seed_project(&db).await;
         let now = unix_now();
-        // Left `running` by a crash months ago; nothing will ever end it.
         seed_turn(&db, "turn-orphan", "running", 100, &[("assistant", "a")]).await;
         seed_turn(
             &db,
@@ -4136,7 +3393,6 @@ mod tests {
         let held = pass(&db, &embedder, Scope::Live { floor: None }).await;
         assert_eq!(held.examined, 1);
 
-        // Consent is lost, and the open turn predates the boundary.
         let floor = Some(now);
         pass(&db, &embedder, Scope::Live { floor }).await;
         assert!(load_walk(&db).await.unwrap().open.is_empty());
@@ -4154,10 +3410,8 @@ mod tests {
         db.execute("UPDATE turns SET state = 'running'", ())
             .await
             .unwrap();
-        // The backward walk opens them newest first, so `open-0` is last.
         pass(&db, &embedder, ALL).await;
         assert_eq!(load_walk(&db).await.unwrap().open.len(), count);
-        // A revisit that finds them all still running.
         pass(&db, &embedder, Scope::Live { floor: None }).await;
 
         db.execute("UPDATE turns SET state = 'complete'", ())
