@@ -29,6 +29,7 @@ export const actionManifest = [
   // ============================================================================
   {
     id: "issue.focusNext",
+    repeatable: true,
     label: "Focus next issue",
     category: "navigation",
     contexts: ["issueList"],
@@ -36,6 +37,7 @@ export const actionManifest = [
   },
   {
     id: "issue.focusPrevious",
+    repeatable: true,
     label: "Focus previous issue",
     category: "navigation",
     contexts: ["issueList"],
@@ -80,6 +82,7 @@ export const actionManifest = [
   // ============================================================================
   {
     id: "job.previousFacet",
+    repeatable: true,
     label: "Previous facet",
     category: "navigation",
     contexts: ["jobSelected"],
@@ -87,6 +90,7 @@ export const actionManifest = [
   },
   {
     id: "job.nextFacet",
+    repeatable: true,
     label: "Next facet",
     category: "navigation",
     contexts: ["jobSelected"],
@@ -94,6 +98,7 @@ export const actionManifest = [
   },
   {
     id: "job.previousNode",
+    repeatable: true,
     label: "Previous node",
     category: "navigation",
     contexts: ["jobSelected"],
@@ -101,6 +106,7 @@ export const actionManifest = [
   },
   {
     id: "job.nextNode",
+    repeatable: true,
     label: "Next node",
     category: "navigation",
     contexts: ["jobSelected"],
@@ -112,6 +118,7 @@ export const actionManifest = [
   // ============================================================================
   {
     id: "workspace.focusPaneUp",
+    repeatable: true,
     label: "Focus previous pane",
     category: "navigation",
     contexts: ["issueDetail", "jobSelected"],
@@ -119,6 +126,7 @@ export const actionManifest = [
   },
   {
     id: "workspace.focusPaneDown",
+    repeatable: true,
     label: "Focus next pane",
     category: "navigation",
     contexts: ["issueDetail", "jobSelected"],
@@ -130,6 +138,7 @@ export const actionManifest = [
   // ============================================================================
   {
     id: "sidebar.previousIssue",
+    repeatable: true,
     label: "Previous sidebar issue",
     category: "navigation",
     contexts: ["issueDetail", "jobSelected"],
@@ -137,6 +146,7 @@ export const actionManifest = [
   },
   {
     id: "sidebar.nextIssue",
+    repeatable: true,
     label: "Next sidebar issue",
     category: "navigation",
     contexts: ["issueDetail", "jobSelected"],
@@ -367,6 +377,7 @@ export const actionManifest = [
   // ============================================================================
   {
     id: "notifications.next",
+    repeatable: true,
     label: "Next notification",
     category: "navigation",
     contexts: ["notificationCenter"],
@@ -374,6 +385,7 @@ export const actionManifest = [
   },
   {
     id: "notifications.previous",
+    repeatable: true,
     label: "Previous notification",
     category: "navigation",
     contexts: ["notificationCenter"],
