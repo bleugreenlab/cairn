@@ -1,9 +1,3 @@
-//! DAG-native delegated work packets.
-//!
-//! Delegated task requests record durable packets in `delegated_packets`, one
-//! row per packet (`cairn_workflow::delegated_packets`). The DAG effect pipeline
-//! materializes pending packets into ordinary nodes/jobs.
-
 pub mod runtime;
 
 pub use runtime::lookup_caller_job_id;
@@ -49,22 +43,12 @@ pub struct DelegatedTaskPayload {
     pub description: String,
     pub prompt: String,
     pub subagent_type: String,
-    /// The task's allotment, replacing its agent's.
     pub models: Option<Vec<AllotmentEntry>>,
     pub session: DelegatedTaskSessionMode,
     pub task_index: Option<i32>,
-    /// Optional per-task output schema: a preset name or an inline custom JSON
-    /// Schema. `None` preserves the default `return` contract.
     pub output_schema: Option<OutputSchema>,
 }
 
-/// Build a delegated task's output contract from an optional caller-supplied
-/// schema, rejecting a bad schema up front so the error surfaces at task-append
-/// time rather than when the child writes its result.
-///
-/// `None` preserves today's default `return` preset. A preset name is checked
-/// against the known presets; an inline custom JSON Schema is compiled to confirm
-/// it is a valid schema. Either failure returns a caller-facing error.
 pub fn resolve_delegated_output_contract(
     output_schema: Option<&OutputSchema>,
 ) -> Result<DelegatedOutputContract, String> {
@@ -93,52 +77,34 @@ pub fn resolve_delegated_output_contract(
     })
 }
 
-/// A resolved ephemeral-call request (CAIRN-2481), the call sibling of
-/// [`DelegatedTaskPayload`]. A call is one prompt in, schema-validated JSON out,
-/// run as a node-less job.
 #[derive(Debug, Clone)]
 pub struct DelegatedCallPayload {
     pub description: String,
     pub prompt: String,
     pub subagent_type: String,
-    /// The call's allotment, replacing its agent's.
     pub models: Option<Vec<AllotmentEntry>>,
-    /// Optional per-call output schema: a preset name or an inline custom JSON
-    /// Schema. `None` preserves the default `return` contract.
     pub output_schema: Option<OutputSchema>,
     pub branch_policy: crate::execution::jobs::CallBranchPolicy,
     pub label: Option<String>,
     pub phase: Option<String>,
     pub task_index: Option<i32>,
-    /// The harness dispatch ordinal (CAIRN-2498), threaded from `agent()` so a
-    /// workflow-parented call can be journaled and replayed. `None` for an
-    /// ordinary call.
     pub ordinal: Option<i64>,
 }
 
 pub struct SpawnCallPacketsInput<'a> {
     pub run_id: Option<&'a str>,
-    /// Whether the reply reaches the model at a tool boundary.
     pub model_facing: bool,
     pub payloads: &'a [DelegatedCallPayload],
     pub parent_tool_use_id: Option<&'a str>,
     pub background: bool,
 }
 
-/// A resolved workflow invocation (CAIRN-2487): a `run` item whose target is a
-/// workflow URI. Unlike a call it has no agent/prompt — its process is a
-/// supervised `bun <script>` — but it reuses the call-packet suspend/resume tail
-/// to wake the caller with the workflow's output artifact.
 pub struct SpawnWorkflowPacketsInput<'a> {
     pub run_id: Option<&'a str>,
     pub model_facing: bool,
     pub workflow_id: &'a str,
-    /// Absolute path to the workflow's resolved script entry.
     pub script_path: std::path::PathBuf,
-    /// The workflow's declared output schema (preset or inline), or `None` for
-    /// the default `return` contract.
     pub output_schema: Option<OutputSchema>,
-    /// The validated named args, forwarded to the script as `CAIRN_WORKFLOW_ARGS`.
     pub args_json: String,
     pub branch_policy: crate::execution::jobs::CallBranchPolicy,
     pub parent_tool_use_id: Option<&'a str>,
@@ -147,16 +113,9 @@ pub struct SpawnWorkflowPacketsInput<'a> {
 
 pub struct SpawnTaskPacketsInput<'a> {
     pub run_id: Option<&'a str>,
-    /// Whether the reply reaches the model at a tool boundary.
     pub model_facing: bool,
     pub cwd: &'a str,
     pub payloads: &'a [DelegatedTaskPayload],
-    /// The originating tool call's provider id, persisted as each packet's (and
-    /// child job's) `parent_tool_use_id`. It is what the transcript locates the
-    /// spawned children by and what the completion resume binds the synthetic
-    /// `tool_result` to, so only a real provider id belongs here: `None` means
-    /// there is no call to bind to, and the result resumes as a visible
-    /// continuation event instead (CAIRN-3230).
     pub parent_tool_use_id: Option<&'a str>,
     pub background: bool,
 }
@@ -175,14 +134,9 @@ pub(crate) struct CreateDelegatedPacketInput<'a> {
     session: DelegatedSessionStrategy,
     task_index: Option<i32>,
     models: Option<&'a [AllotmentEntry]>,
-    /// Fire-and-forget request: the spawning parent does not block or suspend on
-    /// this packet. Persisted so the completion-resume handler notifies the
-    /// spawner via a push instead of looking for a (nonexistent) successor turn.
     background: bool,
 }
 
-/// A task packet for `input`: the one already among `existing` that it
-/// retries (`.1` is `false`), or a new pending one for the caller to store.
 pub(crate) fn create_or_reuse_task_packet(
     existing: &[DelegatedWorkPacket],
     input: CreateDelegatedPacketInput<'_>,
@@ -195,8 +149,6 @@ pub(crate) fn create_or_reuse_task_packet(
                 && packet.parent_tool_use_id.as_deref() == input.parent_tool_use_id
                 && packet.agent_config_id == input.agent_config_id
                 && packet.title == input.title
-                // A packet past pending keeps only its prompt's digest; one
-                // written before digests existed keeps the prompt itself.
                 && (packet.prompt_digest.as_deref() == Some(digest.as_str())
                     || packet.problem_statement.as_deref() == Some(input.problem_statement))
                 && packet.task_index == input.task_index
@@ -248,23 +200,12 @@ pub(crate) struct CreateCallPacketInput<'a> {
     pub(crate) agent_config_id: &'a str,
     pub(crate) cwd: &'a str,
     pub(crate) output_contract: DelegatedOutputContract,
-    /// The call's own job id: the completion-resume path finds this packet by it.
     pub(crate) result_artifact_job_id: &'a str,
     pub(crate) task_index: Option<i32>,
     pub(crate) models: Option<&'a [AllotmentEntry]>,
     pub(crate) background: bool,
 }
 
-/// A pre-materialized call packet (CAIRN-2481).
-///
-/// It keeps its prompt's digest but not the prompt: the call's own launch
-/// carries the prompt, and nothing reads a call packet's.
-///
-/// Unlike a task packet it is born `Materialized` with its
-/// `result_artifact_job_id` already set, so `expand_delegated_packets` (which
-/// only expands `Pending` packets) skips it — the call never becomes a recipe
-/// node and never advances the DAG — while the completion-resume path finds it by
-/// `result_artifact_job_id` and drives the parent exactly as it does for a task.
 pub(crate) fn create_call_packet(input: CreateCallPacketInput<'_>) -> DelegatedWorkPacket {
     DelegatedWorkPacket {
         id: ids::mint_child(input.parent_job_id),
@@ -319,8 +260,6 @@ mod call_packet_tests {
         }
     }
 
-    /// A retried spawn reuses its packet whether that packet still holds the
-    /// prompt, holds only its digest (past pending), or predates digests.
     #[test]
     fn a_retried_task_matches_its_packet_by_prompt_or_digest() {
         let (pending, created) = create_or_reuse_task_packet(&[], task_input("do it"));
@@ -359,8 +298,6 @@ mod output_contract_tests {
 
     #[test]
     fn malformed_inline_schema_is_rejected() {
-        // An unclosed regex group is an invalid `pattern`, so schema compilation
-        // fails rather than deferring the error to child-write time.
         let schema = OutputSchema::Custom(json!({"type": "string", "pattern": "("}));
         resolve_delegated_output_contract(Some(&schema)).unwrap_err();
     }

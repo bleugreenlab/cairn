@@ -15,28 +15,16 @@ use crate::orchestrator::attention_push::{
     latest_push_fingerprint, push_with_fingerprint, Boundary, Wake,
 };
 
-/// Whether a delegated wait parked the turn that spawned it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DelegatedWaitPark {
-    /// The spawning turn heads the job and rests yielded on the wait, so the
-    /// batch's final completion claims it and resumes the parent.
     Parked,
-    /// The spawning turn no longer owns the job: the provider ended it before
-    /// the inline budget ran out, and a later turn may already head the job.
-    /// Nothing was written. The batch's completion reaches the parent as an
-    /// attention push instead (`unparked_anchor_wake`).
     Superseded,
 }
 
-/// Where a delegated wait's spawning turn stands, read in one row: the turn's
-/// state and yield reason, but only while it is its job's head.
 const SPAWNING_TURN_AT_HEAD: &str = "SELECT t.state, t.yield_reason
      FROM jobs j JOIN turns t ON t.id = j.current_turn_id
      WHERE j.id = ?1 AND t.id = ?2 LIMIT 1";
 
-/// The spawning turn can still be parked on its wait: it heads the job and is
-/// either still running or already yielded on this same wait (a coalesced
-/// second spawn of the same turn).
 fn spawning_turn_can_park(state: &str, yield_reason: Option<&str>) -> bool {
     state == "running" || (state == "yielded" && yield_reason == Some("dependency_wait"))
 }
@@ -59,8 +47,6 @@ pub(super) fn prepare_parent_for_delegated_wait(
                 .map_err(|e| e.to_string())
         })?
     };
-    // A superseded wait stakes no goal pause: the pause would fence whatever
-    // provider turn the session is running now, not the one that spawned.
     let standing = block_on({
         let (db, job, turn) = (
             db.clone(),
@@ -79,11 +65,7 @@ pub(super) fn prepare_parent_for_delegated_wait(
         return Ok(DelegatedWaitPark::Superseded);
     }
 
-    // Native goal continuation is evaluated as soon as Codex observes an idle
-    // provider turn. Pause before publishing the yielded predecessor so provider
-    // bookkeeping cannot race the canonical completion launcher. There is no
-    // successor yet: the final child completion mints and claims it atomically,
-    // before delivering the child result and releasing this turn's ownership.
+    // WHY: Codex may continue a goal as soon as it sees idle; pause it before publishing the yield.
     let goal_pause = crate::backends::stdin::pause_goal_for_durable_wait(
         &orch.process_state,
         &parent_ctx.run_id,
@@ -97,8 +79,6 @@ pub(super) fn prepare_parent_for_delegated_wait(
         parent_ctx.job_id.clone(),
     ));
     if !matches!(parked, Ok(DelegatedWaitPark::Parked)) {
-        // The head moved between the check above and the park, or the park
-        // failed: release the pause staked for a wait that never parked.
         if let Err(error) = crate::backends::stdin::restore_goal_after_failed_durable_wait(
             &orch.process_state,
             &parent_ctx.run_id,
@@ -120,10 +100,6 @@ pub(super) fn prepare_parent_for_delegated_wait(
     Ok(DelegatedWaitPark::Parked)
 }
 
-/// Park the spawning turn on its delegated wait, only while it is still the
-/// job's head. The job's head is never moved here: a turn that already has a
-/// successor must never become the head again, since every continuation builds
-/// on the head and refuses a turn that has one.
 async fn prepare_parent_for_delegated_wait_db(
     db: std::sync::Arc<LocalDb>,
     pred_turn_id: String,
@@ -148,9 +124,6 @@ async fn prepare_parent_for_delegated_wait_db(
                 return Ok(DelegatedWaitPark::Superseded);
             }
 
-            // Yielded, the spawning turn stays the job head for the entire
-            // wait. Publishing a pending dependency_unblock here would expose
-            // an unowned non-terminal turn while children are still running.
             if turn_state == "running" {
                 let now = chrono::Utc::now().timestamp() as i32;
                 conn.execute(
@@ -180,8 +153,6 @@ async fn prepare_parent_for_delegated_wait_db(
                 .await?;
                 conn.on_commit(cairn_db::admission_hint::evidence_changed);
             }
-            // The head is the spawning turn, yielded either above or by an
-            // earlier spawn of the same turn.
             let _ = cairn_db::stored_status::jobs::set_head_turn(
                 conn,
                 &parent_job_id,
@@ -231,12 +202,6 @@ async fn query_successor_turn(
     cairn_core_base::storage::next_text(&mut rows, 0).await
 }
 
-/// Park the parent on the shared durable-wait primitive, then re-check whether
-/// the child finished while the park was pending.
-///
-/// The park is deferred so the `tasks` call's own "suspended" result reaches the
-/// agent ahead of the interrupt; the re-check is what keeps a child that
-/// completed inside that window from leaving the parent parked forever.
 pub(super) fn schedule_deferred_parent_suspend_for_delegated_wait(
     orch: Orchestrator,
     parent_run_id: String,
@@ -274,7 +239,6 @@ pub(super) fn schedule_deferred_parent_suspend_for_delegated_wait(
     );
 }
 
-/// Whether a packet's task has ended: completed, failed or cancelled.
 fn packet_ended(status: &DelegatedStatus) -> bool {
     matches!(
         status,
@@ -282,8 +246,6 @@ fn packet_ended(status: &DelegatedStatus) -> bool {
     )
 }
 
-/// The park a packet's unfinished task stands in, if the operator's Stop left
-/// it parked ([`super::operator_park`]).
 async fn packet_park(
     db: &LocalDb,
     packet: &crate::models::DelegatedWorkPacket,
@@ -294,15 +256,10 @@ async fn packet_park(
     current_park(db, packet.result_artifact_job_id.as_deref()?).await
 }
 
-/// Whether a packet's parent can be answered about it now: its task ended, or
-/// the operator's Stop parked it and nothing will finish it until someone
-/// resumes it.
 async fn packet_reportable(db: &LocalDb, packet: &crate::models::DelegatedWorkPacket) -> bool {
     packet_ended(&packet.status) || packet_park(db, packet).await.is_some()
 }
 
-/// Record that the parent was answered about these packets without their
-/// results, so each task's eventual result reaches it as a notice.
 async fn owe_packets_by_notice(db: &LocalDb, execution_id: &str, packet_ids: &[String]) {
     for packet_id in packet_ids {
         if let Err(error) = cairn_workflow::delegated_packets::update_db(
@@ -323,20 +280,7 @@ async fn owe_packets_by_notice(db: &LocalDb, execution_id: &str, packet_ids: &[S
     }
 }
 
-/// The durable resume just won the `dependency_unblock` claim and will answer
-/// the parent: claim the report of each parked task it answers as parked, then
-/// owe those packets by notice so each eventual result still arrives.
-///
-/// The claims cannot be lost. The marker that claim committed is what every
-/// other path sees first: a notice path runs only after losing that same
-/// claim, and then either finds the marker with no park reported
-/// (`owed_batch_wake` stops it) or finds these parks already reported (it has
-/// nothing untold and stops). So the park claims must stay after the marker,
-/// and the owe after the claims: an owed packet with an untold park is what
-/// lets a notice path tell the parent. A lost claim here is therefore an
-/// anomaly, and logged as one.
-/// Returns the parks it claimed, which the caller marks delivered once the
-/// resume launches and releases if it does not.
+// WHY: Commit the resume marker before claiming parks, then record notice debt after those claims so a competing notice cannot report an untold park.
 async fn claim_parks_answered_by_resume(
     db: &LocalDb,
     execution_id: &str,
@@ -363,8 +307,6 @@ async fn claim_parks_answered_by_resume(
     claimed
 }
 
-/// A settled packet's result as its parent receives it, through the same
-/// renderer the inline wait uses.
 async fn delegated_result_text(
     db: &LocalDb,
     packet: &crate::models::DelegatedWorkPacket,
@@ -386,18 +328,12 @@ async fn delegated_result_text(
     render_task_result(&packet.title, home.as_deref(), &result)
 }
 
-/// How a settled task reaches its parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResumeMode {
-    /// The task's own turn just ended: the ordinary completion path.
     Live,
-    /// A boot repair settled a task whose completion a defective release never
-    /// delivered. Only a parent still parked on the exact anchor is woken, and
-    /// each result says plainly that it is late.
     Repair,
 }
 
-/// When a task's work ended: its latest turn's end. `None` when the task never ran a turn.
 async fn task_finished_at(db: &LocalDb, job_id: &str) -> Result<Option<i64>, String> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -421,8 +357,6 @@ async fn task_finished_at(db: &LocalDb, job_id: &str) -> Result<Option<i64>, Str
     .map_err(|e| format!("Failed to load task completion time: {e}"))
 }
 
-/// The notice a repaired delivery leads with, so the parent reads a long-held
-/// result as history rather than as fresh news.
 fn delayed_delivery_notice(finished_at: Option<i64>) -> String {
     let when = finished_at
         .and_then(|secs| chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0))
@@ -435,10 +369,6 @@ fn delayed_delivery_notice(finished_at: Option<i64>) -> String {
     )
 }
 
-/// Each packet's result text as its parent receives it. A repaired delivery
-/// prefixes every result with its delayed-delivery notice, which reaches both
-/// the combined resume message and the per-call Task `tool_result`s built from
-/// these same strings.
 async fn render_delegated_results(
     db: &std::sync::Arc<LocalDb>,
     packets: Vec<crate::models::DelegatedWorkPacket>,
@@ -494,27 +424,14 @@ struct TaskToolResultDelivery {
     is_error: bool,
 }
 
-/// The parent jobs whose resume a path of this process is delivering right
-/// now, from before it claims the parent's `dependency_unblock` marker until
-/// its launch returns.
-///
-/// A marker that heads its job unlaunched (`resume_owed`) and is absent here
-/// is owned by nobody alive: its process died, or its delivery failed before
-/// launching. That is how [`resume_stranded_markers`] tells an orphan from a
-/// claim in flight, with no clock. In memory and RAII-released for the reason
-/// launch claims are: it cannot outlive the process that holds it.
+// WHY: Recovery must see the delivery before its durable marker exists and through launch; an in-memory guard cannot survive its process.
 #[derive(Debug, Clone, Default)]
 pub struct ParentResumesInFlight {
     entries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
-    /// Fails the next resume this orchestrator prepares, once.
     #[cfg(any(test, feature = "test-utils"))]
     fail_next_prepare: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Holds the next completion between its packet snapshot and its claim,
-    /// once: it says it paused, then waits to be resumed.
     #[cfg(test)]
     pause_before_claim: std::sync::Arc<std::sync::Mutex<Option<ClaimPause>>>,
-    /// Holds the next set-aside release between its write and its launch,
-    /// with the launch lock held, once.
     #[cfg(test)]
     pause_before_set_aside_launch: std::sync::Arc<std::sync::Mutex<Option<ClaimPause>>>,
 }
@@ -532,7 +449,6 @@ impl ParentResumesInFlight {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Make the next resume this orchestrator prepares fail, once.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn fail_next_prepare(&self) {
         self.fail_next_prepare
@@ -545,9 +461,6 @@ impl ParentResumesInFlight {
             .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Hold the next completion after its packet snapshot and before its
-    /// claim: the first receiver fires once it is held there, and sending on
-    /// the returned sender lets it go on.
     #[cfg(test)]
     pub(crate) fn pause_next_before_claim(
         &self,
@@ -572,9 +485,6 @@ impl ParentResumesInFlight {
             .take()
     }
 
-    /// Hold the next set-aside release after its write and before its
-    /// launch, with the job's launch lock held, as
-    /// [`Self::pause_next_before_claim`] holds a completion.
     #[cfg(test)]
     pub(crate) fn pause_next_before_set_aside_launch(
         &self,
@@ -599,7 +509,6 @@ impl ParentResumesInFlight {
             .take()
     }
 
-    /// Record a delivery to `parent_job_id`, alongside any other.
     fn begin(&self, parent_job_id: &str) -> InFlightResume {
         *self.entries().entry(parent_job_id.to_string()).or_default() += 1;
         InFlightResume {
@@ -608,7 +517,6 @@ impl ParentResumesInFlight {
         }
     }
 
-    /// Record a delivery to `parent_job_id` only if none is in flight.
     fn begin_alone(&self, parent_job_id: &str) -> Option<InFlightResume> {
         let mut entries = self.entries();
         if entries.get(parent_job_id).is_some_and(|count| *count > 0) {
@@ -623,7 +531,6 @@ impl ParentResumesInFlight {
     }
 }
 
-/// One delivery in [`ParentResumesInFlight`], released when dropped.
 #[derive(Debug)]
 struct InFlightResume {
     set: ParentResumesInFlight,
@@ -646,42 +553,19 @@ impl Drop for InFlightResume {
 struct TaskResumeDelivery {
     parent_job_id: String,
     parent_turn_id: String,
-    /// The claimed `dependency_unblock` marker heading the parent's job.
     marker_turn_id: String,
     message: String,
     tool_results: Vec<TaskToolResultDelivery>,
-    /// Parks this resume claimed: delivered once it launches, released if not.
     claimed_parks: Vec<String>,
-    /// Held until the launch returns.
     _in_flight: InFlightResume,
 }
 
-/// What a settled delegated task should trigger on its spawning parent.
 #[derive(Debug)]
 enum TaskCompletionOutcome {
-    /// Blocking spawn: deliver combined results after atomically claiming the
-    /// suspended parent's dependency-unblock boundary.
     Resume(TaskResumeDelivery),
-    /// A `tasks:` attention push was already written for the spawning node
-    /// inside the closure: for a background spawn, or for a blocking batch
-    /// whose spawning turn is not parked on it. `wake_idle` says whether the
-    /// effective wake level should nudge an idle spawner now (a passive push
-    /// never nudges; the completion wake does).
     Notify { recipient: String, wake_idle: bool },
 }
 
-/// Push-based completion handler: notify the spawning node that one of its
-/// tasks settled, passively while the batch is still in flight and with a
-/// single push at `settled_wake` when the last sibling settles. A sibling the
-/// operator's Stop parked counts as settled; that push is keyed apart from
-/// the batch's completion, so a parked task that is resumed and finishes
-/// pushes once more with its result. `parks_claimed` says the caller already
-/// won the report of the batch's untold parks; otherwise this claims them
-/// before pushing and pushes nothing if it wins none. It serves a
-/// background spawn, and a blocking batch whose spawning turn is no longer
-/// parked on it; it never touches a successor turn or `continue_job_impl`. A
-/// workflow spawner is told nothing: it is not an agent, and it already holds
-/// its own wait on each child.
 async fn notify_spawner_of_task_completion(
     db: &LocalDb,
     execution_id: &str,
@@ -706,25 +590,16 @@ async fn notify_spawner_of_task_completion(
     let settled_count = ended + parks.len();
 
     let recipient = trigger.parent_job_id.clone();
-    // A workflow script awaits each `agent()` child through the task artifact's
-    // own long-poll, so a completion push tells it nothing, and the wake that
-    // follows one would try to resume the script as an agent. A read failure
-    // pushes as before; the delivery gate still refuses the wake.
     if matches!(
         crate::execution::jobs::is_workflow_job(db, &recipient).await,
         Ok(true)
     ) {
         return Ok(None);
     }
-    // The anchor turn groups the batch (the same anchor `delegated_sibling_ids`
-    // keys on); fall back to the packet id for an unanchored single task so the
-    // supersession key is still stable.
     let anchor = trigger
         .parent_turn_id
         .as_deref()
         .unwrap_or(trigger.id.as_str());
-    // A blocking batch and a background batch of the same turn share the
-    // anchor, so the blocking one keys apart: neither push supersedes the other.
     let key = if trigger.background {
         format!("tasks:{anchor}")
     } else {
@@ -732,12 +607,6 @@ async fn notify_spawner_of_task_completion(
     };
     let settled = settled_count >= total;
 
-    // content_ref: a single-task batch links straight to the task artifact; a
-    // multi-task batch links to the spawning node's tasks collection, which
-    // lists each child's status and artifact URI. A failed, cancelled or
-    // parked task has no result to link, so its address (whose summary says
-    // what happened) stands in. Fall back to the recipient job id when neither
-    // resolves.
     let content_ref = if total <= 1 {
         let parked = !parks.is_empty();
         match trigger.result_artifact_job_id.as_deref() {
@@ -760,17 +629,9 @@ async fn notify_spawner_of_task_completion(
     };
     let content_ref = content_ref.unwrap_or_else(|| recipient.clone());
 
-    // Passive while the batch is in flight (the monotonic progress fingerprint
-    // supersedes the prior undelivered row each completion); one Wake when the
-    // last sibling settles. The fingerprint guard below makes a re-finalize
-    // after delivery a no-op, so recovery never double-wakes.
     let (wake, fingerprint) = if ended >= total {
         (settled_wake, format!("complete:{total}"))
     } else if settled {
-        // Settled only because a task is parked. The parent is told once: the
-        // caller that wins a park's report pushes, any other stops here. A
-        // parent the operator stopped too is told passively, on its next turn
-        // (mute governs how loudly, never whether).
         if !parks_claimed {
             let mut told = false;
             for park in &parks {
@@ -798,7 +659,6 @@ async fn notify_spawner_of_task_completion(
         }
     };
     if previous.flatten().as_deref() == Some(fingerprint.as_str()) {
-        // The same notice is already persisted: the parks it names are told.
         mark_parks_delivered(db, &parks).await;
         return Ok(None);
     }
@@ -816,7 +676,6 @@ async fn notify_spawner_of_task_completion(
     let (_, effective) = match pushed {
         Ok(pushed) => pushed,
         Err(error) => {
-            // Give the claims back so another path can still answer.
             release_own_report_claims(db, &parks).await;
             return Err(error.to_string());
         }
@@ -829,18 +688,6 @@ async fn notify_spawner_of_task_completion(
     }))
 }
 
-/// The wake level of the `tasks:` push that delivers a settled batch owed by
-/// notice (`DelegatedWorkPacket::owed_by_notice`) whose claim found no parked
-/// anchor, or `None` when nothing is owed any more.
-///
-/// Only an owed batch comes here, so a batch the spawning call answered inline
-/// is never pushed. A `dependency_unblock` marker after the anchor means a
-/// claim already resumed the parent with the result, unless `park_reported`:
-/// that claim resumed it with a park, and the result is still owed. Otherwise
-/// the parent moved on, its turn ended without parking, or a steered message
-/// set its park aside (`set_aside_for_message`), and the push wakes it; an
-/// operator's stop on the anchor stays honoured, and the push then rides along
-/// passively on the parent's next turn.
 async fn owed_batch_wake(
     db: &LocalDb,
     anchor: &str,
@@ -867,9 +714,6 @@ async fn owed_batch_wake(
     })
 }
 
-/// Whether the turn that made a delegated call can still receive its answer:
-/// it heads the job and is running. A read failure answers `true`, which keeps
-/// the inline answer the call would have given anyway.
 pub(super) async fn spawning_turn_receives_answer(
     db: &LocalDb,
     parent_job_id: &str,
@@ -893,17 +737,12 @@ pub(super) async fn spawning_turn_receives_answer(
     }
 }
 
-/// Record that the spawning call returned without these children's results,
-/// each `(child job, packet)`. A failed record is logged: that batch's result
-/// then reaches the parent only through a parked turn's claim.
 pub(super) fn mark_owed_by_notice(orch: &Orchestrator, children: Vec<(String, String)>) {
     if let Err(error) = try_mark_owed_by_notice(orch, children) {
         log::warn!("{error}");
     }
 }
 
-/// [`mark_owed_by_notice`] that reports a failed record, for a caller that
-/// answers without the results only once they are owed.
 pub(super) fn try_mark_owed_by_notice(
     orch: &Orchestrator,
     children: Vec<(String, String)>,
@@ -949,11 +788,6 @@ pub(super) fn try_mark_owed_by_notice(
     }
 }
 
-/// What a task wait set aside for a steered message from `from` says, as the
-/// spawning call's answer and as the lead of the turn that continues (tenet
-/// 1439): one sentence each that the tasks are still running, where their
-/// results arrive, and that spawning them again would duplicate them. With no
-/// `from`, the wait was set aside because its turn ended before it answered.
 pub(super) fn set_aside_tasks_text(addresses: &[String], from: Option<&str>) -> String {
     let (tasks, are, them) = if addresses.len() == 1 {
         ("task", "is", "it")
@@ -982,30 +816,6 @@ pub(super) fn set_aside_tasks_text(addresses: &[String], from: Option<&str>) -> 
     )
 }
 
-/// Release a parent parked on its sub-agent tasks for a steered message (tenet
-/// 1439): the tasks run on, their results reach the parent as a waking
-/// `tasks:<anchor>:wait` notice, and the parent continues now with the message.
-///
-/// One write ends the anchor's `dependency_wait` as `set_aside_for_message`,
-/// by the same compare-and-swap on (`yielded`, `dependency_wait`) at the job's
-/// head that [`claim_dependency_unblock`] takes, and marks every blocking
-/// packet of the anchor owed by notice. Exactly one of a child's settlement
-/// and a message wins: a child that won resumes the parent with the results,
-/// and the message rides along. A failure to mark the packets fails the whole
-/// write and leaves the turn held, since their results would otherwise reach
-/// nobody. The anchor's end reason is not `user_stop`, so [`owed_batch_wake`]
-/// wakes the parent with the results when they settle.
-///
-/// The spawning calls are answered with [`set_aside_tasks_text`], which also
-/// leads the continuation, exactly as a settled batch's results answer them
-/// on the dependency-unblock path. The release owns the parent's successor:
-/// it holds the job's launch lock from before its write until the
-/// continuation has launched, so the parent is idle to no one else in
-/// between. A wake arriving then (a child's notice, another message) waits
-/// on the lock and attaches to this launch, rather than starting a successor
-/// that lacks the set-aside answer and the goal's release. Returns the tasks'
-/// addresses, or `None` when the anchor no longer heads the job parked on
-/// its tasks.
 pub(crate) fn release_task_wait_for_message(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -1121,9 +931,6 @@ pub(crate) fn release_task_wait_for_message(
         },
         launch_guard,
     );
-    // A child that settled before the write may have read the batch as owed
-    // to nobody; one settlement check now reports a batch that is complete.
-    // One still running reports when its last child settles.
     if let Some(child) = packets
         .iter()
         .find_map(|packet| packet.result_artifact_job_id.clone())
@@ -1136,9 +943,6 @@ pub(crate) fn release_task_wait_for_message(
     Ok(Some(addresses))
 }
 
-/// The write half of [`release_task_wait_for_message`]: the anchor's end and
-/// its packets' debt, together or not at all. Returns the anchor's blocking
-/// packets, or `None` when the anchor no longer heads the job parked on them.
 async fn release_task_wait_db(
     db: &LocalDb,
     job_id: &str,
@@ -1223,9 +1027,6 @@ async fn release_task_wait_db(
     .map_err(|e| format!("Failed to set aside the task wait: {e}"))
 }
 
-/// Deliver a batch now owed by notice if it already settled: a child that
-/// finished before [`mark_owed_by_notice`] found nothing owed and delivered
-/// nothing. A batch still running is a no-op; its last child delivers.
 pub(super) fn deliver_owed_batch_if_settled(orch: Orchestrator, child_job_id: String) {
     cairn_common::task::spawn(async move {
         let checked = tokio::task::spawn_blocking(move || {
@@ -1241,8 +1042,6 @@ pub(super) fn deliver_owed_batch_if_settled(orch: Orchestrator, child_job_id: St
     });
 }
 
-/// `stopped` names the packets whose task was stopped through its address: a
-/// stop its spawner chose is not an error of the call that waited on it.
 fn task_tool_result_deliveries(
     run_id: &str,
     session_id: &str,
@@ -1281,22 +1080,6 @@ fn task_tool_result_deliveries(
     )
 }
 
-/// The delegated packets that resume together with `trigger`: the same parent
-/// job, the same `parent_turn_id`, AND the same `background` disposition.
-/// Concurrent task spawns coalesce onto one wait (see
-/// `resolve_delegated_wait_anchor`), so every packet sharing that anchor resumes
-/// as a unit — whether they came from one `write` call or several back-to-back
-/// ones. The parent resume gate fires only once every packet in this group is
-/// terminal, and they deliver their results together. Falls back to `trigger`
-/// alone when it carries no anchor turn.
-///
-/// `background` is part of the group identity, not just the anchor: a parent can
-/// spawn a background batch and a blocking batch in the *same* turn, so both
-/// share the anchor turn but have opposite resume semantics. Without this split
-/// a blocking resume would wait for and inline a fire-and-forget sibling, and a
-/// background completion wake would be delayed behind unrelated foreground work.
-/// Keying the group on `background` too keeps the two paths from ever observing
-/// each other's packets.
 fn delegated_sibling_ids(
     packets: &[crate::models::DelegatedWorkPacket],
     trigger: &crate::models::DelegatedWorkPacket,
@@ -1306,9 +1089,6 @@ fn delegated_sibling_ids(
         .filter(|candidate| {
             candidate.parent_job_id == trigger.parent_job_id
                 && candidate.background == trigger.background
-                // Origin partitions the group too (CAIRN-2481): a parent can spawn
-                // a background task batch and a background call batch in the same
-                // turn, sharing the anchor but with independent resume identities.
                 && candidate.origin == trigger.origin
                 && match trigger.parent_turn_id.as_deref() {
                     Some(anchor) => candidate.parent_turn_id.as_deref() == Some(anchor),
@@ -1319,18 +1099,6 @@ fn delegated_sibling_ids(
         .collect()
 }
 
-/// Atomically mint and claim the dependency-unblock marker after the final
-/// blocking child is terminal, returning the marker's id when this call won
-/// the claim. The yielded anchor remaining the job head is the durable
-/// ownership predicate, so provider admission never sees an unowned pending
-/// successor.
-///
-/// The marker heading the job, with no run and no `end_reason`, is also the
-/// run queue's record that the parent's resume is owed: it keeps the
-/// execution active between the last task settling and the resume minting its
-/// own turn. The claim stores that as the job's `head_turn = 'resume_owed'`
-/// (`cairn_db::stored_status::jobs`), and every write that moves the head off
-/// the marker or changes it stores the new head's value.
 async fn claim_dependency_unblock(
     db: &LocalDb,
     parent_job_id: &str,
@@ -1342,10 +1110,6 @@ async fn claim_dependency_unblock(
         let parent_job_id = parent_job_id.clone();
         let predecessor_id = predecessor_id.clone();
         Box::pin(async move {
-            // Upgrade recovery: older builds published a pending marker while
-            // parking. It is claimable only after this completion gate has
-            // established terminal children, and only while it remains the job
-            // head. New waits never enter this branch.
             if let Some(successor_id) = query_successor_turn(conn, &predecessor_id).await? {
                 let now = chrono::Utc::now().timestamp() as i32;
                 let affected = conn
@@ -1357,7 +1121,6 @@ async fn claim_dependency_unblock(
                     )
                     .await?;
                 if affected == 1 {
-                    // The completed marker heads the job: its resume is owed.
                     let _ = cairn_db::stored_status::jobs::set_head_turn(
                         conn,
                         &parent_job_id,
@@ -1444,12 +1207,6 @@ async fn claim_dependency_unblock(
     .map_err(|e| format!("Failed to claim resume successor: {}", e))
 }
 
-/// Record that the resume a claimed `dependency_unblock` marker owes did not
-/// launch, so the marker stops reading as a turn due. Only while the marker is
-/// still the job's head with no hold resting on it: a launch that got as far
-/// as minting its turn has moved the head, and a hold (the run queue's, or a
-/// provider limit's) still owes the resume and keeps it. Returns whether the
-/// marker was released.
 async fn release_unlaunched_dependency_unblock(
     db: &LocalDb,
     parent_job_id: &str,
@@ -1473,7 +1230,6 @@ async fn release_unlaunched_dependency_unblock(
                 .await?
                 == 1;
             if released {
-                // The marker still heads the job, now with an end reason.
                 let _ = cairn_db::stored_status::jobs::set_head_turn(
                     conn,
                     &job,
@@ -1489,15 +1245,6 @@ async fn release_unlaunched_dependency_unblock(
     .map_err(|e| format!("Failed to release unlaunched dependency unblock: {e}"))
 }
 
-/// Whether `job_id` belongs to a one-shot ephemeral `CallTool` packet.
-///
-/// A call child is created directly with a pre-materialized `CallTool` packet
-/// (CAIRN-2481) whose `result_artifact_job_id` is the call's own job id; it is
-/// never resumed, so once its work completes it should be reaped rather than
-/// left warm (CAIRN-2543). Reuses the same snapshot lookup as
-/// `resume_suspended_parent_after_task_completion` — finds the packet by child
-/// job id and inspects its origin. Returns false on any lookup failure (fail
-/// safe: an unclassifiable job stays warm and is governed by the GC budget).
 pub fn is_call_child(orch: &Orchestrator, job_id: &str) -> bool {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
@@ -1528,17 +1275,6 @@ pub fn resume_suspended_parent_after_task_completion(
     resume_parent_after_task_settled(orch, child_job_id, ResumeMode::Live, None)
 }
 
-/// Deliver a task that a boot repair just settled to the parent that spawned it,
-/// if and only if that parent is still parked on the task's exact anchor turn.
-///
-/// This is the live completion path with two differences. A background packet
-/// pushes nothing: the spawner was never parked on it, so a late wake would
-/// interrupt whatever it is doing now with news it stopped waiting for. And each
-/// delivered result leads with a delayed-delivery notice naming when the task
-/// actually finished. A blocking packet still has to clear the same gates —
-/// every sibling terminal, then the exact-anchor `dependency_unblock` claim — so
-/// a parent whose head moved on is left alone, and a batch repaired together
-/// wakes its parent exactly once.
 pub fn resume_parked_parent_after_repair(
     orch: &Orchestrator,
     child_job_id: &str,
@@ -1546,27 +1282,6 @@ pub fn resume_parked_parent_after_repair(
     resume_parent_after_task_settled(orch, child_job_id, ResumeMode::Repair, None)
 }
 
-/// Launch the resume of every parent whose `dependency_unblock` marker heads
-/// its job unlaunched with no live delivery behind it, and return how many it
-/// asked to resume.
-///
-/// The marker is the durable record that the parent's resume is owed (see
-/// [`claim_dependency_unblock`]), and the claim that commits it comes before
-/// the delivery is prepared and launched. A process that dies in between, or a
-/// delivery whose preparation fails, leaves the marker heading the job with no
-/// run, and nothing else answers that parent: the marker fences every later
-/// claim, and a notice owed for the batch defers to it. Which markers have no
-/// live delivery is read from [`ParentResumesInFlight`] and this host's launch
-/// claims, never from a clock; one a hold rests on is owed by that hold. Each
-/// is adopted rather than re-claimed, through the same delivery as a repaired
-/// completion ([`ResumeMode::Repair`]): the results lead with their
-/// delayed-delivery notice, a park a dead process claimed is claimed over, and
-/// a tool result already stored is not stored twice. A failed adoption leaves
-/// the marker owed for the next pass.
-///
-/// Runs on a blocking thread, at boot from the restart-resume obligation and on
-/// every process sweep once startup recovery is ready; with nothing owed it is
-/// one seek over the resting jobs.
 pub fn resume_stranded_markers(orch: &Orchestrator) -> usize {
     if !orch.startup_readiness.is_ready() {
         return 0;
@@ -1631,9 +1346,6 @@ pub fn resume_stranded_markers(orch: &Orchestrator) -> usize {
     asked
 }
 
-/// Whether `marker` is still a `dependency_unblock` marker owed a resume on
-/// `anchor`: it heads `parent_job_id`, follows the anchor, has neither a run
-/// nor an end reason, and no hold owes it instead.
 async fn marker_still_owed(
     db: &LocalDb,
     parent_job_id: &str,
@@ -1659,8 +1371,6 @@ async fn marker_still_owed(
     .map_err(|e| format!("Failed to read resume marker {marker}: {e}"))
 }
 
-/// Whether the tool result answering `tool_use_id` of `run_id` is already
-/// stored, as a process that died before launching the resume may have left it.
 async fn tool_result_stored(db: &LocalDb, run_id: &str, tool_use_id: &str) -> bool {
     db.query_opt(
         "SELECT 1 FROM events WHERE run_id = ?1 AND event_type = 'tool_result'
@@ -1674,8 +1384,6 @@ async fn tool_result_stored(db: &LocalDb, run_id: &str, tool_use_id: &str) -> bo
     .is_some()
 }
 
-/// The resume message and the tool results that answer the spawning calls,
-/// rendered from the settled batch.
 async fn prepare_resume(
     db: &std::sync::Arc<LocalDb>,
     parent_job_id: &str,
@@ -1781,16 +1489,11 @@ fn resume_parent_after_task_settled(
                 return Ok(None);
             }
 
-            // Every packet of the execution, wherever it is stored: a sibling
-            // missing here would read as settled and wake the parent early.
             let packets = cairn_workflow::delegated_packets::list_db(&db, &execution_id)
                 .await
                 .map_err(|e| format!("Failed to load delegated packets: {}", e))?;
             let sibling_ids = delegated_sibling_ids(&packets, &refreshed_packet);
 
-            // Background spawns never prepared a successor turn, so the blocking
-            // successor/resume path below does not apply: notify the spawner via
-            // a push instead. A repair pushes nothing: nobody is parked on it.
             if refreshed_packet.background {
                 if mode == ResumeMode::Repair {
                     return Ok(None);
@@ -1832,11 +1535,6 @@ fn resume_parent_after_task_settled(
                 );
                 return Ok(None);
             };
-            // Publish an already-claimed marker only after every sibling is
-            // terminal. Exactly one concurrent completion can replace the anchor.
-            // A marker a dead process committed is adopted instead, while it is
-            // still owed. The delivery is in flight from before the claim, so a
-            // marker this path commits is never read as stranded.
             let in_flight = in_flight.begin(&refreshed_packet.parent_job_id);
             #[cfg(test)]
             if let Some((paused, resume)) = in_flight.set.take_pause_before_claim() {
@@ -1858,12 +1556,7 @@ fn resume_parent_after_task_settled(
                 if stranded_marker.is_some() {
                     return Ok(None);
                 }
-                // No parked anchor to resume. A live completion of a batch the
-                // spawning call did not answer still reaches the parent; a
-                // repair wakes only a parent parked on the anchor. The debt is
-                // read again here rather than trusted from the snapshot above:
-                // a steered message's release that beat this claim recorded it
-                // in the same write that ended the anchor, after that snapshot.
+                // WHY: A steered message can record notice debt after the snapshot but before this claim loses.
                 let mut refreshed = Vec::with_capacity(grouped_packets.len());
                 for packet in &grouped_packets {
                     refreshed.push(
@@ -1896,8 +1589,6 @@ fn resume_parent_after_task_settled(
                     .iter()
                     .all(|packet| packet_ended(&packet.status))
                 {
-                    // Settled only because a task is parked: say so once. A
-                    // parent the operator stopped as well hears it passively.
                     let mut told = false;
                     for park in &untold_parks {
                         told |= claim_park_report(&db, park).await;
@@ -1937,9 +1628,6 @@ fn resume_parent_after_task_settled(
             let (message, tool_results) = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    // Nothing launches now. The parks go back to any path; the
-                    // marker stays owed, and once this delivery leaves the
-                    // in-flight set the next process sweep adopts it.
                     release_own_report_claims(&db, &claimed_parks).await;
                     return Err(error);
                 }
@@ -1963,9 +1651,6 @@ fn resume_parent_after_task_settled(
             wake_idle,
         }) => {
             orch.notifier.emit_change("attention_pushes");
-            // A settled batch upgrades to a `wake`; nudge an idle spawner so
-            // it drains the push now. A passive push reports
-            // `wake_idle == false` and rides along on the next run.
             if wake_idle {
                 if let Err(e) = crate::messages::delivery::nudge_job_for_urgency(
                     orch,
@@ -2109,9 +1794,6 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    /// A background task batch and a background call batch spawned in the same
-    /// turn (shared anchor + background) never group together, so one never
-    /// resumes on the other's completion (CAIRN-2481).
     #[test]
     fn sibling_ids_partition_by_origin() {
         let task = packet_origin("t", "job", Some("T1"), "task_tool");
@@ -2189,14 +1871,12 @@ mod tests {
 
     #[test]
     fn siblings_share_parent_and_anchor_turn() {
-        // Two back-to-back change(task) calls coalesce onto one anchor turn
-        // (T1), so both resume as a unit even though they were separate calls.
         let trigger = packet("a", "builder", Some("T1"));
         let packets = vec![
             packet("a", "builder", Some("T1")),
-            packet("b", "builder", Some("T1")), // coalesced sibling
-            packet("c", "builder", Some("T2")), // later, separate wait under same parent
-            packet("d", "other", Some("T1")),   // different parent
+            packet("b", "builder", Some("T1")),
+            packet("c", "builder", Some("T2")),
+            packet("d", "other", Some("T1")),
         ];
         let mut ids = delegated_sibling_ids(&packets, &trigger);
         ids.sort();
@@ -2208,7 +1888,7 @@ mod tests {
         let trigger = packet("solo", "builder", None);
         let packets = vec![
             packet("solo", "builder", None),
-            packet("other", "builder", None), // no anchor turn — not a sibling of solo
+            packet("other", "builder", None),
         ];
         assert_eq!(
             delegated_sibling_ids(&packets, &trigger),
@@ -2216,7 +1896,6 @@ mod tests {
         );
     }
 
-    /// Migrated DB with a yielded dependency anchor as the current job head.
     async fn migrated_db_with_dependency_anchor() -> LocalDb {
         let temp = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(temp.keep().join("agents-claim-test.db"))
@@ -2230,7 +1909,6 @@ mod tests {
                     (),
                 )
                 .await?;
-                // Turn first: jobs.current_turn_id has an FK to turns(id).
                 conn.execute(
                     "INSERT INTO turns(id, session_id, sequence, state, yield_reason, created_at, updated_at) \
                      VALUES ('anchor', 'sess', 1, 'yielded', 'dependency_wait', 0, 0)",
@@ -2266,7 +1944,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Exactly one claim mints the completed marker; the rest lose.
     #[tokio::test]
     async fn dependency_unblock_claim_is_won_once() {
         let db = migrated_db_with_dependency_anchor().await;
@@ -2289,8 +1966,6 @@ mod tests {
             .is_none());
     }
 
-    /// The anchor's packets: two of its blocking batch (one already done), one
-    /// background task of the same turn, and one of another turn.
     async fn seed_anchor_packets(db: &LocalDb) {
         db.execute_script(
             "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
@@ -2339,11 +2014,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A steered message's release and a child's dependency-unblock claim
-    /// race on the same parked anchor, and exactly one wins. The release ends
-    /// the anchor and owes the anchor's blocking batch by notice in the same
-    /// write, leaving its background tasks and other turns' batches alone, and
-    /// the owed batch then wakes the parent when it settles.
     #[tokio::test]
     async fn a_task_wait_release_and_the_unblock_claim_win_once_between_them() {
         let db = migrated_db_with_dependency_anchor().await;
@@ -2399,9 +2069,6 @@ mod tests {
         assert!(owed_packets(&db).await.is_empty());
     }
 
-    /// The set-aside answer says, one sentence each, that the tasks still
-    /// run, where their results arrive, and that spawning them again would
-    /// duplicate them.
     #[test]
     fn the_set_aside_text_says_the_tasks_run_on_and_not_to_spawn_them_again() {
         let text = set_aside_tasks_text(
@@ -2419,7 +2086,6 @@ mod tests {
         }
     }
 
-    /// Operator cancellation removes the yielded-anchor ownership predicate.
     #[tokio::test]
     async fn operator_stop_prevents_dependency_unblock_claim() {
         let db = migrated_db_with_dependency_anchor().await;
@@ -2450,7 +2116,6 @@ mod tests {
     }
 }
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod background_completion_testing {
 
@@ -2496,8 +2161,6 @@ pub mod background_completion_testing {
         .build()
     }
 
-    /// Execution snapshot JSON with one delegated packet per child, all anchored
-    /// on `T1`. Each tuple is `(packet_id, child_job_id, background)`.
     pub fn snapshot_json(children: &[(&str, &str, bool)]) -> String {
         let packets: Vec<serde_json::Value> = children
             .iter()
@@ -2540,9 +2203,6 @@ pub mod background_completion_testing {
         .to_string()
     }
 
-    /// Seed a project/issue/execution, the spawning parent node `j-parent`, and a
-    /// child job per packet. Each tuple is `(packet_id, child_job_id, background,
-    /// child_status)`.
     pub async fn seed(db: &LocalDb, children: &[(&str, &str, bool, &str)]) {
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -2658,8 +2318,6 @@ pub(super) mod background_completion_tests {
             r#"{"applied":[],"blocking":{"text":"Delegated task 'inner' suspended; the parent run will resume from the real child result(s)."}}"#,
         ), false).await;
     }
-    /// The goal lift's transcript event is written after Codex accepted the
-    /// delivered turn, so failing to write it must not unwind that turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_goal_event_write_keeps_the_delivered_turn() {
         exercise_blocking_task_completion(None, true).await;
@@ -2669,8 +2327,6 @@ pub(super) mod background_completion_tests {
         fail_goal_event: bool,
     ) {
         let db = cairn_core_base::storage::migrated_test_db("delegated-wait-launcher.db").await;
-        // The production specimen that escaped the prior regression: parking
-        // happens while the blocking child is genuinely still running.
         let mut children = vec![("pkt-1", "j-c1", false, "running")];
         if child_artifact.is_none() {
             children.push(("pkt-2", "j-c2", false, "running"));
@@ -2825,8 +2481,6 @@ pub(super) mod background_completion_tests {
             "dependency suspension must not masquerade as user_stop"
         );
 
-        // Installed before the final child settles: with two children the
-        // successor launches when `j-c2` settles, not on the `j-c1` calls below.
         if fail_goal_event {
             orch.db
                 .local
@@ -2921,7 +2575,6 @@ pub(super) mod background_completion_tests {
             assert_eq!(sent[7]["params"]["status"], "active");
             let prompt = sent[6]["params"]["input"][0]["text"].as_str().unwrap();
             if child_artifact.is_none() {
-                // The final sibling's wake carries every sibling's result.
                 assert!(prompt.contains("## Task 1: Explore"), "{prompt}");
                 assert!(prompt.contains("## Task 2: Explore"), "{prompt}");
             } else {
@@ -2982,14 +2635,6 @@ pub(super) mod background_completion_tests {
             Some("native-thread")
         );
     }
-    /// A steered message releases a parent parked on its task while that task
-    /// settles. The settling child's completion runs inside the window between
-    /// the release's write and its launch, and must not start a successor of
-    /// its own: the release holds the job's launch lock across that window.
-    /// The one successor is the release's: one provider turn, led by the
-    /// set-aside answer, with the goal reactivated right after that turn
-    /// starts (so Codex cannot open a goal turn that takes it as a steer), the spawning call
-    /// answered with that answer, and the steered message delivered.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_set_aside_release_owns_the_sole_successor_while_a_child_settles() {
         use crate::orchestrator::attention_push::{push, Boundary};
@@ -3207,7 +2852,6 @@ pub(super) mod background_completion_tests {
         )
         .await
         .unwrap();
-        // The parked call returned without the result, as a real park does.
         super::mark_owed_by_notice(&orch, vec![("j-c1".into(), "pkt-1".into())]);
 
         crate::orchestrator::lifecycle::stop_active_turn_for_run(
@@ -3243,14 +2887,11 @@ pub(super) mod background_completion_tests {
                 .is_none(),
             "operator stop must remain intentional after child completion"
         );
-        // The result still reaches the parent, riding along on its next turn.
         let pushes = parent_pushes(&orch).await;
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].key, "tasks:T1:wait");
         assert_eq!(pushes[0].wake, Wake::Passive);
     }
-    /// One background task settling pushes a single `tasks:` wake to the spawner,
-    /// linked to the task artifact.
     #[tokio::test]
     async fn single_background_task_wakes_spawner() {
         let db = cairn_core_base::storage::migrated_test_db("bg-single.db").await;
@@ -3269,8 +2910,6 @@ pub(super) mod background_completion_tests {
             pushes[0].content_ref
         );
     }
-    /// A multi-task batch rides passively while siblings are still in flight and
-    /// upgrades to exactly one wake when the last sibling settles.
     #[tokio::test]
     async fn batch_is_passive_until_last_sibling_settles() {
         let db = cairn_core_base::storage::migrated_test_db("bg-batch.db").await;
@@ -3310,8 +2949,6 @@ pub(super) mod background_completion_tests {
         assert_eq!(pushes[0].key, TASKS_KEY);
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
-    /// Re-finalizing an already-settled, already-delivered batch creates no fresh
-    /// push: the unchanged fingerprint guards against a double wake on recovery.
     #[tokio::test]
     async fn redelivery_after_settled_does_not_double_wake() {
         let db = cairn_core_base::storage::migrated_test_db("bg-dedup.db").await;
@@ -3328,7 +2965,6 @@ pub(super) mod background_completion_tests {
         resume_suspended_parent_after_task_completion(&orch, "j-c1").unwrap();
         assert!(parent_pushes(&orch).await.is_empty());
     }
-    /// A child that settles `failed` still counts terminal and fires the wake.
     #[tokio::test]
     async fn failed_child_still_fires_completion_wake() {
         let db = cairn_core_base::storage::migrated_test_db("bg-failed.db").await;
@@ -3349,11 +2985,6 @@ pub(super) mod background_completion_tests {
         .unwrap()
     }
 
-    /// The durable resume and a notice path race to tell a parent about the
-    /// task the operator parked. The durable path claims the dependency
-    /// boundary, then the park, then owes the packet; the notice path runs at
-    /// either interleaving (the packet already owed, as a suspended wait leaves
-    /// it) and must push nothing, so the parent is told once, by the resume.
     #[tokio::test]
     async fn a_park_is_told_once_when_the_durable_resume_and_a_notice_race() {
         let db = cairn_core_base::storage::migrated_test_db("park-race.db").await;
@@ -3387,12 +3018,10 @@ pub(super) mod background_completion_tests {
         let orch = test_orchestrator(db);
         let db = orch.db.local.clone();
 
-        // The durable path wins the boundary...
         assert!(super::claim_dependency_unblock(&db, "j-parent", "T1")
             .await
             .unwrap()
             .is_some());
-        // ...and a notice path runs before it claims the park.
         resume_suspended_parent_after_task_completion(&orch, "j-c1").unwrap();
         assert!(
             parent_pushes(&orch).await.is_empty(),
@@ -3404,14 +3033,12 @@ pub(super) mod background_completion_tests {
             "and left the park untold"
         );
 
-        // The durable path claims and owes the park...
         let packet = super::refresh_packet_state(&db, "e", "pkt-1")
             .await
             .unwrap()
             .unwrap();
         super::claim_parks_answered_by_resume(&db, "e", &[packet]).await;
         assert!(parked_reported_at(&db).await.is_some());
-        // ...and a notice path runs after it.
         resume_suspended_parent_after_task_completion(&orch, "j-c1").unwrap();
         assert!(
             parent_pushes(&orch).await.is_empty(),
@@ -3419,9 +3046,6 @@ pub(super) mod background_completion_tests {
         );
     }
 
-    /// A child that settles `cancelled` likewise counts terminal and fires the
-    /// wake — `refresh_packet_state` must map the cancelled job row to
-    /// `DelegatedStatus::Cancelled`, or the batch never reaches terminal.
     #[tokio::test]
     async fn cancelled_child_still_fires_completion_wake() {
         let db = cairn_core_base::storage::migrated_test_db("bg-cancelled.db").await;
@@ -3433,12 +3057,6 @@ pub(super) mod background_completion_tests {
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
-    /// A workflow's `agent()` calls are background packets parented on the
-    /// workflow job. The script awaits each one through the task artifact's own
-    /// long-poll, so a settled child must not leave a `tasks:` push for it: the
-    /// wake that followed one tried to resume the script as an agent
-    /// (CAIRN-5367). The packet still settles, which is what that long-poll and
-    /// journal replay read.
     #[tokio::test]
     async fn a_workflow_spawner_gets_no_completion_push() {
         let db = cairn_core_base::storage::migrated_test_db("bg-workflow.db").await;
@@ -3471,13 +3089,6 @@ pub(super) mod background_completion_tests {
             "nothing resumed the workflow job"
         );
     }
-    /// A non-background batch takes the blocking successor path and never creates
-    /// a `tasks:` push.
-    /// The interleaving a steered message's release can force on a finishing
-    /// child: the child snapshots its batch (owed to nobody yet), the release
-    /// ends the parked anchor and owes the batch by notice, then the child
-    /// loses its claim. The child must still deliver the batch, as exactly one
-    /// waking `tasks:T1:wait` notice, and must resume nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_that_loses_its_claim_to_a_release_still_delivers_one_notice() {
         let db = cairn_core_base::storage::migrated_test_db("release-stale-snapshot.db").await;
@@ -3534,10 +3145,6 @@ pub(super) mod background_completion_tests {
         resume_suspended_parent_after_task_completion(&orch, "j-c1").unwrap();
         assert!(parent_pushes(&orch).await.is_empty());
     }
-    /// A background task and a blocking task spawned in the same parent turn
-    /// share the anchor but form separate batches: finalizing the background one
-    /// wakes immediately as a batch of one, not held behind the still-running
-    /// foreground sibling.
     #[tokio::test]
     async fn mixed_same_turn_group_isolates_background_from_blocking() {
         let db = cairn_core_base::storage::migrated_test_db("bg-mixed.db").await;
@@ -3553,15 +3160,11 @@ pub(super) mod background_completion_tests {
 
         resume_suspended_parent_after_task_completion(&orch, "j-bg").unwrap();
 
-        // The background batch is one task: it settles and wakes immediately,
-        // ignoring the unrelated foreground sibling sharing the anchor.
         let pushes = parent_pushes(&orch).await;
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].key, TASKS_KEY);
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
-    /// Snapshot carrying a CallTool packet (`j-call`) and a TaskTool packet
-    /// (`j-task`), so `is_call_child` can be checked against both origins.
     fn mixed_origin_snapshot() -> String {
         let packet = |pid: &str, cjob: &str, origin: &str| {
             serde_json::json!({
@@ -3593,9 +3196,6 @@ pub(super) mod background_completion_tests {
         })
         .to_string()
     }
-    /// `is_call_child` is true only for a job materialized from a CallTool
-    /// packet; a TaskTool child and an unknown job are false (so the warm-path
-    /// reaper never kills a resumable task or a job it cannot classify).
     #[tokio::test]
     async fn is_call_child_distinguishes_call_from_task() {
         let db = cairn_core_base::storage::migrated_test_db("is-call-child.db").await;

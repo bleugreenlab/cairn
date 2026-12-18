@@ -31,23 +31,12 @@ use super::resume::{
 
 use cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
 
-/// What a spawning agent reads for a delegated task that outlived its inline
-/// budget, after the summary naming what was spawned.
-///
-/// Like every suspension marker this says what actually happened -- the call is
-/// continuing -- and never implies anyone declined it
-/// (cairn-mcp's `suspension_markers` test pins that property). The
-/// transcript also reads it: a row whose result is a hand-off is still in
-/// flight, not settled (`src/components/chat/suspensionHandoff.ts`).
 pub(crate) const DELEGATED_TASKS_SUSPENDED_SUFFIX: &str =
     "suspended; the run will resume from the real child result(s).";
 
-/// [`DELEGATED_TASKS_SUSPENDED_SUFFIX`] for the MCP-hosted spawn path, which
-/// names the parent explicitly because the child runs are agents of their own.
 pub(crate) const DELEGATED_TASKS_SUSPENDED_PARENT_SUFFIX: &str =
     "suspended; the parent run will resume from the real child result(s).";
 
-/// Resolve the effective agent config for a delegated task payload.
 async fn resolve_task_agent_config(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -102,9 +91,6 @@ async fn resolve_task_agent_config(
         ));
     }
 
-    // The task's node selects at its own launch. Selecting now as well refuses
-    // a spawn whose allotment can never launch (an unknown pool, a named model
-    // no installed provider serves) while the spawning agent can still fix it.
     let agent = file_agent.agent_config(&parent_ctx.project_id);
     let (orch, project_id, own, models) = (
         orch.clone(),
@@ -121,28 +107,18 @@ async fn resolve_task_agent_config(
     Ok(agent)
 }
 
-/// A delegated child whose job exists. Its run may not exist yet: a task is
-/// created when its job is, and starting it is a separate, later fact.
 struct MaterializedTask {
     packet: crate::models::DelegatedWorkPacket,
     job_id: String,
     description: String,
     schema_type: String,
-    /// How far the child had got when the spawn answered. Set by the task
-    /// pipeline; calls and workflows create their run synchronously.
     launch: Option<TaskLaunch>,
 }
 
-/// How far a created child that has no run yet has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartStage {
-    /// The job exists and is still `pending`: advancement has not claimed it
-    /// and handed it to a runner.
     Queued,
-    /// The job was claimed (`running`) and handed to a runner, which prepares
-    /// its branch under the project's store lock and then its session. The run
-    /// row is inserted only at the end of that preparation.
     Preparing,
 }
 
@@ -155,39 +131,25 @@ impl StartStage {
     }
 }
 
-/// Where a spawned child stood at the moment its spawn answered.
-///
-/// Creating the child job and starting it are separate facts, so a task can be
-/// created and not yet started. That is a state to report, not a failure: the
-/// child will start, and whoever spawned it is woken by its completion either
-/// way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum TaskLaunch {
-    /// The child has a run.
     #[serde(rename_all = "camelCase")]
     Started {
         run_id: String,
-        /// Where the run stands in session admission while it is still queued
-        /// for a slot.
         #[serde(skip_serializing_if = "Option::is_none")]
         admission: Option<String>,
     },
-    /// The child job exists but has no run yet.
     #[serde(rename_all = "camelCase")]
     WaitingToStart {
-        /// When the current stage began: the job's creation while it is
-        /// queued, its claim while it is preparing.
         since_unix: i64,
         stage: StartStage,
-        /// What the stage is waiting behind, when that is known.
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
 }
 
 impl TaskLaunch {
-    /// One-line rendering of a waiting child (`None` once it has started).
     pub fn waiting_note(&self) -> Option<String> {
         let Self::WaitingToStart {
             since_unix,
@@ -209,10 +171,8 @@ impl TaskLaunch {
     }
 }
 
-/// A task the spawn created, in payload order.
 #[derive(Debug, Clone)]
 pub struct SpawnedTask {
-    /// The payload this task was spawned from.
     pub index: usize,
     pub job_id: String,
     pub task_uri: Option<String>,
@@ -220,18 +180,10 @@ pub struct SpawnedTask {
     pub launch: TaskLaunch,
 }
 
-/// What a task spawn did, per payload.
-///
-/// Every payload is either `spawned` (its child job exists) or `refused` (no
-/// child will run for it), so a caller never has to read a created task out of
-/// prose or mistake one for a failure.
 #[derive(Debug, Default)]
 pub struct TaskSpawnOutcome {
-    /// The blocking text: inline results, the suspension hand-off, or the
-    /// background list. `None` when nothing was spawned.
     pub response: Option<CallbackResponse>,
     pub spawned: Vec<SpawnedTask>,
-    /// Payload index and what failed for it.
     pub refused: Vec<(usize, String)>,
 }
 
@@ -244,7 +196,6 @@ impl TaskSpawnOutcome {
         }
     }
 
-    /// One payload failed before anything was created, so none of the batch is.
     fn refuse_batch(count: usize, culprit: usize, error: String) -> Self {
         Self {
             refused: (0..count)
@@ -267,30 +218,15 @@ impl TaskSpawnOutcome {
     }
 }
 
-/// What went wrong between persisting a batch's packets and handing their
-/// children to a runner.
-///
-/// Only [`StartProblem::Dispatch`] proves a child will not start: it names the
-/// jobs this call's own advancement claimed and its own dispatch then failed to
-/// hand over. Packets are persisted and advanced independently, so a concurrent
-/// spawn's advancement can claim and dispatch this call's child, and an
-/// advancement runs cascading effects before it returns; an advancement error
-/// therefore says nothing about whether a child it created was handed off.
 enum StartProblem {
-    /// This call's advancement failed. Children that exist are reported as they
-    /// are, never failed.
     Advancement(String),
-    /// This call's advancement returned `undispatched` claimed jobs and handing
-    /// them to the runner failed.
     Dispatch {
         error: String,
         undispatched: std::collections::HashSet<String>,
     },
-    /// The batch was never advanced.
     NotAdvanced(String),
 }
 
-/// A packet's state once advancement and dispatch have had their say.
 enum PacketLaunch {
     Created {
         packet: Box<crate::models::DelegatedWorkPacket>,
@@ -300,13 +236,6 @@ enum PacketLaunch {
     Refused(String),
 }
 
-/// Canonical delegated-task spawn pipeline.
-///
-/// Persists one packet per payload under a shared `group_id` (so multiple tasks
-/// in a single request resume together as a batch), advances and dispatches the
-/// delegated execution once, then either returns spawned task URIs immediately
-/// (`background`) or waits inline for completion — durably suspending the parent
-/// turn once if the inline budget expires, to resume from the real results.
 pub async fn spawn_task_packets(
     orch: &Orchestrator,
     input: SpawnTaskPacketsInput<'_>,
@@ -314,10 +243,6 @@ pub async fn spawn_task_packets(
     spawn_task_packets_within(orch, input, INLINE_DURABLE_WAIT_BUDGET).await
 }
 
-/// [`spawn_task_packets`] with an explicit inline budget: how long a blocking
-/// spawn waits for its children before parking the parent. It is the only wait
-/// in the pipeline; a child that has not started is reported as created and
-/// waiting, never timed out into a failure.
 pub async fn spawn_task_packets_within(
     orch: &Orchestrator,
     input: SpawnTaskPacketsInput<'_>,
@@ -334,9 +259,6 @@ pub async fn spawn_task_packets_within(
         };
     }
 
-    // Reject a malformed inline schema or unknown preset now, before persisting
-    // any packet, so the caller sees the error at task-append time rather than
-    // when the child writes its result.
     for (index, payload) in input.payloads.iter().enumerate() {
         if let Err(e) = crate::execution::delegation::resolve_delegated_output_contract(
             payload.output_schema.as_ref(),
@@ -345,7 +267,6 @@ pub async fn spawn_task_packets_within(
         }
     }
 
-    // Resolve the parent run's owning database (a team run lives in its replica).
     let Some(run_id) = input.run_id else {
         return TaskSpawnOutcome::refuse_all(
             count,
@@ -380,8 +301,6 @@ pub async fn spawn_task_packets_within(
             Err(e) => return TaskSpawnOutcome::refuse_all(count, e.to_string()),
         };
 
-    // Resolve every agent config before persisting any packet, so an unknown or
-    // disabled agent refuses the batch without leaving a packet behind.
     let multiple = count > 1;
     let mut resolved = Vec::with_capacity(count);
     for (index, payload) in input.payloads.iter().enumerate() {
@@ -425,11 +344,6 @@ pub async fn spawn_task_packets_within(
         }
     }
 
-    // A batch that could not persist all its packets is not advanced. Packets
-    // it did write are still classified one by one below: each runs on its own
-    // execution lock, so a concurrent spawn's advancement may already have
-    // turned one into a real child, and that child is reported and waited on
-    // like any other. Only a packet with no child is retired and refused.
     let start_problem = if let Some((failed, error)) = &persist_failure {
         Some(StartProblem::NotAdvanced(format!(
             "the batch was not advanced because task {failed} could not be persisted: {error}"
@@ -523,8 +437,6 @@ pub async fn spawn_task_packets_within(
         });
     }
 
-    // Each materialized child is its append's effect, whether or not this call
-    // goes on to wait for it; a refused one is not marked.
     let landed: Vec<usize> = spawned.iter().map(|task| task.index).collect();
     crate::callback::delivery::note_effect_landed(Some(&landed), None);
     for task in &spawned {
@@ -540,10 +452,6 @@ pub async fn spawn_task_packets_within(
         .map(|run_id| orch.process_state.run_owns_turn_loop(run_id))
         .unwrap_or(false)
     {
-        // Owned-loop backends (OpenRouter) never inline-wait on delegated tasks:
-        // there is no warm process, so the parent resumes by cold-restarting
-        // when the child results land. Suspend the turn now instead of blocking
-        // the HTTP thread on the completion wait.
         suspend_parent_for_owned_loop(orch, &parent_ctx, &materialized)
     } else {
         wait_for_tasks_completion(
@@ -563,16 +471,6 @@ pub async fn spawn_task_packets_within(
     }
 }
 
-/// Classify one packet after advancement and dispatch: created (started or
-/// waiting to start) or refused, with what failed.
-///
-/// A created child this call positively knows will not start — one its own
-/// dispatch failed to hand over, still without a run — is failed through
-/// [`mark_job_start_failed`], the same path every start failure takes, so it is
-/// never left pending and any waiter on it is answered. Every other child that
-/// exists is reported as created, whatever went wrong around it.
-///
-/// [`mark_job_start_failed`]: crate::execution::jobs::mark_job_start_failed
 async fn classify_packet_launch(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -637,8 +535,6 @@ async fn classify_packet_launch(
     let run_id = latest_run_for_job(db, &job_id).await.ok().flatten();
 
     if matches!(status.as_str(), "failed" | "cancelled") {
-        // A child this young that is already terminal never started: its
-        // handover failed (see `hand_over_claimed_jobs`) or it was cancelled.
         let reason = match &run_id {
             Some(run_id) => {
                 select_optional_text(db, "SELECT error_message FROM runs WHERE id = ?1", run_id)
@@ -720,7 +616,6 @@ async fn classify_packet_launch(
     }
 }
 
-/// The launch of a created child that has no run yet.
 fn waiting_launch(
     orch: &Orchestrator,
     job_id: &str,
@@ -751,10 +646,6 @@ fn waiting_launch(
     }
 }
 
-/// Test-only fault hook: fail persisting packet `index` of a spawn on `run_id`,
-/// optionally after running a concurrent advancement and dispatch first — the
-/// interleaving in which another spawn materializes this batch's earlier packets
-/// before the failure.
 #[cfg(test)]
 static PERSIST_FAULTS: std::sync::Mutex<Vec<(String, usize, bool)>> =
     std::sync::Mutex::new(Vec::new());
@@ -783,9 +674,6 @@ async fn injected_persist_fault(
     Some("injected persistence failure".to_string())
 }
 
-/// Where a preparing child's branch preparation stands in the project store
-/// lock's queue, in the words its node page uses. `None` unless it is actually
-/// queued there.
 fn preparation_wait_detail(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let (status, position, since_ms) = orch.branch_preparation_wait(job_id)?;
     let since = chrono::DateTime::from_timestamp(since_ms / 1_000, 0)
@@ -796,14 +684,6 @@ fn preparation_wait_detail(orch: &Orchestrator, job_id: &str) -> Option<String> 
     ))
 }
 
-/// Canonical ephemeral-call spawn pipeline (CAIRN-2481).
-///
-/// Each call is created directly as a node-less job+session+run (no packet ->
-/// node expansion, no DAG advancement), then wrapped in a pre-materialized
-/// `CallTool` packet so the SAME task wait/suspend/resume tail runs it: inline
-/// wait, durable suspend on budget, or fire-and-forget `background`. The packet
-/// is persisted BEFORE the session starts, so a fast-finishing call always finds
-/// a packet to resume its parent through.
 pub async fn spawn_call_packets(
     orch: &Orchestrator,
     input: SpawnCallPacketsInput<'_>,
@@ -821,8 +701,6 @@ pub async fn spawn_call_packets(
         err!("No calls provided".to_string());
     }
 
-    // Reject a malformed inline schema / unknown preset now, before creating any
-    // run, so the caller sees the error at call-append time.
     for payload in input.payloads {
         if let Err(e) = crate::execution::delegation::resolve_delegated_output_contract(
             payload.output_schema.as_ref(),
@@ -851,11 +729,6 @@ pub async fn spawn_call_packets(
     let multiple = input.payloads.len() > 1;
     let mut materialized: Vec<MaterializedTask> = Vec::with_capacity(input.payloads.len());
 
-    // Journaled replay (CAIRN-2498) is scoped to a workflow harness's background
-    // `agent()` calls: only there does a restart re-run the SAME run_id with the
-    // same dispatch ordinals, which is the sole reader of the journal. The
-    // detection is gated on `background` so an ordinary inline call never pays
-    // for it and its response shape stays bit-for-bit unchanged.
     let parent_is_workflow = input.background
         && crate::execution::jobs::is_workflow_agent_config(
             select_optional_text(
@@ -868,10 +741,7 @@ pub async fn spawn_call_packets(
             .flatten()
             .as_deref(),
         );
-    // The journal is per-machine private state, so it always reads/writes the
-    // private DB even when the workflow run itself lives in a team replica.
     let journal_db = orch.db.local.clone();
-    // Bodies of journal cache hits, replayed inline instead of spawning a call.
     let mut memo_bodies: Vec<String> = Vec::new();
 
     for (idx, payload) in input.payloads.iter().enumerate() {
@@ -879,9 +749,6 @@ pub async fn spawn_call_packets(
             .task_index
             .or(if multiple { Some(idx as i32) } else { None });
 
-        // Journal check: a workflow-parented call at a known ordinal short-
-        // circuits on a prompt-hash match (memo hit, no spawn), and otherwise
-        // records the journal key so the live call is journaled on completion.
         let journal_link = if parent_is_workflow {
             if let Some(ordinal) = payload.ordinal {
                 let prompt_hash = crate::workflow_journal::hash_prompt(&payload.prompt);
@@ -889,8 +756,6 @@ pub async fn spawn_call_packets(
                     .await
                 {
                     Ok(Some(entry)) if entry.prompt_hash == prompt_hash => {
-                        // Cache hit: replay the memoized body (or the failure
-                        // sentinel) without spawning a call.
                         memo_bodies.push(
                             entry
                                 .result_json
@@ -898,8 +763,6 @@ pub async fn spawn_call_packets(
                         );
                         continue;
                     }
-                    // Cache miss or prompt mismatch: run live, overwrite on
-                    // completion.
                     _ => Some(crate::workflow_journal::CallLink {
                         workflow_run_id: parent_ctx.run_id.clone(),
                         ordinal,
@@ -913,7 +776,6 @@ pub async fn spawn_call_packets(
             None
         };
 
-        // Already validated above; unwrap the resolved contract.
         let contract = match crate::execution::delegation::resolve_delegated_output_contract(
             payload.output_schema.as_ref(),
         ) {
@@ -921,7 +783,6 @@ pub async fn spawn_call_packets(
             Err(e) => err!(e),
         };
 
-        // 1. Create the run's rows + transcript seed (no session yet).
         let prepared = match prepare_call_run(
             orch,
             CreateCallRunInput {
@@ -944,9 +805,7 @@ pub async fn spawn_call_packets(
             Err(e) => err!(e),
         };
 
-        // 2. Persist the call packet BEFORE the session starts (close the
-        //    fast-finish resume race). Packet cwd is non-authoritative; run ID
-        //    carries identity and session start recreates the scratch residence.
+        // WHY: A fast child can finish as soon as it starts; completion must already be able to find its packet.
         let cwd_for_packet = "";
         let packet = match persist_call_packet(
             orch,
@@ -969,7 +828,6 @@ pub async fn spawn_call_packets(
             Err(e) => err!(e),
         };
 
-        // 3. Start the backend session now that the packet exists.
         if let Err(e) = start_call_run(orch, &prepared) {
             err!(e);
         }
@@ -983,14 +841,9 @@ pub async fn spawn_call_packets(
             launch: None,
         });
     }
-    // Every call is persisted and started: the appends' effect, ahead of any
-    // wait for their results.
     crate::callback::delivery::note_effect_landed(None, None);
 
     if input.background {
-        // Ordinary (non-workflow) callers never journal, so their response is
-        // built by the unchanged path — bit-for-bit identical. Only a workflow
-        // caller with at least one memo hit takes the memo-aware response.
         if memo_bodies.is_empty() {
             return background_task_response(orch, &parent_ctx, &materialized).await;
         }
@@ -1017,24 +870,10 @@ pub async fn spawn_call_packets(
     .await
 }
 
-/// The failure sentinel a journaled call failure replays as, mirroring
-/// `resources::node::CALL_WAIT_FAILED` and the harness client's constant. A
-/// memo hit whose stored result is a failure carries this body so `agent()`
-/// resolves to `null`.
 pub const CALL_FAILED_SENTINEL: &str = "__CAIRN_CALL_FAILED__";
 
-/// One-line prefix marking a journal-replayed result in the calls-append
-/// response. The harness detects this before parsing a call URI and reads the
-/// memoized body directly, so a memo hit never spawns or polls a call. The body
-/// after the prefix is a JSON-encoded string (the raw artifact JSON or the
-/// failure sentinel), single-lined so a multi-line artifact never breaks
-/// parsing. Kept in lockstep with `packages/harness/src/client.ts`.
 pub const CALL_MEMO_RESULT_PREFIX: &str = "__CAIRN_MEMO_RESULT__";
 
-/// Background calls-append response for a workflow caller with journal hits:
-/// each memo hit emits a `__CAIRN_MEMO_RESULT__` line carrying the memoized
-/// body, each live call the usual spawned-URI line. Reached only from a
-/// workflow parent, so an ordinary caller's response is never reshaped.
 async fn background_call_response_with_memos(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -1068,11 +907,6 @@ async fn background_call_response_with_memos(
     }
 }
 
-/// Owned-loop (OpenRouter) variant of `suspend_parent_for_tasks`: yield the
-/// parent on its dependency anchor so completion-resume works, then request a
-/// structured suspend on the parent run. Unlike the warm-process path it does
-/// NOT schedule the deferred durable suspend (which interrupts the process) —
-/// the owned loop finalizes the run itself after this returns.
 fn suspend_parent_for_owned_loop(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -1109,9 +943,6 @@ fn suspend_parent_for_owned_loop(
     }
 }
 
-/// Fire-and-forget response for `background` spawns: return task URIs without
-/// yielding the parent turn. The child still runs; its result is later readable
-/// via the task artifact URI and the node `tasks` collection.
 async fn background_task_response(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -1154,22 +985,8 @@ async fn background_task_response(
     }
 }
 
-/// How often an inline wait re-reads its children with no completion broadcast.
-///
-/// The broadcast is only a hint that something settled. A child can become
-/// terminal on a path that sends none — cancelled before it ever started, or a
-/// start failure whose run row could not be written — and an inline wait must
-/// still see it inside its budget rather than park on a child that is already
-/// done.
 const INLINE_WAIT_RECHECK: Duration = Duration::from_secs(1);
 
-/// Wait inline until every delegated child has settled; if the budget expires,
-/// durably suspend the parent once so it resumes from the real combined child
-/// results.
-///
-/// Settledness is read from each child's job (with its latest run as the
-/// fallback), never from a set of run ids, so a child that had no run when the
-/// spawn answered is waited on exactly like one that did.
 async fn wait_for_tasks_completion(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -1178,11 +995,7 @@ async fn wait_for_tasks_completion(
     budget: Duration,
     model_facing: bool,
 ) -> CallbackResponse {
-    // Subscribe before the first read so a completion between the read and the
-    // wait is not missed.
     let mut rx = orch.run_completions.subscribe();
-    // A steered message sets this wait aside (tenet 1439): the call answers,
-    // and the tasks run on and report by notice.
     let homes = task_homes(orch, parent_ctx, &materialized).await;
     let mut steerable = Some(orch.steerable_calls.open_wait(
         &parent_ctx.run_id,
@@ -1225,8 +1038,6 @@ async fn wait_for_tasks_completion(
             Err(cause) => cause,
         };
         steerable = None;
-        // The call answers without the results only once they are owed, or
-        // they would reach nobody; otherwise it keeps waiting.
         match try_mark_owed_by_notice(
             orch,
             materialized
@@ -1265,9 +1076,6 @@ async fn wait_for_tasks_completion(
     drop(steerable);
     match settled {
         Ok(true) => {
-            // The children settled inside the budget, but an answer only
-            // reaches the agent while the turn that made the call is still
-            // running. A turn the provider already ended would lose it.
             if let Some(anchor) = materialized[0].packet.parent_turn_id.as_deref() {
                 let parent_db =
                     cairn_core_base::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
@@ -1284,15 +1092,9 @@ async fn wait_for_tasks_completion(
                     return superseded_wait_response(parent_ctx, &summary);
                 }
             }
-            // A task the operator's Stop parked answers this call as parked,
-            // and its eventual result is owed by notice. The report is claimed
-            // before the batch is owed: the notice path acts only on an owed
-            // batch, and then finds the parent already told.
             let mut parked = false;
             for task in &materialized {
                 if let Some(park) = super::operator_park::current_park(db, &task.job_id).await {
-                    // This call's own answer carries the park, returned below
-                    // in this process: claimed and delivered together.
                     if super::operator_park::claim_park_report(db, &park.id).await {
                         super::operator_park::mark_parks_delivered(
                             db,
@@ -1312,9 +1114,6 @@ async fn wait_for_tasks_completion(
     }
 }
 
-/// Record that the call is returning without the batch's result, so the
-/// completion path owes it to the parent. A batch answered inline is never
-/// marked, and is therefore never delivered a second time.
 fn owe_batch_by_notice(orch: &Orchestrator, materialized: &[MaterializedTask]) {
     mark_owed_by_notice(
         orch,
@@ -1325,9 +1124,6 @@ fn owe_batch_by_notice(orch: &Orchestrator, materialized: &[MaterializedTask]) {
     );
 }
 
-/// Yield the parent turn once and schedule the durable suspend for a task batch.
-/// The real combined results are delivered on resume via
-/// `resume_suspended_parent_after_task_completion`.
 async fn suspend_parent_for_tasks(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -1339,12 +1135,8 @@ async fn suspend_parent_for_tasks(
             .capture_turn_owner(&parent_ctx.run_id, turn_id)
     });
     let parked = prepare_parent_for_delegated_wait(orch, parent_ctx, &first.packet);
-    // However the wait ends up, this call does not carry the batch's result.
     owe_batch_by_notice(orch, materialized);
     match &parked {
-        // Only a parked spawning turn is interrupted: a superseded one has
-        // nothing to park, and the turn now running is not this wait's. The
-        // park's own re-check delivers a child that settled meanwhile.
         Ok(DelegatedWaitPark::Parked) => schedule_deferred_parent_suspend_for_delegated_wait(
             orch.clone(),
             parent_ctx.run_id.clone(),
@@ -1364,8 +1156,7 @@ async fn suspend_parent_for_tasks(
             deliver_owed_batch_if_settled(orch.clone(), first.job_id.clone());
         }
     }
-    // The marker stays last: it is the hand-off the agent and the transcript
-    // both key on.
+    // WHY: The transcript parser recognizes the suspension hand-off by its final line.
     let homes = task_homes(orch, parent_ctx, materialized).await;
     let at = if homes.is_empty() {
         String::new()
@@ -1386,11 +1177,6 @@ async fn suspend_parent_for_tasks(
     }
 }
 
-/// The address each task was actually minted at. A task's slug is derived from
-/// its description rather than being the description
-/// (`derive_unique_task_slug` takes the first two words), so a caller holding
-/// only what it wrote cannot predict it, and could not address the task it had
-/// just spawned.
 async fn task_homes(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -1410,10 +1196,6 @@ async fn task_homes(
     homes
 }
 
-/// The answer to a task call whose turn had already ended when the call
-/// finished waiting. Nothing parks, and the batch is owed by notice: its
-/// settled result reaches the parent as a `tasks:` push in whatever turn it is
-/// in.
 fn superseded_wait_response(parent_ctx: &ParentRunContext, summary: &str) -> CallbackResponse {
     log::info!(
         "Delegated wait of parent job {} outlived its spawning turn; its result will arrive as a notice",
@@ -1428,15 +1210,6 @@ fn superseded_wait_response(parent_ctx: &ParentRunContext, summary: &str) -> Cal
     }
 }
 
-/// Canonical workflow-invocation spawn pipeline (CAIRN-2487).
-///
-/// A workflow `run` target is delegation-shaped like a call, but its process is a
-/// supervised `bun <script>` instead of an agent session. It creates the
-/// node-less workflow run, wraps it in a pre-materialized `CallTool` packet, and
-/// runs the SAME wait/suspend/resume tail: the caller suspends after the inline
-/// budget and resumes with the workflow's output artifact when the process
-/// finalizes. `background` returns the workflow URI immediately and wakes the
-/// caller on completion.
 pub async fn spawn_workflow_packets(
     orch: &Orchestrator,
     input: SpawnWorkflowPacketsInput<'_>,
@@ -1450,8 +1223,6 @@ pub async fn spawn_workflow_packets(
         };
     }
 
-    // Reject a malformed inline schema / unknown preset now, before creating the
-    // run, so the caller sees the error at invocation time.
     let contract = match crate::execution::delegation::resolve_delegated_output_contract(
         input.output_schema.as_ref(),
     ) {
@@ -1478,7 +1249,6 @@ pub async fn spawn_workflow_packets(
     let parent_tool_use_id = input.parent_tool_use_id;
     let description = format!("Workflow: {}", input.workflow_id);
 
-    // 1. Create the node-less workflow run's rows + turn (no process yet).
     let prepared = match prepare_workflow_run(
         orch,
         CreateWorkflowRunInput {
@@ -1503,9 +1273,7 @@ pub async fn spawn_workflow_packets(
         Err(e) => err!(e),
     };
 
-    // 2. Persist the call packet BEFORE the process starts (close the fast-finish
-    //    resume race); `result_artifact_job_id` = the workflow job so completion
-    //    resume finds this packet by it.
+    // WHY: A fast workflow can finish as soon as it starts; completion must already be able to find its packet.
     let cwd_for_packet = "";
     let packet = match persist_call_packet(
         orch,
@@ -1528,7 +1296,6 @@ pub async fn spawn_workflow_packets(
         Err(e) => err!(e),
     };
 
-    // 3. Spawn the supervised bun process now that the packet exists.
     if let Err(e) = start_workflow_run(orch, &prepared).await {
         err!(e);
     }
@@ -1562,11 +1329,6 @@ pub async fn spawn_workflow_packets(
     .await
 }
 
-/// Build the combined inline response once all delegated children have settled.
-///
-/// Each child's run is resolved now rather than taken from the spawn, so a
-/// child that started after the spawn answered — or never started at all —
-/// renders from what actually happened.
 async fn build_tasks_response(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
@@ -1604,10 +1366,6 @@ async fn build_tasks_response(
     }
 }
 
-/// A task whose child job exists but has not started, and a task whose child
-/// fails before it ever had a run: both are reported for what they are, and a
-/// parent waiting on them is answered.
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod unstarted_child_testing {
     use super::*;
@@ -1622,8 +1380,6 @@ pub mod unstarted_child_testing {
     use cairn_workflow::runtime::Workload;
     use std::sync::{Arc, Mutex};
 
-    /// Records each start request and starts nothing, so a created child job
-    /// stays queued exactly as it does behind a busy runner.
     #[derive(Default)]
     pub struct HoldingExecutor {
         pub started: Mutex<Vec<String>>,
@@ -1647,8 +1403,6 @@ pub mod unstarted_child_testing {
         }
     }
 
-    /// An issue-node parent (`j-parent`, run `run-parent`) mid-turn on `T1`,
-    /// an `Explore` agent, and an executor that never starts a child.
     pub async fn parent_fixture(db_name: &str) -> (Orchestrator, Arc<HoldingExecutor>) {
         let executor = Arc::new(HoldingExecutor::default());
         let orch = parent_fixture_with(db_name, executor.clone()).await;
@@ -1746,7 +1500,6 @@ pub mod unstarted_child_tests {
     use cairn_workflow::runtime::Workload;
     use std::sync::{Arc, Mutex};
     pub const ANCHOR: &str = "T1";
-    /// Refuses every start, as a runner that cannot take work would.
     pub struct RefusingExecutor;
     impl EffectExecutor for RefusingExecutor {
         fn execute<'a>(
@@ -1757,8 +1510,6 @@ pub mod unstarted_child_tests {
             Box::pin(async move { Err("the runner refused the start".to_string()) })
         }
     }
-    /// Starts nothing, and answers every executed action as complete — which
-    /// feeds a cascading `AdvanceDag` back into the effect loop.
     #[derive(Default)]
     pub struct NestingExecutor {
         pub actions: Mutex<usize>,
@@ -1780,7 +1531,6 @@ pub mod unstarted_child_tests {
             })
         }
     }
-    /// Add a ready action node, fed by a trigger, with the given config.
     pub async fn add_ready_action_node(orch: &Orchestrator, config: Option<serde_json::Value>) {
         let db = orch.db.local.clone();
         let mut snapshot: serde_json::Value = serde_json::from_str(
@@ -1825,14 +1575,9 @@ pub mod unstarted_child_tests {
         .await
         .unwrap();
     }
-    /// Add a ready action node whose missing config makes advancement fail
-    /// after it has already claimed the ready delegated jobs.
     pub async fn break_advancement_after_its_claim(orch: &Orchestrator) {
         add_ready_action_node(orch, None).await;
     }
-    /// Register the parent's live codex process so it can be parked and
-    /// resumed through the real durable-wait path.
-    /// The parent's scripted provider requests, and its provider turn id.
     pub type ParentProcess = (
         Arc<Mutex<Vec<serde_json::Value>>>,
         Arc<Mutex<Option<String>>>,
@@ -1861,10 +1606,6 @@ pub mod unstarted_child_tests {
             .set_current_turn_id("run-parent", Some(ANCHOR));
         (requests, provider_turn)
     }
-    /// Make `job` a task mid-turn on a live provider process: an open session,
-    /// a `live` run `run-<name>` on turn `turn-<name>`, and a registered codex
-    /// process whose every app-server request is recorded and answered.
-    /// Returns those requests.
     pub async fn register_live_task_process(
         orch: &Orchestrator,
         job: &str,
@@ -1935,8 +1676,6 @@ pub mod unstarted_child_tests {
         )
         .await
     }
-    /// The tool result the wake delivered to the spawning call. Delivery is
-    /// stored after the successor turn is claimed, so wait for it.
     pub async fn delivered_tool_result(orch: &Orchestrator) -> Option<String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
@@ -1959,8 +1698,6 @@ pub mod unstarted_child_tests {
         let event: serde_json::Value = serde_json::from_str(&data).unwrap();
         event["toolResult"].as_str().map(str::to_string)
     }
-    /// Wait until the deferred park has interrupted the parent's provider turn
-    /// and its post-park resume check has run.
     pub async fn await_park(requests: &Arc<Mutex<Vec<serde_json::Value>>>) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !requests
@@ -1987,11 +1724,8 @@ pub mod unstarted_child_tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Let a duplicate wake, if there were one, land before counting.
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    /// Spawn one blocking task whose child stays queued, then return the
-    /// parent parked on it and the child's job id.
     pub async fn spawn_and_park(
         db_name: &str,
     ) -> (Orchestrator, String, Arc<Mutex<Vec<serde_json::Value>>>) {
@@ -2055,8 +1789,6 @@ pub mod unstarted_child_tests {
         assert_eq!(successor_count(&orch).await, 0, "nothing has settled yet");
         (orch, task.job_id.clone(), requests)
     }
-    /// The boot recovery of answers a dead process owed, in boot order:
-    /// (stranded markers adopted, park tasks woken).
     pub async fn boot_recovery(orch: &Orchestrator) -> (usize, usize) {
         let orch = orch.clone();
         tokio::task::spawn_blocking(move || {
@@ -2070,9 +1802,6 @@ pub mod unstarted_child_tests {
         .await
         .unwrap()
     }
-    /// A real parent parked on a task whose park a dead process claimed, with
-    /// that process's resume marker heading the parent, committed in the same
-    /// second this host booted, and no tool result stored.
     pub async fn strand_marker_with_dead_park_claim(orch: &Orchestrator, child: &str) {
         let boot = orch.boot_at;
         orch.db
@@ -2109,12 +1838,9 @@ pub mod unstarted_child_tests {
             "nothing was delivered"
         );
     }
-    /// Make the next parent resume `orch` prepares fail, once.
     pub fn fail_next_parent_resume_prepare(orch: &Orchestrator) {
         orch.parent_resumes_in_flight.fail_next_prepare();
     }
-    /// The provider ends the later turn too, and the parent's child fails
-    /// before it ever started.
     pub async fn end_later_turn_and_fail_child(
         orch: &Orchestrator,
         provider_turn: &Arc<Mutex<Option<String>>>,
@@ -2141,9 +1867,6 @@ pub mod unstarted_child_tests {
         )
         .await;
     }
-    /// One task spawned by a turn the provider ends while the call is still
-    /// waiting: T2 becomes the head, and the child fails either after the
-    /// budget ran out or inside it.
     pub async fn outlived_spawning_turn_delivers_by_notice(settles_inside_budget: bool) {
         let db_name = format!("unstarted-child-superseded-{settles_inside_budget}.db");
         let (orch, _executor) = parent_fixture(&db_name).await;
@@ -2288,8 +2011,6 @@ pub mod unstarted_child_tests {
         assert_eq!(successor_count(&orch).await, 0);
     }
 
-    /// An unknown agent creates nothing: every task in the batch is refused,
-    /// no packet is written, and no job exists.
     #[tokio::test]
     pub async fn an_unknown_agent_refuses_the_batch_and_creates_nothing() {
         let (orch, executor) = parent_fixture("unstarted-child-unknown.db").await;
@@ -2324,14 +2045,8 @@ pub mod unstarted_child_tests {
         );
         assert!(executor.started.lock().unwrap().is_empty());
     }
-    /// Classification after a partial advancement: a packet whose job exists
-    /// but was never dispatched is failed through the start-failure path, a
-    /// packet whose job exists but was never linked is linked, and a packet with
-    /// no job is refused as such and retired so no later advancement creates it.
     #[tokio::test]
     pub async fn a_partial_advancement_classifies_each_packet_by_whether_its_job_exists() {
-        // A real child created by advancement and held unstarted: the packet
-        // whose job exists but was never dispatched.
         let (orch, _executor) = parent_fixture("partial-advancement.db").await;
         let created = spawn_task_packets_within(
             &orch,
@@ -2395,9 +2110,6 @@ pub mod unstarted_child_tests {
             }
         };
 
-        // The child was already handed to a runner (the holding executor) and is
-        // waiting in preparation. A later advancement error proves nothing about
-        // that handoff, so the child is reported as created, never failed.
         match classify(packet_a, "Explore").await {
             PacketLaunch::Created { job_id, launch, .. } => {
                 assert_eq!(job_id, child);
@@ -2469,8 +2181,6 @@ pub mod unstarted_child_tests {
             Some("j-c")
         );
     }
-    /// A dispatch failure fails only the children this call's own dispatch
-    /// failed to hand over; a sibling handed off another way keeps waiting.
     #[tokio::test]
     pub async fn a_dispatch_failure_fails_only_the_children_it_failed_to_hand_over() {
         let (orch, _executor) = parent_fixture("dispatch-failure.db").await;
@@ -2578,9 +2288,6 @@ pub mod unstarted_child_tests {
         )
         .await
     }
-    /// Advancement claims the child, then fails before returning it. The claim
-    /// is not stranded: it is handed to the runner, and the spawn reports the
-    /// child as created and waiting, with the advancement error.
     #[tokio::test]
     pub async fn a_claim_stranded_by_a_failed_advancement_is_handed_to_its_runner() {
         let (orch, executor) = parent_fixture("stranded-claim-handed.db").await;
@@ -2609,9 +2316,6 @@ pub mod unstarted_child_tests {
             "the claimed child was handed to the runner despite the advancement error"
         );
     }
-    /// The same stranded claim, when handing it to the runner fails too: the
-    /// child is failed rather than left `running` with no run, and the spawn
-    /// reports why.
     #[tokio::test]
     pub async fn a_stranded_claim_whose_handover_fails_is_failed_and_reported() {
         let orch =
@@ -2647,8 +2351,6 @@ pub mod unstarted_child_tests {
             "launch admission was busy: this launch waited 30 s while another admission held it",
         );
     }
-    /// A background task's parent is pushed only its task's address, so that
-    /// address must say why the task failed.
     #[tokio::test(flavor = "multi_thread")]
     pub async fn a_failed_background_tasks_pushed_address_reads_its_failure_reason() {
         let (orch, _executor) = parent_fixture("background-failure-address.db").await;
@@ -2677,9 +2379,6 @@ pub mod unstarted_child_tests {
         };
         assert_eq!(push.content_ref, task_uri);
     }
-    /// Advancement's DAG reduction waits for the execution snapshot lock that
-    /// packet persistence and settlement hold, so a packet can never be seen
-    /// materialized while its job is still being created.
     #[tokio::test(flavor = "multi_thread")]
     pub async fn advancement_reduction_waits_for_the_execution_snapshot_lock() {
         let (orch, _executor) = parent_fixture("reduction-lock.db").await;
@@ -2727,7 +2426,6 @@ pub mod unstarted_child_tests {
         advancing.await.unwrap().unwrap();
         assert_eq!(count(&orch, jobs).await, 1);
     }
-    /// Persist one background `Explore` packet for `j-parent` without advancing.
     pub async fn persist_pending_packet(orch: &Orchestrator) {
         let parent = ParentRunContext {
             run_id: "run-parent".into(),
@@ -2750,9 +2448,6 @@ pub mod unstarted_child_tests {
             outbox_entry_id: None,
         }]
     }
-    /// A cascading `AdvanceDag` in the effect loop that claims a child and then
-    /// fails does not strand it: the loop's error carries the claim and the host
-    /// hands it to the runner.
     #[tokio::test]
     pub async fn a_cascading_reduction_that_fails_after_its_claim_hands_the_child_over() {
         let (orch, executor) = parent_fixture("cascading-claim.db").await;
@@ -2785,8 +2480,6 @@ pub mod unstarted_child_tests {
             Some("running")
         );
     }
-    /// A cascading `AdvanceDag` takes the same execution snapshot lock as
-    /// top-level advancement and packet writers.
     #[tokio::test(flavor = "multi_thread")]
     pub async fn a_cascading_reduction_waits_for_the_execution_snapshot_lock() {
         let (orch, _executor) = parent_fixture("cascading-lock.db").await;
@@ -2821,11 +2514,6 @@ pub mod unstarted_child_tests {
         running.await.unwrap().unwrap();
         assert_eq!(count(&orch, jobs).await, 1);
     }
-    /// The lock now wraps every reduction for every caller, so drive the nested
-    /// path: an advancement whose effect loop executes an action, whose
-    /// completion cascades into a second reduction, while several spawns persist
-    /// packets into the same snapshot. It must finish within a bound — a
-    /// self-deadlock fails here instead of hanging — and lose no packet.
     #[tokio::test(flavor = "multi_thread")]
     pub async fn nested_reductions_and_concurrent_spawns_neither_deadlock_nor_lose_packets() {
         let executor = Arc::new(NestingExecutor::default());
@@ -2929,7 +2617,6 @@ pub mod unstarted_child_tests {
     }
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 #[cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub mod journal_replay_testing {
@@ -2960,8 +2647,6 @@ pub mod journal_replay_testing {
         (orch, local)
     }
 
-    /// Seed a live workflow node run (`j-wf` / `wf-run`, agent_config_id
-    /// `workflow`) that a harness `agent()` call resolves against.
     pub async fn seed_workflow_run(db: &LocalDb) {
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
@@ -3015,15 +2700,11 @@ mod journal_replay_tests {
             ordinal: Some(ordinal),
         }
     }
-    /// A workflow `agent()` call whose (run_id, ordinal) hits the journal with a
-    /// matching prompt replays the memoized body inline and spawns NO new call
-    /// job — the core restart-durability guarantee.
     #[tokio::test]
     async fn journal_hit_replays_inline_and_spawns_no_call_job() {
         let (orch, db) = orch_with_db().await;
         seed_workflow_run(&db).await;
         let prompt = "score this candidate";
-        // Pre-seed the journal as though this call already resolved on a prior run.
         crate::workflow_journal::store_entry(
             &db,
             "wf-run",
@@ -3062,9 +2743,6 @@ mod journal_replay_tests {
             response.result
         );
     }
-    /// A prompt that differs from the journaled prompt at the same ordinal is a
-    /// cache miss: the memo is NOT replayed, so the response is not a memo hit
-    /// (the call runs live — it materializes a real job here).
     #[tokio::test]
     async fn changed_prompt_is_a_cache_miss_not_a_replay() {
         let (orch, db) = orch_with_db().await;
@@ -3093,10 +2771,6 @@ mod journal_replay_tests {
         )
         .await;
 
-        // A mismatch never replays: the response is not a memo hit. (The live
-        // spawn itself needs an `Explore` agent config that this bare test env
-        // lacks, so the call surfaces a config error rather than a memo line —
-        // the point under test is that no journal replay occurred.)
         assert!(
             !response.result.contains("__CAIRN_MEMO_RESULT__"),
             "a prompt mismatch must be a cache miss, not a replay: {}",

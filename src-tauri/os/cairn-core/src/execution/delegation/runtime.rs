@@ -1,5 +1,3 @@
-//! Delegated task runtime.
-
 mod common;
 pub mod operator_park;
 mod results;

@@ -1,87 +1,37 @@
-//! Ending a delegated task through its own address: `patch {action:"stop"}`
-//! on `.../task/<name>`, by the task's spawner lineage or the operator.
-//!
-//! The operator's Stop on a task ([`operator_stop_job`]) interrupts its turn
-//! and parks it warm, steerable by a later message. Its job stays
-//! non-terminal, so a parent blocked on the task would keep waiting for a
-//! result that never comes. This stop ends what nothing will resume, in this
-//! order:
-//!
-//! 1. One transaction cancels the task and each of its unfinished sub-tasks
-//!    (sticky, sessions closed) and writes the `task_stops` row the parent's
-//!    result, a background notice and the task's summary read to say who
-//!    stopped it and why.
-//! 2. The operator stop path interrupts the task's run and cascades (sub-task
-//!    runs interrupted, in-flight batches cancelled at their machines, inline
-//!    commands killed, check requests withdrawn). It finds runs by their own
-//!    status and the process map, never by the job's or session's, so the
-//!    cancellation before it does not hide them.
-//! 3. Background terminals are finalized, and every provider process the
-//!    stopped jobs still hold is killed ([`end_processes_of_cancelled_jobs`]),
-//!    whether or not the interrupt was delivered: the warm park would
-//!    otherwise leave a registered process whose tool calls the dispatch
-//!    ownership fence still serves.
-//!
-//! Cancelling first is what makes a crash between the steps safe. A host that
-//! dies after step 1 leaves processes whose runs predate the next boot, which
-//! the ownership fence refuses and startup reconciliation finalizes, and the
-//! closed sessions and cancelled jobs take no further turn. Interrupting first
-//! would leave, after a crash, a non-terminal job with a warm session that a
-//! later message resumes, and the stop would be lost.
-//!
-//! [`operator_stop_job`]: crate::orchestrator::lifecycle::operator_stop_job
-//! [`end_processes_of_cancelled_jobs`]: crate::orchestrator::lifecycle::end_processes_of_cancelled_jobs
-
 use crate::models::JobStatus;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// Who is stopping a task, and why.
 #[derive(Debug, Clone)]
 pub struct TaskStopRequest {
     pub task_job_id: String,
-    /// The stopping principal's home URI, or `operator`.
     pub stopped_by: String,
     pub by_operator: bool,
     pub reason: Option<String>,
 }
 
-/// What a stop did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskStopOutcome {
-    /// The task had already settled with `status`; nothing changed.
     AlreadyFinished {
+        // WHY: The stop reply quotes the stored status, including legacy terminal spellings outside JobStatus.
         status: String,
     },
     Stopped(TaskStopReport),
 }
 
-/// Everything a stop ended, for the reply to whoever stopped it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskStopReport {
-    /// Seconds between the task's start and the stop; `None` if it never started.
     pub ran_for_secs: Option<i64>,
-    /// Runs of the task and its sub-tasks that were live when it was stopped.
-    /// They were interrupted only when `interrupt_error` is `None`.
     pub live_runs: usize,
-    /// Provider processes of the task and its sub-tasks killed after the
-    /// interrupt.
     pub ended_processes: usize,
-    /// In-flight run batches cancelled at their machines.
     pub cancelled_batches: usize,
-    /// Background terminals finalized.
     pub closed_terminals: usize,
-    /// The addresses of unfinished sub-tasks cancelled with the task.
     pub sub_tasks: Vec<String>,
-    /// The interrupt did not complete. The task is cancelled regardless and its
-    /// processes are killed instead.
     pub interrupt_error: Option<String>,
-    /// Processes that could not be killed, which may still be running.
     pub end_error: Option<String>,
 }
 
-/// The `task_stops` row of a stopped task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskStopRecord {
     pub stopped_by: String,
@@ -90,7 +40,6 @@ pub struct TaskStopRecord {
 }
 
 impl TaskStopRecord {
-    /// `by its spawner (cairn://...)` or `by the operator`, with the reason.
     pub fn describe(&self) -> String {
         let who = if self.by_operator {
             "by the operator".to_string()
@@ -104,7 +53,6 @@ impl TaskStopRecord {
     }
 }
 
-/// The stop record of `job_id`, if a stop through its address ended it.
 pub async fn task_stop_record(db: &LocalDb, job_id: &str) -> Option<TaskStopRecord> {
     db.query_opt(
         "SELECT stopped_by, by_operator, reason FROM task_stops WHERE job_id = ?1",
@@ -140,10 +88,6 @@ enum Settled {
     },
 }
 
-/// Stop a task: cancel it and its unfinished sub-tasks durably, run the
-/// operator's stop path for the interrupt, finalize their terminals, kill their
-/// processes, and wake whoever waits on it. The module docs give the order and
-/// why. The caller has already authorized the request.
 pub async fn stop_task(
     orch: &Orchestrator,
     request: TaskStopRequest,
@@ -252,11 +196,10 @@ pub async fn stop_task(
         } => (started_at, stopped_at, sub_tasks, live_runs, latest_run),
     };
 
+    // WHY: Commit cancellation before interrupting; a crash must not leave a resumable task after a permanent stop.
     let ending: Vec<String> = std::iter::once(request.task_job_id.clone())
         .chain(sub_tasks.iter().cloned())
         .collect();
-    // Cancelled ahead of the operator stop's own call, which then finds none,
-    // so the count is what this stop ended.
     let cancelled_batches = ending
         .iter()
         .map(|job| {
@@ -317,11 +260,6 @@ pub async fn stop_task(
     }))
 }
 
-/// Whether `actor_job_id` may stop `task_job_id`: it is one of the task's
-/// ancestors (the spawner, or the spawner's own spawner), or a later session
-/// of the same home as one (a thread's rotated session). The task itself, its
-/// siblings and unrelated jobs are not. `Err` on a lookup failure, which the
-/// caller treats as a refusal.
 pub async fn is_spawner_lineage(
     db: &LocalDb,
     actor_job_id: &str,
@@ -382,8 +320,6 @@ mod tests {
         db
     }
 
-    /// The spawner and its own spawner may stop a task; the task, a sibling
-    /// and an unrelated node may not.
     #[tokio::test]
     async fn only_the_spawner_lineage_may_stop_a_task() {
         let db = tree().await;

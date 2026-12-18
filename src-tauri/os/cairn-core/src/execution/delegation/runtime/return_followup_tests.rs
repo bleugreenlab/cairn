@@ -16,14 +16,9 @@ use cairn_db::turso::params;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 pub const REPROMPT_PREFIX: &str = "Your task ended without calling `return`";
-/// The re-prompt a task cut off mid-turn receives instead.
 pub const CUT_REPROMPT_PREFIX: &str = "Your last turn was ";
 pub const LAST_WORDS: &str = "Let me check how placement treats a drained executor";
 pub const RETURNED: &str = "Placement skips drained executors before scoring the rest.";
-/// Place the parked task on a live run with an open Claude session and open its
-/// first work turn, the way a runner does. The child's model and session match
-/// its process, so the re-prompt's continuation reuses that warm process rather
-/// than spawning a provider the test environment has no account for.
 pub async fn open_child_turn(orch: &Orchestrator, child: &str, run_id: &str, turn_id: &str) {
     let (child_owned, run, turn) = (child.to_string(), run_id.to_string(), turn_id.to_string());
     orch.db
@@ -79,8 +74,6 @@ pub async fn open_child_turn(orch: &Orchestrator, child: &str, run_id: &str, tur
     orch.process_state
         .set_current_turn_id(run_id, Some(turn_id));
 }
-/// The turn the idle flush resumed the child into, once the provider has
-/// started it: `(run_id, turn_id)`.
 pub async fn continued_turn(orch: &Orchestrator, child: &str, after: &str) -> (String, String) {
     let (run_id, turn_id) = resumed_head(orch, child, after).await;
     orch.db
@@ -96,8 +89,6 @@ pub async fn continued_turn(orch: &Orchestrator, child: &str, after: &str) -> (S
         .set_current_turn_id(&run_id, Some(&turn_id));
     (run_id, turn_id)
 }
-/// The child's head turn once the idle flush has moved it past `after`, as the
-/// resume left it and before any provider event: `(run_id, turn_id)`.
 pub async fn resumed_head(orch: &Orchestrator, child: &str, after: &str) -> (String, String) {
     let started = std::time::Instant::now();
     loop {
@@ -127,8 +118,6 @@ pub async fn run_status(orch: &Orchestrator, run_id: &str) -> String {
     .await
     .expect("the run exists")
 }
-/// The child says something mid-thought on its turn, which is exactly what the
-/// parent used to receive as the task's result.
 pub async fn say(orch: &Orchestrator, run_id: &str, turn_id: &str, words: &str) {
     let data = serde_json::json!({
         "eventType": "assistant",
@@ -153,9 +142,6 @@ pub async fn say(orch: &Orchestrator, run_id: &str, turn_id: &str, words: &str) 
         .await
         .unwrap();
 }
-/// End the child's turn cleanly, with no terminal tool, through the warm
-/// turn-end transition. The process stays warm, so the re-prompt the turn end
-/// queues is delivered into it.
 pub async fn end_turn_without_return(orch: &Orchestrator, run_id: &str) {
     let orch = orch.clone();
     let run_id = run_id.to_string();
@@ -166,8 +152,6 @@ pub async fn end_turn_without_return(orch: &Orchestrator, run_id: &str) {
     .await
     .unwrap();
 }
-/// End the child's turn the way Claude reports a clean Result for a
-/// task-spawned run.
 pub async fn end_claude_task_turn(orch: &Orchestrator, run_id: &str) {
     let orch = orch.clone();
     let run_id = run_id.to_string();
@@ -202,7 +186,6 @@ pub async fn write_return(orch: &Orchestrator, child: &str, content: &str) {
         .await
         .unwrap();
 }
-/// Every system re-prompt addressed to the child's runs.
 pub async fn reprompts(orch: &Orchestrator, child: &str) -> i64 {
     count(
         orch,
@@ -215,7 +198,6 @@ pub async fn reprompts(orch: &Orchestrator, child: &str) -> i64 {
     )
     .await
 }
-/// The turn the re-prompt's push was delivered into, if it has been.
 pub async fn reprompt_delivered_into(orch: &Orchestrator, child: &str) -> Option<String> {
     text(
         orch,
@@ -260,8 +242,6 @@ pub async fn on_blocking_thread(
         .await
         .unwrap();
 }
-/// The first work turn ends with assistant text and no `return`: one system
-/// re-prompt goes out and resumes the child into its next turn.
 pub async fn first_miss(orch: &Orchestrator, child: &str) -> (String, String) {
     open_child_turn(orch, child, "run-child", "child-turn-1").await;
     say(orch, "run-child", "child-turn-1", LAST_WORDS).await;
@@ -294,17 +274,12 @@ pub async fn first_miss(orch: &Orchestrator, child: &str) -> (String, String) {
     );
     next
 }
-/// A runner that stops after settling a task's turn and before its turn-end
-/// tail leaves the tail owed, and boot finishes it: the missing `return` is
-/// asked for once, and the re-prompt is delivered into the child's next turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tail_cut_off_after_the_settle_is_finished_at_boot() {
     use crate::models::TurnState;
     let (orch, child, _requests) = spawn_and_park("return-followup-owed-tail.db").await;
     open_child_turn(&orch, &child, "run-child", "child-turn-1").await;
     say(&orch, "run-child", "child-turn-1", LAST_WORDS).await;
-    // What a stop between the settle and the tail leaves: the turn settled,
-    // the process released, and the tail owed but never run.
     let owed_child = child.clone();
     on_blocking_thread(&orch, move |orch| {
         let identity = orch
@@ -358,14 +333,10 @@ async fn a_tail_cut_off_after_the_settle_is_finished_at_boot() {
         "the replayed tail clears what it owed"
     );
 }
-/// Replaying the turn end that sent the re-prompt, before the child has taken
-/// another turn, neither sends a second one nor abandons the task.
 #[tokio::test(flavor = "multi_thread")]
 async fn replaying_the_first_turn_end_sends_nothing_more() {
     let (orch, child, _requests) = spawn_and_park("return-followup-replay.db").await;
     open_child_turn(&orch, &child, "run-child", "child-turn-1").await;
-    // The turn ended and its job was recomputed Blocked; the hook itself is
-    // what the replays repeat.
     orch.db
         .local
         .execute(
@@ -395,7 +366,6 @@ async fn replaying_the_first_turn_end_sends_nothing_more() {
     assert_eq!(abandoned_at(&orch, &child).await, None);
     assert_eq!(job_status(&orch, &child).await, "blocked");
 }
-/// A turn yielded on an armed wait has not ended its work.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_for_a_turn_yielded_on_a_wait() {
     let (orch, child, _requests) = spawn_and_park("return-followup-yielded.db").await;
@@ -413,10 +383,6 @@ async fn no_reprompt_for_a_turn_yielded_on_a_wait() {
     assert_eq!(reprompts(&orch, &child).await, 0);
     assert_ne!(job_status(&orch, &child).await, "failed");
 }
-/// cairn/4634: a Codex task its provider (or the watchdog) cut off before it
-/// called `return` is asked for it, exactly as when that turn was recorded
-/// `complete`. Without the re-prompt nothing would wake it, and its parent
-/// would wait on a live child forever.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_cut_off_by_its_provider_is_still_asked_for_its_return() {
     use crate::agent_process::completion::{
@@ -484,8 +450,6 @@ async fn a_task_cut_off_by_its_provider_is_still_asked_for_its_return() {
         Some("child-turn-1"),
         "the re-prompt answers the turn that was cut off"
     );
-    // It says what cut the turn, and with no watchdog lease to measure the
-    // silence, names no number.
     let reprompt = text(
         &orch,
         &format!(
@@ -505,9 +469,6 @@ async fn a_task_cut_off_by_its_provider_is_still_asked_for_its_return() {
     );
     assert!(!reprompt.contains("seconds"), "{reprompt}");
 }
-/// A Codex task whose turn the watchdog cut off is continued by the recovery
-/// that cut it, whose claim holds the task `running`: the turn-end does not
-/// also ask for its return, which would give the task a second successor.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_while_watchdog_recovery_holds_a_cut_codex_task() {
     use crate::agent_process::completion::{
@@ -593,8 +554,6 @@ async fn no_reprompt_while_watchdog_recovery_holds_a_cut_codex_task() {
         "recovery, not the return follow-up, continues the cut task"
     );
 }
-/// Retry expiry can be an interruption for the transcript, but it is not a
-/// truncated work turn that Cairn should ask to finish.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_for_a_terminal_retry_cut() {
     let (orch, child, _requests) = spawn_and_park("return-followup-retry-cut.db").await;
@@ -608,7 +567,6 @@ async fn no_reprompt_for_a_terminal_retry_cut() {
         )
         .await
         .unwrap();
-    // Exercise the guard even before the terminal job projection wins.
     orch.db
         .local
         .execute(
@@ -623,9 +581,6 @@ async fn no_reprompt_for_a_terminal_retry_cut() {
     );
     assert_eq!(reprompts(&orch, &child).await, 0);
 }
-/// The watchdog cuts the task's work turn: the turn's end is recomputed and the
-/// task asked for its `return` in words that name the cut and its 45 seconds
-/// of silence, as measured by the lease (a Claude lease names the turn).
 async fn watchdog_cut(orch: &Orchestrator, child: &str, turn: &str, started: i64, ended: i64) {
     orch.db
         .local
@@ -656,10 +611,6 @@ async fn watchdog_cut(orch: &Orchestrator, child: &str, turn: &str, started: i64
     .await;
 }
 
-/// A task the watchdog cut twice, the second time on the turn that carried
-/// Cairn's request for its result. It fails, and everything its parent can
-/// read says the cut did it: the issue channel, the task result. The parent
-/// gets no separate cut notice, since the task result is that notice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_the_watchdog_cut_twice_fails_saying_the_cut_did_it() {
     let (orch, child, _requests) = spawn_and_park("return-followup-cut-twice.db").await;
@@ -688,7 +639,6 @@ async fn a_task_the_watchdog_cut_twice_fails_saying_the_cut_did_it() {
         "{reprompt}"
     );
 
-    // The re-prompt reached the next turn, which the watchdog cut as well.
     orch.db
         .local
         .execute_script(format!(
@@ -751,10 +701,6 @@ async fn a_task_the_watchdog_cut_twice_fails_saying_the_cut_did_it() {
     );
 }
 
-/// An abandonment commits before its own recompute. A turn-end tail whose
-/// settlement fails after that write, and whose retry then reads the task as
-/// owing nothing, still rederives the task from the durable abandonment: it
-/// fails, its parent is woken with the failure, and the marker is cleared.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_after_the_abandonment_write_is_rederived_on_retry() {
     let (orch, child, _requests) = spawn_and_park("return-followup-abandon-retry.db").await;
@@ -812,7 +758,6 @@ async fn a_failure_after_the_abandonment_write_is_rederived_on_retry() {
         0
     );
 }
-/// The operator stopped the task: that is their call, not a missing return.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_after_an_operator_stop() {
     let (orch, child, _requests) = spawn_and_park("return-followup-stopped.db").await;
@@ -830,8 +775,6 @@ async fn no_reprompt_after_an_operator_stop() {
     assert_eq!(reprompts(&orch, &child).await, 0);
     assert_eq!(successor_count(&orch).await, 0);
 }
-/// A failed turn fails the task as it always did, and releases the parent with
-/// that failure rather than a re-prompt.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_for_a_failed_turn() {
     let (orch, child, _requests) = spawn_and_park("return-followup-failed.db").await;
@@ -853,9 +796,6 @@ async fn no_reprompt_for_a_failed_turn() {
     await_successor(&orch).await;
     delivered_tool_result(&orch).await.expect("the failure");
 }
-/// A task waiting on live children of its own is waiting, not stalled: their
-/// completion wakes it. Once they settle, its next turn that ends without
-/// `return` is re-prompted as usual.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_while_the_task_has_live_children() {
     let (orch, child, _requests) = spawn_and_park("return-followup-children.db").await;
@@ -881,7 +821,6 @@ async fn no_reprompt_while_the_task_has_live_children() {
         )
         .await
         .unwrap();
-    // The settled child's completion wakes the task into another turn.
     orch.db
         .local
         .execute(
@@ -897,9 +836,6 @@ async fn no_reprompt_while_the_task_has_live_children() {
     end_turn_without_return(&orch, "run-child").await;
     assert_eq!(reprompts(&orch, &child).await, 1);
 }
-/// A call is never resumed, so its turn end settles it even without its
-/// `return`: the reap finalizes the run, which is what releases the call's
-/// slot and journals its result.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_ends_without_return_is_reaped_and_its_run_finalized() {
     let (orch, child, _requests) = spawn_and_park("return-followup-call-reaped.db").await;
@@ -926,8 +862,6 @@ async fn a_call_that_ends_without_return_is_reaped_and_its_run_finalized() {
     assert_eq!(orch.process_state.has_process("run-child"), Some(false));
     assert_eq!(reprompts(&orch, &child).await, 0);
 }
-/// A top-level node owes its own output, not a `return`, and is never
-/// re-prompted here, even resting Blocked on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_for_a_top_level_job() {
     let (orch, _child, _requests) = spawn_and_park("return-followup-top-level.db").await;
@@ -952,8 +886,6 @@ async fn no_reprompt_for_a_top_level_job() {
         0
     );
 }
-/// The shape a host that died mid-settlement leaves: the child's turn ended
-/// and its `return` landed, but its run closed and its job still reads running.
 async fn strand_finished_child(orch: &Orchestrator, child: &str) {
     orch.db
         .local
@@ -1024,8 +956,6 @@ fn turn_starts(requests: &Arc<Mutex<Vec<serde_json::Value>>>) -> usize {
         .filter(|request| request["method"] == "turn/start")
         .count()
 }
-/// The parent's provider is started after the delivery is stored, so wait for
-/// the expected count, then a moment more for a duplicate to show.
 async fn await_turn_starts(requests: &Arc<Mutex<Vec<serde_json::Value>>>, expected: usize) {
     let started = std::time::Instant::now();
     while turn_starts(requests) < expected {
@@ -1038,8 +968,6 @@ async fn await_turn_starts(requests: &Arc<Mutex<Vec<serde_json::Value>>>, expect
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(turn_starts(requests), expected);
 }
-/// A boot repair that settles a stranded child is a settlement like any other:
-/// the parent parked on it is resumed, told the result arrived late.
 #[tokio::test(flavor = "multi_thread")]
 async fn parked_parent_resumes_once_when_boot_repair_settles_its_child() {
     let (orch, child, requests) = spawn_and_park("return-followup-boot-repair.db").await;
@@ -1057,9 +985,6 @@ async fn parked_parent_resumes_once_when_boot_repair_settles_its_child() {
     assert!(delivered.contains(RETURNED), "{delivered}");
     await_turn_starts(&requests, starts_before + 1).await;
 }
-/// The backstop: a child already settled, its packet still `running`, its
-/// parent still parked because no resume ever fired. The heal releases it once;
-/// a parent whose child is still unfinished is left parked.
 #[tokio::test(flavor = "multi_thread")]
 async fn heal_parked_parents_releases_a_parent_whose_children_finished_without_a_resume() {
     let (orch, child, _requests) = spawn_and_park("return-followup-heal-parked.db").await;
@@ -1070,10 +995,6 @@ async fn heal_parked_parents_releases_a_parent_whose_children_finished_without_a
     );
     assert_eq!(successor_count(&orch).await, 0);
 
-    // The park recomputes the parent's execution, which returns the never-launched
-    // child (no run, no launch claim) to `pending`; the post-park resume check
-    // then refreshes its packet to `materialized`. Wait for that last write so
-    // the stale packet seeded below cannot be overwritten.
     let packet_status =
         format!("SELECT status FROM delegated_packets WHERE result_artifact_job_id = '{child}'");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1087,8 +1008,6 @@ async fn heal_parked_parents_releases_a_parent_whose_children_finished_without_a
     }
 
     write_return(&orch, &child, RETURNED).await;
-    // The child finished without its completion reaching the parent: the job is
-    // terminal while its packet still records it as running.
     orch.db
         .local
         .execute_script(format!(
@@ -1119,8 +1038,6 @@ async fn heal_parked_parents_releases_a_parent_whose_children_finished_without_a
     );
     assert_eq!(successor_count(&orch).await, 1);
 }
-/// A process still registered under a run whose row has closed is never
-/// reused: the next turn would run on a run nothing can stop or settle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_under_a_closed_run_is_stopped_rather_than_reused() {
     let (orch, child, _requests) = spawn_and_park("return-followup-closed-reuse.db").await;
@@ -1137,8 +1054,6 @@ async fn a_process_under_a_closed_run_is_stopped_rather_than_reused() {
 
     let resumed = child.clone();
     on_blocking_thread(&orch, move |orch| {
-        // The fresh launch may fail here (the fixture has no provider
-        // account); what matters is that it is not a reuse.
         let _ = crate::execution::jobs::continue_job_impl(
             crate::execution::jobs::WakeCause::Addressed,
             orch,
@@ -1182,7 +1097,6 @@ fn codex_goal(status: &str) -> serde_json::Value {
         }}
     })
 }
-/// Place the parked task on a live Codex run serving its first turn.
 async fn open_codex_child_turn(orch: &Orchestrator, child: &str) {
     let child_owned = child.to_string();
     orch.db
@@ -1219,8 +1133,6 @@ async fn open_codex_child_turn(orch: &Orchestrator, child: &str) {
         })
         .await
         .unwrap();
-    // Goal reconciliation at each turn end talks to the provider; any status
-    // reply satisfies it, and the provider's own turns are admitted below.
     let (stdin, _requests, _provider_turn) =
         crate::backends::codex::scripted_owned_goal_stdin_for_test(
             "thread-child",
@@ -1275,8 +1187,6 @@ async fn complete_codex_child_turn(orch: &Orchestrator) {
     })
     .await;
 }
-/// The provider starts its next turn on the task's process, as a native goal
-/// continuation does, through the same admission the session reader calls.
 async fn admit_codex_child_turn(orch: &Orchestrator, child: &str, provider_turn: &str) -> String {
     let (child, provider_turn) = (child.to_string(), provider_turn.to_string());
     let orch = orch.clone();
@@ -1304,15 +1214,9 @@ async fn admit_codex_child_turn(orch: &Orchestrator, child: &str, provider_turn:
     .await
     .unwrap()
 }
-/// cairn/6071 comments #2 and #3: a Codex task takes several turns on one
-/// process. Every one of them runs on a live run, a stop resolves to that run
-/// while a turn is active, and the turn that returns settles the task and
-/// resumes its parent, while the run outlives it, warm and holding no slot.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_task_turns_all_run_on_a_live_run_and_the_returning_one_settles_it() {
     let (orch, child, _requests) = spawn_and_park("return-followup-codex-turns.db").await;
-    // The task waits on a grandchild of its own, so its early turn ends owe no
-    // `return` yet and its later turns are the provider's own continuations.
     orch.db
         .local
         .execute(
@@ -1387,12 +1291,8 @@ async fn codex_task_turns_all_run_on_a_live_run_and_the_returning_one_settles_it
     assert_eq!(run_status(&orch, "run-child").await, "live");
     assert!(orch.process_state.is_warm("run-child"));
 }
-/// The sgpd/42 failure as the Codex reader reports it: a fatal error ends the
-/// task's turn, and the reader hands the host its cause.
 const FATAL: &str = "Codex error: unexpected status 401 Unauthorized: refresh_token_reused; \
                      reconnect with connect_codex_auth";
-/// The text a resumed parent reads in its spawning call's result, which the
-/// write that spawned the task wraps in its envelope.
 fn blocking_text(delivered: &str) -> String {
     serde_json::from_str::<serde_json::Value>(delivered)
         .ok()
@@ -1433,9 +1333,6 @@ async fn fail_codex_child_turn(orch: &Orchestrator, cause: Option<&'static str>)
     })
     .await;
 }
-/// cairn/6099: a Codex task that dies on a known fatal error. Its parent,
-/// parked on the durable wait, is resumed with that error and the task's
-/// address, as an error result, exactly once however often the end replays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_task_that_dies_on_a_fatal_error_tells_its_parent_why_and_where() {
     let (orch, child, _requests) = spawn_and_park("return-followup-codex-fatal.db").await;
@@ -1479,8 +1376,6 @@ async fn a_codex_task_that_dies_on_a_fatal_error_tells_its_parent_why_and_where(
         "a failure is not re-prompted"
     );
 
-    // A repeated terminal callback with another cause, and replayed
-    // finalization, neither replace the cause nor deliver again.
     fail_codex_child_turn(&orch, Some("Codex error: a later failure")).await;
     on_blocking_thread(&orch, |orch| {
         finalize_run(orch, "run-child", RunStatus::Crashed);
@@ -1500,7 +1395,6 @@ async fn a_codex_task_that_dies_on_a_fatal_error_tells_its_parent_why_and_where(
     assert_eq!(successor_count(&orch).await, 1, "the parent resumes once");
     assert_eq!(tool_results_on_the_spawning_call(&orch).await, 1);
 }
-/// Every resume edge firing for one settled child still delivers once.
 #[tokio::test(flavor = "multi_thread")]
 async fn healed_resume_does_not_double_deliver() {
     let (orch, child, requests) = spawn_and_park("return-followup-no-double.db").await;
@@ -1528,9 +1422,6 @@ async fn healed_resume_does_not_double_deliver() {
     assert_eq!(tool_results_on_the_spawning_call(&orch).await, 1);
     await_turn_starts(&requests, starts_before + 1).await;
 }
-/// A clean run exit no longer counts as success, so the inline wait must still
-/// release a task that did return. Every clean turn end recomputes the job
-/// before it signals the wait; this is the regression that change could cause.
 #[tokio::test(flavor = "multi_thread")]
 async fn inline_wait_releases_a_task_that_returns_and_exits_cleanly() {
     let (orch, _executor) = parent_fixture("return-followup-inline-returned.db").await;
@@ -1544,7 +1435,6 @@ async fn inline_wait_releases_a_task_that_returns_and_exits_cleanly() {
     open_child_turn(&orch, &child, "run-child", "child-turn-1").await;
     say(&orch, "run-child", "child-turn-1", LAST_WORDS).await;
     write_return(&orch, &child, RETURNED).await;
-    // Claude reports the clean Result after the return.
     end_claude_task_turn(&orch, "run-child").await;
 
     let response = spawning
@@ -1560,9 +1450,6 @@ async fn inline_wait_releases_a_task_that_returns_and_exits_cleanly() {
     assert_eq!(response, RETURNED);
     assert_eq!(reprompts(&orch, &child).await, 0);
 
-    // The parent's turn completes with the answer in hand, and the child's
-    // warm run later exits: that finalization re-enters the completion
-    // handler, which owes the parent nothing (cairn/7764).
     orch.db
         .local
         .execute(
@@ -1590,7 +1477,6 @@ async fn inline_wait_releases_a_task_that_returns_and_exits_cleanly() {
         "a batch answered inline is never delivered again"
     );
 }
-/// The child job a spawn under way created, once it exists.
 async fn created_child(orch: &Orchestrator) -> String {
     let started = std::time::Instant::now();
     let child = loop {
@@ -1605,7 +1491,6 @@ async fn created_child(orch: &Orchestrator) -> String {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    // Let the spawn reach its wait before the child's turn ends.
     tokio::time::sleep(Duration::from_millis(300)).await;
     child
 }

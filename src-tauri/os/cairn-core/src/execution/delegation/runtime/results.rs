@@ -5,46 +5,20 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::common::{latest_run_for_job, select_optional_text};
 
-/// How a delegated child settled, as its own job reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskOutcome {
     Succeeded,
     Failed,
     Cancelled,
-    /// Neither the job nor its run reached a terminal state. The child is still
-    /// working (or something dropped it); there is nothing to report as a result.
     Unsettled,
 }
 
-/// Decide a delegated child's outcome from its job status, with its run status
-/// as a fallback only.
-///
-/// The job is the authority, matching what the resume path and
-/// `refresh_packet_state` already key on. `runs.status` cannot be that
-/// authority: a child that finishes through the `return` tool is transitioned
-/// *warm* and its process is deliberately retained (CAIRN-1576), so it never
-/// reaches the process exit that would advance its run past `live`. Gating on
-/// the run therefore reported every fast, warm-completing child as "unknown
-/// status" and discarded the artifact it had already written.
-///
-/// The terminal set is [`JobStatus::is_terminal`]'s, reached by parsing rather
-/// than by re-spelling it here, so the two cannot drift.
-///
-/// The run answers only for failure, for a child whose job row says nothing
-/// terminal: a run that crashed before its job was ever recomputed still
-/// settles it as failed. A clean run exit says nothing about whether the child
-/// met its contract. A task that ends its turn without `return` exits just as
-/// cleanly, and its job rests `blocked` while it is re-prompted for its result,
-/// so only the job can report success. Every clean turn end recomputes the job
-/// before it signals the inline wait, so a child that did return is read as
-/// `complete` by the time the wait re-checks it.
 fn classify_task_outcome(job_status: Option<&str>, run_status: Option<&str>) -> TaskOutcome {
     let job_status = job_status.and_then(|status| status.parse::<JobStatus>().ok());
     if let Some(status) = job_status.filter(JobStatus::is_terminal) {
         return match status {
             JobStatus::Complete => TaskOutcome::Succeeded,
             JobStatus::Cancelled => TaskOutcome::Cancelled,
-            // `is_terminal` admits exactly Complete, Failed, and Cancelled.
             _ => TaskOutcome::Failed,
         };
     }
@@ -54,14 +28,6 @@ fn classify_task_outcome(job_status: Option<&str>, run_status: Option<&str>) -> 
     }
 }
 
-/// Whether a delegated child has settled, as [`classify_task_outcome`] reads it
-/// from the child's job and its latest run.
-///
-/// This is what an inline wait keys on. It needs only the job, so a child that
-/// was created without a run, or failed or was cancelled before it ever had
-/// one, settles here exactly like one that ran. A child the operator's Stop
-/// parked ([`super::operator_park`]) answers the wait too: nothing will finish
-/// it until someone decides to resume it.
 pub(super) async fn task_has_settled(db: &LocalDb, job_id: &str) -> bool {
     let job_status = select_optional_text(db, "SELECT status FROM jobs WHERE id = ?1", job_id)
         .await
@@ -80,28 +46,16 @@ pub(super) async fn task_has_settled(db: &LocalDb, job_id: &str) -> bool {
             .is_some()
 }
 
-/// What a delegated child's parent receives, read once from the child's job.
-///
-/// Both the inline wait and the durable resume render from this, so a child
-/// that never wrote its result cannot read as having answered on either path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TaskResult {
-    /// The child completed and wrote its result.
     Returned {
         content: String,
     },
-    /// The child's work ended without its result. `asked` says whether it was
-    /// re-prompted for it once first. `last_message` is what it last said,
-    /// reported as exactly that and never as the result. `cut` is set when its
-    /// work ended on turns cut off mid-work that nothing continued: then the
-    /// missing result is the cut's, not the task's.
     EndedWithoutReturn {
         last_message: Option<String>,
         asked: bool,
         cut: Option<cairn_db::job_head::CutTurns>,
     },
-    /// The child failed. `cause` is why, as its run recorded it; `None` when
-    /// nothing trusted was recorded, and the report stays generic.
     Failed {
         partial: Option<String>,
         cause: Option<FailureCause>,
@@ -109,24 +63,16 @@ pub(super) enum TaskResult {
     Cancelled {
         partial: Option<String>,
     },
-    /// Stopped through its own address by its spawner lineage or the operator
-    /// (`task_stops`). Neither a failure nor a result: what it had written and
-    /// last said are reported as exactly that.
     Stopped {
         stop: super::spawner_stop::TaskStopRecord,
         partial: Option<String>,
         last_message: Option<String>,
     },
-    /// The operator's Stop interrupted it and parked it warm
-    /// (`task_parks`): not finished, no result, resumable by a message.
-    /// Neither a failure nor a result.
     Parked {
         park: super::operator_park::OperatorPark,
         partial: Option<String>,
         last_message: Option<String>,
     },
-    /// Neither the job nor its run is terminal. `partial` is whatever the child
-    /// has written so far, most often a `blocked` checkpoint awaiting approval.
     Unsettled {
         job_status: Option<String>,
         run_status: Option<String>,
@@ -134,30 +80,19 @@ pub(super) enum TaskResult {
     },
 }
 
-/// Why a delegated child failed, as its run recorded it in `runs.error_message`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FailureCause {
-    /// The recorded cause, made safe to quote
-    /// ([`cairn_core_base::security::sanitize::failure_cause`]).
     pub(super) text: String,
-    /// The child never reached its work: Cairn could not prepare or start it,
-    /// so the failure is the infrastructure's, not the task's.
     pub(super) launch: bool,
     pub(super) retry_terminal: bool,
 }
 
-/// Exit reasons of a run that failed before its agent ever worked: the job's
-/// preparation, its session's start, or the attach of its first process.
 const LAUNCH_FAILURE_EXIT_REASONS: [&str; 3] = [
     "job_preparation_failed",
     "session_start_failed",
     crate::orchestrator::lifecycle::LAUNCH_ATTACH_FAILED_EXIT_REASON,
 ];
 
-/// The cause the child's failed run recorded. Read from the run row alone,
-/// never from its transcript: a `system:error` event can be informational, a
-/// retry, or another turn's, so only the cause recorded at the terminal
-/// decision is the failure's.
 async fn recorded_failure_cause(
     db: &LocalDb,
     run_id: Option<&str>,
@@ -180,8 +115,6 @@ async fn recorded_failure_cause(
         .is_some_and(crate::orchestrator::lifecycle::is_codex_retry_terminal_reason);
     let message = message?;
     let text = if workflow && !launch && !retry_terminal {
-        // The workflow backend already bounded the diagnostic; keep its stack
-        // trace rather than flattening it and dropping everything after 2 KiB.
         crate::backends::workflow::sanitize_workflow_diagnostic(&message)
     } else {
         cairn_core_base::security::sanitize::failure_cause(&message)?
@@ -193,7 +126,6 @@ async fn recorded_failure_cause(
     })
 }
 
-/// The issue-channel failure notice also covers children with no task packet.
 pub(crate) async fn recorded_terminal_retry_notice(
     db: &LocalDb,
     job_id: &str,
@@ -211,8 +143,6 @@ pub(crate) async fn recorded_terminal_retry_notice(
     cause.retry_terminal.then_some(cause.text)
 }
 
-/// Read a delegated child's result. `artifact_name` is the artifact its
-/// contract owes; a child that never had a run reads from its job alone.
 pub(super) async fn task_result(
     db: &LocalDb,
     job_id: &str,
@@ -240,9 +170,6 @@ pub(super) async fn task_result(
     };
     let outcome = classify_task_outcome(job_status.as_deref(), run_status.as_deref());
 
-    // A written artifact is a real result whatever the child's status says, so
-    // it is looked up before the outcome is branched on. A child that produced
-    // its output and then failed still has something the caller can read.
     let artifact = match latest_nonempty_artifact_content(db, job_id, Some(artifact_name)).await {
         Some(content) => Some(content),
         None => latest_nonempty_artifact_content(db, job_id, None).await,
@@ -321,9 +248,6 @@ pub(super) async fn task_result(
     })
 }
 
-/// The text a parent receives for one delegated child. `title` is the task's
-/// own description; `task_uri` is the child's node, named so a parent handed
-/// no result can still read what the child did.
 pub(super) fn render_task_result(
     title: &str,
     task_uri: Option<&str>,
@@ -456,8 +380,6 @@ pub(super) fn render_task_result(
             text.push_str(&super::operator_park::parked_choices(task_uri));
             text
         }
-        // Report what an unsettled child wrote — it is real — but never let it
-        // read as the task's final answer.
         TaskResult::Unsettled {
             job_status,
             run_status,
@@ -478,8 +400,6 @@ pub(super) fn render_task_result(
     }
 }
 
-/// A delegated child's inline result, rendered by [`render_task_result`], with
-/// the address of its artifact.
 pub(super) async fn build_task_callback_response(
     db: &LocalDb,
     job_id: &str,
@@ -506,8 +426,6 @@ pub(super) async fn build_task_callback_response(
     }
 }
 
-/// A failure report that names where to read the child and still carries
-/// whatever it managed to produce, as partial output and never as its answer.
 fn failure_text(
     title: &str,
     verb: &str,
@@ -525,14 +443,6 @@ fn failure_text(
     text
 }
 
-/// The artifact URI for a delegated child job, derived from the child's own
-/// canonical home.
-///
-/// An artifact lives at its producing job's home plus its name, so this is that
-/// one resolution plus `/artifact` rather than a second coordinate rebuild. The
-/// rebuild it replaces started from the parent's issue number, which a thread
-/// does not have: every task a thread spawned reported no URI at all, leaving
-/// the caller unable to address the task it had just minted.
 pub(super) async fn task_artifact_uri(db: &LocalDb, task_job_id: &str) -> Option<String> {
     let home = cairn_core_base::jobs::queries::home_uri_for_job(db, task_job_id)
         .await
@@ -551,13 +461,9 @@ fn normalize_result_text(text: String) -> Option<String> {
 
 fn parse_nonempty_artifact_content(data_json: &str) -> Option<String> {
     let data: serde_json::Value = serde_json::from_str(data_json).ok()?;
-    // A freeform `return` artifact carries its result in a `content` string.
     if let Some(content) = data.get("content").and_then(|value| value.as_str()) {
         return normalize_result_text(content.to_string());
     }
-    // A structured artifact (a preset like `review` or an inline custom schema)
-    // has no `content` field; render the whole validated JSON so the parent
-    // receives the structured result instead of falling back to chat text.
     match &data {
         serde_json::Value::Object(map) if !map.is_empty() => serde_json::to_string_pretty(&data)
             .ok()
@@ -656,7 +562,6 @@ mod outcome_tests {
         );
     }
 
-    /// A run that crashed before its job was ever recomputed still answers.
     #[test]
     fn a_crashed_run_answers_when_the_job_says_nothing_terminal() {
         assert_eq!(
@@ -665,10 +570,6 @@ mod outcome_tests {
         );
     }
 
-    /// A clean exit is not success. A task that ended its turn without
-    /// `return` exits cleanly with its job `blocked` on the missing result;
-    /// reading that exit as success handed its parent the task's last message
-    /// as though it were the answer (cairn/5783).
     #[test]
     fn a_clean_run_exit_says_nothing_about_the_contract() {
         assert_eq!(
@@ -689,7 +590,6 @@ mod callback_response_tests {
         build_task_callback_response(db, "j-task", "explore it", "return").await
     }
 
-    /// What the child last said, on its run.
     async fn say(db: &LocalDb, words: &str) {
         db.execute(
             "INSERT INTO events (id, run_id, sequence, timestamp, event_type, data, created_at)
@@ -703,9 +603,6 @@ mod callback_response_tests {
         .unwrap();
     }
 
-    /// Seed the exact live state the "unknown status" reports came from: the
-    /// child job is `complete` and its artifact is written, while its run row
-    /// is still `live` because the warm process never exited.
     async fn warm_completed_child() -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db("delegated-result.db").await;
         db.execute_script(
@@ -727,9 +624,6 @@ mod callback_response_tests {
         db
     }
 
-    /// The child completed and wrote its artifact; the caller must receive that
-    /// artifact and an address for it, not "finished with unknown status" and
-    /// no URI. This test fails against the run-status gate it replaced.
     #[tokio::test]
     async fn a_warm_completed_child_returns_its_artifact_and_uri() {
         let db = warm_completed_child().await;
@@ -741,8 +635,6 @@ mod callback_response_tests {
         );
     }
 
-    /// A child that produced output and then failed still has a readable result,
-    /// and its address is named either way.
     #[tokio::test]
     async fn a_failed_child_still_names_what_it_wrote() {
         let db = warm_completed_child().await;
@@ -788,7 +680,6 @@ mod callback_response_tests {
         );
     }
 
-    /// A child cancelled before it ever had a run still renders, from its job.
     #[tokio::test]
     async fn a_child_with_no_run_renders_from_its_job() {
         let db = warm_completed_child().await;
@@ -810,8 +701,6 @@ mod callback_response_tests {
         );
     }
 
-    /// A task stopped through its address reports who stopped it, what it last
-    /// said and what it had written, and never reads as its answer.
     #[tokio::test]
     async fn a_stopped_child_names_its_stopper_and_what_it_left() {
         let db = warm_completed_child().await;
@@ -834,9 +723,6 @@ mod callback_response_tests {
         );
     }
 
-    /// A child that completed without writing its result is reported as having
-    /// ended without one, never as the bare text it last said. This is the
-    /// fallback the inline path used to render as the answer.
     #[tokio::test]
     async fn a_complete_child_with_no_result_ended_without_return() {
         let db = warm_completed_child().await;
@@ -854,10 +740,6 @@ mod callback_response_tests {
         );
     }
 
-    /// A task cut twice, the second time on the turn Cairn started to ask it
-    /// for its result, and abandoned: the parent is told the cut did it, with
-    /// each silence its Codex lease measured, and that nothing continues it.
-    /// Once a successor continues the work, the plain report returns.
     #[tokio::test]
     async fn a_task_cut_twice_says_the_cut_returned_nothing() {
         let db = warm_completed_child().await;
@@ -897,8 +779,6 @@ mod callback_response_tests {
              message was: Let me check X."
         );
 
-        // Without the second cut's own lease, the first one (earlier on the
-        // same run) is not borrowed for it: no number rather than a wrong one.
         db.execute(
             "DELETE FROM codex_watchdog_leases WHERE provider_turn_id = 'codex-2'",
             (),
@@ -1006,8 +886,6 @@ mod callback_response_tests {
                 } else {
                     (
                         if sequence == 21 {
-                            // The event index requires JSON, but the transcript parser
-                            // rejects a non-string content field.
                             serde_json::json!({"eventType": "assistant", "content": 42, "isError": false})
                                 .to_string()
                         } else {
@@ -1119,7 +997,6 @@ mod callback_response_tests {
         say(&db, "hot content must not mask an unavailable pack").await;
         publish_for_test(&db, "exec-task").await;
         db.set_history_source_override(Some(HistorySource::Pack));
-        // A lost file is an offline local archive, not a reason to read hot.
         db.execute(
             "UPDATE history_tier SET content_hash = ?1 WHERE scope_id = 'exec-task'",
             ("0".repeat(64),),
@@ -1139,8 +1016,6 @@ mod callback_response_tests {
         ));
     }
 
-    /// Fail the child the way a terminal failure leaves it: job `failed`, run
-    /// `crashed` with `exit_reason` and the recorded `cause`.
     async fn fail_child(db: &LocalDb, exit_reason: &str, cause: Option<&str>) {
         db.execute(
             "UPDATE runs SET status = 'crashed', exit_reason = ?1, error_message = ?2
@@ -1175,7 +1050,6 @@ mod callback_response_tests {
         let response =
             build_task_callback_response(&db, "j-task", "Workflow: probe", "return").await;
         assert!(response.result.contains(&reason), "{}", response.result);
-        // Print a short example in the same result path for inspection.
         let short = format!(
             "{summary}\n\nstderr:\nError: input manifest is missing\n    at main (main.ts:7:3)"
         );
@@ -1185,8 +1059,6 @@ mod callback_response_tests {
         println!("{}", response.result);
     }
 
-    /// A cause is the failure's: a completed child whose run carries an error
-    /// still returns its answer, and a cancelled one stays cancelled.
     #[tokio::test]
     async fn a_recorded_cause_never_turns_success_or_cancellation_into_failure() {
         let db = warm_completed_child().await;
@@ -1199,8 +1071,6 @@ mod callback_response_tests {
         assert_eq!(respond(&db).await.result, "the explored answer");
     }
 
-    /// A cause written by any path, sanitized or not, reaches the parent as
-    /// one bounded line with its credentials redacted.
     #[tokio::test]
     async fn a_recorded_cause_cannot_forge_lines_leak_credentials_or_run_unbounded() {
         let db = warm_completed_child().await;

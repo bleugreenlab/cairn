@@ -9,7 +9,6 @@ use crate::execution::delegation::{
     CreateDelegatedPacketInput, DelegatedTaskPayload,
 };
 
-/// Parent run context needed to materialize and resume delegated tasks.
 pub(super) struct ParentRunContext {
     pub(super) run_id: String,
     pub(super) job_id: String,
@@ -27,16 +26,8 @@ where
     cairn_core_base::storage::run_db_blocking(move || fut)
 }
 
-/// Resolve the turn a new delegated packet should anchor its resume on.
-///
-/// New waits keep the yielded predecessor as `current_turn_id` until their final
-/// child settles. The bounded walk remains as recovery for pending successors
-/// written by older builds, ensuring a second spawn still coalesces onto the real
-/// executing turn rather than extending a legacy placeholder chain.
 async fn resolve_delegated_wait_anchor(db: &LocalDb, current_turn_id: &str) -> Option<String> {
     let mut turn_id = current_turn_id.to_string();
-    // Bounded walk: with coalescing, chains never form, but guard regardless
-    // (also collapses any chain left by an older build).
     for _ in 0..16 {
         let next = db
             .read({
@@ -97,10 +88,6 @@ pub(super) async fn select_optional_text(
     .await
 }
 
-/// Resolve just the caller's node job_id from authenticated run identity.
-/// Exposed at crate visibility so
-/// the blocking-append router can compare the caller against each task append's
-/// addressed node when deciding self vs cross-node routing.
 pub async fn lookup_caller_job_id(db: &LocalDb, run_id: &str) -> Result<String, String> {
     lookup_run_context(db, run_id).await.map(|ctx| ctx.job_id)
 }
@@ -130,9 +117,6 @@ async fn lookup_run_context_by_id(
     conn: &cairn_core_base::storage::TrackedConnection,
     run_id: &str,
 ) -> DbResult<Option<ParentRunContext>> {
-    // The parent's own identity and project, nothing about an issue coordinate:
-    // a delegating parent may be an issue node or a thread session, and every
-    // URI a delegated task needs is built from the CHILD's canonical home.
     let mut rows = conn
         .query(
             "
@@ -186,11 +170,6 @@ pub(super) async fn ensure_task_execution_context(
         return Ok(execution_id);
     }
 
-    // One creation path. The host execution a delegating job needs and the one a
-    // job's own turn needs are the same object created at different moments, and
-    // it is seeded with the host's OWN agent — so the fence walk never lands on a
-    // snapshot missing the agent that is running. Delegated agents join this same
-    // map later through the entry API and will not clobber it.
     crate::execution::jobs::ensure_host_agent_snapshot(
         orch,
         &job,
@@ -217,10 +196,6 @@ pub(super) async fn persist_task_packet(
     background: bool,
 ) -> Result<crate::models::DelegatedWorkPacket, String> {
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
-    // Serialize packet creation per execution, so two spawns of the same retried
-    // task cannot both miss each other's packet and create two, and so
-    // advancement's DAG reduction (which holds this lock) never expands a packet
-    // whose spawn is still in flight.
     let lock = orch.execution_lock(execution_id);
     let _guard = lock.lock().await;
 
@@ -237,8 +212,6 @@ pub(super) async fn persist_task_packet(
     .ok()
     .flatten()
     {
-        // Anchor the packet on the parent's real executing turn so concurrent
-        // task spawns coalesce onto one delegated wait instead of chaining.
         Some(current) => resolve_delegated_wait_anchor(&db, &current).await,
         None => None,
     };
@@ -277,10 +250,6 @@ pub(super) async fn persist_task_packet(
     Ok(packet)
 }
 
-/// Persist a pre-materialized call packet (CAIRN-2481). The call sibling of [`persist_task_packet`]: it takes the same
-/// per-execution snapshot lock and anchor resolution, but writes a `Materialized`
-/// `CallTool` packet whose `result_artifact_job_id` is the already-created call
-/// job, so the DAG never expands it into a node.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_call_packet(
     orch: &Orchestrator,
@@ -298,7 +267,6 @@ pub(super) async fn persist_call_packet(
     background: bool,
 ) -> Result<crate::models::DelegatedWorkPacket, String> {
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
-    // Serialize packet creation per execution, as `persist_task_packet` does.
     let lock = orch.execution_lock(execution_id);
     let _guard = lock.lock().await;
 
@@ -385,9 +353,6 @@ pub(super) async fn refresh_packet_state(
         let next_status = match job_status.as_deref() {
             Some("complete") => DelegatedStatus::Completed,
             Some("failed") => DelegatedStatus::Failed,
-            // A cancelled child is terminal; without this it would stay at its
-            // prior non-terminal packet status and never satisfy the resume gate
-            // or the background completion wake.
             Some("cancelled") => DelegatedStatus::Cancelled,
             Some("running") => DelegatedStatus::Running,
             Some("pending") => DelegatedStatus::Materialized,
@@ -404,11 +369,7 @@ pub(super) async fn refresh_packet_state(
     }
 
     if changed {
-        // Status alone, field by field: packet state is written by callers
-        // that hold no common lock (the spawn, the resume gate a child's
-        // completion fires, a start-failure wake), and a whole-packet write
-        // from this earlier read would undo another caller's change, bringing
-        // a retired packet back `Pending` or unlinking its job.
+        // WHY: Other writers can retire or link this packet concurrently; a whole-row write would undo their changes.
         let change = packets::PacketChange {
             status: Some(packet.status.clone()),
             ..Default::default()
@@ -421,26 +382,6 @@ pub(super) async fn refresh_packet_state(
     Ok(Some(packet))
 }
 
-/// Settle a packet that advancement did not link to a child job: link it to the
-/// job its agent node did produce, or retire it so it can never produce one.
-///
-/// Advancement writes `result_artifact_job_id` in a second snapshot pass after
-/// creating the node's job, so an advancement that errored between the two can
-/// leave a real job its packet does not name. Such a job is found by its agent
-/// node and linked, which is what lets the resume gate and the spawn report see
-/// it. A packet with no job is marked failed: advancement expands every
-/// `Pending` packet it finds, so leaving one pending would create an orphan child
-/// on some later, unrelated advancement — after its spawn was already reported
-/// as refused — and a `Materialized` one left non-terminal would hold its batch
-/// siblings' resume gate open forever.
-///
-/// This runs under the execution's snapshot lock, which advancement's DAG
-/// reduction also holds while it expands packets (see
-/// `execution::advancement::advance_execution_with_actions`). So a packet seen
-/// without a job is never one whose expansion is still in flight: its creation
-/// either finished, linking a job found here, or failed for good.
-///
-/// Returns the child job id when one exists.
 pub(super) async fn link_or_retire_unmaterialized_packet(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -527,10 +468,6 @@ pub(super) async fn dispatch_ready_agent_jobs(
         .map(|_| ())
 }
 
-// ============================================================================
-// Handler
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,7 +518,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A real executing turn resolves to itself.
     #[tokio::test]
     async fn anchor_of_executing_turn_is_itself() {
         let db = migrated_db().await;
@@ -592,7 +528,6 @@ mod tests {
         );
     }
 
-    /// A pre-existing chain (S1 -> S2) collapses fully to the real turn.
     #[tokio::test]
     async fn anchor_collapses_existing_chain() {
         let db = migrated_db().await;
