@@ -21,7 +21,6 @@ async fn index_with_help() -> (tempfile::TempDir, SearchIndex) {
     (dir, index)
 }
 
-/// The address a help hit carries, under today's names.
 async fn addresses(db: &LocalDb, index: &SearchIndex, query: &str) -> Vec<String> {
     let hits = index.search(query, help_only()).unwrap();
     let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
@@ -40,7 +39,6 @@ async fn a_rebuild_indexes_every_help_page_and_a_hit_opens_its_kind() {
     let found = addresses(&db, &index, "Thread database row").await;
     let row = format!("cairn://help?kind={}", ResourceKind::ThreadDbRow.slug());
     assert!(found.contains(&row), "{found:?}");
-    // The hit is a help read of that kind.
     let Some(CairnResource::Help) = parse_uri(&row) else {
         panic!("{row} parses as cairn://help");
     };
@@ -58,10 +56,6 @@ async fn a_rebuild_indexes_every_help_page_and_a_hit_opens_its_kind() {
     );
 }
 
-/// The filter keys every affordance repeats live on the general page only:
-/// no kind's page lists them as its own read keys. (Counting search hits
-/// would measure the tokenizer instead: `head_limit` splits into `head` and
-/// `limit`, words kinds' own descriptions use.)
 #[test]
 fn shared_filter_keys_are_on_the_general_page_only() {
     let pages = documents();
@@ -106,8 +100,6 @@ async fn the_sweep_queues_one_resync_until_the_pages_change() {
         "an unchanged build queues nothing more"
     );
 
-    // A page indexed by an older build that this build no longer has is
-    // deleted by the resync; deleting an absent key again is a no-op.
     queue_external(
         &db,
         vec![ExternalEntry {
@@ -126,9 +118,6 @@ async fn the_sweep_queues_one_resync_until_the_pages_change() {
     assert!(pending().await.is_empty());
 }
 
-/// A source that cannot be read once leaves its entry queued; the next drain
-/// applies it with no new stamp or edit, and an unrelated entry in the same
-/// batch is not held behind it.
 #[tokio::test]
 async fn a_source_that_fails_once_is_retried_not_lost() {
     struct FailsOnce(std::sync::atomic::AtomicBool);
@@ -245,7 +234,6 @@ async fn a_resync_drops_pages_the_build_no_longer_has() {
         addresses(&db, &index, "quillwort").await,
         ["cairn://help?kind=retired-kind"]
     );
-    // The next build registers the real pages and resyncs.
     crate::search::sources::register(&index);
     sweep(&db).await.unwrap();
     index.apply_pending(&db).await.unwrap();

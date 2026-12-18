@@ -1,29 +1,3 @@
-//! Full-text search using a local Tantivy index fed by database outbox rows.
-//!
-//! The index answers in documents; this module answers in PLACES. Issues,
-//! comments, artifacts, and messages are already places, so each hit becomes one
-//! row. Transcript events are not: a single event is a fragment of a
-//! conversation, and a discussion about anything spreads its vocabulary across
-//! adjacent events. So event hits are merged into HOTSPOTS — one row per stretch
-//! of one node's conversation, carrying the peak hit's excerpt, how many matches
-//! fell inside the stretch, and a link to the turn that excerpt came from.
-//! That merge is the other half of the scored disjunction in
-//! `cairn_db::storage::search_index`: the query lets partial matches through,
-//! and the span re-concentrates them where they actually cluster.
-//!
-//! Two lanes retrieve. The text index matches words. The semantic lane
-//! (`crate::embeddings::turns`) matches meaning, so a question asked in
-//! different vocabulary than the conversation used still finds it. Both produce
-//! transcript hits in the SAME shape and go through the SAME span merge, so
-//! the two are fused as ranked lists of PLACES rather than of raw hits. When
-//! the semantic lane cannot answer — no gateway token, no vectors, a filter it
-//! cannot express, or a query the text index could not match — the text lane's
-//! answer is returned untouched.
-//!
-//! ReadLimits carries the audience through both lanes: a model gets its
-//! requested page, while code with no explicit limit retrieves every match
-//! before place merging and rank fusion.
-
 pub mod opened;
 
 pub mod catalog;
@@ -45,7 +19,6 @@ pub mod stored;
 
 pub use reads::SearchRecords;
 
-/// Refuse a `?sql=` statement a search read would refuse, without running it.
 pub(crate) fn validate_sql(sql: &str) -> Result<(), String> {
     sql::validate(sql)
 }
@@ -68,69 +41,28 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// A model-facing search's page when it names no `limit`.
 const DEFAULT_LIMIT: usize = 50;
 
-/// Ceiling on a model-facing search: on the rows it returns and on the index
-/// documents it reads to find them. A search from code has neither.
 const MAX_INDEX_LIMIT: usize = 100;
 
-/// Multiple of the caller's limit fetched from the index when transcript hits
-/// can be in the answer. Span merging is lossy in row count — one dense
-/// conversation can absorb a dozen hits — so asking for exactly `limit`
-/// documents would return a page of two or three hotspots.
 const SPAN_CANDIDATE_FACTOR: usize = 4;
 
-/// How far apart two turns may sit and still belong to the same hotspot. A
-/// stretch of conversation stays one place across a turn that happens not to
-/// match, which is the common shape: the operator's question, an intervening
-/// tool turn, the answer.
 const SPAN_TURN_GAP: i32 = 2;
 
-/// How far apart in seconds two hits of one conversation that carry no turn
-/// numbers may sit and still belong to the same place. A turn is numbered
-/// only in its job's first session and a thread rotates sessions, so most of
-/// a thread's chat is unnumbered: without a time gap, months of it ranked as
-/// one place holding every word any of it held, above a short record that
-/// held most of the query.
 const SPAN_TIME_GAP: i64 = 10 * 60;
 
-/// Weight each non-peak hit contributes to a span's rank. A stretch where the
-/// query's words recur outranks a lone strong hit, without letting sheer volume
-/// bury a precise match.
 const SPAN_ACCRUAL: f64 = 0.25;
 
-/// Reciprocal-rank-fusion damping. The conventional 60: large enough that the
-/// top few positions of a lane are not overwhelmingly favored over the next
-/// few, small enough that deep positions still fade.
 const RRF_DAMPING: f64 = 60.0;
 
-// The lanes are fused with EQUAL weight, which is reciprocal-rank fusion's
-// whole premise: you do not know in advance which retriever is right, so you
-// reward agreement instead of picking a favorite. Down-weighting the semantic
-// lane was tried and measured against real history, and it was wrong twice
-// over. It buried genuinely excellent semantic hits beneath text hits that had
-// matched only the stopwords "the" and "thing" — scored disjunction lets those
-// through by design. And its stated justification, that inferential evidence
-// should not outrank literal evidence, was really an argument about relevance,
-// which the text-lane gate above now answers properly.
-
-/// Characters of a transcript excerpt the semantic lane renders, matching what
-/// the text index falls back to when it has no highlighted snippet.
 const EXCERPT_CHARS: usize = 150;
 
-/// The semantic lane's two dependencies at a search call site: the resident
-/// vectors (kept from the PRIVATE database, which is not necessarily the one
-/// a hit resolves against: a team project's transcripts live in its replica)
-/// and the door the query embeds through.
 pub struct SemanticLane {
     pub search: Arc<SemanticSearch>,
     pub embedder: Arc<dyn crate::embeddings::Embed>,
 }
 
 impl SemanticLane {
-    /// Start ranking `query` now, on a task of its own, so the query embeds
-    /// while the text index answers. `deadline` bounds the embed.
     pub(crate) fn start(
         &self,
         query: &str,
@@ -157,13 +89,11 @@ impl SemanticLane {
     }
 }
 
-/// A semantic ranking under way.
 pub(crate) struct PendingLane(
     tokio::task::JoinHandle<(Result<Vec<ScoredTurn>, Decline>, LaneTiming)>,
 );
 
 impl PendingLane {
-    /// Its ranking, with its phases taken into `timing`.
     pub(crate) async fn finish(
         self,
         timing: &mut SearchTiming,
@@ -180,59 +110,32 @@ impl PendingLane {
         }
     }
 
-    /// The text lane found nothing, so the ranking is not wanted: the
-    /// relevance guard, which is not a decline. An embed already sent still
-    /// settles the gate on its own task.
     pub(crate) fn abandon(self) {
         self.0.abort();
     }
 }
 
-/// Navigation coordinates for one hit's job.
-///
-/// `node_segment` is `jobs.uri_segment`, NOT the display `jobs.node_name`: URIs
-/// and app routes address `builder`, while the job row's name reads `Builder`.
-/// For a sub-agent task the addressable coordinate is the PARENT node plus a
-/// task segment, so a task hit resolves at `.../{node}/task/{task}/...`.
-///
-/// A thread's work has no issue and no execution: it is addressed by the
-/// thread's name directly (`cairn://p/CAIRN/general/chat/turn/3`), which
-/// `thread_name` carries. Threads are where most "remember when we were talking
-/// about x" conversations actually live, so a thread hit that fell back to the
-/// bare project URI would miss the whole point.
 #[derive(Debug, Clone, Default)]
 struct JobNav {
     node_segment: Option<String>,
     task_segment: Option<String>,
     thread_name: Option<String>,
     exec_seq: Option<i32>,
-    /// The job's first session. `chat/turn/{n}` resolves turns in this session
-    /// alone, so a hit from a rotated successor session has no turn coordinate.
     primary_session_id: Option<String>,
 }
 
-/// Where one transcript event sits in its conversation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EventLocation {
     session_id: Option<String>,
-    /// `turns.sequence` — the number `chat/turn/{n}` addresses.
     turn_seq: Option<i32>,
 }
 
-/// One transcript hit with the conversation coordinates the merge needs.
 struct EventHit {
     hit: SearchIndexHit,
     turn_seq: Option<i32>,
-    /// Whether `turn_seq` is addressable: it exists AND the event sits in the
-    /// job's primary session.
     addressable: bool,
 }
 
-/// Build a URI for navigation from a hit's content type and coordinates.
-///
-/// `turn_seq` promotes a transcript URI from the whole conversation to the one
-/// turn the excerpt came from; it is `None` whenever the turn is not
-/// addressable.
 fn build_uri(
     project_key: &str,
     content_type: &SearchContentType,
@@ -284,11 +187,6 @@ fn build_uri(
     }
 }
 
-/// The (issue number, node segment, execution sequence) triple a node-scoped URI
-/// needs. A thread is addressed by name at the zero coordinate, which the URI
-/// builders recognize. `None` when any leg is missing — an unresolvable
-/// coordinate must fall back to the issue rather than render a URI that does not
-/// resolve.
 fn node_coordinate(nav: Option<&JobNav>, issue_number: Option<i32>) -> Option<(i32, &str, i32)> {
     let nav = nav?;
     if let Some(thread_name) = nav.thread_name.as_deref() {
@@ -301,11 +199,6 @@ fn task_segment(nav: Option<&JobNav>) -> Option<&str> {
     nav.and_then(|nav| nav.task_segment.as_deref())
 }
 
-/// Runner-wide content retrieval. Scope each index query before its limit and
-/// enrich against the same authority that supplied its projects. Closed replicas
-/// may leave index documents behind, but cannot authorize a result.
-///
-/// `limits` reads `filters.limit` as [`search_content`] does.
 pub async fn search_content_across(
     dbs: &cairn_core_base::db::DbState,
     query: &str,
@@ -352,15 +245,6 @@ pub async fn search_content_across(
     Ok(out)
 }
 
-/// Search content, fusing the text index with the semantic lane when one is
-/// supplied and can answer.
-///
-/// `limits` decides what `filters.limit` means. A model-facing search
-/// ([`ReadLimits::Paged`]) answers a page of [`DEFAULT_LIMIT`] places when it
-/// names none, never more than [`MAX_INDEX_LIMIT`], and reads the index no
-/// deeper than that ceiling. A search from code ([`ReadLimits::Whole`])
-/// returns every place that matched unless it names a limit, which is then
-/// honored exactly.
 pub async fn search_content(
     db: &LocalDb,
     index: &SearchIndex,
@@ -382,8 +266,6 @@ pub async fn search_content(
     .await
 }
 
-/// [`search_content`] within `projects` when given, recording each phase's
-/// time in `timing`.
 #[allow(clippy::too_many_arguments)]
 async fn search_content_scoped(
     db: &LocalDb,
@@ -395,8 +277,6 @@ async fn search_content_scoped(
     projects: Option<&[String]>,
     timing: &mut SearchTiming,
 ) -> Result<Vec<SearchResult>, String> {
-    // The background drain keeps the index current; a search never waits on
-    // the index's operation gate.
     let filters = filters.unwrap_or_default();
     let limit = limits.limit(filters.limit, DEFAULT_LIMIT, Some(MAX_INDEX_LIMIT));
     let depth = candidate_limit(&filters, limit, limits);
@@ -405,8 +285,6 @@ async fn search_content_scoped(
         ..filters.clone()
     };
 
-    // The semantic lane starts first, so its query embeds while the text
-    // index answers; the one deadline is counted from the search's start.
     let pending = match &semantic {
         Some(lane) if semantic_applies(&filters) => Some(lane.start(
             query,
@@ -429,18 +307,6 @@ async fn search_content_scoped(
     .map_err(|error| format!("Search failed: {error}"))?;
     timing.lexical_ms = Some(elapsed_ms(lexical_started));
 
-    // The semantic lane counts only when the text index found SOMETHING, and
-    // only when transcripts are in scope at all.
-    //
-    // The first condition is the lane's relevance guard, and it lives here
-    // because this is where the evidence is. A dense retriever cannot tell
-    // whether it found anything — it always returns nearest neighbors, and
-    // that geometry looks identical for a real question and for keyboard mash
-    // (both measured; see `embeddings::turns`). But the text index CAN tell:
-    // with scored disjunction any one token suffices, so a natural-language
-    // question about work that happened matches something, while a nonsense
-    // string or an identifier that appears nowhere matches nothing. Silence is
-    // then the honest answer, and it is the answer search already gave.
     let mut vector_hits = match pending {
         Some(pending) if hits.is_empty() => {
             pending.abandon();
@@ -463,9 +329,6 @@ async fn search_content_scoped(
     let enrichment = Enrichment::load(db, &hits, &vector_hits).await?;
     let mut text_lane = enrichment.rank(hits);
     let places = if vector_hits.is_empty() {
-        // Nothing to fuse. Returning the text lane untouched — rather than
-        // running a degenerate one-list fusion — is what makes the offline case
-        // byte-identical to full-text search rather than merely similar.
         truncate_to(&mut text_lane, limit);
         text_lane
     } else {
@@ -475,9 +338,6 @@ async fn search_content_scoped(
     Ok(places)
 }
 
-/// The semantic hits that belong to `thread_id`. A turn's coordinates carry no
-/// thread, but its event's metadata row does; a hit without one is dropped,
-/// since narrowing a search must never widen it.
 async fn within_thread(
     index: &SearchIndex,
     hits: Vec<SearchIndexHit>,
@@ -499,11 +359,6 @@ async fn within_thread(
         .collect()
 }
 
-/// The semantic lane's turns as transcript hits, in the shape the text index
-/// produces, holding to every filter the text query pushes into the index.
-///
-/// A failure here is total, and the caller sees none beyond the decline it
-/// records: an empty result means search answers from the text index alone.
 pub(crate) async fn resolve_turns(
     db: &LocalDb,
     scored: Vec<ScoredTurn>,
@@ -528,8 +383,6 @@ pub(crate) async fn resolve_turns(
         .into_iter()
         .filter_map(|turn| {
             let coordinate = coordinates.get(&turn.turn_id)?;
-            // Filters the text query pushes into Tantivy have to hold here too,
-            // or narrowing a search would widen it.
             if filters
                 .issue_id
                 .as_ref()
@@ -568,17 +421,6 @@ pub(crate) async fn resolve_turns(
         .collect()
 }
 
-/// Fuse two independently ranked lists of places by reciprocal rank.
-///
-/// The lanes score in incommensurable units — a Tantivy relevance score and a
-/// cosine similarity — so their VALUES cannot be combined. Their POSITIONS can:
-/// each row takes `1/(damping + position)` from every lane that ranked it, and
-/// a place both lanes rank highly beats one that only a single lane found.
-///
-/// A place found by both keeps the text lane's row wholesale — its excerpt is
-/// the passage that literally matched, and its `hit_count` counts text matches.
-/// Only the ordering changes. Widening the row to cover the semantic span's
-/// turns would imply matches across a range the count does not support.
 fn fuse(
     text_lane: Vec<SearchResult>,
     vector_lane: Vec<SearchResult>,
@@ -612,8 +454,6 @@ fn fuse(
     let mut results: Vec<SearchResult> = fused
         .into_iter()
         .map(|(score, mut result)| {
-            // Keep `rank` agreeing with the order actually returned, so a
-            // consumer that re-sorts by rank cannot disagree with the list.
             result.rank = score;
             result
         })
@@ -622,20 +462,12 @@ fn fuse(
     results
 }
 
-/// Keep the first `limit` rows; `None` keeps them all.
 fn truncate_to(rows: &mut Vec<SearchResult>, limit: Option<usize>) {
     if let Some(limit) = limit {
         rows.truncate(limit);
     }
 }
 
-/// Whether two transcript rows name the same stretch of conversation.
-///
-/// Both lanes merge with the same turn-distance rule, but they merge different
-/// hits, so their spans can cover overlapping rather than identical ranges.
-/// Two spans in one job are the same place when their ranges touch within the
-/// same gap that built them. A span with no addressable turn IS its whole
-/// conversation, so there the URI is the identity.
 fn same_place(a: &SearchResult, b: &SearchResult) -> bool {
     if a.content_type != SearchContentType::Event || b.content_type != SearchContentType::Event {
         return false;
@@ -651,10 +483,6 @@ fn same_place(a: &SearchResult, b: &SearchResult) -> bool {
     }
 }
 
-/// How many documents to pull from the index; `None` is every match. Only a
-/// query that can return transcript hits over-fetches; everything else maps
-/// one hit to one row and would pay the extra enrichment for nothing. The
-/// over-fetch stops at the model-facing ceiling for a paged search alone.
 fn candidate_limit(
     filters: &SearchFilters,
     limit: Option<usize>,
@@ -670,24 +498,6 @@ fn candidate_limit(
         .map(|depth| depth.max(limit))
 }
 
-/// Whether the semantic lane can honor this search at all.
-///
-/// A filter the text lane pushes into Tantivy has to hold for this lane too, or
-/// narrowing a search would widen it. Two of them cannot be expressed against a
-/// retriever that works on whole turns, so the lane stands down rather than
-/// answering a different question:
-///
-/// - `role` selects an author. A turn has no author — it is an exchange — and
-///   the excerpt a semantic hit renders is the turn's LONGEST content event,
-///   which is nearly always the assistant's. Filtering that after the fact
-///   would filter the rendering, not the retrieval, so `role=user` would answer
-///   with assistant messages.
-/// - `in=title` restricts matching to the title field. This lane only ever
-///   matches bodies, so it would inject body matches into a title-only search.
-///
-/// `issue`, `since` and `until` DO carry over, and are applied in
-/// [`semantic_hits`]; a thread is applied through each hit's metadata row
-/// ([`within_thread`]).
 fn semantic_applies(filters: &SearchFilters) -> bool {
     includes_events(filters)
         && filters.role.is_none()
@@ -699,7 +509,6 @@ fn includes_events(filters: &SearchFilters) -> bool {
     includes(filters, "event")
 }
 
-/// Whether hits of the internal content type `content_type` can match.
 fn includes(filters: &SearchFilters, content_type: &str) -> bool {
     filters
         .content_types
@@ -707,10 +516,6 @@ fn includes(filters: &SearchFilters, content_type: &str) -> bool {
         .is_none_or(|content_types| content_types.iter().any(|named| named == content_type))
 }
 
-/// Merge an artifact's versions into one row. Every version is its own
-/// document at the artifact's one URI, so a ranked list would otherwise repeat
-/// the address once per matching version. The best-ranked version's row
-/// stays, counting every version that matched; `results` is best first.
 fn collapse_artifact_versions(results: Vec<SearchResult>) -> Vec<SearchResult> {
     let mut out: Vec<SearchResult> = Vec::with_capacity(results.len());
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -727,7 +532,6 @@ fn collapse_artifact_versions(results: Vec<SearchResult>) -> Vec<SearchResult> {
     out
 }
 
-/// Everything the row builders need to turn index hits into navigable results.
 struct Enrichment {
     project_keys: HashMap<String, String>,
     issue_info: HashMap<String, (i32, String)>,
@@ -738,10 +542,6 @@ struct Enrichment {
 }
 
 impl Enrichment {
-    /// Resolve the coordinates every lane's hits will need, in one pass over
-    /// both. One enrichment serves both lanes so a place that appears in each
-    /// is described identically — the precondition for recognizing it as one
-    /// place during fusion.
     async fn load(
         db: &LocalDb,
         text_hits: &[SearchIndexHit],
@@ -789,10 +589,6 @@ impl Enrichment {
         })
     }
 
-    /// One lane's hits as a ranked list of places, best first.
-    ///
-    /// Untruncated: fusion needs each lane's full ordering, and a caller
-    /// serving a single lane truncates itself.
     fn rank(&self, hits: Vec<SearchIndexHit>) -> Vec<SearchResult> {
         let (event_hits, other_hits): (Vec<SearchIndexHit>, Vec<SearchIndexHit>) = hits
             .into_iter()
@@ -804,8 +600,6 @@ impl Enrichment {
             .collect();
         results.extend(self.hotspot_results(event_hits));
 
-        // Rank descending, then newest, then id: a total order, so equal-ranked
-        // rows do not shuffle between identical queries.
         results.sort_by(|a, b| {
             b.rank
                 .partial_cmp(&a.rank)
@@ -816,7 +610,6 @@ impl Enrichment {
         collapse_artifact_versions(results)
     }
 
-    /// Issue number and title context for a hit, as the result rows carry it.
     fn issue_context(&self, hit: &SearchIndexHit) -> (Option<i32>, Option<String>) {
         hit.issue_id
             .as_ref()
@@ -825,11 +618,7 @@ impl Enrichment {
             .unwrap_or((None, None))
     }
 
-    /// One hit, one row — the shape every non-transcript content type keeps.
     fn single_result(&self, hit: SearchIndexHit) -> Option<SearchResult> {
-        // Posts are global resources even when their visibility is narrowed to a
-        // project. Workspace posts intentionally have no project id, so requiring
-        // project enrichment here would silently discard the default post scope.
         let project_key = if matches!(
             hit.content_type,
             SearchContentType::Post | SearchContentType::PostComment
@@ -864,8 +653,6 @@ impl Enrichment {
             ),
         };
 
-        // An issue hit IS the issue; repeating its own number and title as
-        // "context" would say nothing.
         let (context_number, context_title) = if hit.content_type == SearchContentType::Issue {
             (None, None)
         } else {
@@ -894,12 +681,6 @@ impl Enrichment {
         })
     }
 
-    /// Merge transcript hits into one row per stretch of conversation.
-    ///
-    /// Hits group by (job, session) — one continuous transcript — and then split
-    /// on turn distance, so two discussions far apart in the same node stay two
-    /// hotspots. A hit whose job or session cannot be resolved has no
-    /// conversation to belong to and stays a row of its own.
     fn hotspot_results(&self, hits: Vec<SearchIndexHit>) -> Vec<SearchResult> {
         let mut conversations: HashMap<(String, String), Vec<EventHit>> = HashMap::new();
         let mut loose: Vec<EventHit> = Vec::new();
@@ -933,8 +714,6 @@ impl Enrichment {
             .collect();
 
         for (_, mut events) in conversations {
-            // Turnless hits (legacy transcripts) cannot be ordered against
-            // turned ones; they collapse into one span for the conversation.
             let turnless: Vec<EventHit> =
                 drain_where(&mut events, |event| event.turn_seq.is_none());
             if !turnless.is_empty() {
@@ -948,7 +727,6 @@ impl Enrichment {
                 .filter_map(|(index, event)| event.turn_seq.map(|turn| (index, turn)))
                 .collect();
             let mut spans = merge_adjacent_turns(&turns);
-            // Drain by descending index so each removal leaves earlier ones put.
             spans.sort_by_key(|span| std::cmp::Reverse(span.first().copied().unwrap_or_default()));
             for span in spans {
                 let members: Vec<EventHit> = span
@@ -963,8 +741,6 @@ impl Enrichment {
         results
     }
 
-    /// Render one span as a single hotspot row: the peak hit's excerpt, the
-    /// number of matches merged, and the turn range the stretch covers.
     fn span_result(&self, mut members: Vec<EventHit>) -> Option<SearchResult> {
         let peak_index = members
             .iter()
@@ -1010,8 +786,6 @@ impl Enrichment {
         );
 
         Some(SearchResult {
-            // The conversation's label, not the peak event's type: a hotspot is
-            // a place in a node's transcript, and `assistant` names neither.
             title: span_title(nav, &hit.title),
             id: hit.id,
             content_type: SearchContentType::Event,
@@ -1034,9 +808,6 @@ impl Enrichment {
     }
 }
 
-/// Label a transcript hotspot by the conversation it lives in: the task segment
-/// when the hit is a sub-agent's, else the node segment, falling back to the
-/// event type when the job never resolved.
 fn span_title(nav: Option<&JobNav>, event_type: &str) -> String {
     nav.and_then(|nav| {
         nav.task_segment
@@ -1046,11 +817,6 @@ fn span_title(nav: Option<&JobNav>, event_type: &str) -> String {
     .unwrap_or_else(|| event_type.to_string())
 }
 
-/// Split turn-ordered hits into spans of adjacent turns.
-///
-/// `turns` is `(index, turn sequence)` sorted ascending by turn. A gap wider
-/// than [`SPAN_TURN_GAP`] starts a new span: two discussions in the same node
-/// are two places, not one.
 fn merge_adjacent_turns(turns: &[(usize, i32)]) -> Vec<Vec<usize>> {
     let mut spans: Vec<Vec<usize>> = Vec::new();
     let mut previous: Option<i32> = None;
@@ -1069,8 +835,6 @@ fn merge_adjacent_turns(turns: &[(usize, i32)]) -> Vec<Vec<usize>> {
     spans
 }
 
-/// Remove and return every element matching `predicate`, preserving the order of
-/// both the removed and the retained elements.
 fn drain_where<T>(items: &mut Vec<T>, predicate: impl Fn(&T) -> bool) -> Vec<T> {
     let mut removed = Vec::new();
     let mut index = 0;
@@ -1084,7 +848,6 @@ fn drain_where<T>(items: &mut Vec<T>, predicate: impl Fn(&T) -> bool) -> Vec<T> 
     removed
 }
 
-/// Sorted, deduplicated ids from an iterator of optional references.
 fn unique<'a>(values: impl Iterator<Item = Option<&'a String>>) -> Vec<String> {
     let mut ids: Vec<String> = values.flatten().cloned().collect();
     ids.sort();
@@ -1092,16 +855,6 @@ fn unique<'a>(values: impl Iterator<Item = Option<&'a String>>) -> Vec<String> {
     ids
 }
 
-/// Resolve one lookup table for a set of ids.
-///
-/// `build_sql` receives the `?1, ?2, …` placeholder list bound to one chunk of
-/// `ids`, and `map` turns each returned row into its key and value. An id with
-/// no row is simply absent from the map: a hit whose referent has since been
-/// deleted loses that context rather than failing the search.
-///
-/// A search from code returns every match, so `ids` has no upper bound; the
-/// ids bind [`IN_LIST_CHUNK`] at a time to stay under the engine's
-/// bind-variable limit.
 async fn load_by_ids<T, F>(
     db: &LocalDb,
     ids: &[String],
@@ -1171,12 +924,6 @@ async fn load_issue_info(
     .await
 }
 
-/// Load the addressable coordinates for each hit's job.
-///
-/// A sub-agent task job is addressed through its parent node, so the node
-/// segment and execution sequence come from the parent whenever there is one.
-/// The primary session is the first run's — the only session whose turns the
-/// `chat/turn/{n}` coordinate resolves.
 async fn load_job_nav(
     db: &LocalDb,
     job_ids: Vec<String>,
@@ -1210,8 +957,6 @@ async fn load_job_nav(
             Ok((
                 row.text(0)?,
                 JobNav {
-                    // A thread's own segment reads `thread`; the name is what
-                    // addresses it, so report that as the segment.
                     node_segment: thread_name.clone().or(row.opt_text(1)?),
                     task_segment: row.opt_text(2)?,
                     thread_name,
@@ -1224,13 +969,6 @@ async fn load_job_nav(
     .await
 }
 
-/// Load each transcript hit's place in its conversation. The turn row is
-/// authoritative for the session: an event carries its own `session_id`, but
-/// the turn is what the `chat/turn/{n}` coordinate is keyed by.
-///
-/// `hits` are `(event id, job id)`. A hit the hot table does not hold may have
-/// been archived into its execution's history pack, so it is looked for there:
-/// in the archived runs of its job, primed once for the page.
 async fn load_event_locations(
     db: &LocalDb,
     hits: Vec<(String, Option<String>)>,
@@ -1265,10 +1003,6 @@ async fn load_event_locations(
     if missing.is_empty() {
         return Ok(locations);
     }
-    // An archived hit that cannot be placed degrades to its conversation, as a
-    // hit whose turn is gone does, rather than failing the search. Built off
-    // this frame: the pack read is rare and large, and every search awaits
-    // this function on the served tool path (`cairn_platform::stack`).
     match cairn_platform::stack::off_frame(|| load_archived_event_locations(db, &missing)).await {
         Ok(archived) => locations.extend(archived),
         Err(error) => tracing::warn!(%error, "search: archived hit locations unavailable"),
@@ -1276,9 +1010,6 @@ async fn load_event_locations(
     Ok(locations)
 }
 
-/// [`load_event_locations`] for hits whose events left the hot table: each
-/// is read from the archived runs of its job, and its turn from the hot `turns`
-/// row the archive keeps.
 async fn load_archived_event_locations(
     db: &LocalDb,
     hits: &[&(String, Option<String>)],
@@ -1309,7 +1040,6 @@ async fn load_archived_event_locations(
         .prime_runs(&run_ids)
         .await
         .map_err(|error| error.to_string())?;
-    // (session, turn) of each found event.
     let mut placed: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     for (run_id, job_id) in &runs {
         let wanted: Vec<String> = hits
@@ -1354,8 +1084,6 @@ async fn load_archived_event_locations(
         .collect())
 }
 
-/// Where one turn sits in the project graph, for a semantic hit that starts
-/// from a turn rather than from an indexed document.
 #[derive(Debug, Clone)]
 struct TurnCoordinate {
     project_id: String,
@@ -1364,10 +1092,6 @@ struct TurnCoordinate {
     created_at: i64,
 }
 
-/// Resolve the owning project, issue, and job of each retrieved turn.
-///
-/// A turn whose run carries no project cannot be addressed and is simply
-/// absent from the map, which drops it from the lane.
 async fn load_turn_coordinates(
     db: &LocalDb,
     turn_ids: &[String],
@@ -1403,13 +1127,6 @@ fn storage_error(error: DbError) -> String {
     error.to_string()
 }
 
-/// The source keys of the turn a search is asked from: its caller's current
-/// turn, and the earlier turns it only continues back to the prompt or message
-/// that started the ask. The asking turn holds the query's words because it is
-/// the request that caused the search, so it is never a result. This is
-/// exclusion by identity: the same words said in another conversation, a
-/// minute ago or not, still match. A caller that speaks for no run asks from
-/// no turn.
 pub(crate) async fn asking_turn_keys(
     orch: &crate::orchestrator::Orchestrator,
     request: &crate::callback::types::McpCallbackRequest,
@@ -1435,13 +1152,8 @@ pub(crate) async fn asking_turn_keys(
         })
 }
 
-/// How far back a chain of continuation turns is followed.
 const ASKING_TURN_DEPTH: i64 = 64;
 
-/// The event keys of `turn_id` and of each predecessor it continues. A turn
-/// that resumes the same ask (a resolved wait, an answered question or
-/// permission, a retry) reaches back to its predecessor; a turn a prompt or
-/// message started (initial, follow-up, a wake) is where the ask began.
 async fn asking_turn_events(db: &LocalDb, turn_id: &str) -> Result<Vec<String>, DbError> {
     db.query_all(
         format!(
@@ -1573,8 +1285,6 @@ mod tests {
 
     #[test]
     fn test_build_uri_event_from_a_thread_addresses_the_thread_by_name() {
-        // A thread has neither issue number nor execution: its name IS the
-        // coordinate, at the zero node address.
         let nav = JobNav {
             node_segment: Some("general".to_string()),
             thread_name: Some("general".to_string()),
@@ -1632,7 +1342,6 @@ mod tests {
 
     #[test]
     fn adjacent_turns_merge_and_distant_turns_split() {
-        // Turns 4 and 6 sit within the gap; 20 starts its own stretch.
         let spans = merge_adjacent_turns(&[(0, 4), (1, 6), (2, 20), (3, 21)]);
         assert_eq!(spans, vec![vec![0, 1], vec![2, 3]]);
     }
@@ -1649,8 +1358,6 @@ mod tests {
             candidate_limit(&events_only, Some(50), paged),
             Some(MAX_INDEX_LIMIT)
         );
-        // A search from code over-fetches past the model's ceiling, and one
-        // that names no limit reads every match.
         let whole = ReadLimits::Whole;
         assert_eq!(candidate_limit(&events_only, Some(50), whole), Some(200));
         assert_eq!(candidate_limit(&events_only, None, whole), None);
@@ -1661,7 +1368,6 @@ mod tests {
         };
         assert_eq!(candidate_limit(&no_events, Some(8), paged), Some(8));
 
-        // Unfiltered searches can return transcript hits, so they over-fetch.
         assert_eq!(
             candidate_limit(&SearchFilters::default(), Some(10), paged),
             Some(40)
@@ -1670,7 +1376,6 @@ mod tests {
 
     #[tokio::test]
     async fn search_content_returns_existing_search_result_shape() {
-        // More matching comments than a model-facing search ever returns.
         const MATCHES: usize = 120;
         let db = migrated_db().await;
         let mut seed = String::from(
@@ -1693,7 +1398,6 @@ mod tests {
 
         let index_dir = tempdir().unwrap();
         let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
-        // The background drain is not running here; apply the outbox directly.
         index.apply_pending(&db).await.unwrap();
         let search = |limit: Option<usize>, limits: ReadLimits| {
             let (db, index) = (&db, &index);
@@ -1721,11 +1425,9 @@ mod tests {
             }
         };
 
-        // Code reads every match, or exactly as many as it asks for.
         let results = search(None, ReadLimits::Whole).await;
         assert_eq!(results.len(), MATCHES);
         assert_eq!(search(Some(5), ReadLimits::Whole).await.len(), 5);
-        // A model's page is the default, and its ceiling clamps a larger ask.
         assert_eq!(search(None, ReadLimits::Paged).await.len(), DEFAULT_LIMIT);
         assert_eq!(
             search(Some(MATCHES), ReadLimits::Paged).await.len(),
@@ -1751,9 +1453,6 @@ mod tests {
         assert!(result.snippet.iter().all(|span| !span.text.contains('<')));
     }
 
-    // ===== fusion =====
-
-    /// A transcript span row, as either lane produces one.
     fn span(id: &str, job: &str, turns: Option<(i32, i32)>, rank: f64) -> SearchResult {
         SearchResult {
             id: id.to_string(),
@@ -1803,9 +1502,6 @@ mod tests {
 
     #[test]
     fn overlapping_spans_in_one_job_are_the_same_place() {
-        // The lanes merge different hits, so their spans cover overlapping
-        // rather than identical ranges. Touching within the merge gap is the
-        // same rule that built each span.
         assert!(same_place(
             &span("a", "job-1", Some((10, 12)), 1.0),
             &span("b", "job-1", Some((11, 14)), 1.0)
@@ -1814,12 +1510,10 @@ mod tests {
             &span("a", "job-1", Some((10, 12)), 1.0),
             &span("b", "job-1", Some((14, 15)), 1.0)
         ));
-        // Far apart in the same node: two discussions, two places.
         assert!(!same_place(
             &span("a", "job-1", Some((10, 12)), 1.0),
             &span("b", "job-1", Some((40, 41)), 1.0)
         ));
-        // Same turns, different conversations.
         assert!(!same_place(
             &span("a", "job-1", Some((10, 12)), 1.0),
             &span("b", "job-2", Some((10, 12)), 1.0)
@@ -1828,9 +1522,6 @@ mod tests {
 
     #[test]
     fn a_place_both_lanes_found_outranks_one_either_found_alone() {
-        // The text lane's own order puts `text-top` first, but the semantic
-        // lane also found `agreed` — which is exactly the signal fusion exists
-        // to reward.
         let text = vec![
             span("text-top", "job-1", Some((5, 5)), 9.0),
             span("agreed", "job-2", Some((20, 21)), 1.0),
@@ -1840,16 +1531,12 @@ mod tests {
         let fused = fuse(text, vector, Some(10));
         assert_eq!(fused.len(), 2);
         assert_eq!(fused[0].id, "agreed");
-        // The text row survives wholesale: its excerpt is the passage that
-        // literally matched.
         assert_eq!(fused[0].snippet[0].text, "agreed");
         assert!(fused[0].rank > fused[1].rank);
     }
 
     #[test]
     fn a_place_only_the_semantic_lane_found_still_enters() {
-        // The paraphrase case: the conversation uses none of the query's words,
-        // so the text lane cannot reach it at all.
         let text = vec![span("text-only", "job-1", Some((5, 5)), 9.0)];
         let vector = vec![span("vector-only", "job-9", Some((3, 4)), 0.7)];
 
@@ -1861,10 +1548,6 @@ mod tests {
 
     #[test]
     fn the_semantic_lane_can_outrank_a_weak_text_hit() {
-        // Scored disjunction lets a hit through on one common word, so the
-        // text lane's tail is not evidence of much. A strong semantic hit has
-        // to be able to climb past it, or a paraphrase query is answered by
-        // whatever happened to contain "the".
         let text: Vec<SearchResult> = (0..20)
             .map(|index| {
                 span(
@@ -1893,13 +1576,10 @@ mod tests {
         };
         assert!(semantic_applies(&base));
 
-        // A turn has no author, and the excerpt is whichever event is longest,
-        // so honoring `role` would mean filtering the rendering.
         assert!(!semantic_applies(&SearchFilters {
             role: Some("user".to_string()),
             ..base.clone()
         }));
-        // A body retriever has nothing to say about a title-only search.
         assert!(!semantic_applies(&SearchFilters {
             title_only: true,
             ..base.clone()
@@ -1908,12 +1588,10 @@ mod tests {
             authored: Some(cairn_common::contract::AuthoredSearch::Operator),
             ..base.clone()
         }));
-        // Transcripts excluded entirely: nothing for this lane to contribute.
         assert!(!semantic_applies(&SearchFilters {
             content_types: Some(vec!["issue".to_string()]),
             ..base.clone()
         }));
-        // `issue` and `since` DO carry over, so they must not stand it down.
         assert!(semantic_applies(&SearchFilters {
             issue_id: Some("issue-1".to_string()),
             since: Some(1),
@@ -1921,8 +1599,6 @@ mod tests {
         }));
     }
 
-    /// One node, one session, two turns of conversation, plus a much later turn
-    /// in the same node and a second node that only mentions one of the words.
     async fn seed_transcript(db: &LocalDb) {
         db.execute_script(
             "
@@ -1955,9 +1631,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A search asked from `turn-resumed` (which resumed `turn-prompt`'s ask
-    /// after a wait) leaves out both turns, and still finds the identical
-    /// words said in another job and in the asking job's earlier ask.
     #[tokio::test]
     async fn the_asking_turn_is_left_out_and_the_same_words_elsewhere_are_not() {
         let db = migrated_db().await;
@@ -2030,9 +1703,6 @@ mod tests {
         let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
         index.rebuild(&db).await.unwrap();
 
-        // Neither word appears in a single event: "zephyrine" is in turn 4 and
-        // "quixotry" in turn 5. The stretch is one place, and the far-off turn
-        // 40 mention is another.
         let results = search_content(
             &db,
             &index,
@@ -2074,8 +1744,6 @@ mod tests {
     async fn a_hit_outside_the_primary_session_keeps_the_conversation_uri() {
         let db = migrated_db().await;
         seed_transcript(&db).await;
-        // A rotated successor session: its turns are real, but `chat/turn/{n}`
-        // only resolves turns of the job's FIRST session, so no turn link.
         db.execute_script(
             "
             INSERT INTO runs(id, issue_id, project_id, job_id, status, session_id, created_at, updated_at)
@@ -2187,10 +1855,6 @@ mod tests {
         );
     }
 
-    // ===== enrichment lookups =====
-
-    /// Two projects, each with its own issue, node, session, and comment. A
-    /// batched lookup that mis-keyed a row would visibly cross the two.
     async fn seed_two_projects(db: &LocalDb) {
         db.execute_script(
             "
@@ -2220,9 +1884,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Each lookup is asked for two live ids and one that resolves to nothing:
-    /// every row must land under its OWN id, and an absent referent must leave
-    /// no entry rather than borrowing a neighbour's.
     #[tokio::test]
     async fn batched_lookups_key_each_row_to_its_own_id_and_skip_the_absent() {
         let db = migrated_db().await;
@@ -2277,14 +1938,11 @@ mod tests {
         assert_eq!(beta.exec_seq, Some(2));
         assert_eq!(beta.primary_session_id.as_deref(), Some("session-b"));
 
-        // Nothing to look up is not a query, and never invents a row.
         assert!(load_project_keys(&db, Vec::new()).await.unwrap().is_empty());
         assert!(load_issue_info(&db, Vec::new()).await.unwrap().is_empty());
         assert!(load_job_nav(&db, Vec::new()).await.unwrap().is_empty());
     }
 
-    /// The same guarantee seen from the outside: two hits from two projects each
-    /// carry their own project key, issue number, and issue title.
     #[tokio::test]
     async fn results_from_two_projects_each_carry_their_own_context() {
         let db = migrated_db().await;

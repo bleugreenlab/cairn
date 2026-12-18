@@ -1,26 +1,3 @@
-//! `?sql=` on the search resources: one read-only statement over curated views.
-//!
-//! The statement runs on a connection to the search metadata file, which holds
-//! nothing but `search_documents`, so no subquery, alias or pragma can reach a
-//! table that is not in it. That bounds the statement, not hydration: a
-//! placeholder is only text a statement could also write, so hydration fills
-//! one only for a key the scope and grant admit, checked against the file.
-//! Before the statement runs, the planner:
-//!
-//! - refuses any table but `documents`, `thread_rows`, `hits()` and the
-//!   statement's own CTEs, so the views stay the contract while the storage
-//!   table beneath them can change (an instructive check, not the boundary);
-//! - replaces each `hits('query'[, 'filters'])` with a CTE of ranked keys from
-//!   one index search, capped at [`HITS_CAP`] for a model-facing read and
-//!   every match for a read from code;
-//! - prepends the scoped views, with every project key and thread name read
-//!   live from the main database and joined in, so none is ever stored;
-//! - holds the lazy columns (`body`, `snippet`, `row`) to bare select-list
-//!   items of the outermost SELECT, under a `LIMIT` of at most [`LAZY_LIMIT`]
-//!   for a model-facing read (a read from code sizes its own result). They
-//!   execute as sentinels and are filled after the statement, in one batched
-//!   fetch each.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -42,33 +19,20 @@ use crate::resource_support::sql_rows::pk_segment;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_core_base::threads::db_schema::quote_identifier;
 
-/// Ranked keys one `hits()` call contributes at most to a model-facing read;
-/// a read from code joins every match, so its aggregates count them all.
 pub(super) const HITS_CAP: usize = 1000;
 
-/// The largest `LIMIT` a model-facing statement that selects a lazy column may
-/// carry. A read from code needs no `LIMIT`: the lazy-column rules that keep a
-/// placeholder from being tested hold either way.
 const LAZY_LIMIT: u64 = 100;
 
-/// Rows a statement returns by default, and at most.
 const DEFAULT_ROWS: usize = 50;
 const MAX_ROWS: usize = 200;
-/// The deepest a `sql=` page starts. Skipped rows are stepped past, never
-/// held, so this bounds the walk, not memory.
 const MAX_SQL_OFFSET: usize = 100_000;
 
-/// How long one search statement may run. The metadata file is a few million
-/// rows; a scoped read answers in milliseconds, and a whole-corpus aggregate
-/// in well under this.
 pub(crate) const SEARCH_SQL_READ_BOUND: Duration = Duration::from_secs(5);
 
-/// The private-use character that opens a lazy column's placeholder value.
 const SENTINEL: char = '\u{E000}';
 
 const LAZY_COLUMNS: &[&str] = &["body", "snippet", "row"];
 
-/// Words that end a `FROM` list at its own depth.
 const FROM_LIST_END: &[&str] = &[
     "WHERE",
     "GROUP",
@@ -84,7 +48,6 @@ const FROM_LIST_END: &[&str] = &[
     "JOIN",
 ];
 
-/// Clause words that mean a token is not in a select list.
 const NOT_SELECT_LIST: &[&str] = &[
     "FROM",
     "WHERE",
@@ -106,8 +69,6 @@ const NOT_SELECT_LIST: &[&str] = &[
     "RETURNING",
 ];
 
-/// Words that continue an expression, so a lazy column followed by one is
-/// being compared or combined rather than selected.
 const OPERATOR_WORDS: &[&str] = &[
     "AND", "OR", "NOT", "IS", "IN", "LIKE", "GLOB", "MATCH", "REGEXP", "BETWEEN", "COLLATE",
     "ESCAPE", "ISNULL", "NOTNULL",
@@ -116,21 +77,17 @@ const OPERATOR_WORDS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Word,
-    /// A `"quoted"`, `` `quoted` `` or `[bracketed]` identifier.
     Quoted,
     Str,
     Num,
     Punct,
 }
 
-/// One lexical token, with its byte span and parenthesis depth. A `(` and its
-/// `)` sit at the depth around them.
 #[derive(Debug, Clone)]
 struct Token {
     kind: Kind,
     start: usize,
     end: usize,
-    /// The word, the identifier's or string's unquoted value, or the character.
     text: String,
     depth: usize,
 }
@@ -151,7 +108,6 @@ impl Token {
         self.kind == Kind::Punct && self.text.len() == ch.len_utf8() && self.text.starts_with(ch)
     }
 
-    /// The lowercased identifier a word or quoted identifier names.
     fn ident(&self) -> Option<String> {
         matches!(self.kind, Kind::Word | Kind::Quoted).then(|| self.text.to_ascii_lowercase())
     }
@@ -246,7 +202,6 @@ fn lex(sql: &str) -> Vec<Token> {
     tokens
 }
 
-/// The text up to the closing `quote`, a doubled quote standing for one.
 fn read_delimited(
     chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
     quote: char,
@@ -267,14 +222,12 @@ fn read_delimited(
     text
 }
 
-/// The index of the `)` that closes the `(` at `open`.
 fn matching_close(tokens: &[Token], open: usize) -> Option<usize> {
     let depth = tokens[open].depth;
     (open + 1..tokens.len())
         .find(|&index| tokens[index].is_punct(')') && tokens[index].depth == depth)
 }
 
-/// One `hits('query'[, 'filters'])` call, by byte span.
 #[derive(Debug)]
 struct HitsCall {
     start: usize,
@@ -286,7 +239,6 @@ struct HitsCall {
 #[derive(Debug)]
 struct Plan {
     tokens: Vec<Token>,
-    /// The token that opens the statement proper, after any `EXPLAIN`.
     body: usize,
     hits: Vec<HitsCall>,
 }
@@ -317,8 +269,6 @@ const LIMIT_REFUSAL: &str = "A statement that selects a lazy column (body, snipp
      over a view) must end in LIMIT n with n at most 100: lazy columns are filled after LIMIT, in \
      one batched fetch. Add a LIMIT, or select metadata columns only.";
 
-/// Refuse `sql` as an agent's model-facing search read would, without
-/// running it.
 pub(super) fn validate(sql: &str) -> Result<(), String> {
     plan(
         sql.trim().trim_end_matches(';').trim(),
@@ -328,8 +278,6 @@ pub(super) fn validate(sql: &str) -> Result<(), String> {
     .map(drop)
 }
 
-/// Validate `sql` for a read made for `limits` and work out what the rewrite
-/// needs.
 fn plan(sql: &str, grant: &SearchGrant, limits: ReadLimits) -> Result<Plan, String> {
     let tokens = lex(sql);
     let mut body = 0;
@@ -352,8 +300,6 @@ fn plan(sql: &str, grant: &SearchGrant, limits: ReadLimits) -> Result<Plan, Stri
                 .to_string(),
         );
     }
-    // After the statement-kind check, so a write is refused in search's terms
-    // rather than cairn://db's.
     validate_read_only_sql(sql)?;
     check_names(&tokens, grant)?;
     let ctes = cte_names(&tokens);
@@ -363,7 +309,6 @@ fn plan(sql: &str, grant: &SearchGrant, limits: ReadLimits) -> Result<Plan, Stri
     Ok(Plan { tokens, body, hits })
 }
 
-/// Names refused wherever they appear.
 fn check_names(tokens: &[Token], grant: &SearchGrant) -> Result<(), String> {
     for token in tokens {
         let Some(name) = token.ident() else {
@@ -392,8 +337,6 @@ fn check_names(tokens: &[Token], grant: &SearchGrant) -> Result<(), String> {
     Ok(())
 }
 
-/// The CTE (and window) names a statement defines: `name [(columns)] AS
-/// [NOT] [MATERIALIZED] (`.
 fn cte_names(tokens: &[Token]) -> HashSet<String> {
     let mut names = HashSet::new();
     for index in 0..tokens.len() {
@@ -427,8 +370,6 @@ fn cte_names(tokens: &[Token]) -> HashSet<String> {
     names
 }
 
-/// Every table a `FROM` or `JOIN` names is a view, `hits()`, a JSON table
-/// function or one of the statement's CTEs.
 fn check_tables(
     tokens: &[Token],
     ctes: &HashSet<String>,
@@ -443,7 +384,6 @@ fn check_tables(
         if token.is_any_word(FROM_LIST_END) {
             from_lists.retain(|depth| *depth != token.depth);
         }
-        // `IS [NOT] DISTINCT FROM x` compares; it names no table.
         let comparison = token.is_word("FROM")
             && index > 0
             && tokens[index - 1].is_word("DISTINCT")
@@ -538,9 +478,6 @@ fn hits_calls(tokens: &[Token]) -> Result<Vec<HitsCall>, String> {
     Ok(calls)
 }
 
-/// Whether the item spanning tokens `first..=last` is a bare select-list item:
-/// opened by `SELECT`, `DISTINCT`, `ALL` or a comma, closed by a comma, `FROM`,
-/// `AS`, `)`, the end or an implicit alias, and in a select list at its depth.
 fn bare_select_item(tokens: &[Token], first: usize, last: usize) -> bool {
     let opened = first > 0
         && (tokens[first - 1].is_any_word(&["SELECT", "DISTINCT", "ALL"])
@@ -565,8 +502,6 @@ fn bare_select_item(tokens: &[Token], first: usize, last: usize) -> bool {
     let depth = tokens[first].depth;
     for token in tokens[..first].iter().rev() {
         if token.depth < depth {
-            // Left the item's parentheses: a function's arguments or an
-            // expression's grouping, not a select list.
             return false;
         }
         if token.depth == depth {
@@ -581,8 +516,6 @@ fn bare_select_item(tokens: &[Token], first: usize, last: usize) -> bool {
     false
 }
 
-/// The alias a bare select item ending at `last` is given (`body AS b`,
-/// `body b`), with the index of the alias token.
 fn item_alias(tokens: &[Token], last: usize) -> Option<(usize, String)> {
     let at = if tokens.get(last + 1)?.is_word("AS") {
         last + 2
@@ -597,11 +530,6 @@ fn item_alias(tokens: &[Token], last: usize) -> Option<(usize, String)> {
     named.then(|| (at, alias.text.to_ascii_lowercase()))
 }
 
-/// A result-column ordinal in a top-level `ORDER BY` or `GROUP BY` term,
-/// which would sort or group by whatever placeholder sits in that column.
-/// SQLite reads `(2)` and `+2` as the ordinal too, so a number that opens a
-/// term behind any parentheses or sign counts; so, conservatively, does one
-/// opening a function's arguments.
 fn has_ordinal_term(tokens: &[Token]) -> bool {
     let mut in_terms = false;
     let mut term_start = false;
@@ -649,8 +577,6 @@ fn check_lazy(tokens: &[Token], grant: &SearchGrant, limits: ReadLimits) -> Resu
                     || tokens[index - 1].is_any_word(&["SELECT", "DISTINCT", "ALL"])
                     || tokens[index - 1].is_punct(','));
             if star && bare_select_item(tokens, first, index) {
-                // A star below the top level carries the placeholders into a
-                // CTE or subquery, where the outer statement could test them.
                 if token.depth > 0 {
                     return Err(NESTED_LAZY_REFUSAL.to_string());
                 }
@@ -681,8 +607,6 @@ fn check_lazy(tokens: &[Token], grant: &SearchGrant, limits: ReadLimits) -> Resu
         }
         selects_lazy = true;
     }
-    // SQLite lets WHERE, GROUP BY and ORDER BY name a result column's alias,
-    // which would test the placeholder rather than the text.
     for (at, token) in tokens.iter().enumerate() {
         let Some(name) = token.ident() else {
             continue;
@@ -705,8 +629,6 @@ fn check_lazy(tokens: &[Token], grant: &SearchGrant, limits: ReadLimits) -> Resu
     Ok(())
 }
 
-/// The statement ends in `LIMIT n [OFFSET m]` or `LIMIT m, n` with `n` at most
-/// [`LAZY_LIMIT`].
 fn check_limit(tokens: &[Token]) -> Result<(), String> {
     let Some(position) = tokens
         .iter()
@@ -726,7 +648,6 @@ fn check_limit(tokens: &[Token]) -> Result<(), String> {
     }
 }
 
-/// The scoped views, the live names they join, and each `hits()` CTE.
 fn view_ctes(
     scope: &Scope,
     names: &Names,
@@ -749,9 +670,6 @@ fn view_ctes(
         )
     };
     let excludes_rows = grant.excludes(grant::THREAD_ROW_KIND);
-    // Title-less chat documents carry only authored text. An ordinary scan
-    // must not discover them, but documents can still be joined to a
-    // verified hit from this statement.
     let authored_keys = hit_queries
         .iter()
         .enumerate()
@@ -775,8 +693,6 @@ fn view_ctes(
         format!(
             "__names(p, t) AS (SELECT {}, {})",
             sql_literal(&json(&names.projects)),
-            // A thread's address path beneath its project, rendered by its
-            // home: `name`, or `parent/child` for a child thread.
             sql_literal(&json(
                 &names
                     .threads
@@ -817,12 +733,8 @@ fn hits_cte(number: usize, hits: &[(String, f64)]) -> String {
     )
 }
 
-/// The statement with each `hits()` call replaced by its CTE and the views
-/// prepended, merged into the statement's own `WITH [RECURSIVE]`.
 fn rewrite(sql: &str, plan: &Plan, ctes: &str) -> String {
     let mut text = sql.to_string();
-    // Back to front, so each splice leaves the earlier spans where they were.
-    // Every call sits after the statement's opening token.
     for (index, call) in plan.hits.iter().enumerate().rev() {
         text.replace_range(call.start..call.end, &format!("__hits_{}", index + 1));
     }
@@ -845,9 +757,6 @@ struct Page {
     more: bool,
 }
 
-/// Run the statement and keep rows `offset..offset + limit`, or every row past
-/// `offset` when `limit` is `None`: the skipped prefix is stepped past without
-/// reading a cell, so memory holds one page.
 async fn execute(
     db: &LocalDb,
     sql: String,
@@ -889,10 +798,8 @@ async fn execute(
     .await
 }
 
-/// A lazy column's placeholder: what to fill it with.
 enum Lazy<'a> {
     Body(&'a str),
-    /// The `hits()` call (1-based) and the key.
     Snippet(usize, &'a str),
     Row(&'a str),
 }
@@ -920,7 +827,6 @@ fn lazy(value: &Value) -> Option<Lazy<'_>> {
     Some(Lazy::Snippet(number.parse().ok()?, key))
 }
 
-/// Each thread row as a JSON object of its columns, read live from its store.
 async fn thread_rows_json(keys: &BTreeSet<String>) -> HashMap<String, String> {
     let mut groups: BTreeMap<(&str, &str), Vec<(&str, &String)>> = BTreeMap::new();
     for key in keys {
@@ -1010,10 +916,6 @@ async fn thread_rows_json(keys: &BTreeSet<String>) -> HashMap<String, String> {
     out
 }
 
-/// The keys of `keys` the views would have shown this caller: inside `scope`
-/// and of a kind its grant admits. A placeholder is only text, which a
-/// statement can also produce (`char(57344) || 'r:...'`), so a key earns
-/// hydration by this check, never by its shape.
 async fn eligible_keys(
     metadata: &LocalDb,
     scope: &Scope,
@@ -1050,9 +952,6 @@ struct SnippetQuery<'a> {
     authored: Option<AuthoredSearch>,
 }
 
-/// Fill every lazy placeholder in `rows`: bodies and snippets from the index's
-/// stored text, rows from their thread stores, all scrubbed. A placeholder
-/// naming a key outside the caller's scope or grant becomes NULL.
 async fn hydrate(
     orch: &Orchestrator,
     index: &cairn_core_base::storage::SearchIndex,
@@ -1075,8 +974,6 @@ async fn hydrate(
         return Ok(());
     }
     let eligible = eligible_keys(metadata, scope, grant, &named).await?;
-    // A file body is held to what `read` serves this caller now, as a
-    // ranked hit is.
     let eligible = grant.drop_refused_files(orch, eligible).await;
     let mut bodies = BTreeSet::new();
     let mut snippets: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
@@ -1146,11 +1043,6 @@ async fn hydrate(
     Ok(())
 }
 
-/// Run one `?sql=` read in `scope`. When the statement as sent fails and is
-/// URL-encoded, its decoding is tried, and run with an `Adjusted:` note when
-/// that is valid; otherwise the first failure is returned, saying `sql=` takes
-/// literal SQL when the value carried `%XX` escapes. A statement cut at its
-/// bound is never retried.
 pub(super) async fn run(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1181,8 +1073,6 @@ pub(super) async fn run(
                 ));
                 return Ok(page);
             }
-            // The decoding ran and was stopped: that says more than the raw
-            // text's parse error.
             Err(stopped)
                 if stopped.starts_with(SQL_CUT_PREFIX)
                     || stopped.starts_with(SQL_INTERRUPTED_PREFIX) =>
@@ -1199,11 +1089,8 @@ pub(super) async fn run(
 }
 
 const SQL_CUT_PREFIX: &str = "SQL stopped after ";
-/// How [`crate::resource_support::sql_values::maintenance_interruption`]
-/// opens: such a read is not run again under another decoding.
 const SQL_INTERRUPTED_PREFIX: &str = "SQL read interrupted ";
 
-/// What a `/search?sql=` reader is told when its read produced no page.
 fn search_read_failure(error: DbError) -> String {
     match error {
         DbError::ReadBoundExceeded { bound, elapsed, .. } => format!(
@@ -1231,14 +1118,8 @@ fn search_read_failure(error: DbError) -> String {
     }
 }
 
-/// Ranked `(source key, score)` pairs, and the note a cut list carries.
 type RankedHits = (Vec<(String, f64)>, Option<String>);
 
-/// One `hits()` call's ranked keys, capped at `cap`, and the note a cut list
-/// carries. Whatever the grant holds back, refused files included, is a
-/// must-not term in `filters`, so it is neither counted in the note nor
-/// ranked ahead of an eligible match: a refused key would otherwise surface
-/// in joins and aggregates though no view row carries it.
 fn ranked_hits(
     index: &cairn_core_base::storage::SearchIndex,
     query: &str,
@@ -1383,8 +1264,6 @@ mod tests {
     use super::*;
     use cairn_core_base::storage::{SearchDocumentMeta, SearchIndex};
 
-    /// Files of projects `p` and `q`, one of `p`'s under a deny entry, and a
-    /// skill in `p`'s scope and in the workspace's, as index metadata.
     async fn file_and_library_metadata() -> (tempfile::TempDir, SearchIndex) {
         let dir = tempfile::tempdir().unwrap();
         let index = SearchIndex::open_or_create(dir.path().join("index")).unwrap();
@@ -1453,10 +1332,6 @@ mod tests {
         "skill::y",
     ];
 
-    /// A deny entry inside the checkout, added after the file was indexed,
-    /// holds it back before any statement runs: no `documents` row (so no
-    /// title, address or share of an aggregate), no `hits()` match, and no
-    /// hydration.
     #[tokio::test]
     async fn a_newly_denied_file_is_gone_from_every_sql_relation() {
         let (_dir, index) = file_and_library_metadata().await;
@@ -1516,9 +1391,6 @@ mod tests {
         assert_eq!(eligible, ["file:p:a.txt", "skill:p:x"]);
     }
 
-    /// A newly denied file that outranks every permitted match is neither
-    /// counted nor takes a place under the cap: the permitted match below it
-    /// fills the capped list, and the cut note counts only what is eligible.
     #[tokio::test]
     async fn a_denied_file_ranked_first_takes_no_place_under_the_hits_cap() {
         let dir = tempfile::tempdir().unwrap();
@@ -1558,8 +1430,6 @@ mod tests {
         let checkout = tempfile::tempdir().unwrap();
         let mut denied = run_in_p(checkout.path());
         denied.files.as_mut().unwrap().refused_prefixes = vec!["private".to_string()];
-        // Files are an outside kind: a search that names no kind is a
-        // records search and never returns one.
         let filters = |grant: &SearchGrant| crate::models::SearchFilters {
             content_types: Some(vec![crate::models::SearchContentType::File.to_string()]),
             exclude_keys: grant.refused_file_keys(),
@@ -1606,21 +1476,13 @@ mod tests {
         );
     }
 
-    /// The pre-query refusal is the operator credential boundary's: every
-    /// credential file it covers in any Cairn home inside the checkout is
-    /// refused (the sealed store and a peer home's secret, not only this
-    /// install's operator credential), and nothing else is.
     #[test]
     fn the_pre_query_refusal_is_the_credential_boundarys() {
-        // Every name the boundary covers, read from the shared list so this
-        // test names no credential constant itself.
         let names: Vec<&str> = cairn_common::auth::CREDENTIAL_FILES
             .iter()
             .copied()
             .chain(["notes.txt"])
             .collect();
-        // A project rooted at the OS home holds every Cairn home in its tree:
-        // this install's, a peer's, and another install's dev-instance home.
         let os_home = tempfile::tempdir().unwrap();
         let root = os_home.path().canonicalize().unwrap();
         let homes = [".cairn", ".cairn-peer", ".cairn-dev-x"];
@@ -1656,19 +1518,12 @@ mod tests {
                 }
             }
         }
-        // A peer home's every credential file, not only this install's
-        // operator credential.
         for file in cairn_common::auth::CREDENTIAL_FILES {
             assert!(refused.contains(&format!(".cairn-peer/{file}")), "{file}");
         }
         assert!(!refused.iter().any(|path| path.ends_with("notes.txt")));
     }
 
-    /// The `documents` view and SQL hydration's gate apply the rules ranked
-    /// reads apply: a run in `p` sees `p`'s files and `p`'s definitions; a
-    /// caller with no run sees no files and the workspace's definitions. A
-    /// body whose path a deny entry now covers is not hydrated, and its
-    /// delete is queued.
     #[tokio::test]
     async fn sql_views_and_hydration_hold_the_file_and_library_rules() {
         let (_dir, index) = file_and_library_metadata().await;
@@ -1684,7 +1539,6 @@ mod tests {
             keys
         };
 
-        // Hydration's gate.
         assert_eq!(
             sorted(
                 eligible_keys(&metadata, &scope, &in_p, &keys)
@@ -1702,7 +1556,6 @@ mod tests {
             ["skill::y"]
         );
 
-        // The documents view.
         let view = |grant: &SearchGrant| {
             format!(
                 "WITH {} SELECT key FROM documents ORDER BY key",
@@ -1724,7 +1577,6 @@ mod tests {
         );
         assert_eq!(rows(view(&run_less)).await, ["skill::y"]);
 
-        // The refusal step hydration runs on its eligible keys.
         let outbox =
             cairn_core_base::storage::migrated_test_db("search-sql-refused-files.db").await;
         let config = tempfile::tempdir().unwrap();
@@ -1751,9 +1603,6 @@ mod tests {
         );
     }
 
-    /// A search read maintenance kept from finishing says so, says nothing
-    /// partial was kept, is never retried under a decoding, and says how to
-    /// narrow it in search's own terms.
     #[test]
     fn a_search_read_interrupted_twice_says_so() {
         let message = search_read_failure(DbError::ReadInterruptedForMaintenance {
@@ -1772,8 +1621,6 @@ mod tests {
         assert!(message.contains("hits('query'"), "{message}");
     }
 
-    /// The planner admits statements over the views and refuses the rest with
-    /// the reason, and its rewrite merges into the statement's own `WITH`.
     #[tokio::test]
     async fn the_planner_keeps_statements_to_the_views() {
         use cairn_common::protocol::{DispatchOrigin, RelayedProcess};
@@ -1922,8 +1769,6 @@ mod tests {
 
         let statement =
             "WITH RECURSIVE t(n) AS (SELECT 1) SELECT n FROM t, hits('a', 'kind=post') h";
-        // A read from code sizes its own result, so a lazy column needs no
-        // LIMIT; the rules that keep its placeholder untested still hold.
         for sql in [
             "SELECT body FROM documents",
             "SELECT * FROM documents LIMIT 500",
@@ -1946,8 +1791,6 @@ mod tests {
         );
         assert!(rewritten.ends_with("FROM t, __hits_1 h"), "{rewritten}");
 
-        // Hydration trusts no placeholder's shape: a key a statement forged
-        // with char(57344) is filled only when the scope and grant admit it.
         let dir = tempfile::tempdir().unwrap();
         let index = cairn_core_base::storage::SearchIndex::open_or_create(dir.path()).unwrap();
         let metadata = index.metadata_db().await.unwrap();
@@ -1985,8 +1828,6 @@ mod tests {
             as_agent.contains("thread_row:th:journal:1") && !as_agent.contains("comment:theirs")
         );
 
-        // A page past an offset holds only its own rows, and an offset past
-        // the walk's bound is refused rather than added to.
         let read = || cairn_core_base::storage::AdHocRead {
             bound: SEARCH_SQL_READ_BOUND,
             on_behalf_of: None,
@@ -2020,11 +1861,8 @@ mod tests {
         }];
         let refusal = parse_offset(&overflow, Some(MAX_SQL_OFFSET), "why").unwrap_err();
         assert!(refusal.contains("from 0 to 100000"), "{refusal}");
-        // A read from code has no offset ceiling.
         assert_eq!(parse_offset(&overflow, None, "why"), Ok(usize::MAX));
 
-        // Exercise the same caller grant against the ranked index and the SQL
-        // planner. Both local doors admit direct reads of the indexed row's URI.
         let row_key = "thread_row:th:journal:1";
         let row_uri = "cairn://p/p/thread/db/journal/1";
         let mut row = index

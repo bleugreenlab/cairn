@@ -36,8 +36,6 @@ fn write(repo: &Path, path: &str, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// A repository holding one readable file and one of each thing `read`
-/// refuses or does not show, every one carrying `zebraword`.
 fn fixture_repo(repo: &Path) {
     git(repo, &["init", "-q", "-b", "main"]);
     write(repo, "a.txt", b"zebraword visible");
@@ -62,8 +60,6 @@ struct Fixture {
     index: SearchIndex,
 }
 
-/// Projects `p` and `q` over one repository, `p`'s files indexed at its
-/// head, with `private/` under a sandbox deny entry.
 async fn fixture(name: &str) -> Fixture {
     let repo_dir = tempfile::tempdir().unwrap();
     let repo = repo_dir.path().canonicalize().unwrap();
@@ -99,8 +95,6 @@ async fn fixture(name: &str) -> Fixture {
     }
 }
 
-/// The addresses of `query`'s file hits for a caller whose files are
-/// `project`'s.
 async fn found(fixture: &Fixture, query: &str, project: &str) -> Vec<String> {
     let filters = SearchFilters {
         content_types: Some(vec!["file".to_string()]),
@@ -157,7 +151,6 @@ fn data_and_generated_files_are_left_out_by_default() {
     assert_eq!(default_exclusion("package.json", 2 * 1024), None);
     assert_eq!(default_exclusion("docs/search.md", 200 * 1024), None);
     let ignored = searchignore(b"# fixtures\nbench/search-ranking/\n").unwrap();
-    // A directory entry covers the files beneath it, as in `.gitignore`.
     assert!(ignored
         .matched_path_or_any_parents("bench/search-ranking/queries.json", false)
         .is_ignore());
@@ -182,9 +175,6 @@ fn binaries_are_skipped_and_long_files_keep_their_head() {
     );
 }
 
-/// One case per refusal: git-ignored, under a deny entry, symlinked out of
-/// the tree (relative and absolute), and binary. Only the readable file is
-/// indexed, and its hit opens it on the default branch.
 #[tokio::test]
 async fn the_tree_is_indexed_less_everything_read_refuses() {
     let fixture = fixture("search-files-refusals.db").await;
@@ -204,8 +194,6 @@ async fn the_tree_is_indexed_less_everything_read_refuses() {
     );
 }
 
-/// A file of project `q` is invisible to a caller whose files are `p`'s,
-/// even though both index the same paths.
 #[tokio::test]
 async fn another_projects_files_are_not_found() {
     let fixture = fixture("search-files-projects.db").await;
@@ -219,8 +207,6 @@ async fn another_projects_files_are_not_found() {
     assert!(hits.iter().all(|hit| hit.project_id == "p"), "{hits:?}");
 }
 
-/// A caller with no run project (or an outside client) finds no files, even
-/// when it asks for `kind=file`.
 #[test]
 fn a_run_less_caller_finds_no_files() {
     let grant = SearchGrant::default();
@@ -229,9 +215,6 @@ fn a_run_less_caller_finds_no_files() {
     assert_eq!(grant.file_project(), None);
 }
 
-/// Two refreshes that read the head at different times finish in reverse
-/// order: the one holding the older head loses the compare-and-swap, so the
-/// cursor and the index stay at the newer head.
 #[tokio::test]
 async fn a_stale_refresh_never_moves_the_cursor_back() {
     let fixture = fixture("search-files-race.db").await;
@@ -242,10 +225,6 @@ async fn a_stale_refresh_never_moves_the_cursor_back() {
     advance_to(&fixture.db, "p", &fixture.repo, &new)
         .await
         .unwrap();
-    // The refresh that read `old` lands late: its swap from `old` fails, it
-    // re-reads the cursor (now `new`) and diffs back to `old`, which is the
-    // documented last-writer rule; a refresh never writes a stamp it did not
-    // diff to from the cursor it read.
     let moved = queue_external_at(&fixture.db, vec![], SOURCE, "p", Some(&old), &old)
         .await
         .unwrap();
@@ -263,8 +242,6 @@ async fn a_stale_refresh_never_moves_the_cursor_back() {
     );
 }
 
-/// A default-branch advance re-indexes exactly the paths it changed; a
-/// `.gitignore` change asks for a resync instead.
 #[tokio::test]
 async fn an_advance_reindexes_exactly_the_changed_paths() {
     let fixture = fixture("search-files-advance.db").await;

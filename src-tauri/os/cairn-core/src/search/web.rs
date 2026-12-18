@@ -1,17 +1,3 @@
-//! Web search within the ranked search engine.
-//!
-//! The `web-search` slot's contract lives here: guidance when no provider can
-//! answer, the error text for a failed request, and the one ranked rendering
-//! every provider's results share. Which provider answers, and how its request
-//! and response look, is a pack declaration resolved by
-//! [`crate::web_providers`] and run by the declarative HTTP engine
-//! ([`cairn_packs::provider::http`]). There is no per-provider code here.
-//!
-//! Guidance for a configuration gap (unconfigured, not installed, no key) is
-//! `Ok` text the read surfaces as the body. A provider failure (a non-2xx
-//! response, a body of the wrong shape) is an `Err`, so the read renders as
-//! `[error]` and an agent reads it as the failed read it is.
-
 use cairn_packs::provider::http::{self, Inputs, ResponseMapping, SearchHit};
 use cairn_packs::provider::Slot;
 use std::time::{Duration, Instant};
@@ -50,8 +36,6 @@ pub(super) fn has_provider(orch: &Orchestrator) -> bool {
     )
 }
 
-/// Run a web search for `query` through the selected provider and return a
-/// rendered ranked list.
 pub(super) async fn run(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -93,9 +77,6 @@ pub(super) async fn run(
         run_id: Some(run_id.clone()),
     })
     .map_err(|error| error.to_string())?;
-    // Before the request is built: one with a blank required value would go
-    // out credentialed and fail at the provider. A choice the credential can
-    // fill is filled first.
     let label = active.provider.provider.label.clone();
     let timeout = || {
         format!(
@@ -139,9 +120,7 @@ pub(super) async fn run(
         return Err(format!("The {label} web-search provider maps no results"));
     };
 
-    // Through the broker, so the key is a scrub target before it is put in a
-    // header or a request body: a provider that quotes a rejected key in its
-    // error body would otherwise put it straight into the agent's result.
+    // WHY: Register the key for scrubbing before sending it; providers can echo rejected credentials.
     let api_key = tokio::time::timeout(
         remaining(),
         web_providers::credential_value(&provider.pack, credential, "web search request"),
@@ -378,9 +357,6 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// Provider results are external places, never local search documents. The
-/// first line says where they came from and how far to trust them, once;
-/// each row is the page's address, its title, and its excerpt.
 fn render(label: &str, results: &[SearchHit], offset: usize) -> (String, Vec<usize>) {
     let mut ends = Vec::with_capacity(results.len());
     let scrubber = Scrubber::new();
@@ -416,14 +392,11 @@ fn render(label: &str, results: &[SearchHit], offset: usize) -> (String, Vec<usi
     (out.trim_end().to_string(), ends)
 }
 
-/// A web hit's longest title and excerpt, in characters, before their cuts.
 const WEB_TITLE_CHARS: usize = 130;
 const WEB_EXCERPT_CHARS: usize = 300;
 
 const READ_HINT: &str = "then read `cairn://search/web?q=<your query>`";
 
-/// Guidance when no web-search provider is selected. `offered` is the labels of
-/// the providers the library ships for the slot — data, not code.
 fn no_provider_message(offered: &[String]) -> String {
     let offered = if offered.is_empty() {
         String::new()
@@ -454,7 +427,6 @@ fn invalid_message(name: &str, error: &str) -> String {
     )
 }
 
-/// Guidance when the selected provider has no API key stored.
 fn missing_key_message(label: &str) -> String {
     format!(
         "No API key is set for the {label} web-search provider. Add it in {LIBRARY_LOCATION}, \
@@ -462,7 +434,6 @@ fn missing_key_message(label: &str) -> String {
     )
 }
 
-/// The failure text for a non-2xx provider response.
 fn http_error_message(label: &str, status: u16, body: &str) -> String {
     if status == 401 || status == 403 {
         format!("The API key for {label} is missing or invalid — set it in {LIBRARY_LOCATION}.")

@@ -153,11 +153,14 @@ both puts the records in the list and the named outside kinds in the
 section. The SQL `hits()` follows the same rule: it ranks records unless
 its filters name only outside kinds.
 
-Freshness is a sweep the background drain runs about once a minute. Each
-source compares its change marker with the one `search_source_cursors`
-records for the scope and queues a resync when they differ. For help pages
-the marker is a hash of the generated pages, so they are re-indexed once
-after a build that changes them and never otherwise.
+Transport registers help when it initializes the index; the background drain
+sweeps it about once a minute. Its workspace marker hashes
+the generated pages; the sweep queues a resync before recording a changed
+marker in `search_source_cursors`. The orchestrator registers library
+definitions and project files after startup reconciliation of default-branch
+advances. Their refreshes compare and move each scope's marker in the same
+transaction that queues its work. The marker tracks queued work, not the
+completion of the drain.
 
 Project files do not wait for the sweep. Their marker is the default-branch
 commit a project is indexed at, and the source reads documents at that
@@ -343,7 +346,9 @@ that a ranked list cannot. It runs one read-only `SELECT` or `WITH` over:
 
 The statement runs against `cairn.search.db`, the metadata file beside the
 Tantivy index, never the application database, so a heavy statement cannot
-block a write and no application table is reachable. The planner admits only
+block a write and no application table is reachable. The planner's table-name check keeps the curated views as
+the contract; the separate metadata file is what isolates the application's
+tables. The planner admits only
 the views, `hits()` and the statement's own CTEs; the views are CTEs it
 prepends, and they carry the scope and grant predicates, so a statement cannot
 widen either. Names are not stored in the metadata: `project` and `thread` are
@@ -867,8 +872,9 @@ one row per stored version. Transcript hits are merged:
   span re-concentrates them where they actually cluster.
 
 Because merging is lossy in row count, the index is asked for several times the
-caller's limit whenever transcripts can appear, then the merged rows are ranked
-and truncated.
+requested depth when transcripts or artifact versions can appear, subject to the
+model-facing overfetch ceiling. A deeper ranked page still requests at least the
+depth it needs. The merged rows are then ranked and paged.
 
 ## The semantic lane
 

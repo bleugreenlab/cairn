@@ -1,4 +1,3 @@
-//! Orchestrator-side restrictions for sending a local search query to the web.
 use cairn_common::query::QueryParam;
 use cairn_common::security::sanitize::{RedactionPolicy, Sanitizer};
 

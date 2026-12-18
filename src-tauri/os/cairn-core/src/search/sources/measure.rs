@@ -1,38 +1,9 @@
-//! cairn/9032's offline measurement: what indexing files, help pages and
-//! library definitions costs a live index. Ignored, and run by
-//! `scripts/search-measure.sh` against a clone of the newest preview seed
-//! (`CAIRN_MEASURE_DB`, a same-day copy of the live database's content
-//! tables), the live configuration directory, read only
-//! (`CAIRN_SEARCH_MEASURE_CONFIG`), and, when given, the live archive, read
-//! only (`CAIRN_SEARCH_MEASURE_ARCHIVE`). It writes only the clone and the
-//! index at `CAIRN_SEARCH_MEASURE_INDEX`.
-//!
-//! `CAIRN_SEARCH_MEASURE_PHASE` picks one of three runs, each its own process
-//! on its own clone, because peak resident memory is a process's lifetime
-//! figure:
-//!
-//! - `incremental`, on a clone of the `rebuild-baseline` index and its
-//!   database (the script runs that phase first): the row counts of every table
-//!   the indexer reads, with their seed classes; index sizes and search latency
-//!   before and after the new sources; the help resync; each project's file
-//!   backfill (and why a project was skipped); one default-branch advance of
-//!   at least twenty paths on a named project; and the library resync.
-//! - `rebuild-baseline`, on an empty index: a records-only rebuild by this
-//!   change's binary, a control for what registering the sources costs (not a
-//!   measurement of main's implementation).
-//! - `rebuild-pr`, on an empty index: every source's cursor set first,
-//!   untimed, then a rebuild with every source.
-//!
-//! Every row prints as it is measured, so a failed step keeps the rows before
-//! it.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 
-/// The database tables a search index rebuild or drain reads.
 const INDEXED_TABLES: &[&str] = &[
     "events",
     "turns",
@@ -77,15 +48,14 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
 }
 
-/// The process's peak resident memory so far.
 fn peak_rss() -> String {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: getrusage fills the struct it is given.
+    // SAFETY: The measurement assumes getrusage succeeds for RUSAGE_SELF.
     let usage = unsafe {
         libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
         usage.assume_init()
     };
-    // ru_maxrss is bytes on macOS and kilobytes on Linux.
+    // WHY: ru_maxrss reports bytes on macOS and kilobytes on Linux.
     let bytes = if cfg!(target_os = "macos") {
         usage.ru_maxrss as u64
     } else {
@@ -94,8 +64,6 @@ fn peak_rss() -> String {
     mib(bytes)
 }
 
-/// The clone, migrated in place to this build's schema (never the live file),
-/// with the live archive attached read-only when one is named.
 async fn open_clone() -> LocalDb {
     let db = LocalDb::open_migrated_without_archive_for_test(&env_path("CAIRN_MEASURE_DB"))
         .await
@@ -159,9 +127,6 @@ async fn outside_docs(index: &SearchIndex) -> i64 {
         .unwrap_or(0)
 }
 
-/// Each table the indexer reads, its row count in the clone and its seed
-/// class: an operational table is empty in a seed, so what reads it is not
-/// measured at live scale.
 async fn table_rows(db: &LocalDb) {
     for table in INDEXED_TABLES {
         let sql = format!("SELECT count(*) FROM {table}");
@@ -176,8 +141,6 @@ async fn table_rows(db: &LocalDb) {
     }
 }
 
-/// The projects with a checkout and a default branch, as
-/// `(id, key, repo_path, default_branch)`.
 async fn projects(db: &LocalDb) -> Vec<(String, String, String, String)> {
     db.query_all(
         "SELECT id, key, repo_path, default_branch FROM projects \
@@ -209,7 +172,6 @@ fn index_at(path: &Path) -> SearchIndex {
     index
 }
 
-/// Warm mean latency of a records search and of the outside section's search.
 fn latency_rows(index: &SearchIndex, when: &str) {
     for (label, kinds) in [
         ("records search", None),
@@ -254,14 +216,12 @@ async fn incremental(db: &LocalDb, index_path: &Path, config_dir: &Path) {
     let index = index_at(index_path);
     latency_rows(&index, "before");
 
-    // Help pages.
     super::register(&index);
     let started = Instant::now();
     super::help::sweep(db).await.unwrap();
     drain(&index, db).await;
     println!("| help resync | {:.2} s |", started.elapsed().as_secs_f64());
 
-    // Every project's files, at its checkout's default branch head.
     index.add_external_source(Arc::new(super::files::ProjectFiles::new(
         config_dir.to_path_buf(),
     )));
@@ -293,7 +253,6 @@ async fn incremental(db: &LocalDb, index_path: &Path, config_dir: &Path) {
 
     advance_row(db, &index, &projects).await;
 
-    // Library definitions in every scope.
     index.add_external_source(Arc::new(super::library::LibraryDefinitions::new(
         config_dir.to_path_buf(),
     )));
@@ -313,8 +272,6 @@ async fn incremental(db: &LocalDb, index_path: &Path, config_dir: &Path) {
     latency_rows(&index, "after");
 }
 
-/// The fewest paths an advance's diff touches, so the row measures an
-/// ordinary day of merges rather than a one-file change.
 const ADVANCE_PATHS: usize = 20;
 
 fn changed_paths(repo: &str, old: &str, new: &str) -> Result<usize, String> {
@@ -343,14 +300,6 @@ async fn file_documents(index: &SearchIndex, project_id: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// One default-branch advance on a named project
-/// (`CAIRN_SEARCH_MEASURE_ADVANCE`, default `cairn`), its files already
-/// indexed at the head. The index is first brought back, untimed, to the
-/// nearest first-parent ancestor whose diff to the head touches at least
-/// [`ADVANCE_PATHS`] paths (an advance to that commit, drained), so the timed
-/// advance to the head is a real transition from the old corpus. The input
-/// diff's size is reported apart from what the index changed, since
-/// binaries, ignored and refused paths change no document.
 async fn advance_row(
     db: &LocalDb,
     index: &SearchIndex,
@@ -397,7 +346,6 @@ async fn advance_row(
     if !at(&head).await {
         return not_measured("the project's files are not indexed at its head".into());
     }
-    // Untimed: the index back at the old commit's corpus.
     let rewind_started = Instant::now();
     super::files::advance_to(db, id, Path::new(repo), &old)
         .await
@@ -427,8 +375,6 @@ async fn advance_row(
     );
 }
 
-/// A rebuild with every source registered and its cursor set, untimed, first:
-/// a rebuild loads each source at its cursor.
 async fn rebuild_with_every_source(db: &LocalDb, index_path: &Path, config_dir: &Path) {
     let index = index_at(index_path);
     super::register(&index);
@@ -467,9 +413,7 @@ async fn measure_search_sources_on_a_copy() {
         "incremental" => incremental(&db, &index_path, &config_dir).await,
         "rebuild-baseline" => {
             let index = index_at(&index_path);
-            // This change's binary with no outside source registered: a
-            // control that isolates what registering the sources costs, not
-            // main's implementation.
+            // WHY: Use the same binary without external sources to isolate the cost of registering them.
             rebuild_row(&index, &db, "rebuild, records only (control)").await;
             println!("| index after rebuild | {} |", mib(dir_bytes(&index_path)));
         }

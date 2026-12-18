@@ -1,34 +1,13 @@
-//! What search covers: every kind of thing an agent can read, classified.
-//!
-//! [`coverage`] answers, for every [`ResourceKind`] in the contract registry,
-//! whether search finds it and as which content type, or why it does not.
-//! [`source_coverage`] does the same for the readable things outside that
-//! registry: project files, library definitions, help pages and the rest.
-//!
-//! Both are `match`es with no wildcard arm, so adding a `ResourceKind` (or a
-//! [`Source`]) fails to compile here until someone decides how search covers
-//! it. That is the same guarantee the label and surface tables get in
-//! `cairn-uri`; it needs no test of its own.
-//!
-//! The database's tables are classified separately, by
-//! [`super::catalog::SEARCH_CATALOG`]: the catalog answers "is this stored
-//! text indexed", this inventory answers "can an agent find this address".
-
 use cairn_uri::{LibraryKind, ResourceKind};
 
 use crate::models::SearchContentType;
 
-/// How search covers one kind of readable thing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Coverage {
-    /// Search returns it, as this content type.
     Indexed(SearchContentType),
-    /// Search does not return it; the reason is one sentence.
     NotIndexed(&'static str),
 }
 
-/// Readable things that are not resource kinds of the contract registry.
-/// Docs and AGENTS.md are project files and need no line of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     ProjectFiles,
@@ -42,7 +21,6 @@ pub enum Source {
 }
 
 impl Source {
-    /// Every source, for the tests.
     pub fn all() -> Vec<Source> {
         let mut all = vec![Source::ProjectFiles, Source::HelpPages];
         all.extend(LibraryKind::ALL.into_iter().map(Source::Library));
@@ -77,27 +55,21 @@ const BINARY: &str =
     "Binary content whose name and hash alone are too thin to index; it is read at its issue.";
 const LIVE_DB: &str =
     "Live application rows read with SQL; their authored text is indexed under its own kinds.";
-/// Stored text whose kind the successor of cairn/9032 settles: questions,
-/// threads, operator run requests and resource notices.
 const STORED_TEXT_FOLLOWUP: &str =
     "Stored text whose search kind is settled by the stored-text follow-up of cairn/9032.";
 const BUCKET: &str = "Bucket bytes and their listings: storage, not authored text; a bucket's text is grepped at its own address.";
 const CHECK_FAILURES: &str = "Check failure text, findable once the check-failure follow-up of cairn/9032 indexes it by failure signature.";
 
-/// Every resource kind's coverage. Adding a `ResourceKind` breaks the build
-/// here until it has a line; there is deliberately no wildcard arm.
 pub fn coverage(kind: ResourceKind) -> Coverage {
     use Coverage::{Indexed, NotIndexed};
     use SearchContentType as T;
     match kind {
-        // Indexed.
         ResourceKind::Issue => Indexed(T::Issue),
         ResourceKind::IssueComment => Indexed(T::Comment),
         ResourceKind::Post => Indexed(T::Post),
         ResourceKind::PostComment => Indexed(T::PostComment),
         ResourceKind::ProjectTenet => Indexed(T::Tenet),
         ResourceKind::NodeArtifact | ResourceKind::TaskArtifact => Indexed(T::Artifact),
-        // A turn that cannot be addressed falls back to its conversation.
         ResourceKind::NodeChat
         | ResourceKind::NodeChatTurn
         | ResourceKind::TaskChat
@@ -114,7 +86,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
 
         ResourceKind::ThreadBuckets | ResourceKind::ThreadBucket => NotIndexed(BUCKET),
 
-        // Stored text settled by follow-ups.
         ResourceKind::Thread
         | ResourceKind::ThreadQuestion
         | ResourceKind::NodeQuestion
@@ -124,8 +95,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ProjectNotices => NotIndexed(STORED_TEXT_FOLLOWUP),
         ResourceKind::ProjectCheckObservation => NotIndexed(CHECK_FAILURES),
 
-        // Library definitions at a project address, and their records.
-        // A project's definitions in force are addressed through the project.
         ResourceKind::ProjectSkill => Indexed(T::Skill),
         ResourceKind::ProjectAgent => Indexed(T::Agent),
         ResourceKind::ProjectRecipe => Indexed(T::Recipe),
@@ -147,7 +116,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
             "A command template and its schemas, with no authored prose beyond its name.",
         ),
 
-        // Listings.
         ResourceKind::Project
         | ResourceKind::Projects
         | ResourceKind::ProjectIssues
@@ -212,7 +180,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::Actions
         | ResourceKind::ProjectActions => NotIndexed(LISTING),
 
-        // Live machine state.
         ResourceKind::ProjectQueue
         | ResourceKind::ProjectMap
         | ResourceKind::ProjectCheckRequest
@@ -316,7 +283,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::Logs => NotIndexed("Machine noise that can carry secrets."),
         ResourceKind::SearchWeb => NotIndexed("The open web, searched live."),
 
-        // Views of the repository.
         ResourceKind::ProjectCodemap
         | ResourceKind::ProjectVcsDiff
         | ResourceKind::ProjectVcsAncestry
@@ -327,7 +293,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::NodeSymbols
         | ResourceKind::ProjectSymbols => NotIndexed(REPO_VIEW),
 
-        // Actions.
         ResourceKind::NodeRebase
         | ResourceKind::NodeWrite
         | ResourceKind::TaskWrite
@@ -339,7 +304,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::Bug
         | ResourceKind::ProjectPublish => NotIndexed(ACTION),
 
-        // Transient output.
         ResourceKind::ExecutionOutput
         | ResourceKind::ProjectTerminal
         | ResourceKind::ProjectBrowser
@@ -360,7 +324,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
             "Code and its output; the prose around it is in the transcript.",
         ),
 
-        // Credentials.
         ResourceKind::Grants
         | ResourceKind::Grant
         | ResourceKind::ModelsAccounts
@@ -370,7 +333,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::DevLaunchTicket
         | ResourceKind::ProjectEventEndpoint => NotIndexed(SECRET),
 
-        // Specific reasons.
         ResourceKind::NodeChatRaw | ResourceKind::TaskChatRaw => NotIndexed(RAW_TRANSCRIPT),
         ResourceKind::NodeChatEvent | ResourceKind::TaskChatEvent => NotIndexed(CHAT_EVENT),
         ResourceKind::NodePermission | ResourceKind::TaskPermission => NotIndexed(PERMISSION),
@@ -380,15 +342,12 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::JobSearch | ResourceKind::ProjectSearch | ResourceKind::WorkspaceSearch => {
             NotIndexed(SEARCH)
         }
-        // A kept search is a ranked list of addresses, each indexed at its own.
         ResourceKind::Searches | ResourceKind::NodeSearches | ResourceKind::StoredSearch => {
             NotIndexed(LISTING)
         }
     }
 }
 
-/// Every source outside the contract registry's coverage. Exhaustive like
-/// [`coverage`].
 pub fn source_coverage(source: Source) -> Coverage {
     use Coverage::NotIndexed;
     match source {

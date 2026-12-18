@@ -7,7 +7,6 @@ use super::*;
 use crate::search::resource::Names;
 use cairn_core_base::storage::{RowExt, SearchIndex};
 
-/// Every line of the inventory: each resource kind's, then each source's.
 fn lines() -> Vec<(String, Coverage)> {
     let kinds = ResourceKind::ALL
         .iter()
@@ -55,8 +54,6 @@ fn inventory_kinds_are_public_kinds() {
     );
 }
 
-/// A workspace-scope definition of every library kind, as the library
-/// source would supply them.
 struct OneOfEachLibraryKind;
 
 #[async_trait::async_trait]
@@ -67,7 +64,6 @@ impl cairn_db::storage::ExternalSource for OneOfEachLibraryKind {
     fn content_types(&self) -> &'static [SearchContentType] {
         &SearchContentType::LIBRARY
     }
-    /// The workspace's (bare addresses) and project `p`'s (project addresses).
     async fn scopes(
         &self,
         _db: &cairn_core_base::storage::LocalDb,
@@ -93,9 +89,6 @@ impl cairn_db::storage::ExternalSource for OneOfEachLibraryKind {
     }
 }
 
-/// One document of each content type, indexed through the real drain and
-/// locator, renders an address that parses to a resource kind whose
-/// inventory line claims that content type.
 #[tokio::test]
 async fn every_hit_address_parses_to_its_claimed_kind() {
     let db = cairn_core_base::storage::migrated_test_db("search-inventory-addresses.db").await;
@@ -167,8 +160,6 @@ async fn every_hit_address_parses_to_its_claimed_kind() {
         let uri = names
             .uri(&row, None)
             .unwrap_or_else(|| panic!("{key} renders an address"));
-        // The parser stops at a thread; its sub-path is the thread
-        // resolver's, as in read dispatch.
         let kind = parse_uri(&uri)
             .map(|resource| match resource {
                 thread @ CairnResource::Thread { .. } => {
@@ -185,8 +176,6 @@ async fn every_hit_address_parses_to_its_claimed_kind() {
         );
         seen.insert(content_type.to_string());
     }
-    // File hits are `file:` targets, not cairn:// resources; their address is
-    // asserted by `sources::files::tests`.
     let every: BTreeSet<String> = SearchContentType::ALL
         .iter()
         .filter(|content_type| **content_type != SearchContentType::File)

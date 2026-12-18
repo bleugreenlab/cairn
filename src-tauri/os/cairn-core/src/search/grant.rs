@@ -1,50 +1,25 @@
-//! What a caller's read grant lets search return.
-//!
-//! For agents, scope is relevance rather than access control: every read is
-//! workspace-open, so search hides nothing `read` would show them. An outside
-//! client is a different principal holding an explicit grant, and its grant
-//! covers rendered resources, not storage, and excludes thread databases. So
-//! search returns such a caller only what it could read directly, and every
-//! exclusion below is consulted once per request from [`for_caller`].
-
 use crate::callback::types::McpCallbackRequest;
 
-/// The public kind an outside client's grant excludes.
 pub(crate) const THREAD_ROW_KIND: &str = "thread_row";
 
-/// The refusal an outside client gets when it names thread-database content.
 pub(crate) const THREAD_ROWS_REFUSAL: &str = "Refused: this client's read grant covers rendered resources, not thread databases, so search returns it no \
      thread_row hits and has no thread_rows view or row column for it.";
 
-/// The public kind of project files.
 pub(crate) const FILE_KIND: &str = "file";
 
-/// Why a caller sees no file hits.
 pub(crate) const NO_FILES: &str =
     "No file hits: a file: address names a file of the reading run's \
      own project, and this caller has no run project.";
 
-/// The project whose files a caller may find, seen from its own branch.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FileScope {
     pub project_id: String,
-    /// The project's checkout, which read predicates are evaluated against.
     pub checkout: std::path::PathBuf,
-    /// Paths the caller's branch changes against the default branch.
     pub changed: std::collections::BTreeSet<String>,
-    /// Checkout-relative paths a read predicate refuses now (a deny entry, or
-    /// a credential file the operator credential boundary covers, inside the
-    /// checkout); everything under each is held back from every search path
-    /// before it runs: must-not terms in the index query, so a refused file is
-    /// neither counted nor ranked ahead of an eligible match, and a predicate
-    /// on SQL's views.
     pub refused_prefixes: Vec<String>,
 }
 
 impl FileScope {
-    /// Whether `path` is under one of [`Self::refused_prefixes`]: the rule
-    /// [`SearchGrant::refused_file_keys`] and its prefixes put in the index
-    /// query, stated over paths for tests.
     #[cfg(test)]
     pub(crate) fn refuses(&self, path: &str) -> bool {
         self.refused_prefixes.iter().any(|prefix| {
@@ -53,9 +28,6 @@ impl FileScope {
     }
 }
 
-/// The checkout-relative paths of `refused` host paths that lie inside
-/// `checkout` (empty for the whole checkout). Both sides are canonicalized
-/// where they exist, as `read`'s containment check does.
 pub(crate) fn refused_prefixes(
     checkout: &std::path::Path,
     refused: &[std::path::PathBuf],
@@ -74,19 +46,12 @@ pub(crate) fn refused_prefixes(
         .collect()
 }
 
-/// The host paths a read predicate refuses: every `deny` entry, and every
-/// credential file the operator credential boundary covers in a Cairn home
-/// `floor` knows of, this install's (`config_dir`) included. The credential
-/// paths are enumerated through the boundary's own predicate, as
-/// [`crate::authorization::protected::read_refusal`] applies it, so this list
-/// is that refusal's rather than a copy of one of its paths.
 pub(crate) fn refused_host_paths(
     config_dir: &std::path::Path,
     deny: Vec<std::path::PathBuf>,
     floor: cairn_sandbox::OperatorCredentialFloor,
 ) -> Vec<std::path::PathBuf> {
     let floor = floor.with_home(config_dir);
-    // A family this process cannot list still names this install's home.
     let homes = floor
         .known_homes()
         .unwrap_or_else(|_| vec![config_dir.to_path_buf()]);
@@ -101,17 +66,10 @@ pub(crate) fn refused_host_paths(
     deny.into_iter().chain(credentials).collect()
 }
 
-/// What search may return to one caller.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SearchGrant {
-    /// Public kinds (`thread_row`, ...) this caller never sees.
     pub excluded_kinds: Vec<&'static str>,
-    /// The one project whose files this caller finds; `None` finds none. A
-    /// `file:` address cannot name another project, so a hit from one would
-    /// be unreadable.
     pub files: Option<FileScope>,
-    /// The caller's run project, when it has a run: whose library definitions
-    /// a search that names no project finds.
     pub run_project: Option<String>,
 }
 
@@ -120,8 +78,6 @@ impl SearchGrant {
         self.excluded_kinds.contains(&kind) || (kind == FILE_KIND && self.files.is_none())
     }
 
-    /// The excluded kinds as the index's internal content-type names, for its
-    /// must-not terms.
     pub(crate) fn excluded_content_types(&self) -> Vec<String> {
         self.excluded_kinds
             .iter()
@@ -132,13 +88,10 @@ impl SearchGrant {
             .collect()
     }
 
-    /// The project file hits are restricted to, when the caller has one.
     pub(crate) fn file_project(&self) -> Option<&str> {
         self.files.as_ref().map(|files| files.project_id.as_str())
     }
 
-    /// The source key of each refused path itself, for the index's must-not
-    /// terms beside [`Self::refused_file_key_prefixes`].
     pub(crate) fn refused_file_keys(&self) -> Vec<String> {
         let Some(files) = &self.files else {
             return Vec::new();
@@ -151,8 +104,6 @@ impl SearchGrant {
             .collect()
     }
 
-    /// The source-key prefix of everything under each refused path (the
-    /// whole project's files when the checkout itself is refused).
     pub(crate) fn refused_file_key_prefixes(&self) -> Vec<String> {
         let Some(files) = &self.files else {
             return Vec::new();
@@ -167,12 +118,6 @@ impl SearchGrant {
             .collect()
     }
 
-    /// The one scope whose library definitions this search finds: the project
-    /// the search names, else the caller's run project, else the workspace
-    /// (empty). A project-scope hit carries `cairn://p/KEY/skills/ID`, which
-    /// opens that project's definition whoever reads it; a workspace-scope
-    /// hit carries the bare address, which opens the workspace's only for a
-    /// caller with no run, the only caller this rule shows them to.
     pub(crate) fn library_scope(&self, searched_project: Option<&str>) -> String {
         searched_project
             .or(self.run_project.as_deref())
@@ -180,11 +125,6 @@ impl SearchGrant {
             .to_string()
     }
 
-    /// Everything this grant holds back, as SQL over `search_documents`
-    /// aliased `alias`: the excluded kinds, other projects' files, and other
-    /// scopes' library definitions. The `documents` view and SQL hydration
-    /// apply it, as ranked reads apply the same rules in the index query, so
-    /// no path reads around another.
     pub(crate) fn sql_predicate(&self, alias: &str, searched_project: Option<&str>) -> String {
         let literal = |value: &str| format!("'{}'", value.replace('\'', "''"));
         let mut predicate: String = self
@@ -200,8 +140,6 @@ impl SearchGrant {
                 literal(FILE_KIND),
                 literal(&files.project_id)
             ));
-            // A path a read predicate refuses now: no row, no title, no
-            // address, and no share of an aggregate.
             for prefix in &files.refused_prefixes {
                 let key = format!("{FILE_KIND}:{}:{prefix}", files.project_id);
                 let like = key
@@ -231,9 +169,6 @@ impl SearchGrant {
         predicate
     }
 
-    /// `keys` less the file documents whose path a read predicate refuses
-    /// this caller now (a deny entry added after they were indexed). An
-    /// idempotent delete is queued for each one dropped.
     pub(crate) async fn drop_refused_files(
         &self,
         orch: &crate::orchestrator::Orchestrator,
@@ -248,8 +183,6 @@ impl SearchGrant {
         .await
     }
 
-    /// [`Self::drop_refused_files`] against a configuration directory, a deny
-    /// list and the database whose outbox takes the deletes.
     pub(crate) async fn drop_refused_files_with(
         &self,
         config_dir: &std::path::Path,
@@ -291,9 +224,6 @@ impl SearchGrant {
             .collect()
     }
 
-    /// Add the caller's file scope: its run's project and the paths its
-    /// branch changes, from the coordinate `read` resolves. An outside client
-    /// and a caller with no run find no files.
     pub(crate) async fn with_file_scope(
         mut self,
         orch: &crate::orchestrator::Orchestrator,
@@ -348,10 +278,6 @@ impl SearchGrant {
     }
 }
 
-/// The grant search applies to `request`.
-///
-/// Only the enrolled API client profile excludes storage. Unattributed
-/// local callers can read thread databases directly, so search includes them.
 pub(crate) fn for_caller(request: &McpCallbackRequest) -> SearchGrant {
     if request.api_client().is_some() {
         SearchGrant {

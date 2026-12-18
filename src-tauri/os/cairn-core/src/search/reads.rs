@@ -1,29 +1,3 @@
-//! The search record: one `search_reads` row per ranked or web search, and
-//! its ranked result addresses in `search_results`, kept so the search has an
-//! address of its own, `cairn://searches/<id>` (cairn/9051, tenet 1528).
-//!
-//! A ranked read passes through phases: the text lane, then (blended) the
-//! query embed, the resident vectors, the scan, resolving each turn's
-//! coordinates and excerpt, and the fusion. [`SearchTiming`] collects each
-//! phase's milliseconds as the read runs. Beside them the record keeps who
-//! searched (the run and its job), the scope, the query (scrubbed of
-//! registered secrets), its filters, a blended search's query embedding, and
-//! the top [`STORED_DEPTH`] result addresses in rank order.
-//!
-//! No result text is kept: an address is a result's only identity, and a
-//! stored page reads each address's current title and date when it is read.
-//!
-//! The id is minted before the reply renders, so the reply can name it, from
-//! a block of ids reserved ahead off the search's path; the record's write is
-//! spawned and never awaited. A search never waits on a database write: a
-//! failed or stalled write costs a log line and at most the search's address,
-//! never its answer. A later read of an id that never landed says so.
-//!
-//! [`SearchRecords`] also remembers, per run, the addresses its last few
-//! searches returned, so a read of one of them by the same run marks that
-//! result opened (`search_results.opened_at`). The memory is the
-//! orchestrator's own: opens after a restart are not seen.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,45 +8,30 @@ use cairn_db::turso::Value;
 use crate::embeddings::turns::{elapsed_ms, Decline, LaneTiming, QueryVector};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// How many of a search's ranked results are kept. A search ranks at least
-/// this deep, whatever page it shows, so its later pages read from the record
-/// instead of searching again.
 pub(crate) const STORED_DEPTH: usize = 100;
 
-/// The searches a run remembers for matching its reads to their results.
 const RECENT_PER_RUN: usize = 8;
-/// Runs remembered at once; the least recently searching goes first.
 const RECENT_RUNS: usize = 512;
-/// How long a run's searches are remembered after its last search.
 const RECENT_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// Where one ranked read spent its time. A phase the read never reached
-/// stays `None`.
 #[derive(Debug, Clone)]
 pub(crate) struct SearchTiming {
     started: Instant,
     pub lexical_ms: Option<u64>,
-    /// From the read's start until the query was handed to the embedder:
-    /// what the embed waited behind.
     pub embed_wait_ms: Option<u64>,
     pub embed_ms: Option<u64>,
     pub vector_load_ms: Option<u64>,
     pub scan_ms: Option<u64>,
-    /// Resolving the semantic hits' coordinates and excerpts.
     pub resolve_ms: Option<u64>,
-    /// Turning both lanes' hits into places and fusing them.
     pub fuse_ms: Option<u64>,
     pub cold: bool,
     pub background_in_flight: bool,
-    /// Why the semantic lane gave nothing.
     pub decline: Option<Decline>,
-    /// The query's embedding, when the semantic lane embedded it.
     pub query_vector: Option<QueryVector>,
     pub(super) web: WebAudit,
 }
 
 impl SearchTiming {
-    /// A read that started at `started`.
     pub(crate) fn starting_at(started: Instant) -> Self {
         Self {
             started,
@@ -91,7 +50,6 @@ impl SearchTiming {
         }
     }
 
-    /// Take the semantic lane's phases and its query embedding.
     pub(crate) fn absorb(&mut self, lane: &LaneTiming) {
         self.embed_wait_ms = lane.embed_started.map(|sent| {
             u64::try_from(sent.saturating_duration_since(self.started).as_millis())
@@ -106,18 +64,15 @@ impl SearchTiming {
         self.query_vector = lane.query_vector.clone();
     }
 
-    /// When the read started: what the semantic deadline counts from.
     pub(crate) fn started(&self) -> Instant {
         self.started
     }
 
-    /// Milliseconds since the read started.
     pub(crate) fn total_ms(&self) -> u64 {
         elapsed_ms(self.started)
     }
 }
 
-/// Whether the semantic lane was asked for, or the search was the web's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Blended,
@@ -158,45 +113,29 @@ pub(super) struct OutboundCall {
     pub hits: Option<usize>,
 }
 
-/// One kept result: its address and its kind, nothing else. A web result is
-/// its URL alone; no provider text is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredResult {
     pub uri: String,
     pub kind: String,
 }
 
-/// One search, as [`record`] writes it.
 #[derive(Debug, Clone)]
 pub(crate) struct SearchRecord {
-    /// From [`SearchRecords::mint`].
     pub id: i64,
-    /// Unix milliseconds.
     pub created_at: i64,
-    /// `workspace`, `project`, `thread`, `issue` or `web`.
     pub scope_kind: &'static str,
     pub mode: Mode,
     pub timing: SearchTiming,
     pub total_ms: u64,
-    /// The places the read ranked (or the web results it returned).
     pub hits: usize,
-    /// The reading run; `None` for a run-less read (the operator).
     pub run_id: Option<String>,
-    /// The scope's project; `None` for the workspace and the web.
     pub project_id: Option<String>,
-    /// The search address with no `q`, `offset` or `limit`.
     pub scope_uri: String,
-    /// The query as searched; [`record`] scrubs it.
     pub query: String,
-    /// The filters as a canonical query string.
     pub filters: String,
-    /// The kept results, best first.
     pub results: Vec<StoredResult>,
 }
 
-/// An opaque handle on the run a read came from: the first 16 hex digits of
-/// its id's SHA-256, which a bench filters its own rows by. A read with no run
-/// has no caller.
 pub(crate) fn caller_of(run_id: Option<&str>) -> Option<String> {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(run_id?.as_bytes());
@@ -208,7 +147,6 @@ pub(crate) fn caller_of(run_id: Option<&str>) -> Option<String> {
     )
 }
 
-/// The query as exact repeats share it: lowercased, whitespace collapsed.
 pub(crate) fn query_key(query: &str) -> String {
     query
         .split_whitespace()
@@ -219,9 +157,6 @@ pub(crate) fn query_key(query: &str) -> String {
 
 const VIEW_KEYS: &[&str] = &["offset", "limit", "format", "char_offset"];
 
-/// An address as a stored result and a later read of it are compared: its
-/// project segment canonical, its view keys (paging, grep, format) dropped,
-/// and no trailing slash. A home-relative address is resolved before this.
 pub(crate) fn normalise_for_match(uri: &str) -> String {
     let uri = uri.trim();
     let (base, query) = match uri.split_once('?') {
@@ -246,35 +181,26 @@ pub(crate) fn normalise_for_match(uri: &str) -> String {
     }
 }
 
-/// One remembered search: its id, its results by normalised address, and
-/// whether its record has committed.
 struct Remembered {
     id: i64,
     ranks: HashMap<String, i64>,
     committed: bool,
 }
 
-/// Ids are reserved durably in blocks this large, so reserving writes once per
-/// this many searches.
 const RESERVE_BLOCK: i64 = 256;
-/// The next block is reserved once this few ids are left in the current one.
 const RESERVE_AHEAD: i64 = 64;
 
-/// The minter's state: the reserved block ids come from, once one is, and
-/// whether a reservation is in flight.
 #[derive(Default)]
 struct Minter {
     block: Option<Block>,
     reserving: bool,
 }
 
-/// The last id handed out and the highest reserved.
 struct Block {
     last: i64,
     reserved: i64,
 }
 
-/// A run's last few searches, newest last.
 struct RunSearches {
     touched: Instant,
     searches: VecDeque<Remembered>,
@@ -283,31 +209,18 @@ struct RunSearches {
 #[derive(Default)]
 struct RecentSearches {
     runs: HashMap<String, RunSearches>,
-    // Opens already matched to a search must survive eviction from the recent
-    // window until the in-flight write can apply them or fails.
+    // WHY: Matched opens must survive recent-window eviction until the pending record write settles.
     pending: HashMap<i64, Vec<(i64, i64)>>,
 }
 
-/// The orchestrator's stored-search state: the id minter, and the recent
-/// searches each run made, for matching its reads to their results.
 #[derive(Default)]
 pub struct SearchRecords {
     minter: Arc<Mutex<Minter>>,
-    /// The last id minted in this process; 0 before the first.
     minted: AtomicI64,
     recent: Mutex<RecentSearches>,
 }
 
 impl SearchRecords {
-    /// The next search id: above every id this install ever reserved, so an
-    /// address once published is never minted again, whether its record
-    /// failed to write, was evicted, or the process restarted. Ids come out
-    /// of blocks reserved in `search_id_watermark` before any is handed out.
-    ///
-    /// Never waits on the database: reserving runs off the search's path,
-    /// ahead of need, and `None` (the search is then not kept) means no
-    /// reserved id was free, as before the first block lands or while the
-    /// write path is stalled.
     pub(crate) fn mint(&self, db: &Arc<LocalDb>) -> Option<i64> {
         let mut minter = self.minter.lock().unwrap_or_else(PoisonError::into_inner);
         let id = minter
@@ -333,7 +246,6 @@ impl SearchRecords {
         id
     }
 
-    /// Reserve the first block now, at boot, so the first search is kept.
     pub(crate) fn reserve_ahead(&self, db: &Arc<LocalDb>) {
         let mut minter = self.minter.lock().unwrap_or_else(PoisonError::into_inner);
         if minter.block.is_none() && !minter.reserving {
@@ -342,8 +254,6 @@ impl SearchRecords {
         }
     }
 
-    /// Reserve ahead and wait until an id is free, for a test that needs its
-    /// first search kept.
     #[cfg(test)]
     pub(crate) async fn reserved(&self, db: &Arc<LocalDb>) {
         self.reserve_ahead(db);
@@ -360,12 +270,10 @@ impl SearchRecords {
         panic!("no search id block was reserved");
     }
 
-    /// The highest id minted so far in this process, if any.
     pub(crate) fn minted(&self) -> Option<i64> {
         Some(self.minted.load(Ordering::SeqCst)).filter(|id| *id > 0)
     }
 
-    /// Remember `run_id`'s search `id` and its results.
     pub(crate) fn remember(&self, run_id: &str, id: i64, results: &[StoredResult]) {
         let ranks = results
             .iter()
@@ -404,17 +312,12 @@ impl SearchRecords {
         }
     }
 
-    /// Whether `run_id` searched recently enough to be remembered.
     pub(crate) fn searched(&self, run_id: &str) -> bool {
         self.recent
             .lock()
             .is_ok_and(|recent| recent.runs.contains_key(run_id))
     }
 
-    /// Note that `run_id` read `uri` (already normalised) at `at` (Unix ms).
-    /// The newest remembered search that returned it gets the open: `(id,
-    /// rank)` to write now when its record has committed, or `None` when the
-    /// open waits for that commit, which applies it with this first time.
     pub(crate) fn note_open(&self, run_id: &str, uri: &str, at: i64) -> Option<(i64, i64)> {
         let mut recent = self.recent.lock().ok()?;
         let run = recent.runs.get_mut(run_id)?;
@@ -438,8 +341,6 @@ impl SearchRecords {
         None
     }
 
-    /// `run_id`'s search `id` has committed: later opens write at once, and
-    /// the ones seen before are returned for the caller to write.
     fn committed(&self, run_id: &str, id: i64) -> Vec<(i64, i64)> {
         let Ok(mut recent) = self.recent.lock() else {
             return Vec::new();
@@ -464,9 +365,6 @@ impl SearchRecords {
     }
 }
 
-/// Write `search` off the caller's path. The run's job is resolved here, not
-/// on the search's path. Once it commits, the opens its run made before the
-/// commit are written.
 pub(crate) fn record(db: Arc<LocalDb>, records: Arc<SearchRecords>, search: SearchRecord) {
     cairn_common::task::spawn(async move {
         let (id, run_id) = (search.id, search.run_id.clone());
@@ -541,12 +439,6 @@ async fn insert_call(
     .map(drop)
 }
 
-/// Mark the kept result `(search_id, rank)` opened at `at`, once: the first
-/// open stands.
-/// Reserve the block after the current one (or, at first, after every id the
-/// install ever reserved or recorded), and hand it to the minter once the
-/// write lands. A failed write leaves the minter as it was, to try again at
-/// its next search.
 async fn reserve(minter: Arc<Mutex<Minter>>, db: Arc<LocalDb>) {
     let outcome = extend(&minter, &db).await;
     let mut minter = minter.lock().unwrap_or_else(PoisonError::into_inner);
@@ -565,7 +457,6 @@ async fn reserve(minter: Arc<Mutex<Minter>>, db: Arc<LocalDb>) {
     }
 }
 
-/// The floor a new block starts above and the block's top, written durably.
 async fn extend(minter: &Mutex<Minter>, db: &LocalDb) -> DbResult<(i64, i64)> {
     let current = minter
         .lock()
@@ -605,7 +496,6 @@ pub(crate) fn mark_opened(db: Arc<LocalDb>, search_id: i64, rank: i64, at: i64) 
     });
 }
 
-/// Keep the earliest open time seen, whichever write lands first.
 async fn write_opened(db: &LocalDb, search_id: i64, rank: i64, at: i64) -> DbResult<()> {
     db.execute(
         "UPDATE search_results SET opened_at = MIN(COALESCE(opened_at, ?1), ?1) \
@@ -620,7 +510,6 @@ async fn write_opened(db: &LocalDb, search_id: i64, rank: i64, at: i64) -> DbRes
     .map(drop)
 }
 
-/// Count one read of a stored search.
 pub(crate) fn count_reread(db: Arc<LocalDb>, search_id: i64) {
     cairn_common::task::spawn(async move {
         if let Err(error) = db
@@ -650,7 +539,6 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
     };
     let text = |value: Option<String>| value.map_or(Value::Null, Value::Text);
     let timing = &search.timing;
-    // A query sent to a web provider is not kept; the record keeps its outcomes and addresses.
     let query = (search.mode != Mode::Web
         && timing.web.status != Some("auto")
         && timing.web.call.is_none())
@@ -740,7 +628,6 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
     .await
 }
 
-/// Unix milliseconds now.
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -795,8 +682,6 @@ mod tests {
         assert_eq!(records.note_open("run", "cairn://p/a/1", 5), None);
     }
 
-    /// An open seen while its search's record is still being written is
-    /// held, with the time it was first seen, and handed to the commit.
     #[test]
     fn an_open_before_the_record_commits_waits_for_it() {
         let records = SearchRecords::default();
@@ -830,8 +715,6 @@ mod tests {
         assert_eq!(records.committed("run", 10), vec![(1, 400)]);
     }
 
-    /// Two opens of one result keep the earlier time, whichever write lands
-    /// first.
     #[tokio::test]
     async fn the_earliest_open_stands_whichever_write_lands_first() {
         let config = tempfile::tempdir().unwrap();
@@ -853,9 +736,6 @@ mod tests {
         assert_eq!(opened, 100);
     }
 
-    /// A search answers at once while no id is reserved, unkept, and the
-    /// reservation it starts lands off its path; ids then run on into the
-    /// next block without a gap or a wait.
     #[tokio::test]
     async fn minting_never_waits_on_the_reservation_write() {
         let config = tempfile::tempdir().unwrap();
@@ -865,8 +745,7 @@ mod tests {
                 .unwrap(),
         );
         let records = SearchRecords::default();
-        // The current-thread test runtime cannot run the spawned write until
-        // this task yields, so a mint that waited for it could not return.
+        // WHY: The current-thread runtime cannot run the spawned reservation until this task yields.
         assert_eq!(records.mint(&db), None, "no block is reserved yet");
         assert_eq!(records.mint(&db), None, "one reservation in flight");
         records.reserved(&db).await;
@@ -887,8 +766,6 @@ mod tests {
         );
     }
 
-    /// An id once minted is never minted again: not by a new process after
-    /// its record failed to write, nor after retention emptied the table.
     #[tokio::test]
     async fn a_minted_id_is_never_reused() {
         let config = tempfile::tempdir().unwrap();
@@ -902,12 +779,10 @@ mod tests {
         let a = first.mint(&db).unwrap();
         let b = first.mint(&db).unwrap();
         assert_eq!(b, a + 1);
-        // Neither record was written; a restarted process mints above both.
         let restarted = SearchRecords::default();
         restarted.reserved(&db).await;
         let c = restarted.mint(&db).unwrap();
         assert!(c > b, "{c} after {b}");
-        // A record that landed and was then evicted leaves its id spent too.
         db.execute_script(format!(
             "INSERT INTO search_reads (id, created_at, scope_kind, mode, total_ms, cold, \
              background_in_flight, hits) VALUES ({c}, 1, 'project', 'lexical', 1, 0, 0, 0); \

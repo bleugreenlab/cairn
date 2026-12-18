@@ -37,8 +37,6 @@ fn keys(documents: &[ExternalDoc]) -> Vec<(SearchContentType, String)> {
     keys
 }
 
-/// A workspace skill is a `skill` document whose address is the bare
-/// `cairn://skills/ID`, which opens the skill resource.
 #[test]
 fn a_workspace_skill_is_found_at_its_library_address() {
     let workspace = tempfile::tempdir().unwrap();
@@ -63,8 +61,6 @@ fn a_workspace_skill_is_found_at_its_library_address() {
     );
 }
 
-/// An untrusted project's definitions are not in force, so they are never
-/// indexed; the same layer trusted is.
 #[test]
 fn an_untrusted_project_layer_is_not_indexed() {
     let workspace = tempfile::tempdir().unwrap();
@@ -81,8 +77,6 @@ fn an_untrusted_project_layer_is_not_indexed() {
     );
 }
 
-/// The stamp moves when a definition changes on disk and when the project's
-/// trust does, and not otherwise.
 #[test]
 fn the_stamp_moves_with_a_definition_or_with_trust() {
     let workspace = tempfile::tempdir().unwrap();
@@ -110,9 +104,6 @@ fn the_stamp_moves_with_a_definition_or_with_trust() {
     );
 }
 
-/// One skill in the workspace scope and one in project `p`'s: a project
-/// search sees only the project's, and a search with no project only the
-/// workspace's, though a project scope otherwise includes the empty id.
 #[tokio::test]
 async fn each_search_sees_one_scopes_definitions() {
     struct Scoped;
@@ -181,9 +172,6 @@ async fn each_search_sees_one_scopes_definitions() {
         .document_metadata(&["skill:p:from-project".to_string()])
         .await
         .unwrap();
-    // A project-scope definition is addressed through its project, so it
-    // opens that project's definition whichever run reads it; a workspace
-    // one keeps the bare address.
     let project_hit = names.uri(&rows["skill:p:from-project"], None).unwrap();
     assert_eq!(project_hit, "cairn://p/p/skills/from-project");
     assert_eq!(

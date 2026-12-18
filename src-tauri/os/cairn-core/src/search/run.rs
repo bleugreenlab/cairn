@@ -6,8 +6,7 @@ tokio::task_local! {
     static REDIRECT: Cell<Option<cairn_uri::legacy::Legacy>>;
 }
 
-/// Carry translation provenance to the search engine without admitting a query
-/// key that callers could use to forge it.
+// WHY: Keep translation provenance out of caller-controlled query parameters.
 pub async fn with_redirect<T>(
     orch: &Orchestrator,
     request: &McpCallbackRequest,

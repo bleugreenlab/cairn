@@ -1,14 +1,3 @@
-//! `cairn://help` pages as search documents.
-//!
-//! One document per resource kind, at `cairn://help?kind=SLUG`, holding only
-//! what is specific to the kind: its contract's name, address, description,
-//! its own read keys, its mutations and their keys, and its related links.
-//! The filter keys every affordance repeats (grep, context, paging, output
-//! mode) are left out, so a search for `grep` or `offset` finds the one
-//! general page, `cairn://help`, rather than every kind's. Every document is
-//! generated from the contract registry, so the pages change only with the
-//! build; the sweep compares a hash of them with the one indexed.
-
 use std::hash::{Hash, Hasher};
 
 use cairn_common::contract::contract_for;
@@ -19,15 +8,12 @@ use crate::models::SearchContentType;
 use crate::resource_support::affordance::{is_shared_read_filter, shared_read_filters};
 use cairn_core_base::storage::{DbResult, LocalDb};
 
-/// The outbox `source_table` and cursor name of help pages.
 pub const SOURCE: &str = "help";
 
-/// Help pages are workspace-scoped: every caller may read them.
 const SCOPE: &str = "";
 
 pub struct HelpPages;
 
-/// Every help document: the general page (key empty), then one per kind.
 pub fn documents() -> Vec<ExternalDoc> {
     let general = ExternalDoc {
         content_type: SearchContentType::Help,
@@ -87,7 +73,6 @@ fn kind_document(kind: ResourceKind) -> Option<ExternalDoc> {
     })
 }
 
-/// A marker that moves whenever any page's text does.
 pub fn stamp() -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for document in documents() {
@@ -98,7 +83,6 @@ pub fn stamp() -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// Queue a resync when the pages differ from those indexed.
 pub(super) async fn sweep(db: &LocalDb) -> DbResult<()> {
     let current = stamp();
     if super::cursor(db, SOURCE, SCOPE).await?.as_deref() == Some(current.as_str()) {

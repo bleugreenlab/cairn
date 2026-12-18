@@ -1,20 +1,3 @@
-//! Kept searches: `cairn://searches/<id>`, the `cairn://searches` listing,
-//! and a home's own listing (`cairn:~/searches`).
-//!
-//! A kept search reads its ranking as it was when it ran and never searches
-//! again. Each result is an address and nothing else; its title and date are
-//! read now, found from the address alone with keyed lookups ([`Resolver`]):
-//! a post by the index key its id determines, anything else by a seek on the
-//! address the metadata row stores (`SearchIndex::documents_at`). A result
-//! whose document is gone keeps its rank and says so, and an index rebuild
-//! changes nothing it shows.
-//!
-//! Visibility is a plain read's: reads are workspace-open, so whoever could
-//! run the search in its scope can read its record. The reader's
-//! [`SearchGrant`] applies to every row, so a kind it excludes keeps its rank
-//! as hidden, and an outside client is refused a record whose scope it could
-//! not have searched.
-
 use std::collections::HashMap;
 
 use cairn_common::query::QueryParam;
@@ -30,11 +13,8 @@ use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// A kept search's results per page by default, and at most: a live
-/// search's.
 const DEFAULT_RESULTS: usize = 20;
 const MAX_RESULTS: usize = 100;
-/// Searches per listing page by default, and at most.
 const DEFAULT_SEARCHES: usize = 50;
 const MAX_SEARCHES: usize = 200;
 
@@ -42,7 +22,6 @@ const STORED_KEYS: &[&str] = &["offset", "limit"];
 const LISTING_KEYS: &[&str] = &["project", "node", "contains", "offset", "limit"];
 const NODE_LISTING_KEYS: &[&str] = &["offset", "limit"];
 
-/// One page of a kept-search resource.
 pub async fn page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -103,7 +82,6 @@ fn param<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
         .map(|p| p.value.as_str())
 }
 
-/// The job a `NodeSearches` address names.
 async fn job_of(db: &LocalDb, resource: &CairnResource) -> Result<String, String> {
     let CairnResource::NodeSearches {
         project,
@@ -126,7 +104,6 @@ async fn job_of(db: &LocalDb, resource: &CairnResource) -> Result<String, String
     .await
 }
 
-/// One `search_reads` row as a kept search shows it.
 struct Kept {
     id: i64,
     created_at: i64,
@@ -161,7 +138,6 @@ fn kept_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Ke
 }
 
 impl Kept {
-    /// The address that runs this search again: a new search, a new id.
     fn afresh(&self) -> Option<String> {
         let scope = self.scope_uri.as_deref()?;
         let query = self.query.as_deref()?;
@@ -175,7 +151,6 @@ impl Kept {
     }
 }
 
-/// Who searched: the home of the run, "the operator" for a run-less read.
 async fn searcher(db: &LocalDb, run_id: Option<&str>) -> String {
     match run_id {
         None => "the operator".to_string(),
@@ -185,7 +160,6 @@ async fn searcher(db: &LocalDb, run_id: Option<&str>) -> String {
     }
 }
 
-/// `3 h`, `2 d`: how long ago `created_ms` was.
 fn age(created_ms: i64) -> String {
     let seconds = (reads::now_ms() - created_ms).max(0) / 1_000;
     match seconds {
@@ -332,7 +306,6 @@ async fn stored(
     })
 }
 
-/// Why `id` has no record: it never landed, or it is unknown or evicted.
 async fn missing(db: &LocalDb, orch: &Orchestrator, id: i64) -> String {
     let highest = db
         .query_all("SELECT MAX(id) FROM search_reads", (), |row| row.opt_i64(0))
@@ -348,7 +321,6 @@ async fn missing(db: &LocalDb, orch: &Orchestrator, id: i64) -> String {
     }
 }
 
-/// One kept result.
 struct Row {
     rank: i64,
     uri: String,
@@ -383,7 +355,6 @@ fn render_row(row: &Row, document: Option<&SearchDocumentMeta>, grant: &SearchGr
     }
 }
 
-/// Each result address's document as it is now, found from the address alone.
 async fn current_documents(
     orch: &Orchestrator,
     rows: &[Row],
@@ -429,17 +400,11 @@ async fn current_documents(
     Ok(out)
 }
 
-/// Where a result's document is stored: by its index key, for a post or post
-/// comment, whose key is a function of its address; else at these stored
-/// addresses, most specific first.
 enum Located {
     Key(String),
     At(Vec<DocumentAddress>),
 }
 
-/// Maps a result address to where its document is stored with keyed lookups
-/// only: one per project key and at most two per thread-shaped path, each
-/// remembered for the page. Nothing enumerates projects or threads.
 struct Resolver<'a> {
     db: &'a LocalDb,
     projects: HashMap<String, Option<String>>,
@@ -473,8 +438,6 @@ impl Resolver<'_> {
         let path = tail.split('?').next().unwrap_or_default();
         let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let mut out = Vec::new();
-        // A thread is named by its first segment, or a child by two; an issue
-        // number never names one.
         let homes: Vec<cairn_uri::ThreadHome> = match segments.as_slice() {
             [first, ..] if first.parse::<u64>().is_ok() => Vec::new(),
             [first, second, ..] => vec![
@@ -536,12 +499,10 @@ impl Resolver<'_> {
     }
 }
 
-/// Which searches a listing shows.
 #[derive(Default)]
 struct Listing {
     project_id: Option<String>,
     job_id: Option<String>,
-    /// A substring of the query.
     text: Option<String>,
 }
 
@@ -559,9 +520,6 @@ async fn listing(
     let limit = parse_limit(params, limits, DEFAULT_SEARCHES, MAX_SEARCHES)?;
     let offset = parse_offset(params, None, "")?;
     let mut clauses = vec!["scope_uri IS NOT NULL".to_string()];
-    // A listing shows only the searches whose record this reader may read:
-    // an outside client is refused a web search's record (its scope is not
-    // readable without a run), so it never sees one listed either.
     if request.api_client().is_some() {
         clauses.push("scope_kind <> 'web'".to_string());
     }
@@ -663,7 +621,6 @@ mod tests {
         cairn_common::query::parse_query_params(query).unwrap()
     }
 
-    /// The rank lines of a stored page: `N. uri ...`.
     fn ranks(body: &str) -> Vec<String> {
         body.lines()
             .filter(|line| {
@@ -674,8 +631,6 @@ mod tests {
             .collect()
     }
 
-    /// Poll `sql` until it returns a row, as the record is written off the
-    /// search's path.
     async fn eventually<T: Send + 'static>(
         db: &LocalDb,
         sql: &str,
@@ -694,10 +649,6 @@ mod tests {
         panic!("no rows for {sql}");
     }
 
-    /// A ranked search keeps one record with its ordered result addresses and
-    /// no text; its stored address reads the same ranking twice and after the
-    /// corpus changes, page 2 continues it, a later read by the same run marks
-    /// the result it opened, and a document that is gone keeps its rank.
     #[tokio::test]
     async fn a_search_is_kept_read_back_unchanged_and_marked_where_it_was_opened() {
         let config = tempfile::tempdir().unwrap();
@@ -747,7 +698,6 @@ mod tests {
             .unwrap_or_else(|| panic!("{}", live.body));
         assert!(!live.body.contains("cairn://searches/"), "{}", live.body);
         assert!(live.body.starts_with("1. "), "{}", live.body);
-        // A ranking stopped short of the matches has no total.
         let names = super::super::resource::Names::load(&db).await.unwrap();
         let projects = ["pa".to_string()];
         let lane = |depth| {
@@ -840,8 +790,6 @@ mod tests {
             "page 2 of the record is rank 2"
         );
 
-        // A later read of rank 2 by the searching run, with a page key, marks
-        // that rank opened; another run's read marks nothing.
         let segment = |uri: String| ReadSegment {
             body: String::new(),
             affordance: None,
@@ -877,8 +825,6 @@ mod tests {
         .await;
         assert_eq!(opened, vec![2]);
 
-        // The corpus changes: a new matching issue, and one kept result's
-        // issue is gone. The record keeps its ranking; a fresh search differs.
         db.execute_script(
             "INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
                VALUES ('i10', 'pa', 10, 'quill quill quill quill', 4, 4);
@@ -919,8 +865,6 @@ mod tests {
         );
     }
 
-    /// An outside client may not read a kept web search, so it never sees one
-    /// listed either; a local caller sees and reads both.
     #[tokio::test]
     async fn an_outside_client_neither_lists_nor_reads_a_kept_web_search() {
         let config = tempfile::tempdir().unwrap();
@@ -994,8 +938,6 @@ mod tests {
         );
     }
 
-    /// The kept filters read back as the same filters when the search is run
-    /// afresh, a value holding `%`, `&` or a space included.
     #[test]
     fn kept_filters_round_trip_through_the_run_afresh_address() {
         let original = vec![

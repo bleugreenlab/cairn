@@ -1,22 +1,3 @@
-//! Library definitions as search documents.
-//!
-//! For each scope (every project, and the workspace as the empty scope) the
-//! definitions in force there: `LibraryRoots::list` rows whose status is
-//! Active, so an untrusted project layer, a shadowed definition and a pack
-//! collision never enter, nor does an item a pack offers but nobody
-//! installed. One content type per library kind. A document's body is its
-//! definition file (`SKILL.md`, the agent, recipe, response or route file, a
-//! workflow's `workflow.yaml`) capped like a project file, and its address is
-//! the bare `cairn://skills/ID` (and the like), which resolves to the
-//! definition in force for the reader's project.
-//!
-//! Project definitions come from the project's selected source (its
-//! checkout's `.cairn/` for an in-tree project), so a project skill can be
-//! both a `file` hit (the default branch's text) and a `skill` hit (the text
-//! in force). Freshness is [`spawn_sweep`]: about once a minute each scope's
-//! roots are stamped from the layers (trust included) and the metadata of
-//! every listing input, and a scope whose stamp moved is resynced.
-
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -31,13 +12,10 @@ use crate::models::SearchContentType;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// The outbox `source_table` and cursor name of library definitions.
 pub const SOURCE: &str = "library";
 
-/// How often the sweep stamps every scope.
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The content type of one library kind.
 pub fn content_type(kind: LibraryKind) -> SearchContentType {
     match kind {
         LibraryKind::Skill => SearchContentType::Skill,
@@ -59,7 +37,6 @@ impl LibraryDefinitions {
     }
 }
 
-/// One definition in force: its id, title and definition file.
 struct Definition {
     kind: LibraryKind,
     id: String,
@@ -96,7 +73,6 @@ fn in_force<T: LibraryItem>(
     }
 }
 
-/// Every definition in force through `roots`.
 fn definitions(roots: &LibraryRoots) -> Vec<Definition> {
     let mut out = Vec::new();
     let titled = |name: &str, description: &str| {
@@ -160,8 +136,6 @@ fn definitions(roots: &LibraryRoots) -> Vec<Definition> {
     out
 }
 
-/// The documents of every definition in force through `roots`, or of those
-/// whose id is in `keys`.
 pub(crate) fn read_documents(roots: &LibraryRoots, keys: Option<&[String]>) -> Vec<ExternalDoc> {
     definitions(roots)
         .into_iter()
@@ -180,8 +154,6 @@ pub(crate) fn read_documents(roots: &LibraryRoots, keys: Option<&[String]>) -> V
         .collect()
 }
 
-/// A marker that moves when anything a listing reads does: the layers
-/// (project trust included) and every listing input's size and time.
 pub(crate) fn stamp(roots: &LibraryRoots) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     format!("{:?}", roots.project).hash(&mut hasher);
@@ -225,9 +197,6 @@ impl ExternalSource for LibraryDefinitions {
         every_scope(db).await
     }
 
-    /// A scope whose roots cannot be resolved (a project that is gone, or
-    /// whose source is unreadable) has no documents, so its resync deletes
-    /// whatever the index holds for it.
     async fn documents(
         &self,
         db: &LocalDb,
@@ -244,7 +213,6 @@ impl ExternalSource for LibraryDefinitions {
     }
 }
 
-/// Queue a resync of every scope whose stamp moved since it was indexed.
 pub(crate) async fn sweep(db: &LocalDb, config_dir: &Path) -> DbResult<()> {
     for scope in every_scope(db).await? {
         let roots = match roots_for(db, config_dir, &scope).await {
@@ -267,8 +235,6 @@ pub(crate) async fn sweep(db: &LocalDb, config_dir: &Path) -> DbResult<()> {
             source_id: scope.clone(),
             op: ExternalOp::Resync,
         };
-        // A lost swap means another sweep just stamped the scope; the next
-        // sweep compares again.
         queue_external_at(
             db,
             vec![resync],
@@ -282,10 +248,6 @@ pub(crate) async fn sweep(db: &LocalDb, config_dir: &Path) -> DbResult<()> {
     Ok(())
 }
 
-/// Sweep every library scope, and every project's files, about once a minute
-/// for as long as the orchestrator runs: a definition written to disk is
-/// findable within about a minute, and a default-branch advance whose
-/// notification was missed is caught up.
 pub(crate) fn spawn_sweep(orch: &Orchestrator) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {

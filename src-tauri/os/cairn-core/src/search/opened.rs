@@ -1,5 +1,3 @@
-//! Which kept search results a read opened.
-
 use cairn_common::read::{ReadSegment, SegmentKind};
 
 use super::reads;
@@ -7,10 +5,6 @@ use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::home::{is_home_relative_target, resolve_home_relative_against};
 
-/// Mark each result of `run_id`'s recent searches that this read opened
-/// (`search_results.opened_at`). A run that has not searched costs one map
-/// miss; a home-relative target is resolved against the run's home first, so
-/// `cairn:~/chat/turn/3` and its canonical address match alike.
 pub async fn mark_opened_results(
     orch: &Orchestrator,
     request: &McpCallbackRequest,

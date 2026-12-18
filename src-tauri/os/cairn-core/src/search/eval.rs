@@ -1,19 +1,3 @@
-//! The lexical ranking's evaluation set.
-//!
-//! `bench/search-ranking/queries.json` holds real multi-word searches agents ran through
-//! `cairn:@/search` and `cairn://search`, each with the hits its caller went
-//! on to read or cite next (taken from `tool_invocations` and the transcript
-//! events that followed the search). None is synthetic.
-//!
-//! Two runs read it. [`live_ranking_report`] ranks it against a snapshot of a
-//! live index and prints the table a ranking change reports; it is ignored
-//! unless pointed at one. Asked to, it also writes `corpus.json` there: a
-//! skeleton of every document a measured ranking put near the top for some
-//! query, in which each word no query uses is replaced by a filler that keeps
-//! the document's length. The skeleton holds no prose, only where the
-//! evaluation's own words fall, and
-//! [`the_evaluation_set_keeps_its_top_three_accuracy`] ranks it on every run.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
@@ -29,43 +13,24 @@ use crate::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::{SearchDocumentMeta, SearchIndex};
 
-/// The page a model-facing ranked read returns by default.
 const PAGE: usize = 20;
 
-/// The word a skeleton puts in place of every word no query uses.
 const FILLER: &str = "zz0";
 
-/// Hits each measured ranking contributes to the skeleton per query.
 const FIXTURE_DEPTH: usize = 40;
 
-/// How deep the skeleton writer looks for a query's wanted documents.
 const WANTED_DEPTH: usize = 400;
 
-/// The shortest trailing word a skeleton keeps prefix matches for; a shorter
-/// one would keep most of the vocabulary.
 const MIN_PREFIX: usize = 4;
 
-/// The share of the live corpus under which a query word keeps its place in
-/// the skeleton; ten times the ranking's distinctive share, so the fixture
-/// still holds words just common enough not to count.
 const KEPT_SHARE: f64 = 0.01;
 
-/// Filler-only documents the fixture adds, standing in for the rest of the
-/// corpus so a word's rarity weighs roughly as it does live.
 const BACKGROUND: usize = 20_000;
 
-/// Wanted documents the committed ranking must put in the top three, of the
-/// evaluation set's queries, on the skeleton corpus.
 const TOP3_FLOOR: usize = 27;
 
-/// How far from a case's `target_time` a place under a thread's chat address
-/// may be dated and still be its target: many turns share that address, so
-/// only one at the target's moment counts (cairn/9029's scorer, five minutes).
 const CHAT_SLACK_SECS: i64 = 300;
 
-/// cairn/9029's thirteen 'ranked low' misses (`needed-classing/adjudicated.tsv`
-/// on its report branch): the target holds the searcher's words and the
-/// default text search ranked it below the first page.
 const RANKED_LOW: [&str; 13] = [
     "dup-cairn-02",
     "dup-cairn-07",
@@ -85,28 +50,17 @@ const RANKED_LOW: [&str; 13] = [
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EvalQuery {
     query: String,
-    /// A project key, or `workspace`.
     scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since: Option<String>,
-    /// What the caller read or cited next; any of them is a hit.
     wanted: Vec<String>,
-    /// The source keys of the turn the search was asked from, which search
-    /// leaves out of its results.
     #[serde(default)]
     asking: Vec<String>,
-    /// When the search was run (RFC 3339). A document written later did not
-    /// exist for its caller, so it takes no place in the ranking measured.
     asked: String,
-    /// cairn/9029's cases: the document the query was taken from (the later
-    /// duplicate whose title it is), which the searcher could not have found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     query_origin: Option<String>,
-    /// `needed.json`'s case id, case source (`duplicate`, `incident`, ...),
-    /// target kind (`code` is never indexed) and the target's time, which
-    /// places a turn indexed under its thread's chat address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,7 +79,6 @@ impl EvalQuery {
     }
 }
 
-/// Seconds, for a `created_at` stored in seconds or milliseconds.
 fn secs(created_at: i64) -> i64 {
     if created_at > 1_000_000_000_000 {
         created_at / 1000
@@ -134,13 +87,9 @@ fn secs(created_at: i64) -> i64 {
     }
 }
 
-/// Extra candidates read beyond a page, standing in for the places written
-/// after a search that the measurement drops.
 const LATER_MARGIN: usize = 30;
 
-/// `bench/search-ranking/{name}`. The data stays out of the published crate:
-/// its queries and addresses are a private workspace's, and cairn-core's tests
-/// are never built where the crate is published.
+// WHY: Private workspace queries and addresses are fixtures outside the published crate.
 fn data(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../bench/search-ranking")
@@ -152,7 +101,6 @@ fn eval_set() -> Vec<EvalQuery> {
     serde_json::from_str(&data("queries.json")).expect("queries.json parses")
 }
 
-/// The filters `query` was run with, at the depth a default page reads.
 fn filters(query: &EvalQuery) -> SearchFilters {
     let content_types = query.kind.as_ref().map(|kinds| {
         kinds
@@ -175,8 +123,6 @@ fn filters(query: &EvalQuery) -> SearchFilters {
     filters
 }
 
-/// The index's project restriction for a scope, with the workspace posts'
-/// empty id as a project or workspace read includes it.
 fn project_ids(names: &Names, scope: &str) -> Vec<String> {
     let mut ids: Vec<String> = names
         .projects
@@ -188,8 +134,6 @@ fn project_ids(names: &Names, scope: &str) -> Vec<String> {
     ids
 }
 
-/// Each query's wanted rank on the first page (`None` past it) and how long
-/// ranking it took.
 async fn rank_all(
     index: &SearchIndex,
     names: &Names,
@@ -220,10 +164,6 @@ async fn rank_all(
     out
 }
 
-/// The documents outside the database a live index holds beside the corpus:
-/// every help page, and every text file of the repository this test runs in
-/// (filed under the corpus's `cairn` project, so they compete in its
-/// queries), each as the file source would index it.
 fn outside_documents(names: &Names) -> Vec<(SearchDocumentMeta, String)> {
     let meta = |key: String, kind: &str, project_id: &str, title: String, uri: String| {
         SearchDocumentMeta {
@@ -287,7 +227,6 @@ fn outside_documents(names: &Names) -> Vec<(SearchDocumentMeta, String)> {
         let Ok(bytes) = std::fs::read(entry.path()) else {
             continue;
         };
-        // The file source's own rules: the project list, then the defaults.
         if ignored.as_ref().is_some_and(|ignored| {
             ignored
                 .matched_path_or_any_parents(&path, false)
@@ -324,8 +263,6 @@ struct Accuracy {
     mrr: f64,
 }
 
-/// Top-k counts and the mean reciprocal rank over the first page (a rank
-/// past it counts as a miss).
 fn accuracy(ranks: &[(Option<usize>, f64)]) -> Accuracy {
     let within = |k: usize| {
         ranks
@@ -399,8 +336,6 @@ struct FixtureDocument {
     uri_base: String,
     uri_tail: String,
     created_at: i64,
-    /// The title and body as skeletons: kept words, and `~N` for a run of N
-    /// filler words.
     title: String,
     body: String,
 }
@@ -442,10 +377,6 @@ fn expand(skeleton: &str) -> String {
         .join(" ")
 }
 
-/// The words the skeleton keeps: every query word held by under
-/// `KEPT_SHARE` of the live corpus, and the words a query's trailing word
-/// begins (it matches as a prefix). A commoner word becomes filler: it would
-/// fill the skeleton without moving a ranking that counts distinctive words.
 struct Vocabulary {
     words: HashSet<String>,
     prefixes: Vec<String>,
@@ -497,8 +428,6 @@ impl Vocabulary {
     }
 }
 
-/// The keys of the documents the ranking puts near the top of each query, and
-/// of every wanted document it finds at all.
 async fn fixture_keys(index: &SearchIndex, names: &Names, set: &[EvalQuery]) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
@@ -584,8 +513,6 @@ async fn write_fixture(index: &SearchIndex, names: &Names, set: &[EvalQuery], ou
     .expect("corpus written");
 }
 
-/// cairn/9029's 119 cases (`needed.json`), searched as their searchers had
-/// them: project scope, no kind filter (its mode P).
 fn needed_set() -> Vec<EvalQuery> {
     let mut set: Vec<EvalQuery> =
         serde_json::from_str(&data("needed.json")).expect("needed.json parses");
@@ -595,7 +522,6 @@ fn needed_set() -> Vec<EvalQuery> {
     set
 }
 
-/// Query vectors embedded as queries with the turns' model, by query text.
 #[derive(Deserialize)]
 struct QueryVectors {
     model: String,
@@ -603,8 +529,6 @@ struct QueryVectors {
     vectors: HashMap<String, Vec<f32>>,
 }
 
-/// The thread chat address a wanted address is a turn of, or is: many turns
-/// share it, so the case's `target_time` tells which one was wanted.
 fn thread_chat(wanted: &str) -> Option<&str> {
     match wanted.rsplit_once("/turn/") {
         Some((chat, turn)) if chat.ends_with("/chat") && turn.parse::<u64>().is_ok() => Some(chat),
@@ -612,14 +536,6 @@ fn thread_chat(wanted: &str) -> Option<&str> {
     }
 }
 
-/// The wanted document's rank in `places` as the searcher saw them (only
-/// places that existed when they asked, never the query's own origin nor
-/// cairn/9029's records), within the first `depth`; and how many of the first
-/// ten are chat turns. `loose` also takes a sub-document of the wanted
-/// address, or a node's `/artifact` for its plan or report, as cairn/9029's
-/// scorer does. A case with a `target_time` whose target is a thread chat or
-/// a turn of one also takes a place under that chat dated within
-/// [`CHAT_SLACK_SECS`] of it, as that scorer does.
 fn reading(
     query: &EvalQuery,
     places: &[Place],
@@ -673,7 +589,6 @@ fn reading(
     (rank, chat)
 }
 
-/// The rankings blended search is chosen between, by label.
 fn rankings() -> Vec<(&'static str, Option<Fusion>)> {
     std::iter::once(("lexical", None))
         .chain(
@@ -684,8 +599,6 @@ fn rankings() -> Vec<(&'static str, Option<Fusion>)> {
         .collect()
 }
 
-/// One set ranked lexically and under every fusion rule against the resident
-/// turn index; each ranking's readings, in [`rankings`] order, per query.
 async fn rank_blended(
     db: &LocalDb,
     index: &SearchIndex,
@@ -743,8 +656,6 @@ async fn rank_blended(
     out
 }
 
-/// The blended table for one set: each ranking's top-k counts, MRR, and the
-/// mean number of chat turns in the first ten.
 fn print_blended(name: &str, set: &[EvalQuery], readings: &[Vec<(Option<usize>, usize)>]) {
     println!("\n{name} ({} queries)\n", set.len());
     println!(
@@ -775,7 +686,6 @@ fn print_blended(name: &str, set: &[EvalQuery], readings: &[Vec<(Option<usize>, 
             within(20)
         );
     }
-    // Every query whose wanted document the provisional rule moved down.
     for (query, row) in set.iter().zip(readings) {
         let (lexical, blended) = (row[0].0, row[1].0);
         if lexical.is_some_and(|l| blended.is_none_or(|b| b > l)) {
@@ -789,10 +699,6 @@ fn print_blended(name: &str, set: &[EvalQuery], readings: &[Vec<(Option<usize>, 
     }
 }
 
-/// Blended search scored on a database clone: the resident turn index's
-/// load and scan cost, then both sets under every ranking. The clone is
-/// `CAIRN_MEASURE_DB` (the census window's `--kind search-eval` names it),
-/// the query vectors `CAIRN_SEARCH_EVAL_QUERY_VECTORS`.
 async fn blended_report(index: &SearchIndex, db_path: &str) {
     let db = LocalDb::open(std::path::PathBuf::from(db_path))
         .await
@@ -866,9 +772,6 @@ async fn blended_report(index: &SearchIndex, db_path: &str) {
     );
 }
 
-/// A duplicate case's reading of today's list, every place kept (the later
-/// issue the query was taken from too): the owner's rank, and whether the
-/// duplicate sits directly above it.
 fn reading_today(query: &EvalQuery, places: &[Place]) -> (Option<usize>, bool) {
     let listed: Vec<&str> = places
         .iter()
@@ -883,17 +786,12 @@ fn reading_today(query: &EvalQuery, places: &[Place]) -> (Option<usize>, bool) {
     (owner.map(|owner| owner + 1), below)
 }
 
-/// One `needed.json` case's readings: its rank as of the searcher's moment,
-/// today's reading for a duplicate case, and how long the lexical read took.
 struct NeededRank {
     asof: Option<usize>,
     today: Option<(Option<usize>, bool)>,
     millis: f64,
 }
 
-/// `needed.json`'s duplicate cases as recorded closures (the later issue the
-/// query was taken from, closed into the wanted one), which the live index's
-/// history predates: what [`owners_first`] reads for the measurement.
 fn bench_duplicates(set: &[EvalQuery]) -> HashMap<String, String> {
     set.iter()
         .filter(|query| query.source.as_deref() == Some("duplicate"))
@@ -901,9 +799,6 @@ fn bench_duplicates(set: &[EvalQuery]) -> HashMap<String, String> {
         .collect()
 }
 
-/// Each `needed.json` case's rank among the places its searcher could have
-/// seen, at any depth the read reached (`None` when it is not among them),
-/// with the set's duplicate pairs ordered as recorded closures are.
 async fn rank_needed(index: &SearchIndex, names: &Names, set: &[EvalQuery]) -> Vec<NeededRank> {
     let owners = bench_duplicates(set);
     let mut out = Vec::with_capacity(set.len());
@@ -935,9 +830,6 @@ fn rank_label(rank: Option<usize>) -> String {
     rank.map_or("-".to_string(), |rank| rank.to_string())
 }
 
-/// The lexical table for `needed.json`: every case, the cases whose target is
-/// a record (a code target is never indexed), each source's record cases,
-/// the ranked-low cases one by one, and the duplicate cases read today.
 fn print_needed(set: &[EvalQuery], readings: &[NeededRank]) {
     let ranks: Vec<(Option<usize>, f64)> = readings
         .iter()
@@ -993,8 +885,6 @@ fn print_needed(set: &[EvalQuery], readings: &[NeededRank]) {
     );
 }
 
-/// One row per `needed.json` case: its id, source, target kind, rank as of
-/// the searcher's moment, and (a duplicate case) its owner's rank today.
 fn write_per_case(set: &[EvalQuery], readings: &[NeededRank], out: &str) {
     let mut tsv = String::from("id\tsource\ttarget_kind\trank\ttoday\n");
     for (query, reading) in set.iter().zip(readings) {
@@ -1012,8 +902,6 @@ fn write_per_case(set: &[EvalQuery], readings: &[NeededRank], out: &str) {
     std::fs::write(out, tsv).expect("per-case file written");
 }
 
-/// Every word of `set`'s queries that gained forms, with them, and every
-/// identifier, with whether ranking counts it (its rarest word's share).
 fn print_expansions(index: &SearchIndex, name: &str, set: &[EvalQuery]) {
     let mut words: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut identifiers: BTreeMap<String, (u64, u64, bool)> = BTreeMap::new();
@@ -1052,11 +940,6 @@ fn print_expansions(index: &SearchIndex, name: &str, set: &[EvalQuery]) {
     }
 }
 
-/// The first page's places for `query` that hold one of its words only
-/// through another form, never its typed spelling: each with the word and
-/// the forms it holds. A place's text is the documents it counts (a
-/// stretch's own hits, an artifact's chosen version), read field by field
-/// in word order, so a split form matches only as the phrase ranking matched.
 async fn form_only_places(
     index: &SearchIndex,
     names: &Names,
@@ -1092,7 +975,6 @@ async fn form_only_places(
         .collect();
     let rows = index.document_metadata(&keys).await.expect("metadata");
     let bodies = index.stored_documents(&keys, None).expect("bodies");
-    // Each document's title words and body words, in order.
     let fields_of: HashMap<&str, [Vec<String>; 2]> = keys
         .iter()
         .filter_map(|key| {
@@ -1140,8 +1022,6 @@ async fn form_only_places(
     out
 }
 
-/// Project keys and thread names by id. A thread's name is `parent/name` for
-/// a child thread.
 #[derive(Deserialize)]
 struct NamesFile {
     projects: HashMap<String, String>,
@@ -1170,18 +1050,10 @@ impl NamesFile {
     }
 }
 
-/// The evaluation sets ranked lexically against a live index snapshot: the
-/// tables a ranking change reports, each `queries.json` query's wanted rank
-/// and milliseconds, and (to `CAIRN_SEARCH_EVAL_PER_CASE`) each `needed.json`
-/// case's rank. It opens only the snapshot, never a database. Run it at two
-/// commits on one snapshot to compare rankings.
 #[tokio::test]
 #[ignore = "ranks a live index snapshot named by CAIRN_SEARCH_EVAL_INDEX and CAIRN_SEARCH_EVAL_NAMES"]
 async fn live_ranking_report() {
     let index_dir = std::env::var("CAIRN_SEARCH_EVAL_INDEX").expect("CAIRN_SEARCH_EVAL_INDEX");
-    // Given a database clone, the blended rankings are scored instead.
-    // Opened as the app serves it: `open_or_create` would empty a copy whose
-    // schema predates a pending index upgrade.
     if let Ok(db_path) = std::env::var("CAIRN_MEASURE_DB") {
         let index = SearchIndex::open_for_serving(&index_dir).expect("index opens");
         blended_report(&index, &db_path).await;
@@ -1200,7 +1072,6 @@ async fn live_ranking_report() {
         "the snapshot at {index_dir} holds no documents"
     );
     let set = eval_set();
-    // One untimed pass warms the page cache, as a live index is warm.
     rank_all(&index, &names, &set).await;
     let ranks = rank_all(&index, &names, &set).await;
     println!("queries.json, lexical ({} queries)\n", set.len());
@@ -1240,8 +1111,6 @@ async fn fixture_index() -> (tempfile::TempDir, SearchIndex, Names) {
     fixture_index_with(false).await
 }
 
-/// The corpus fixture, with the documents outside the database beside it
-/// when `outside` holds.
 async fn fixture_index_with(outside: bool) -> (tempfile::TempDir, SearchIndex, Names) {
     let corpus: Corpus = serde_json::from_str(&data("corpus.json")).expect("corpus.json parses");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1284,12 +1153,6 @@ async fn the_evaluation_set_keeps_its_top_three_accuracy() {
     );
 }
 
-/// The ranking guard for documents outside the database: with every help
-/// page and the repository's own text files in the index beside the corpus,
-/// the record list keeps its floor. Records and outside documents are scored
-/// on their own statistics and a records search never returns an outside
-/// one, so the list is the corpus's alone. Before that rule, the same fixture
-/// fell to 14/50 top-3 (19/50 with the outside kinds only filtered out).
 #[tokio::test]
 async fn the_record_list_keeps_its_floor_beside_documents_outside_the_database() {
     let (_dir, index, names) = fixture_index_with(true).await;
@@ -1304,11 +1167,6 @@ async fn the_record_list_keeps_its_floor_beside_documents_outside_the_database()
     );
 }
 
-/// The specimen's shape: `antigravity autooptimization yardstick` over a
-/// note that holds the two real words once each, a chat turn saying
-/// `yardstick` eight times, one saying `Antigravity` eight times, three
-/// release reviews and a licensing tenet about Antigravity. `autooptimization`
-/// is the searcher's own spelling and no document holds it.
 async fn specimen_index(
     background: usize,
     background_body: &str,
@@ -1386,7 +1244,6 @@ async fn specimen_index(
     (dir, index)
 }
 
-/// The specimen query puts the note first and says why.
 async fn assert_the_note_ranks_first(index: &SearchIndex) {
     let note = "cairn://p/cairn/hillclimbing/db/journal/50";
     let names = Names::default();
@@ -1415,14 +1272,10 @@ async fn assert_the_note_ranks_first(index: &SearchIndex) {
 
 #[tokio::test]
 async fn the_note_holding_both_words_outranks_repetition_of_either() {
-    // A large corpus beside them, so the two words are as rare as they are live.
     let (_dir, index) = specimen_index(10_000, &vec![FILLER; 50].join(" ")).await;
     assert_the_note_ranks_first(&index).await;
 }
 
-/// A new install's corpus: a few hundred documents, where one in a thousand
-/// is under one document and only the absolute floor makes a word count.
-/// Filler every document holds still does not count.
 #[tokio::test]
 async fn a_corpus_of_a_few_hundred_documents_counts_its_rare_words_and_not_its_filler() {
     let filler = "when the run is done we read what of it was kept and the rest is not";

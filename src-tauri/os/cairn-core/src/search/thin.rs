@@ -1,4 +1,3 @@
-//! Thinness is lexical coverage, not the number of disjunctive hits.
 use cairn_db::storage::QueryTerms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +68,6 @@ mod tests {
             ("yardstick", true, true),
         ]);
         assert_eq!(thin(&missing, [5].into_iter()), Some(ThinReason::DeadWord));
-        // Both words are common; split coverage among places does not make this thin.
         let leading_searches = terms(&[("leading", true, false), ("searches", true, false)]);
         assert_eq!(thin(&leading_searches, [1, 2].into_iter()), None);
     }

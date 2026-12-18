@@ -1,14 +1,3 @@
-//! The search resources: `cairn://search`, `cairn://p/P/search` and the
-//! home-relative `cairn:~/search`.
-//!
-//! Both reads answer from one corpus, the search index and its metadata file.
-//! `?q=` ranks documents lexically, and the semantic lane joins only on a bare
-//! `&semantic`. `?sql=` runs one read-only statement over curated views of the
-//! metadata, with index matches joined in through `hits()` ([`super::sql`]).
-//!
-//! No name is ever stored. Each request reads the live project keys and thread
-//! names and joins them onto the stored URI tails, so a rename shows at once.
-
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -33,18 +22,13 @@ use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Hits a ranked read returns by default, and at most.
 const DEFAULT_HITS: usize = 20;
 const MAX_HITS: usize = 100;
 
-/// The filter grammar `?q=` and `hits()`'s second argument share.
 pub(super) const FILTER_KEYS: &[&str] = &[
     "kind", "since", "until", "issue", "thread", "role", "in", "authored",
 ];
 
-/// The deepest a model-facing ranked read pages: each page re-ranks from the
-/// top, so the candidates it reads grow with `offset`. A read from code may
-/// page as deep as it asks.
 const MAX_RANKED_OFFSET: usize = 900;
 
 const RANKED_KEYS: &[&str] = &[
@@ -53,9 +37,6 @@ const RANKED_KEYS: &[&str] = &[
 ];
 const SQL_KEYS: &[&str] = &["sql", "offset", "limit", "project"];
 
-/// The public kinds, each once, in the order of the content-type enumeration
-/// they come from. The contract's `kind` help (`SEARCH_KIND_VALUES`) is held
-/// to this list by `the_kind_help_lists_every_public_kind`.
 pub(super) fn kinds() -> Vec<&'static str> {
     let mut kinds = Vec::new();
     for content_type in SearchContentType::ALL {
@@ -67,28 +48,19 @@ pub(super) fn kinds() -> Vec<&'static str> {
     kinds
 }
 
-/// Where one read searches. Every document in scope matches `project_ids`;
-/// a thread or issue scope narrows that by one more term.
 pub(super) struct Scope {
-    /// `project cairn`, `thread cairn/harness`, `issue cairn/8026`, `the workspace`.
     pub label: String,
-    /// The index's project restriction. A project or workspace scope includes
-    /// the empty id, which holds workspace posts.
     pub project_ids: Vec<String>,
-    /// The one project the scope sits in, `(id, key)`, when there is one.
     pub project: Option<(String, String)>,
     pub thread_id: Option<String>,
-    /// `(issue id, number)`.
     pub issue: Option<(String, i64)>,
 }
 
 impl Scope {
-    /// The project this search names, when it names one.
     pub(super) fn searched_project(&self) -> Option<&str> {
         self.project.as_ref().map(|(id, _)| id.as_str())
     }
 
-    /// What kind of scope this is, as `search_reads.scope_kind` records it.
     pub(super) fn kind(&self) -> &'static str {
         if self.thread_id.is_some() {
             "thread"
@@ -101,10 +73,6 @@ impl Scope {
         }
     }
 
-    /// The scope as a predicate over `search_documents` aliased `alias`. A
-    /// thread or issue scope takes a document filed under it as its own or as
-    /// one of its parties' (`search_document_parties`), each half seeking its
-    /// index.
     pub(super) fn sql_predicate(&self, alias: &str) -> String {
         if let Some(thread_id) = &self.thread_id {
             let thread = sql_literal(thread_id);
@@ -133,12 +101,10 @@ impl Scope {
     }
 }
 
-/// A SQL string literal.
 pub(super) fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// The live `{id -> name}` maps a stored URI tail is joined onto.
 #[derive(Default)]
 pub(super) struct Names {
     pub projects: HashMap<String, String>,
@@ -167,8 +133,6 @@ impl Names {
         })
     }
 
-    /// A metadata row's URI under today's names; `None` when its project or
-    /// thread is gone.
     pub(super) fn uri(
         &self,
         row: &SearchDocumentMeta,
@@ -194,9 +158,6 @@ impl Names {
     }
 }
 
-/// Read one page of a search resource: hits for `q=`, rows for `sql=`, which
-/// the read view continues in those records. `Err` carries a refusal or
-/// failure, which the read batch renders as a failed segment.
 pub async fn page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -294,9 +255,6 @@ fn param<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
         .map(|p| p.value.as_str())
 }
 
-/// `offset` (records to skip), 0 when absent. A model-facing read passes its
-/// `max` and is refused past it with `why`; a read from code passes `None`
-/// and may skip any number.
 pub(super) fn parse_offset(
     params: &[QueryParam],
     max: Option<usize>,
@@ -315,10 +273,6 @@ pub(super) fn parse_offset(
     }
 }
 
-/// `limit` for a read made for `limits`; `None` is every record. A
-/// model-facing read takes `default` when it names none and is refused past
-/// `max`, naming the maximum, never quietly clamped. A read from code takes
-/// every record unless it names a limit, which is then honored exactly.
 pub(super) fn parse_limit(
     params: &[QueryParam],
     limits: ReadLimits,
@@ -345,8 +299,6 @@ pub(super) fn parse_limit(
 }
 
 pub(super) async fn project_by_key(db: &LocalDb, key: &str) -> Result<(String, String), String> {
-    // The project step of every address (`address_lookup::PROJECT_BY_KEY`):
-    // a key is canonicalized once, then fetched through the unique key.
     let canonical = cairn_uri::canonical_project(key);
     let row = db
         .read(move |conn| {
@@ -477,7 +429,6 @@ async fn resolve_scope(
     }
 }
 
-/// One filter set in the grammar `?q=` and `hits()` share.
 #[derive(Debug, Default)]
 pub(super) struct FilterArgs {
     kinds: Option<Vec<String>>,
@@ -491,8 +442,6 @@ pub(super) struct FilterArgs {
 }
 
 impl FilterArgs {
-    /// Parse `(key, value)` pairs; `context` names where they came from in a
-    /// refusal (`q=`, `hits()`).
     pub(super) fn parse<'a>(
         pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
         context: &str,
@@ -569,7 +518,6 @@ impl FilterArgs {
         Ok(args)
     }
 
-    /// Whether these filters name thread-database content.
     pub(super) fn names_thread_rows(&self) -> bool {
         self.kinds
             .as_ref()
@@ -577,7 +525,6 @@ impl FilterArgs {
     }
 }
 
-/// The index filters for `args` inside `scope`, under `grant`.
 pub(super) async fn index_filters(
     db: &LocalDb,
     scope: &Scope,
@@ -629,7 +576,6 @@ pub(super) async fn index_filters(
     })
 }
 
-/// `issue=` as a number in the scope's project, or as an issue URI.
 async fn resolve_issue_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<String, String> {
     if raw.starts_with("cairn:") {
         let Some(CairnResource::Issue { project, number }) = parse_uri(raw) else {
@@ -651,7 +597,6 @@ async fn resolve_issue_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<Str
     issue_by_number(db, project_id, key, number).await
 }
 
-/// `thread=` as a name in the scope's project, or as a thread URI.
 async fn resolve_thread_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<String, String> {
     if raw.starts_with("cairn:") {
         let Some((project, home)) = parse_uri(raw).as_ref().and_then(cairn_uri::thread_root) else {
@@ -667,12 +612,9 @@ async fn resolve_thread_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<St
             "thread={raw} needs one project in scope; give the thread's URI (cairn://p/PROJECT/{raw})"
         ));
     };
-    // A bare name is a top-level thread's; a child is named by its URI.
     thread_by_home(db, project_id, key, &cairn_uri::ThreadHome::top(raw)).await
 }
 
-/// One rendered hit: a document, a stretch of one conversation's turns, or
-/// an artifact across its versions.
 #[derive(Clone)]
 pub(super) struct Place {
     uri: String,
@@ -680,33 +622,16 @@ pub(super) struct Place {
     created_at: i64,
     role: String,
     turns: Option<(i64, i64)>,
-    /// The first and last hit's time of a stretch whose hits carry no turn
-    /// numbers: what tells two stretches of one thread's chat apart.
     span_time: Option<(i64, i64)>,
     matches: usize,
-    /// The document's indexed title: a name for some kinds, a kind label for
-    /// others (see [`hit_name`]).
     title: String,
     snippet: Excerpt,
     rank: f64,
-    /// The query words the place holds (bit `i` is word `i` of the query's
-    /// terms); a stretch holds every word any of its turns holds, an artifact
-    /// the words of its best-ranked version.
     matched: u64,
-    /// When the best match is in an artifact version older than its current
-    /// one: that version's time.
     earlier_version: Option<i64>,
-    /// The job a conversation's place belongs to: what tells two stretches
-    /// of one conversation apart from stretches of two.
     job_id: Option<String>,
-    /// A file hit whose path the caller's branch changed: the indexed text is
-    /// the default branch's, not the caller's.
     changed_on_branch: bool,
-    /// An issue's id, for an issue's place: what its duplicate closures are
-    /// recorded under.
     issue_id: Option<String>,
-    /// The source keys of the documents whose words the place counts: a
-    /// stretch's hits, an artifact's chosen version, or the one document.
     keys: Vec<String>,
 }
 
@@ -739,16 +664,6 @@ impl Place {
         }
     }
 
-    /// One artifact's matching versions as one place: the best-ranked
-    /// version's excerpt, rank and words, every version's match counted, and
-    /// the current version's time, labelled with the matched version's when
-    /// that one is older. `newest` is the newest version's time at the URI.
-    ///
-    /// Only the best version's words count: a plan revised ten times holds,
-    /// across its versions, words no one version held, and the place shows
-    /// that version's excerpt. The best is chosen as places are ordered
-    /// (`tiers`, then relevance), so a version holding the query's identifier
-    /// is never passed over for a more relevant one that only shares its words.
     fn versions(members: &[&Member<'_>], newest: Option<i64>, tiers: Tiers) -> Option<Self> {
         let best = members.iter().max_by(|a, b| {
             tiers
@@ -766,9 +681,6 @@ impl Place {
         Some(place)
     }
 
-    /// A stretch of one conversation: the peak hit's place and excerpt, the
-    /// matches merged into it, and the turns it covers (or, when its hits are
-    /// unnumbered, the time it covers).
     fn span(members: &[&Member<'_>]) -> Option<Self> {
         let peak = members
             .iter()
@@ -799,9 +711,6 @@ impl Place {
     }
 }
 
-/// `members`, sorted by time, cut wherever consecutive hits are more than
-/// [`SPAN_TIME_GAP`] apart: the stretches of a conversation with no turn
-/// numbers.
 fn stretches<'m, 'a>(members: &'m [Member<'a>]) -> Vec<Vec<&'m Member<'a>>> {
     let mut out: Vec<Vec<&Member<'a>>> = Vec::new();
     for member in members {
@@ -819,14 +728,10 @@ fn stretches<'m, 'a>(members: &'m [Member<'a>]) -> Vec<Vec<&'m Member<'a>>> {
     out
 }
 
-/// A lexical search's places and the words it searched for.
 pub(super) struct Lexical {
     places: Vec<Place>,
     terms: QueryTerms,
-    /// Every document the query matched, past the depth it ranked to too.
     matched: usize,
-    /// Whether the places come from every matching document: the ranking
-    /// reached no depth cap, so their count is the read's whole total.
     complete: bool,
 }
 
@@ -855,7 +760,6 @@ impl Place {
 
 #[cfg(test)]
 impl Lexical {
-    /// Its places, in rank order, and the words it searched for.
     pub(super) fn into_parts(self) -> (Vec<Place>, QueryTerms) {
         (self.places, self.terms)
     }
@@ -864,7 +768,6 @@ impl Lexical {
         self.places.iter().map(|place| place.uri.as_str())
     }
 
-    /// Each place's address and when it was written, in rank order.
     pub(super) fn dated(&self) -> impl Iterator<Item = (&str, i64)> {
         self.places
             .iter()
@@ -875,20 +778,15 @@ impl Lexical {
         &self.terms
     }
 
-    /// Whether its places come from every matching document.
     pub(super) fn complete(&self) -> bool {
         self.complete
     }
 
-    /// The note stating the matching rule for these places.
     pub(super) fn rule(&self) -> Option<String> {
         matching_rule(&self.terms, &self.places)
     }
 }
 
-/// The text lane: rank `query` lexically within `project_ids` (at the depth
-/// `filters.limit` sets), the index's hits as places, each artifact with its
-/// version provenance.
 pub(super) async fn lexical(
     index: &SearchIndex,
     names: &Names,
@@ -957,8 +855,6 @@ async fn lexical_places(
     ))
 }
 
-/// The bits of a query's terms that order places before relevance: its
-/// counted identifiers (`exact`), then its distinctive words (`counted`).
 #[derive(Debug, Clone, Copy, Default)]
 struct Tiers {
     exact: u64,
@@ -973,7 +869,6 @@ impl Tiers {
         }
     }
 
-    /// A place's (identifiers held, distinctive words held).
     fn held(self, matched: u64) -> (u32, u32) {
         (
             (matched & self.exact).count_ones(),
@@ -982,11 +877,6 @@ impl Tiers {
     }
 }
 
-/// The matching rule a lexical read applied, as one note below its results:
-/// with two or more distinctive words, whether some place holds all of them
-/// (they rank first) or none does (the places holding most rank first); and
-/// which words no document holds at all, which took no part. `None` when the
-/// rule says nothing a reader would not assume.
 fn matching_rule(terms: &QueryTerms, places: &[Place]) -> Option<String> {
     let counted = terms.counted_mask();
     let mut parts = Vec::new();
@@ -1010,27 +900,11 @@ fn matching_rule(terms: &QueryTerms, places: &[Place]) -> Option<String> {
     (!parts.is_empty()).then(|| format!("Ranked: {}.", parts.join("; ")))
 }
 
-/// An artifact hit's time and provenance, the one rule both read paths use:
-/// the current version's time, and the matched version's when it is older.
 fn version_time(matched: i64, newest: Option<i64>) -> (i64, Option<i64>) {
     let current = newest.map_or(matched, |newest| newest.max(matched));
     (current, (matched < current).then_some(matched))
 }
 
-/// Index hits as places: one per document, except that a conversation's
-/// adjacent turns (or, unnumbered, its hits within [`SPAN_TIME_GAP`] of each
-/// other) merge into one stretch and an artifact's versions (each its own
-/// document, all sharing its URI) merge into one hit. A hit whose metadata
-/// row is missing (not yet drained) or whose project is gone has no address
-/// and is dropped. `newest_versions` maps an artifact to its newest version's
-/// time.
-///
-/// A place holding more of the query's identifiers (`tiers.exact`) ranks
-/// first; then a place holding more of its distinctive words
-/// (`tiers.counted`) ranks above one holding fewer, however often the fewer
-/// repeat; relevance orders places that hold as many. A stretch counts every
-/// word and identifier any of its members holds; an artifact counts its best
-/// version's.
 fn places(
     hits: Vec<SearchIndexHit>,
     rows: &HashMap<String, SearchDocumentMeta>,
@@ -1050,7 +924,6 @@ fn places(
     out
 }
 
-/// Index hits as places, unordered: see [`places`].
 fn gathered(
     hits: Vec<SearchIndexHit>,
     rows: &HashMap<String, SearchDocumentMeta>,
@@ -1076,8 +949,6 @@ fn gathered(
                 .or_default()
                 .push(member);
         } else if row.kind == "chat_turn" {
-            // A turned hit merges within its job by turn distance; a turnless
-            // one within its conversation, which its URI names, by time.
             let conversation = match (&row.job_id, row.turn) {
                 (Some(job_id), Some(_)) => format!("job:{job_id}"),
                 _ => format!("uri:{}", member.uri),
@@ -1123,18 +994,10 @@ fn gathered(
     out
 }
 
-/// Each closed duplicate in `places` placed directly below the issue it was
-/// closed into, when that issue is also among them and ranked lower: the
-/// owner takes the duplicate's position. `owners` maps a duplicate's address
-/// to its owner's. A duplicate whose owner is not among `places` keeps its
-/// position, since its own read names the owner. This is the last ordering a
-/// ranked read applies, after fusion, so plain and blended reads both obey it.
 pub(super) fn owners_first(places: &mut Vec<Place>, owners: &HashMap<String, String>) {
     if owners.is_empty() {
         return;
     }
-    // A chain (A closed into B, B into C) settles in at most one move per
-    // link; the bound only guards a malformed map.
     let mut moves = 0;
     let mut at = 0;
     while at < places.len() && moves <= places.len() * places.len() {
@@ -1153,9 +1016,6 @@ pub(super) fn owners_first(places: &mut Vec<Place>, owners: &HashMap<String, Str
     }
 }
 
-/// The closed duplicates among `places` whose owner is also among them, by
-/// address: what [`owners_first`] reorders. A failed read leaves the order as
-/// it is.
 async fn duplicate_owners(db: &LocalDb, places: &[Place]) -> HashMap<String, String> {
     let uris: HashMap<&str, &str> = places
         .iter()
@@ -1182,9 +1042,6 @@ async fn duplicate_owners(db: &LocalDb, places: &[Place]) -> HashMap<String, Str
     }
 }
 
-/// The query words `text` holds, as the index's analyzer reads both: bit `i`
-/// is word `i` of `terms`, a word is held in any of its one-word forms, and a
-/// prefix word matches as a prefix.
 fn matched_in(index: &SearchIndex, terms: &QueryTerms, text: &str) -> u64 {
     let Ok(tokens) = index.analyze(text) else {
         return 0;
@@ -1203,11 +1060,6 @@ fn matched_in(index: &SearchIndex, terms: &QueryTerms, text: &str) -> u64 {
         .fold(0, |mask, (bit, _)| mask | 1 << bit)
 }
 
-/// The semantic lane's turns as places, best first: each turn the place the
-/// text lane would give it, adjacent turns of one job merged the same way,
-/// each holding the query words its excerpt holds. A turn whose event the
-/// index has no row for has no address and is dropped, as a text hit would
-/// be.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn semantic_places(
     db: &LocalDb,
@@ -1248,28 +1100,19 @@ pub(super) async fn semantic_places(
     out
 }
 
-/// The ranked read's order between two hits given as ((identifiers held,
-/// distinctive words held), relevance, time): more identifiers first, then
-/// more words, then relevance, then the newer.
 fn coverage_first(a: ((u32, u32), f64, i64), b: ((u32, u32), f64, i64)) -> std::cmp::Ordering {
     b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.cmp(&a.2))
 }
 
-/// One issue a lexical search found: the query words it holds, how many of
-/// the query's distinctive words that is, and the index's relevance, which
-/// orders issues holding as many.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueMatch {
     pub issue_id: String,
-    /// Bit `i` is word `i` of [`IssueMatches::terms`].
     pub matched: u64,
     pub covered: u32,
     pub rank: f64,
     pub created_at: i64,
 }
 
-/// A lexical search's issues, in the ranked read's order, and the words it
-/// searched for, each with how many documents hold it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IssueMatches {
     pub matches: Vec<IssueMatch>,
@@ -1277,9 +1120,6 @@ pub struct IssueMatches {
 }
 
 impl IssueMatches {
-    /// The bits of the words fewer than `share` of the indexed documents hold
-    /// (and some document does). At the ranked read's own share this is its
-    /// distinctive words.
     pub fn rare_mask(&self, share: f64) -> u64 {
         let ceiling = share * self.terms.num_docs as f64;
         self.terms
@@ -1291,13 +1131,6 @@ impl IssueMatches {
     }
 }
 
-/// The issue documents of `project_ids` that a lexical search for `query`
-/// finds, at most `depth` of them, ordered as `q=` orders places. `until`
-/// bounds the documents' time and `exclude_keys` (source keys) leaves
-/// documents out, both inside the index query, before its limit.
-///
-/// This is the index's own work and it is synchronous: an async caller runs it
-/// off its runtime's workers.
 pub fn issue_matches(
     index: &SearchIndex,
     query: &str,
@@ -1341,14 +1174,8 @@ pub fn issue_matches(
     Ok(IssueMatches { matches, terms })
 }
 
-/// The most outside-the-database hits the section after the list shows.
-/// The ranking evaluation's queries all want records, so this length is not
-/// yet fitted to cases whose answer is a file, help page or definition; the
-/// offline measurement (cairn/9032) reports how often such an answer lands
-/// in the section's top 1, 3 and 5.
 const SECTION_LENGTH: usize = 5;
 
-/// The public kinds outside the database, in their enumeration's order.
 fn outside_kind_names() -> Vec<&'static str> {
     let mut names = Vec::new();
     for content_type in SearchContentType::ALL
@@ -1363,11 +1190,6 @@ fn outside_kind_names() -> Vec<&'static str> {
     names
 }
 
-/// Split `filters`' kinds into the list's and the section's. With no kinds
-/// named, the list is records and the section every outside kind the grant
-/// admits; with only outside kinds named, they are the list and there is no
-/// section; with both, the records are the list and the named outside kinds
-/// the section. Returns the section's internal content types.
 fn split_outside_kinds(filters: &mut SearchFilters, grant: &SearchGrant) -> Option<Vec<String>> {
     let is_outside = |content_type: &String| {
         content_type
@@ -1394,7 +1216,6 @@ fn split_outside_kinds(filters: &mut SearchFilters, grant: &SearchGrant) -> Opti
     (!section.is_empty()).then_some(section)
 }
 
-/// The section's filters: the read's own, narrowed to `types`.
 async fn filters_for_section(
     args: &FilterArgs,
     scope: &Scope,
@@ -1408,7 +1229,6 @@ async fn filters_for_section(
     Ok(filters)
 }
 
-/// The documents outside the database that match a read, after its list.
 struct OutsideSection {
     places: Vec<Place>,
     total: usize,
@@ -1439,8 +1259,6 @@ impl OutsideSection {
     }
 }
 
-/// Rank the outside kinds on their own statistics, as an outside search,
-/// held to what `read` serves this caller. `None` when nothing matches.
 async fn outside_section(
     orch: &Orchestrator,
     grant: &SearchGrant,
@@ -1458,16 +1276,11 @@ async fn outside_section(
     Ok((!places.is_empty()).then_some(OutsideSection { places, total }))
 }
 
-/// The path of a `file:PATH?branch=main` hit address.
 fn file_hit_path(uri: &str) -> Option<&str> {
     let path = uri.strip_prefix("file:")?;
     Some(path.split_once('?').map_or(path, |(path, _)| path))
 }
 
-/// Hold file hits to what `read` serves this caller now: a path a read
-/// predicate refuses (a deny entry added after it was indexed) is dropped,
-/// and an idempotent delete of its document is queued; a path the caller's
-/// branch changed is marked.
 async fn check_file_places(orch: &Orchestrator, grant: &SearchGrant, places: &mut Vec<Place>) {
     let Some(files) = &grant.files else {
         places.retain(|place| place.kind != grant::FILE_KIND);
@@ -1495,12 +1308,6 @@ async fn check_file_places(orch: &Orchestrator, grant: &SearchGrant, places: &mu
     });
 }
 
-/// Whether two places are the same stretch of one conversation, or the same
-/// document. Both lanes merge adjacent turns with the same rule but merge
-/// different turns, so two stretches of one job are one place when their
-/// ranges touch within the gap that built them. Unnumbered stretches of one
-/// conversation share its URI, and are one place when their times touch
-/// within [`SPAN_TIME_GAP`].
 fn same_place(a: &Place, b: &Place) -> bool {
     if a.uri == b.uri {
         return match (a.span_time, b.span_time) {
@@ -1523,24 +1330,11 @@ fn same_place(a: &Place, b: &Place) -> bool {
     }
 }
 
-/// How a blended read orders the text lane's places together with the
-/// semantic lane's. The lanes score in units that cannot be combined (word
-/// coverage and a Tantivy score against a cosine), so every rule works from
-/// coverage and positions. Which rule ships is measured, not assumed: the
-/// evaluation scores each against the text ranking alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fusion {
-    /// Places holding every counted word first, in the text lane's order;
-    /// then reciprocal rank over both lanes' positions for everything else.
     CoverageFirst,
-    /// Coverage tiers, most words first, with reciprocal rank inside each.
-    /// A place holding none of the words sits below every place holding
-    /// one, so it cannot reach a meaning-only match: a comparison point.
-    // The evaluation scores every candidate until the default is settled on
-    // one (cairn/9031's Change C), which deletes the others.
     #[cfg_attr(not(test), allow(dead_code))]
     CoverageTiers,
-    /// Reciprocal rank over both lanes' positions, nothing else.
     #[cfg_attr(not(test), allow(dead_code))]
     Reciprocal,
 }
@@ -1558,15 +1352,8 @@ impl Fusion {
     }
 }
 
-/// The rule a blended read uses until the evaluation settles one.
 pub(super) const BLENDED: Fusion = Fusion::CoverageFirst;
 
-/// The text lane's places and the semantic lane's, in one order under
-/// `rule`. A place both found keeps the text lane's row: its excerpt is the
-/// passage that matched. With no semantic places the text order is returned
-/// as it came. Ties fall to the better single position, then to the text
-/// lane, then to the newer place and the address, so one corpus and one query
-/// always give one order.
 pub(super) fn fuse(
     text: Vec<Place>,
     meaning: Vec<Place>,
@@ -1661,9 +1448,6 @@ async fn ranked(
         "a ranked read re-ranks from the top for every page, so narrow the search (kind=, \
          since=, issue=, thread=) instead of paging deeper",
     )?;
-    // One place past the page says whether more follow; a read with no limit
-    // wants every place. A search ranks at least as deep as it keeps, so its
-    // later pages read from the record.
     let wanted = limit.map(|limit| {
         offset
             .saturating_add(limit)
@@ -1695,13 +1479,8 @@ async fn ranked(
     filters
         .exclude_keys
         .extend(super::asking_turn_keys(orch, request).await);
-    // Records and documents outside the database are two rings, never one
-    // list: the records rank as they always have, and the outside kinds
-    // follow in their own section. Naming only outside kinds makes them the
-    // list.
     let section_types = split_outside_kinds(&mut filters, grant);
 
-    // Asking for files and finding none because of who is asking says so.
     let no_files = args
         .kinds
         .as_ref()
@@ -1710,8 +1489,6 @@ async fn ranked(
 
     let mut timing = SearchTiming::starting_at(started);
     filters.limit = candidate_limit(&filters, wanted, limits);
-    // Blended: the semantic lane starts first, so its query embeds while the
-    // text lane ranks, and one deadline from the read's start bounds it.
     let pending = match (semantic, semantic_applies(&filters)) {
         (true, true) => Some(
             SemanticLane {
@@ -1737,8 +1514,6 @@ async fn ranked(
     timing.lexical_ms = Some(elapsed_ms(lexical_started));
     let rule = matching_rule(&lexical.terms, &lexical.places);
     let complete = lexical.complete;
-    // Whether the text lane found little enough that the web is asked too:
-    // judged on the words, in either mode.
     let thin = super::thin::thin(
         &lexical.terms,
         lexical.places.iter().map(|place| place.matched),
@@ -1746,8 +1521,6 @@ async fn ranked(
     let counted = lexical.terms.counted_mask();
     let mut places = match pending {
         None => lexical.places,
-        // Nothing matched the words: the lane's relevance guard (see
-        // `super::search_content_scoped`), which is silence, not a decline.
         Some(pending) if lexical.places.is_empty() => {
             pending.abandon();
             lexical.places
@@ -1778,12 +1551,7 @@ async fn ranked(
     let lexical_only = timing.decline.filter(|_| semantic);
     let meaning_ranked = semantic && lexical_only.is_none();
     check_file_places(orch, grant, &mut places).await;
-    // A meaning lane has no total, and a text lane that stopped at its depth
-    // has not counted the places past it.
     let total = (complete && !meaning_ranked).then_some(places.len());
-    // The section shows on the first page only; later pages page the list.
-    // Authored search reads delivery evidence in conversations, so it has
-    // no outside section.
     let section = match (offset, section_types) {
         (0, Some(types)) if args.authored.is_none() => {
             outside_section(
@@ -1804,7 +1572,6 @@ async fn ranked(
     let page = &places[offset.min(places.len())..end];
     let records = orch.search_records();
     let id = records.mint(&orch.db.local);
-    // What the addresses do not say, below the results.
     let notes: Vec<String> = [
         rule,
         uncounted_note(total, more, !page.is_empty(), meaning_ranked).map(str::to_string),
@@ -1828,7 +1595,6 @@ async fn ranked(
     if let Some(section) = section {
         body.push_str(&section.render());
     }
-    // Authored search asks about private delivery evidence, not the web.
     if let Some(reason) = thin.filter(|_| args.authored.is_none()) {
         match super::outbound::check(orch, request, scope, params, query).await {
             Ok(()) => {
@@ -1920,9 +1686,6 @@ async fn ranked(
     })
 }
 
-/// A ranked read's filters as a canonical, encoded query string, in
-/// [`FILTER_KEYS`] order followed by any flags, such as `kind=post&semantic&local`.
-/// Appended to the scope address it reads back as the same filters.
 pub(super) fn canonical_filters(params: &[QueryParam], semantic: bool) -> String {
     let filters: Vec<QueryParam> = FILTER_KEYS
         .iter()
@@ -1948,9 +1711,6 @@ pub(super) fn canonical_filters(params: &[QueryParam], semantic: bool) -> String
     out
 }
 
-/// Said under a page that shows hits, has no further page and no total: the
-/// header then states no count, so this note says the list is not every
-/// match. With a further page, the header's `more follow` says it.
 fn uncounted_note(
     total: Option<usize>,
     more: bool,
@@ -1967,10 +1727,6 @@ fn uncounted_note(
     })
 }
 
-/// The page's text and the body line each hit ends on. The body starts with
-/// the hits, numbered from `offset + 1`; `notes` (the matching rule, why a
-/// blended read answered from text alone) follow them. An empty page says
-/// so, then its notes and `empty_hint`.
 fn render_places(
     places: &[Place],
     offset: usize,
@@ -2010,8 +1766,6 @@ fn render_places(
     (out, unit_ends)
 }
 
-/// A ranked place's first line after its number: [`row_head`] with the
-/// facets only a live ranking knows.
 fn place_head(place: &Place) -> String {
     let mut facets = Vec::new();
     if let Some(matched) = place.earlier_version {
@@ -2051,11 +1805,6 @@ fn place_head(place: &Place) -> String {
     head
 }
 
-/// A place's excerpt line, unless the row's name already says it: an excerpt
-/// within the name as shown is left out, and one that opens with the shown
-/// name followed by a word boundary (a tenet's body starts with its
-/// statement) loses that opening. A name cut short is compared as shown, so
-/// a match past the cut keeps its excerpt.
 fn place_excerpt(place: &Place) -> Option<String> {
     let text = place.snippet.text.as_str();
     if text.is_empty() {
@@ -2077,35 +1826,22 @@ fn place_excerpt(place: &Place) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_string())
 }
 
-/// The kinds whose indexed title is the thing's own name: an issue's title, a
-/// tenet's statement, a post's title, a message's sender and recipients, a
-/// file's path, a help page's label, a definition's `name: description`, an
-/// artifact's title (its type when it has none, which its `/artifact`
-/// address does not say). Every other kind's title only labels the kind
-/// (`User Comment`, a turn's event type).
 const NAMED_KINDS: &[&str] = &[
     "issue", "tenet", "post", "message", "file", "help", "skill", "agent", "recipe", "workflow",
     "response", "route", "artifact",
 ];
 
-/// The longest name a row shows, in characters, so the time after it stays
-/// on screen.
 const NAME_CHARS: usize = 130;
 
 fn collapsed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A hit's name for its row: its title, when its kind's title is a name and
-/// the address does not already say it (a file's path, a help page's id).
 fn hit_name(kind: &str, title: &str, uri: &str) -> Option<Excerpt> {
     if !NAMED_KINDS.contains(&kind) {
         return None;
     }
     let title = collapsed(title);
-    // An untitled post is indexed under the kind's own label. An artifact's
-    // `/artifact` address never says its title, so a title that happens to
-    // appear in it (`build` at `…/builder/artifact`) is still its name.
     if title.is_empty()
         || (kind == "post" && title == "Post")
         || (kind != "artifact" && uri.contains(&title))
@@ -2116,10 +1852,6 @@ fn hit_name(kind: &str, title: &str, uri: &str) -> Option<Excerpt> {
     (!name.passage().is_empty()).then_some(name)
 }
 
-/// Whether `uri` addresses `kind`'s own resource, and so names the kind. The
-/// index falls back to an issue's or project's address for a comment without
-/// its number, a message without its own, and the like; such a row says its
-/// kind.
 pub(super) fn address_names_kind(kind: &str, uri: &str) -> bool {
     use cairn_uri::ResourceKind as R;
     if kind == grant::FILE_KIND {
@@ -2154,9 +1886,6 @@ pub(super) fn address_names_kind(kind: &str, uri: &str) -> bool {
     }
 }
 
-/// A hit's first line after its number, the one shape every search listing
-/// shares: its address, its name when it has one the address does not say,
-/// its kind only when the address does not name it, its time, and `facets`.
 pub(super) fn row_head(
     uri: &str,
     kind: &str,
@@ -2182,14 +1911,10 @@ pub(super) fn row_head(
     head
 }
 
-/// Host-local, zone-labelled time for a document's `created_at`, which the
-/// index stores in epoch seconds for every kind.
 pub(super) fn format_time(created_at: i64) -> String {
     crate::clock::stamp(created_at).unwrap_or_else(|| created_at.to_string())
 }
 
-/// Redacts registered secrets from text search renders: every excerpt, body
-/// and row crosses out of the corpus through here.
 pub(super) struct Scrubber {
     snapshot: std::sync::Arc<cairn_common::security::registry::RegistrySnapshot>,
 }
@@ -2213,7 +1938,6 @@ impl Scrubber {
 mod local_time_tests {
     use super::*;
 
-    /// Three stored versions of one plan, the newest at 30.
     fn versions(hits: &[(&str, f64, i64)]) -> String {
         let row = |key: &str, created_at: i64| SearchDocumentMeta {
             key: key.to_string(),
@@ -2296,9 +2020,6 @@ mod local_time_tests {
         assert!(!current.contains("earlier version"), "{current}");
     }
 
-    /// Project A's issue 7 and project B's issue 7 store one relative URI for
-    /// their builders' artifacts, as do two threads of A. Each artifact's
-    /// provenance is its own, on the text path and the fused path alike.
     #[tokio::test]
     async fn artifact_provenance_is_per_artifact_on_both_read_paths() {
         let db = cairn_core_base::storage::migrated_test_db("search-artifact-versions.db").await;
@@ -2345,11 +2066,8 @@ mod local_time_tests {
                 .collect()
         };
         for (query, expected) in [
-            // B's newer artifact at the same relative URI does not count.
             ("quill", vec![(150, None, 2)]),
-            // Only A's first version matches: labelled with A's own current.
             ("oldword", vec![(150, Some(100), 1)]),
-            // Thread Y's newer artifact at the same relative URI does not count.
             ("kestrel", vec![(100, None, 1)]),
         ] {
             let names = Names::load(&db).await.unwrap();
@@ -2362,8 +2080,6 @@ mod local_time_tests {
         }
     }
 
-    /// A ranked read records one `search_reads` row, under its caller, with
-    /// the phases it reached; when that write fails, the read still answers.
     #[tokio::test]
     async fn a_ranked_read_records_its_phases_and_survives_a_failed_record() {
         use cairn_core_base::db::DbState;
@@ -2451,9 +2167,6 @@ mod local_time_tests {
         assert_eq!(*hits, 1);
         assert_eq!(caller, &reads::caller_of(Some("run-bench")));
 
-        // Blended, with no resident index (and, here, possibly no credential):
-        // the text answer comes back as plain search gives it, with one note
-        // below it saying it is text only and why.
         let hits = |body: &str| -> Vec<String> {
             body.lines()
                 .filter(|line| {
@@ -2494,9 +2207,6 @@ mod local_time_tests {
         assert!(read.body.contains("cairn://p/a/7"), "{}", read.body);
     }
 
-    /// No kind named: records are the list and every outside kind the grant
-    /// admits is the section. Only outside kinds named: they are the list.
-    /// Both: the records are the list, the named outside kinds the section.
     #[test]
     fn outside_kinds_follow_the_list_in_their_own_section() {
         let run_less = SearchGrant::default();
@@ -2531,8 +2241,6 @@ mod local_time_tests {
         assert_eq!(filters.content_types, Some(vec!["issue".to_string()]));
     }
 
-    /// Hits and metadata rows for `places`: `(key, kind, uri_tail, rank,
-    /// created_at, matched)`; a `chat_turn` is unnumbered chat of thread `th`.
     fn gathered_places(hits: &[(&str, &str, &str, f64, i64, u64)], tiers: Tiers) -> Vec<Place> {
         let rows: HashMap<String, SearchDocumentMeta> = hits
             .iter()
@@ -2585,7 +2293,6 @@ mod local_time_tests {
         places(hits, &rows, &names, tiers, &HashMap::new(), None)
     }
 
-    /// Four distinctive words, bits 0 to 3.
     const FOUR: Tiers = Tiers {
         exact: 0,
         counted: 0b1111,
@@ -2653,7 +2360,6 @@ mod local_time_tests {
 
     #[test]
     fn an_artifact_keeps_the_version_holding_the_identifier() {
-        // Bit 4 is an identifier; the exact version is the less relevant one.
         let tiers = Tiers {
             exact: 0b1_0000,
             counted: 0b1111,
@@ -2702,7 +2408,6 @@ mod local_time_tests {
         owners_first(&mut text, &owners);
         assert_eq!(order(&text), ["owner", "dup", "orphan", "other"]);
 
-        // After fusion too: the meaning lane lifts the duplicate, not its owner.
         let text = vec![place("owner", 0b01, None), place("dup", 0b01, None)];
         let meaning = vec![place("dup", 0b01, None), place("near", 0, Some(9))];
         let mut fused = fuse(text, meaning, BOTH, BLENDED);
@@ -2711,7 +2416,6 @@ mod local_time_tests {
         let at = |uri: &str| order(&fused).iter().position(|u| *u == uri).unwrap();
         assert_eq!(at("dup"), at("owner") + 1);
 
-        // Only a closure that still stands is read.
         let db = cairn_core_base::storage::migrated_test_db("search-duplicate-owners.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
@@ -2754,8 +2458,6 @@ mod local_time_tests {
         );
     }
 
-    /// A place for the fusion tests: `matched` is its query words (bit per
-    /// word), `turn` makes it one turn of job `j`.
     fn place(uri: &str, matched: u64, turn: Option<i64>) -> Place {
         Place {
             uri: uri.to_string(),
@@ -2781,7 +2483,6 @@ mod local_time_tests {
         places.iter().map(|place| place.uri.as_str()).collect()
     }
 
-    /// Two words, bits 0 and 1.
     const BOTH: u64 = 0b11;
 
     #[test]
@@ -2792,9 +2493,7 @@ mod local_time_tests {
             order(&fuse(text(), meaning(), BOTH, Fusion::CoverageFirst)),
             ["both", "one", "near"]
         );
-        // A place both lanes found is one place, and keeps the text row.
         assert_eq!(fuse(text(), meaning(), BOTH, Fusion::Reciprocal).len(), 3);
-        // With nothing from the meaning lane the text order is untouched.
         assert_eq!(
             order(&fuse(text(), Vec::new(), BOTH, Fusion::CoverageFirst)),
             ["both", "one"]
@@ -2814,11 +2513,6 @@ mod local_time_tests {
         assert!(!same_place(&text, &other_job));
     }
 
-    /// The operator's specimen: a two-word query whose wanted place holds
-    /// neither word, among places that each hold one (some of them turns the
-    /// meaning lane also finds). Blended, the wanted place is in the top
-    /// five; ranked by coverage tiers it falls below every one-word place,
-    /// which is why that rule is only a comparison.
     #[test]
     fn a_meaning_only_match_for_two_words_it_holds_neither_of_reaches_the_top_five() {
         let text = || {
@@ -2888,8 +2582,6 @@ mod local_time_tests {
         );
     }
 
-    /// Every searchable kind's own address names it; the issue or project
-    /// address the index falls back to does not, except an issue's own.
     #[test]
     fn an_address_names_its_kind_only_when_it_is_that_kinds_own() {
         for content_type in SearchContentType::ALL {
@@ -2926,9 +2618,6 @@ mod local_time_tests {
         assert!(address_names_kind("skill", "cairn://p/c/skills/testing"));
     }
 
-    /// The rendered page: hits first, each led by its address and its name
-    /// when it has one; the kind only on an address that does not name it;
-    /// an excerpt the name already says left out; notes after the hits.
     #[test]
     fn a_page_leads_each_hit_with_its_address_and_name() {
         let excerpt = |text: &str| Excerpt {
@@ -3008,8 +2697,6 @@ mod local_time_tests {
         assert!(name.ends_with(" \u{2026}"), "{head}");
         assert!(name.chars().count() <= NAME_CHARS + 2, "{head}");
 
-        // A match past a long name's cut keeps its excerpt: the reader never
-        // saw that part of the name.
         let statement = format!("{}the quill clause", "word ".repeat(40));
         let past_cut = hit(
             "cairn://p/c/tenets/13",
@@ -3021,7 +2708,6 @@ mod local_time_tests {
             place_excerpt(&past_cut).as_deref(),
             Some("\u{2026} the quill clause")
         );
-        // A leading name is stripped only at a word boundary.
         let run = hit("cairn://p/c/43", "issue", "Run", "Runner startup failed");
         assert_eq!(
             place_excerpt(&run).as_deref(),
@@ -3030,8 +2716,6 @@ mod local_time_tests {
         let run = hit("cairn://p/c/43", "issue", "Run", "Run startup failed");
         assert_eq!(place_excerpt(&run).as_deref(), Some("startup failed"));
 
-        // An artifact is named by its title, and a `{title, body}` body that
-        // opens with that title does not repeat it.
         let pr = hit(
             "cairn://p/c/7/1/builder/artifact",
             "artifact",
@@ -3043,7 +2727,6 @@ mod local_time_tests {
             format!("cairn://p/c/7/1/builder/artifact  Widen search · {time}")
         );
         assert_eq!(place_excerpt(&pr).as_deref(), Some("the quill body"));
-        // A title the address happens to contain still names the artifact.
         let report = hit("cairn://p/c/7/1/builder/artifact", "artifact", "build", "");
         assert_eq!(
             place_head(&report),
@@ -3062,10 +2745,6 @@ mod local_time_tests {
         );
     }
 
-    /// A last page with no total says the list is not every match: a text
-    /// ranking cut at its depth whose places fit on one page, and any page
-    /// ranked by meaning. A counted page, a page with a continuation, and an
-    /// empty page say nothing.
     #[test]
     fn an_uncounted_last_page_says_it_is_not_every_match() {
         assert!(uncounted_note(None, false, true, false)

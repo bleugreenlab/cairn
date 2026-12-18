@@ -1,54 +1,28 @@
-//! What search covers: every table Cairn's database holds, classified.
-//!
-//! Search is meant to be the comprehensive first stop, so what it does not
-//! cover has to be a decision someone made, not an accident nobody noticed.
-//! [`SEARCH_CATALOG`] classifies every table the migrations create as indexed
-//! (and as which kind), deferred to a named follow-up, or never indexed and
-//! why. Each group names the row of `docs/search.md` ("What search covers")
-//! that describes it for a reader deciding where to look. The tests below
-//! hold the registry to the schema, to the index's triggers, to the public
-//! kinds and to that document, so a new table, a new trigger or a dropped
-//! doc row fails the build until it is classified.
-//!
-//! The catalog answers for tables; [`super::inventory`] answers for every
-//! address an agent can read, resource kinds and sources outside the
-//! database alike.
-
 use cairn_core_base::storage::retention::is_thread_namespace;
 
-/// Why a table is never indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// Secrets or credential-bearing rows.
     Secret,
-    /// Machine output with no reader value in search (logs, terminal text).
     Noise,
-    /// Text that is indexed, or readable, at another address.
     Derived,
-    /// State with no authored text: queues, cursors, caches, ledgers.
     Bookkeeping,
 }
 
-/// How search covers one group of tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Coverage {
-    /// Indexed as public `kind`, queued by the table's own `search_*`
-    /// triggers.
-    Indexed { kind: &'static str },
-    /// Read into the documents of `parent` (as message recipients are into
-    /// messages), and queued as a reproject of `parent` rather than as an
-    /// independent search result.
+    Indexed {
+        kind: &'static str,
+    },
     Within {
         kind: &'static str,
         parent: &'static str,
     },
-    /// Not indexed yet: a named follow-up, `why` says what it needs.
-    Later { why: &'static str },
-    /// Not indexed, by decision.
+    Later {
+        why: &'static str,
+    },
     Never(Reason),
 }
 
-/// One row of the catalog: `class` is the `docs/search.md` row it belongs to.
 #[derive(Debug, Clone, Copy)]
 pub struct CatalogGroup {
     pub class: &'static str,
@@ -96,14 +70,9 @@ const fn never(
     }
 }
 
-/// The `docs/search.md` row for thread databases, which live outside the
-/// main database and are read through `threads::search_rows`.
 pub const THREAD_DATABASE_ROWS: &str = "Thread database rows";
 
-/// Every table, classified. Proven exhaustive and free of stale entries by
-/// `every_table_is_classified_once`.
 pub const SEARCH_CATALOG: &[CatalogGroup] = &[
-    // Indexed.
     indexed("Issues", "issue", &["issues", "issue_labels", "labels"]),
     indexed("Issue comments", "comment", &["comments"]),
     indexed("Posts and post comments", "post", &["posts"]),
@@ -144,7 +113,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             ],
         )
     },
-    // Later: each is a named follow-up of cairn/8484.
     later(
         "Questions to the operator and answers",
         "a `question` kind",
@@ -221,7 +189,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         "a small kind for authored standing notices",
         &["resource_notices"],
     ),
-    // Never.
     never("Tenet revisions", Reason::Derived, &["tenet_revisions"]),
     never(
         "Tenet evidence",
@@ -458,7 +425,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "archival_backfill_state",
             "archival_progress",
             "archive_remote_migration",
-            // Empty; artifact versions live in `artifacts`.
             "artifact_content",
             "artifact_reads",
             "ask_conditions",
@@ -614,7 +580,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "run_activity_minutes",
             "run_batch_adopted_outcomes",
             "run_batch_detached",
-            // A 14-day re-run cache of tool inputs the transcript already holds.
             "run_batch_payloads",
             "run_batch_requests",
             "run_queue",
@@ -622,7 +587,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "runtime_admission_cursors",
             "runtime_admission_host_guard",
             "runtime_admission_requests",
-            // The index's own queue and backfill cursors.
             "search_backfills",
             "search_outbox",
             "search_source_cursors",
@@ -685,7 +649,6 @@ mod tests {
     use crate::models::SearchContentType;
     use cairn_core_base::storage::{LocalDb, RowExt, ThreadRowSource};
 
-    /// The catalog document every `class` must appear in.
     const DOC: &str = include_str!("../../../../../docs/search.md");
 
     async fn schema_names(db: &LocalDb, kind: &str) -> Vec<(String, String)> {
@@ -825,11 +788,7 @@ mod tests {
         for kind in &covered {
             assert!(public.contains(kind), "{kind} is a public kind");
         }
-        // Thread rows come from thread databases, not a main-database table
-        // (`thread_databases_yield_rows_only_for_addressable_tables`).
         covered.insert("thread_row");
-        // External sources (help, files, library) are not tables either; the
-        // inventory (`super::inventory`) accounts for them.
         covered.extend(
             SearchContentType::ALL
                 .iter()
