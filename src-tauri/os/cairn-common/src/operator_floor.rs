@@ -216,28 +216,34 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Runs one storage probe using the slot's existing grant",
     ),
     fixed(
+        "storage_destination_check",
+        OperatorCredential,
+        Evidence::Any,
+        "Probes a candidate backup destination with one listing or a scratch write, and never marks a folder",
+    ),
+    fixed(
         "storage_backup_instances",
         OperatorCredential,
         Evidence::Any,
-        "Lists backup instances from the configured backend",
+        "Lists backup instances from a configured backup destination",
     ),
     fixed(
         "storage_backup_list",
         OperatorCredential,
         Evidence::Any,
-        "Lists snapshots from the configured backend",
+        "Lists snapshots from a configured backup destination",
     ),
     fixed(
         "storage_backup_run",
         OperatorCredential,
         Evidence::Any,
-        "Runs a backup with the existing backend grant",
+        "Runs a backup to a configured backup destination with its existing grant",
     ),
     fixed(
         "storage_backup_verify",
         OperatorCredential,
         Evidence::Any,
-        "Verifies a snapshot using the existing backend grant",
+        "Verifies a snapshot in a configured backup destination with its existing grant",
     ),
     fixed(
         "storage_restore",
@@ -274,6 +280,18 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         rule: FloorRule::InForce,
         evidence: Evidence::Any,
         reason: "Turning off, thinning or delaying backups reduces what can be recovered; increasing them does not",
+    },
+    OperatorFloor {
+        command: "storage_destination_save",
+        rule: FloorRule::InForce,
+        evidence: Evidence::Any,
+        reason: "Adding or moving a backup destination sends the installation's history somewhere new, and thinning one reduces what can be recovered; a label or a deeper schedule does not",
+    },
+    OperatorFloor {
+        command: "storage_destination_remove",
+        rule: FloorRule::InForce,
+        evidence: Evidence::Any,
+        reason: "Removing a backup destination stops backups going there",
     },
     fixed(
         "answer_tenet",
@@ -952,6 +970,8 @@ pub fn local_verification_refusal(command: &str) -> String {
         "set_conversation_agent_text" => "Changing who can send agent text",
         "storage_backend_save" => "Changing where this installation stores its data",
         "storage_backup_save" => "Turning off, thinning or delaying backups",
+        "storage_destination_save" => "Adding, moving or thinning a backup destination",
+        "storage_destination_remove" => "Stopping backups to a destination",
         "supply_secret_slot" => "Supplying a secret",
         "security_keys_revoke" => "Removing a security key",
         "security_keys_prepare_enrollment" => "Enrolling a security key",
@@ -1078,7 +1098,12 @@ mod tests {
 
     #[test]
     fn storage_saves_leave_the_floor_to_the_in_force_settings() {
-        for command in ["storage_backend_save", "storage_backup_save"] {
+        for command in [
+            "storage_backend_save",
+            "storage_backup_save",
+            "storage_destination_save",
+            "storage_destination_remove",
+        ] {
             assert!(matches!(
                 declaration(command).unwrap().rule,
                 FloorRule::InForce
@@ -1090,6 +1115,7 @@ mod tests {
             "storage_settings_status",
             "storage_backend_slots",
             "storage_backend_slot_request",
+            "storage_destination_check",
         ] {
             assert_eq!(floor_for(command, &json!({})), Some(OperatorCredential));
         }

@@ -20,6 +20,7 @@ use cairn_core_base::storage::LocalDb;
 pub enum Section {
     Backend,
     Backup,
+    Destination,
 }
 
 impl Section {
@@ -27,6 +28,7 @@ impl Section {
         match self {
             Self::Backend => "backend",
             Self::Backup => "backup",
+            Self::Destination => "destination",
         }
     }
 }
@@ -51,6 +53,7 @@ impl Outcome {
 #[derive(Debug, Clone)]
 pub struct StorageSettingsEvent {
     pub section: Section,
+    pub destination_id: Option<String>,
     /// The operator act that verified a raising edit; `None` for one that
     /// needed only the operator credential.
     pub act_type: Option<OperatorActType>,
@@ -86,6 +89,10 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
     {
         return Err("a storage edit that raises needs its verified operator act".to_string());
     }
+    if (event.section == Section::Destination) != event.destination_id.is_some() {
+        return Err("a destination save names its destination, and only it does".to_string());
+    }
+    let destination_id = event.destination_id;
     let (level, method) = (serde_name(&level)?, serde_name(&method)?);
     let method = event.raised.then_some(method);
     let actor = serde_json::to_string(&event.actor).map_err(|error| error.to_string())?;
@@ -96,7 +103,7 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
     let now = chrono::Utc::now().timestamp_millis();
     let (from, to, installation) = (event.from, event.to, event.installation_id);
     db.write(move |conn| {
-        let (from, to, installation, level, method, actor, appearance) = (
+        let (from, to, installation, level, method, actor, appearance, destination_id) = (
             from.clone(),
             to.clone(),
             installation.clone(),
@@ -104,6 +111,7 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
             method.clone(),
             actor.clone(),
             appearance.clone(),
+            destination_id.clone(),
         );
         Box::pin(async move {
             let mut rows = conn
@@ -111,8 +119,8 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
                     "INSERT INTO storage_settings_events (
                         section, act_type, raised, from_descriptor, to_descriptor,
                         verification_level, verification_method, actor_principal_json,
-                        appearance_snapshot_json, installation_id, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        appearance_snapshot_json, installation_id, created_at, destination_id
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      RETURNING id",
                     params![
                         section,
@@ -126,6 +134,7 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
                         appearance.as_str(),
                         installation.as_str(),
                         now,
+                        destination_id.as_deref(),
                     ],
                 )
                 .await?;
@@ -213,6 +222,7 @@ mod tests {
         let (actor, appearance) = operator();
         StorageSettingsEvent {
             section: Section::Backend,
+            destination_id: None,
             act_type,
             raised,
             from: "local".into(),
@@ -303,5 +313,51 @@ mod tests {
                 0
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_destination_row_names_its_destination_and_settles_once() {
+        let db = db().await;
+        let mut unnamed = event(false, None);
+        unnamed.section = Section::Destination;
+        assert!(record(&db, unnamed).await.is_err());
+        let mut named_backend = event(false, None);
+        named_backend.destination_id = Some("nas".into());
+        assert!(record(&db, named_backend).await.is_err());
+
+        let mut destination = event(false, None);
+        destination.section = Section::Destination;
+        destination.destination_id = Some("nas".into());
+        let id = record(&db, destination.clone()).await.unwrap();
+        assert!(
+            db.execute(
+                "UPDATE storage_settings_events SET destination_id = 'other', \
+                 outcome = 'applied' WHERE id = ?1",
+                params![id],
+            )
+            .await
+            .is_err(),
+            "a settle cannot rename the destination"
+        );
+        settle(&db, id, Outcome::Applied).await.unwrap();
+        for sql in [
+            "UPDATE storage_settings_events SET destination_id = 'other' WHERE id = ?1",
+            "UPDATE storage_settings_events SET destination_id = NULL WHERE id = ?1",
+            "DELETE FROM storage_settings_events WHERE id = ?1",
+        ] {
+            assert!(db.execute(sql, params![id]).await.is_err(), "{sql}");
+        }
+        let stored = db
+            .query_one(
+                "SELECT section, destination_id FROM storage_settings_events WHERE id = ?1",
+                params![id],
+                |row| {
+                    use cairn_core_base::storage::RowExt;
+                    Ok((row.text(0)?, row.opt_text(1)?))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored, ("destination".into(), Some("nas".into())));
     }
 }

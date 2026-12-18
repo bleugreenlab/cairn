@@ -13,6 +13,7 @@ const READ_CHUNK: usize = 64 * 1024;
 
 pub struct FileBackend {
     root: PathBuf,
+    confined: bool,
 }
 
 fn io(error: std::io::Error) -> StorageError {
@@ -59,14 +60,55 @@ fn file_stream(file: tokio::fs::File) -> ByteStream {
 
 impl FileBackend {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            confined: false,
+        }
+    }
+
+    // WHY: a backup folder is a place a person also writes to; a symlink
+    // planted below its root would send reads and writes outside it, so a
+    // confined backend never traverses one.
+    pub fn confined(root: PathBuf) -> Self {
+        Self {
+            root,
+            confined: true,
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    fn no_symlink_below_root(&self, path: &Path) -> Result<(), StorageError> {
+        if !self.confined {
+            return Ok(());
+        }
+        let Ok(rest) = path.strip_prefix(&self.root) else {
+            return Err(StorageError::InvalidInput("object key"));
+        };
+        let mut current = self.root.clone();
+        for component in rest.components() {
+            current.push(component);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(StorageError::InvalidInput("symlink in a confined store"))
+                }
+                Ok(_) => {}
+                Err(error) if absent(&error) => return Ok(()),
+                Err(error) => return Err(io(error)),
+            }
+        }
+        Ok(())
+    }
+
     fn path(&self, key: &str) -> Result<PathBuf, StorageError> {
+        let path = self.unchecked_path(key)?;
+        self.no_symlink_below_root(&path)?;
+        Ok(path)
+    }
+
+    fn unchecked_path(&self, key: &str) -> Result<PathBuf, StorageError> {
         let invalid = StorageError::InvalidInput("object key");
         crate::keys::encode_key(key).map_err(|_| StorageError::InvalidInput("object key"))?;
         if key.contains('\\') || key.split('/').next() == Some(STAGING) {
@@ -104,6 +146,7 @@ impl FileBackend {
     ) -> Result<(), StorageError> {
         let dst = self.path(key)?;
         let staging = self.root.join(STAGING);
+        self.no_symlink_below_root(&staging)?;
         tokio::fs::create_dir_all(&staging).await.map_err(io)?;
         let temp = staging.join(format!(
             "{:016x}{:016x}",
@@ -111,7 +154,7 @@ impl FileBackend {
             rand::random::<u64>()
         ));
         let result = Self::stage(&temp, key, stream, length).await;
-        let result = match result {
+        let result = match result.and_then(|()| self.no_symlink_below_root(&dst)) {
             Ok(()) => Self::rename(&temp, &dst).await,
             Err(error) => Err(error),
         };

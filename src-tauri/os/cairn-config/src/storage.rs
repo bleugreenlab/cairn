@@ -10,14 +10,94 @@ const MAX_BUCKET_BYTES: usize = 255;
 const MAX_PREFIX_BYTES: usize = 256;
 const MAX_PROJECT_BYTES: usize = 64;
 
+const MAX_LABEL_BYTES: usize = 64;
+const MAX_PATH_BYTES: usize = 512;
+
 pub const MAX_DESCRIPTOR_BYTES: usize = 1800;
 const _: () = assert!(2 * MAX_DESCRIPTOR_BYTES + 200 < 4096);
+pub const MAX_DESTINATION_DESCRIPTOR_BYTES: usize = 2 * MAX_DESCRIPTOR_BYTES;
+const _: () = assert!(MAX_DESTINATION_DESCRIPTOR_BYTES < 4096);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub const DEFAULT_DESTINATION_ID: &str = "default";
+pub const DEFAULT_DESTINATION_LABEL: &str = "Storage bucket";
+pub const MOVE_PENDING: &str =
+    "Restart Cairn to finish the storage move before changing backup destinations";
+pub const NO_DEFAULT_DESTINATION: &str =
+    "There is no default backup destination; change its schedule as a destination";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StorageSettings {
     pub backend: StorageBackendSettings,
+    pub backups: BackupDestinations,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupDestinations {
+    Legacy(Option<BackupSettings>),
+    Listed(Vec<BackupDestination>),
+}
+
+impl Default for BackupDestinations {
+    fn default() -> Self {
+        Self::Legacy(None)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDestination {
+    pub id: String,
+    pub label: String,
+    pub target: DestinationTarget,
+    #[serde(flatten)]
+    pub schedule: BackupSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DestinationTarget {
+    S3(S3Location),
+    Directory { path: String },
+}
+
+impl DestinationTarget {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::S3(_) => "s3",
+            Self::Directory { .. } => "directory",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3Location {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub path_style: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub backup: Option<BackupSettings>,
+    pub prefix: Option<String>,
+    pub credentials: CredentialSlotRef,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationField {
+    Backend,
+    Destination,
+}
+
+impl LocationField {
+    fn base(self) -> &'static str {
+        match self {
+            Self::Backend => "storage.backend",
+            Self::Destination => "storage.backups[]",
+        }
+    }
+
+    fn invalid(self, field: &str) -> String {
+        format!("invalid {}.{field}", self.base())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -166,15 +246,19 @@ pub enum StorageBackendSettings {
     Local,
     #[serde(rename_all = "camelCase")]
     S3 {
-        endpoint: String,
-        region: String,
-        bucket: String,
-        path_style: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        prefix: Option<String>,
+        #[serde(flatten)]
+        location: S3Location,
         local_cache_max_bytes: u64,
-        credentials: CredentialSlotRef,
     },
+}
+
+impl StorageBackendSettings {
+    pub fn location(&self) -> Option<&S3Location> {
+        match self {
+            Self::S3 { location, .. } => Some(location),
+            Self::Local => None,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CredentialSlotRef {
@@ -188,6 +272,79 @@ struct RawStorage {
     backend: StorageBackendSettings,
     #[serde(default)]
     backup: Option<RawBackup>,
+    #[serde(default)]
+    backups: Option<serde_yaml::Value>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawDestination {
+    id: String,
+    label: String,
+    target: RawTarget,
+    enabled: Option<bool>,
+    db: Option<RawDbBackup>,
+    jj: Option<RawJjBackup>,
+    retention: Option<RawRetention>,
+    min_free_bytes: Option<serde_yaml::Value>,
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum RawTarget {
+    #[serde(rename_all = "camelCase")]
+    S3 {
+        endpoint: String,
+        region: String,
+        bucket: String,
+        #[serde(default = "path_style_default")]
+        path_style: bool,
+        #[serde(default)]
+        prefix: Option<String>,
+        credentials: RawCredentials,
+    },
+    Directory {
+        path: String,
+    },
+}
+impl RawDestination {
+    fn resolve(self) -> Result<BackupDestination, String> {
+        let schedule = RawBackup {
+            enabled: self.enabled,
+            db: self.db,
+            jj: self.jj,
+            retention: self.retention,
+            min_free_bytes: self.min_free_bytes,
+        }
+        .resolve()?;
+        let target = match self.target {
+            RawTarget::S3 {
+                endpoint,
+                region,
+                bucket,
+                path_style,
+                prefix,
+                credentials,
+            } => DestinationTarget::S3(S3Location {
+                endpoint,
+                region,
+                bucket,
+                path_style,
+                prefix,
+                credentials: CredentialSlotRef {
+                    slot: credentials.slot,
+                    project: credentials.project,
+                },
+            }),
+            RawTarget::Directory { path } => DestinationTarget::Directory { path },
+        };
+        let mut destination = BackupDestination {
+            id: self.id,
+            label: self.label,
+            target,
+            schedule,
+        };
+        destination.normalize()?;
+        Ok(destination)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -293,6 +450,20 @@ fn safe_raw<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
 }
 fn safe_error_field(error: &str, fallback: &'static str) -> &'static str {
     for field in [
+        "invalid storage.backups (remove storage.backup)",
+        "invalid storage.backups[].id (duplicate)",
+        "invalid storage.backups[] target (duplicate)",
+        "invalid storage.backups[].credentials.slot (one slot, two origins)",
+        "invalid storage.backups[].credentials.slot",
+        "invalid storage.backups[].credentials.project",
+        "invalid storage.backups[].endpoint",
+        "invalid storage.backups[].region",
+        "invalid storage.backups[].bucket",
+        "invalid storage.backups[].prefix",
+        "invalid storage.backups[].id",
+        "invalid storage.backups[].label",
+        "invalid storage.backups[].path",
+        "invalid storage.backups schema",
         "invalid storage.backend.credentials.slot",
         "invalid storage.backend.credentials.project",
         "invalid storage.backend.endpoint",
@@ -315,16 +486,53 @@ fn safe_error_field(error: &str, fallback: &'static str) -> &'static str {
 impl<'de> Deserialize<'de> for StorageSettings {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw: RawStorage = safe_raw(d, "invalid storage.backend schema")?;
-        let backup = raw
-            .backup
-            .map(RawBackup::resolve)
-            .transpose()
-            .map_err(serde::de::Error::custom)?;
+        let backups = match (raw.backup, raw.backups) {
+            (Some(_), Some(_)) => {
+                return Err(serde::de::Error::custom(
+                    "invalid storage.backups (remove storage.backup)",
+                ))
+            }
+            (None, Some(list)) => BackupDestinations::Listed(
+                destinations_from_value(list).map_err(serde::de::Error::custom)?,
+            ),
+            (backup, None) => BackupDestinations::Legacy(
+                backup
+                    .map(RawBackup::resolve)
+                    .transpose()
+                    .map_err(serde::de::Error::custom)?,
+            ),
+        };
         Ok(Self {
             backend: raw.backend,
-            backup,
+            backups,
         })
     }
+}
+impl Serialize for StorageSettings {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("backend", &self.backend)?;
+        match &self.backups {
+            BackupDestinations::Legacy(None) => {}
+            BackupDestinations::Legacy(Some(backup)) => map.serialize_entry("backup", backup)?,
+            BackupDestinations::Listed(list) => map.serialize_entry("backups", list)?,
+        }
+        map.end()
+    }
+}
+impl<'de> Deserialize<'de> for BackupDestination {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw: RawDestination = safe_raw(d, "invalid storage.backups schema")?;
+        raw.resolve().map_err(serde::de::Error::custom)
+    }
+}
+fn destinations_from_value(value: serde_yaml::Value) -> Result<Vec<BackupDestination>, String> {
+    let list: Vec<BackupDestination> = serde_yaml::from_value(value).map_err(|error| {
+        safe_error_field(&error.to_string(), "invalid storage.backups schema").to_string()
+    })?;
+    validate_destinations(&list)?;
+    Ok(list)
 }
 impl<'de> Deserialize<'de> for BackupSettings {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -358,13 +566,15 @@ impl<'de> Deserialize<'de> for StorageBackendSettings {
                 local_cache_max_bytes,
                 credentials,
             } => Self::S3 {
-                endpoint,
-                region,
-                bucket,
-                path_style,
-                prefix,
+                location: S3Location {
+                    endpoint,
+                    region,
+                    bucket,
+                    path_style,
+                    prefix,
+                    credentials,
+                },
                 local_cache_max_bytes,
-                credentials,
             },
         };
         result.normalize().map_err(serde::de::Error::custom)?;
@@ -373,6 +583,10 @@ impl<'de> Deserialize<'de> for StorageBackendSettings {
 }
 impl CredentialSlotRef {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_at(LocationField::Backend)
+    }
+
+    fn validate_at(&self, field: LocationField) -> Result<(), String> {
         let segments: Vec<_> = self.slot.split('.').collect();
         if !(1..=4).contains(&segments.len())
             || segments.iter().any(|s| {
@@ -397,7 +611,7 @@ impl CredentialSlotRef {
                 .any(|marker| s.contains(marker))
             })
         {
-            return Err("invalid storage.backend.credentials.slot".into());
+            return Err(field.invalid("credentials.slot"));
         }
         if let Some(project) = &self.project {
             if project.is_empty()
@@ -407,7 +621,7 @@ impl CredentialSlotRef {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
                 || !project.as_bytes()[0].is_ascii_alphanumeric()
             {
-                return Err("invalid storage.backend.credentials.project".into());
+                return Err(field.invalid("credentials.project"));
             }
         }
         Ok(())
@@ -415,26 +629,155 @@ impl CredentialSlotRef {
 }
 impl StorageSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(backup) = &self.backup {
-            backup.validate()?;
-        }
+        self.backups.validate()?;
         self.backend.clone().normalize()
     }
+
     pub fn backup(&self) -> BackupSettings {
-        self.backup.clone().unwrap_or_default()
+        match &self.backups {
+            BackupDestinations::Legacy(backup) => backup.clone().unwrap_or_default(),
+            BackupDestinations::Listed(list) => list
+                .iter()
+                .find(|destination| destination.id == DEFAULT_DESTINATION_ID)
+                .map(|destination| destination.schedule.clone())
+                .unwrap_or_default(),
+        }
     }
-    pub fn backup_active(&self) -> bool {
-        matches!(self.backend, StorageBackendSettings::S3 { .. }) && self.backup().enabled
+
+    pub fn is_listed(&self) -> bool {
+        matches!(self.backups, BackupDestinations::Listed(_))
     }
+
+    pub fn destinations(&self, booted: &StorageBackendSettings) -> Vec<BackupDestination> {
+        match &self.backups {
+            BackupDestinations::Listed(list) => list.clone(),
+            BackupDestinations::Legacy(backup) => booted
+                .location()
+                .map(|location| {
+                    legacy_destination(location.clone(), backup.clone().unwrap_or_default())
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    pub fn any_destination_enabled(&self, booted: &StorageBackendSettings) -> bool {
+        self.destinations(booted)
+            .iter()
+            .any(|destination| destination.schedule.enabled)
+    }
+
     pub fn normalized(&self) -> Result<Self, String> {
         let mut result = self.clone();
         result.backend.normalize()?;
-        if let Some(backup) = &result.backup {
-            backup.validate()?;
-        }
+        result.backups.validate()?;
         Ok(result)
     }
 }
+
+fn legacy_destination(location: S3Location, schedule: BackupSettings) -> BackupDestination {
+    BackupDestination {
+        id: DEFAULT_DESTINATION_ID.into(),
+        label: DEFAULT_DESTINATION_LABEL.into(),
+        target: DestinationTarget::S3(location),
+        schedule,
+    }
+}
+
+impl BackupDestinations {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Legacy(None) => Ok(()),
+            Self::Legacy(Some(backup)) => backup.validate(),
+            Self::Listed(list) => {
+                for destination in list {
+                    destination.clone().normalize()?;
+                }
+                validate_destinations(list)
+            }
+        }
+    }
+}
+
+pub fn valid_destination_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+impl BackupDestination {
+    pub fn normalize(&mut self) -> Result<(), String> {
+        if !valid_destination_id(&self.id) {
+            return Err("invalid storage.backups[].id".into());
+        }
+        if self.label.is_empty()
+            || self.label.len() > MAX_LABEL_BYTES
+            || self.label.chars().any(char::is_control)
+        {
+            return Err("invalid storage.backups[].label".into());
+        }
+        match &mut self.target {
+            DestinationTarget::S3(location) => location.normalize(LocationField::Destination)?,
+            DestinationTarget::Directory { path } => {
+                let lexical = Path::new(path.as_str());
+                if !lexical.is_absolute()
+                    || path.len() > MAX_PATH_BYTES
+                    || path.chars().any(char::is_control)
+                    || lexical.components().any(|component| {
+                        matches!(
+                            component,
+                            std::path::Component::CurDir | std::path::Component::ParentDir
+                        )
+                    })
+                {
+                    return Err("invalid storage.backups[].path".into());
+                }
+            }
+        }
+        self.schedule.validate()
+    }
+}
+
+fn validate_destinations(list: &[BackupDestination]) -> Result<(), String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut targets = std::collections::BTreeSet::new();
+    let mut slots: std::collections::BTreeMap<(String, Option<String>), String> =
+        Default::default();
+    for destination in list {
+        if !ids.insert(destination.id.as_str()) {
+            return Err("invalid storage.backups[].id (duplicate)".into());
+        }
+        let target = match &destination.target {
+            DestinationTarget::S3(location) => {
+                let origin = location.request_origin()?;
+                let slot = (
+                    location.credentials.slot.clone(),
+                    location.credentials.project.clone(),
+                );
+                if slots.entry(slot).or_insert_with(|| origin.clone()) != &origin {
+                    return Err(
+                        "invalid storage.backups[].credentials.slot (one slot, two origins)".into(),
+                    );
+                }
+                format!(
+                    "s3 {} {} {}",
+                    location.endpoint,
+                    location.bucket,
+                    location.prefix.as_deref().unwrap_or("")
+                )
+            }
+            DestinationTarget::Directory { path } => format!("directory {path}"),
+        };
+        if !targets.insert(target) {
+            return Err("invalid storage.backups[] target (duplicate)".into());
+        }
+    }
+    Ok(())
+}
+
 fn dns_label(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 63
@@ -447,18 +790,44 @@ fn dns_label(value: &str) -> bool {
 impl StorageBackendSettings {
     fn normalize(&mut self) -> Result<(), String> {
         let Self::S3 {
+            location,
+            local_cache_max_bytes,
+        } = self
+        else {
+            return Ok(());
+        };
+        location.normalize(LocationField::Backend)?;
+        if *local_cache_max_bytes > MAX_LOCAL_CACHE_BYTES {
+            return Err("invalid storage.backend.localCacheMaxBytes (maximum 1 TiB)".into());
+        }
+        Ok(())
+    }
+}
+impl S3Location {
+    pub fn request_origin(&self) -> Result<String, String> {
+        let mut url =
+            Url::parse(&self.endpoint).map_err(|_| "invalid storage endpoint".to_string())?;
+        if !self.path_style {
+            let host = url
+                .host_str()
+                .ok_or("invalid storage endpoint")?
+                .to_string();
+            url.set_host(Some(&format!("{}.{host}", self.bucket)))
+                .map_err(|_| "invalid storage bucket host".to_string())?;
+        }
+        Ok(url.origin().ascii_serialization())
+    }
+
+    pub fn normalize(&mut self, field: LocationField) -> Result<(), String> {
+        let Self {
             endpoint,
             region,
             bucket,
             path_style,
             prefix,
-            local_cache_max_bytes,
             credentials,
-        } = self
-        else {
-            return Ok(());
-        };
-        let url = Url::parse(endpoint).map_err(|_| "invalid storage.backend.endpoint")?;
+        } = self;
+        let url = Url::parse(endpoint).map_err(|_| field.invalid("endpoint"))?;
         // WHY: Url::parse resolves dot-segments, so the authored path is checked
         // in the raw text.
         let authority = endpoint
@@ -478,7 +847,7 @@ impl StorageBackendSettings {
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
         {
-            return Err("invalid storage.backend.endpoint".into());
+            return Err(field.invalid("endpoint"));
         }
         // WHY: these grammars match what the SigV4 signer and S3Backend accept.
         if region.is_empty()
@@ -486,7 +855,7 @@ impl StorageBackendSettings {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         {
-            return Err("invalid storage.backend.region".into());
+            return Err(field.invalid("region"));
         }
         if bucket.is_empty()
             || matches!(bucket.as_str(), "." | "..")
@@ -494,13 +863,16 @@ impl StorageBackendSettings {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
         {
-            return Err("invalid storage.backend.bucket".into());
+            return Err(field.invalid("bucket"));
         }
         if !*path_style
             && (!dns_label(bucket)
                 || !matches!(url.host(), Some(Host::Domain(host)) if host.split('.').all(dns_label)))
         {
-            return Err("invalid storage.backend.bucket or endpoint for virtual hosting".into());
+            return Err(format!(
+                "{} or endpoint for virtual hosting",
+                field.invalid("bucket")
+            ));
         }
         if let Some(value) = prefix {
             let normalized = value.strip_suffix('/').unwrap_or(value);
@@ -510,14 +882,11 @@ impl StorageBackendSettings {
                     .any(|s| s.is_empty() || s == "." || s == "..")
                 || normalized.chars().any(|c| c.is_control() || c == '\\')
             {
-                return Err("invalid storage.backend.prefix".into());
+                return Err(field.invalid("prefix"));
             }
             *value = normalized.to_string();
         }
-        if *local_cache_max_bytes > MAX_LOCAL_CACHE_BYTES {
-            return Err("invalid storage.backend.localCacheMaxBytes (maximum 1 TiB)".into());
-        }
-        credentials.validate()?;
+        credentials.validate_at(field)?;
         *endpoint = url.origin().ascii_serialization();
         Ok(())
     }
@@ -598,38 +967,43 @@ pub fn load_saved_storage(config_dir: &Path) -> SavedStorage {
     }
 }
 
+fn location_bounds(location: &S3Location, field: LocationField) -> Result<(), String> {
+    for (name, value, bound) in [
+        ("endpoint", Some(&location.endpoint), MAX_ENDPOINT_BYTES),
+        ("region", Some(&location.region), MAX_REGION_BYTES),
+        ("bucket", Some(&location.bucket), MAX_BUCKET_BYTES),
+        ("prefix", location.prefix.as_ref(), MAX_PREFIX_BYTES),
+        (
+            "credentials.project",
+            location.credentials.project.as_ref(),
+            MAX_PROJECT_BYTES,
+        ),
+    ] {
+        if value.is_some_and(|value| value.len() > bound) {
+            return Err(format!("{} (at most {bound} bytes)", field.invalid(name)));
+        }
+    }
+    Ok(())
+}
+
 pub fn backend_from_json(value: serde_json::Value) -> Result<StorageBackendSettings, String> {
     let backend: StorageBackendSettings = serde_json::from_value(value).map_err(|error| {
         safe_error_field(&error.to_string(), "invalid storage.backend schema").to_string()
     })?;
-    if let StorageBackendSettings::S3 {
-        endpoint,
-        region,
-        bucket,
-        prefix,
-        credentials,
-        ..
-    } = &backend
-    {
-        for (field, value, bound) in [
-            ("endpoint", Some(endpoint), MAX_ENDPOINT_BYTES),
-            ("region", Some(region), MAX_REGION_BYTES),
-            ("bucket", Some(bucket), MAX_BUCKET_BYTES),
-            ("prefix", prefix.as_ref(), MAX_PREFIX_BYTES),
-            (
-                "credentials.project",
-                credentials.project.as_ref(),
-                MAX_PROJECT_BYTES,
-            ),
-        ] {
-            if value.is_some_and(|value| value.len() > bound) {
-                return Err(format!(
-                    "invalid storage.backend.{field} (at most {bound} bytes)"
-                ));
-            }
-        }
+    if let Some(location) = backend.location() {
+        location_bounds(location, LocationField::Backend)?;
     }
     Ok(backend)
+}
+
+pub fn destination_from_json(value: serde_json::Value) -> Result<BackupDestination, String> {
+    let destination: BackupDestination = serde_json::from_value(value).map_err(|error| {
+        safe_error_field(&error.to_string(), "invalid storage.backups schema").to_string()
+    })?;
+    if let DestinationTarget::S3(location) = &destination.target {
+        location_bounds(location, LocationField::Destination)?;
+    }
+    Ok(destination)
 }
 
 pub fn backup_from_json(value: serde_json::Value) -> Result<BackupSettings, String> {
@@ -675,27 +1049,43 @@ fn bounded(descriptor: String) -> String {
     }
 }
 
+fn location_descriptor(location: &S3Location) -> String {
+    format!(
+        "s3 endpoint={} region={} bucket={} prefix={} pathStyle={} slot={} project={}",
+        descriptor_value(&location.endpoint),
+        descriptor_value(&location.region),
+        descriptor_value(&location.bucket),
+        descriptor_optional(location.prefix.as_deref()),
+        location.path_style,
+        descriptor_value(&location.credentials.slot),
+        descriptor_optional(location.credentials.project.as_deref()),
+    )
+}
+
 pub fn backend_descriptor(backend: &StorageBackendSettings) -> String {
-    match backend {
-        StorageBackendSettings::Local => "local".into(),
-        StorageBackendSettings::S3 {
-            endpoint,
-            region,
-            bucket,
-            path_style,
-            prefix,
-            credentials,
-            ..
-        } => format!(
-            "s3 endpoint={} region={} bucket={} prefix={} pathStyle={path_style} slot={} project={}",
-            descriptor_value(endpoint),
-            descriptor_value(region),
-            descriptor_value(bucket),
-            descriptor_optional(prefix.as_deref()),
-            descriptor_value(&credentials.slot),
-            descriptor_optional(credentials.project.as_deref()),
-        ),
+    match backend.location() {
+        None => "local".into(),
+        Some(location) => location_descriptor(location),
     }
+}
+
+pub fn target_descriptor(target: &DestinationTarget) -> String {
+    match target {
+        DestinationTarget::S3(location) => location_descriptor(location),
+        DestinationTarget::Directory { path } => {
+            format!("directory path={}", descriptor_value(path))
+        }
+    }
+}
+
+pub fn destination_descriptor(destination: &BackupDestination) -> String {
+    format!(
+        "id={} label={} target=({}) {}",
+        descriptor_value(&destination.id),
+        descriptor_value(&destination.label),
+        target_descriptor(&destination.target),
+        backup_descriptor(&destination.schedule),
+    )
 }
 
 pub fn backup_descriptor(backup: &BackupSettings) -> String {
@@ -727,11 +1117,61 @@ fn from_unreadable(current: &SavedStorage, section: &StorageSection, to: String)
         (Some(result), StorageSection::Backend(_)) => {
             format!("{to}; backup {}", backup_descriptor(&result.backup()))
         }
-        (Some(result), StorageSection::Backup(_)) => {
+        (Some(result), _) => {
             format!("{to}; backend {}", backend_descriptor(&result.backend))
         }
         (None, _) => format!("{to}; storage unreadable"),
     }
+}
+
+fn readable_bytes(bytes: u64) -> String {
+    for (unit, shift) in [("TiB", 40), ("GiB", 30), ("MiB", 20), ("KiB", 10)] {
+        if bytes >= 1 << shift && bytes.is_multiple_of(1 << shift) {
+            return format!("{} {unit}", bytes >> shift);
+        }
+    }
+    format!("{bytes} B")
+}
+
+// WHY: one rule decides whether a schedule edit raises its floor and what the
+// reduce act's summary says; an edit raises exactly when this is non-empty.
+pub fn schedule_reductions(was: &BackupSettings, next: &BackupSettings) -> Vec<String> {
+    let mut out = Vec::new();
+    if was.enabled && !next.enabled {
+        out.push("disable backups".to_string());
+    }
+    let (old, new) = (was.retention, next.retention);
+    for (name, old, new) in [
+        ("hourly", old.hourly, new.hourly),
+        ("daily", old.daily, new.daily),
+        ("weekly", old.weekly, new.weekly),
+    ] {
+        if new < old {
+            out.push(format!("keep {new} {name}, was {old}"));
+        }
+    }
+    if new.minimum < old.minimum {
+        out.push(format!(
+            "keep at least {} snapshots, was {}",
+            new.minimum, old.minimum
+        ));
+    }
+    for (name, old, new) in [
+        ("database", was.db.interval, next.db.interval),
+        ("jj stores", was.jj.interval, next.jj.interval),
+    ] {
+        if new > old {
+            out.push(format!("{name} every {new}, was {old}"));
+        }
+    }
+    if next.min_free_bytes > was.min_free_bytes {
+        out.push(format!(
+            "keep {} free, was {}",
+            readable_bytes(next.min_free_bytes),
+            readable_bytes(was.min_free_bytes)
+        ));
+    }
+    out
 }
 
 pub fn backend_edit(current: &SavedStorage, next: &StorageBackendSettings) -> StorageEdit {
@@ -763,42 +1203,237 @@ pub fn backup_edit(current: &SavedStorage, next: &BackupSettings) -> StorageEdit
         };
     };
     let was = settings.backup();
-    let (old, new) = (was.retention, next.retention);
-    let raises = (was.enabled && !next.enabled)
-        || new.hourly < old.hourly
-        || new.daily < old.daily
-        || new.weekly < old.weekly
-        || new.minimum < old.minimum
-        || next.db.interval > was.db.interval
-        || next.jj.interval > was.jj.interval
-        || next.min_free_bytes > was.min_free_bytes;
     StorageEdit {
-        raises,
+        raises: !schedule_reductions(&was, next).is_empty(),
         from: bounded(backup_descriptor(&was)),
         to,
     }
+}
+
+pub fn backup_save_refusal(current: &SavedStorage) -> Option<&'static str> {
+    match &current.settings {
+        Ok(StorageSettings {
+            backups: BackupDestinations::Listed(list),
+            ..
+        }) if !list.iter().any(|d| d.id == DEFAULT_DESTINATION_ID) => Some(NO_DEFAULT_DESTINATION),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DestinationEditKind {
+    Add,
+    Retarget,
+    Reduce,
+    Plain,
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationEdit {
+    pub kind: DestinationEditKind,
+    pub id: String,
+    pub label: String,
+    pub from: String,
+    pub to: String,
+    pub from_target: Option<String>,
+    pub to_target: Option<String>,
+    pub from_schedule: Option<BackupSettings>,
+    pub to_schedule: Option<BackupSettings>,
+}
+
+impl DestinationEdit {
+    pub fn raises(&self) -> bool {
+        self.kind != DestinationEditKind::Plain
+    }
+
+    pub fn storage_edit(&self) -> StorageEdit {
+        StorageEdit {
+            raises: self.raises(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+        }
+    }
+}
+
+fn bounded_destination(descriptor: String) -> String {
+    if descriptor.len() <= MAX_DESTINATION_DESCRIPTOR_BYTES {
+        descriptor
+    } else {
+        bounded(descriptor)
+    }
+}
+
+// WHY: a legacy file's `default` destination is the booted backend's bucket.
+// Until a saved move is restarted into, the bucket a save would write as
+// `default` is not the one in force, so the operator could sign for one and
+// get the other.
+fn move_pending(settings: &StorageSettings, booted: &StorageBackendSettings) -> Result<(), String> {
+    if !settings.is_listed() && backend_descriptor(&settings.backend) != backend_descriptor(booted)
+    {
+        return Err(MOVE_PENDING.into());
+    }
+    Ok(())
+}
+
+pub fn destination_edit(
+    current: &SavedStorage,
+    booted: &StorageBackendSettings,
+    next: &BackupDestination,
+) -> Result<DestinationEdit, String> {
+    let to = destination_descriptor(next);
+    let to_target = Some(target_descriptor(&next.target));
+    let Ok(settings) = &current.settings else {
+        return Ok(DestinationEdit {
+            kind: DestinationEditKind::Retarget,
+            id: next.id.clone(),
+            label: next.label.clone(),
+            from: current.unreadable(),
+            to: from_unreadable(current, &StorageSection::Destination(next.clone()), to),
+            from_target: None,
+            to_target,
+            from_schedule: None,
+            to_schedule: Some(next.schedule.clone()),
+        });
+    };
+    move_pending(settings, booted)?;
+    let previous = settings
+        .destinations(booted)
+        .into_iter()
+        .find(|destination| destination.id == next.id);
+    let Some(previous) = previous else {
+        if next.id == DEFAULT_DESTINATION_ID {
+            return Err("The id default names the storage bucket's own destination".into());
+        }
+        return Ok(DestinationEdit {
+            kind: DestinationEditKind::Add,
+            id: next.id.clone(),
+            label: next.label.clone(),
+            from: "absent".into(),
+            to,
+            from_target: None,
+            to_target,
+            from_schedule: None,
+            to_schedule: Some(next.schedule.clone()),
+        });
+    };
+    let from_target = target_descriptor(&previous.target);
+    let kind = if Some(&from_target) != to_target.as_ref() {
+        DestinationEditKind::Retarget
+    } else if schedule_reductions(&previous.schedule, &next.schedule).is_empty() {
+        DestinationEditKind::Plain
+    } else {
+        DestinationEditKind::Reduce
+    };
+    Ok(DestinationEdit {
+        kind,
+        id: next.id.clone(),
+        label: next.label.clone(),
+        from: bounded_destination(destination_descriptor(&previous)),
+        to,
+        from_target: Some(bounded(from_target)),
+        to_target,
+        from_schedule: Some(previous.schedule),
+        to_schedule: Some(next.schedule.clone()),
+    })
+}
+
+pub fn destination_remove_edit(
+    current: &SavedStorage,
+    booted: &StorageBackendSettings,
+    id: &str,
+) -> Result<DestinationEdit, String> {
+    if !valid_destination_id(id) {
+        return Err("invalid storage.backups[].id".into());
+    }
+    let Ok(settings) = &current.settings else {
+        return Ok(DestinationEdit {
+            kind: DestinationEditKind::Remove,
+            id: id.to_string(),
+            label: id.to_string(),
+            from: current.unreadable(),
+            to: "removed".into(),
+            from_target: None,
+            to_target: None,
+            from_schedule: None,
+            to_schedule: None,
+        });
+    };
+    move_pending(settings, booted)?;
+    let previous = settings
+        .destinations(booted)
+        .into_iter()
+        .find(|destination| destination.id == id)
+        .ok_or_else(|| format!("No backup destination has the id {id}"))?;
+    Ok(DestinationEdit {
+        kind: DestinationEditKind::Remove,
+        id: previous.id.clone(),
+        label: previous.label.clone(),
+        from: bounded_destination(destination_descriptor(&previous)),
+        to: "removed".into(),
+        from_target: Some(bounded(target_descriptor(&previous.target))),
+        to_target: None,
+        from_schedule: Some(previous.schedule),
+        to_schedule: None,
+    })
 }
 
 #[derive(Debug, Clone)]
 pub enum StorageSection {
     Backend(StorageBackendSettings),
     Backup(BackupSettings),
+    Destination(BackupDestination),
+    RemoveDestination(String),
 }
 
 pub const STORAGE_CHANGED: &str = "Storage settings changed; review and save again";
 
-fn apply_section(root: &mut serde_yaml::Mapping, section: &StorageSection) -> Result<(), String> {
-    let (key, value) = match section.clone() {
-        StorageSection::Backend(mut backend) => {
-            backend.normalize()?;
-            ("backend", serde_yaml::to_value(backend))
-        }
-        StorageSection::Backup(backup) => {
-            backup.validate()?;
-            ("backup", serde_yaml::to_value(backup))
-        }
+const SERIALIZE_FAILED: &str = "failed to serialize storage settings";
+
+fn validate_section(section: &StorageSection) -> Result<(), String> {
+    match section.clone() {
+        StorageSection::Backend(mut backend) => backend.normalize(),
+        StorageSection::Backup(backup) => backup.validate(),
+        StorageSection::Destination(mut destination) => destination.normalize(),
+        StorageSection::RemoveDestination(id) => valid_destination_id(&id)
+            .then_some(())
+            .ok_or_else(|| "invalid storage.backups[].id".to_string()),
+    }
+}
+
+fn to_yaml<T: Serialize>(value: &T) -> Result<serde_yaml::Value, String> {
+    serde_yaml::to_value(value).map_err(|_| SERIALIZE_FAILED.to_string())
+}
+
+// WHY: the first destination save turns a legacy file into a list, so the
+// `default` destination it held implicitly (the saved backend's bucket and
+// the legacy schedule) is written out before anything else changes.
+fn materialized(storage: &serde_yaml::Mapping) -> Result<Vec<BackupDestination>, String> {
+    if let Some(list) = storage.get("backups") {
+        return destinations_from_value(list.clone());
+    }
+    let backend: StorageBackendSettings = match storage.get("backend") {
+        Some(value) => serde_yaml::from_value(value.clone()).map_err(|error| {
+            safe_error_field(&error.to_string(), "invalid storage.backend schema").to_string()
+        })?,
+        None => StorageBackendSettings::Local,
     };
-    let value = value.map_err(|_| "failed to serialize storage settings")?;
+    let schedule: BackupSettings = match storage.get("backup") {
+        Some(value) => serde_yaml::from_value(value.clone()).map_err(|error| {
+            safe_error_field(&error.to_string(), "invalid storage.backup schema").to_string()
+        })?,
+        None => BackupSettings::default(),
+    };
+    Ok(backend
+        .location()
+        .map(|location| legacy_destination(location.clone(), schedule))
+        .into_iter()
+        .collect())
+}
+
+fn apply_section(root: &mut serde_yaml::Mapping, section: &StorageSection) -> Result<(), String> {
+    validate_section(section)?;
     let storage = root
         .entry("storage".into())
         .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
@@ -806,14 +1441,54 @@ fn apply_section(root: &mut serde_yaml::Mapping, section: &StorageSection) -> Re
         *storage = serde_yaml::Value::Mapping(Default::default());
     }
     let storage = storage.as_mapping_mut().expect("storage is a mapping");
-    if key == "backup" && !storage.contains_key("backend") {
-        storage.insert(
-            "backend".into(),
-            serde_yaml::to_value(StorageBackendSettings::Local)
-                .map_err(|_| "failed to serialize storage settings")?,
-        );
+    if !matches!(section, StorageSection::Backend(_)) && !storage.contains_key("backend") {
+        storage.insert("backend".into(), to_yaml(&StorageBackendSettings::Local)?);
     }
-    storage.insert(key.into(), value);
+    match section {
+        StorageSection::Backend(backend) => {
+            let mut backend = backend.clone();
+            backend.normalize()?;
+            storage.insert("backend".into(), to_yaml(&backend)?);
+            return Ok(());
+        }
+        StorageSection::Backup(backup) if !storage.contains_key("backups") => {
+            storage.insert("backup".into(), to_yaml(backup)?);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let mut list = materialized(storage)?;
+    match section {
+        StorageSection::Backend(_) => unreachable!("a backend save returned above"),
+        StorageSection::Backup(backup) => {
+            let default = list
+                .iter_mut()
+                .find(|destination| destination.id == DEFAULT_DESTINATION_ID)
+                .ok_or(NO_DEFAULT_DESTINATION)?;
+            default.schedule = backup.clone();
+        }
+        StorageSection::Destination(destination) => {
+            let mut destination = destination.clone();
+            destination.normalize()?;
+            match list.iter_mut().find(|known| known.id == destination.id) {
+                Some(known) => *known = destination,
+                None if destination.id == DEFAULT_DESTINATION_ID => {
+                    return Err("The id default names the storage bucket's own destination".into())
+                }
+                None => list.push(destination),
+            }
+        }
+        StorageSection::RemoveDestination(id) => {
+            let before = list.len();
+            list.retain(|destination| destination.id != *id);
+            if list.len() == before {
+                return Err(format!("No backup destination has the id {id}"));
+            }
+        }
+    }
+    validate_destinations(&list)?;
+    storage.remove("backup");
+    storage.insert("backups".into(), to_yaml(&list)?);
     Ok(())
 }
 
@@ -822,24 +1497,24 @@ pub fn update_storage_settings(
     expected: &SavedStorage,
     section: StorageSection,
 ) -> Result<(), String> {
-    apply_section(&mut serde_yaml::Mapping::new(), &section)?;
-    let mut refused = None;
+    validate_section(&section)?;
+    let mut refused: Option<String> = None;
     let written = crate::settings::mutate_workspace_settings(
         config_dir,
         "cairn: update storage settings",
         |root| {
             if SavedStorage::from_root(root).digest != expected.digest {
-                refused = Some(STORAGE_CHANGED);
+                refused = Some(STORAGE_CHANGED.to_string());
                 return Err(STORAGE_CHANGED.to_string());
             }
-            apply_section(root, &section)
+            apply_section(root, &section).inspect_err(|error| refused = Some(error.clone()))
         },
     );
     // WHY: the settings writer's errors can quote the file; storage refusals
-    // never repeat what it holds.
+    // never repeat what it holds, and `apply_section` names fixed fields only.
     written.map_err(|error| match refused {
-        Some(refusal) => refusal.to_string(),
-        None if error == "failed to serialize storage settings" => error,
+        Some(refusal) => refusal,
+        None if error == SERIALIZE_FAILED => error,
         None => "the settings file could not be read or written".to_string(),
     })
 }
@@ -880,14 +1555,12 @@ mod tests {
     fn storage_defaults_roundtrip_and_normalize() {
         let settings = parse(s3()).unwrap();
         if let StorageBackendSettings::S3 {
-            endpoint,
-            path_style,
+            location,
             local_cache_max_bytes,
-            ..
         } = &settings.backend
         {
-            assert_eq!(endpoint, "http://s3.bglab.lan:9000");
-            assert!(*path_style);
+            assert_eq!(location.endpoint, "http://s3.bglab.lan:9000");
+            assert!(location.path_style);
             assert_eq!(*local_cache_max_bytes, DEFAULT_LOCAL_CACHE_MAX_BYTES);
         } else {
             panic!("expected S3")
@@ -1009,11 +1682,12 @@ mod tests {
     #[test]
     fn backup_settings_default_parse_validate_and_round_trip() {
         let settings = parse(s3()).unwrap();
-        assert_eq!(settings.backup, None);
+        assert_eq!(settings.backups, BackupDestinations::Legacy(None));
         assert_eq!(settings.backup(), BackupSettings::default());
-        assert!(settings.backup_active());
+        assert!(settings.any_destination_enabled(&settings.backend));
+        let local = StorageSettings::default();
         assert!(
-            !StorageSettings::default().backup_active(),
+            !local.any_destination_enabled(&local.backend),
             "local never backs up"
         );
 
@@ -1026,7 +1700,7 @@ mod tests {
             "minFreeBytes": "20GiB"
         });
         let parsed = parse(value).unwrap();
-        let backup = parsed.backup.clone().unwrap();
+        let backup = parsed.backup();
         assert_eq!(backup.db.interval.as_secs(), 12 * 3600);
         assert_eq!(backup.jj.interval.as_secs(), 90 * 60);
         assert_eq!(backup.retention.minimum, 3);
@@ -1037,7 +1711,8 @@ mod tests {
 
         let mut off = s3();
         off["backup"] = json!({"enabled": false});
-        assert!(!parse(off).unwrap().backup_active());
+        let off = parse(off).unwrap();
+        assert!(!off.any_destination_enabled(&off.backend));
 
         for (backup, field) in [
             (json!({"db": {"interval": "30m"}}), "interval"),
@@ -1278,24 +1953,26 @@ mod tests {
                 for path_style in [true, false] {
                     for slot in ["s3.cairn", "s3.cairn-b"] {
                         configs.push(StorageBackendSettings::S3 {
-                            endpoint: "https://s3.example.com".into(),
-                            region: "r".into(),
-                            bucket: "b".into(),
-                            path_style,
-                            prefix: prefix.map(str::to_string),
-                            local_cache_max_bytes: 0,
-                            credentials: CredentialSlotRef {
-                                slot: slot.into(),
-                                project: project.map(str::to_string),
+                            location: S3Location {
+                                endpoint: "https://s3.example.com".into(),
+                                region: "r".into(),
+                                bucket: "b".into(),
+                                path_style,
+                                prefix: prefix.map(str::to_string),
+                                credentials: CredentialSlotRef {
+                                    slot: slot.into(),
+                                    project: project.map(str::to_string),
+                                },
                             },
+                            local_cache_max_bytes: 0,
                         });
                     }
                 }
             }
         }
         let mut empty = configs[1].clone();
-        if let StorageBackendSettings::S3 { prefix, .. } = &mut empty {
-            *prefix = Some(String::new());
+        if let StorageBackendSettings::S3 { location, .. } = &mut empty {
+            location.prefix = Some(String::new());
         }
         configs.push(empty);
         let mut seen = std::collections::HashMap::new();
@@ -1303,15 +1980,13 @@ mod tests {
             let text = backend_descriptor(config);
             assert!(!text.contains(" -> "), "{text}");
             let parsed = parse_backend_descriptor(&text).expect(&text);
-            if let StorageBackendSettings::S3 {
-                prefix,
-                credentials,
-                ..
-            } = config
-            {
-                assert_eq!(parsed[3], prefix.clone(), "{text}");
-                assert_eq!(parsed[6], credentials.project.clone(), "{text}");
-                assert_eq!(parsed[5].as_deref(), Some(credentials.slot.as_str()));
+            if let Some(location) = config.location() {
+                assert_eq!(parsed[3], location.prefix.clone(), "{text}");
+                assert_eq!(parsed[6], location.credentials.project.clone(), "{text}");
+                assert_eq!(
+                    parsed[5].as_deref(),
+                    Some(location.credentials.slot.as_str())
+                );
             }
             if let Some(other) = seen.insert(text.clone(), config) {
                 panic!("{other:?} and {config:?} share {text}");
@@ -1484,8 +2159,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         let mut invalid = backend.clone();
-        if let StorageBackendSettings::S3 { credentials, .. } = &mut invalid {
-            credentials.slot = "DO_NOT_ECHO".into();
+        if let StorageBackendSettings::S3 { location, .. } = &mut invalid {
+            location.credentials.slot = "DO_NOT_ECHO".into();
         }
         let error = update_storage_settings(
             dir,
@@ -1596,8 +2271,8 @@ mod tests {
         assert_eq!(before["foreign"], after["foreign"]);
         assert_eq!(before["archive"], after["archive"]);
         let mut invalid = settings.clone();
-        if let StorageBackendSettings::S3 { credentials, .. } = &mut invalid.backend {
-            credentials.slot = "DO_NOT_ECHO".into();
+        if let StorageBackendSettings::S3 { location, .. } = &mut invalid.backend {
+            location.credentials.slot = "DO_NOT_ECHO".into();
         }
         let contents = std::fs::read(&path).unwrap();
         assert!(set_storage_settings(dir, Some(&invalid)).is_err());
@@ -1636,5 +2311,392 @@ mod tests {
             "storage: {backend: {kind: unknown}}"
         )
         .is_ok());
+    }
+
+    fn folder(id: &str, path: &str) -> Value {
+        json!({"id": id, "label": format!("Folder {id}"),
+               "target": {"kind": "directory", "path": path}})
+    }
+
+    fn bucket(id: &str, bucket: &str, slot: &str, endpoint: &str) -> Value {
+        json!({"id": id, "label": "NAS", "target": {"kind": "s3", "endpoint": endpoint,
+               "region": "r", "bucket": bucket, "credentials": {"slot": slot}}})
+    }
+
+    fn destination(value: Value) -> BackupDestination {
+        destination_from_json(value).unwrap()
+    }
+
+    #[test]
+    fn a_legacy_file_reads_as_one_default_destination_and_a_list_round_trips() {
+        let mut legacy = s3();
+        legacy["backend"]["prefix"] = json!("cairn/prod");
+        legacy["backup"] = json!({"retention": {"daily": 30}});
+        let legacy = parse(legacy).unwrap();
+        let found = legacy.destinations(&legacy.backend);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, DEFAULT_DESTINATION_ID);
+        assert_eq!(found[0].schedule.retention.daily, 30);
+        let DestinationTarget::S3(location) = &found[0].target else {
+            panic!("default is the bucket")
+        };
+        assert_eq!(location.bucket, "cairn");
+        assert_eq!(location.prefix.as_deref(), Some("cairn/prod"));
+        let local = parse(json!({"backend": {"kind": "local"}, "backup": {}})).unwrap();
+        assert!(local.destinations(&local.backend).is_empty());
+
+        let mut both = s3();
+        both["backup"] = json!({});
+        both["backups"] = json!([]);
+        let error = parse(both).unwrap_err().to_string();
+        assert!(
+            error.contains("invalid storage.backups (remove storage.backup)"),
+            "{error}"
+        );
+
+        let mut listed = json!({"backend": {"kind": "local"}});
+        listed["backups"] = json!([
+            folder("nas", "/Volumes/nas/cairn"),
+            bucket("offsite", "b", "s3.offsite", "https://s3.example.com"),
+        ]);
+        let listed = parse(listed).unwrap();
+        assert!(listed.is_listed());
+        assert_eq!(listed.destinations(&StorageBackendSettings::Local).len(), 2);
+        assert_eq!(listed.backup(), BackupSettings::default(), "no default");
+        let written = serde_json::to_value(&listed).unwrap();
+        assert!(written.get("backup").is_none());
+        assert_eq!(written["backups"][0]["target"]["kind"], "directory");
+        assert_eq!(written["backups"][0]["db"]["interval"], "1d");
+        assert_eq!(parse(written).unwrap(), listed);
+    }
+
+    #[test]
+    fn a_destination_list_refuses_duplicates_and_bad_fields_without_echo() {
+        let list = |entries: Vec<Value>| {
+            parse(json!({"backend": {"kind": "local"}, "backups": entries}))
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let endpoint = "https://s3.example.com";
+        for (entries, expected) in [
+            (
+                vec![folder("a", "/one"), folder("a", "/two")],
+                "id (duplicate)",
+            ),
+            (
+                vec![folder("a", "/one"), folder("b", "/one")],
+                "target (duplicate)",
+            ),
+            (
+                vec![
+                    bucket("a", "x", "s3.one", endpoint),
+                    bucket("b", "x", "s3.two", endpoint),
+                ],
+                "target (duplicate)",
+            ),
+            (
+                vec![
+                    bucket("a", "x", "s3.one", endpoint),
+                    bucket("b", "y", "s3.one", "https://other.example.com"),
+                ],
+                "one slot, two origins",
+            ),
+            (vec![folder("Bad", "/one")], "backups[].id"),
+            (vec![folder("a", "relative/DO_NOT_ECHO")], "backups[].path"),
+            (vec![folder("a", "/a/../DO_NOT_ECHO")], "backups[].path"),
+            (
+                vec![bucket("a", "x", "DO_NOT_ECHO", endpoint)],
+                "backups[].credentials.slot",
+            ),
+            (
+                vec![bucket("a", "x", "s3.one", "http://DO_NOT_ECHO/x")],
+                "backups[].endpoint",
+            ),
+            (
+                vec![json!({"id": "a", "label": "x", "DO_NOT_ECHO": 1,
+                            "target": {"kind": "directory", "path": "/a"}})],
+                "backups schema",
+            ),
+        ] {
+            let error = list(entries).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert!(!error.contains("DO_NOT_ECHO"), "{error}");
+        }
+        let mut labelled = folder("a", "/one");
+        labelled["label"] = json!("x\nDO_NOT_ECHO");
+        assert!(!list(vec![labelled]).unwrap_err().contains("DO_NOT_ECHO"));
+        assert!(list(vec![
+            bucket("a", "x", "s3.one", endpoint),
+            bucket("b", "y", "s3.one", endpoint),
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn destination_edits_classify_every_field_change() {
+        let local = StorageBackendSettings::Local;
+        let mut value = json!({"backend": {"kind": "local"}});
+        value["backups"] = json!([
+            folder("nas", "/Volumes/nas"),
+            bucket("off", "b", "s3.off", "https://s3.example.com"),
+        ]);
+        let current = saved(Some(value));
+        let kind = |next: Value| destination_edit(&current, &local, &destination(next)).unwrap();
+        let added = kind(folder("usb", "/Volumes/usb"));
+        assert_eq!(added.kind, DestinationEditKind::Add);
+        assert_eq!(added.from, "absent");
+        assert!(added.raises());
+        assert!(destination_edit(
+            &current,
+            &local,
+            &destination(folder("default", "/Volumes/x"))
+        )
+        .is_err());
+        assert_eq!(
+            kind(folder("nas", "/Volumes/nas2")).kind,
+            DestinationEditKind::Retarget
+        );
+        for (field, value) in [
+            ("endpoint", json!("https://other.example.com")),
+            ("region", json!("eu")),
+            ("bucket", json!("c")),
+            ("prefix", json!("p")),
+            ("pathStyle", json!(false)),
+        ] {
+            let mut next = bucket("off", "b", "s3.off", "https://s3.example.com");
+            next["target"][field] = value;
+            assert_eq!(kind(next).kind, DestinationEditKind::Retarget, "{field}");
+        }
+        for (field, value) in [("slot", json!("s3.other")), ("project", json!("demo"))] {
+            let mut next = bucket("off", "b", "s3.off", "https://s3.example.com");
+            next["target"]["credentials"][field] = value;
+            assert_eq!(kind(next).kind, DestinationEditKind::Retarget, "{field}");
+        }
+        for (edit, expected) in [
+            (json!({"enabled": false}), DestinationEditKind::Reduce),
+            (
+                json!({"retention": {"daily": 7}}),
+                DestinationEditKind::Reduce,
+            ),
+            (
+                json!({"db": {"interval": "2d"}}),
+                DestinationEditKind::Reduce,
+            ),
+            (
+                json!({"minFreeBytes": "20GiB"}),
+                DestinationEditKind::Reduce,
+            ),
+            (
+                json!({"retention": {"daily": 30}}),
+                DestinationEditKind::Plain,
+            ),
+            (json!({"label": "Renamed"}), DestinationEditKind::Plain),
+        ] {
+            let mut next = folder("nas", "/Volumes/nas");
+            for (key, value) in edit.as_object().unwrap() {
+                next[key] = value.clone();
+            }
+            assert_eq!(kind(next).kind, expected, "{edit}");
+        }
+        let mut reduced = folder("nas", "/Volumes/nas");
+        reduced["enabled"] = json!(false);
+        reduced["retention"] = json!({"daily": 7});
+        reduced["db"] = json!({"interval": "2d"});
+        reduced["minFreeBytes"] = json!("20GiB");
+        let edit = kind(reduced);
+        assert_eq!(
+            schedule_reductions(
+                edit.from_schedule.as_ref().unwrap(),
+                edit.to_schedule.as_ref().unwrap()
+            ),
+            [
+                "disable backups",
+                "keep 7 daily, was 14",
+                "database every 2d, was 1d",
+                "keep 20 GiB free, was 10 GiB",
+            ]
+        );
+
+        let removed = destination_remove_edit(&current, &local, "nas").unwrap();
+        assert_eq!(removed.kind, DestinationEditKind::Remove);
+        assert!(removed.raises());
+        assert_eq!(removed.to, "removed");
+        assert!(removed
+            .from
+            .starts_with("id=nas label=Folder%20nas target=(directory path=%2FVolumes%2Fnas)"));
+        assert!(destination_remove_edit(&current, &local, "absent").is_err());
+        assert!(destination_remove_edit(&current, &local, "Bad id").is_err());
+
+        let broken = saved(Some(json!({"backend": {"kind": "unknown"}})));
+        let unreadable =
+            destination_edit(&broken, &local, &destination(folder("nas", "/x"))).unwrap();
+        assert!(unreadable.raises());
+        assert!(unreadable.from.starts_with("unreadable sha256="));
+    }
+
+    #[test]
+    fn a_legacy_destination_save_waits_for_a_pending_move() {
+        let current = saved(Some(s3()));
+        let booted = StorageBackendSettings::Local;
+        let next = destination(folder("nas", "/Volumes/nas"));
+        assert_eq!(
+            destination_edit(&current, &booted, &next).unwrap_err(),
+            MOVE_PENDING
+        );
+        assert_eq!(
+            destination_remove_edit(&current, &booted, "default").unwrap_err(),
+            MOVE_PENDING
+        );
+        let booted = parse(s3()).unwrap().backend;
+        let default = destination_edit(&current, &booted, &next).unwrap();
+        assert_eq!(default.kind, DestinationEditKind::Add);
+        let mut retargeted = destination(bucket(
+            "default",
+            "other",
+            "s3.cairn",
+            "http://s3.bglab.lan:9000",
+        ));
+        retargeted.label = DEFAULT_DESTINATION_LABEL.into();
+        assert_eq!(
+            destination_edit(&current, &booted, &retargeted)
+                .unwrap()
+                .kind,
+            DestinationEditKind::Retarget
+        );
+    }
+
+    #[test]
+    fn the_first_destination_save_materializes_the_legacy_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = crate::settings::get_settings_path(dir);
+        std::fs::write(
+            &path,
+            "foreign: keep\nstorage:\n  backend: {kind: s3, endpoint: 'http://s3.bglab.lan:9000', \
+             region: bglab, bucket: cairn, credentials: {slot: s3.cairn}}\n  \
+             backup: {minFreeBytes: 20GiB}\n",
+        )
+        .unwrap();
+        let current = load_saved_storage(dir);
+        let nas = destination(folder("nas", "/Volumes/nas"));
+        update_storage_settings(dir, &current, StorageSection::Destination(nas.clone())).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("foreign: keep"));
+        assert!(!text.contains("\n  backup:"), "{text}");
+        let settings = load_storage_settings(dir).unwrap();
+        let list = settings.destinations(&StorageBackendSettings::Local);
+        assert_eq!(
+            list.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["default", "nas"]
+        );
+        assert_eq!(list[0].schedule.min_free_bytes, 20 << 30);
+        assert_eq!(settings.backup().min_free_bytes, 20 << 30);
+
+        assert_eq!(
+            update_storage_settings(dir, &current, StorageSection::Destination(nas.clone()))
+                .unwrap_err(),
+            STORAGE_CHANGED
+        );
+
+        let off = BackupSettings {
+            enabled: false,
+            ..BackupSettings::default()
+        };
+        update_storage_settings(dir, &load_saved_storage(dir), StorageSection::Backup(off))
+            .unwrap();
+        let settings = load_storage_settings(dir).unwrap();
+        assert!(!settings.backup().enabled);
+        assert!(settings.is_listed());
+
+        update_storage_settings(
+            dir,
+            &load_saved_storage(dir),
+            StorageSection::RemoveDestination("default".into()),
+        )
+        .unwrap();
+        let current = load_saved_storage(dir);
+        assert_eq!(backup_save_refusal(&current), Some(NO_DEFAULT_DESTINATION));
+        assert_eq!(
+            update_storage_settings(
+                dir,
+                &current,
+                StorageSection::Backup(BackupSettings::default())
+            )
+            .unwrap_err(),
+            NO_DEFAULT_DESTINATION
+        );
+        assert!(update_storage_settings(
+            dir,
+            &load_saved_storage(dir),
+            StorageSection::Destination(destination(folder("default", "/x")))
+        )
+        .is_err());
+        assert!(update_storage_settings(
+            dir,
+            &load_saved_storage(dir),
+            StorageSection::Destination(destination(folder("other", "/Volumes/nas")))
+        )
+        .unwrap_err()
+        .contains("duplicate"));
+    }
+
+    #[test]
+    fn destination_descriptors_are_injective_and_the_worst_case_fits() {
+        let mut seen = std::collections::HashMap::new();
+        for label in ["a b", "a=b", "x) id=y", "a\"b", "caf\u{e9}"] {
+            for path in ["/a b", "/a)", "/x target=(s3"] {
+                let mut value = folder("nas", path);
+                value["label"] = json!(label);
+                let text = destination_descriptor(&destination(value));
+                assert!(text.is_ascii());
+                assert_eq!(text.matches('(').count(), 1, "{text}");
+                assert_eq!(text.matches(')').count(), 1, "{text}");
+                assert!(seen.insert(text.clone(), (label, path)).is_none(), "{text}");
+            }
+        }
+        let schedule = json!({"enabled": false, "db": {"interval": "18446744073709551615s"},
+            "jj": {"interval": "18446744073709551615s"}, "minFreeBytes": u64::MAX,
+            "retention": {"hourly": u32::MAX, "daily": u32::MAX, "weekly": u32::MAX,
+                          "minimum": u32::MAX}});
+        let with_schedule = |mut value: Value| {
+            for (key, field) in schedule.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            value["id"] = json!("a".repeat(32));
+            value["label"] = json!(" ".repeat(MAX_LABEL_BYTES));
+            destination(value)
+        };
+        let directory = with_schedule(folder("a", &format!("/{}", " ".repeat(MAX_PATH_BYTES - 1))));
+        let host = vec!["a".repeat(63); 3].join(".") + "." + &"b".repeat(40);
+        let mut bucket_value = bucket(
+            "a",
+            &"b".repeat(MAX_BUCKET_BYTES),
+            "s",
+            &format!("https://{host}:65535"),
+        );
+        bucket_value["target"]["region"] = json!("r".repeat(MAX_REGION_BYTES));
+        bucket_value["target"]["prefix"] = json!(" ".repeat(MAX_PREFIX_BYTES));
+        bucket_value["target"]["credentials"]["slot"] = json!(vec!["s".repeat(32); 4].join("."));
+        bucket_value["target"]["credentials"]["project"] = json!("p".repeat(MAX_PROJECT_BYTES));
+        let s3_destination = with_schedule(bucket_value);
+        for worst in [directory, s3_destination] {
+            let text = destination_descriptor(&worst);
+            assert!(text.is_ascii());
+            assert!(
+                text.len() <= MAX_DESTINATION_DESCRIPTOR_BYTES,
+                "{}",
+                text.len()
+            );
+            assert!(target_descriptor(&worst.target).len() <= MAX_DESCRIPTOR_BYTES);
+        }
+        let mut long = folder("a", &format!("/{}", "p".repeat(MAX_PATH_BYTES)));
+        assert!(destination_from_json(long.clone()).is_err());
+        long["label"] = json!("l".repeat(MAX_LABEL_BYTES + 1));
+        assert!(destination_from_json(long).is_err());
+        let mut prefix = bucket("a", "b", "s", "https://s3.example.com");
+        prefix["target"]["prefix"] = json!("p".repeat(MAX_PREFIX_BYTES + 1));
+        assert!(destination_from_json(prefix)
+            .unwrap_err()
+            .contains("backups[].prefix"));
     }
 }

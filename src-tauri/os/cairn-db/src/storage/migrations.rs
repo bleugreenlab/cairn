@@ -6635,4 +6635,107 @@ mod publication_triggers_migration_tests {
             "{refused}"
         );
     }
+
+    #[tokio::test]
+    async fn backup_destinations_keep_old_rows_and_the_journal_immutable() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.keep().join("destinations.db"))
+            .await
+            .unwrap();
+        let at = TURSO_MIGRATIONS
+            .iter()
+            .position(|migration| migration.name() == "backup_destinations")
+            .expect("the backup destinations migration is registered");
+        MigrationRunner::new(TURSO_MIGRATIONS[..at].to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+        let journal = "INSERT INTO storage_settings_events (id, section, act_type, raised, \
+             from_descriptor, to_descriptor, verification_level, verification_method, \
+             actor_principal_json, appearance_snapshot_json, installation_id, outcome, created_at)";
+        db.execute_script(format!(
+            "INSERT INTO backup_runs (stream, subject, trigger, started_at, outcome)
+               VALUES ('db', 'cairn.db', 'schedule', 1, 'ok');
+             {journal} VALUES
+               (7, 'backend', NULL, 0, 'local', 'local', 'operator_credential', NULL, '{{}}', '{{}}', 'd', 'applied', 1),
+               (8, 'backup', 'storage.backup.reduce', 1, 'a', 'b', 'local_user_verification',
+                'device_owner_authentication', '{{}}', '{{}}', 'd', 'applied', 2);"
+        ))
+        .await
+        .unwrap();
+
+        MigrationRunner::new(TURSO_MIGRATIONS[at..].to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.query_opt_text("SELECT destination FROM backup_runs", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM storage_settings_events \
+                 WHERE id IN (7, 8) AND destination_id IS NULL",
+                ()
+            )
+            .await
+            .unwrap(),
+            Some(2)
+        );
+        for id in [7, 8] {
+            for sql in [
+                "UPDATE storage_settings_events SET to_descriptor = 'x' WHERE id = ?1",
+                "UPDATE storage_settings_events SET destination_id = 'x' WHERE id = ?1",
+                "DELETE FROM storage_settings_events WHERE id = ?1",
+            ] {
+                assert!(db.execute(sql, (id,)).await.is_err(), "{id}: {sql}");
+            }
+        }
+        assert!(
+            db.execute(
+                "INSERT INTO storage_settings_events (section, raised, from_descriptor, \
+                 to_descriptor, verification_level, actor_principal_json, \
+                 appearance_snapshot_json, installation_id, created_at) \
+                 VALUES ('destination', 0, 'a', 'b', 'operator_credential', '{}', '{}', 'd', 3)",
+                (),
+            )
+            .await
+            .is_err(),
+            "a destination row names its destination"
+        );
+        db.execute(
+            "INSERT INTO storage_settings_events (id, section, destination_id, raised, \
+             from_descriptor, to_descriptor, verification_level, actor_principal_json, \
+             appearance_snapshot_json, installation_id, created_at) \
+             VALUES (9, 'destination', 'nas', 0, 'a', 'b', 'operator_credential', '{}', '{}', 'd', 3)",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .execute(
+                "UPDATE storage_settings_events SET destination_id = 'x', outcome = 'applied' \
+                 WHERE id = 9",
+                (),
+            )
+            .await
+            .is_err());
+        db.execute(
+            "UPDATE storage_settings_events SET outcome = 'applied' WHERE id = 9",
+            (),
+        )
+        .await
+        .unwrap();
+        for sql in [
+            "UPDATE storage_settings_events SET outcome = 'aborted' WHERE id = 9",
+            "UPDATE storage_settings_events SET destination_id = 'x' WHERE id = 9",
+            "DELETE FROM storage_settings_events WHERE id = 9",
+        ] {
+            assert!(db.execute(sql, ()).await.is_err(), "{sql}");
+        }
+    }
 }

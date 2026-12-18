@@ -1,4 +1,5 @@
 pub mod db_job;
+pub mod destination;
 pub mod jj_job;
 mod restore;
 mod scheduler;
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cairn_config::storage::{BackupSettings, StorageBackendSettings, StorageSettings};
+use cairn_config::storage::{BackupDestination, BackupSettings, DestinationTarget};
 use cairn_db::storage::backups::{BackupRun, BackupStream, RunFinish};
 use cairn_storage::backend::BlobBackend;
 use cairn_storage::backup::id::SnapshotId;
@@ -31,7 +32,9 @@ use cairn_core_base::storage::LocalDb;
 pub use cairn_db::storage::backups::BackupStream as BackupStreamName;
 pub use restore::{RestoreKind, RestoreOptions, RestoreRequest, RestoreState, RestoreStatus};
 pub use scheduler::{trigger_manual, ManualRequest};
-pub use summary::{summary, BackupSummary, RunSummary, SubjectSummary};
+pub use summary::{
+    readable_target, summary, BackupSummary, DestinationSummary, RunSummary, SubjectSummary,
+};
 
 pub const KILL_SWITCH_ENV: &str = "CAIRN_STORAGE_BACKUP";
 pub const DB_SUBJECT: &str = "cairn.db";
@@ -79,6 +82,7 @@ pub struct JobContext {
     pub prefix: String,
     pub instance_id: String,
     pub source_instance: String,
+    pub destination: BackupDestination,
     pub settings: BackupSettings,
     pub archive: ArchiveLocation,
     pub cancel: watch::Receiver<bool>,
@@ -95,32 +99,47 @@ pub struct SignedContext {
 }
 
 impl JobContext {
-    pub async fn configured(
+    pub async fn for_destination(
         orch: &Orchestrator,
+        destination: &BackupDestination,
+        others: &[BackupDestination],
         cancel: watch::Receiver<bool>,
         purpose: StorageUsePurpose,
         cause: StorageCause,
-    ) -> Result<Option<Self>, String> {
-        let settings = in_force(orch)?;
-        if !settings.backup_active() {
-            return Ok(None);
+    ) -> Result<Self, String> {
+        match &destination.target {
+            DestinationTarget::S3(location) => {
+                let signed = crate::object_storage::location_backend(
+                    orch.db.local.clone(),
+                    location,
+                    purpose,
+                    cause.clone(),
+                )
+                .await?;
+                let mut ctx =
+                    Self::with_backend(orch, Arc::new(signed.backend.clone()), destination, cancel)
+                        .await?;
+                ctx.signed = Some(SignedContext {
+                    s3: signed.backend,
+                    binding: signed.binding,
+                    session: signed.session,
+                    cause,
+                });
+                Ok(ctx)
+            }
+            DestinationTarget::Directory { .. } => {
+                let access = if purpose == StorageUsePurpose::BackupPass {
+                    destination::Access::Write
+                } else {
+                    destination::Access::Read
+                };
+                let root = destination::destination_root(orch, destination, others, access)
+                    .await
+                    .map_err(|reason| destination::not_connected(&destination.label, &reason))?;
+                let backend = Arc::new(cairn_storage::file::FileBackend::confined(root));
+                Self::with_backend(orch, backend, destination, cancel).await
+            }
         }
-        let db = orch.db.local.clone();
-        let Some(signed) =
-            crate::object_storage::s3_backend(db.clone(), &settings, purpose, cause.clone())
-                .await?
-        else {
-            return Ok(None);
-        };
-        let mut ctx =
-            Self::with_backend(orch, Arc::new(signed.backend.clone()), &settings, cancel).await?;
-        ctx.signed = Some(SignedContext {
-            s3: signed.backend,
-            binding: signed.binding,
-            session: signed.session,
-            cause,
-        });
-        Ok(Some(ctx))
     }
 
     pub fn for_operation(&self, purpose: StorageUsePurpose, cause: StorageCause) -> Option<Self> {
@@ -134,6 +153,7 @@ impl JobContext {
             prefix: self.prefix.clone(),
             instance_id: self.instance_id.clone(),
             source_instance: self.source_instance.clone(),
+            destination: self.destination.clone(),
             settings: self.settings.clone(),
             archive: self.archive.clone(),
             cancel: self.cancel.clone(),
@@ -172,23 +192,31 @@ impl JobContext {
     pub async fn with_backend(
         orch: &Orchestrator,
         backend: Arc<dyn BlobBackend>,
-        settings: &StorageSettings,
+        destination: &BackupDestination,
         cancel: watch::Receiver<bool>,
     ) -> Result<Self, String> {
         let db = orch.db.local.clone();
-        let (bucket, prefix) = cairn_core_base::object_storage::s3_bucket_prefix(settings)?
-            .unwrap_or_else(|| (String::new(), String::new()));
-        let archive = match &settings.backend {
-            StorageBackendSettings::S3 { .. } => ArchiveLocation {
-                backend: "s3".into(),
-                bucket: Some(bucket),
-                prefix: Some(prefix.clone()),
-            },
-            StorageBackendSettings::Local => ArchiveLocation {
-                backend: "local".into(),
-                bucket: None,
-                prefix: None,
-            },
+        let (archive, prefix) = match &destination.target {
+            DestinationTarget::S3(location) => {
+                let (bucket, prefix) =
+                    cairn_core_base::object_storage::location_bucket_prefix(location)?;
+                (
+                    ArchiveLocation {
+                        backend: "s3".into(),
+                        bucket: Some(bucket),
+                        prefix: Some(prefix.clone()),
+                    },
+                    prefix,
+                )
+            }
+            DestinationTarget::Directory { path } => (
+                ArchiveLocation {
+                    backend: "directory".into(),
+                    bucket: Some(path.clone()),
+                    prefix: Some(String::new()),
+                },
+                String::new(),
+            ),
         };
         let instance_id = records::instance_id(orch).await?;
         Ok(Self {
@@ -198,7 +226,8 @@ impl JobContext {
             prefix,
             source_instance: instance_id.clone(),
             instance_id,
-            settings: settings.backup(),
+            destination: destination.clone(),
+            settings: destination.schedule.clone(),
             archive,
             cancel,
             home: orch.config_dir.clone(),
@@ -225,7 +254,7 @@ impl JobContext {
     }
 
     pub fn state_root(&self) -> PathBuf {
-        self.home.join(STATE_DIR)
+        self.home.join(STATE_DIR).join(&self.destination.id)
     }
 
     pub fn cancelled(&self) -> bool {
@@ -272,13 +301,43 @@ pub trait BackupJob: Send + Sync {
     ) -> Result<String, String>;
 }
 
-pub(crate) fn in_force(orch: &Orchestrator) -> Result<StorageSettings, String> {
-    let booted = orch.db.booted_storage().clone()?;
+pub(crate) struct InForce {
+    pub destinations: Vec<BackupDestination>,
+}
+
+pub(crate) fn in_force(orch: &Orchestrator) -> Result<InForce, String> {
+    let booted = orch.db.booted_storage().clone()?.backend;
     let saved = cairn_config::storage::load_storage_settings(&orch.config_dir)?;
-    Ok(StorageSettings {
-        backend: booted.backend,
-        backup: saved.backup,
+    Ok(InForce {
+        destinations: saved.destinations(&booted),
     })
+}
+
+impl InForce {
+    pub fn resolve(&self, id: Option<&str>) -> Result<&BackupDestination, String> {
+        match id {
+            Some(id) => self
+                .destinations
+                .iter()
+                .find(|destination| destination.id == id)
+                .ok_or_else(|| format!("No backup destination has the id {id}")),
+            None => match self.destinations.as_slice() {
+                [only] => Ok(only),
+                [] => Err(
+                    "No backup destination is configured: add one in Settings → Storage, or \
+                     set storage.backend.kind s3."
+                        .into(),
+                ),
+                many => Err(format!(
+                    "Name a destination: {}",
+                    many.iter()
+                        .map(|destination| destination.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            },
+        }
+    }
 }
 
 pub fn parse_stream(name: &str) -> Result<BackupStream, String> {
@@ -287,28 +346,42 @@ pub fn parse_stream(name: &str) -> Result<BackupStream, String> {
 
 pub(crate) async fn read_context(
     orch: &Orchestrator,
+    destination: Option<&str>,
     instance: Option<String>,
     purpose: StorageUsePurpose,
     cause: StorageCause,
 ) -> Result<Arc<JobContext>, String> {
-    JobContext::configured(orch, orch.backups.cancel(), purpose, cause)
-        .await?
-        .ok_or_else(|| {
-            "Snapshots live in the S3 backend: set storage.backend.kind s3 in settings.yaml."
-                .to_string()
-        })?
-        .reading_from(instance)
-        .map(Arc::new)
+    let in_force = in_force(orch)?;
+    let chosen = in_force.resolve(destination)?;
+    JobContext::for_destination(
+        orch,
+        chosen,
+        &in_force.destinations,
+        orch.backups.cancel(),
+        purpose,
+        cause,
+    )
+    .await?
+    .reading_from(instance)
+    .map(Arc::new)
 }
 
 pub async fn list(
     orch: &Orchestrator,
+    destination: Option<&str>,
     stream: Option<BackupStream>,
     project: Option<String>,
     instance: Option<String>,
     cause: StorageCause,
 ) -> Result<Vec<SnapshotSummary>, String> {
-    let ctx = read_context(orch, instance, StorageUsePurpose::Catalog, cause).await?;
+    let ctx = read_context(
+        orch,
+        destination,
+        instance,
+        StorageUsePurpose::Catalog,
+        cause,
+    )
+    .await?;
     let listed = list_with(&ctx, stream, project).await;
     ctx.finish().await;
     listed
@@ -406,9 +479,10 @@ pub(crate) async fn discover(ctx: &JobContext) -> Result<Vec<InstanceSummary>, B
 
 pub async fn instances(
     orch: &Orchestrator,
+    destination: Option<&str>,
     cause: StorageCause,
 ) -> Result<Vec<InstanceSummary>, String> {
-    let ctx = read_context(orch, None, StorageUsePurpose::Catalog, cause).await?;
+    let ctx = read_context(orch, destination, None, StorageUsePurpose::Catalog, cause).await?;
     let found = discover(&ctx).await.map_err(backup_error);
     ctx.finish().await;
     found
@@ -436,12 +510,13 @@ pub fn job_for(stream: BackupStream) -> Option<Arc<dyn BackupJob>> {
 }
 
 pub struct BackupService {
-    pass: tokio::sync::Semaphore,
+    destination_permits: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
+    capture: tokio::sync::Semaphore,
     allowed: OnceLock<bool>,
     shutdown: OnceLock<watch::Receiver<bool>>,
     restores: Mutex<BTreeMap<String, RestoreStatus>>,
     own_writes: std::sync::atomic::AtomicU64,
-    db_baseline: Mutex<Option<(u64, u64)>>,
+    db_baseline: Mutex<BTreeMap<String, (u64, u64)>>,
 }
 
 impl Default for BackupService {
@@ -453,13 +528,30 @@ impl Default for BackupService {
 impl BackupService {
     pub fn new() -> Self {
         Self {
-            pass: tokio::sync::Semaphore::new(1),
+            destination_permits: Mutex::new(BTreeMap::new()),
+            capture: tokio::sync::Semaphore::new(1),
             allowed: OnceLock::new(),
             shutdown: OnceLock::new(),
             restores: Mutex::new(BTreeMap::new()),
             own_writes: std::sync::atomic::AtomicU64::new(0),
-            db_baseline: Mutex::new(None),
+            db_baseline: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn destination_permit(&self, id: &str) -> Arc<tokio::sync::Semaphore> {
+        self.destination_permits
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone()
+    }
+
+    pub(crate) async fn capture_permit(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.capture
+            .acquire()
+            .await
+            .expect("the capture permit is never closed")
     }
 
     fn foreign_generation(&self, db: &LocalDb) -> (u64, u64) {
@@ -467,12 +559,17 @@ impl BackupService {
         (db.instance(), db.mutation_generation().saturating_sub(own))
     }
 
-    pub(crate) fn mark_db_committed(&self, db: &LocalDb) {
-        *self.db_baseline.lock().unwrap() = Some(self.foreign_generation(db));
+    pub(crate) fn mark_db_committed(&self, destination: &str, db: &LocalDb) {
+        let generation = self.foreign_generation(db);
+        self.db_baseline
+            .lock()
+            .unwrap()
+            .insert(destination.to_string(), generation);
     }
 
-    pub(crate) fn db_unchanged(&self, db: &LocalDb) -> bool {
-        *self.db_baseline.lock().unwrap() == Some(self.foreign_generation(db))
+    pub(crate) fn db_unchanged(&self, destination: &str, db: &LocalDb) -> bool {
+        self.db_baseline.lock().unwrap().get(destination).copied()
+            == Some(self.foreign_generation(db))
     }
 
     pub fn allowed(&self) -> bool {
@@ -523,11 +620,20 @@ pub(crate) mod records {
 
     pub async fn start_run(
         orch: &Orchestrator,
+        destination: &str,
         stream: BackupStream,
         subject: &str,
         trigger: BackupTrigger,
     ) -> Result<i64, String> {
-        let result = rows::start_run(&orch.db.local, stream, subject, trigger, now_ms()).await;
+        let result = rows::start_run(
+            &orch.db.local,
+            destination,
+            stream,
+            subject,
+            trigger,
+            now_ms(),
+        )
+        .await;
         counted(orch, result, 1)
     }
 
@@ -683,4 +789,8 @@ pub(crate) fn remove_tree(path: &Path) {
 
 pub(crate) fn wipe_staging(home: &Path) {
     remove_tree(&home.join(STAGING_DIR));
+}
+
+pub(crate) fn wipe_shared_state(home: &Path) {
+    remove_tree(&home.join(STATE_DIR).join("jj"));
 }

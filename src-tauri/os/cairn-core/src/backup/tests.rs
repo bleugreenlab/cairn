@@ -57,25 +57,24 @@ async fn backups_use_the_booted_backend_and_the_saved_backup_section() {
     )
     .build();
     let mut saved = settings();
-    saved.backup = Some(BackupSettings {
+    saved.backups = cairn_config::storage::BackupDestinations::Legacy(Some(BackupSettings {
         min_free_bytes: 0,
         ..BackupSettings::default()
-    });
+    }));
     cairn_config::storage::set_storage_settings(&root, Some(&saved)).unwrap();
     let settings = in_force(&orch).unwrap();
-    assert_eq!(settings.backend, StorageBackendSettings::Local);
-    assert_eq!(settings.backup, saved.backup);
-    let (_cancel, cancelled) = watch::channel(false);
-    let cause = StorageCause::orchestrator("device-1");
-    assert!(
-        JobContext::configured(&orch, cancelled, StorageUsePurpose::BackupPass, cause)
-            .await
-            .unwrap()
-            .is_none(),
-        "the booted local backend runs no backups"
+    assert_eq!(
+        orch.db.booted_storage().as_ref().unwrap().backend,
+        StorageBackendSettings::Local
     );
+    assert!(
+        settings.destinations.is_empty(),
+        "a legacy file over the booted local backend has no destination"
+    );
+    assert!(settings.resolve(None).is_err());
     let summary = summary(&orch).await.unwrap();
     assert!(summary.reason.is_some());
+    assert!(!summary.active);
 }
 
 fn settings() -> StorageSettings {
@@ -86,10 +85,15 @@ fn settings() -> StorageSettings {
     .unwrap()
 }
 
+fn destination() -> cairn_config::storage::BackupDestination {
+    let settings = settings();
+    settings.destinations(&settings.backend).remove(0)
+}
+
 async fn context(orch: &Orchestrator, s3: &MockS3) -> (Arc<JobContext>, watch::Sender<bool>) {
     let (cancel, cancelled) = watch::channel(false);
     let backend = Arc::new(s3.backend(MockS3::small_part_options()));
-    let ctx = JobContext::with_backend(orch, backend, &settings(), cancelled)
+    let ctx = JobContext::with_backend(orch, backend, &destination(), cancelled)
         .await
         .unwrap();
     (Arc::new(ctx), cancel)
@@ -237,6 +241,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     let parent = tempfile::tempdir().unwrap().keep();
     let into = parent.join("restore");
     let request = |snapshot: &str| RestoreRequest {
+        destination: None,
         stream: BackupStream::Db,
         project: None,
         snapshot: snapshot.to_string(),
@@ -292,7 +297,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         JobContext::with_backend(
             &fresh,
             fresh_ctx.backend.clone(),
-            &settings(),
+            &destination(),
             watch::channel(false).1,
         )
         .await
@@ -448,19 +453,17 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
         "a malformed manifest is an orphan, swept past the grace"
     );
 
-    let mut floor_settings = settings();
-    let mut backup = floor_settings.backup();
-    backup.retention = cairn_config::storage::BackupRetention {
+    let mut floor_destination = destination();
+    floor_destination.schedule.retention = cairn_config::storage::BackupRetention {
         hourly: 0,
         daily: 0,
         weekly: 0,
         minimum: 2,
     };
-    floor_settings.backup = Some(backup);
     let floor = JobContext::with_backend(
         &orch,
         ctx.backend.clone(),
-        &floor_settings,
+        &floor_destination,
         watch::channel(false).1,
     )
     .await
@@ -589,6 +592,7 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
         .start_restore_with(
             ctx.clone(),
             RestoreRequest {
+                destination: None,
                 stream: BackupStream::Jj,
                 project: Some("proj".into()),
                 snapshot: manifest.snapshot_id.to_string(),
@@ -627,7 +631,7 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
         JobContext::with_backend(
             &fresh,
             fresh_ctx.backend.clone(),
-            &settings(),
+            &destination(),
             watch::channel(false).1,
         )
         .await
@@ -646,6 +650,7 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
         .start_restore_with(
             reading,
             RestoreRequest {
+                destination: None,
                 stream: BackupStream::Jj,
                 project: Some("p1".into()),
                 snapshot: manifest.snapshot_id.to_string(),
@@ -680,6 +685,7 @@ async fn the_kill_switch_refuses_manual_passes_and_the_summary_reports_runs() {
     let db = &orch.db.local;
     let id = cairn_db::storage::backups::start_run(
         db,
+        "default",
         BackupStream::Db,
         DB_SUBJECT,
         BackupTrigger::Schedule,
@@ -701,4 +707,513 @@ async fn the_kill_switch_refuses_manual_passes_and_the_summary_reports_runs() {
         summary.subjects[0].next_due_at.is_some(),
         "backs off after a failure"
     );
+}
+
+async fn booted_orchestrator() -> (Orchestrator, PathBuf) {
+    let root = tempfile::tempdir().unwrap().keep();
+    let local = LocalDb::open_migrated_for_test(root.join("cairn.db"))
+        .await
+        .unwrap();
+    let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
+    let db = Arc::new(
+        DbState::new(Arc::new(local), search).with_booted_storage(Ok(StorageSettings::default())),
+    );
+    let orch = Orchestrator::builder(
+        db,
+        Arc::new(TestServicesBuilder::new().build()),
+        root.clone(),
+        crate::surface_testing::surface_ports(),
+    )
+    .build();
+    (orch, root)
+}
+
+fn folder_destination(id: &str, path: &Path) -> cairn_config::storage::BackupDestination {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    cairn_config::storage::destination_from_json(serde_json::json!({
+        "id": id,
+        "label": format!("Folder {id}"),
+        "target": {"kind": "directory", "path": path},
+        "minFreeBytes": 0,
+    }))
+    .unwrap()
+}
+
+fn save_destinations(root: &Path, list: Vec<cairn_config::storage::BackupDestination>) {
+    let settings = StorageSettings {
+        backend: cairn_config::storage::StorageBackendSettings::Local,
+        backups: cairn_config::storage::BackupDestinations::Listed(list),
+    };
+    cairn_config::storage::set_storage_settings(root, Some(&settings)).unwrap();
+}
+
+fn folder_path(destination: &cairn_config::storage::BackupDestination) -> PathBuf {
+    match &destination.target {
+        cairn_config::storage::DestinationTarget::Directory { path } => PathBuf::from(path),
+        cairn_config::storage::DestinationTarget::S3(_) => panic!("a folder destination"),
+    }
+}
+
+async fn db_runs(orch: &Orchestrator, destination: &str) -> Vec<(String, Option<String>)> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT outcome, detail FROM backup_runs WHERE destination = ?1 AND stream = 'db' \
+             ORDER BY id",
+            (destination.to_string(),),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap()
+}
+
+fn test_cause() -> StorageCause {
+    StorageCause::orchestrator("device-1")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_folder_destination_backs_up_on_its_own_and_a_missing_one_fails_alone() {
+    let (orch, root) = booted_orchestrator().await;
+    if !cow_supported(&root) {
+        return;
+    }
+    seed(&orch.db.local).await;
+    let a = folder_destination("a", &tempfile::tempdir().unwrap().keep());
+    let b = folder_destination("b", &tempfile::tempdir().unwrap().keep());
+    for destination in [&a, &b] {
+        destination::write_marker(&folder_path(destination), &destination.id).unwrap();
+    }
+    save_destinations(&root, vec![a.clone(), b.clone()]);
+    let (_stop, shutdown) = watch::channel(false);
+
+    let held = orch
+        .backups
+        .destination_permit("a")
+        .try_acquire_owned()
+        .unwrap();
+    for started in scheduler::tick(&orch, &shutdown).await {
+        started.await.unwrap();
+    }
+    assert_eq!(db_runs(&orch, "b").await, [("ok".to_string(), None)]);
+    assert!(
+        db_runs(&orch, "a").await.is_empty(),
+        "a stalled destination is skipped and delays nothing else"
+    );
+    drop(held);
+    for started in scheduler::tick(&orch, &shutdown).await {
+        started.await.unwrap();
+    }
+    assert_eq!(
+        db_runs(&orch, "a").await,
+        [("ok".to_string(), None)],
+        "b's commit does not make a's database look unchanged"
+    );
+
+    let listed_a = list(
+        &orch,
+        Some("a"),
+        Some(BackupStream::Db),
+        None,
+        None,
+        test_cause(),
+    )
+    .await
+    .unwrap();
+    let listed_b = list(
+        &orch,
+        Some("b"),
+        Some(BackupStream::Db),
+        None,
+        None,
+        test_cause(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((listed_a.len(), listed_b.len()), (1, 1));
+    assert_ne!(listed_a[0].snapshot_id, listed_b[0].snapshot_id);
+    let unnamed = list(&orch, None, None, None, None, test_cause())
+        .await
+        .unwrap_err();
+    assert!(unnamed.contains("Name a destination: a, b"), "{unnamed}");
+
+    let mut a_off = a.clone();
+    a_off.schedule.enabled = false;
+    save_destinations(&root, vec![a_off, b.clone()]);
+    let restore = |destination: &str, snapshot: &str, into: PathBuf| RestoreRequest {
+        destination: Some(destination.to_string()),
+        stream: BackupStream::Db,
+        project: None,
+        snapshot: snapshot.to_string(),
+        into,
+        options: RestoreOptions::default(),
+        instance: None,
+    };
+    let into = tempfile::tempdir().unwrap().keep().join("restored");
+    let id = orch
+        .start_backup_restore(
+            restore("a", &listed_a[0].snapshot_id, into.clone()),
+            test_cause(),
+        )
+        .await
+        .unwrap();
+    let status = settle(&orch, &id).await;
+    assert_eq!(status.state, RestoreState::Ok, "{:?}", status.error);
+    assert!(into.join("cairn.db").exists());
+    let verify = orch
+        .start_backup_verify(
+            Some("b".into()),
+            BackupStream::Db,
+            None,
+            listed_b[0].snapshot_id.clone(),
+            None,
+            test_cause(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settle(&orch, &verify).await.state, RestoreState::Ok);
+    let refused = orch
+        .start_backup_restore(
+            restore("a", &listed_a[0].snapshot_id, folder_path(&b).join("x")),
+            test_cause(),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.contains("overlaps"), "{refused}");
+
+    let b_root = folder_path(&b);
+    std::fs::rename(&b_root, b_root.with_extension("unplugged")).unwrap();
+    let ids = trigger_manual(&orch, ManualRequest::default(), test_cause())
+        .await
+        .unwrap();
+    assert!(!ids.is_empty());
+    let runs = db_runs(&orch, "b").await;
+    let (outcome, detail) = runs.last().unwrap();
+    assert_eq!(outcome, "failed");
+    let detail = detail.clone().unwrap();
+    assert!(
+        detail.starts_with("Folder not connected: Folder b: ")
+            && detail.contains("is not reachable (is the drive mounted?)"),
+        "{detail}"
+    );
+    let summary = summary(&orch).await.unwrap();
+    let row = summary
+        .destinations
+        .iter()
+        .find(|destination| destination.id == "b")
+        .unwrap();
+    assert_eq!(row.problem.as_deref(), Some(detail.as_str()));
+    assert_eq!(row.kind, "directory");
+    let a_row = summary
+        .destinations
+        .iter()
+        .find(|destination| destination.id == "a")
+        .unwrap();
+    assert!(!a_row.enabled);
+    assert_eq!(a_row.problem, None);
+}
+
+#[tokio::test]
+async fn a_committed_database_pass_marks_only_its_own_destination() {
+    let (orch, _root) = orchestrator(None).await;
+    let db = &orch.db.local;
+    orch.backups.mark_db_committed("a", db);
+    assert!(orch.backups.db_unchanged("a", db));
+    assert!(!orch.backups.db_unchanged("b", db));
+}
+
+#[tokio::test]
+async fn a_folder_destination_opens_only_where_it_was_chosen() {
+    use destination::{destination_root, write_marker, Access, MARKER};
+    let (orch, root) = booted_orchestrator().await;
+    let dir = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    let real = dir.join("real");
+    std::fs::create_dir_all(real.join("sub")).unwrap();
+    let nas = folder_destination("nas", &real);
+    let refused = |result: Result<PathBuf, String>| result.unwrap_err();
+
+    assert!(refused(destination_root(&orch, &nas, &[], Access::Write).await).contains(MARKER));
+    assert!(
+        destination_root(&orch, &nas, &[], Access::Read)
+            .await
+            .is_ok(),
+        "reads need no marker"
+    );
+    write_marker(&real, "other").unwrap();
+    assert!(
+        refused(destination_root(&orch, &nas, &[], Access::Write).await)
+            .contains("marked for the destination other")
+    );
+    assert!(
+        write_marker(&real, "nas").is_err(),
+        "a marker is never overwritten"
+    );
+
+    let missing = folder_destination("gone", &dir.join("missing"));
+    assert!(
+        refused(destination_root(&orch, &missing, &[], Access::Read).await)
+            .contains("is not reachable (is the drive mounted?)")
+    );
+
+    let home = folder_destination("home", &root.join("search"));
+    assert!(refused(destination_root(&orch, &home, &[], Access::Read).await).contains("overlaps"));
+
+    let nested = folder_destination("nested", &real.join("sub"));
+    assert!(refused(
+        destination_root(&orch, &nested, std::slice::from_ref(&nas), Access::Read).await
+    )
+    .contains("the backup destination nas"));
+
+    #[cfg(unix)]
+    {
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut linked = nas.clone();
+        linked.target = cairn_config::storage::DestinationTarget::Directory {
+            path: link.to_string_lossy().into_owned(),
+        };
+        assert!(
+            refused(destination_root(&orch, &linked, &[], Access::Read).await)
+                .contains("now resolves to")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_stalls_while_opening_holds_up_no_other_destination() {
+    let (orch, root) = booted_orchestrator().await;
+    let a = folder_destination("a", &tempfile::tempdir().unwrap().keep());
+    let b = folder_destination("b", &tempfile::tempdir().unwrap().keep());
+    for destination in [&a, &b] {
+        destination::write_marker(&folder_path(destination), &destination.id).unwrap();
+    }
+    save_destinations(&root, vec![a.clone(), b.clone()]);
+    destination::STALL.lock().unwrap().push((
+        folder_path(&a),
+        destination::PROBE_TIMEOUT + Duration::from_secs(2),
+    ));
+    let started = std::time::Instant::now();
+    let request = ManualRequest {
+        stream: Some(BackupStream::Db),
+        ..ManualRequest::default()
+    };
+    let ids = trigger_manual(&orch, request, test_cause()).await.unwrap();
+    assert!(
+        started.elapsed() < destination::PROBE_TIMEOUT + Duration::from_secs(1),
+        "a stalled folder gives up at the probe timeout: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(ids.len(), 2, "one database pass each");
+    assert_eq!(db_runs(&orch, "b").await.len(), 1, "b was queued");
+    let stalled = db_runs(&orch, "a").await;
+    let [(outcome, Some(detail))] = stalled.as_slice() else {
+        panic!("{stalled:?}")
+    };
+    assert_eq!(outcome, "failed");
+    assert!(
+        detail.starts_with("Folder not connected: Folder a: ") && detail.contains("did not answer"),
+        "{detail}"
+    );
+    let jj = orch
+        .db
+        .local
+        .query_opt_i64("SELECT COUNT(*) FROM backup_runs WHERE stream = 'jj'", ())
+        .await
+        .unwrap();
+    assert_eq!(jj, Some(0), "a database-only request records no jj failure");
+}
+
+#[tokio::test]
+async fn an_unreachable_named_destination_records_only_the_requested_subjects() {
+    let (orch, root) = booted_orchestrator().await;
+    let gone = folder_destination(
+        "gone",
+        &tempfile::tempdir().unwrap().keep().join("never-mounted"),
+    );
+    save_destinations(&root, vec![gone]);
+    let ids = trigger_manual(
+        &orch,
+        ManualRequest {
+            destination: Some("gone".into()),
+            stream: Some(BackupStream::Db),
+            project: None,
+        },
+        test_cause(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 1);
+    let runs = db_runs(&orch, "gone").await;
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0]
+        .1
+        .as_deref()
+        .unwrap()
+        .starts_with("Folder not connected: Folder gone: "));
+    let refused = trigger_manual(
+        &orch,
+        ManualRequest {
+            destination: Some("gone".into()),
+            stream: Some(BackupStream::Jj),
+            project: Some("no-such-project".into()),
+        },
+        test_cause(),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("Folder not connected"), "{refused}");
+    assert_eq!(
+        db_runs(&orch, "gone").await.len(),
+        1,
+        "nothing else recorded"
+    );
+}
+
+#[tokio::test]
+async fn a_retargeted_destination_never_skips_onto_a_target_without_its_snapshot() {
+    let (orch, _root) = booted_orchestrator().await;
+    let folder = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    let destination = folder_destination("nas", &folder);
+    let backend = Arc::new(cairn_storage::file::FileBackend::new(folder.clone()));
+    let ctx = JobContext::with_backend(
+        &orch,
+        backend.clone(),
+        &destination,
+        watch::channel(false).1,
+    )
+    .await
+    .unwrap();
+    let snapshot = SnapshotId::mint(chrono::Utc::now());
+    let last_ok = cairn_db::storage::backups::BackupRun {
+        id: 1,
+        destination: "nas".into(),
+        stream: BackupStream::Db,
+        subject: DB_SUBJECT.into(),
+        trigger: "schedule".into(),
+        started_at: 1,
+        finished_at: Some(2),
+        outcome: BackupOutcome::Ok,
+        detail: None,
+        snapshot_id: Some(snapshot.to_string()),
+        generation: None,
+        uncompressed_bytes: None,
+        compressed_bytes: None,
+        uploaded_bytes: None,
+        lock_held_ms: None,
+        pruned: None,
+    };
+    orch.backups.mark_db_committed("nas", &orch.db.local);
+    assert!(
+        !super::db_job::unchanged_here(&ctx, Some(&last_ok)).await,
+        "the new target holds no snapshot, so the pass runs"
+    );
+    let manifest = format!(
+        "backups/db/{}/{snapshot}/{}",
+        ctx.instance_id,
+        manifest::MANIFEST_NAME
+    );
+    backend
+        .put_bytes(&manifest, bytes::Bytes::from_static(b"{}"))
+        .await
+        .unwrap();
+    assert!(super::db_job::last_snapshot_present(&ctx, Some(&last_ok)).await);
+    assert!(
+        !super::db_job::last_snapshot_present(&ctx, None).await,
+        "no committed pass, no skip"
+    );
+}
+
+#[tokio::test]
+async fn the_compatibility_fields_describe_one_destination() {
+    let (orch, root) = booted_orchestrator().await;
+    let mut default = folder_destination("default", &tempfile::tempdir().unwrap().keep());
+    default.schedule.enabled = false;
+    let other = folder_destination("other", &tempfile::tempdir().unwrap().keep());
+    save_destinations(&root, vec![default, other]);
+    for (destination, count) in [("default", 1), ("other", 25)] {
+        for _ in 0..count {
+            cairn_db::storage::backups::start_run(
+                &orch.db.local,
+                destination,
+                BackupStream::Db,
+                DB_SUBJECT,
+                BackupTrigger::Schedule,
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let summary = summary(&orch).await.unwrap();
+    assert!(!summary.active, "the default destination is off");
+    assert!(summary.reason.unwrap().contains("turned off"));
+    assert_eq!(summary.subjects.len(), 1);
+    assert_eq!(
+        summary.subjects[0].last.as_ref().unwrap().destination,
+        "default"
+    );
+    assert_eq!(
+        summary.recent.len(),
+        1,
+        "another destination's runs never crowd it out"
+    );
+    assert!(summary
+        .recent
+        .iter()
+        .all(|run| run.destination == "default"));
+    assert_eq!(summary.destinations.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_healthy_destination_queues_while_another_is_still_probing() {
+    let (orch, root) = booted_orchestrator().await;
+    let stalled = folder_destination("stalled", &tempfile::tempdir().unwrap().keep());
+    let healthy = folder_destination("healthy", &tempfile::tempdir().unwrap().keep());
+    for destination in [&stalled, &healthy] {
+        destination::write_marker(&folder_path(destination), &destination.id).unwrap();
+    }
+    save_destinations(&root, vec![stalled.clone(), healthy.clone()]);
+    destination::STALL.lock().unwrap().push((
+        folder_path(&stalled),
+        destination::PROBE_TIMEOUT + Duration::from_secs(2),
+    ));
+    let started = std::time::Instant::now();
+    let running = {
+        let orch = orch.clone();
+        cairn_common::task::spawn(async move {
+            trigger_manual(
+                &orch,
+                ManualRequest {
+                    stream: Some(BackupStream::Db),
+                    ..ManualRequest::default()
+                },
+                test_cause(),
+            )
+            .await
+        })
+    };
+    while db_runs(&orch, "healthy").await.is_empty() {
+        assert!(
+            started.elapsed() < destination::PROBE_TIMEOUT,
+            "the healthy destination waited for the stalled one's probe"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !running.is_finished(),
+        "the stalled probe is still pending when the healthy pass is queued"
+    );
+    assert!(
+        destination::destination_root(
+            &orch,
+            &healthy,
+            &[stalled.clone(), healthy.clone()],
+            destination::Access::Write
+        )
+        .await
+        .is_ok(),
+        "opening one folder never probes another's"
+    );
+    assert!(started.elapsed() < destination::PROBE_TIMEOUT);
+    let ids = running.await.unwrap().unwrap();
+    assert_eq!(ids.len(), 2);
 }

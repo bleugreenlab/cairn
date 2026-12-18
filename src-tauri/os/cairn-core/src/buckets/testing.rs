@@ -8,7 +8,9 @@ use cairn_common::identity::{
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::secret_slot::{SecretSlotBinding, SlotConsumerSpec, SlotScope, SlotSource};
-use cairn_config::storage::{CredentialSlotRef, StorageBackendSettings, StorageSettings};
+use cairn_config::storage::{
+    CredentialSlotRef, S3Location, StorageBackendSettings, StorageSettings,
+};
 use cairn_core_base::storage::LocalDb;
 use cairn_storage::signing::{presign_url_with, PresignS3Request, SigningCredentials};
 pub use cairn_storage::testing::MockS3;
@@ -25,18 +27,20 @@ pub async fn s3_store(db: &Arc<LocalDb>, endpoint: &url::Url) -> BucketBlobStore
     crate::security::secret_store::open_for_test();
     let settings = StorageSettings {
         backend: StorageBackendSettings::S3 {
-            endpoint: endpoint.as_str().trim_end_matches('/').to_string(),
-            region: cairn_storage::testing::REGION.into(),
-            bucket: cairn_storage::testing::BUCKET.into(),
-            path_style: true,
-            prefix: None,
-            local_cache_max_bytes: 0,
-            credentials: CredentialSlotRef {
-                slot: S3_SLOT.into(),
-                project: None,
+            location: S3Location {
+                endpoint: endpoint.as_str().trim_end_matches('/').to_string(),
+                region: cairn_storage::testing::REGION.into(),
+                bucket: cairn_storage::testing::BUCKET.into(),
+                path_style: true,
+                prefix: None,
+                credentials: CredentialSlotRef {
+                    slot: S3_SLOT.into(),
+                    project: None,
+                },
             },
+            local_cache_max_bytes: 0,
         },
-        backup: None,
+        ..Default::default()
     };
     super::install_store(db, std::path::Path::new(""), &Ok(settings))
         .await

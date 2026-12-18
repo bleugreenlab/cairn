@@ -113,3 +113,44 @@ async fn a_copy_into_a_content_key_is_verified() {
     assert!(backend.head(&key).await.unwrap().is_none());
     assert_eq!(files(backend.root()), vec!["plain".to_string()]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_confined_store_never_follows_a_symlink_below_its_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(root.join("real")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret"), b"outside").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret"), root.join("real/file")).unwrap();
+    let confined = FileBackend::confined(root.clone());
+    for key in ["linked/secret", "linked/new", "real/file"] {
+        assert!(confined.get_bytes(key).await.is_err(), "get {key}");
+        assert!(confined.head(key).await.is_err(), "head {key}");
+        assert!(
+            confined
+                .put_bytes(key, Bytes::from_static(b"x"))
+                .await
+                .is_err(),
+            "put {key}"
+        );
+        assert!(confined.delete(key).await.is_err(), "delete {key}");
+    }
+    assert_eq!(std::fs::read(outside.join("secret")).unwrap(), b"outside");
+    assert!(!outside.join("new").exists());
+    let listed = confined.list_prefix("", None, 1000).await.unwrap();
+    assert!(listed.entries.is_empty(), "{:?}", listed.entries);
+
+    confined
+        .put_bytes("real/ok", Bytes::from_static(b"y"))
+        .await
+        .unwrap();
+    assert_eq!(
+        confined.get_bytes("real/ok").await.unwrap().unwrap(),
+        Bytes::from_static(b"y")
+    );
+    let open = FileBackend::new(root);
+    assert!(open.get_bytes("linked/secret").await.unwrap().is_some());
+}

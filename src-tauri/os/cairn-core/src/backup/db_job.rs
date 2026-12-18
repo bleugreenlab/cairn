@@ -162,9 +162,39 @@ async fn compact_and_verify(clone: PathBuf, out: PathBuf) -> Result<Compacted, S
     })
 }
 
+// WHY: the compacted set's size bounds the compressed object a folder
+// destination receives.
+fn compacted_estimate(out: &Path) -> u64 {
+    db_set_paths(out)
+        .iter()
+        .filter_map(|member| std::fs::metadata(member).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+// WHY: the unchanged baseline is per destination id, which a retarget keeps;
+// only a snapshot still committed at the current target makes a skip safe.
+pub(crate) async fn last_snapshot_present(ctx: &JobContext, last_ok: Option<&BackupRun>) -> bool {
+    let Some(snapshot) = last_ok
+        .and_then(|run| run.snapshot_id.as_deref())
+        .and_then(|id| SnapshotId::parse(id).ok())
+    else {
+        return false;
+    };
+    let Ok(key) = object_key(ctx, &snapshot, manifest::MANIFEST_NAME) else {
+        return false;
+    };
+    matches!(ctx.backend.head(&key).await, Ok(Some(_)))
+}
+
+pub(crate) async fn unchanged_here(ctx: &JobContext, last_ok: Option<&BackupRun>) -> bool {
+    ctx.orch.backups.db_unchanged(&ctx.destination.id, &ctx.db)
+        && last_snapshot_present(ctx, last_ok).await
+}
+
 impl DbJob {
-    async fn pass(&self, ctx: &JobContext) -> RunFinish {
-        if ctx.orch.backups.db_unchanged(&ctx.db) {
+    async fn pass(&self, ctx: &JobContext, last_ok: Option<&BackupRun>) -> RunFinish {
+        if unchanged_here(ctx, last_ok).await {
             let mut finish = RunFinish::new(BackupOutcome::Skipped);
             finish.detail = Some("unchanged since the last snapshot".into());
             return finish;
@@ -176,7 +206,7 @@ impl DbJob {
             .parent()
             .unwrap_or(Path::new("."))
             .join(super::STAGING_DIR)
-            .join(format!("db-{snapshot}"));
+            .join(format!("db-{}-{snapshot}", ctx.destination.id));
         let finish = self
             .capture_and_upload(ctx, &db_path, &staging, &snapshot, now)
             .await;
@@ -233,6 +263,7 @@ impl DbJob {
             Err(error) => return failed("insufficient-space", error),
         }
 
+        let capture = ctx.orch.backups.capture_permit().await;
         let clone = staging.join("clone").join(SET_NAME);
         let captured_at = Utc::now();
         let report = match ctx.db.clone_snapshot(&clone, CAPTURE_DEADLINE).await {
@@ -265,7 +296,13 @@ impl DbJob {
                 return finish;
             }
         };
+        drop(capture);
         remove_tree(clone.parent().expect("has a parent"));
+        if let Err(detail) = super::destination::room_for(ctx, compacted_estimate(&out)).await {
+            let mut finish = failed("insufficient-space", detail);
+            finish.lock_held_ms = Some(lock_held_ms);
+            return finish;
+        }
         if ctx.cancelled() {
             return RunFinish::new(BackupOutcome::Interrupted);
         }
@@ -507,9 +544,9 @@ impl BackupJob for DbJob {
         &self,
         ctx: &JobContext,
         _subject: &Subject,
-        _last_ok: Option<&BackupRun>,
+        last_ok: Option<&BackupRun>,
     ) -> RunFinish {
-        self.pass(ctx).await
+        self.pass(ctx, last_ok).await
     }
 
     async fn list(&self, ctx: &JobContext, _subject: &str) -> Result<Vec<SnapshotSummary>, String> {

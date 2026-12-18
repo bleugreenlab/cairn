@@ -8891,7 +8891,13 @@ mod secret_slot_supply {
         let mut ctx = crate::backup::JobContext::with_backend(
             &orch,
             Arc::new(s3_backend.clone()),
-            &cairn_config::storage::StorageSettings::default(),
+            &cairn_config::storage::destination_from_json(serde_json::json!({
+                "id": "default", "label": "Storage bucket",
+                "target": {"kind": "s3", "endpoint": s3.endpoint().as_str(),
+                           "region": REGION, "bucket": BUCKET,
+                           "credentials": {"slot": "s3.cairn"}},
+            }))
+            .unwrap(),
             tokio::sync::watch::channel(false).1,
         )
         .await

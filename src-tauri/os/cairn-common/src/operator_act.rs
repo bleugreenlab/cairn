@@ -35,6 +35,14 @@ pub enum OperatorActType {
     StorageBackendSet,
     #[serde(rename = "storage.backup.reduce")]
     StorageBackupReduce,
+    #[serde(rename = "storage.backup.destination.add")]
+    StorageBackupDestinationAdd,
+    #[serde(rename = "storage.backup.destination.retarget")]
+    StorageBackupDestinationRetarget,
+    #[serde(rename = "storage.backup.destination.reduce")]
+    StorageBackupDestinationReduce,
+    #[serde(rename = "storage.backup.destination.remove")]
+    StorageBackupDestinationRemove,
 }
 
 impl OperatorActType {
@@ -53,6 +61,10 @@ impl OperatorActType {
             Self::SecurityKeyRevoke => "security_key.revoke",
             Self::StorageBackendSet => "storage.backend.set",
             Self::StorageBackupReduce => "storage.backup.reduce",
+            Self::StorageBackupDestinationAdd => "storage.backup.destination.add",
+            Self::StorageBackupDestinationRetarget => "storage.backup.destination.retarget",
+            Self::StorageBackupDestinationReduce => "storage.backup.destination.reduce",
+            Self::StorageBackupDestinationRemove => "storage.backup.destination.remove",
         }
     }
 }
@@ -120,6 +132,12 @@ pub enum OperatorAct<'a> {
     /// A `storage.backup` edit that reduces recovery depth; `from` and `to`
     /// are the in-force and proposed backup descriptors.
     StorageBackupReduce {
+        from: &'a str,
+        to: &'a str,
+    },
+    StorageBackupDestination {
+        act_type: OperatorActType,
+        destination: &'a str,
         from: &'a str,
         to: &'a str,
     },
@@ -229,6 +247,19 @@ impl<'a> OperatorAct<'a> {
             Self::StorageBackupReduce { from, to } => (
                 StorageBackupReduce,
                 vec![("from", Text(from)), ("to", Text(to))],
+            ),
+            Self::StorageBackupDestination {
+                act_type,
+                destination,
+                from,
+                to,
+            } => (
+                act_type,
+                vec![
+                    ("destination", Text(destination)),
+                    ("from", Text(from)),
+                    ("to", Text(to)),
+                ],
             ),
         }
     }
@@ -503,7 +534,63 @@ mod tests {
             )
             .unwrap(),
         );
+        for (act_type, from, to, summary) in destination_vectors() {
+            assert_vector(
+                fixture(
+                    &OperatorAct::StorageBackupDestination {
+                        act_type,
+                        destination: "nas",
+                        from,
+                        to,
+                    },
+                    summary,
+                )
+                .unwrap(),
+            );
+        }
         assert!(vectors.next().is_none(), "extra published vector");
+    }
+
+    fn destination_vectors() -> [(OperatorActType, &'static str, &'static str, &'static str); 4] {
+        const NAS: &str = "id=nas label=NAS target=(directory path=%2FVolumes%2Fnas) \
+             enabled=true interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240";
+        const MOVED: &str = "id=nas label=NAS target=(directory path=%2FVolumes%2Fnas2) \
+             enabled=true interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240";
+        const OFF: &str = "id=nas label=NAS target=(directory path=%2FVolumes%2Fnas) \
+             enabled=false interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240";
+        [
+            (
+                OperatorActType::StorageBackupDestinationAdd,
+                "absent",
+                NAS,
+                "Add backup destination \"NAS\" (id nas): send backups to directory \
+                 path=%2FVolumes%2Fnas; enabled=true interval=db:86400/jj:21600 \
+                 retention=24/14/8/2 minFree=10737418240",
+            ),
+            (
+                OperatorActType::StorageBackupDestinationRetarget,
+                NAS,
+                MOVED,
+                "Move backup destination \"NAS\" (id nas) from directory path=%2FVolumes%2Fnas \
+                 to directory path=%2FVolumes%2Fnas2",
+            ),
+            (
+                OperatorActType::StorageBackupDestinationReduce,
+                NAS,
+                OFF,
+                "Reduce backup recovery depth for \"NAS\" (id nas, directory \
+                 path=%2FVolumes%2Fnas): disable backups; enabled=true interval=db:86400/jj:21600 \
+                 retention=24/14/8/2 minFree=10737418240 -> enabled=false \
+                 interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240",
+            ),
+            (
+                OperatorActType::StorageBackupDestinationRemove,
+                NAS,
+                "removed",
+                "Remove backup destination \"NAS\" (id nas, directory path=%2FVolumes%2Fnas); \
+                 snapshots already there are kept",
+            ),
+        ]
     }
 
     #[test]

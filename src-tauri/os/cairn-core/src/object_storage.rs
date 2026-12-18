@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use cairn_common::authorization::StorageUsePurpose;
-use cairn_config::storage::{StorageBackendSettings, StorageSettings};
+use cairn_config::storage::{S3Location, StorageSettings};
 use cairn_storage::backend::BlobBackend;
 use cairn_storage::s3::S3Backend;
 
@@ -17,7 +17,7 @@ pub use crate::security::broker::slot::storage_use::StorageCause;
 use crate::security::broker::slot::storage_use::{ArchiveSigner, StorageUse};
 use crate::security::broker::slot::{s3_binding, SlotS3Binding};
 use cairn_core_base::object_storage::{
-    request_origin, s3_bucket_prefix, s3_target, signed_s3_backend, BackendCheck, S3Target,
+    location_bucket_prefix, location_target, s3_origin, signed_s3_backend, BackendCheck, S3Target,
 };
 use cairn_core_base::storage::LocalDb;
 
@@ -27,12 +27,24 @@ pub async fn s3_binding_for(
     db: Arc<LocalDb>,
     settings: &StorageSettings,
 ) -> Result<Option<(Arc<SlotS3Binding>, S3Target)>, String> {
-    let (Some(target), StorageBackendSettings::S3 { credentials, .. }) =
-        (s3_target(settings)?, &settings.backend)
-    else {
-        return Ok(None);
-    };
-    Ok(Some((s3_binding(db, credentials, &target).await?, target)))
+    match settings.backend.location() {
+        Some(location) => location_binding(db, location).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+// WHY: the backend and every S3 backup destination bind their slot here, so
+// the broker's origin-matched grant check runs before any client exists and
+// there is one signing path.
+pub async fn location_binding(
+    db: Arc<LocalDb>,
+    location: &S3Location,
+) -> Result<(Arc<SlotS3Binding>, S3Target), String> {
+    let target = location_target(location)?;
+    Ok((
+        s3_binding(db, &location.credentials, &target).await?,
+        target,
+    ))
 }
 
 /// An S3 backend signing through one operation's session.
@@ -51,15 +63,27 @@ pub async fn s3_backend(
     purpose: StorageUsePurpose,
     cause: StorageCause,
 ) -> Result<Option<SessionBackend>, String> {
-    let Some((binding, target)) = s3_binding_for(db, settings).await? else {
-        return Ok(None);
-    };
+    match settings.backend.location() {
+        Some(location) => location_backend(db, location, purpose, cause)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+pub async fn location_backend(
+    db: Arc<LocalDb>,
+    location: &S3Location,
+    purpose: StorageUsePurpose,
+    cause: StorageCause,
+) -> Result<SessionBackend, String> {
+    let (binding, target) = location_binding(db, location).await?;
     let session = binding.session(purpose, cause);
-    Ok(Some(SessionBackend {
+    Ok(SessionBackend {
         backend: signed_s3_backend(target, session.clone())?,
         binding,
         session,
-    }))
+    })
 }
 
 /// The process-lifetime archive backend `settings` configure, signing
@@ -104,10 +128,7 @@ pub async fn check(
     cause: StorageCause,
 ) -> Result<BackendCheck, String> {
     let migration = cairn_core_base::archival::remote_migration::status(&db).await?;
-    let Some(SessionBackend {
-        backend, session, ..
-    }) = s3_backend(db, settings, StorageUsePurpose::Check, cause).await?
-    else {
+    let Some(location) = settings.backend.location() else {
         return Ok(BackendCheck {
             backend: "local",
             origin: None,
@@ -117,18 +138,30 @@ pub async fn check(
             migration,
         });
     };
-    let (bucket, prefix) =
-        s3_bucket_prefix(settings)?.expect("s3_backend built an S3 backend from S3 settings");
+    let mut check = check_location(db, location, cause).await?;
+    check.migration = migration;
+    Ok(check)
+}
+
+pub async fn check_location(
+    db: Arc<LocalDb>,
+    location: &S3Location,
+    cause: StorageCause,
+) -> Result<BackendCheck, String> {
+    let SessionBackend {
+        backend, session, ..
+    } = location_backend(db, location, StorageUsePurpose::Check, cause).await?;
+    let (bucket, prefix) = location_bucket_prefix(location)?;
     let page = backend.list_prefix(&prefix, None, 1).await;
     session.finish().await;
     let page = page.map_err(|error| error.to_string())?;
     Ok(BackendCheck {
         backend: "s3",
-        origin: request_origin(settings)?,
+        origin: Some(s3_origin(&location_target(location)?)?.to_string()),
         bucket: Some(bucket),
         listed: page.entries.len(),
         truncated: page.next_token.is_some(),
-        migration,
+        migration: None,
     })
 }
 
@@ -258,6 +291,18 @@ pub async fn archive_drain(db: &cairn_core_base::db::DbState) -> Result<Option<D
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_core_base::object_storage::request_origin;
+
+    #[test]
+    fn the_settings_and_the_signer_derive_one_origin() {
+        for path_style in [true, false] {
+            let settings = settings(path_style);
+            assert_eq!(
+                settings.backend.location().unwrap().request_origin().ok(),
+                request_origin(&settings).unwrap()
+            );
+        }
+    }
 
     fn settings(path_style: bool) -> StorageSettings {
         serde_json::from_value(serde_json::json!({"backend": {

@@ -156,19 +156,16 @@ where
 {
     use cairn_core_base::archival::progress;
     let StorageBackendSettings::S3 {
-        endpoint,
-        bucket,
-        prefix,
+        location,
         local_cache_max_bytes,
-        ..
     } = &settings.backend
     else {
         return Err("storage.backend is not S3".into());
     };
     let (endpoint, bucket, prefix, budget) = (
-        endpoint.clone(),
-        bucket.clone(),
-        prefix.clone().unwrap_or_default(),
+        location.endpoint.clone(),
+        location.bucket.clone(),
+        location.prefix.clone().unwrap_or_default(),
         *local_cache_max_bytes,
     );
     let cache_root = config_dir

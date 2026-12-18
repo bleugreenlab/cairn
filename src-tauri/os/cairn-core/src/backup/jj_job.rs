@@ -392,6 +392,54 @@ fn jj_version(ctx: &JobContext, cwd: &Path) -> String {
         .unwrap_or_else(|_| "unknown".into())
 }
 
+// WHY: an upper bound on what a pass writes: every state file, and each
+// immutable file the previous snapshot does not already hold.
+fn still_to_upload(captured: &Capture, previous: Option<&Index>) -> u64 {
+    let state: u64 = captured
+        .state
+        .iter()
+        .filter_map(|(_, copy)| std::fs::metadata(copy).ok())
+        .map(|meta| meta.len())
+        .sum();
+    let fresh: u64 = captured
+        .immutable
+        .iter()
+        .filter(|file| {
+            previous.is_none_or(|index| {
+                index
+                    .entries
+                    .get(&file.path)
+                    .is_none_or(|entry| entry.size != file.size || entry.mtime_ns != file.mtime_ns)
+            })
+        })
+        .map(|file| file.size)
+        .sum();
+    state.saturating_add(fresh)
+}
+
+pub(crate) async fn project_subjects(
+    db: &cairn_core_base::storage::LocalDb,
+    home: &Path,
+) -> Result<Vec<Subject>, String> {
+    let rows = db
+        .query_all(
+            "SELECT id, key, repo_path FROM projects WHERE repo_path != '' ORDER BY key",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, repo)| {
+            cairn_core_base::jj::project_store_dir(home, Path::new(repo))
+                .join(".jj")
+                .is_dir()
+        })
+        .map(|(id, key, _)| Subject { id, label: key })
+        .collect())
+}
+
 impl JjJob {
     async fn pass(
         &self,
@@ -435,9 +483,10 @@ impl JjJob {
         }
         let now = Utc::now();
         let snapshot = SnapshotId::mint(now);
-        let staging = ctx
-            .staging_root()
-            .join(format!("jj-{}-{snapshot}", subject.id));
+        let staging = ctx.staging_root().join(format!(
+            "jj-{}-{}-{snapshot}",
+            ctx.destination.id, subject.id
+        ));
         let mut finish = self
             .capture_and_upload(ctx, subject, &layout, &staging, &snapshot, &generation)
             .await;
@@ -471,10 +520,19 @@ impl JjJob {
         let mut attempt = 0;
         let (captured, uploaded) = loop {
             attempt += 1;
-            let captured = match capture(ctx, layout, &state_dir).await {
-                Ok(captured) => captured,
-                Err(error) => return failed("capture", error),
+            let captured = {
+                let _capture = ctx.orch.backups.capture_permit().await;
+                match capture(ctx, layout, &state_dir).await {
+                    Ok(captured) => captured,
+                    Err(error) => return failed("capture", error),
+                }
             };
+            if let Err(detail) =
+                super::destination::room_for(ctx, still_to_upload(&captured, previous.as_ref()))
+                    .await
+            {
+                return failed("insufficient-space", detail);
+            }
             let uploaded = tree::upload_tree(
                 ctx.backend.as_ref(),
                 &keys,
@@ -840,24 +898,7 @@ impl BackupJob for JjJob {
     }
 
     async fn subjects(&self, ctx: &JobContext) -> Result<Vec<Subject>, String> {
-        let rows = ctx
-            .db
-            .query_all(
-                "SELECT id, key, repo_path FROM projects WHERE repo_path != '' ORDER BY key",
-                (),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(rows
-            .into_iter()
-            .filter(|(_, _, repo)| {
-                cairn_core_base::jj::project_store_dir(&ctx.home, Path::new(repo))
-                    .join(".jj")
-                    .is_dir()
-            })
-            .map(|(id, key, _)| Subject { id, label: key })
-            .collect())
+        project_subjects(&ctx.db, &ctx.home).await
     }
 
     async fn run(

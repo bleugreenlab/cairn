@@ -19,6 +19,7 @@ pub struct RestoreOptions {
 
 #[derive(Debug, Clone)]
 pub struct RestoreRequest {
+    pub destination: Option<String>,
     pub stream: BackupStream,
     pub project: Option<String>,
     pub snapshot: String,
@@ -72,7 +73,7 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
     let path = lexical(path);
     let mut existing = path.as_path();
     let mut rest = Vec::new();
@@ -94,7 +95,7 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
-fn overlaps(a: &Path, b: &Path) -> bool {
+pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
@@ -124,6 +125,16 @@ pub(crate) fn refusal(into: &Path, live: &[PathBuf]) -> Option<String> {
 
 async fn live_paths(orch: &Orchestrator) -> Vec<PathBuf> {
     let mut live = vec![orch.config_dir.join("jj-stores")];
+    if let Ok(in_force) = super::in_force(orch) {
+        live.extend(in_force.destinations.iter().filter_map(
+            |destination| match &destination.target {
+                cairn_config::storage::DestinationTarget::Directory { path } => {
+                    Some(PathBuf::from(path))
+                }
+                cairn_config::storage::DestinationTarget::S3(_) => None,
+            },
+        ));
+    }
     if let Some(dir) = orch.db.local.path().parent() {
         live.push(dir.to_path_buf());
     }
@@ -236,6 +247,7 @@ fn publish(work: &Path, into: &Path) -> Result<(), String> {
 
 async fn context(
     orch: &Orchestrator,
+    destination: Option<&str>,
     instance: Option<String>,
     purpose: StorageUsePurpose,
     cause: StorageCause,
@@ -244,6 +256,7 @@ async fn context(
     let (kind, uuid) = id.split_once('-').unwrap_or(("operation", id));
     super::read_context(
         orch,
+        destination,
         instance,
         purpose,
         cause.with_operation(OperationRef::new(kind, uuid)),
@@ -277,6 +290,7 @@ impl Orchestrator {
         let id = format!("restore-{}", uuid::Uuid::new_v4());
         let ctx = context(
             self,
+            request.destination.as_deref(),
             request.instance.clone(),
             StorageUsePurpose::Restore,
             cause,
@@ -349,6 +363,7 @@ impl Orchestrator {
 
     pub async fn start_backup_verify(
         &self,
+        destination: Option<String>,
         stream: BackupStream,
         project: Option<String>,
         snapshot: String,
@@ -356,7 +371,15 @@ impl Orchestrator {
         cause: StorageCause,
     ) -> Result<String, String> {
         let id = format!("verify-{}", uuid::Uuid::new_v4());
-        let ctx = context(self, instance, StorageUsePurpose::Verify, cause, &id).await?;
+        let ctx = context(
+            self,
+            destination.as_deref(),
+            instance,
+            StorageUsePurpose::Verify,
+            cause,
+            &id,
+        )
+        .await?;
         self.start_verify_as(ctx, stream, project, snapshot, id)
             .await
     }

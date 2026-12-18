@@ -1,3 +1,4 @@
+use cairn_config::storage::{BackupSettings, DestinationTarget, DEFAULT_DESTINATION_ID};
 use cairn_db::storage::backups::{self as records, BackupOutcome, BackupRun};
 use serde::Serialize;
 
@@ -9,6 +10,7 @@ use crate::orchestrator::Orchestrator;
 #[serde(rename_all = "camelCase")]
 pub struct RunSummary {
     pub id: i64,
+    pub destination: String,
     pub stream: &'static str,
     pub subject: String,
     pub trigger: String,
@@ -28,6 +30,7 @@ impl From<&BackupRun> for RunSummary {
     fn from(run: &BackupRun) -> Self {
         Self {
             id: run.id,
+            destination: run.destination.clone(),
             stream: run.stream.as_str(),
             subject: run.subject.clone(),
             trigger: run.trigger.clone(),
@@ -57,61 +60,64 @@ pub struct SubjectSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DestinationSummary {
+    pub id: String,
+    pub label: String,
+    pub kind: &'static str,
+    pub target: String,
+    pub enabled: bool,
+    pub subjects: Vec<SubjectSummary>,
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackupSummary {
     pub allowed: bool,
     pub active: bool,
     pub reason: Option<String>,
     pub instance_id: Option<String>,
     pub subjects: Vec<SubjectSummary>,
+    pub destinations: Vec<DestinationSummary>,
     pub recent: Vec<RunSummary>,
     pub restores: Vec<RestoreStatus>,
 }
 
-pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
-    let db = orch.db.local.clone();
-    let allowed = orch.backups.allowed();
-    let settings = super::in_force(orch);
-    let active = settings
-        .as_ref()
-        .is_ok_and(|settings| settings.backup_active());
-    let reason = if !allowed {
-        Some(kill_switch_refusal())
-    } else {
-        match &settings {
-            Err(error) => Some(format!("storage settings are invalid: {error}")),
-            Ok(_) if !active => Some(
-                "Backups run only with storage.backend.kind s3 and storage.backup.enabled.".into(),
-            ),
-            Ok(_) => None,
+pub fn readable_target(target: &DestinationTarget) -> String {
+    match target {
+        DestinationTarget::Directory { path } => path.clone(),
+        DestinationTarget::S3(location) => {
+            let mut place = format!("{}/{}", location.endpoint, location.bucket);
+            if let Some(prefix) = &location.prefix {
+                place.push('/');
+                place.push_str(prefix);
+            }
+            place
         }
-    };
-    let backup = settings
-        .map(|settings| settings.backup())
-        .unwrap_or_default();
-    let instance_id = db
-        .query_opt(
-            "SELECT instance_id FROM backup_instance WHERE singleton = 1",
-            (),
-            |row| cairn_core_base::storage::RowExt::text(row, 0),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+    }
+}
+
+async fn subject_summaries(
+    db: &cairn_core_base::storage::LocalDb,
+    destination: &str,
+    schedule: &BackupSettings,
+    recorded: &[(String, cairn_db::storage::backups::BackupStream, String)],
+) -> Result<Vec<SubjectSummary>, String> {
     let mut subjects = Vec::new();
-    for (stream, subject) in records::subjects(&db)
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        let Some(job) = jobs().into_iter().find(|job| job.stream() == stream) else {
+    for (_, stream, subject) in recorded.iter().filter(|(id, _, _)| *id == destination) {
+        let Some(job) = jobs().into_iter().find(|job| job.stream() == *stream) else {
             continue;
         };
-        let (settled, failures, last_failure) = schedule_state(&db, stream, &subject).await?;
-        let last_ok = records::latest_run(&db, stream, &subject, &[BackupOutcome::Ok])
+        let (settled, failures, last_failure) =
+            schedule_state(db, destination, *stream, subject).await?;
+        let last_ok = records::latest_run(db, destination, *stream, subject, &[BackupOutcome::Ok])
             .await
             .map_err(|error| error.to_string())?;
         let last = records::latest_run(
-            &db,
-            stream,
-            &subject,
+            db,
+            destination,
+            *stream,
+            subject,
             &[
                 BackupOutcome::Running,
                 BackupOutcome::Ok,
@@ -124,18 +130,122 @@ pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
         .map_err(|error| error.to_string())?;
         subjects.push(SubjectSummary {
             stream: stream.as_str(),
-            subject,
+            subject: subject.clone(),
             last_ok: last_ok.as_ref().map(RunSummary::from),
             last: last.as_ref().map(RunSummary::from),
             next_due_at: next_due_ms(
-                job.interval(&backup),
+                job.interval(schedule),
                 settled.as_ref(),
                 failures,
                 last_failure.as_ref(),
             ),
         });
     }
-    let recent = records::recent_runs(&db, 20)
+    Ok(subjects)
+}
+
+// WHY: the newest pass across a destination's subjects decides whether it is
+// in trouble now; an old failure a later pass recovered from is history.
+fn problem(subjects: &[SubjectSummary]) -> Option<String> {
+    subjects
+        .iter()
+        .filter_map(|subject| subject.last.as_ref())
+        .max_by_key(|run| (run.started_at, run.id))
+        .filter(|run| run.outcome == BackupOutcome::Failed.as_str())
+        .map(|run| {
+            run.detail
+                .clone()
+                .unwrap_or_else(|| "the last pass failed".into())
+        })
+}
+
+pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
+    let db = orch.db.local.clone();
+    let allowed = orch.backups.allowed();
+    let in_force = super::in_force(orch);
+    let configured = in_force
+        .as_ref()
+        .map(|in_force| in_force.destinations.clone())
+        .unwrap_or_default();
+    // WHY: the top-level fields predate destinations and describe one: the
+    // `default` destination, or the only one there is. Every one of them is
+    // read from that same selection, so they never mix two destinations.
+    let selected = configured
+        .iter()
+        .find(|destination| destination.id == DEFAULT_DESTINATION_ID)
+        .or(match configured.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        });
+    let selected_id = match selected {
+        Some(destination) => Some(destination.id.clone()),
+        None if configured.is_empty() => Some(DEFAULT_DESTINATION_ID.to_string()),
+        None => None,
+    };
+    let active = match selected {
+        Some(destination) => destination.schedule.enabled,
+        None => configured
+            .iter()
+            .any(|destination| destination.schedule.enabled),
+    };
+    let reason = if !allowed {
+        Some(kill_switch_refusal())
+    } else {
+        match (&in_force, selected) {
+            (Err(error), _) => Some(format!("storage settings are invalid: {error}")),
+            (Ok(_), Some(destination)) if !active => {
+                Some(format!("Backups to {} are turned off.", destination.label))
+            }
+            (Ok(_), _) if !active => Some(
+                "No backup destination is enabled: add one in Settings → Storage, or set \
+                 storage.backend.kind s3."
+                    .into(),
+            ),
+            (Ok(_), _) => None,
+        }
+    };
+    let instance_id = db
+        .query_opt(
+            "SELECT instance_id FROM backup_instance WHERE singleton = 1",
+            (),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let recorded = records::subjects(&db)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut destinations = Vec::new();
+    for destination in &configured {
+        let subjects =
+            subject_summaries(&db, &destination.id, &destination.schedule, &recorded).await?;
+        let problem = if allowed {
+            problem(&subjects)
+        } else {
+            Some(kill_switch_refusal())
+        };
+        destinations.push(DestinationSummary {
+            id: destination.id.clone(),
+            label: destination.label.clone(),
+            kind: destination.target.kind(),
+            target: readable_target(&destination.target),
+            enabled: destination.schedule.enabled,
+            subjects,
+            problem,
+        });
+    }
+    let subjects = match (selected, &selected_id) {
+        (Some(destination), _) => destinations
+            .iter()
+            .find(|summary| summary.id == destination.id)
+            .map(|summary| summary.subjects.clone())
+            .unwrap_or_default(),
+        (None, Some(id)) => {
+            subject_summaries(&db, id, &BackupSettings::default(), &recorded).await?
+        }
+        (None, None) => Vec::new(),
+    };
+    let recent = records::recent_runs(&db, selected_id.as_deref(), 20)
         .await
         .map_err(|error| error.to_string())?
         .iter()
@@ -147,6 +257,7 @@ pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
         reason,
         instance_id,
         subjects,
+        destinations,
         recent,
         restores: orch.backup_restores(),
     })

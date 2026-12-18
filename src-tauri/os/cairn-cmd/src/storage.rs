@@ -26,7 +26,8 @@ impl Stream {
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub(crate) enum StorageCommand {
-    /// Back up to the S3 backend: status, snapshots, passes and verification.
+    /// Back up to the configured destinations: status, snapshots, passes and
+    /// verification.
     Backup {
         #[command(subcommand)]
         command: BackupCommand,
@@ -48,6 +49,10 @@ pub(crate) enum StorageCommand {
         /// (recovering a lost database): `cairn storage backup instances`.
         #[arg(long)]
         instance: Option<String>,
+        /// The backup destination to restore from; needed when more than one
+        /// is configured. A disabled destination restores too.
+        #[arg(long)]
+        destination: Option<String>,
         /// `quick_check` instead of the full `integrity_check` (db stream).
         #[arg(long)]
         quick: bool,
@@ -65,9 +70,13 @@ pub(crate) enum StorageCommand {
 pub(crate) enum BackupCommand {
     /// What ran, what failed, and what is due next.
     Status,
-    /// Every instance with backups in the bucket, read from the bucket alone:
-    /// how a runner that lost its database finds what to restore.
-    Instances,
+    /// Every instance with backups in a destination, read from it alone: how
+    /// a runner that lost its database finds what to restore.
+    Instances {
+        /// The backup destination; needed when more than one is configured.
+        #[arg(long)]
+        destination: Option<String>,
+    },
     /// Committed snapshots, newest first.
     List {
         #[arg(long, value_enum)]
@@ -77,6 +86,9 @@ pub(crate) enum BackupCommand {
         /// Another instance's snapshots (see `instances`).
         #[arg(long)]
         instance: Option<String>,
+        /// The backup destination; needed when more than one is configured.
+        #[arg(long)]
+        destination: Option<String>,
     },
     /// Run a pass now.
     Run {
@@ -84,6 +96,9 @@ pub(crate) enum BackupCommand {
         stream: Option<Stream>,
         #[arg(long)]
         project: Option<String>,
+        /// One destination, even a disabled one; every enabled one without it.
+        #[arg(long)]
+        destination: Option<String>,
         /// Wait for every pass to finish; exit non-zero if one fails.
         #[arg(long)]
         wait: bool,
@@ -98,6 +113,9 @@ pub(crate) enum BackupCommand {
         /// Another instance's snapshot (see `instances`).
         #[arg(long)]
         instance: Option<String>,
+        /// The backup destination; needed when more than one is configured.
+        #[arg(long)]
+        destination: Option<String>,
         #[arg(long)]
         wait: bool,
     },
@@ -193,12 +211,17 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
             Ok(true)
         }
         StorageCommand::Backup {
-            command: BackupCommand::Instances,
+            command: BackupCommand::Instances { destination },
         } => {
-            let answer: Value = client.invoke("storage_backup_instances", json!({})).await?;
+            let answer: Value = client
+                .invoke(
+                    "storage_backup_instances",
+                    args(&[("destination", destination.map(Value::from))]),
+                )
+                .await?;
             let instances = answer["instances"].as_array().cloned().unwrap_or_default();
             if instances.is_empty() {
-                println!("No backups in the bucket.");
+                println!("No backups in the destination.");
             }
             for instance in instances {
                 println!(
@@ -230,6 +253,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
                     stream,
                     project,
                     instance,
+                    destination,
                 },
         } => {
             let answer: Value = client
@@ -239,6 +263,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
                         ("stream", stream.map(|s| json!(s.as_str()))),
                         ("project", project.map(Value::from)),
                         ("instance", instance.map(Value::from)),
+                        ("destination", destination.map(Value::from)),
                     ]),
                 )
                 .await?;
@@ -264,6 +289,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
                 BackupCommand::Run {
                     stream,
                     project,
+                    destination,
                     wait,
                 },
         } => {
@@ -273,6 +299,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
                     args(&[
                         ("stream", stream.map(|s| json!(s.as_str()))),
                         ("project", project.map(Value::from)),
+                        ("destination", destination.map(Value::from)),
                     ]),
                 )
                 .await?;
@@ -293,6 +320,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
                     stream,
                     project,
                     instance,
+                    destination,
                     wait,
                 },
         } => {
@@ -304,6 +332,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
                         ("stream", stream.map(|s| json!(s.as_str()))),
                         ("project", project.map(Value::from)),
                         ("instance", instance.map(Value::from)),
+                        ("destination", destination.map(Value::from)),
                     ]),
                 )
                 .await?;
@@ -320,6 +349,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
             snapshot,
             into,
             instance,
+            destination,
             quick,
             fork_instance,
             wait,
@@ -336,6 +366,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
                             Some(Value::from(absolute(into).to_string_lossy().into_owned())),
                         ),
                         ("instance", instance.map(Value::from)),
+                        ("destination", destination.map(Value::from)),
                         ("quick", Some(Value::from(quick))),
                         ("forkInstance", Some(Value::from(fork_instance))),
                     ]),
@@ -385,7 +416,7 @@ mod tests {
         assert!(matches!(
             parse(&["backup", "instances"]),
             StorageCommand::Backup {
-                command: BackupCommand::Instances
+                command: BackupCommand::Instances { destination: None }
             }
         ));
         assert!(matches!(

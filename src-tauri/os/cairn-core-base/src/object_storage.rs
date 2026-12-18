@@ -1,5 +1,5 @@
 use cairn_common::secret_slot::HttpOrigin;
-use cairn_config::storage::{StorageBackendSettings, StorageSettings};
+use cairn_config::storage::{S3Location, StorageSettings};
 use cairn_storage::s3::{S3Backend, S3Options};
 use std::sync::Arc;
 
@@ -26,23 +26,17 @@ pub fn s3_origin(target: &S3Target) -> Result<HttpOrigin, String> {
 }
 
 pub fn s3_target(settings: &StorageSettings) -> Result<Option<S3Target>, String> {
-    let StorageBackendSettings::S3 {
-        endpoint,
-        region,
-        bucket,
-        path_style,
-        ..
-    } = &settings.backend
-    else {
-        return Ok(None);
-    };
-    Ok(Some(S3Target {
-        endpoint: url::Url::parse(endpoint)
-            .map_err(|_| "invalid storage.backend.endpoint".to_string())?,
-        bucket: bucket.clone(),
-        region: region.clone(),
-        path_style: *path_style,
-    }))
+    settings.backend.location().map(location_target).transpose()
+}
+
+pub fn location_target(location: &S3Location) -> Result<S3Target, String> {
+    Ok(S3Target {
+        endpoint: url::Url::parse(&location.endpoint)
+            .map_err(|_| "invalid storage endpoint".to_string())?,
+        bucket: location.bucket.clone(),
+        region: location.region.clone(),
+        path_style: location.path_style,
+    })
 }
 
 pub fn request_origin(settings: &StorageSettings) -> Result<Option<String>, String> {
@@ -52,12 +46,17 @@ pub fn request_origin(settings: &StorageSettings) -> Result<Option<String>, Stri
 }
 
 pub fn s3_bucket_prefix(settings: &StorageSettings) -> Result<Option<(String, String)>, String> {
-    let StorageBackendSettings::S3 { bucket, prefix, .. } = &settings.backend else {
-        return Ok(None);
-    };
-    let prefix = cairn_storage::keys::normalize_prefix(prefix.as_deref().unwrap_or(""))
-        .map_err(|_| "invalid storage.backend.prefix".to_string())?;
-    Ok(Some((bucket.clone(), prefix)))
+    settings
+        .backend
+        .location()
+        .map(location_bucket_prefix)
+        .transpose()
+}
+
+pub fn location_bucket_prefix(location: &S3Location) -> Result<(String, String), String> {
+    let prefix = cairn_storage::keys::normalize_prefix(location.prefix.as_deref().unwrap_or(""))
+        .map_err(|_| "invalid storage prefix".to_string())?;
+    Ok((location.bucket.clone(), prefix))
 }
 
 pub fn signed_s3_backend(

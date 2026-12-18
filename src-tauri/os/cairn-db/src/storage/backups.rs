@@ -77,6 +77,7 @@ impl BackupOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupRun {
     pub id: i64,
+    pub destination: String,
     pub stream: BackupStream,
     pub subject: String,
     pub trigger: String,
@@ -124,13 +125,14 @@ impl RunFinish {
 
 const COLUMNS: &str = "id, stream, subject, trigger, started_at, finished_at, outcome, detail, \
      snapshot_id, generation, uncompressed_bytes, compressed_bytes, uploaded_bytes, \
-     lock_held_ms, pruned";
+     lock_held_ms, pruned, destination";
 
 fn run_from(row: &crate::turso::Row) -> DbResult<BackupRun> {
     let stream = row.text(1)?;
     let outcome = row.text(6)?;
     Ok(BackupRun {
         id: row.i64(0)?,
+        destination: row.text(15)?,
         stream: BackupStream::parse(&stream)
             .ok_or_else(|| DbError::internal(format!("unknown backup stream {stream}")))?,
         subject: row.text(2)?,
@@ -179,6 +181,7 @@ pub async fn fork_instance(db: &LocalDb, now_ms: i64) -> DbResult<String> {
 
 pub async fn start_run(
     db: &LocalDb,
+    destination: &str,
     stream: BackupStream,
     subject: &str,
     trigger: BackupTrigger,
@@ -189,14 +192,16 @@ pub async fn start_run(
         Value::Text(subject.into()),
         Value::Text(trigger.as_str().into()),
         Value::Integer(now_ms),
+        Value::Text(destination.into()),
     ];
     db.write(move |conn| {
         let params = params.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "INSERT INTO backup_runs (stream, subject, trigger, started_at, outcome) \
-                     VALUES (?1, ?2, ?3, ?4, 'running') RETURNING id",
+                    "INSERT INTO backup_runs \
+                     (stream, subject, trigger, started_at, outcome, destination) \
+                     VALUES (?1, ?2, ?3, ?4, 'running', ?5) RETURNING id",
                     params,
                 )
                 .await?;
@@ -269,35 +274,57 @@ pub async fn get_run(db: &LocalDb, id: i64) -> DbResult<Option<BackupRun>> {
     .await
 }
 
-pub async fn recent_runs(db: &LocalDb, limit: i64) -> DbResult<Vec<BackupRun>> {
-    db.query_all(
-        format!("SELECT {COLUMNS} FROM backup_runs ORDER BY id DESC LIMIT ?1"),
-        (limit,),
-        run_from,
-    )
-    .await
+pub async fn recent_runs(
+    db: &LocalDb,
+    destination: Option<&str>,
+    limit: i64,
+) -> DbResult<Vec<BackupRun>> {
+    match destination {
+        Some(destination) => {
+            db.query_all(
+                format!(
+                    "SELECT {COLUMNS} FROM backup_runs WHERE destination = ?1 \
+                     ORDER BY id DESC LIMIT ?2"
+                ),
+                (destination.to_string(), limit),
+                run_from,
+            )
+            .await
+        }
+        None => {
+            db.query_all(
+                format!("SELECT {COLUMNS} FROM backup_runs ORDER BY id DESC LIMIT ?1"),
+                (limit,),
+                run_from,
+            )
+            .await
+        }
+    }
 }
 
 pub async fn latest_run(
     db: &LocalDb,
+    destination: &str,
     stream: BackupStream,
     subject: &str,
     outcomes: &[BackupOutcome],
 ) -> DbResult<Option<BackupRun>> {
     let wanted: Vec<&str> = outcomes.iter().map(|outcome| outcome.as_str()).collect();
     let placeholders = (0..wanted.len())
-        .map(|n| format!("?{}", n + 3))
+        .map(|n| format!("?{}", n + 4))
         .collect::<Vec<_>>()
         .join(", ");
     let mut params = vec![
+        Value::Text(destination.into()),
         Value::Text(stream.as_str().into()),
         Value::Text(subject.into()),
     ];
     params.extend(wanted.iter().map(|outcome| Value::Text((*outcome).into())));
     db.query_opt(
         format!(
-            "SELECT {COLUMNS} FROM backup_runs WHERE stream = ?1 AND subject = ?2 \
-             AND outcome IN ({placeholders}) ORDER BY started_at DESC, id DESC LIMIT 1"
+            "SELECT {COLUMNS} FROM backup_runs WHERE destination = ?1 AND stream = ?2 \
+             AND subject = ?3 AND outcome IN ({placeholders}) \
+             ORDER BY started_at DESC, id DESC LIMIT 1"
         ),
         params,
         run_from,
@@ -307,32 +334,41 @@ pub async fn latest_run(
 
 pub async fn failures_since(
     db: &LocalDb,
+    destination: &str,
     stream: BackupStream,
     subject: &str,
     since_ms: i64,
 ) -> DbResult<u32> {
     let count = db
         .query_one(
-            "SELECT count(*) FROM backup_runs WHERE stream = ?1 AND subject = ?2 \
-             AND outcome IN ('failed', 'interrupted') AND started_at > ?3",
-            (stream.as_str().to_string(), subject.to_string(), since_ms),
+            "SELECT count(*) FROM backup_runs WHERE destination = ?1 AND stream = ?2 \
+             AND subject = ?3 AND outcome IN ('failed', 'interrupted') AND started_at > ?4",
+            (
+                destination.to_string(),
+                stream.as_str().to_string(),
+                subject.to_string(),
+                since_ms,
+            ),
             |row| row.i64(0),
         )
         .await?;
     Ok(count.max(0) as u32)
 }
 
-pub async fn subjects(db: &LocalDb) -> DbResult<Vec<(BackupStream, String)>> {
+pub async fn subjects(db: &LocalDb) -> DbResult<Vec<(String, BackupStream, String)>> {
     let rows = db
         .query_all(
-            "SELECT DISTINCT stream, subject FROM backup_runs ORDER BY stream, subject",
+            "SELECT DISTINCT destination, stream, subject FROM backup_runs \
+             ORDER BY destination, stream, subject",
             (),
-            |row| Ok((row.text(0)?, row.text(1)?)),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
         )
         .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(stream, subject)| BackupStream::parse(&stream).map(|s| (s, subject)))
+        .filter_map(|(destination, stream, subject)| {
+            BackupStream::parse(&stream).map(|s| (destination, s, subject))
+        })
         .collect())
 }
 
@@ -349,6 +385,7 @@ mod tests {
 
         let ok = start_run(
             &db,
+            "default",
             BackupStream::Db,
             "cairn.db",
             BackupTrigger::Schedule,
@@ -361,15 +398,39 @@ mod tests {
         finish.generation = Some("g1".into());
         finish.lock_held_ms = Some(3);
         finish_run(&db, ok, &finish, 20).await.unwrap();
-        let stuck = start_run(&db, BackupStream::Db, "cairn.db", BackupTrigger::Manual, 30)
-            .await
-            .unwrap();
+        let stuck = start_run(
+            &db,
+            "nas",
+            BackupStream::Db,
+            "cairn.db",
+            BackupTrigger::Manual,
+            30,
+        )
+        .await
+        .unwrap();
 
-        let latest_ok = latest_run(&db, BackupStream::Db, "cairn.db", &[BackupOutcome::Ok])
-            .await
-            .unwrap()
-            .unwrap();
+        let latest_ok = latest_run(
+            &db,
+            "default",
+            BackupStream::Db,
+            "cairn.db",
+            &[BackupOutcome::Ok],
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(latest_ok.id, ok);
+        assert_eq!(latest_ok.destination, "default");
+        assert!(latest_run(
+            &db,
+            "nas",
+            BackupStream::Db,
+            "cairn.db",
+            &[BackupOutcome::Ok]
+        )
+        .await
+        .unwrap()
+        .is_none());
         assert_eq!(latest_ok.generation.as_deref(), Some("g1"));
         assert_eq!(latest_ok.finished_at, Some(20));
 
@@ -377,8 +438,27 @@ mod tests {
         let stuck = get_run(&db, stuck).await.unwrap().unwrap();
         assert_eq!(stuck.outcome, BackupOutcome::Interrupted);
         assert_eq!(
+            failures_since(&db, "nas", BackupStream::Db, "cairn.db", 0)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            failures_since(&db, "default", BackupStream::Db, "cairn.db", 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
             subjects(&db).await.unwrap(),
-            vec![(BackupStream::Db, "cairn.db".to_string())]
+            vec![
+                (
+                    "default".to_string(),
+                    BackupStream::Db,
+                    "cairn.db".to_string()
+                ),
+                ("nas".to_string(), BackupStream::Db, "cairn.db".to_string()),
+            ]
         );
         assert_eq!(prune_runs(&db, 40 + RUN_RETENTION_MS).await.unwrap(), 2);
 
