@@ -234,6 +234,30 @@ pub fn operator_filer(
     Ok(())
 }
 
+/// The origin of a request the operator files from Settings → Storage: the
+/// workspace settings document, which opens Settings.
+pub const STORAGE_SETTINGS_ORIGIN: &str = "cairn://settings";
+
+/// The rationale every Settings → Storage filing carries, byte for byte.
+pub const STORAGE_SETTINGS_RATIONALE: &str = "Requested from Settings → Storage";
+
+/// Whether `c` was filed by the operator from Settings → Storage: the Settings
+/// origin, no run, and a verified operator appearance. The origin alone never
+/// decides it.
+pub fn is_settings_contribution(c: &RequestContribution) -> bool {
+    c.origin_uri == STORAGE_SETTINGS_ORIGIN
+        && c.run_id.is_empty()
+        && c.filer_appearance
+            .as_ref()
+            .is_some_and(|appearance| operator_filer(&c.principal, appearance).is_ok())
+}
+
+/// Whether two run ids name the same run. A blank id names no run, so it
+/// matches nothing, itself included.
+pub fn same_run(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && !b.trim().is_empty() && a == b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestWithdrawal {
     pub withdrawer_uri: String,

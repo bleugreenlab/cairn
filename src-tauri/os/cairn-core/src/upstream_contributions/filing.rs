@@ -763,7 +763,7 @@ pub async fn file_composer_round(
         orch,
         Filer::Operator {
             origin: &operator,
-            issue_id,
+            from: crate::operator_requests::OperatorSource::Issue(issue_id),
         },
         &key,
         number,

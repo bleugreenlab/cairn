@@ -9799,6 +9799,281 @@ mod secret_slot_supply {
             }
         }
     }
+
+    fn settings_operator() -> OperatorOrigin {
+        let (principal, appearance) = operator();
+        InvokeAuthority::new()
+            .operator_origin(principal, appearance)
+            .unwrap()
+    }
+
+    async fn from_settings(
+        orch: &Orchestrator,
+        bucket: &str,
+        origin: &str,
+    ) -> Result<secret_slot::storage_settings::SettingsCredential, String> {
+        secret_slot::storage_settings::request(orch, &settings_operator(), bucket, origin).await
+    }
+
+    async fn requested(
+        orch: &Orchestrator,
+        bucket: &str,
+        origin: &str,
+    ) -> (OperatorRequest, String) {
+        match from_settings(orch, bucket, origin).await.unwrap() {
+            secret_slot::storage_settings::SettingsCredential::Requested { filed, slot_name } => {
+                (filed.request, slot_name)
+            }
+            other => panic!("expected a card, got {other:?}"),
+        }
+    }
+
+    async fn grants(orch: &Orchestrator) -> i64 {
+        orch.db
+            .local
+            .query_opt_i64("SELECT COUNT(*) FROM authority_grants", ())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_settings_filing_names_the_operator_and_mints_one_grant_for_its_origin() {
+        let orch = installed().await;
+        let (card, name) = requested(&orch, "cairn", AUDIENCE).await;
+        assert_eq!(name, "s3.cairn");
+        let [asker] = card.requesters.as_slice() else {
+            panic!("one contribution");
+        };
+        let (principal, _) = operator();
+        assert!(matches!(principal, PrincipalRef::Machine { .. }));
+        assert_eq!(asker.origin_uri, STORAGE_SETTINGS_ORIGIN);
+        assert!(asker.run_id.is_empty());
+        assert!(asker.wake_destination.is_empty() && asker.owner_uri.is_empty());
+        assert_eq!(asker.principal, principal);
+        assert!(is_settings_contribution(asker));
+        let card = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(
+            card.facts.as_ref().unwrap().document["document"]["bindingFixed"],
+            true
+        );
+
+        let before = grants(&orch).await;
+        let done = supply(&orch, &card, SECRET).await.unwrap();
+        assert_eq!(done.state, RequestState::Done);
+        assert_eq!(grants(&orch).await, before + 1);
+        let row = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            &name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.requester_run_id, "");
+        assert_eq!(stored(&name).provenance.requester, Some(principal));
+        let grant = crate::authorization::get_grant(&orch.db.local, &row.grant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &grant.scope.place,
+            cairn_common::authorization::AuthorityPlace::SecretSlot { name: slot, .. } if *slot == name
+        ));
+        assert_eq!(
+            grant.principal,
+            cairn_common::authorization::AuthorityPrincipal::default()
+        );
+        assert_eq!(
+            grant.constraints.constraints,
+            vec![
+                cairn_common::authorization::AuthorityConstraint::SlotBinding {
+                    consumer: SlotConsumer::StorageBackend,
+                    audience: Some(HttpOrigin::parse(AUDIENCE).unwrap()),
+                    generation: 1,
+                }
+            ]
+        );
+        let crate::object_storage::EligibleSlots::Ready(slots) =
+            crate::object_storage::eligible_backend_slots(&orch.db.local, Some(AUDIENCE))
+                .await
+                .unwrap()
+        else {
+            panic!("the store answers");
+        };
+        assert!(slots.iter().any(|slot| slot.credential_ref == name));
+        assert!(matches!(
+            from_settings(&orch, "cairn", AUDIENCE).await.unwrap(),
+            secret_slot::storage_settings::SettingsCredential::Filled { slot_name } if slot_name == name
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_settings_card_binds_only_the_origin_it_was_filed_for() {
+        let orch = installed().await;
+        let (card, name) = requested(&orch, "pinned", AUDIENCE).await;
+        let before = grants(&orch).await;
+        for binding in [
+            SecretSlotBinding {
+                audience: Some("http://other.lan:9000".into()),
+                ..binding()
+            },
+            SecretSlotBinding {
+                audience: None,
+                ..binding()
+            },
+            SecretSlotBinding {
+                consumer: SlotConsumerSpec::McpServer {
+                    server: "linear".into(),
+                },
+                ..binding()
+            },
+            SecretSlotBinding {
+                scope: SlotScope::Project {
+                    project_id: "project".into(),
+                },
+                ..binding()
+            },
+        ] {
+            let refused = supply_bound(&orch, &card, SECRET, binding.clone())
+                .await
+                .unwrap_err();
+            assert!(refused.contains("bound to"), "{binding:?}: {refused}");
+        }
+        assert_eq!(grants(&orch).await, before);
+        assert!(
+            crate::security::broker::slot::stored(&SlotScope::Workspace, &name)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            get(&orch, &card.id).await.unwrap().unwrap().state,
+            RequestState::Open
+        );
+    }
+
+    #[tokio::test]
+    async fn a_settings_name_advances_past_a_taken_slot_and_reopens_its_own() {
+        let orch = installed().await;
+        let agent = file_slot(&orch, "s3.cairn", false).await;
+        let (first, name) = requested(&orch, "cairn", AUDIENCE).await;
+        assert_eq!(name, "s3.cairn-2");
+        let (again, same) = requested(&orch, "cairn", AUDIENCE).await;
+        assert_eq!(
+            (again.id.as_str(), same.as_str()),
+            (first.id.as_str(), "s3.cairn-2")
+        );
+        assert_eq!(again.requesters.len(), 1);
+        let (_, elsewhere) = requested(&orch, "cairn", "http://other.lan:9000").await;
+        assert_eq!(elsewhere, "s3.cairn-3");
+
+        supply(&orch, &agent.request, SECRET).await.unwrap();
+        assert!(matches!(
+            from_settings(&orch, "cairn", AUDIENCE).await.unwrap(),
+            secret_slot::storage_settings::SettingsCredential::Filled { slot_name } if slot_name == "s3.cairn"
+        ));
+        let (_, third) = requested(&orch, "cairn", "http://third.lan:9000").await;
+        assert_eq!(third, "s3.cairn-4");
+
+        for suffix in 1..=20 {
+            let name = if suffix == 1 {
+                "s3.capped".to_string()
+            } else {
+                format!("s3.capped-{suffix}")
+            };
+            file_slot(&orch, &name, false).await;
+        }
+        let refused = from_settings(&orch, "capped", AUDIENCE).await.unwrap_err();
+        assert_eq!(refused, "No free credential name for capped");
+    }
+
+    #[tokio::test]
+    async fn the_settings_source_files_only_a_storage_backend_slot() {
+        let orch = installed().await;
+        let agent = file_slot(&orch, "s3.bound", false).await;
+        supply(&orch, &agent.request, SECRET).await.unwrap();
+        let filing = |name: &str, audience: &str, extra: serde_json::Value| {
+            let mut target = json!({"slot": {
+                "name": name, "label": name, "scope": "workspace",
+                "fields": [{"name": "accessKeyId", "label": "Access key ID"}],
+                "consumer": {"kind": "storage_backend"}, "audience": audience,
+            }});
+            for (key, value) in extra.as_object().unwrap() {
+                target[key] = value.clone();
+            }
+            FileOperatorRequest {
+                kind: RequestKind::SecretSlot,
+                target: Some(target),
+                act: None,
+                rationale: STORAGE_SETTINGS_RATIONALE.into(),
+                waiting: vec![],
+                requirements: Default::default(),
+            }
+        };
+        let operator = settings_operator();
+        let refused = file_from_storage_settings(
+            &orch,
+            &operator,
+            filing("s3.bound", "http://other.lan:9000", json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            refused,
+            "A slot named s3.bound already exists for another origin"
+        );
+        let mut mcp = filing("s3.mcp", AUDIENCE, json!({}));
+        mcp.target.as_mut().unwrap()["slot"]["consumer"] =
+            json!({"kind": "mcp_server", "server": "linear"});
+        let mut rebuild = filing("s3.rebuild", AUDIENCE, json!({}));
+        rebuild.kind = RequestKind::Rebuild;
+        for refused in [
+            filing("s3.rotated", AUDIENCE, json!({"rotate": true})),
+            filing(
+                "s3.imported",
+                AUDIENCE,
+                json!({"suggestedImport": {"path": "/tmp/s3.env"}}),
+            ),
+            mcp,
+            rebuild,
+        ] {
+            assert!(file_from_storage_settings(&orch, &operator, refused)
+                .await
+                .unwrap_err()
+                .contains("nothing was filed"),);
+        }
+        assert_eq!(
+            list(&orch, RequestFilter::default(), None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn no_runless_caller_withdraws_a_settings_card() {
+        let orch = installed().await;
+        let (card, _) = requested(&orch, "runless", AUDIENCE).await;
+        for caller in [
+            CallbackRequest::default(),
+            CallbackRequest {
+                run_id: Some(String::new()),
+                ..Default::default()
+            },
+        ] {
+            let input = WithdrawalInput::parse(&json!({"withdraw": true})).unwrap();
+            assert!(withdraw_with(&orch, &caller, &card.id, input)
+                .await
+                .is_err());
+            assert!(withdraw(&orch, &caller, &card.id).await.is_err());
+        }
+        let unchanged = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(unchanged.state, RequestState::Open);
+        assert_eq!(unchanged.revision, card.revision);
+        assert!(unchanged.requesters.iter().all(|c| c.active));
+    }
 }
 
 /// A request's outcome reaches the run that filed it, once, and only when it
@@ -11780,7 +12055,7 @@ async fn only_an_operator_origin_files_and_only_an_adopt() {
     let origin = authority.operator_origin(principal, appearance).unwrap();
     let filer = Filer::Operator {
         origin: &origin,
-        issue_id: "issue",
+        from: OperatorSource::Issue("issue"),
     };
     let update = upstream_contribution::encode(&upstream_contribution::Filing {
         act: ContributionAct::Update,

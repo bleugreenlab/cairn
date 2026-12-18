@@ -5,8 +5,9 @@
 //! authenticated invoke, so its filer is minted from a capability the
 //! orchestrator hands out once, to the one transport state that serves it
 //! ([`crate::orchestrator::Orchestrator::take_invoke_authority`]). Nothing
-//! else can construct an [`OperatorOrigin`], and an origin files exactly one
-//! act: the `adopt` of a stewardship round started from the composer.
+//! else can construct an [`OperatorOrigin`], and an origin files exactly two
+//! acts: the `adopt` of a stewardship round started from the composer, and a
+//! storage-backend `secret_slot` from Settings → Storage.
 
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 
@@ -40,8 +41,8 @@ impl InvokeAuthority {
     }
 }
 
-/// The operator who started a stewardship round from the composer: who it is
-/// attributed to, and the appearance it was proven under. It names no run.
+/// The operator behind an authenticated invoke: who it is attributed to, and
+/// the appearance it was proven under. It names no run.
 pub struct OperatorOrigin {
     principal: PrincipalRef,
     appearance: AppearanceSnapshot,
