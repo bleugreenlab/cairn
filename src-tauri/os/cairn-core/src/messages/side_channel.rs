@@ -1,5 +1,3 @@
-//! Durable, non-waking notices from user messages to child issue agents.
-
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
@@ -17,33 +15,20 @@ pub enum SideChannelOrigin {
     IssueMessage {
         source: String,
     },
-    /// Cairn reporting a `run` batch that outlived its call. The content is
-    /// Cairn's own sentence, rendered as it stands: nobody sent it.
     RunBatch {
         request_id: String,
     },
-    /// Cairn reporting how a verification of a profile generation's draft
-    /// ended, to that generation's agent. Cairn's own account, rendered as it
-    /// stands: nobody sent it.
     InferenceVerification {
         verification: String,
     },
-    /// Cairn handing the job the result of a suspended call whose turn had
-    /// already ended when it resolved. Cairn's own sentence, rendered as it
-    /// stands: nobody sent it.
     DurableWait {
         wait_id: String,
     },
-    /// Cairn reporting how a `write` that outlived its answer finished.
-    /// Cairn's own account, rendered as it stands: nobody sent it.
     WriteOutcome {
         write: String,
     },
 }
 
-/// The `suppressed_wakes.source_kind`s whose notice is a result Cairn owes the
-/// job. The one list both [`SideChannelOrigin::is_owed_result`] and the SQL
-/// readers that ask the same question in a query are built from.
 pub(crate) const OWED_RESULT_SOURCE_KINDS: [&str; 4] = [
     crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
     crate::orchestrator::wakes::SOURCE_KIND_INFERENCE_VERIFICATION,
@@ -51,11 +36,7 @@ pub(crate) const OWED_RESULT_SOURCE_KINDS: [&str; 4] = [
     crate::orchestrator::wakes::SOURCE_KIND_WRITE_OUTCOME,
 ];
 
-/// Queue a result Cairn owes `job_id` as one notice row, on the connection
-/// that settles it. `notice_id` is deterministic for the result, so queuing
-/// it again (a repeated settlement, a drain, a restart) inserts nothing, and
-/// the row's `delivered_at`, stamped with its carrying event, is the receipt
-/// that makes delivery once-only at the sink.
+// WHY: Use the settlement connection so a settled result cannot lose its queued notice.
 pub async fn queue_owed_notice(
     c: &cairn_db::storage::TrackedConnection,
     notice_id: &str,
@@ -82,8 +63,6 @@ pub async fn queue_owed_notice(
 }
 
 impl SideChannelOrigin {
-    /// A result Cairn owes the job, which is reason enough to resume an idle
-    /// one: nothing else will carry it.
     pub(crate) fn is_owed_result(&self) -> bool {
         OWED_RESULT_SOURCE_KINDS.contains(&self.channel_type_of())
     }
@@ -162,9 +141,6 @@ impl SideChannelNotice {
     }
 }
 
-/// How many results Cairn owes the job are still waiting for it (a detached
-/// run batch's, a draft verification's), which is reason enough to resume an
-/// idle one.
 pub(crate) async fn pending_owed_result_count(db: &LocalDb, job_id: &str) -> usize {
     peek_pending_side_channel_for_job_async(db, job_id)
         .await
@@ -341,13 +317,7 @@ async fn record_issue_side_channel_async(
     kind: IssueSideChannelKind,
     intent_id: Option<&str>,
 ) -> Result<usize, String> {
-    // A team issue's rows — the issue/project URI lookup, the active-agent job
-    // scan, and the suppressed-wake ledger this writes — live wholly in its
-    // replica, so resolve the issue's owning database once and use it throughout.
-    // For a local issue this is a strict no-op (the private DB); routing through
-    // `db.local` here would silently return `Ok(0)` for a team issue and skip
-    // notifying its live agents. Fail-closed: an unopened team replica errors
-    // rather than mis-recording against private (the caller logs and continues).
+    // WHY: Both the recipient scan and the notice ledger belong to the issue's replica.
     let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -415,9 +385,6 @@ async fn record_issue_message_side_channel_async(
     .await
 }
 
-/// Leave a notice of an issue message for each of the issue's running agents
-/// but `exclude_job_ids` (its sender, and the agent it was delivered to
-/// directly), and return how many were left.
 pub(crate) async fn record_issue_message_side_channel_by_issue_number(
     orch: &Orchestrator,
     project_key: &str,
@@ -461,8 +428,6 @@ pub async fn claim_pending_side_channel_for_job_async(
         .map(|rows| rows.into_iter().map(notice_from_wake).collect())
 }
 
-/// Claim one notice a tool boundary peeked, if it is still pending. `false`
-/// when another claim took it first.
 pub(crate) async fn claim_pending_side_channel_by_id_async(
     db: &LocalDb,
     notice: &SideChannelNotice,
@@ -635,10 +600,7 @@ mod tests {
         }).await.unwrap();
     }
 
-    // Seed a pending UserChild message-bearing side-channel row directly and
-    // return the equivalent notice. The production user→child recorder moved to
-    // the attention ledger (CAIRN-1647); this exercises the generic claim/peek
-    // machinery, still used by the issue comment / issue-message side channels.
+    // WHY: Seed the legacy row shape directly; the current producer writes to the attention ledger.
     async fn insert_notice_for_test(
         db: &LocalDb,
         parent_job_id: &str,
@@ -838,10 +800,6 @@ mod tests {
         assert_eq!(notice.channel_type(), "issue_message");
     }
 
-    /// A draft verification's result reaches its generation's agent as Cairn's
-    /// own account, rendered verbatim and never as anyone's message; it is
-    /// queued once however often settlement repeats, and it is a result the
-    /// job is owed, which wakes it when idle.
     #[tokio::test(flavor = "current_thread")]
     async fn a_verification_result_is_queued_once_as_cairns_own_and_is_owed() {
         let db = migrated_db().await;
@@ -878,9 +836,6 @@ mod tests {
         assert_eq!(pending_owed_result_count(&db, "job-a").await, 0);
     }
 
-    /// A detached batch's result reaches its job as Cairn's own sentence,
-    /// rendered verbatim: no side-channel prefix and no author, because nobody
-    /// sent it (cairn/6098, cairn/3162).
     #[tokio::test(flavor = "current_thread")]
     async fn run_batch_notice_round_trips_as_cairns_own_sentence() {
         let db = migrated_db().await;
@@ -915,7 +870,6 @@ mod tests {
         assert_eq!(notice.render(), sentence);
         assert_eq!(notice.channel_type(), "run_batch");
 
-        // Reported twice, queued once.
         queue().await.unwrap();
         assert_eq!(pending_owed_result_count(&db, "job-a").await, 1);
         let claimed = claim_pending_side_channel_for_job_async(&db, "job-a")

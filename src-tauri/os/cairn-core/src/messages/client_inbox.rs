@@ -1,16 +1,3 @@
-//! A served-API client's inbox, `cairn://models/clients/<id>/messages`.
-//!
-//! An enrolled outside agent has no session to wake, so a reply to it is a
-//! direct message whose recipient row names the client and wakes nothing.
-//! The client reads its inbox (`?since=`, `?limit=`) or watches it: `watch`
-//! long-polls for a reply after `since`. `since` is the cursor the previous
-//! read or watch returned (a message's place in write order, not a time), so
-//! replies landing in the same second are each read exactly once. Replies announce themselves on
-//! an in-process channel so a watch wakes without polling the database.
-//!
-//! Any reader in the workspace may read an inbox, another client included:
-//! that is a known property of a shared workspace, not a privacy guarantee.
-
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -22,13 +9,9 @@ use crate::orchestrator::served_api::clients;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::messages::{query_client_inbox, InboxSide};
 
-/// Messages a model-facing read lists when it names no limit; a read from
-/// code lists every message.
 pub const DEFAULT_LIMIT: usize = 50;
-/// The most a model-facing read, or one watch answer, lists.
 pub const MAX_LIMIT: usize = 500;
-/// How long a watch waits before answering `pending`, inside the HTTP and
-/// CLI budgets every other watch keeps.
+// WHY: The inbox must return pending before the HTTP and CLI watch deadlines.
 const WATCH_BUDGET: Duration = Duration::from_secs(290);
 
 fn replies() -> &'static broadcast::Sender<String> {
@@ -36,7 +19,6 @@ fn replies() -> &'static broadcast::Sender<String> {
     REPLIES.get_or_init(|| broadcast::channel(256).0)
 }
 
-/// Tell any watch on `client_id`'s inbox that a reply landed.
 pub(crate) fn announce(client_id: &str) {
     let _ = replies().send(client_id.to_string());
 }
@@ -54,8 +36,6 @@ fn sender(message: &Message) -> String {
     }
 }
 
-/// The inbox as markdown: each message oldest first, who sent it, and the
-/// cursor to read past it.
 pub async fn render(
     orch: &Orchestrator,
     client_id: &str,
@@ -118,8 +98,6 @@ pub async fn render(
     Ok(out)
 }
 
-/// Wait for a reply to `client_id` newer than `since`, answering with the
-/// replies as JSON, or `pending` with the cursor when none came in time.
 pub async fn watch(orch: &Orchestrator, client_id: &str, since: Option<i64>) -> String {
     match clients::find(&orch.db.local, client_id).await {
         Ok(Some(_)) => {}
@@ -128,8 +106,7 @@ pub async fn watch(orch: &Orchestrator, client_id: &str, since: Option<i64>) -> 
         }
         Err(error) => return json!({ "error": error }).to_string(),
     }
-    // Subscribe before the catch-up read, so a reply landing during it still
-    // wakes the loop below.
+    // WHY: A reply committed during catch-up must still wake the watch.
     let mut rx = replies().subscribe();
     let read = || {
         query_client_inbox(

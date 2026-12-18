@@ -1,12 +1,3 @@
-//! Unified read/dismiss surface for system-originated content pending delivery
-//! to a job's agent.
-//!
-//! The frontend reads it through a per-job projection
-//! (`generation_cache::PendingDeliveriesCache`): the runner rebuilds a job's list
-//! when one of its input tables moves and announces `pending_deliveries` only
-//! when the answer changed, so an open pane refetches on a change to its own
-//! list rather than on every write anywhere (cairn/5619).
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -47,25 +38,19 @@ pub struct PendingDelivery {
     created_at: i64,
 }
 
-/// One job's list as its projection publishes it.
 pub type PendingDeliveries = Arc<Vec<PendingDelivery>>;
 
 impl PendingDelivery {
-    /// When this item leaves the list with no write to say so: a side-channel
-    /// notice is dropped once it is older than its delivery horizon.
     fn expires_at(&self) -> Option<i64> {
         (self.source == PendingDeliverySource::SideChannel)
             .then(|| self.created_at + crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS)
     }
 }
 
-/// Unix seconds at which a list next changes with time alone, if it ever does.
 pub(crate) fn next_expiry(items: &[PendingDelivery]) -> Option<i64> {
     items.iter().filter_map(PendingDelivery::expires_at).min()
 }
 
-/// The projection's rebuild: one job's list, read from the database that owns
-/// the job.
 pub(crate) async fn rebuild_pending_deliveries(
     dbs: &DbState,
     job_id: &str,
@@ -76,7 +61,6 @@ pub(crate) async fn rebuild_pending_deliveries(
     list_pending_deliveries(&db, job_id).await
 }
 
-/// A job's pending deliveries, served from its projection.
 pub async fn pending_deliveries_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -84,8 +68,6 @@ pub async fn pending_deliveries_for_job(
     orch.pending_deliveries_cache.get(job_id).await
 }
 
-/// Dismiss one item, then rebuild the job's list past the floor: the person who
-/// dismissed it is looking at the list as they do.
 pub async fn dismiss_pending_delivery_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -105,9 +87,7 @@ pub async fn list_pending_deliveries(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Vec<PendingDelivery>, String> {
-    // "Pending" means a future delivery will carry this. A recipient no turn can
-    // reach has nothing pending, whatever rows it still holds; the rows stay
-    // untouched so the same items reappear if the refusal lifts.
+    // WHY: Withhold rather than retire rows so reopening can make them visible again.
     if crate::messages::delivery::delivery_refusal(db, job_id)
         .await?
         .is_some()
@@ -115,10 +95,6 @@ pub async fn list_pending_deliveries(
         return Ok(Vec::new());
     }
 
-    // A push's recipient is the watcher JOB id — `attention_pushes.recipient`
-    // is a foreign key into `jobs`, and every creator passes a job id. Looking
-    // it up by the node URI matched nothing, so this list never showed a single
-    // pending push.
     let pushes = async {
         attention_push::list_pending_live(db, job_id)
             .await
@@ -170,9 +146,6 @@ pub async fn list_pending_deliveries(
     Ok(items)
 }
 
-/// The operator's card for one push, or `None` when the push has nothing
-/// written for a person: an agent-only note, or a kind with no headline. A
-/// card's link is the push's address only; inline content never becomes text.
 async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<PendingDelivery> {
     if attention_push::push_is_agent_only(&push) {
         return None;
@@ -189,9 +162,7 @@ async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<Pendi
         uri: attention_push::push_address(&push).map(str::to_string),
         created_at: push.created_at,
     };
-    // A direct push, and a system notice sent as a direct under a key of its
-    // own (`measure:`, `service-schedule:`...), carries its words in a message
-    // row; its `content_ref` is only the recipient's own home.
+    // WHY: A direct push can reference the recipient's home; the message row supplies the sender and preview.
     let message = cairn_attention::delivery::direct_push_message(db, &push, |id| async move {
         cairn_core_base::messages::get_message_by_id_async(db, &id)
             .await
@@ -199,8 +170,6 @@ async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<Pendi
             .flatten()
     })
     .await;
-    // Without its message, a direct card can only fall back to naming the
-    // recipient.
     let Some(message) = message else {
         return Some(item);
     };
@@ -211,9 +180,6 @@ async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<Pendi
         sender
     };
     if sender.starts_with("cairn://") {
-        // The chip beside the headline renders the sender's label and links to
-        // it, completing the sentence; the URI label grammar lives in one place,
-        // `formatResourceLabel` in `@cairn/ui`.
         if is_direct {
             item.headline = "Message from".to_string();
         }
@@ -257,9 +223,6 @@ pub async fn dismiss_pending_delivery(
 mod tests {
     use super::*;
 
-    /// A job of `status` on an issue's canonical execution, holding one live
-    /// `wake` push and one side-channel notice, so a refused recipient has both
-    /// kinds of row to withhold.
     async fn seeded_recipient(name: &str, status: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(format!(
@@ -300,7 +263,6 @@ mod tests {
         db
     }
 
-    /// Point `job-1` at a session of `status`, closed for `reason` if given.
     async fn set_current_session(db: &LocalDb, status: &str, reason: Option<&str>) {
         db.execute(
             "INSERT INTO sessions(id, job_id, backend, status, terminal_reason, sequence,
@@ -318,8 +280,6 @@ mod tests {
         .unwrap();
     }
 
-    /// The withheld rows are untouched: not delivered, not retired, so the
-    /// same items come back if the refusal lifts.
     async fn assert_push_untouched(db: &LocalDb) {
         assert_eq!(
             db.query_opt_i64(
@@ -333,8 +293,6 @@ mod tests {
         );
     }
 
-    /// The bulk of the stranded stack: a builder whose issue merged. Its
-    /// session refuses every turn, so no reply could carry what it holds.
     #[tokio::test]
     async fn a_merged_issues_complete_job_lists_nothing() {
         let db = seeded_recipient("pending-merged-complete.db", "complete").await;
@@ -346,8 +304,6 @@ mod tests {
         assert_push_untouched(&db).await;
     }
 
-    /// A failed job resumes on a reply or a retry with the same job id, so
-    /// "failed" is not a terminality predicate: what it holds is still pending.
     #[tokio::test]
     async fn a_failed_job_with_an_open_session_keeps_its_pushes() {
         let db = seeded_recipient("pending-failed-open.db", "failed").await;
@@ -358,8 +314,6 @@ mod tests {
         assert_eq!(items.len(), 2, "{items:?}");
     }
 
-    /// A cancelled job takes no turn whatever its session says, including the
-    /// stray open session a cancelled coordinator can keep past its merge.
     #[tokio::test]
     async fn a_cancelled_job_lists_nothing() {
         let db = seeded_recipient("pending-cancelled.db", "cancelled").await;
@@ -382,8 +336,6 @@ mod tests {
         assert_push_untouched(&db).await;
     }
 
-    /// Filtering rather than retiring is what makes a close reversible: the
-    /// same push, under the same id, lists again once the thread reopens.
     #[tokio::test]
     async fn a_closed_threads_list_returns_when_it_reopens() {
         let db = cairn_core_base::storage::migrated_test_db("pending-thread-reopen.db").await;
@@ -447,8 +399,6 @@ mod tests {
         assert_push_untouched(&db).await;
     }
 
-    /// The one closed session that still takes a turn: a launch replaces a
-    /// session closed by the already-terminal reconciliation with a fresh one.
     #[tokio::test]
     async fn a_reconciled_closed_session_still_lists() {
         let db = seeded_recipient("pending-reconciled.db", "complete").await;
@@ -485,8 +435,6 @@ mod tests {
         db
     }
 
-    /// A direct push links to its recipient's own home, so a card built from
-    /// the push alone named the reader rather than the writer.
     #[tokio::test]
     async fn a_direct_message_card_names_and_links_its_sender() {
         let db = seeded_direct_db("pending-direct-sender.db").await;
@@ -566,8 +514,6 @@ mod tests {
         assert_eq!(items[0].uri, None);
     }
 
-    /// A coalescing system direct names its message only through the push
-    /// fingerprint, and its sender is not a resource the card could link to.
     #[tokio::test]
     async fn a_keyed_system_direct_card_names_system_without_a_link() {
         let db = seeded_direct_db("pending-direct-system.db").await;
@@ -598,8 +544,6 @@ mod tests {
         );
     }
 
-    /// A push whose message row is gone keeps today's card rather than failing
-    /// the whole list.
     #[tokio::test]
     async fn a_direct_push_without_its_message_keeps_the_fallback_card() {
         let db = seeded_direct_db("pending-direct-missing.db").await;
@@ -621,10 +565,6 @@ mod tests {
         assert_eq!(items[0].detail, None);
     }
 
-    /// A queue-placement note is the agent's scheduling context, and its
-    /// `content_ref` is a serialized summary: neither belongs on the operator's
-    /// card stack. A kind with no headline stays off it too, and a card whose
-    /// push carries inline content gets no link rather than the content as text.
     #[tokio::test]
     async fn agent_only_and_inline_pushes_never_show_raw_content() {
         let db = seeded_direct_db("pending-agent-only.db").await;
@@ -706,8 +646,6 @@ mod tests {
         assert_eq!(delivered_at, None);
     }
 
-    /// A side-channel notice is the one item that leaves the list with time
-    /// alone, so it is the one that sets when the list next changes.
     #[test]
     fn only_side_channel_notices_expire() {
         let item = |id: &str, source, created_at| PendingDelivery {

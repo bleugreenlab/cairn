@@ -1,7 +1,3 @@
-//! Message-related MCP handlers.
-//!
-//! Handles: message (send a message to a channel or direct to an agent)
-
 use crate::callback::types::McpCallbackRequest;
 use crate::messages::delivery;
 use crate::models::ChannelType;
@@ -17,9 +13,6 @@ async fn sender_name_for_run(
     db: &LocalDb,
     run_ctx: &cairn_core_base::run_context::RunContext,
 ) -> Result<String, String> {
-    // The canonical resolver covers issue nodes, their tasks, thread sessions,
-    // and thread-spawned tasks. Legacy jobs without a stored URI segment have no
-    // canonical address, so preserve their historical bare-name identity.
     Ok(
         cairn_core_base::jobs::queries::home_uri_for_job(db, &run_ctx.job_id)
             .await
@@ -28,8 +21,6 @@ async fn sender_name_for_run(
     )
 }
 
-/// The recipient job behind a thread coordinate: the thread's own session, or a
-/// task it spawned when one is named.
 async fn find_thread_recipient_job(
     db: &LocalDb,
     project_key: &str,
@@ -83,7 +74,6 @@ async fn find_thread_recipient_job(
                 )
                 .await?;
             let run_id = rows.next().await?.map(|row| row.text(0)).transpose()?;
-            // A thread's session can receive a direct before its first turn.
             Ok((is_thread_root || run_id.is_some()).then_some((job_id, run_id)))
         })
     })
@@ -96,7 +86,6 @@ pub enum MessageAuthor<'a> {
     Route(&'a str),
 }
 
-/// Why a message to a resolved issue is recorded and nobody is woken.
 const RESOLVED_ISSUE_MESSAGE: &str =
     "the issue is resolved, so no agent will read it; to have the work picked up, file a successor issue";
 
@@ -106,8 +95,6 @@ fn successor_hint(project: &str, number: i32) -> String {
     )
 }
 
-/// The reply to a message recorded on a resolved issue's log: what was done,
-/// and the call that files a successor whose agent would read it.
 fn resolved_issue_note(
     recorded: &str,
     canonical_key: &str,
@@ -127,8 +114,6 @@ fn resolved_issue_note(
     )
 }
 
-/// The issue's canonical project key and status when it is resolved, `None`
-/// when it is open; an error only when it does not exist.
 async fn resolved_issue(
     db: &LocalDb,
     project_key: &str,
@@ -172,12 +157,7 @@ async fn sender_context(
     db: &LocalDb,
     request: &McpCallbackRequest,
 ) -> Result<(Option<String>, String), String> {
-    // No run_id means the caller is an MCP/CLI session running outside any Cairn
-    // run. It has no node URI, so it is recorded under the shared external-sender
-    // name that `messages::render` renders a no-address reply hint for.
     let Some(_) = request.run_id.as_ref() else {
-        // An enrolled outside agent is recorded under its own address, which
-        // is also where it reads replies.
         if let Some(client) = request.api_client() {
             return Ok((
                 None,
@@ -198,10 +178,6 @@ async fn sender_context(
     Ok((Some(run_ctx.run_id), sender_name))
 }
 
-/// Reply to served-API client `client_id` from whoever `request` speaks for.
-/// The reply is a direct naming the client and wakes nothing; the client
-/// reads or watches its inbox. A client may not write to an inbox, its own
-/// included: admission refuses it before here.
 pub async fn append_client_inbox_message(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -251,9 +227,6 @@ pub async fn append_client_inbox_message(
     ))
 }
 
-/// What a message from an enrolled outside agent stores beside its sender:
-/// the appearance its key was verified with on this request, and its name
-/// then. `None` for every other sender.
 fn client_stamp(request: &McpCallbackRequest) -> Option<cairn_attention::direct::ClientStamp> {
     let client = request.api_client()?;
     Some(cairn_attention::direct::ClientStamp {
@@ -321,8 +294,6 @@ enum RecipientJob {
         job_id: String,
         run_id: String,
     },
-    /// No run yet. `claimed` is a job advancement already claimed `running`
-    /// for a start that has not produced its run; `started_at` is when.
     Pending {
         job_id: String,
         claimed: bool,
@@ -330,18 +301,11 @@ enum RecipientJob {
         parent_segment: Option<String>,
         delegated: bool,
     },
-    /// No run, and not waiting to start either: it settled (or was cancelled,
-    /// as a superseded execution's jobs are) without ever running.
     NeverRan {
         status: String,
     },
 }
 
-/// Resolve the recipient job and its latest run for a direct message.
-///
-/// A pending job is still a resolved address even though it has no run yet. The
-/// caller can then explain the dispatch condition instead of misreporting it as
-/// missing.
 async fn find_recipient_job(
     db: &LocalDb,
     project_key: &str,
@@ -393,12 +357,8 @@ async fn find_recipient_job(
             };
             let execution_id = execution_row.text(0)?;
 
-            // Resolve the job independently of its run. A never-started job has
-            // no runs row yet, but is already an addressable node or task.
             let mut candidates = match &task_name {
                 Some(task) => {
-                    // A task path resolves one generation at a time, so a task
-                    // nested under a task is as reachable as a direct child.
                     let Some(task_job_id) =
                         cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
                             conn,
@@ -530,9 +490,6 @@ async fn append_thread_message_at_urgency(
     .await
 }
 
-/// A requested thread's opening message, frozen at filing with the sender it
-/// will be attributed to: the requesting run, never the operator who later
-/// accepts the request.
 pub async fn freeze_opening(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -551,10 +508,6 @@ pub async fn freeze_opening(
     })
 }
 
-/// Record `content` on a project or issue channel, delivering it to no agent
-/// directly. Routes post here; an agent's or the operator's channel append goes
-/// through [`append_channel_message`], which also delivers an issue message to
-/// the issue's agent.
 pub async fn append_project_or_issue_message(
     orch: &Orchestrator,
     author: MessageAuthor<'_>,
@@ -567,22 +520,13 @@ pub async fn append_project_or_issue_message(
         .map(|appended| appended.summary)
 }
 
-/// One channel append, as recorded.
 struct ChannelAppend {
-    /// The sentence naming the channel, carrying the resolved-issue note when
-    /// it was asked for.
     summary: String,
-    /// The stored channel message's id.
     message_id: String,
-    /// The issue is resolved, so nobody was woken.
     resolved: bool,
-    /// How many of the issue's running agents were left a side-channel notice.
     notified: usize,
 }
 
-/// Record `content` on a project or issue channel. An issue message also
-/// leaves a side-channel notice for each of the issue's running agents except
-/// its sender and `reader_job_id`, the agent it is delivered to directly.
 async fn append_channel_record(
     orch: &Orchestrator,
     author: MessageAuthor<'_>,
@@ -596,14 +540,8 @@ async fn append_channel_record(
         return Err("Message content cannot be empty".to_string());
     }
 
-    // Channel resolution and the message row live in the database that owns the
-    // project (CAIRN-2181): a team project's projects/issues/messages rows live
-    // in its team replica, and reads are already routed there, so the append must
-    // route too or posted messages disappear from the team-replica view.
+    // WHY: The channel's readers use the owning replica, so writing to the private DB would hide team messages.
     let owning_db = orch.db.for_project(project_key).await;
-    // A message to a resolved issue is still recorded on its log, which is
-    // where anyone reading the issue looks; it wakes nobody, because no
-    // agent works there any more.
     let resolved = match issue_number {
         Some(number) => resolved_issue(&owning_db, project_key, number).await?,
         None => None,
@@ -709,9 +647,6 @@ async fn append_channel_record(
     Ok(appended)
 }
 
-/// Where a direct message can be sent: a node, a task beneath it, a thread's
-/// session (the reserved `(0, 0)` coordinate carrying the thread's name), or a
-/// task a thread spawned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectAddress {
     pub project: String,
@@ -732,9 +667,6 @@ impl DirectAddress {
         }
     }
 
-    /// The address a resource names, when a direct message can be sent to it:
-    /// a node or task (bare or its `/messages`), or a bare thread, which names
-    /// its session. A thread URI must already be delegated.
     pub fn from_resource(resource: &CairnResource) -> Option<Self> {
         match resource {
             CairnResource::Node {
@@ -776,19 +708,14 @@ impl DirectAddress {
         }
     }
 
-    /// The reserved `(0, 0)` coordinate names a thread rather than an issue
-    /// node. Whether it names the thread's session or a task beneath it is the
-    /// same distinction `task` draws everywhere else (CAIRN-3755).
     fn is_thread(&self) -> bool {
         self.number == 0 && self.exec_seq == 0
     }
 
-    /// The canonical URI of this address.
     pub fn uri(&self) -> String {
         self.addressed().0
     }
 
-    /// The short name a single-recipient reply uses: `node` or `node/task`.
     fn short_label(&self) -> String {
         match &self.task {
             Some(task) => format!("{}/{}", self.node_label(), task),
@@ -796,8 +723,6 @@ impl DirectAddress {
         }
     }
 
-    /// The node as a reader names it: a thread session's coordinate is its
-    /// home's path, never the coordinate itself.
     fn node_label(&self) -> String {
         match cairn_uri::NodeAddress::new(self.number, self.exec_seq, &self.node) {
             cairn_uri::NodeAddress::Thread { home } => home.path(),
@@ -805,9 +730,6 @@ impl DirectAddress {
         }
     }
 
-    /// The canonical URI the sender addressed, and what was searched when it
-    /// names nothing, so a wrong-URI miss is debuggable without rebuilding the
-    /// URI by hand.
     fn addressed(&self) -> (String, String) {
         let project = self.project.as_str();
         let node = self.node.as_str();
@@ -846,24 +768,15 @@ impl DirectAddress {
     }
 }
 
-/// One direct message as the sender asked for it.
 pub struct DirectSend<'a> {
-    /// The append target: the first recipient.
     pub target: DirectAddress,
-    /// The other recipients, as the sender wrote them (canonical or deictic
-    /// URIs), in order.
     pub cc: &'a [String],
     pub content: &'a str,
     pub urgency: crate::messages::queued::DeliveryUrgency,
-    /// A remote intent's id: the message id becomes stable, and a re-driven
-    /// intent writes nothing twice.
     pub mutation_key: Option<&'a str>,
 }
 
-/// A recipient that resolved: who it is, where it was addressed, and the
-/// database that holds it.
 struct ResolvedRecipient {
-    /// What the sender wrote for this recipient.
     entry: String,
     address: DirectAddress,
     addressed_uri: String,
@@ -872,8 +785,6 @@ struct ResolvedRecipient {
     db: std::sync::Arc<LocalDb>,
 }
 
-/// Resolve a `cc` entry the way the write path resolves its own target:
-/// deictic expansion, then the URI grammar, then thread delegation.
 async fn resolve_cc_entry(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -891,23 +802,17 @@ async fn resolve_cc_entry(
     })
 }
 
-/// An address on a resolved issue: no agent there takes new messages, so the
-/// message is recorded on that issue's log, where anyone reading the issue
-/// looks, and wakes nobody.
 struct IssueLogRecipient {
-    /// Where the sender named it: `target` or `cc[N]`.
     location: String,
     address: DirectAddress,
     addressed_uri: String,
 }
 
-/// Where one addressed recipient's copy of a message goes.
 enum Recipient {
     Live(ResolvedRecipient),
     IssueLog(IssueLogRecipient),
 }
 
-/// Every recipient of one send, resolved and writing nothing yet.
 #[derive(Default)]
 struct Recipients {
     live: Vec<ResolvedRecipient>,
@@ -915,8 +820,6 @@ struct Recipients {
     adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
 
-/// Resolve one recipient, writing nothing: an address on a resolved issue is
-/// that issue's log, and any other job must exist and have started.
 async fn resolve_recipient(
     orch: &Orchestrator,
     entry: String,
@@ -924,9 +827,6 @@ async fn resolve_recipient(
     address: DirectAddress,
 ) -> Result<Recipient, String> {
     let (addressed_uri, scope_hint) = address.addressed();
-    // The recipient job, its wake subscriptions, the message row, and the
-    // attention push all live in the database that owns the target project
-    // (CAIRN-2598): a team job lives in its team replica.
     let db = orch.db.for_project(&address.project).await;
     if !address.is_thread()
         && resolved_issue(&db, &address.project, address.number)
@@ -1011,10 +911,6 @@ async fn resolve_recipient(
     }))
 }
 
-/// Resolve the target and every cc entry together, writing nothing. Each
-/// failure is collected, so one refusal names every bad entry. A cc entry
-/// that resolves to the sender is dropped and reported. Duplicate recipients
-/// and recipients in another database remain refused.
 async fn resolve_recipients(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1037,7 +933,6 @@ async fn resolve_recipients(
     };
     let mut recipients = Recipients::default();
     if cc.is_empty() {
-        // A single recipient keeps the error text it has always had.
         if let Some(target) = target {
             match target? {
                 Recipient::Live(recipient) => recipients.live.push(recipient),
@@ -1126,8 +1021,6 @@ async fn resolve_recipients(
     ))
 }
 
-/// The sender's job, when the sender is an agent. A team agent's run lives in
-/// its replica, so it is read from the database that owns the run.
 async fn sender_job_id(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
     let run_id = request.run_id.as_deref()?;
     let sender_db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
@@ -1136,15 +1029,12 @@ async fn sender_job_id(orch: &Orchestrator, request: &McpCallbackRequest) -> Opt
     crate::messages::side_channel::job_id_for_run(&sender_db, run_id).await
 }
 
-/// A recipient ready to be written: resolved, its own mute applied, and then
-/// the review rounds rule.
 struct PlannedRecipient {
     recipient: ResolvedRecipient,
     wake: crate::orchestrator::attention_push::Wake,
     rounds: crate::execution::review_rounds::Rounds,
 }
 
-/// A direct message to one recipient.
 #[allow(clippy::too_many_arguments)]
 pub async fn append_direct_message(
     orch: &Orchestrator,
@@ -1171,8 +1061,6 @@ pub async fn append_direct_message(
     .await
 }
 
-/// A direct message to one recipient on behalf of a team remote intent,
-/// idempotent on the intent's id.
 #[allow(clippy::too_many_arguments)]
 pub async fn append_direct_message_for_remote_intent(
     orch: &Orchestrator,
@@ -1200,9 +1088,6 @@ pub async fn append_direct_message_for_remote_intent(
     .await
 }
 
-/// The urgency a send asked for. `escalate` is `interrupt`, which forces a
-/// wake through a mute; naming a different urgency beside it is refused.
-/// Without either, a direct message steers.
 pub fn requested_urgency(
     escalate: bool,
     urgency: Option<crate::messages::queued::DeliveryUrgency>,
@@ -1218,15 +1103,10 @@ pub fn requested_urgency(
     }
 }
 
-/// The canonical URI of a stored message, by its number, in the project whose
-/// database holds it.
 pub fn message_uri(project: &str, number: u64) -> String {
     cairn_uri::build_message_uri(project, number)
 }
 
-/// Record `content` once on the log of each resolved issue the send named, and
-/// name every address that was redirected there. A failed record is reported
-/// on its own line rather than failing a send that already delivered.
 async fn record_on_issue_logs(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1271,15 +1151,6 @@ async fn record_on_issue_logs(
     lines
 }
 
-/// Send one direct message to its target and every cc recipient.
-///
-/// Everything is resolved before anything is written, and any bad address
-/// refuses the whole send. An address on a resolved issue is recorded on that
-/// issue's log instead, once per issue, and the reply names it. Each live
-/// recipient's own mute decides its wake; the
-/// message row, one recipient row each, and one `direct:{id}` push each are
-/// written in one transaction; recipients whose wake still wakes an idle agent
-/// are nudged after commit.
 pub async fn send_direct_message(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1288,9 +1159,6 @@ pub async fn send_direct_message(
     let target_uri = send.target.uri();
     let mut recipients =
         resolve_recipients(orch, request, Some(&send.target), &target_uri, send.cc).await?;
-    // Operator input to a thread belongs to its conversation, not the
-    // peer inbox. Check every address before writing the prompt or its CC
-    // copies. Outside clients and unverified callers keep direct delivery.
     if request.run_id.is_none()
         && !request.speaks_for_no_run()
         && send.mutation_key.is_none()
@@ -1349,17 +1217,6 @@ pub async fn send_direct_message(
     .await
 }
 
-/// Append to a project or issue channel, and deliver an issue message to the
-/// agent that acts on it.
-///
-/// The channel row is the record: the operator's issue view and any later
-/// execution read it. An issue message is also delivered to the one agent of
-/// the issue that acts on it ([`issue_reader`]), through the delivery a node
-/// message takes ([`deliver_to_live`]), so its mutes, wait holds and wake
-/// ladder apply unchanged; the reply names that agent and what it does with the
-/// message now, or says that no agent of the issue will read it and why.
-/// Explicit cc addresses get their own direct copy. Everything is resolved
-/// before anything is written.
 #[allow(clippy::too_many_arguments)]
 pub async fn append_channel_message(
     orch: &Orchestrator,
@@ -1376,7 +1233,6 @@ pub async fn append_channel_message(
         None => format!("cairn://p/{project}/messages"),
     };
     let recipients = resolve_recipients(orch, request, None, &channel_uri, cc).await?;
-    // Check the channel too, before any delivery or board write.
     let db = orch.db.for_project(project).await;
     resolve_channel_id(&db, project, number).await?;
     let reader = match number {
@@ -1462,34 +1318,27 @@ pub async fn append_channel_message(
     }
 }
 
-/// Who reads an issue-channel message beyond the channel itself, decided
-/// before anything is written.
 enum IssueReader {
-    /// The issue is resolved; the channel reply already says nobody reads it.
     Resolved,
-    /// The agent the message is delivered to, and what makes it that agent.
     Agent {
         recipient: ResolvedRecipient,
         role: &'static str,
     },
-    /// The agent that would read it sent it.
-    Sender { uri: String },
-    /// The agent that would read it is a cc recipient, whose copy delivers it.
-    Cc { uri: String, role: &'static str },
-    /// The agent that would read it has no session yet, for the reason given.
-    NotStarted { condition: String },
-    /// No agent of the issue will read it.
-    Nobody { reason: &'static str },
+    Sender {
+        uri: String,
+    },
+    Cc {
+        uri: String,
+        role: &'static str,
+    },
+    NotStarted {
+        condition: String,
+    },
+    Nobody {
+        reason: &'static str,
+    },
 }
 
-/// The one agent an issue-channel message is delivered to.
-///
-/// That is the agent that produced the issue's current reviewable output (an
-/// open or drafted PR, or a plan or other output awaiting confirmation), the
-/// same answer the review push uses, when it can take a turn. Otherwise it is
-/// the newest top-level agent that is running, idle, held at a checkpoint, or
-/// about to start. Earlier and sibling agents are never fanned out to: whoever
-/// holds the issue's work is who acts on a message about it.
 async fn issue_reader(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1542,7 +1391,6 @@ async fn issue_reader(
     )
 }
 
-/// [`issue_reader`]'s choice of job, and the phrase naming why it is that job.
 async fn issue_reader_job(
     db: &LocalDb,
     issue_id: &str,
@@ -1586,7 +1434,6 @@ async fn issue_reader_job(
     Ok(None)
 }
 
-/// Why no agent of an open issue reads its channel messages.
 async fn no_reader_reason(db: &LocalDb, issue_id: &str) -> Result<&'static str, String> {
     let (executions, unsettled) = db
         .query_one(
@@ -1607,8 +1454,6 @@ async fn no_reader_reason(db: &LocalDb, issue_id: &str) -> Result<&'static str, 
     })
 }
 
-/// Deliver an issue-channel message to its reader, and say who will read it.
-/// `None` for a resolved issue, whose channel reply already says so.
 async fn deliver_to_issue_reader(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1655,16 +1500,11 @@ async fn deliver_to_issue_reader(
     })
 }
 
-/// The id a direct message is stored under.
 #[derive(Clone, Copy)]
 enum DirectIdentity<'a> {
     Fresh,
-    /// A team remote intent's id: the message id is stable, and a re-driven
-    /// intent writes nothing twice.
     RemoteIntent(&'a str),
-    /// The copy of issue-channel message `id` delivered to the issue's agent.
-    /// Its id names the channel row, so that agent's channel catch-up skips the
-    /// row it was already handed (`orchestrator::session`).
+    // WHY: Channel catch-up uses the copy's ID to skip a row this job already received.
     IssueChannelCopy(&'a str),
 }
 
@@ -1687,8 +1527,6 @@ impl DirectIdentity<'_> {
     }
 }
 
-/// Deliver one message to its resolved recipients and record it on the logs of
-/// the resolved issues it named, then say what became of each.
 async fn deliver_resolved_message(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1706,7 +1544,6 @@ async fn deliver_resolved_message(
         adjustments,
     } = resolved;
     if recipients.is_empty() {
-        // Every address is on a resolved issue: the logs are the whole send.
         return record_on_issue_logs(orch, request, content, &issue_logs)
             .await
             .into_iter()
@@ -1751,25 +1588,20 @@ async fn deliver_resolved_message(
     Ok(with_logs(reply))
 }
 
-/// One send's live recipients, delivered.
 struct Delivered {
     project_key: String,
     message_number: u64,
     outcomes: Vec<DeliveredTo>,
 }
 
-/// What became of one live recipient's copy by the time the reply was due.
 struct DeliveredTo {
     address: DirectAddress,
     addressed_uri: String,
     wake: RecipientWake,
-    /// What the review rounds rule adds for the sender, when it applied.
     note: Option<String>,
 }
 
 impl DeliveredTo {
-    /// The sender's sentence about this recipient: what it does with the
-    /// message now, then anything the rounds rule adds.
     fn describe(self) -> String {
         let outcome = recipient_outcome(self.wake);
         match self.note {
@@ -1779,11 +1611,6 @@ impl DeliveredTo {
     }
 }
 
-/// The one delivery of a direct message, whatever address the sender used: a
-/// node's `/messages`, a cc line, or an issue channel's agent. Each
-/// recipient's own mute decides its wake; the message row, one recipient row
-/// each, and one `direct:{id}` push each are written in one transaction; and
-/// recipients whose wake still wakes an idle agent are nudged after commit.
 async fn deliver_to_live(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1805,11 +1632,7 @@ async fn deliver_to_live(
         crate::durable_content::normalize_text(orch, request, project_key, content).await?;
     let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
     let requested_wake = delivery::direct_wake_for_urgency(urgency);
-    // Mute is consulted on the direct's source axis (its sender), which is not in
-    // the push key, so the shared `mute_downgrade` rule is applied here rather
-    // than in the central issue-mute path inside `push`. A user sender is the
-    // `user` source; an agent sender is a `peer` keyed by sender name. An
-    // unverified sender and an enrolled outside agent are no user.
+    // WHY: A direct push key does not encode its sender, so apply the sender's mute before inserting the push.
     let (source_kind, source_ref) = if request.run_id.is_none() && !request.speaks_for_no_run() {
         ("user", None)
     } else {
@@ -1866,16 +1689,13 @@ async fn deliver_to_live(
         .collect();
     let idempotent = identity.idempotent();
     let sender_job = sender_job_id(orch, request).await;
-    // The review rounds rule settles each recipient's copy in the transaction
-    // that writes it, so a round is counted, and a stop recorded, exactly when
-    // the message that moved it is stored.
+    // WHY: A review round is spent only if its message commits.
     let settled = owning_db
         .write(|conn| {
             let mut direct = direct.clone();
             let mut pushes = pushes.clone();
             let sender_job = sender_job.clone();
             Box::pin(async move {
-                // A re-driven write of a message already stored settles nothing again.
                 let stored = {
                     let mut rows = conn
                         .query(
@@ -1910,11 +1730,6 @@ async fn deliver_to_live(
                     cairn_attention::direct::OnExisting::Verify,
                 )
                 .await?;
-                // Direct messages ride the attention push queue (CAIRN-1900):
-                // one non-collapsing push per recipient keyed
-                // `direct:{message_id}`, ref'd to the addressed conversation
-                // surface. The message text resolves from the durable row at
-                // drain.
                 let key = attention_push::direct_push_key(&direct.id, None);
                 for (job_id, addressed_uri, wake) in &pushes {
                     if idempotent {
@@ -1956,8 +1771,6 @@ async fn deliver_to_live(
     );
     orch.notifier.emit_change("attention_pushes");
 
-    // A message that just stopped review wakes nothing itself, but the stop
-    // notice written beside it does: the reviewer owes the filer its hand-off.
     for plan in &planned {
         if matches!(
             plan.rounds,
@@ -1985,8 +1798,6 @@ async fn deliver_to_live(
     .await?
     .ok_or_else(|| format!("message {message_id} was stored without a number"))?;
 
-    // Sender resolution routes to the database that owns the sender's run (a team
-    // agent's run lives in its replica, not the private DB).
     let sender_uri = match sender_run_id.as_deref() {
         Some(run_id) => {
             let sender_db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
@@ -2000,14 +1811,6 @@ async fn deliver_to_live(
         None => None,
     };
 
-    // The operator's message to a child node leaves every derived watcher of that
-    // node's issue a passive catch-up push (CAIRN-1894, CAIRN-3342): the watcher
-    // is the one participant who would otherwise never see the operator intervene.
-    // A sender with a run is an agent, and agent traffic inside a child is the
-    // child's own business. External run-less callers are stamped at the
-    // bearer boundary and excluded here, as they are from the user mute source
-    // above. In-process operator messages may still have no origin; requiring
-    // the channels-only desktop stamp would drop their watcher catch-ups.
     if sender_run_id.is_none() && !request.speaks_for_no_run() {
         for plan in &planned {
             let addressed_uri = &plan.recipient.addressed_uri;
@@ -2027,29 +1830,6 @@ async fn deliver_to_live(
         }
     }
 
-    // Nudge only when the effective wake still wakes an idle recipient. A muted
-    // source was downgraded to `Passive` and rides along on the recipient's next
-    // run. `nudge_job_for_urgency` is the shared resume ladder, and it finds
-    // this message by its stored row: an idle recipient resumes and drains the
-    // push; at `steer` or `interrupt`, a recipient in the middle of calls or
-    // parked on work that runs on by itself has that work set aside (its batches
-    // detached, its waits ended, its tasks left running) and reads the message
-    // now; an `interrupt` to a recipient that is only generating interrupts the
-    // turn without cancelling its work; any other self-suspended recipient is
-    // held and the direct rides along when its own work resolves. The message
-    // row and push are durable either way, so the send succeeds and the reply
-    // says which of these happened.
-    //
-    // The message is already stored, so no wake may hold the reply: resuming an
-    // idle recipient runs its whole launch funnel, which has taken minutes and
-    // pushed the sender's call past its callback ceiling. Every wake runs on its
-    // own blocking thread, all at once, and the reply waits for them only until
-    // `WAKE_REPLY_BOUND`; one still running then carries on detached.
-    //
-    // A recipient parked on a resume gate is answered first: a message from
-    // someone who may confirm that gate (the operator, or the issue's gate
-    // owner) ends the gate's `write` call with `changes_requested`, at any
-    // waking urgency, and the message arrives in the resumed turn's briefing.
     let from = sender_uri.unwrap_or_else(|| sender_name.clone());
     let operator_sender = sender_run_id.is_none() && !request.speaks_for_no_run();
     let mut answers_gate = Vec::with_capacity(planned.len());
@@ -2108,7 +1888,6 @@ async fn deliver_to_live(
     for (plan, wake) in planned.iter().zip(wakes) {
         let note = plan.rounds.sender_note();
         let wake = match wake {
-            // Stopped review, not a mute, kept it from waking; the note says so.
             None if matches!(
                 plan.rounds,
                 crate::execution::review_rounds::Rounds::Stopped { .. }
@@ -2116,8 +1895,6 @@ async fn deliver_to_live(
             {
                 RecipientWake::ReviewStopped
             }
-            // A wake below the one asked for is a mute; a sender who asked
-            // for a non-waking urgency was not muted by anyone.
             None if plan.wake >= requested_wake => {
                 RecipientWake::Settled(Ok(delivery::NudgeOutcome::NotWaking))
             }
@@ -2151,30 +1928,20 @@ async fn deliver_to_live(
     })
 }
 
-/// How long a direct message's reply waits on its recipients' wakes. Every
-/// rung of the wake ladder but a resume reads a few rows and settles well
-/// inside it, so the reply still says what each recipient does now; a resume
-/// that outlives it is reported as in progress.
+// WHY: A recipient's full launch can outlive the sender's callback deadline.
 const WAKE_REPLY_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// What became of one recipient's wake by the time the reply was due.
 enum RecipientWake {
-    /// The recipient muted the sender, so nothing was woken.
     Muted,
-    /// Review rounds are spent, so nothing was woken; the rounds note says why.
     ReviewStopped,
     Settled(Result<delivery::NudgeOutcome, String>),
-    /// The wake was still running when the reply was due, and carries on.
     InProgress,
 }
 
-/// What the sender of a direct message is told: that it was sent, and what the
-/// recipient does with it now.
 fn direct_message_reply(recipient_label: &str, outcome: String) -> String {
     format!("Sent direct message to {recipient_label}. {outcome}")
 }
 
-/// One recipient's half of the reply: what it does with the message now.
 fn recipient_outcome(wake: RecipientWake) -> String {
     use delivery::NudgeOutcome;
     let wake = match wake {
@@ -2311,7 +2078,6 @@ fn recipient_outcome(wake: RecipientWake) -> String {
     }
 }
 
-/// The open `run` calls a steered message could not answer early, as one clause.
 fn describe_unsteered(kept: &[crate::messages::delivery::UnsteeredCall]) -> String {
     let now_ms = chrono::Utc::now().timestamp_millis();
     kept.iter()
@@ -2325,9 +2091,6 @@ mod tests {
     use super::*;
     use crate::messages::delivery::{NudgeOutcome, UnsteeredCall};
 
-    /// When a steered message reaches nothing, the sender learns which call holds
-    /// the message, why it was not answered early, and how long it has run,
-    /// rather than only that the message waits for the call.
     #[test]
     fn an_escalation_that_steers_nothing_names_the_call_its_reason_and_its_age() {
         let since_ms = chrono::Utc::now().timestamp_millis() - 50 * 60_000;

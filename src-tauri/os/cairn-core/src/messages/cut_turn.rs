@@ -1,22 +1,6 @@
-//! What a reader is told about a job whose work ended on a cut turn.
-//!
-//! A turn the watchdog, a runner outage or the provider cut off mid-work did
-//! not end by itself, and a job resting on one has not finished whatever it
-//! was doing, whatever status it derived. Every surface that describes such a
-//! job (its own page, the issue channel's lifecycle line, its parent's notice,
-//! a delegated task's result, the re-prompt for a missing `return`) composes
-//! the same clauses from here, so a node and a task read alike:
-//!
-//! - what happened: who cut how many turns, after how long a silence;
-//! - the outcome: nothing continued it, and what it returned;
-//! - what next: Cairn will not continue it on its own.
-//!
-//! The facts come from [`cairn_db::job_head::cut_turns_at_head_conn`].
-
 use crate::models::TurnEndReason;
 use cairn_db::job_head::{CutTurn, CutTurns};
 
-/// "51", "45 and 45", "30, 45 and 45".
 fn list(items: &[String]) -> String {
     match items {
         [] => String::new(),
@@ -25,15 +9,11 @@ fn list(items: &[String]) -> String {
     }
 }
 
-/// " after 51 seconds of provider silence", oldest cut first; empty unless
-/// every cut's silence is known, since a partial list would misnumber them.
 pub fn silence_phrase(turns: &[CutTurn]) -> String {
     let seconds: Option<Vec<i64>> = turns.iter().rev().map(|turn| turn.silent_secs).collect();
     seconds_of_silence(&seconds.unwrap_or_default())
 }
 
-/// " after 45 and 45 seconds of provider silence" for silences already in
-/// order; empty for none.
 pub fn seconds_of_silence(seconds: &[i64]) -> String {
     if seconds.is_empty() {
         return String::new();
@@ -43,7 +23,6 @@ pub fn seconds_of_silence(seconds: &[i64]) -> String {
     format!(" after {} {unit} of provider silence", list(&seconds))
 }
 
-/// The one reason every cut in the run shares, or `None` for a mixed run.
 fn shared_reason(cuts: &CutTurns) -> Option<&TurnEndReason> {
     let reason = &cuts.head().end_reason;
     cuts.turns
@@ -52,9 +31,6 @@ fn shared_reason(cuts: &CutTurns) -> Option<&TurnEndReason> {
         .then_some(reason)
 }
 
-/// What happened, as a clause: "the watchdog cut its last turn after 51
-/// seconds of provider silence", "the watchdog cut its last 2 turns after 45
-/// and 45 seconds of provider silence".
 pub fn what_happened(cuts: &CutTurns) -> String {
     let silence = silence_phrase(&cuts.turns);
     let n = cuts.turns.len();
@@ -93,15 +69,11 @@ pub fn what_happened(cuts: &CutTurns) -> String {
     }
 }
 
-/// The explanation stored for a head cut whose run ended on a terminal Codex
-/// retry (cairn/9150). When there is one, it is what happened and what to do,
-/// in its own words, and the generic clauses give way to it.
 pub fn retry_explanation(cuts: &CutTurns) -> Option<&'static str> {
     cuts.retry_terminal
         .map(crate::models::CodexRetryTerminal::explanation)
 }
 
-/// Who cut it, as the cause of an ending: "the watchdog cut it".
 pub fn cut_by(cuts: &CutTurns) -> &'static str {
     match cuts.head().end_reason {
         TurnEndReason::RunnerOutageRecovery => "its runner went down",
@@ -122,14 +94,10 @@ pub fn cut_by(cuts: &CutTurns) -> &'static str {
     }
 }
 
-/// The outcome clause that follows [`what_happened`].
 pub const NOTHING_CONTINUED: &str = "and nothing continued it";
 
-/// What a job with no result returned.
 pub const RETURNED_NOTHING: &str = "It returned nothing after the cut.";
 
-/// Which of the cut turns was Cairn asking a task for its `return`: the head,
-/// since that is the turn that saw the re-prompt and was cut too.
 pub fn asked_for_result(cuts: &CutTurns) -> String {
     match cuts.turns.len() {
         1 => "(that turn was Cairn asking it for its result)".to_string(),
@@ -138,8 +106,6 @@ pub fn asked_for_result(cuts: &CutTurns) -> String {
     }
 }
 
-/// What a reader can do: name the address to message when the sentence has
-/// not already.
 pub fn what_next(uri: Option<&str>) -> String {
     match uri {
         Some(uri) => format!(
@@ -151,8 +117,6 @@ pub fn what_next(uri: Option<&str>) -> String {
     }
 }
 
-/// A job that derived `complete` on a cut with nothing written:
-/// "{subject} stopped without finishing: …". Never "finished successfully".
 pub fn stopped_without_finishing(subject: &str, cuts: &CutTurns, uri: Option<&str>) -> String {
     if let Some(explanation) = retry_explanation(cuts) {
         return format!("{subject} stopped without finishing. {explanation} {RETURNED_NOTHING}");
@@ -164,8 +128,6 @@ pub fn stopped_without_finishing(subject: &str, cuts: &CutTurns, uri: Option<&st
     )
 }
 
-/// A task that failed because its re-prompted turn was cut as well: the
-/// failure is the cut's, not the work's.
 pub fn failed_on_cut(subject: &str, cuts: &CutTurns, uri: Option<&str>) -> String {
     if let Some(explanation) = retry_explanation(cuts) {
         return format!("{subject} failed. {explanation}");
@@ -180,9 +142,6 @@ pub fn failed_on_cut(subject: &str, cuts: &CutTurns, uri: Option<&str>) -> Strin
     )
 }
 
-/// What the agent itself is told about the turn it was cut on, addressed to
-/// it: "Your last turn was cut off by the watchdog after 45 seconds of
-/// provider silence".
 pub fn your_last_turn_was_cut(cuts: &CutTurns) -> String {
     let head = cuts.head();
     let by = match head.end_reason {
@@ -207,8 +166,6 @@ pub fn your_last_turn_was_cut(cuts: &CutTurns) -> String {
     )
 }
 
-/// The clause a job that wrote its result and was cut afterwards adds to
-/// "finished successfully": the result stands.
 pub fn cut_after_result(cuts: &CutTurns) -> &'static str {
     match cuts.head().end_reason {
         TurnEndReason::RunnerOutageRecovery => {
@@ -252,8 +209,6 @@ mod tests {
         }
     }
 
-    /// A cut whose run ended on a terminal Codex retry says 9150's stored
-    /// explanation, exactly once, instead of the generic clauses.
     #[test]
     fn a_terminal_retry_cut_says_its_own_explanation_once() {
         let retry = crate::models::CodexRetryTerminal::OverloadExpired;
@@ -336,8 +291,6 @@ mod tests {
         );
     }
 
-    /// A silence is left out rather than guessed, including when only some of
-    /// the cuts have one.
     #[test]
     fn unknown_silence_is_left_out() {
         let unknown = cuts(vec![cut(TurnEndReason::WatchdogRecovery, None)]);

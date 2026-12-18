@@ -1,9 +1,3 @@
-//! Cross-agent messaging layer.
-//!
-//! Provides DB operations for storing/querying messages and delivery routing
-//! that pushes messages to per-process inboxes and (for direct messages)
-//! stdin of warm processes.
-
 pub mod client_inbox;
 pub mod cut_turn;
 pub mod delivery;

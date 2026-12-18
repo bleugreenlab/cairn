@@ -1,37 +1,9 @@
-//! User-controlled message queue for the job chat composer (CAIRN-1309).
-//!
-//! Operator messages and question answers share durable delivery timing, but
-//! not authorship. `kind` keeps answers out of the operator's composer and watcher
-//! digest; their canonical resolution receipt records who actually answered.
-//!
-//! While a job's agent is running, a user-typed follow-up is persisted here
-//! rather than starting a competing turn. The [`Delivery`] tag records the
-//! user's chosen timing:
-//!
-//! - [`Delivery::Queue`] (Enter, default): delivered at turn end / on the next
-//!   resume.
-//! - [`Delivery::Steer`] (Cmd+Enter): delivered at the next tool boundary,
-//!   mid-turn, as soon as possible.
-//!
-//! A row is pending while `delivered_at` is NULL. Idle and active sends use the
-//! same durable row; only a claim records delivery.
-//!
-//! Two boundaries consume pending rows:
-//! the tool boundary peeks and claims deliverable rows by id
-//! ([`claim_tool_boundary_by_id_async`]) only while they fit; the turn-end/resume claim
-//! ([`claim_all_for_job`], from `continue_job_impl`) takes everything still
-//! pending. A `steer` that never reaches a tool boundary is therefore never
-//! stranded — the resume claim sweeps it up.
-
 use cairn_common::ids;
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
 use cairn_core_base::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
 
-/// Canonical delivery urgency for inbound job-bound content. Defined in
-/// `models::message`; re-exported here (and aliased as [`Delivery`]) so the
-/// queued-message CRUD/claim logic keeps resolving the local name.
 pub use crate::models::DeliveryUrgency;
 
 pub type Delivery = DeliveryUrgency;
@@ -144,10 +116,6 @@ fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<QueuedMessage> {
 const SELECT_COLUMNS: &str =
     "id, job_id, content, delivery, created_at, delivered_at, kind, resolution";
 
-// ---------------------------------------------------------------------------
-// CRUD
-// ---------------------------------------------------------------------------
-
 pub fn enqueue(
     db: &LocalDb,
     job_id: &str,
@@ -192,7 +160,6 @@ pub fn enqueue_idempotent(
     })
 }
 
-/// The transport has established operator authority before supplying this actor.
 pub fn enqueue_idempotent_attributed(
     db: &LocalDb,
     job_id: &str,
@@ -230,7 +197,6 @@ pub fn enqueue_idempotent_attributed(
     })
 }
 
-/// Insert one pending operator message and give the job's watchers its catch-up copy.
 async fn record_operator_message(
     db: &LocalDb,
     job_id: &str,
@@ -241,20 +207,13 @@ async fn record_operator_message(
     source_payload: Option<String>,
 ) -> Result<QueuedMessage, String> {
     let delivered_at = None::<i64>;
-    // A closed thread takes no new work. Every operator message enters the core
-    // here, and it is persisted BEFORE any turn is admitted — the turn starts
-    // behind a background nudge — so the turn-admission gate alone would accept
-    // the text and then decline the nudge with nothing but a log line. Refuse
-    // before writing. A follow-up to a turn still running on a just-closed
-    // session is kept: closing does not cancel that turn, and the text is
-    // claimed by the thread's next turn once it is reopened.
+    // WHY: Admission happens after persistence; its refusal cannot reject the send.
     if crate::threads::is_dormant_thread_session(db, job_id).await
         && !crate::messages::delivery::head_turn_active(db, job_id).await?
     {
         return Err(crate::threads::dormant_thread_refusal());
     }
-    // New incomplete inputs still occupy the latest-delivery position. They
-    // cannot be edited, but must prevent an older complete input being edited.
+    // WHY: Unverified input still supersedes the previous editable history entry.
     let author_provenance =
         Some(author_provenance.unwrap_or_else(|| r#"{"kind":"unverified"}"#.into()));
     let source_payload = Some(source_payload.unwrap_or_else(|| "{}".into()));
@@ -322,10 +281,6 @@ async fn record_operator_message(
                     ],
                 )
                 .await?;
-                // The operator's word to a child thread is its parent's to
-                // know, in a line per sitting (tenet 1510). A failure to owe
-                // that line never refuses his message: the transcript keeps
-                // what he said either way.
                 if verified_operator {
                     if let Err(error) = cairn_db::stored_status::parent_wakes::operator_messaged(
                         conn, &job_id, &id, now,
@@ -355,11 +310,6 @@ async fn record_operator_message(
         .await
         .map_err(|error| format!("Failed to enqueue message: {error}"));
 
-    // Every row in this table is text the operator typed at a job, so this is
-    // where an operator message enters the core. Give the jobs watching that
-    // node's issue their passive catch-up copy (CAIRN-3342); without it the
-    // operator is the one participant whose interventions a coordinator never
-    // sees. Best-effort — a failure here must not lose the operator's message.
     if let Ok((message, inserted)) = &recorded {
         if *inserted {
             let mut event = crate::resume_timing::ResumeTimingEvent::new("queue_enqueue_end")
@@ -386,18 +336,7 @@ async fn record_operator_message(
     recorded.map(|(message, _)| message)
 }
 
-/// Queue a question's answer for its asker's next tool boundary, in the
-/// transaction that records the answer. Committing the two together means a
-/// reader who sees the answer also sees the row, so
-/// [`take_question_answer_for_reader`] can never miss it, and a crash cannot
-/// leave an answer the asker is never told about. The prompt id is the row id,
-/// so one answer holds one row for the row's whole life.
-///
-/// `delivery` is `steer` for a turn that is simply running, so a turn ending
-/// before its next tool boundary still wakes the job for the row. It is `passive`
-/// for a turn another wait holds: a waking row counts toward `flush_on_idle`,
-/// which would resume the job around that wait, while a passive one rides along
-/// on whatever continues the job.
+// WHY: The resolution and its delivery row share a commit so a recorded answer cannot lose its delivery.
 pub(crate) async fn insert_question_answer_conn(
     conn: &cairn_db::turso::Connection,
     prompt_id: &str,
@@ -436,10 +375,7 @@ pub(crate) async fn insert_question_answer_conn(
     Ok(())
 }
 
-/// A reader in the asking job's own run is taking the answer directly, so its
-/// pending boundary delivery would only repeat it. A reader in any other job
-/// leaves the row alone: the asker has still not been told. The usual read finds
-/// nothing pending and opens no write transaction.
+// WHY: A read by another job is not delivery to the asker and must not consume the row.
 pub async fn take_question_answer_for_reader(
     db: &LocalDb,
     reader_run_id: &str,
@@ -471,8 +407,6 @@ pub async fn take_question_answer_for_reader(
     .map_err(|error| format!("Failed to stamp a question's queued answer: {error}"))
 }
 
-/// Pending operator drafts for the composer, oldest first. Answer deliveries
-/// remain pending for claims but are never editable composer chips.
 pub fn list_pending_for_job(db: &LocalDb, job_id: &str) -> Result<Vec<QueuedMessage>, String> {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
@@ -509,14 +443,6 @@ async fn list_pending_for_job_async(
     .map_err(|error| format!("Failed to list queued messages: {error}"))
 }
 
-/// One of a job's operator messages by id, pending or delivered; `None` only
-/// when the job holds no row with that id.
-///
-/// This is how a client whose enqueue response was lost learns whether the
-/// write happened. The composer's request id is the row id, and a claim stamps
-/// `delivered_at` rather than removing the row, so presence here is the durable
-/// truth of that send for its whole life. Scoped to the job so an id cannot
-/// read another job's message.
 pub async fn find_for_job_async(
     db: &LocalDb,
     job_id: &str,
@@ -532,7 +458,6 @@ pub async fn find_for_job_async(
     .map_err(|error| format!("Failed to read queued message: {error}"))
 }
 
-/// Edit a pending queued message in place. Delivered rows are left untouched.
 pub fn update_content(db: &LocalDb, id: &str, content: &str) -> Result<bool, String> {
     let id = id.to_string();
     let content = content.to_string();
@@ -550,9 +475,6 @@ pub fn update_content(db: &LocalDb, id: &str, content: &str) -> Result<bool, Str
     })
 }
 
-/// Promote/demote a pending queued message's delivery timing. Returns the
-/// owning job id so callers can apply the delivery ladder immediately (for
-/// example, promoting a chip to `interrupt` must stop the active turn now).
 pub fn set_delivery(db: &LocalDb, id: &str, delivery: Delivery) -> Result<String, String> {
     let id = id.to_string();
     run_db_blocking(move || async move {
@@ -586,17 +508,6 @@ pub fn set_delivery(db: &LocalDb, id: &str, delivery: Delivery) -> Result<String
     })
 }
 
-/// Withdraw a pending queued message. Delivered rows are left untouched.
-///
-/// The guard is load-bearing rather than tidy. The composer deletes a chip from
-/// a list it read a moment ago, so a delete can always reach a row the child
-/// claimed in between — and once claimed, the operator has *said* that message:
-/// the child has read it, and this row is the only record that a human authored
-/// it, which the watchers' catch-up digest reads. An unguarded delete would race
-/// the claim and erase a genuine operator message from every account of it. A
-/// delivered row is silently left alone, as it is for an edit: the operator's
-/// intent to withdraw simply arrived too late, and the chip is gone from the
-/// pending strip either way.
 pub fn delete(db: &LocalDb, id: &str) -> Result<(), String> {
     let id = id.to_string();
     run_db_blocking(move || async move {
@@ -616,15 +527,6 @@ pub fn delete(db: &LocalDb, id: &str) -> Result<(), String> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Claim paths
-// ---------------------------------------------------------------------------
-
-/// Atomically claim pending `steer` messages for a job (tool-boundary path).
-///
-/// Single MVCC transaction: SELECT the pending `steer` rows, then stamp the
-/// same set `delivered_at = now`. A concurrent claim (a following tool boundary,
-/// or the turn-end resume claim) cannot double-deliver the same row.
 pub async fn claim_steer_for_job_async(
     db: &LocalDb,
     job_id: &str,
@@ -632,16 +534,11 @@ pub async fn claim_steer_for_job_async(
     claim_for_job_inner(db, job_id, ClaimFilter::ToolBoundary).await
 }
 
-/// Atomically claim ALL pending messages for a job (turn-end / resume path),
-/// regardless of delivery tag. This is what sweeps up a `steer` row that never
-/// reached a tool boundary, plus every `queue` row.
 pub(crate) fn claim_all_for_job(db: &LocalDb, job_id: &str) -> Result<Vec<QueuedMessage>, String> {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move { claim_all_for_job_async(db, &job_id).await })
 }
 
-/// Whether any row a tool boundary would claim is pending for `job_id`,
-/// without claiming it.
 pub(crate) async fn peek_tool_boundary_pending_async(
     db: &LocalDb,
     job_id: &str,
@@ -651,8 +548,6 @@ pub(crate) async fn peek_tool_boundary_pending_async(
         .map(|pending| !pending.is_empty())
 }
 
-/// The rows a tool boundary would claim for `job_id`, in delivery order,
-/// without claiming them.
 pub(crate) async fn peek_tool_boundary_for_job_async(
     db: &LocalDb,
     job_id: &str,
@@ -666,11 +561,7 @@ pub(crate) async fn peek_tool_boundary_for_job_async(
     .map_err(|error| format!("Failed to inspect queued messages: {error}"))
 }
 
-/// Claim one row a tool boundary peeked, stamping it delivered, only if it is
-/// still exactly what was peeked: pending, tool-boundary deliverable, and with
-/// the same content (an edit since the peek changes what would be delivered).
-/// `false` when another claim took it first or it changed; the row is then
-/// left as it is.
+// WHY: The caller fits the peeked content to its budget before claiming; an edit can invalidate that fit.
 pub(crate) async fn claim_tool_boundary_by_id_async(
     db: &LocalDb,
     message: &QueuedMessage,
@@ -705,8 +596,6 @@ pub(crate) async fn claim_all_for_job_async(
     claim_for_job_inner(db, job_id, ClaimFilter::All).await
 }
 
-/// Return exact rows claimed by a resume to the pending queue when launch
-/// preparation fails before their canonical transcript events are stored.
 pub(crate) fn restore_claimed(db: &LocalDb, ids: &[String]) -> Result<(), String> {
     let ids = ids.to_vec();
     run_db_blocking(move || async move { restore_claimed_async(db, &ids).await })
@@ -886,7 +775,7 @@ mod tests {
 
     async fn migrated_db() -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db("queued-messages.db").await;
-        // Operator sends advance job-owned history through the queue insert trigger.
+        // WHY: The queue insert trigger advances history on the owning job row.
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -920,7 +809,6 @@ mod tests {
                     Some(&provenance),
                 )
                 .await?;
-                // A replay cannot replace the original author or content.
                 insert_question_answer_conn(
                     conn,
                     "prompt-answer",
@@ -1089,7 +977,6 @@ mod tests {
         assert_eq!(claimed[2].id, interrupt.id);
         assert!(claimed.iter().all(|m| m.delivered_at.is_some()));
 
-        // The queue row is still pending and claimable by the resume sweep.
         let remaining = list_pending_for_job_async(&db, "job-a").await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].content, "q");
@@ -1151,11 +1038,6 @@ mod tests {
         assert_eq!(stored, "original");
     }
 
-    /// The composer deletes from a list it read a moment ago, so a delete can
-    /// always reach a row the child claimed in between. A claimed message has
-    /// been said — the child read it — and this row is the only record that a
-    /// human authored it, so the late withdrawal must not erase it. Driven
-    /// through the real claim, since the race under test is the claim's own.
     #[tokio::test(flavor = "current_thread")]
     async fn a_delete_racing_the_claim_does_not_erase_a_delivered_message() {
         let db = migrated_db().await;

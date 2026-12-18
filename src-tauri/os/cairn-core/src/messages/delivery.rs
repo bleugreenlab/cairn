@@ -1,15 +1,3 @@
-//! Message delivery routing.
-//!
-//! Channel messages (project/issue) are stored in DB and pulled by the hook
-//! handler using a per-process cursor — no push needed.
-//!
-//! Direct messages ride the attention push queue as `direct:` pushes
-//! (CAIRN-1900): [`queue_system_direct`] persists the
-//! message and `nudge_job_for_urgency` rouses an idle recipient. A busy
-//! (mid-turn) recipient drains the push at its next event boundary via the
-//! queued-direct injection paths (Claude `additionalContext` hook +
-//! tool-result augmentation) — see CAIRN-1196.
-
 pub use cairn_attention::direct::{
     direct_wake_for_urgency, insert_system_direct_push_conn,
     insert_system_direct_push_with_key_conn,
@@ -21,30 +9,29 @@ use cairn_core_base::routing::{owning_db_for_job, owning_db_for_run};
 use cairn_core_base::storage::{run_db_blocking, DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// Who a thread message is from. The sender decides how its wake presents the
-/// message to the thread, and so which mute governs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadSender<'a> {
-    /// A person's own word: the wake marks the turn as the operator's.
-    Operator { name: &'a str },
+    Operator {
+        name: &'a str,
+    },
     AuthenticatedOperator {
         name: &'a str,
         principal: &'a cairn_common::identity::PrincipalRef,
         source: Option<&'a cairn_db::operator_deliveries::OperatorSource>,
     },
-    /// Another agent's run; a peer mute on that run governs it.
-    Peer { run_id: &'a str, name: &'a str },
-    /// A local process nobody verified, which must not pass as the operator.
+    Peer {
+        run_id: &'a str,
+        name: &'a str,
+    },
     Unverified,
-    /// A route's judgment, which is nobody's word. Its wake is a peer wake
-    /// whose reference is the route's canonical URI, so a thread can mute that
-    /// one route without muting its peers.
-    Route { route_id: &'a str, uri: &'a str },
-    /// A known Cairn reporter, independently muted by its canonical peer URI.
-    System { name: &'a str, uri: &'a str },
-    /// An enrolled outside agent, verified by its client key: never the
-    /// operator, whatever it is named. Its wake is a peer wake referenced by
-    /// its address, so a thread can mute that one client.
+    Route {
+        route_id: &'a str,
+        uri: &'a str,
+    },
+    System {
+        name: &'a str,
+        uri: &'a str,
+    },
     Client {
         uri: &'a str,
         stamp: &'a cairn_attention::direct::ClientStamp,
@@ -52,7 +39,6 @@ pub enum ThreadSender<'a> {
 }
 
 impl<'a> ThreadSender<'a> {
-    /// The sender a caller holding a `(sender run, sender name)` pair means.
     pub fn from_parts(run_id: Option<&'a str>, name: &'a str) -> Self {
         match run_id {
             Some(run_id) => Self::Peer { run_id, name },
@@ -88,16 +74,6 @@ impl<'a> ThreadSender<'a> {
     }
 }
 
-/// Append a message to a first-class thread and route its wake to the
-/// thread's live session, presented as `sender` at `urgency`. Threads with no
-/// session yet acquire one before the message is made visible.
-///
-/// This is the one funnel every prompt to a thread arrives through — the
-/// resource append, desktop and operator delivery, follow-channel routing, and
-/// route message sinks — so it is where a closed thread refuses. The refusal is
-/// taken before anything is written: a prompt to a closed thread leaves no
-/// message row, no session, no wake, and no push, rather than a half-delivered
-/// message nobody will read.
 pub async fn append_thread_message(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -117,8 +93,6 @@ pub async fn append_thread_message(
         ));
     }
     let job_id = crate::threads::ensure_thread_session(db, thread_id).await?;
-    // A person's word is operator input, verified or not; an agent's, a
-    // route's, the system's or an enrolled client's is not.
     let operator_author = match sender {
         ThreadSender::AuthenticatedOperator {
             principal, source, ..
@@ -150,8 +124,6 @@ pub async fn append_thread_message(
         .id
     };
     use crate::orchestrator::wakes::{WakeDelivery, WakeEvent, WakeSource};
-    // Only the operator's own word gets a user wake, which marks its turn as
-    // the operator's; everything else is a peer wake.
     let (source, detail_uri) = match sender {
         ThreadSender::Operator { .. } | ThreadSender::AuthenticatedOperator { .. } => {
             (WakeSource::User, Some(message_id.clone()))
@@ -187,8 +159,6 @@ pub async fn append_thread_message(
                 subscription_id: None,
                 sender_name: Some(sender_name.to_string()),
                 message: content.to_string(),
-                // The operator's message is named by its user wake; one nobody
-                // verified rides a peer wake and is named here instead.
                 input_message_id: matches!(sender, ThreadSender::Unverified)
                     .then(|| message_id.clone()),
             },
@@ -207,9 +177,6 @@ pub async fn append_thread_message(
     Ok(message_id)
 }
 
-/// Look up the most recent run id for a job. Used by callers that have a job
-/// id (PR conflict resolution, wake delivery, etc.) and need to address the
-/// recipient by run id for direct-message delivery.
 pub fn latest_run_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move { latest_run_for_job_async(db, &job_id).await })
@@ -238,9 +205,6 @@ pub async fn latest_run_for_job_async(
     .map_err(|e| e.to_string())
 }
 
-/// Does this job currently have a pending or running turn? Shared between
-/// the message handler's active-turn check and the queue-on-active fallback
-/// path in conflict resolution (CAIRN-1196).
 pub(crate) async fn head_turn_active(db: &LocalDb, job_id: &str) -> Result<bool, String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -264,10 +228,6 @@ pub(crate) async fn head_turn_active(db: &LocalDb, job_id: &str) -> Result<bool,
     .map_err(|e| e.to_string())
 }
 
-/// Whether a job's current session refuses every further turn (closed by a
-/// resolution or a node removal, or failed). Nothing queued for such a job can
-/// be delivered by a resume, so the delivery paths below do not try: the push
-/// stays undelivered, and is still there if the issue reopens.
 fn session_refuses_turns_sync(db: &LocalDb, job_id: &str) -> bool {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
@@ -276,41 +236,12 @@ fn session_refuses_turns_sync(db: &LocalDb, job_id: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Why nothing queued for a job can reach it right now.
-///
-/// The one answer to "can this job take a turn": the launch funnel asks it
-/// before writing anything, the idle flush consults it before deciding to
-/// resume, and the pending list consults it before showing anything as
-/// pending, so the composer can never promise a delivery the flush would
-/// decline and the funnel would refuse. Every refusal but
-/// [`Self::WorkflowRuntime`] is reversible (reopening the issue or the thread,
-/// or lifting a cancel), which is why callers filter on it rather than
-/// retiring the rows it covers. A workflow job is kept from accruing such rows
-/// at their source instead.
-///
-/// The variants are checked in declaration order and the first that holds is
-/// the answer. That order is what lets the funnel name a specific next step: a
-/// cancelled job whose session a resolution closed reports
-/// [`Self::SessionRefusesTurns`], whose session carries the reason, rather
-/// than the bare [`Self::Cancelled`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryRefusal {
-    /// The job is a workflow node, whose process is a script that takes no
-    /// conversational turns. The one refusal that is not reversible: the script
-    /// receives its children's results through its own long-polls, and a
-    /// stopped or failed workflow is re-dispatched by Restart, never resumed.
     WorkflowRuntime,
-    /// The job is a closed thread's session.
     DormantThread,
-    /// The job's execution was superseded by another attempt on its issue.
     Superseded,
-    /// The job's current session was closed by a resolution or a node removal,
-    /// or failed. The session's `terminal_reason` names why.
     SessionRefusesTurns,
-    /// The job is cancelled while its current session still reads open.
-    /// Cancelled to Running is not a transition; a lifted cancel passes
-    /// through Pending first, so a job still reading Cancelled cannot take a
-    /// turn now.
     Cancelled,
 }
 
@@ -326,11 +257,6 @@ impl DeliveryRefusal {
     }
 }
 
-/// Whether anything queued for `job_id` can be delivered, or why not.
-///
-/// A failed or complete job is deliberately NOT refused here: both resume on a
-/// reply or a retry with the same job id, so what they hold is still pending.
-/// An unreadable lineage is an `Err`, left to the caller to fail closed on.
 pub(crate) async fn delivery_refusal(
     db: &LocalDb,
     job_id: &str,
@@ -374,31 +300,11 @@ pub(crate) async fn delivery_refusal(
     Ok(None)
 }
 
-/// Sync wrapper for [`head_turn_active`] for use from non-async callers
-/// (e.g. PR conflict resolution).
 pub(crate) fn head_turn_active_sync(db: &LocalDb, job_id: &str) -> bool {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move { head_turn_active(db, &job_id).await }).unwrap_or(false)
 }
 
-/// These yielded turns have an owner for their resumption: the agent's own
-/// pending work, or a provider-capacity hold whose reset time owns it. An
-/// external push does not resolve that wait, with one exception: a steered
-/// message sets aside a park on work that runs on by itself (`waitFor` calls,
-/// `run` batches, sub-agent tasks) through that park's own release path (see
-/// [`nudge_job_for_urgency`]). Explicit operator continuation remains
-/// authoritative.
-///
-/// A sub-agent task/batch wait or a dependency wait yields `dependency_wait`,
-/// the agent's own open question/prompt yields `user_input`, its own pending
-/// permission yields `permission`, and a durable `waitFor` or `run` park yields
-/// `wait`. Verify against the writers (`authorization/prompts.rs`,
-/// `authorization/permission.rs`, `runs/durable_suspend.rs`,
-/// `execution/delegation/runtime/resume.rs`) before extending.
-/// `safety_pause` is deliberately absent: it has no live writer, and a
-/// historical turn carrying it must not hold messages forever.
-/// The `turns.yield_reason`s of a turn that suspended itself on something it
-/// waits for, as opposed to one that was set aside by someone else.
 pub(crate) const SELF_SUSPEND_REASONS: [&str; 5] = [
     "user_input",
     "permission",
@@ -417,48 +323,14 @@ pub(crate) enum DirectQueueDisposition {
     Undeliverable,
 }
 
-/// What a job's head turn says its agent is doing right now.
-///
-/// Head turn = `jobs.current_turn_id` when present, mirroring the canonical
-/// head-turn query in `jobs::queries::node_status_indicators`. The fallback is
-/// only for legacy rows without the pointer; turn sequence is session-local and
-/// restarts after cold-resume reseed rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeadTurn {
-    /// No turn yet, or the head turn finished (`complete`, `failed`,
-    /// `interrupted`, `cancelled`). The agent is at rest and takes another turn
-    /// only when something hands it one.
     Idle,
-    /// The head turn is still live: `running`, `pending`, or `yielded` for a
-    /// reason that is not the agent's own pending work (the host holds the turn,
-    /// so the agent is still not idle).
     Live,
-    /// The head turn `yielded` waiting on the agent's OWN pending work — a
-    /// sub-agent task/batch or dependency wait, its own open question or prompt,
-    /// its own pending permission, or a durable `waitFor` / `run` suspension.
-    ///
-    /// Self-suspended is not idle: the agent resumes only when its own pending
-    /// work resolves (the task returns, the question is answered, the permission
-    /// is decided, the wait fires), draining anything queued for it then. Two
-    /// consequences follow. It must NOT be woken by an external attention push,
-    /// even a `wake`/`interrupt` one (`docs/attention-redesign.md` — "Wakeable vs
-    /// self-suspended"; CAIRN-1876). The exceptions are a steered message to a
-    /// park on work that runs on by itself, and a waking notice from Cairn to a
-    /// park on `waitFor` durations alone, each of which sets the park aside
-    /// through its owner's release path rather than resuming around it
-    /// ([`crate::runs::durable_suspend::steer_parked_waits`],
-    /// [`crate::execution::delegation::runtime::release_task_wait_for_message`],
-    /// [`crate::runs::durable_suspend::end_duration_park_for_notice`]). And
-    /// the review-check settle probe yields to this work within its bounded
-    /// ceiling instead of treating a yielded turn as quiet.
     SelfSuspended,
 }
 
 impl HeadTurn {
-    /// Why this job is mid-work rather than idle, phrased for a log line, or
-    /// `None` when it is genuinely idle. One accessor over the whole
-    /// classification, so a caller that only asks "is a turn in progress" cannot
-    /// drift from one that asks which kind.
     pub(crate) fn mid_work_reason(self) -> Option<&'static str> {
         match self {
             HeadTurn::Idle => None,
@@ -467,27 +339,17 @@ impl HeadTurn {
         }
     }
 
-    /// Is the agent suspended on its own pending work, specifically?
     pub(crate) fn is_self_suspended(self) -> bool {
         matches!(self, HeadTurn::SelfSuspended)
     }
 }
 
-/// Classify a job's head turn. See [`HeadTurn`] for what each answer means and
-/// which callers depend on the distinction.
-///
-/// A yielded head turn reliably means self-suspended: a normally-idle agent's
-/// head turn is `complete` (the warm transition completes the turn — see
-/// `orchestrator::lifecycle::transition_to_warm_state`), and a stopped agent's is
-/// `interrupted`/`cancelled`; only the durable-wait yields land a `yielded` head
-/// turn. The reason check guards against any future non-self-suspend yield.
 async fn head_turn(db: &LocalDb, job_id: &str) -> Result<HeadTurn, String> {
     Ok(head_turn_row(db, job_id)
         .await?
         .map_or(HeadTurn::Idle, |row| row.classify()))
 }
 
-/// The job's head turn as stored: the one row every head-turn question reads.
 struct HeadTurnRow {
     id: String,
     state: String,
@@ -504,7 +366,6 @@ impl HeadTurnRow {
         }
     }
 
-    /// Why the head turn is self-suspended, or `None` when it is not.
     fn self_suspend_reason(&self) -> Option<crate::models::TurnYieldReason> {
         if self.state != "yielded" {
             return None;
@@ -518,8 +379,7 @@ impl HeadTurnRow {
 }
 
 async fn head_turn_row(db: &LocalDb, job_id: &str) -> Result<Option<HeadTurnRow>, String> {
-    // Delivery must tolerate historical and future yield reasons, so decode
-    // its raw fields rather than the strictly typed full Turn.
+    // WHY: Old and future yield tags must not prevent classification of a stored head.
     db.query_opt(
         format!(
             "SELECT ht.id, ht.state, ht.yield_reason, ht.run_id
@@ -541,50 +401,26 @@ async fn head_turn_row(db: &LocalDb, job_id: &str) -> Result<Option<HeadTurnRow>
     .map_err(|e| e.to_string())
 }
 
-/// What holds a self-suspended job, and what releases it: the one description
-/// both a sender's reply and the node summary give.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hold {
-    /// Parked on its own durable calls (`waitFor`, `run`, MCP).
     Wait {
-        /// Each parked call's label, such as `waitFor: duration` or `run: cargo test`.
         labels: Vec<String>,
-        /// Whether a steered message would end these waits now.
         supersedable: bool,
-        /// When a call resolves at the latest, where something says (a
-        /// recovering terminal's deadline); each is a full sentence.
         notes: Vec<String>,
-        /// When the oldest of these calls parked (unix seconds), so a reader
-        /// can tell a long wait from a fresh one.
         since: Option<i64>,
-        /// The earliest point any of these calls ends at the latest, as its
-        /// wait row records it. `None` when no row records one.
         bound: Option<WaitBound>,
     },
-    /// Waiting on its own sub-agent tasks, or on a dependency when none is open.
-    Tasks { pending: i64 },
-    /// Waiting for the run queue to give its execution a seat.
+    Tasks {
+        pending: i64,
+    },
     Queue,
-    /// Waiting for the operator to answer its question.
     Question,
-    /// Waiting for the operator to decide its permission request.
     Permission,
-    /// Held for a provider usage limit. Ungated, it releases at
-    /// `retry_not_before` (unix seconds), or on the bounded re-check when no
-    /// reset is known, and sooner when an account that can serve it is added
-    /// or signed in. Gated, it never resumes by itself: only the operator's
-    /// continue releases it, whatever its clock or the accounts say.
     ProviderLimit {
         retry_not_before: Option<i64>,
         gate: Option<ProviderLimitGate>,
     },
-    /// Its last turn stopped where resuming could replay a tool call, or its
-    /// retries ended; only the operator's Continue starts its next turn.
     Continue,
-    /// Its launch or continuation was refused because nothing can serve
-    /// `subject` now. It retries at `retry_not_before` (the soonest declared
-    /// reset, on `account`), or on the bounded re-check when none is declared,
-    /// and sooner when the accounts change.
     NoSupply {
         subject: String,
         retry_not_before: Option<i64>,
@@ -593,47 +429,28 @@ pub enum Hold {
     },
 }
 
-/// When a parked call ends at the latest, as its wait row records it. It is
-/// shown to a reader and nothing acts on it: the call's own trigger, timeouts
-/// and ceiling are enforced where it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitBound {
     pub kind: WaitBoundKind,
-    /// Unix seconds once on a [`Hold`]; the wait rows record milliseconds.
     pub at: i64,
 }
 
-/// What ends a parked call at [`WaitBound::at`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitBoundKind {
-    /// A `waitFor` duration or an MCP task deadline: it resolves then.
     Until,
-    /// A `run` batch whose every item declared a timeout.
     Timeout,
-    /// A `run` batch with an item that declared none, which only the batch
-    /// ceiling ends.
     Ceiling,
 }
 
-/// Why a provider-limit hold waits for the operator rather than for a reset or
-/// an account: its row's `resume_gate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderLimitGate {
-    /// The limit landed while a tool call had no recorded result, so resuming
-    /// could run that call a second time.
     ToolInFlight,
-    /// Every automatic resume since the limit failed.
     LaunchFailed,
-    /// The provider declared no reset, so nothing but the operator ends it.
     UndeclaredReset,
-    /// The provider's CLI is signed out; the operator signs in, then continues.
     AuthenticationRequired,
 }
 
 impl ProviderLimitGate {
-    /// The gate a hold row's non-NULL `resume_gate` names. Any gate turns off
-    /// automatic resolution, so a value this build does not know still reads
-    /// as waiting for the operator, never as ungated.
     pub(crate) fn from_resume_gate(gate: &str) -> Self {
         use crate::orchestrator::wakes::{
             RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
@@ -649,8 +466,6 @@ impl ProviderLimitGate {
 }
 
 impl Hold {
-    /// One clause naming what holds the job and what releases it, written to
-    /// follow "It has not started a turn: ".
     pub fn render(&self) -> String {
         match self {
             Hold::Queue => "it is queued; it reads this when it starts".into(),
@@ -761,7 +576,6 @@ impl Hold {
         }
     }
 
-    /// The hold that `hold` is, when it is one a refused launch armed.
     pub(crate) fn no_supply(hold: &crate::orchestrator::wakes::ProviderLimitHold) -> Option<Self> {
         if !hold.kind.is_supply() {
             return None;
@@ -781,7 +595,6 @@ impl Hold {
         })
     }
 
-    /// The short form a node summary's title carries beside its status icon.
     pub fn qualifier(&self) -> String {
         match self {
             Hold::Wait {
@@ -840,8 +653,6 @@ impl Hold {
             .join(", ")
     }
 
-    /// The qualifier's age and bound: ` · since A, timeout B`. With several
-    /// calls the bound is the earliest any of them ends.
     fn wait_timing(since: Option<i64>, bound: Option<WaitBound>, several: bool) -> String {
         let mut parts = Vec::new();
         if let Some(at) = since {
@@ -865,7 +676,6 @@ impl Hold {
         }
     }
 
-    /// The same facts as prose, to follow the parked calls' names.
     fn wait_timing_clause(since: Option<i64>, bound: Option<WaitBound>, several: bool) -> String {
         let mut clause = since
             .map(|at| format!(" since {}", Self::time(at)))
@@ -890,17 +700,13 @@ impl Hold {
         crate::clock::stamp(unix_seconds).unwrap_or_else(|| unix_seconds.to_string())
     }
 
-    /// Notes follow the clause as sentences of their own.
     fn notes(notes: &[String]) -> String {
         notes.iter().map(|note| format!(". {note}")).collect()
     }
 }
 
-/// What holds this job from taking a turn, or `None` when nothing of its own
-/// does (it is idle, mid-turn, or its read failed).
 pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
     use crate::models::TurnYieldReason;
-    // A refused launch owns no yielded head, so it is asked first.
     if let Some(hold) = crate::orchestrator::wakes::active_supply_hold(db, job_id)
         .await
         .ok()
@@ -929,8 +735,6 @@ pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
                 bound: waits.bound,
             }
         }
-        // The anchor turn's own batch: a background batch, or an earlier
-        // turn's, is not what this park waits on.
         TurnYieldReason::DependencyWait => Hold::Tasks {
             pending: db
                 .query_one(
@@ -976,8 +780,6 @@ pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
     })
 }
 
-/// Why a job is self-suspended and on which turn, for the one caller that acts
-/// on the reason rather than only on the fact.
 struct SelfSuspension {
     reason: crate::models::TurnYieldReason,
     turn_id: String,
@@ -998,10 +800,6 @@ fn self_suspension_sync(db: &LocalDb, job_id: &str) -> Option<SelfSuspension> {
         })
 }
 
-/// The tool names of the calls the job's head turn has issued and not yet had
-/// answered. Empty while it is generating, and when they cannot be read: a
-/// steer that misreads a tool call as generation interrupts the turn, which
-/// still cancels none of its work.
 fn open_calls_of_head_turn_sync(db: &LocalDb, job_id: &str) -> Vec<String> {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
@@ -1018,20 +816,11 @@ fn open_calls_of_head_turn_sync(db: &LocalDb, job_id: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// [`head_turn`] for the non-async flush-on-idle resume gate. Fails open to
-/// [`HeadTurn::Idle`] so a read error never silently suppresses a caller's
-/// normal behaviour.
 fn head_turn_sync(db: &LocalDb, job_id: &str) -> HeadTurn {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move { head_turn(db, &job_id).await }).unwrap_or(HeadTurn::Idle)
 }
 
-/// [`head_turn`] for a job id, routed to the job's owning database, from an
-/// async caller. Fails open to [`HeadTurn::Idle`] for the same reason as
-/// [`head_turn_sync`]: a read error must not invent work that is not happening.
-///
-/// Used by the checks-settlement predicate, which asks whether a node is still
-/// working before it will believe that node's lanes have stopped.
 pub(crate) async fn head_turn_for_job_async(orch: &Orchestrator, job_id: &str) -> HeadTurn {
     let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return HeadTurn::Idle;
@@ -1039,10 +828,6 @@ pub(crate) async fn head_turn_for_job_async(orch: &Orchestrator, job_id: &str) -
     head_turn(&db, job_id).await.unwrap_or(HeadTurn::Idle)
 }
 
-/// The recipient job's node URI, used as a `direct:` push's wake-card link. The
-/// message body resolves from the messages row at drain, so this is only the UI
-/// link; `None` when the job can't be resolved (the caller falls back). The
-/// query itself lives in [`cairn_core_base::jobs::queries::home_uri_for_job`].
 pub async fn node_uri_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     cairn_core_base::jobs::queries::home_uri_for_job(db, job_id)
         .await
@@ -1057,12 +842,10 @@ async fn node_uri_for_job_conn(
     cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id).await
 }
 
-/// The id of the one system direct a given idempotency key may ever insert.
 pub fn system_direct_once_message_id(idempotency_key: &str) -> String {
     format!("reconcile:{idempotency_key}")
 }
 
-/// The attention receipt key for an idempotent system direct.
 pub(crate) fn system_direct_once_push_key(idempotency_key: &str) -> String {
     crate::orchestrator::attention_push::direct_push_key(
         &system_direct_once_message_id(idempotency_key),
@@ -1099,8 +882,7 @@ pub(crate) async fn insert_system_direct_push_once_conn(
     )
     .await?;
     if !inserted {
-        // The original process may have stopped after committing the push
-        // but before nudging the job. Recover the pending push's urgency.
+        // WHY: A replay may be the first nudge if the original sender stopped after commit.
         let mut rows = conn
             .query(
                 "SELECT wake FROM attention_pushes
@@ -1141,12 +923,6 @@ pub(crate) async fn insert_system_direct_push_once_conn(
     Ok((message_id, wake, true))
 }
 
-/// A requested thread's opening message, handed to the new thread's session
-/// inside the birth transaction as a direct from the run that asked (so it is
-/// the agent's message, never the operator's) with its queued push. Keyed by
-/// the birth: written once with the thread or not at all, and the session's
-/// first turn takes it from the push queue once, however often anything
-/// afterwards nudges the session.
 pub(crate) async fn insert_opening_push_conn(
     conn: &cairn_db::storage::TrackedConnection,
     recipient_job_id: &str,
@@ -1200,14 +976,6 @@ pub(crate) async fn insert_opening_push_conn(
     Ok(())
 }
 
-/// Create a `direct:{message_id}` attention push so a system-originated direct
-/// message rides the push queue (CAIRN-1900) rather than the retired
-/// `delivered_at` pull path — without this the raw `messages` row is never
-/// drained. `recipient_job_id` is the push recipient; the wake-card link is the
-/// recipient's node URI when resolvable (the body resolves from the messages row
-/// at drain). The wake level follows the urgency: `Interrupt` for interrupt,
-/// `Passive` for a passive (ride-along) urgency, else `Wake`. Returns the
-/// effective wake so the caller decides whether to nudge.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn enqueue_direct_push_with_operator_trigger(
     orch: &Orchestrator,
@@ -1259,16 +1027,6 @@ pub fn enqueue_direct_push_with_operator_trigger(
     })
 }
 
-/// Persist a system-originated direct message addressed to `recipient_run_id` and
-/// queue it on the attention push queue (CAIRN-1900). Used by orchestrator-internal
-/// callers (base-branch advance notices, PR conflict resolution, etc.). The
-/// `urgency` sets the wake level, which governs only whether an *idle* recipient
-/// is roused: a waking urgency (`Steer`/`Queue`/`Interrupt`) nudges an idle
-/// recipient to resume, while a `Passive` note never wakes an idle recipient. The
-/// wake level does not gate delivery on a *busy* recipient — a recipient already
-/// mid-turn drains the push at its next event boundary regardless of wake level,
-/// so a passive note rides along inline on the active turn while never having
-/// woken an idle agent.
 pub(crate) fn queue_system_direct(
     orch: &Orchestrator,
     recipient_run_id: &str,
@@ -1295,10 +1053,6 @@ pub(crate) fn queue_system_direct_once(
     .map(|_| ())
 }
 
-/// [`queue_system_direct_once`] addressed to a job rather than a run. A
-/// direct's addressee is its job and a run only provenance, so a job that has
-/// no run yet (a thread session minted for its next turn) still holds the
-/// notice, and its first turn drains it.
 pub fn queue_system_direct_once_to_job(
     orch: &Orchestrator,
     recipient_job_id: &str,
@@ -1379,9 +1133,6 @@ fn queue_system_direct_impl(
     )
 }
 
-/// Write a system direct to `job_id` in `db`, announce it, and rouse an idle
-/// recipient when its urgency wakes. An unkeyed direct is always addressed
-/// through a run, so only a keyed one may name no run.
 fn insert_and_announce_system_direct(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -1444,13 +1195,6 @@ fn insert_and_announce_system_direct(
     Ok(DirectQueueDisposition::QueuedOrPresent)
 }
 
-/// Everything still queued for an idle run that justifies a single resume.
-///
-/// Directs no longer appear here — they ride the attention push queue as
-/// `direct:` pushes (CAIRN-1900), drained and stamped by `continue_job_impl` and
-/// surfaced to this gate through the `waking_push` check. The flush carries no
-/// prompt: `continue_job_impl` claims/injects notices, queued messages, and
-/// pushes itself and supplies its own default lead-in.
 fn pending_wake_cause(
     db: &LocalDb,
     job_id: &str,
@@ -1518,31 +1262,10 @@ async fn has_pending_operator_push(db: &LocalDb, job_id: &str) -> Result<bool, S
 struct PendingFlush {
     cause: crate::execution::jobs::WakeCause,
     job_id: String,
-    /// Count of detached run-batch results pending for the job, claimed and
-    /// injected by `continue_job_impl` with every other side-channel notice;
-    /// counted only to decide that they justify a resume.
     notice_count: usize,
-    /// Count of queued user messages (CAIRN-1309) pending for the job, claimed
-    /// and injected by `continue_job_impl`; kept only so a stranded queued
-    /// message still triggers a resume.
     queued_count: usize,
 }
 
-/// Peek — without stamping — the directs addressed to `run_id` and the count of
-/// child side-channel notices queued for its job, and build the directs-only
-/// resume prompt.
-///
-/// Returns `None` when nothing is pending. That `None` is the guard that keeps
-/// flush-on-idle from spuriously resuming a healthy idle run: a resume only
-/// happens when there is genuinely stuck content. Peeking (rather than the
-/// stamping `claim_*` reads) lets the caller stamp the directs only after the
-/// resume succeeds, so a failed resume leaves them pending for the next prompt
-/// boundary.
-///
-/// Side-channel notices intentionally do **not** go into the prompt: every
-/// `continue_job_impl` resume claims and injects pending notices for the job,
-/// so the flush only needs their presence to decide whether to resume. Building
-/// them in here as well would deliver each notice twice.
 fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush, DeclinedFlush> {
     let run_id_owned = run_id.to_string();
     let job_id = run_db_blocking(move || async move {
@@ -1559,12 +1282,6 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
         decline,
     };
 
-    // A recipient no turn can reach is not resumed by anything queued for it —
-    // pushes, queued user messages, or notices. Taken here, at the one gate the
-    // idle flush consults, so every queued reason to resume is covered by one
-    // check rather than each mechanism carrying its own, and rather than relying
-    // on the launch funnel to refuse after the decision was made. An unreadable
-    // lineage declines too: a missed refusal could put two agents on one issue.
     let refusal = {
         let job_id = job_id.clone();
         run_db_blocking(move || async move { delivery_refusal(db, &job_id).await })
@@ -1590,25 +1307,8 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
 
     let queued_count =
         crate::messages::queued::peek_waking_pending_count_for_job(db, &job_id).unwrap_or(0);
-    // CAIRN-1876: an agent self-suspended on its OWN pending work (a sub-agent
-    // task/batch, its own open question/prompt, its own pending permission, a
-    // dependency wait, or a durable `waitFor`/`run` park) is NOT idle and must NOT
-    // be resumed here by an external attention push — even a `wake`/`interrupt`
-    // one. The push stays queued (undelivered) and rides along on the agent's
-    // own-work-resolution resume, which drains the queue then. Direct messages
-    // are `direct:` pushes and are held the same way. Two exceptions are taken
-    // before this gate, in `nudge_job_for_urgency`, each through the park's own
-    // release path, never by resuming around it: a steered message to a park on
-    // work that runs on by itself, and a waking notice from Cairn to a park on
-    // `waitFor` durations alone. A queued operator message is counted above
-    // without this check, because the operator stays authoritative.
-    // (docs/attention-redesign.md — "Wakeable vs self-suspended".)
     let self_suspended = head_turn_sync(db, &job_id).is_self_suspended();
 
-    // Passive side-channel notices do not wake an idle job; they ride along
-    // with the next agent-bound payload. The one exception is a detached run
-    // batch's result: the agent is waiting for it, and nothing else will
-    // carry it. A self-suspended job still gets it on its own resume.
     let notice_count = if self_suspended {
         0
     } else {
@@ -1619,14 +1319,7 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
         .unwrap_or(0)
     };
 
-    // CAIRN-1881/1900: a pending rousing (`wake`/`interrupt`) push for this job is
-    // a reason to resume an *idle* agent — but never a self-suspended one.
-    // `passive` pushes ride along on a resume that happens for another reason but
-    // never wake an idle agent. Direct messages are now `direct:` pushes, so they
-    // are covered here too. This site only decides whether to resume; the render +
-    // atomic stamp happen in `continue_job_impl`.
-    // WHY: a gated head is held by the operator's gate, not by its own work, so
-    // the operator's relayed input wakes it the way a Continue would.
+    // WHY: An operator gate can accept relayed operator input even when the job is not idle.
     let waking_push = {
         let job_id = job_id.clone();
         run_db_blocking(move || async move {
@@ -1647,11 +1340,6 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
     };
 
     if notice_count == 0 && queued_count == 0 && !waking_push {
-        // CAIRN-2410: a decline is silent by default, which is exactly what turned
-        // a lost review wake into a multi-hour mystery. If the recipient DID carry
-        // undelivered rousing pushes but they all lazy-resolved dead (or it is
-        // self-suspended on its own work), name the job, the reason, and the push
-        // keys so the next incident of this class is a one-grep diagnosis.
         let job_for_log = job_id.clone();
         let keys = run_db_blocking(move || async move {
             Ok(
@@ -1704,26 +1392,17 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
     })
 }
 
-/// Why the idle flush did not resume a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FlushDecline {
-    /// The run resolves to no job.
     NoJob,
-    /// No turn can reach the job (see [`DeliveryRefusal`]).
     Refused(DeliveryRefusal),
-    /// Whether the job can take a turn could not be read, so the flush failed closed.
     Unknown(String),
-    /// The job is suspended on its own pending work, which holds what is queued.
     SelfSuspended,
-    /// Nothing queued for the job is a reason to resume it.
     NothingPending,
-    /// The job waits for the operator's Continue, and nothing queued is the
-    /// operator's.
     AwaitsContinue,
 }
 
 impl FlushDecline {
-    /// The decline as the idle-flush timing event records it.
     fn reason(&self) -> &'static str {
         match self {
             Self::NoJob => "no_job",
@@ -1740,49 +1419,28 @@ impl FlushDecline {
     }
 }
 
-/// A decline, with the job it was about when the run resolved to one.
 #[derive(Debug)]
 struct DeclinedFlush {
     job_id: Option<String>,
     decline: FlushDecline,
 }
 
-/// What the idle flush did.
 enum FlushOutcome {
     Resumed,
     Declined(FlushDecline),
-    /// The launch was for a turn that no longer heads the job.
     Superseded,
 }
 
-/// Resume a run that has just gone idle to deliver anything still queued for it:
-/// child side-channel notices, queued user follow-ups, a deliverable attention
-/// briefing, or a rousing attention push — direct messages are now `direct:`
-/// pushes (CAIRN-1900). Called from the turn-end sites (warm transition and run
-/// finalize), it closes the gap where a recipient's last turn goes idle with no
-/// further tool boundary to drain queued content.
-///
-/// `collect_pending_for_flush` is the guard: it returns `None` for a healthy idle
-/// run with nothing stuck and skips a self-suspended agent, so an external push
-/// never resumes it. `continue_job_impl` claims, injects, renders, and atomically
-/// stamps every pending item (notices, queued messages, pushes); this function
-/// only decides whether to resume and carries no prompt of its own.
 pub fn flush_pending_directs_on_idle(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
     flush_on_idle(orch, run_id, None).map(|_| ())
 }
 
-/// What a turn end's flush did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnEndFlush {
-    /// Resumed the run with what was queued, or found nothing to deliver.
     Done,
-    /// A newer turn heads the job, and owns delivering what is queued.
     Superseded,
 }
 
-/// [`flush_pending_directs_on_idle`] for the end of `turn_id`: the launch it
-/// dispatches goes ahead only while `turn_id` still heads the job, checked
-/// under the job's launch lock.
 pub fn flush_pending_directs_after_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -1794,9 +1452,6 @@ pub fn flush_pending_directs_after_turn(
     }
 }
 
-/// [`flush_pending_directs_on_idle`], reporting whether it resumed the run and,
-/// when it did not, why. With `expected_head`, the resume is refused once
-/// another turn heads the job.
 fn flush_on_idle(
     orch: &Orchestrator,
     run_id: &str,
@@ -1849,9 +1504,6 @@ fn flush_on_idle(
         ..Default::default()
     });
     match crate::execution::jobs::continue_job_impl(pending.cause, orch, &pending.job_id, None, None, resume) {
-        // `continue_job_impl` returns once the process is spawned, before the
-        // provider's first handshake, so `Ok` is a dispatch, not a confirmed
-        // launch. A start that fails afterwards settles on the run itself.
         Ok(run) => log::info!(
             "flush-on-idle: dispatched continuation for job {} (run {}; {} side-channel notice(s), {} queued user message(s)); launch outcome settles on the run",
             short,
@@ -1873,37 +1525,20 @@ fn flush_on_idle(
     Ok(FlushOutcome::Resumed)
 }
 
-/// The steered message reaching a job (tenet 1439): an operator's composer
-/// message, or a direct message from an agent, a thread or the system, sent at
-/// `steer` or `interrupt`. A call or wait it sets aside names it.
 #[derive(Debug, Clone)]
 pub struct MessageRef {
-    /// The sender's node URI when it is an agent, else its name (`system`,
-    /// `the operator`).
     pub from: String,
-    /// The message's row: a `messages` id for a direct message, a
-    /// `queued_messages` id for an operator's composer message.
     pub message_id: String,
 }
 
-/// Something waking Cairn sent a job on its own behalf, rather than a message
-/// whose sender chose an urgency ([`waiting_waking_notice`]). A `waitFor`
-/// duration it ends names it; the notice itself arrives in the resume
-/// briefing.
 #[derive(Debug, Clone)]
 pub struct NoticeRef {
-    /// One line naming it: a system direct's first line, an owed result's
-    /// first sentence, or a keyed push's key.
     pub(crate) label: String,
-    /// When it was queued, in unix seconds.
     pub(crate) created_at: i64,
 }
 
-/// The longest a [`NoticeRef`] label runs, in characters.
 const NOTICE_LABEL_CHARS: usize = 120;
 
-/// `text`'s first non-empty line, cut to its first sentence when `sentence`,
-/// and to [`NOTICE_LABEL_CHARS`].
 fn notice_label(text: &str, sentence: bool) -> String {
     let line = text
         .lines()
@@ -1922,29 +1557,9 @@ fn notice_label(text: &str, sentence: bool) -> String {
     cut
 }
 
-/// The direct message `?1`'s text when Cairn sent it on the job's behalf (a
-/// check verdict, a terminal match). A message an agent, thread or the
-/// operator addressed carries `wake_cause = 'addressed'` and is not a notice.
 const SYSTEM_DIRECT_CONTENT_SQL: &str =
     "SELECT content FROM messages WHERE id = ?1 AND wake_cause = 'system'";
 
-/// The oldest waking notice still undelivered to `job_id` and queued at or
-/// after `since` (unix seconds). A waking notice is anything waking Cairn
-/// sends on the job's behalf:
-///
-/// - a result Cairn owes it (a detached batch's settlement, a durable wait's
-///   or write's outcome, an inference verification);
-/// - an attention push at `wake` or `interrupt` that is not a direct message
-///   (a task's result, a turn-end or handoff check verdict, a review, a
-///   question or permission answer, a schedule), its liveness resolved as the
-///   idle flush resolves it;
-/// - a direct message at `wake` or `interrupt` whose `wake_cause` is
-///   `system` (a check request's verdict, a terminal match).
-///
-/// A message someone addressed to it is not one: it follows its sender's
-/// urgency. `since` is the guard against spinning: a turn's start claims
-/// everything pending, so anything older still pending is stuck, and ending
-/// a wait for it would end every wait after.
 pub(crate) async fn waiting_waking_notice(
     db: &LocalDb,
     job_id: &str,
@@ -2000,7 +1615,6 @@ pub(crate) async fn waiting_waking_notice(
     Ok(oldest)
 }
 
-/// [`waiting_waking_notice`] queued since turn `turn_id` of `job_id` began.
 async fn waking_notice_since_turn(
     db: &LocalDb,
     job_id: &str,
@@ -2020,8 +1634,6 @@ async fn waking_notice_since_turn(
     }
 }
 
-/// [`waking_notice_since_turn`] for the synchronous nudge. A failed read finds
-/// no notice, and the wait runs on to its own end.
 fn waking_notice_since_turn_sync(db: &LocalDb, job_id: &str, turn_id: &str) -> Option<NoticeRef> {
     let (job, turn) = (job_id.to_string(), turn_id.to_string());
     match run_db_blocking(move || async move { waking_notice_since_turn(db, &job, &turn).await }) {
@@ -2033,8 +1645,6 @@ fn waking_notice_since_turn_sync(db: &LocalDb, job_id: &str, turn_id: &str) -> O
     }
 }
 
-/// The waking notice pending for `run_id`'s job since its head turn began,
-/// with the job: what a duration wait of that turn may end for.
 pub(crate) async fn waiting_waking_notice_for_run(
     orch: &Orchestrator,
     run_id: &str,
@@ -2060,11 +1670,6 @@ pub(crate) async fn waiting_waking_notice_for_run(
         .map(|notice| (job_id, notice)))
 }
 
-/// The waking notice an inline `waitFor` duration of `run_id`'s head turn
-/// may park for: only while every call the turn has outstanding is such a
-/// duration ([`durations_alone_outstanding`]). Parking cuts the inline phase
-/// short, and a park interrupts the turn, so a sibling call still in flight
-/// (a terminal wait, a `run` batch, a read) keeps every duration inline.
 pub(crate) async fn waking_notice_for_inline_durations(
     orch: &Orchestrator,
     run_id: &str,
@@ -2095,9 +1700,6 @@ pub(crate) async fn waking_notice_for_inline_durations(
     waking_notice_since_turn(&db, &job_id, &head.id).await
 }
 
-/// Whether turn `turn_id` of `run_id` has no more unanswered calls in its
-/// transcript than `durations`, the duration waits it is known to hold: no
-/// sibling call is in flight that a park or a resume would leave unowned.
 async fn durations_alone_outstanding(
     db: &LocalDb,
     run_id: &str,
@@ -2110,9 +1712,6 @@ async fn durations_alone_outstanding(
     Ok(open.len() <= durations)
 }
 
-/// A launch the run queue gave no seat left a queue hold and started nothing:
-/// the sender is told the job is queued, not that its wake failed. Any other
-/// failure stays the failure it was.
 fn queue_held_or(db: &LocalDb, job_id: &str, error: String) -> Result<NudgeOutcome, String> {
     let job = job_id.to_string();
     match run_db_blocking(move || async move { Ok::<_, String>(describe_hold(db, &job).await) }) {
@@ -2121,34 +1720,12 @@ fn queue_held_or(db: &LocalDb, job_id: &str, error: String) -> Result<NudgeOutco
     }
 }
 
-/// What a nudge did with the content already queued for a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NudgeOutcome {
-    /// The urgency does not wake anyone (passive); the content rides along.
     NotWaking,
-    /// No turn can reach the job.
     Refused(DeliveryRefusal),
-    /// The job's head turn was active when the content was queued, so it was
-    /// left queued rather than delivered. Either that turn drains it at a later
-    /// boundary, or, once the turn has ended, the turn-end flush (or whatever
-    /// continues the job) does: the content is persisted before the head is read
-    /// and every turn end is made durable before its flush peeks, so one of the
-    /// two always sees it. Nothing here knows the turn will reach another
-    /// boundary, so this is not a confirmed delivery.
     QueuedForActiveTurn,
-    /// The job's active turn was stopped, and it resumes with the content.
     Interrupted,
-    /// A steered message reached a turn in the middle of its own calls
-    /// (`calls`, by tool name or wait label). It is delivered at the turn's
-    /// next tool boundary. Each open `run` call whose batch can run on
-    /// detached was answered early with its batch's handle; `detached` holds
-    /// those batches' addresses, and each carries on where it was and reports
-    /// to the job as a notice. `ended_waits` names each inline `waitFor` that
-    /// ended, and `set_aside_tasks` each sub-agent task whose call stopped
-    /// waiting on it while it runs on and reports by notice. `kept` names each
-    /// open `run` call that could not be answered early and why. Every other
-    /// call returns in its own time, and a call that parks instead is steered
-    /// when its park lands. Nothing was cancelled.
     Steered {
         calls: Vec<String>,
         detached: Vec<String>,
@@ -2156,39 +1733,26 @@ pub enum NudgeOutcome {
         ended_waits: Vec<String>,
         set_aside_tasks: Vec<String>,
     },
-    /// A continuation was dispatched; it takes the content as it starts.
     Resumed,
-    /// A steered message ended the job's park on its own `waitFor` calls and
-    /// `run` batches, and it is resuming through that park's resolution. Each
-    /// batch runs on detached.
-    SupersededWait { labels: Vec<String> },
-    /// A steered message released the job's park on its sub-agent tasks
-    /// (`tasks`, by address). They run on, their results reach it as a notice,
-    /// and it is resuming with the message.
-    SetAsideTasks { tasks: Vec<String> },
-    /// The job is suspended on its own work, which holds the content.
+    SupersededWait {
+        labels: Vec<String>,
+    },
+    SetAsideTasks {
+        tasks: Vec<String>,
+    },
     Held(Hold),
-    /// The job was not resumed for some other reason, named in the sentence.
     Declined(String),
 }
 
-/// An open `run` call a steered message could not answer early, as its
-/// sender is told: which call, why, and how long it has waited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsteeredCall {
-    /// The batch's label, or `run` when it has none.
     pub label: String,
-    /// Why the call keeps waiting, as a clause.
     pub why: String,
-    /// Its batch is still waiting for a machine rather than running.
     pub queued: bool,
-    /// When the call arrived, in unix milliseconds.
     pub since_ms: i64,
 }
 
 impl UnsteeredCall {
-    /// One clause naming the call, how long it has been queued or running as
-    /// of `now_ms`, and why it was not answered early.
     pub fn describe(&self, now_ms: i64) -> String {
         let elapsed = crate::execution::checks_status::human_duration(
             u64::try_from(now_ms.saturating_sub(self.since_ms)).unwrap_or(0),
@@ -2206,8 +1770,6 @@ impl UnsteeredCall {
 }
 
 impl NudgeOutcome {
-    /// A turn in the middle of `calls` that a message reaches at their return,
-    /// with nothing set aside.
     fn steered_nothing(calls: Vec<String>) -> Self {
         Self::Steered {
             calls,
@@ -2219,41 +1781,6 @@ impl NudgeOutcome {
     }
 }
 
-/// Nudge a job after a pending row has been durably persisted, by the delivery
-/// urgency ladder. Passive never wakes; queue, steer and interrupt wake an idle
-/// job.
-///
-/// At `steer` or `interrupt`, a steered message waiting for the job
-/// ([`waiting_steered_message`]) sets aside what its turn waits on that runs on
-/// by itself, and cancels none of it (tenet 1439):
-///
-/// - A turn in the middle of its calls: each open `run` call whose batch can
-///   run on detached answers now with its `cairn:~/batches/<id>` handle, and
-///   each inline `waitFor` or sub-agent task wait ends
-///   ([`crate::runs::batches::open_calls::set_aside_open_calls`]). The message is read at
-///   the tool boundary that follows.
-/// - A turn parked on its own `waitFor` calls and `run` batches resumes with
-///   the message ([`crate::runs::durable_suspend::steer_parked_waits`]),
-///   and one parked on its sub-agent tasks is released while they run on
-///   ([`crate::execution::delegation::runtime::release_task_wait_for_message`]).
-///   A turn that parks after the message arrived is steered once its park
-///   lands ([`steer_park_for_waiting_wake`]).
-///
-/// Set-aside work reports to the job as a notice when it ends. A wake with no
-/// message row behind it (a batch's notice, a task's result, a check verdict)
-/// is the agent's own work reporting and sets no work aside. At any waking
-/// urgency it does end a park on `waitFor` durations alone, and cuts short a
-/// duration still inside its inline budget, since a timer is the agent's guess
-/// at when such news would come ([`waiting_waking_notice`]). `interrupt` adds
-/// one thing: a turn that is only generating is interrupted
-/// ([`crate::orchestrator::lifecycle::interrupt_turn_for_message`]), which
-/// cancels none of its work, where at `steer` it reads the message at its next
-/// tool boundary. Every other self-suspension holds, and the outcome says what
-/// holds it. The operator's Stop does not come through here.
-///
-/// Every wake request passes through here; its outcome is reported to the
-/// merge attempt whose task requested it, if any
-/// (`merge_requests::merge_metrics`).
 pub fn nudge_job_for_urgency(
     orch: &Orchestrator,
     job_id: &str,
@@ -2288,10 +1815,6 @@ fn nudge_unobserved(
     })
     .map_err(|error| format!("failed to route job {job_id}: {error}"))?;
 
-    // A post-resolution push (a turn-end check verdict, a base-advance failure)
-    // arriving for a job whose session the resolution closed is left queued,
-    // not delivered: there is no turn to deliver it into, and attempting one
-    // is what wrote merged builders back to Running.
     if session_refuses_turns_sync(&db, job_id) {
         log::debug!(
             "queue_nudge: not nudging job {} (its session is closed); the push stays queued",
@@ -2300,11 +1823,7 @@ fn nudge_unobserved(
         return Ok(NudgeOutcome::Refused(DeliveryRefusal::SessionRefusesTurns));
     }
 
-    // Ahead of every rung below, because each of them acts on the job as an
-    // agent: an interrupt would stop the running script, and every other rung
-    // ends in a resume, for which there is no agent config to load. A read
-    // failure falls through to the rungs, whose flush asks the full gate and
-    // fails closed.
+    // WHY: An interrupt must not stop a workflow script as if it were an agent turn.
     if run_db_blocking({
         let job_id = job_id.to_string();
         let db = db.clone();
@@ -2326,9 +1845,6 @@ fn nudge_unobserved(
     if head_active {
         let calls = open_calls_of_head_turn_sync(&db, job_id);
         if !calls.is_empty() {
-            // Only a message row steers. A wake without one is the agent's own
-            // work reporting, and setting aside its next call for that would
-            // detach a batch because an earlier one finished.
             let steering = match (
                 waiting_steered_message_sync(&db, job_id),
                 live_run_id.as_deref(),
@@ -2357,24 +1873,14 @@ fn nudge_unobserved(
                 set_aside_tasks: steering.set_aside_tasks,
             });
         }
-        // A turn that is only generating reads a steer at its next tool
-        // boundary; only `interrupt` cuts into it.
         if urgency == DeliveryUrgency::Steer {
             return Ok(NudgeOutcome::QueuedForActiveTurn);
         }
         let run_id =
             live_run_id.ok_or_else(|| "no live process holds the active turn".to_string())?;
-        // A message to deliver is not evidence about any batch, so no sender's
-        // interrupt cancels one; ending a node's work is Stop's job alone.
         crate::orchestrator::lifecycle::interrupt_turn_for_message(orch, &run_id)?;
 
-        // The backend abort acknowledgement remains the fast path, but it is not
-        // the owner: the interrupt has already made the turn terminal and the run
-        // idle synchronously, so this idempotent flush guarantees the queued row
-        // is claimed even when the backend never acknowledges the interrupt.
-        // A concurrent acknowledgement-driven flush either wins the claim or
-        // observes no pending rows; continue_job_impl also joins an in-flight
-        // launch, so neither ordering can create a duplicate successor.
+        // WHY: The backend may never acknowledge the abort; flush the already-ended turn independently.
         flush_pending_directs_on_idle(orch, &run_id)?;
         return Ok(NudgeOutcome::Interrupted);
     }
@@ -2394,10 +1900,6 @@ fn nudge_unobserved(
             Err(error) => return queue_held_or(&db, job_id, error),
         }
     } else {
-        // No run at all. A recipe node in that state has never been through
-        // its start: it has the session its job was created with, but not its
-        // branch. The resume funnel refuses it too; declining here leaves the
-        // message queued for its first turn and tells the sender why.
         let unstarted = run_db_blocking({
             let job_id = job_id.to_string();
             let db = db.clone();
@@ -2487,10 +1989,6 @@ fn nudge_unobserved(
     })
 }
 
-/// Steer a self-suspended job for the steered message waiting for it, when its
-/// suspension is one a message may set aside: a park on its own `waitFor`
-/// calls and `run` batches, or on its sub-agent tasks. `None` leaves the job
-/// to the flush, which holds it and says what holds it.
 fn steer_self_suspension(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -2514,8 +2012,6 @@ fn steer_self_suspension(
     let Some(message) = waiting_steered_message_sync(db, job_id) else {
         return Ok(None);
     };
-    // The park's own completion delivers the message instead
-    // ([`steer_park_for_waiting_wake`]).
     if handing_off(orch, run_id.as_deref(), &turn_id) {
         let calls = match reason {
             TurnYieldReason::Wait => run_db_blocking({
@@ -2556,12 +2052,7 @@ fn steer_self_suspension(
     }))
 }
 
-/// Whether the turn `turn_id` has yielded but its process has not parked yet.
-/// Resuming it now would race the park, which must be the last thing that
-/// happens to the predecessor (CAIRN-2970). An armed park slot is not enough
-/// to tell: a task wait publishes its yield before it arms the park, and until
-/// the park lands the live process still serves the yielded turn, so either
-/// fact means the handoff is still under way.
+// WHY: A task wait can yield before arming its park; the live process still owns the handoff.
 fn handing_off(orch: &Orchestrator, run_id: Option<&str>, turn_id: &str) -> bool {
     run_id.is_some_and(|run_id| {
         orch.park_slots.armed(run_id)
@@ -2569,12 +2060,6 @@ fn handing_off(orch: &Orchestrator, run_id: Option<&str>, turn_id: &str) -> bool
     })
 }
 
-/// End a job's park on `waitFor` durations alone for a waking notice Cairn
-/// sent it since the parked turn began ([`waiting_waking_notice`]), at any
-/// waking urgency. A timer is the agent's guess at when its news would come,
-/// so the news itself ends it; any other call in the park keeps the whole
-/// park held. A park still landing is left to the park's own completion
-/// ([`steer_park_for_waiting_wake`]).
 fn end_duration_park_for_notice(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -2596,9 +2081,6 @@ fn end_duration_park_for_notice(
     let Some(notice) = waking_notice_since_turn_sync(db, job_id, &turn_id) else {
         return Ok(None);
     };
-    // A sibling call of the parked turn that has no wait row yet (still
-    // inside its own inline phase) is in flight: resuming would leave its
-    // answer owed to a turn the agent has left.
     if let Some(run_id) = run_id.as_deref() {
         let (job, turn, run) = (job_id.to_string(), turn_id.clone(), run_id.to_string());
         let alone = run_db_blocking(move || async move {
@@ -2624,10 +2106,6 @@ fn end_duration_park_for_notice(
     }))
 }
 
-/// Cut short the inline `waitFor` durations open in `run_id`'s active turn
-/// when a waking notice is pending for its job: each parks now, and the park
-/// ends for the notice as it lands. The nudge still reports the content as
-/// queued for the active turn, which the resume after the park delivers.
 fn park_duration_waits_for_notice(orch: &Orchestrator, run_id: Option<&str>) {
     let Some(run_id) = run_id else {
         return;
@@ -2657,7 +2135,6 @@ fn park_duration_waits_for_notice(orch: &Orchestrator, run_id: Option<&str>) {
     }
 }
 
-/// Find the oldest pending steer for a run's job without consuming it.
 pub async fn waiting_steered_message_for_run(
     orch: &Orchestrator,
     run_id: &str,
@@ -2680,15 +2157,6 @@ pub async fn waiting_steered_message_for_run(
         .map(|message| (job_id, message)))
 }
 
-/// Deliver a steered message, or a waking notice, that reached `run_id`'s turn
-/// while it was in the call that has just parked it (tenet 1439).
-///
-/// The nudge that carried it left it for that call's return, and a park is not
-/// a return: the turn now waits on its own work, which would hold it until the
-/// work ended. So once the park has landed, the turn is steered exactly as a
-/// message to an already-parked turn steers it, or, with no steered message
-/// waiting, nudged for the notice, which ends a park on durations alone. A
-/// park with neither waiting for its job does nothing.
 pub fn steer_park_for_waiting_wake(orch: &Orchestrator, run_id: &str) {
     let found = run_db_blocking({
         let orch = orch.clone();
@@ -2705,9 +2173,7 @@ pub fn steer_park_for_waiting_wake(orch: &Orchestrator, run_id: &str) {
             return;
         }
     };
-    // `steer`, whatever the message was sent at: its turn is parked, where
-    // the two rungs are the same, and if the park has already resolved into a
-    // generating turn the message waits for that turn's next tool boundary.
+    // WHY: If the park already resolved, do not interrupt its successor merely for the old park.
     match nudge_job_for_urgency(orch, &job_id, DeliveryUrgency::Steer) {
         Ok(outcome) => log::info!(
             "steered message {} waiting on job {}'s park: {outcome:?}",
@@ -2722,9 +2188,6 @@ pub fn steer_park_for_waiting_wake(orch: &Orchestrator, run_id: &str) {
     }
 }
 
-/// The notice half of [`steer_park_for_waiting_wake`]: a waking notice that
-/// arrived while `run_id`'s park was landing reaches it through the ordinary
-/// nudge, whose notice rung ends a park on durations alone.
 fn nudge_park_for_waiting_notice(orch: &Orchestrator, run_id: &str) {
     let found = run_db_blocking({
         let orch = orch.clone();
@@ -2754,38 +2217,22 @@ fn nudge_park_for_waiting_notice(orch: &Orchestrator, run_id: &str) {
     }
 }
 
-/// A recipient's (`?1`) undelivered direct pushes that wake it, oldest first.
-/// A push's wake level cannot tell `steer` from `queue` (both wake), so the
-/// sender's urgency is read from the message row each names
-/// ([`STEERED_DIRECT_SQL`]). The pending predicate is spelled as
-/// `idx_attention_pushes_supersede` spells its own, so the read seeks the
-/// recipient's live backlog and never its history.
+// WHY: Keep the pending predicate aligned with the partial index so this reads the backlog, not history.
 const WAITING_DIRECT_PUSHES_SQL: &str = "SELECT key, created_at FROM attention_pushes
      WHERE recipient = ?1 AND wake IN ('wake', 'interrupt') AND key LIKE 'direct:%'
        AND delivered_event_id IS NULL AND retired_at IS NULL
      ORDER BY created_at, rowid";
 
-/// The sender of direct message `?1` when it was sent steered: its name and,
-/// for an agent, its job. A thread message's push names the direct that
-/// carries it, which records the thread message's urgency.
 const STEERED_DIRECT_SQL: &str = "SELECT m.sender_name, r.job_id FROM messages m
      LEFT JOIN runs r ON r.id = m.sender_run_id
      WHERE m.id = ?1 AND m.urgency IN ('steer', 'interrupt')";
 
-/// A job's (`?1`) oldest undelivered composer message sent steered, by
-/// `idx_queued_messages_pending`. A question's answer is not a composer
-/// message.
 const WAITING_STEERED_QUEUED_SQL: &str =
     "SELECT id, created_at, operator_author_provenance FROM queued_messages
      WHERE job_id = ?1 AND delivered_at IS NULL AND kind = 'operator'
        AND delivery IN ('steer', 'interrupt')
      ORDER BY created_at, rowid LIMIT 1";
 
-/// The oldest steered message still undelivered to `job_id`, of either kind:
-/// a direct message at `steer` or `interrupt` (from an agent, a thread or the
-/// system), or an operator's composer message at either. This one lookup is
-/// what decides that a wake is a message rather than the agent's own work
-/// reporting, so no caller names the message it carries.
 pub(crate) async fn waiting_steered_message(
     db: &LocalDb,
     job_id: &str,
@@ -2854,8 +2301,6 @@ pub(crate) async fn waiting_steered_message(
     }
 }
 
-/// A composer message as a call it sets aside names it. Its provenance
-/// records who authenticated, not a display name.
 fn queued_message_ref(id: String, provenance: Option<&str>) -> MessageRef {
     let verified = provenance
         .and_then(cairn_db::operator_deliveries::author_principal)
@@ -2871,9 +2316,6 @@ fn queued_message_ref(id: String, provenance: Option<&str>) -> MessageRef {
     }
 }
 
-/// [`waiting_steered_message`] for the synchronous nudge. A failed read finds
-/// no message, so the wake sets nothing aside and the message waits for the
-/// turn's next boundary as any other does.
 fn waiting_steered_message_sync(db: &LocalDb, job_id: &str) -> Option<MessageRef> {
     let job = job_id.to_string();
     match run_db_blocking(move || async move { waiting_steered_message(db, &job).await }) {
@@ -2910,11 +2352,6 @@ mod tests {
         cairn_core_base::storage::migrated_test_db("delivery-flush.db").await
     }
 
-    /// Every wake of a job in the middle of its calls, and every parked job's
-    /// resume, asks this, so it must cost the recipient's live backlog, not
-    /// every push or composer message it was ever sent: a seek of each table's
-    /// pending index. The push read's order is not its index's, so it sorts
-    /// that small set.
     #[tokio::test]
     async fn waiting_steered_message_seeks_only_the_live_backlog() {
         let db = migrated_db().await;
@@ -2944,9 +2381,6 @@ mod tests {
         }
     }
 
-    /// The lookup finds a steered message of either kind, oldest first, and
-    /// ignores what is not steered: a direct or composer message at `queue`,
-    /// a question's answer, and a push no message row stands behind.
     #[tokio::test(flavor = "current_thread")]
     async fn waiting_steered_message_finds_either_kind_and_only_steered_ones() {
         let orch = test_orchestrator(migrated_db().await);
@@ -2983,8 +2417,6 @@ mod tests {
             ("the operator", "q-steer")
         );
 
-        // An agent's direct at `steer` sent before the composer message is the
-        // older of the two.
         db.execute(
             "UPDATE messages SET urgency = 'steer' WHERE id = 'msg-1'",
             (),
@@ -3007,9 +2439,6 @@ mod tests {
         );
     }
 
-    /// Delivering to a thread rouses its session, so the orchestrator needs a
-    /// spawner that accepts the launch; these tests assert what is persisted,
-    /// not process mechanics.
     fn test_orchestrator(db: LocalDb) -> Orchestrator {
         let config_dir = tempfile::tempdir().unwrap().keep();
         let db_state = Arc::new(DbState::new(
@@ -3055,8 +2484,6 @@ mod tests {
         };
         let (id, wake, inserted) = send().await.unwrap();
         assert!(inserted && wake.wakes_idle());
-        // Commit succeeded but no nudge ran. A replay calls the same nudge
-        // gate with the persisted urgency and never inserts another push.
         assert_eq!(send().await.unwrap(), (id.clone(), wake, false));
         assert_eq!(
             db.execute(
@@ -3070,8 +2497,6 @@ mod tests {
         assert_eq!(send().await.unwrap(), (id, Wake::Passive, false));
     }
 
-    /// A thread with a live session job and a run, so both the prompt path and
-    /// the queued-push resume gate have something real to address.
     async fn seed_thread_session_run(db: &LocalDb) {
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -3100,9 +2525,6 @@ mod tests {
         db.query_one(sql, (), |row| row.i64(0)).await.unwrap()
     }
 
-    /// A message nobody verified does not wake its thread as the operator: its
-    /// push carries no operator-message marker, so the turn it starts is not
-    /// counted as the operator's, and the operator's own message still is.
     #[tokio::test(flavor = "current_thread")]
     async fn an_unverified_message_never_wakes_a_thread_as_the_operator() {
         let orch = test_orchestrator(migrated_db().await);
@@ -3148,13 +2570,6 @@ mod tests {
         );
     }
 
-    /// A person's thread message nobody verified, whether a plain operator
-    /// sender or an unverified local one, ends the operator's edit of an
-    /// earlier message in the transaction that accepts it, waits as later input
-    /// only while a live push carries it, and once carried takes the
-    /// latest-input position without earning an edit of its own. Another
-    /// agent's message does none of this, and a later trusted message is
-    /// editable again: nothing sticks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unverified_persons_thread_message_ends_an_earlier_edit_without_earning_one() {
         use cairn_db::operator_deliveries::{
@@ -3180,8 +2595,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Parked on its own work, the thread takes no turn for a message, so
-        // each push waits for this test to carry it.
         set_head_turn(&db, "job-thread", "yielded", Some("dependency_wait")).await;
         let principal = cairn_common::identity::PrincipalRef::Machine {
             device_id: "fixture".into(),
@@ -3194,7 +2607,6 @@ mod tests {
                     .unwrap()
             }
         };
-        // The thread's push naming `message_id`, read through the key parser.
         let push_for = |message_id: String| {
             let db = db.clone();
             async move {
@@ -3220,7 +2632,6 @@ mod tests {
                 .unwrap()
             }
         };
-        // Carry a message's push at a user event, as a turn does.
         let carry = |message_id: String, event: &'static str, sequence: i64| {
             let db = db.clone();
             async move {
@@ -3246,8 +2657,6 @@ mod tests {
                 .unwrap();
             }
         };
-        // What the operator is offered, through the public read that applies
-        // ownership and a complete source to the journal's candidate.
         let offered = || {
             let (orch, principal) = (orch.clone(), principal.clone());
             async move {
@@ -3264,8 +2673,6 @@ mod tests {
                 .map(|editable| editable.delivery_id)
             }
         };
-        // The operator's edit of `delivery_id` through the public replace: its
-        // refusal code, and how many reservations exist afterwards.
         let replace = |delivery_id: String, key: &'static str| {
             let (orch, db, principal) = (orch.clone(), db.clone(), principal.clone());
             async move {
@@ -3297,8 +2704,6 @@ mod tests {
                 (outcome.failure_code, reserved)
             }
         };
-        // (latest ledger row, waiting later input, the journal's edit-window
-        // candidate, before ownership and source are applied)
         let state = || {
             let db = db.clone();
             async move {
@@ -3411,7 +2816,6 @@ mod tests {
         assert_eq!(state().await, (Some(a.clone()), false, Some(a.clone())));
         assert_eq!(offered().await, Some(a.clone()));
 
-        // A dismissed push never reached the model, so it holds nothing open.
         for (sender, text) in [
             (ThreadSender::Operator { name: "external" }, "never mind"),
             (ThreadSender::Unverified, "automated aside"),
@@ -3431,7 +2835,6 @@ mod tests {
             assert_eq!(offered().await, Some(a.clone()), "{text}");
         }
 
-        // Another agent's message: unmarked, and the edit stands.
         reserve("op-1").await;
         let peer = send(
             ThreadSender::Peer {
@@ -3444,8 +2847,6 @@ mod tests {
         assert_eq!(stage("op-1").await, "reserved:");
         assert_eq!(marking(peer).await, "unmarked");
 
-        // An unverified sender: the edit fails in the accepting transaction,
-        // and its push names it without making it the operator's.
         let u = send(ThreadSender::Unverified, "ship it").await;
         assert_eq!(stage("op-1").await, "failed:send_conflict");
         assert_eq!(marking(u.clone()).await, unverified);
@@ -3453,8 +2854,6 @@ mod tests {
         assert_eq!(operator_message_id_from_key(&key), None, "{key}");
         assert_eq!(state().await, (Some(a.clone()), true, None));
         carry(u.clone(), "ev-u", 2).await;
-        // The journal's candidate is now U, the latest input; the operator is
-        // offered nothing, and an edit of it is refused without reserving.
         assert_eq!(state().await, (Some(u.clone()), false, Some(u.clone())));
         assert_eq!(offered().await, None);
         assert_eq!(
@@ -3468,15 +2867,12 @@ mod tests {
             })
             .await
             .unwrap();
-        // The two facts an edit requires, absent: it is nobody's, and it
-        // carries no authored text to replace.
         assert_eq!(author_principal(&delivered.author_provenance), None);
         assert_eq!(
             crate::messages::replacement::editable_text(&delivered.source_payload),
             None
         );
 
-        // A plain operator sender, the same once carried.
         let b = send(
             ThreadSender::Operator { name: "external" },
             "and one more thing",
@@ -3491,16 +2887,12 @@ mod tests {
             (Some("not_owner".to_string()), 0)
         );
 
-        // The operator's next message is editable: nothing stayed blocked.
         let c = trusted("one last fix").await;
         carry(c.clone(), "ev-c", 4).await;
         assert_eq!(state().await, (Some(c.clone()), false, Some(c.clone())));
         assert_eq!(offered().await, Some(c));
     }
 
-    /// A prompt to a closed thread fails whole: no message row, no session, no
-    /// wake, no push. A half-delivered message nobody will read is worse than a
-    /// refusal, because the sender believes it landed.
     #[tokio::test(flavor = "current_thread")]
     async fn a_closed_thread_refuses_a_prompt_atomically_and_reopening_restores_it() {
         let orch = test_orchestrator(migrated_db().await);
@@ -3548,10 +2940,6 @@ mod tests {
         );
     }
 
-    /// A thread message has one delivery record, the direct push, so the
-    /// thread's composer shows one card for it until the push is carried and
-    /// none after. The thread-channel row is the conversation record and never
-    /// surfaces as a second, unconsumable "Channel message" card.
     #[tokio::test(flavor = "current_thread")]
     async fn a_thread_message_is_pending_once_as_its_push_until_delivered() {
         let orch = test_orchestrator(migrated_db().await);
@@ -3564,9 +2952,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Parked on its own sub-agent work, the thread takes no turn for the
-        // message yet, so its push stays queued rather than being carried by an
-        // inline resume.
         set_head_turn(&db, "job-thread", "yielded", Some("dependency_wait")).await;
 
         append_thread_message(
@@ -3589,7 +2974,6 @@ mod tests {
             "the conversation record exists past the session's empty cursor"
         );
 
-        // Read the cards as the composer receives them.
         let pending = crate::messages::pending::list_pending_deliveries(&db, "job-thread")
             .await
             .unwrap();
@@ -3607,10 +2991,6 @@ mod tests {
         assert!(after.is_empty(), "{after:?}");
     }
 
-    /// A push queued before closure stays on the books and stays undelivered.
-    /// Suspending delivery rather than deleting the row is what makes the
-    /// transition reversible: reopening restores the resume without anything
-    /// having to be reconstructed.
     #[tokio::test(flavor = "current_thread")]
     async fn a_queued_push_cannot_resume_a_closed_thread_until_it_reopens() {
         let db = migrated_db().await;
@@ -3645,9 +3025,6 @@ mod tests {
         );
     }
 
-    /// Seed the minimal project/issue/execution/job/run graph so
-    /// `job_id_for_run` resolves `run-1` -> `job-1`. FK constraints are enforced
-    /// in the lib-test harness, so the parent rows are required.
     async fn seed_run(db: &LocalDb, run_id: &str, job_id: &str) {
         let run_id = run_id.to_string();
         let job_id = job_id.to_string();
@@ -3692,9 +3069,7 @@ mod tests {
         .unwrap();
     }
 
-    // Use the live recorder so the fixture has a current delivery timestamp.
-    // An epoch-timestamp notice is outside the delivery horizon and cannot
-    // witness whether the idle flush preserves an otherwise deliverable row.
+    // WHY: An epoch timestamp would make the fixture expire before the idle-flush check.
     async fn seed_side_channel_notice(db: &LocalDb, job_id: &str, child_uri: &str, content: &str) {
         let rendered =
             format!("[Side-channel] the user messaged your child {child_uri}:\n{content}");
@@ -3705,8 +3080,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Replace the job's head turn with one of the given `state` / `yield_reason`
-    /// so `head_turn` reads a single, deterministic head turn.
     async fn set_head_turn(db: &LocalDb, job_id: &str, state: &str, reason: Option<&str>) {
         let job_id = job_id.to_string();
         let state = state.to_string();
@@ -3734,17 +3107,7 @@ mod tests {
         .unwrap();
     }
 
-    /// Seed a live rousing (`wake`) push addressed to `recipient` (the job id).
-    /// The `resolved:` prefix is informational, so `lazy_resolve_live` keeps it
-    /// live regardless of referent state — it is a pending rousing push for the
-    /// gate to weigh.
-    /// A rousing `resolved:` push for the fixture's issue.
-    ///
-    /// The issue is resolved first because the two are one fact: a `resolved:`
-    /// push exists only because an issue reached a terminal status, and the
-    /// drain resolves the push against that status. Seeding the push over an
-    /// unresolved issue describes a state the system cannot produce, and reads
-    /// as a notice whose subject was reopened before delivery.
+    // WHY: The drain checks the issue's terminal status to decide whether the resolution push is live.
     async fn seed_waking_push(db: &LocalDb, recipient: &str) {
         db.execute(
             "UPDATE issues SET status = 'merged', merged_at = 1 WHERE id = 'issue-1'",
@@ -3769,11 +3132,8 @@ mod tests {
         let db = migrated_db().await;
         seed_run(&db, "run-1", "job-1").await;
 
-        // No head turn at all -> a fresh job is idle.
         assert_eq!(head_turn(&db, "job-1").await.unwrap(), HeadTurn::Idle);
 
-        // Every durable-wait yield is a self-suspend: an own task/dependency
-        // wait, an own question, an own permission, and a `waitFor` / long `run`.
         for reason in ["wait", "provider_limit"] {
             set_head_turn(&db, "job-1", "yielded", Some(reason)).await;
             assert_eq!(
@@ -3783,25 +3143,18 @@ mod tests {
             );
         }
 
-        // A yield for some future non-self-suspend reason is not self-suspended,
-        // but the host holds the turn — so it is live, not idle. A historical
-        // `safety_pause` turn reads the same way: nothing writes it now, and it
-        // must not hold messages.
         for reason in ["host_takeover", "safety_pause"] {
             set_head_turn(&db, "job-1", "yielded", Some(reason)).await;
             assert_eq!(head_turn(&db, "job-1").await.unwrap(), HeadTurn::Live);
             assert!(!head_turn(&db, "job-1").await.unwrap().is_self_suspended());
         }
 
-        // A completed head turn is the normal idle case.
         set_head_turn(&db, "job-1", "complete", None).await;
         assert_eq!(head_turn(&db, "job-1").await.unwrap(), HeadTurn::Idle);
 
-        // A stopped (interrupted) head turn is idle/terminal, not self-suspended.
         set_head_turn(&db, "job-1", "interrupted", None).await;
         assert_eq!(head_turn(&db, "job-1").await.unwrap(), HeadTurn::Idle);
 
-        // A running or pending head turn is active work, not idle.
         for state in ["running", "pending"] {
             set_head_turn(&db, "job-1", state, None).await;
             let head = head_turn(&db, "job-1").await.unwrap();
@@ -3812,9 +3165,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn collect_pending_does_not_resume_self_suspended_agent_with_waking_push() {
-        // The core CAIRN-1876 rule: an agent suspended waiting on its own
-        // sub-agent task (yielded/dependency_wait) is NOT resumed by a pending
-        // rousing push, and the push stays queued to ride along later.
         let db = migrated_db().await;
         seed_run(&db, "run-1", "job-1").await;
         seed_waking_push(&db, "job-1").await;
@@ -3825,8 +3175,6 @@ mod tests {
             "a self-suspended agent must not be resumed by a pending wake push"
         );
 
-        // Ride-along: the push remains undelivered, queued for the
-        // own-work-resolution drain.
         let still_pending = crate::orchestrator::attention_push::list_pending(&db, "job-1")
             .await
             .unwrap();
@@ -3837,9 +3185,6 @@ mod tests {
         );
     }
 
-    /// The Codex repeat brake that wrote `safety_pause` is gone, and 1,135
-    /// directs once sat behind turns it parked. A head still carrying it is
-    /// resumed for a pending push like any agent that is not self-suspended.
     #[tokio::test(flavor = "current_thread")]
     async fn a_historical_safety_pause_head_no_longer_holds_a_waking_push() {
         let db = migrated_db().await;
@@ -3873,14 +3218,10 @@ mod tests {
         .unwrap();
     }
 
-    /// A direct message to `job-1` at `urgency`, stored and pushed the way the
-    /// message handler does before it nudges.
     async fn seed_message(orch: &Orchestrator, urgency: &str) {
         crate::runs::durable_suspend::testing::seed_direct(orch, urgency).await;
     }
 
-    /// A turn in the middle of a `run` call: its assistant event issued the
-    /// call, and nothing has answered it.
     async fn seed_open_run_call(db: &LocalDb) {
         db.execute(
             "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data, created_at)
@@ -3892,17 +3233,12 @@ mod tests {
         .unwrap();
     }
 
-    /// A machine attached to the fleet with one of `job-1`'s run batches
-    /// (`req-1`) and one of its turn-end check lanes (`lane-1`) claimed, and
-    /// the frames it is sent from here on.
     fn claim_a_batch_for_job(
         orch: &Orchestrator,
     ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>
     {
         let (executor_tx, mut executor_rx) = tokio::sync::mpsc::unbounded_channel();
         let generation = orch.fleet.attach_executor(executor_tx);
-        // The receivers are dropped with the test; the claims themselves are
-        // the work.
         std::mem::forget(
             orch.fleet
                 .claim_job_command_for_test("req-1", "job-1", generation),
@@ -3917,8 +3253,6 @@ mod tests {
         executor_rx
     }
 
-    /// The requests the machine was told to cancel: what its executor records
-    /// as "canceled by requester".
     fn cancelled_requests(
         frames: &mut tokio::sync::mpsc::UnboundedReceiver<
             cairn_common::executor_protocol::ExecutorMessage,
@@ -3943,10 +3277,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Tenet 1439, the cairn://posts/668 specimen: an agent escalates to a task
-    /// whose turn is in a long `run` call. The batch must not be cancelled at
-    /// its machine, and the turn keeps its call. Written against APIs `main`
-    /// already has, so the same text shows the stop-based escalate failing it.
     #[tokio::test(flavor = "current_thread")]
     async fn an_escalate_to_a_turn_in_a_run_call_leaves_its_batch_running() {
         let orch = test_orchestrator(migrated_db().await);
@@ -3980,8 +3310,6 @@ mod tests {
         );
     }
 
-    /// One interrupt path: a system direct at `interrupt` urgency (a route
-    /// receipt, a wake) to a turn in a `run` call cancels no batch either.
     #[tokio::test(flavor = "current_thread")]
     async fn a_system_direct_at_interrupt_to_a_turn_in_a_run_call_cancels_no_batch() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4016,10 +3344,6 @@ mod tests {
         );
     }
 
-    /// A wake with no message row behind it is the agent's own work
-    /// reporting (a batch's notice, a task's result): at `steer` it sets
-    /// nothing aside, and the turn reads it at its next boundary. `queue`
-    /// never sets anything aside either.
     #[tokio::test(flavor = "current_thread")]
     async fn an_own_work_wake_or_a_queued_message_sets_nothing_aside() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4040,10 +3364,6 @@ mod tests {
         assert_eq!(head_state(&db).await, "running");
     }
 
-    /// A task wait publishes its yield before it arms its park, so a steered
-    /// message can find the turn parked in the store while its process still
-    /// serves it. Nothing is released then: the park's own completion
-    /// delivers the message once the handoff lands.
     #[tokio::test(flavor = "current_thread")]
     async fn a_steer_waits_for_a_task_wait_whose_handoff_has_not_landed() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4078,8 +3398,6 @@ mod tests {
         );
     }
 
-    /// `steer` never cuts into a turn that is only generating: the message
-    /// waits for its next tool boundary. Only `interrupt` interrupts it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_steer_to_a_generating_turn_waits_for_its_next_boundary() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4094,9 +3412,6 @@ mod tests {
         assert_eq!(head_state(&db).await, "running");
     }
 
-    /// A `write` call does not run on by itself, so a steered message leaves it: a turn in any
-    /// other call reads the message when that call returns, and nothing
-    /// answers the call meanwhile.
     #[tokio::test(flavor = "current_thread")]
     async fn an_escalate_to_a_turn_in_a_write_call_steers_at_its_return() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4129,8 +3444,6 @@ mod tests {
         );
     }
 
-    /// A turn that is only generating is still interrupted at once, and the
-    /// interrupt cancels none of the job's batches.
     #[tokio::test(flavor = "current_thread")]
     async fn an_escalate_to_a_generating_turn_interrupts_it_and_cancels_nothing() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4149,9 +3462,6 @@ mod tests {
         assert!(orch.fleet.claimed_executor_of("lane-1").is_some());
     }
 
-    /// Editing a sent message cuts the conversation back, not the commit: the
-    /// edit's stop tells the machine to cancel the session's run batch and
-    /// leaves the job's check lane running.
     #[tokio::test(flavor = "current_thread")]
     async fn a_message_edit_cancels_the_jobs_run_batch_and_not_its_check_lane() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4160,8 +3470,6 @@ mod tests {
         set_head_turn(&db, "job-1", "running", None).await;
         let mut frames = claim_a_batch_for_job(&orch);
 
-        // The replacement driver's stop; whether the provider interrupt
-        // lands is not the question here.
         let _ = crate::orchestrator::lifecycle::stop_session_with_confirmed_call_settlement(
             &orch, "run-1", None,
         );
@@ -4170,10 +3478,6 @@ mod tests {
         assert!(orch.fleet.claimed_executor_of("lane-1").is_some());
     }
 
-    /// Out of scope for tenet 1439, and asserted as it stands: the operator's
-    /// Stop still answers the open call as a stop, interrupts the turn, and
-    /// tells the machine to cancel the job's batches and check lanes. (Operator Compact's
-    /// cancel is asserted in `tests/main/operator_compact.rs`.)
     #[tokio::test(flavor = "current_thread")]
     async fn operator_stop_still_cancels_the_jobs_batches() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4204,10 +3508,6 @@ mod tests {
         );
     }
 
-    /// A steered message sets aside only a park on work that runs on by
-    /// itself. A question, a permission and a provider limit hold it, and say
-    /// what holds it and what releases it. A task park counts only the
-    /// anchor turn's own batch.
     #[tokio::test(flavor = "current_thread")]
     async fn a_steered_direct_holds_for_every_other_self_suspension_and_names_its_release() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4289,14 +3589,11 @@ mod tests {
             let said = expected.render();
             assert!(said.contains(release), "{reason} {gate:?}: {said}");
             if gate.is_some() {
-                // A gated hold never resumes at its reset, so it must not say so.
                 assert!(!said.contains("when the limit resets"), "{said}");
                 assert_eq!(expected.qualifier(), "held: provider limit, needs continue");
             }
         }
 
-        // Any gate turns automatic resolution off, so a gate this build does
-        // not know must still read as waiting for the operator.
         seed_provider_limit_hold(
             &db,
             "job-1",
@@ -4348,15 +3645,12 @@ mod tests {
         assert_eq!(Hold::Tasks { pending: 1 }.qualifier(), "waiting: 1 task");
     }
 
-    /// An escalate that cannot stop the recipient's turn is an error the sender
-    /// sees, not a warn line in the host log under a bare "Sent".
     #[tokio::test(flavor = "current_thread")]
     async fn an_escalate_to_a_turn_with_no_stoppable_run_reports_the_failure() {
         let orch = test_orchestrator(migrated_db().await);
         let db = orch.db.local.clone();
         seed_run(&db, "run-1", "job-1").await;
         set_head_turn(&db, "job-1", "running", None).await;
-        // The turn reads running, but no run is starting or live to stop.
         db.execute("UPDATE runs SET status = 'complete' WHERE id = 'run-1'", ())
             .await
             .unwrap();
@@ -4366,9 +3660,6 @@ mod tests {
             .expect_err("a running turn with no stoppable run cannot be interrupted");
     }
 
-    /// cairn/6189: a direct queued just before the recipient's turn ends must
-    /// not be stranded by the "active turn" answer. The push stays pending, and
-    /// the turn-end flush that follows the settlement finds it and resumes.
     #[tokio::test(flavor = "current_thread")]
     async fn a_direct_queued_against_an_ending_turn_is_left_for_the_turn_end_flush() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4381,7 +3672,6 @@ mod tests {
             nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
             NudgeOutcome::QueuedForActiveTurn
         );
-        // The turn the nudge saw ends without reaching another boundary.
         db.execute(
             "UPDATE turns SET state = 'interrupted', end_reason = 'provider_failure', ended_at = 2
               WHERE id = 't-head'",
@@ -4402,9 +3692,6 @@ mod tests {
         );
     }
 
-    /// The other order: the turn has already ended and its flush found nothing
-    /// when the direct arrives. The nudge must not answer "active turn" and
-    /// leave it; it takes the idle path itself.
     #[tokio::test(flavor = "current_thread")]
     async fn a_direct_arriving_after_the_turn_end_flush_takes_the_idle_path() {
         let orch = test_orchestrator(migrated_db().await);
@@ -4427,8 +3714,6 @@ mod tests {
         );
     }
 
-    /// [`seed_thread_session_run`] with an open session and a completed head
-    /// turn `turn-1`, so a resume has a real head to continue from.
     async fn seed_thread_head(db: &LocalDb) {
         seed_thread_session_run(db).await;
         db.execute_script(
@@ -4444,7 +3729,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A direct another agent sent the thread, pushed under `key`.
     async fn seed_agent_direct(db: &LocalDb, id: &str, key: &str) {
         db.execute(
             "INSERT INTO messages (id, channel_type, sender_name, content, created_at, urgency, wake_cause)
@@ -4799,16 +4083,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn collect_pending_resumes_idle_agent_with_review_backed_by_confirmed_create_pr() {
-        // CAIRN-2410: the coordinator's pending review push is backed ONLY by a
-        // confirmed create-pr artifact with no merge_requests row (the pre-open
-        // window). That is precisely the state the drain/wake liveness predicate
-        // used to read as dead, silently declining the resume. It must now
-        // resume, since `has_pending_waking_live` -> `lazy_resolve_live` treats the
-        // confirmed create-pr/no-MR-row window as live.
         let db = migrated_db().await;
         seed_run(&db, "run-1", "job-1").await;
         set_head_turn(&db, "job-1", "complete", None).await;
-        // A confirmed create-pr artifact for the issue, and NO merge_requests row.
         db.execute_script(
             "INSERT INTO artifacts
                (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed, created_at, updated_at)
@@ -4816,7 +4093,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // A pending rousing review push whose referent is that issue.
         crate::orchestrator::attention_push::push(
             &db,
             "job-1",
@@ -4834,9 +4110,6 @@ mod tests {
         assert_eq!(pending.job_id, "job-1");
     }
 
-    /// A cancelled job is not resumed even while a stray session of its stays
-    /// open: Cancelled to Running is not a transition, so the flush declines
-    /// rather than leaving the launch funnel to refuse.
     #[tokio::test(flavor = "current_thread")]
     async fn flush_declines_a_cancelled_job_with_an_open_session() {
         let db = migrated_db().await;
@@ -4864,8 +4137,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn collect_pending_does_not_resume_for_passive_notice_only() {
-        // Passive side-channel notices do not wake idle jobs by themselves. They
-        // remain pending until the next agent-bound payload/resume.
         let db = migrated_db().await;
         seed_run(&db, "run-1", "job-1").await;
         seed_side_channel_notice(
@@ -4889,8 +4160,6 @@ mod tests {
             "passive side-channel notices must not trigger flush-on-idle resumes"
         );
 
-        // Peek did not stamp -> the notice is still claimable when a later
-        // agent-bound payload/resume happens.
         let still_pending =
             crate::messages::side_channel::claim_pending_side_channel_for_job_async(&db, "job-1")
                 .await
@@ -4900,9 +4169,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn collect_pending_resumes_for_stranded_queued_message_but_keeps_prompt_empty() {
-        // A queued user message (CAIRN-1309) with no directs still triggers a
-        // resume (Some), but the prompt stays None: continue_job_impl claims and
-        // injects queued messages itself, so the flush must not build them in.
         let db = migrated_db().await;
         seed_run(&db, "run-1", "job-1").await;
         crate::messages::queued::enqueue_async(
@@ -4919,7 +4185,6 @@ mod tests {
         assert_eq!(pending.job_id, "job-1");
         assert_eq!(pending.queued_count, 1);
 
-        // Peek did not stamp -> the message is still claimable by the resume.
         let still_pending = crate::messages::queued::claim_all_for_job_async(&db, "job-1")
             .await
             .unwrap();
@@ -5031,9 +4296,6 @@ mod tests {
         );
     }
 
-    /// A workflow job, its session open, its run live, and something queued for
-    /// it: every reason the ladder has to resume an agent, on a job that is not
-    /// one.
     async fn seed_workflow_job_with_pending(db: &LocalDb, with_run: bool) {
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -5081,9 +4343,6 @@ mod tests {
         );
     }
 
-    /// CAIRN-5367: a workflow's completion wake reached `continue_job_impl`,
-    /// which went looking for an agent config named `workflow`. The idle flush
-    /// and every urgency of nudge refuse a workflow job by name instead.
     #[tokio::test(flavor = "current_thread")]
     async fn a_workflow_job_is_refused_by_the_flush_and_every_nudge() {
         let orch = test_orchestrator(migrated_db().await);
@@ -5102,7 +4361,6 @@ mod tests {
         );
         workflow_job_untouched(&db, 1).await;
 
-        // An interrupt must not stop the script mid-turn either.
         db.execute_script(
             "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, started_at, updated_at)
                VALUES('turn-wf','sess-wf','run-wf','job-wf',1,'running','initial',1,1,1);
@@ -5124,8 +4382,6 @@ mod tests {
         workflow_job_untouched(&db, 1).await;
     }
 
-    /// With no run to flush, nudge falls back to resuming the job outright; for
-    /// a workflow job that fallback must refuse too.
     #[tokio::test(flavor = "current_thread")]
     async fn a_workflow_job_without_a_run_is_not_resumed_by_a_nudge() {
         let orch = test_orchestrator(migrated_db().await);
@@ -5139,9 +4395,6 @@ mod tests {
         workflow_job_untouched(&db, 0).await;
     }
 
-    /// The launch funnel is the backstop every resume path shares: it names why
-    /// a workflow job takes no turn and what re-runs one, rather than failing on
-    /// the missing agent config, and it puts back what it claimed.
     #[tokio::test(flavor = "current_thread")]
     async fn the_launch_funnel_refuses_a_workflow_job_by_name() {
         let orch = test_orchestrator(migrated_db().await);
@@ -5160,9 +4413,6 @@ mod tests {
         workflow_job_untouched(&db, 1).await;
     }
 
-    /// A cancelled job whose session is closed reports the closed session, so
-    /// the launch funnel can answer with the session's reason; only a cancelled
-    /// job whose session still reads open reports the bare cancel.
     #[tokio::test]
     async fn a_closed_session_outranks_the_bare_cancelled_refusal() {
         let db = cairn_core_base::storage::migrated_test_db("delivery-refusal-order.db").await;
@@ -5192,11 +4442,6 @@ mod tests {
         }
     }
 
-    /// cairn/7323: a builder released and then held at launch has a session
-    /// (minted with the job) but no run and no branch. A direct message to it
-    /// must not open a turn there: the nudge declines with the reason and the
-    /// funnel refuses outright, nothing is claimed, no run is minted, and the
-    /// job stays pending with its message queued for its first turn.
     #[tokio::test(flavor = "current_thread")]
     async fn a_message_to_a_builder_that_never_started_opens_no_turn() {
         let orch = test_orchestrator(migrated_db().await);

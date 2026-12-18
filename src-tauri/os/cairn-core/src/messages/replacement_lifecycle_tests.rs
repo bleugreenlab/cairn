@@ -1,19 +1,6 @@
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
-//! Message replacement against a real [`Orchestrator`]: the reservation, stop,
-//! installation and launch of `replace_operator_delivery`, raced by an operator
-//! send and cut by a host crash at each durable stage.
-//!
-//! The provider is the restart-resume recording backend: every launch's prompt
-//! and session start is observed, nothing is spawned, and no checkpoint exists,
-//! so each replacement takes the cold path. The edited message is delivered
-//! through the production steer write path (queue, claim, `user` event, ledger
-//! row), because the recording provider echoes nothing back.
-//!
-//! The tests here never compose a seed. Those that install a replacement do,
-//! through the resource surface, so they live in cairn-resources'
-//! `from_core::messages_replacement_lifecycle` and share these fixtures.
-//!
-//! Each test owns a distinct job id: the replacement fence is process-global.
+// WHY: The recording provider has no checkpoints and does not echo input; seed the ledger through production delivery.
+// Each fixture needs a distinct job ID because replacement fences are process-global.
 
 use std::sync::{Arc, Mutex};
 
@@ -58,8 +45,6 @@ pub(crate) struct LifecycleHook {
     action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// Run an action once at a durable step, on the operation's own stack.
-/// Clones made after arming share the hook; a reboot starts without one.
 pub fn hook(
     orch: &mut Orchestrator,
     job: &str,
@@ -104,7 +89,6 @@ pub fn fenced(job: &str) -> bool {
     launch_fenced(job)
 }
 
-/// Whether any launch resumed a provider conversation natively.
 pub fn any_native_resume(starts: &Mutex<Vec<crate::backends::SessionStart>>) -> bool {
     starts
         .lock()
@@ -113,8 +97,6 @@ pub fn any_native_resume(starts: &Mutex<Vec<crate::backends::SessionStart>>) -> 
         .any(|start| matches!(start, crate::backends::SessionStart::Resume { .. }))
 }
 
-/// Builder job `job` whose first turn completed answering one ledger-backed
-/// operator message (the typo), its process still warm.
 pub async fn job_with_answered_message(orch: &Orchestrator, db: &LocalDb, job: &str, number: i64) {
     seed_node_job(db, job, number, "active").await;
     let (run, session, turn) = (
@@ -126,9 +108,6 @@ pub async fn job_with_answered_message(orch: &Orchestrator, db: &LocalDb, job: &
     answer_operator_message(orch, db, job, &run, &session, &turn).await;
 }
 
-/// `job`'s latest operator message (the typo), delivered through the queue and
-/// ledger into the completed `turn` of `run` and `session` and answered there;
-/// the run's process is left warm.
 pub async fn answer_operator_message(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -154,7 +133,6 @@ pub async fn answer_operator_message(
     .await;
 }
 
-/// Deliver structured source through the same queue, claim, event and ledger seams.
 pub async fn answer_operator_source(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -191,7 +169,6 @@ pub async fn answer_operator_source(
     orch.process_state.transition_to_warm(run);
 }
 
-/// Record a real operator delivery without synthesizing an answer.
 pub async fn deliver_operator_source(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -258,8 +235,6 @@ pub async fn edit_request(orch: &Orchestrator, job: &str, key: &str) -> ReplaceR
     }
 }
 
-/// Drive a replacement off the async runtime. A panic (an injected host crash)
-/// is returned rather than propagated.
 pub async fn replace(
     orch: &Orchestrator,
     request: ReplaceRequest,
@@ -270,7 +245,6 @@ pub async fn replace(
         .unwrap()
 }
 
-/// The boot sweep a restarted host runs before readiness, at `boot_at`.
 pub async fn boot_sweep(orch: &Orchestrator, boot_at: i64) {
     let sweeping = orch.clone();
     tokio::task::spawn_blocking(move || {
@@ -285,9 +259,6 @@ pub async fn boot_sweep(orch: &Orchestrator, boot_at: i64) {
     .unwrap();
 }
 
-/// Crash the host right after `job`'s replacement installs, then boot a new
-/// host over the same database and run its sweep. Returns the new host, its
-/// backend guard, and the installed operation; nothing was admitted yet.
 pub async fn crash_after_install(
     orch: Orchestrator,
     db: &LocalDb,
@@ -301,8 +272,6 @@ pub async fn crash_after_install(
     crash_after_install_with(orch, db, prompts, job, 0).await
 }
 
-/// [`crash_after_install`], the new host's provider swallowing the input of
-/// its first `swallowed_starts` starts.
 async fn crash_after_install_with(
     mut orch: Orchestrator,
     db: &LocalDb,
@@ -399,10 +368,6 @@ pub async fn one_text(db: &LocalDb, sql: &str, arg: &str) -> Option<String> {
     db.query_opt_text(sql, (arg.to_string(),)).await.unwrap()
 }
 
-/// A reseeded run opens with its session boundary, then its seed, then (when
-/// `trigger` names one) the persisted input carrying that text, and stamps all
-/// of them with the run's own creation second, so the chronological order of
-/// the opening batch is its sequence order.
 pub async fn assert_opening_batch_shares_run_stamp(
     db: &LocalDb,
     run_id: &str,
@@ -449,7 +414,6 @@ pub async fn assert_opening_batch_shares_run_stamp(
     );
 }
 
-/// `user` events carrying `needle`, across every run of the job.
 pub async fn user_events_with(db: &LocalDb, job: &str, needle: &str) -> i64 {
     db.query_opt_i64(
         "SELECT COUNT(*) FROM events e JOIN runs r ON r.id = e.run_id
@@ -461,8 +425,6 @@ pub async fn user_events_with(db: &LocalDb, job: &str, needle: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// Prompts the provider received, once at least `expect` carry `needle` (or a
-/// few seconds pass), plus a settle window a second delivery would land in.
 pub async fn prompts_with(
     prompts: &Mutex<Vec<String>>,
     needle: &str,
@@ -485,9 +447,6 @@ pub fn occurrences(prompts: &[String], needle: &str) -> usize {
         .count()
 }
 
-/// The correction reached the provider exactly once, alone: neither the typo
-/// nor the abandoned answer travelled with it, there is one physical corrected
-/// event and one installed operation, and the job's history is the successor.
 pub async fn assert_delivered_once(
     db: &LocalDb,
     prompts: &Mutex<Vec<String>>,
@@ -540,8 +499,6 @@ pub async fn assert_delivered_once(
     );
 }
 
-/// [`assert_delivered_once`], on the run installation pre-allocated: the launch
-/// adopted it rather than inserting another.
 pub async fn assert_adopted_once(
     db: &LocalDb,
     prompts: &Mutex<Vec<String>>,
@@ -576,16 +533,10 @@ pub async fn assert_adopted_once(
     );
 }
 
-/// The request of the job's first turn: active history before the edited
-/// message, so the safe prefix a fresh start is seeded from carries it.
 pub const FIRST_REQUEST: &str = "build the feature";
 
 pub use crate::runs::queries::restart_resume_tests::Recorded;
 
-/// [`crash_after_install`], then the next host's launch of the installed turn
-/// spawns a provider process and the host dies before writing its input: the
-/// turn is running on its adopted run and the provider received nothing.
-/// Returns that host.
 pub async fn crash_after_install_running(
     orch: Orchestrator,
     db: &LocalDb,
@@ -620,8 +571,6 @@ pub async fn crash_after_install_running(
     (booted, backend, installed)
 }
 
-/// A running turn is published before admission becomes active. The next
-/// boot would preserve a still-starting launch rather than interrupt its turn.
 async fn finish_running_launch(orch: &Orchestrator, db: &LocalDb, run: &str) {
     let lanes = orch.private_lanes.clone();
     tokio::task::spawn_blocking(move || lanes.wait_for_passes())
@@ -636,9 +585,6 @@ async fn finish_running_launch(orch: &Orchestrator, db: &LocalDb, run: &str) {
     );
 }
 
-/// Crash `host` and boot its successor over the same database: the stale-run
-/// sweep, then the restart pass. The successor's provider refuses its first
-/// `refused_starts` starts and records the prompt and start of the rest.
 pub async fn crash_and_restart(
     host: Orchestrator,
     refused_starts: usize,
@@ -689,10 +635,6 @@ async fn insert_run_event(
     .unwrap();
 }
 
-/// Rows on `run` that prove nothing reached the model: what the host writes
-/// itself (a synthetic tool result, a result error, a system error, Codex's
-/// init), an API error the provider reported as an assistant message, and a
-/// subagent's message.
 pub async fn host_only_rows(db: &LocalDb, run: &str) {
     let rows: [(&str, serde_json::Value, Option<&str>); 6] = [
         (
@@ -739,8 +681,6 @@ pub async fn host_only_rows(db: &LocalDb, run: &str) {
     }
 }
 
-/// The model answered on `run`: a top-level assistant row, and the provider
-/// conversation's handle confirmed on its session.
 pub async fn model_answer(db: &LocalDb, run: &str) {
     insert_run_event(
         db,
@@ -760,7 +700,6 @@ pub async fn model_answer(db: &LocalDb, run: &str) {
     .unwrap();
 }
 
-/// Correction-recovery turns the job's restarts created.
 pub async fn recovery_turns(db: &LocalDb, job: &str) -> i64 {
     count(
         db,
@@ -770,12 +709,6 @@ pub async fn recovery_turns(db: &LocalDb, job: &str) -> i64 {
     .await
 }
 
-/// The restart pass recovered `installed`'s correction exactly once, fresh: one
-/// new provider start (never a resume) on a session none of `earlier` is,
-/// whose prompt carries the safe prefix and the correction once and neither
-/// the typo nor the abandoned answer; one physical corrected event, one
-/// operation, and the newest correction-recovery turn started on that
-/// session. Returns the recovery turn's run.
 pub async fn assert_recovered_once(
     db: &LocalDb,
     prompts: &Mutex<Vec<String>>,
@@ -848,8 +781,6 @@ pub async fn assert_recovered_once(
     fields[3].to_string()
 }
 
-/// The durable state a failed recovery assertion reports: the job's status and
-/// head, every turn, run, admission request and replacement of the job.
 pub async fn recovery_snapshot(db: &LocalDb, job: &str) -> String {
     const ROWS: [(&str, &str); 5] = [
         (
@@ -881,7 +812,6 @@ pub async fn recovery_snapshot(db: &LocalDb, job: &str) -> String {
     snapshot
 }
 
-/// Queue operator `text` for `job`'s next turn, with its ledger source.
 pub async fn queue_operator_message(orch: &Orchestrator, job: &str, text: &str) {
     let (sender, job_id, text) = (orch.clone(), job.to_string(), text.to_string());
     tokio::task::spawn_blocking(move || {
@@ -906,7 +836,6 @@ pub async fn queue_operator_message(orch: &Orchestrator, job: &str, text: &str) 
     .unwrap();
 }
 
-/// The operator's Stop on `job`.
 pub async fn operator_stop(orch: &Orchestrator, job: &str) {
     let (stopper, job_id) = (orch.clone(), job.to_string());
     tokio::task::spawn_blocking(move || {
@@ -921,11 +850,6 @@ pub async fn operator_stop(orch: &Orchestrator, job: &str) {
     .unwrap();
 }
 
-/// `job`'s replacement installs and the host dies before admitting it. The
-/// next host, still inside startup recovery, runs its sweep; its restart pass
-/// only follows readiness, so an addressed wake is what launches the installed
-/// turn, and that launch waits in admission until readiness. Returns that host,
-/// its backend guard and the installed operation.
 pub async fn correction_control_queued(
     mut orch: Orchestrator,
     db: &LocalDb,
@@ -973,7 +897,6 @@ pub async fn correction_control_queued(
     (booted, backend, installed)
 }
 
-/// `job`'s launches waiting in admission.
 pub async fn correction_control_queued_launches(db: &LocalDb, job: &str) -> i64 {
     count(
         db,
@@ -985,7 +908,6 @@ pub async fn correction_control_queued_launches(db: &LocalDb, job: &str) -> i64 
     .await
 }
 
-/// Startup recovery ends: readiness opens and admission promotes what it held.
 pub async fn correction_control_ready(orch: &Orchestrator) {
     let ready = orch.clone();
     tokio::task::spawn_blocking(move || {
@@ -996,8 +918,6 @@ pub async fn correction_control_ready(orch: &Orchestrator) {
     .unwrap();
 }
 
-/// An edit of `job`'s latest operator message, whose current text is
-/// `current`, to `text`.
 pub async fn correction_control_edit(
     orch: &Orchestrator,
     job: &str,
@@ -1025,8 +945,6 @@ pub async fn correction_control_edit(
     }
 }
 
-/// The operator sends `text` to `job` the way a send reaches an idle job: the
-/// message is queued with its ledger source, then the job is nudged.
 pub async fn correction_control_send(
     orch: &Orchestrator,
     job: &str,
@@ -1064,7 +982,6 @@ pub async fn correction_control_send(
     .unwrap()
 }
 
-/// The operator's "resume from digest" on `job`: a forced reseed.
 pub async fn correction_control_digest_resume(
     orch: &Orchestrator,
     job: &str,
@@ -1077,9 +994,6 @@ pub async fn correction_control_digest_resume(
     .unwrap()
 }
 
-/// Wakes that carry no restart authority: an Addressed nudge with nothing to
-/// deliver, and a System wake carrying a host notice. Returns each launch's
-/// run or refusal.
 pub async fn correction_control_wakes(
     orch: &Orchestrator,
     job: &str,
@@ -1105,23 +1019,13 @@ pub async fn correction_control_wakes(
     .unwrap()
 }
 
-/// What a restart pass must recover from a chain of installed corrections.
 pub struct NewestRecovery<'a> {
-    /// The newest installed correction.
     pub operation: &'a ReplacementOperation,
-    /// The newest correction's text.
     pub text: &'a str,
-    /// Texts the newest correction superseded.
     pub superseded: &'a [&'a str],
-    /// How many replacement operations the job holds.
     pub installed: usize,
 }
 
-/// The restart pass recovered the newest correction exactly once and fresh,
-/// and nothing of the superseded texts: one start (never a resume) on a
-/// session past the newest correction's, seeded from the safe prefix; each
-/// text still one raw event, never stored again; and no operation beyond the
-/// installed count.
 pub async fn assert_newest_recovered_once(
     db: &LocalDb,
     prompts: &Mutex<Vec<String>>,
@@ -1195,10 +1099,6 @@ pub async fn assert_newest_recovered_once(
         .all(|operation| operation.stage == ReplacementStage::Installed));
 }
 
-/// An operator send accepted after reservation, before the head is stopped,
-/// fails the edit with its draft and leaves the old history active. The fence
-/// keeps the send from launching behind the edit; it is delivered once, by
-/// ordinary delivery, after the failed replacement lifts the fence.
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_between_reserve_and_stop_fails_the_edit_and_is_delivered_once() {
@@ -1223,7 +1123,6 @@ async fn a_send_between_reserve_and_stop_fails_the_edit_and_is_delivered_once() 
             None,
         )
         .unwrap();
-        // The send's own nudge, while the reservation's fence is up.
         *observed.lock().unwrap() = Some(crate::execution::jobs::continue_job_impl(
             crate::execution::jobs::WakeCause::Addressed,
             &sender,
@@ -1291,9 +1190,6 @@ async fn a_send_between_reserve_and_stop_fails_the_edit_and_is_delivered_once() 
     );
 }
 
-/// The host dies after reservation, before installation. The next boot fails the
-/// operation, keeps its draft recoverable and the old history active, sends
-/// nothing on its own, and the message is editable again from scratch.
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_after_reserve_before_install_fails_on_boot_and_keeps_the_draft() {
@@ -1359,9 +1255,6 @@ async fn a_crash_after_reserve_before_install_fails_on_boot_and_keeps_the_draft(
     );
 }
 
-/// A job served by a stateless HTTP backend offers no Edit, and a direct
-/// replacement request is refused before anything is reserved: the draft comes
-/// back, and no journal row, session, event or ledger row is written.
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stateless_backend_offers_no_edit_and_refuses_a_direct_replacement() {
@@ -1369,7 +1262,6 @@ async fn a_stateless_backend_offers_no_edit_and_refuses_a_direct_replacement() {
     let (orch, db, prompts, _starts, _backend) =
         host_recording("replacement-stateless", false).await;
     job_with_answered_message(&orch, &db, job, 1).await;
-    // Editable while Claude serves the session, so only the backend differs.
     let request = edit_request(&orch, job, "k").await;
     db.execute(
         "UPDATE sessions SET backend = 'openrouter' WHERE id = ?1",
@@ -1430,10 +1322,6 @@ async fn a_stateless_backend_offers_no_edit_and_refuses_a_direct_replacement() {
     assert_eq!(occurrences(&prompts.lock().unwrap(), CORRECTED), 0);
 }
 
-/// The newest correction-recovery turn of `job`, the one no later recovery
-/// turn succeeds (whole-second `created_at` ties across rotated sessions,
-/// whose `sequence` restarts): `(id, state, end_reason or "-", run_id or "-",
-/// session_id)`.
 pub async fn recovery_control_newest(db: &LocalDb, job: &str) -> Option<[String; 5]> {
     let row = one_text(
         db,
@@ -1448,11 +1336,6 @@ pub async fn recovery_control_newest(db: &LocalDb, job: &str) -> Option<[String;
     Some(fields.try_into().unwrap())
 }
 
-/// Boot a successor of `host` whose restart pass dies the moment it commits
-/// `job`'s correction-recovery turn: after the turn exists, before the launch
-/// rotates the session, binds a run, or arms the guard that would unwind the
-/// turn on failure. Asserts the durable state that crash leaves and returns the
-/// dead host (to boot the next one from), its backend guard, and the turn.
 pub async fn recovery_control_crash_after_recovery_turn(
     host: Orchestrator,
     db: &LocalDb,
@@ -1513,10 +1396,6 @@ pub async fn recovery_control_crash_after_recovery_turn(
     (booted, backend, turn)
 }
 
-/// The rotation a recovery launch makes moves its pending head turn onto the
-/// successor in the rotation's own transaction. Asked to adopt `stale_turn`,
-/// which is not `job`'s pending head, it rolls back whole: no successor
-/// session, the job still on its session and head, the predecessor unchanged.
 pub async fn recovery_control_assert_adoption_rolls_back(
     db: &LocalDb,
     job: &str,
@@ -1557,7 +1436,6 @@ pub async fn recovery_control_assert_adoption_rolls_back(
     );
 }
 
-/// What a rotation of `job` off `session` adopting `turn` would change.
 async fn recovery_control_rotation_state(
     db: &LocalDb,
     job: &str,
@@ -1587,10 +1465,6 @@ async fn recovery_control_rotation_state(
     )
 }
 
-/// Boot a successor of `host` whose provider swallows the input of its first
-/// start: the restart pass's recovery launch spawns its process and the host
-/// dies before writing the prompt. Returns once that recovery turn is running,
-/// with the new host, its backend guard and the recovery turn's session.
 pub async fn recovery_control_restart_swallowing(
     host: Orchestrator,
     db: &LocalDb,
@@ -1633,10 +1507,6 @@ pub async fn recovery_control_restart_swallowing(
     (booted, backend, session)
 }
 
-/// Crash `host` and boot its successor over the same database through the
-/// stale-run sweep only, so the interrupted turns are settled and the restart
-/// pass has not run yet. Returns the new host, its backend guard, and what its
-/// provider records.
 pub async fn recovery_control_reboot_swept(
     host: Orchestrator,
 ) -> (
@@ -1651,9 +1521,6 @@ pub async fn recovery_control_reboot_swept(
     (booted, backend, prompts)
 }
 
-/// `links` interrupted correction-recovery links that never got a run, each
-/// succeeding the last from `from` (on `from`'s session); the newest becomes
-/// the job's head. Returns the link ids, oldest first.
 pub async fn recovery_control_interrupted_links(
     db: &LocalDb,
     job: &str,
@@ -1685,8 +1552,6 @@ pub async fn recovery_control_interrupted_links(
     ids
 }
 
-/// What the boot restart pass finds resuming `head` of `job`: `current`,
-/// `blocked`, `stale` or `none`, or the walk's error (a cycle, the bound).
 pub async fn recovery_control_restart_binding(
     db: &LocalDb,
     job: &str,
@@ -1707,12 +1572,6 @@ pub async fn recovery_control_restart_binding(
     .map_err(|error| error.to_string())
 }
 
-/// Thread session `job`, of thread `thread-{job}`, that has never run, and the
-/// opening `TYPO` a person sent it, delivered as a never-run thread's first
-/// message is: its marked `messages` row, then the attention delivery's launch
-/// carrying it on its own `user` event, with no push. `verified` attributes it
-/// to the operator; otherwise nobody verified the sender. `framing` is text the
-/// wake put ahead of what the launch carried. Returns the message id.
 pub async fn opening_delivered(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1772,8 +1631,6 @@ pub async fn opening_delivered(
     message.id
 }
 
-/// The model answered the opening `delivery` on the turn and run that carried
-/// it; the turn completed and its process is warm.
 pub async fn opening_answered(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1816,7 +1673,6 @@ pub async fn opening_answered(
     orch.process_state.transition_to_warm(&delivery.run_id);
 }
 
-/// Whether `job`'s latest delivery is editable by the operator fixture.
 pub async fn opening_editable(orch: &Orchestrator, job: &str) -> bool {
     let (reader, job_id) = (orch.clone(), job.to_string());
     tokio::task::spawn_blocking(move || get_editable_operator_delivery(&reader, &job_id, &actor()))
@@ -1826,9 +1682,6 @@ pub async fn opening_editable(orch: &Orchestrator, job: &str) -> bool {
         .is_some()
 }
 
-/// An Unverified person's thread opening holds the latest-input position on
-/// its launch, never an edit; an opening the wake framed records nothing, so it
-/// is neither editable nor later input, and its framing is kept.
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unverified_or_framed_thread_opening_is_never_editable() {
@@ -1872,11 +1725,6 @@ async fn an_unverified_or_framed_thread_opening_is_never_editable() {
     );
 }
 
-/// A thread opening whose launch waits in admission while startup recovery
-/// holds it, across a host restart: admission owns the launch's prompt and
-/// carrying event, so the opening keeps one event and one ledger row through
-/// the restart and readiness, reaches the provider once, and is editable once
-/// answered.
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thread_opening_held_in_admission_across_a_restart_is_recorded_once() {

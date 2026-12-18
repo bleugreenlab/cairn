@@ -1,5 +1,3 @@
-//! Known Cairn reporters and their stable attention identities.
-
 use crate::messages::queued::DeliveryUrgency;
 
 pub struct Reporter {

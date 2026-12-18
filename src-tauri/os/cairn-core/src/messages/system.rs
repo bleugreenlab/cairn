@@ -1,9 +1,3 @@
-//! System messages emitted on lifecycle events.
-//!
-//! These are auto-generated messages posted to the issue channel when
-//! jobs start, complete, or fail — giving other agents passive awareness
-//! of what's happening on the issue.
-
 use std::sync::Arc;
 
 use crate::models::ChannelType;
@@ -11,30 +5,19 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// Emit a system message for a job lifecycle event.
-///
-/// Looks up the job's issue or thread context and posts to that channel.
-/// No-op if the job isn't associated with either.
-///
-/// `run_id` identifies the run this event is about. When set, it becomes
-/// the `sender_run_id` on the message so that delivery filters can exclude
-/// the message from being shown back to the same agent.
 pub(crate) fn emit_job_event(
     orch: &Orchestrator,
     job_id: &str,
     run_id: Option<&str>,
     event: JobEvent,
 ) {
-    // Lifecycle messages live in the job's OWNING database (CAIRN-2197): a team
-    // job's rows are in the synced replica, so looking up context and inserting
-    // the message against the private DB would silently drop the message for
-    // every team execution. Best-effort — a closed replica skips the message.
+    // WHY: Team lifecycle messages must be written to the same replica as the job.
     let Some(db) = owning_db_for_job(orch, job_id) else {
         return;
     };
     let ctx = match lookup_job_context(db.clone(), job_id) {
         Some(ctx) => ctx,
-        None => return, // No message-channel context — standalone job, skip
+        None => return,
     };
 
     let label = match &ctx.uri {
@@ -46,9 +29,6 @@ pub(crate) fn emit_job_event(
         JobEvent::Completed | JobEvent::Failed => read_cut_ending(db.clone(), job_id),
         _ => None,
     };
-    // A run that ended on a terminal Codex retry stored its own explanation
-    // (cairn/9150). That explanation is the whole of a failure's story, so it
-    // is said once, in its own words, instead of the cut's.
     let retry_notice = match event {
         JobEvent::Failed => {
             let job_id = job_id.to_string();
@@ -87,7 +67,7 @@ pub(crate) fn emit_job_event(
         &db,
         &ctx.channel_type,
         Some(&ctx.channel_id),
-        run_id, // Identifies which agent this event is about
+        run_id,
         "system",
         &content,
     );
@@ -114,22 +94,15 @@ fn plain_job_event_line(event: &JobEvent, label: &str) -> String {
     }
 }
 
-/// A job that came to rest on a cut turn, as its ending is announced.
 struct CutEnding {
     cuts: cairn_db::job_head::CutTurns,
-    /// It wrote an artifact before the cut, so what it returned stands.
     has_artifact: bool,
-    /// It was re-prompted for its `return` and that turn was cut too.
     abandoned: bool,
     parent_job_id: Option<String>,
-    /// A delegated packet's result target: its parent receives its task
-    /// result, which already says it was cut.
     packet_task: bool,
 }
 
 impl CutEnding {
-    /// The lifecycle line for this ending, or `None` when the plain line is
-    /// still true (a failure that was not the cut's).
     fn sentence(&self, event: &JobEvent, label: &str) -> Option<String> {
         use super::cut_turn::{cut_after_result, failed_on_cut, stopped_without_finishing};
         match event {
@@ -145,10 +118,7 @@ impl CutEnding {
         }
     }
 
-    /// Whether its parent is owed a direct notice: it returned nothing and no
-    /// task result will say so. This notice is the parent's one notice of the
-    /// cut, even when watchdog recovery gave up on it: the give-up's own filer
-    /// notice skips a parent that holds it ([`told_of_cut_conn`]).
+    // WHY: The watchdog's give-up notice skips a parent that already holds this cut's notice.
     fn owes_parent(&self) -> Option<&str> {
         (!self.has_artifact && !self.packet_task)
             .then_some(self.parent_job_id.as_deref())
@@ -213,15 +183,12 @@ async fn read_cut_ending_conn(
     }))
 }
 
-/// Whether `parent` holds the cut notice for `job_id`'s cut on `turn_id`.
 pub(crate) async fn told_of_cut_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     turn_id: &str,
     parent: &str,
 ) -> Result<bool, DbError> {
-    // Keyed on the one cut: a notice of an earlier cut, which the parent may
-    // have answered by resuming the child, says nothing about this one.
     let id = super::delivery::system_direct_once_message_id(&task_cut_key(job_id, turn_id));
     let mut rows = conn
         .query(
@@ -233,13 +200,10 @@ pub(crate) async fn told_of_cut_conn(
     Ok(rows.next().await?.is_some())
 }
 
-/// The idempotency key of a parent's notice that its child ended on a cut:
-/// one per cut a child rests on, so a replayed announcement is silent.
 fn task_cut_key(job_id: &str, turn_id: &str) -> String {
     format!("task-cut:{job_id}:{turn_id}")
 }
 
-/// Write the parent's cut notice once per `key`; returns whether it was new.
 async fn notify_parent_of_cut_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     parent_id: &str,
@@ -264,9 +228,6 @@ async fn notify_parent_of_cut_conn(
     Ok(inserted)
 }
 
-/// Tell a parent, once, that a child it is not receiving a task result from
-/// (a recipe node such as a review) stopped on a cut without returning
-/// anything. Its issue-channel line is otherwise all the parent would see.
 fn tell_parent_of_cut(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -316,9 +277,6 @@ struct JobContext {
     uri: Option<String>,
 }
 
-/// Resolve the database that owns a job (CAIRN-2197): the synced replica for a
-/// team job, the private DB for a local one. Best-effort — a closed team replica
-/// yields None and the (best-effort) lifecycle message is simply skipped.
 fn owning_db_for_job(orch: &Orchestrator, job_id: &str) -> Option<Arc<LocalDb>> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
@@ -345,10 +303,6 @@ async fn lookup_job_context_async(
     db.read(|conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
-            // The URI is the job's canonical home, never one rebuilt from its
-            // own segment: lifecycle messages ("X finished successfully") that
-            // advertised a sub-task at a top-level address sent downstream
-            // agents DMing a recipient that did not resolve.
             let mut rows = conn
                 .query(
                     "SELECT j.uri_segment, j.node_name, p.key, i.number, e.seq,
@@ -379,8 +333,6 @@ async fn lookup_job_context_async(
             };
             let thread_id = row.opt_text(7)?;
             drop(rows);
-            // The one job-to-home resolution, so a sub-task at any depth is
-            // advertised at the address that reaches it.
             let home = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
             let (channel_type, channel_id, uri) = if let Some(issue_number) = issue_number {
                 (
@@ -408,18 +360,15 @@ async fn lookup_job_context_async(
     .map_err(|error| format!("Failed to look up job message context: {error}"))
 }
 
-/// Emit a system message when a user creates a terminal for a job.
-/// Tells the agent about the terminal's URI so it can read output.
 pub fn emit_terminal_created(orch: &Orchestrator, job_id: &str, slug: &str, title: &str) {
     let Some(db) = owning_db_for_job(orch, job_id) else {
         return;
     };
     let ctx = match lookup_job_context(db.clone(), job_id) {
         Some(ctx) => ctx,
-        None => return, // No issue context — standalone job, skip
+        None => return,
     };
 
-    // Build terminal URI from node URI
     let terminal_uri = match &ctx.uri {
         Some(node_uri) => format!("{}/terminal/{}", node_uri, slug),
         None => return,
@@ -434,7 +383,7 @@ pub fn emit_terminal_created(orch: &Orchestrator, job_id: &str, slug: &str, titl
         &db,
         &ctx.channel_type,
         Some(&ctx.channel_id),
-        None, // No sender_run_id — user-initiated, all agents should see it
+        None,
         "system",
         &content,
     );
@@ -447,15 +396,13 @@ pub fn emit_terminal_created(orch: &Orchestrator, job_id: &str, slug: &str, titl
     }
 }
 
-/// Emit a system message when a user creates a REPL for a job. Tells the agent
-/// the slug it can send code into (the shared namespace) and the URI to read.
 pub fn emit_repl_created(orch: &Orchestrator, job_id: &str, slug: &str, interpreter: &str) {
     let Some(db) = owning_db_for_job(orch, job_id) else {
         return;
     };
     let ctx = match lookup_job_context(db.clone(), job_id) {
         Some(ctx) => ctx,
-        None => return, // No issue context — standalone job, skip
+        None => return,
     };
 
     let repl_uri = match &ctx.uri {
@@ -471,7 +418,7 @@ pub fn emit_repl_created(orch: &Orchestrator, job_id: &str, slug: &str, interpre
         &db,
         &ctx.channel_type,
         Some(&ctx.channel_id),
-        None, // No sender_run_id — user-initiated, all agents should see it
+        None,
         "system",
         &content,
     );
@@ -486,11 +433,6 @@ pub fn emit_repl_created(orch: &Orchestrator, job_id: &str, slug: &str, interpre
 
 #[cfg(test)]
 mod tests {
-    //! Pins the URI shape produced by lookup_job_context_async for jobs with a
-    //! parent (sub-tasks) vs without (top-level node jobs). emit_job_event and
-    //! emit_terminal_created both feed JobContext.uri into channel messages
-    //! that other agents try to DM, so the URI must round-trip back through
-    //! the message-target parser and recipient resolver.
 
     use super::*;
     use cairn_core_base::storage::LocalDb;
@@ -499,8 +441,6 @@ mod tests {
         cairn_core_base::storage::migrated_test_db("system-test.db").await
     }
 
-    /// Seed a top-level builder job at exec 1 + a sub-task `review` nested
-    /// under it. Returns (top_level_job_id, sub_task_job_id).
     async fn seed_node_and_subtask(db: &LocalDb) -> (String, String) {
         db.execute_script(
             "
@@ -521,9 +461,6 @@ mod tests {
         ("job-builder".to_string(), "job-review".to_string())
     }
 
-    /// A recipe child (a review) whose only turn the watchdog cut, with
-    /// nothing written: its lease saw the provider last 51 seconds before the
-    /// cut. The builder above it has a run to be told on.
     async fn seed_cut_review(db: &LocalDb) {
         seed_node_and_subtask(db).await;
         db.execute_script(
@@ -554,8 +491,6 @@ mod tests {
             .unwrap()
     }
 
-    /// A review cut with nothing written is never announced as finished, and
-    /// its builder is told once, by a notice a replay cannot repeat.
     #[tokio::test(flavor = "current_thread")]
     async fn a_cut_recipe_child_stopped_without_finishing_and_its_parent_is_told_once() {
         let db = migrated_db().await;
@@ -598,8 +533,6 @@ mod tests {
             .unwrap();
         assert_eq!(ids, vec!["reconcile:task-cut:job-review:t-cut".to_string()]);
 
-        // The notice answers this cut only: a later cut of the same child,
-        // after the parent resumed it, is still owed its own give-up notice.
         let told = |turn: &'static str| {
             db.read(move |conn| {
                 Box::pin(
@@ -611,8 +544,6 @@ mod tests {
         assert!(!told("t-later-cut").await.unwrap());
     }
 
-    /// A child that wrote its result and was cut afterwards keeps it: still
-    /// finished, with the cut named, and no notice owed.
     #[tokio::test(flavor = "current_thread")]
     async fn a_result_written_before_the_cut_stands() {
         let db = migrated_db().await;
@@ -634,7 +565,6 @@ mod tests {
         );
         assert_eq!(ending.owes_parent(), None);
 
-        // A successor that continued the cut leaves nothing to say.
         db.execute_script(
             "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
                                started_at, ended_at, created_at, updated_at)
@@ -686,9 +616,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn job_context_uri_round_trips_through_parse_uri() {
-        // Pins the contract that matters for messaging: the URI we advertise
-        // on lifecycle messages must parse back to a Task resource (or Node
-        // for top-level jobs) so parse_message_target can route a DM to it.
         let db = migrated_db().await;
         let (top, sub) = seed_node_and_subtask(&db).await;
 
@@ -749,9 +676,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn job_context_uri_is_none_for_job_without_uri_segment() {
-        // Defensive: jobs created before uri_segment became first-class store
-        // NULL there. The function should still return a JobContext with
-        // uri = None rather than failing.
         let db = migrated_db().await;
         db.execute_script(
             "

@@ -1,5 +1,3 @@
-//! Replacement context describes effects; it never quotes abandoned instructions.
-//! Only structured outcomes contribute success. Started calls are not receipts.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -38,7 +36,6 @@ pub struct EffectsNotice {
     pub continuing_child_job_ids: BTreeSet<String>,
     #[serde(skip)]
     created_child_job_ids: BTreeSet<String>,
-    /// Unknown owned work must settle before safe replacement admission.
     pub blocks_admission: bool,
 }
 
@@ -133,7 +130,6 @@ impl EffectsNotice {
             self.blocks_admission |= !finalized || pending;
             return;
         };
-        // Preview rows are proposals, not completed effects.
         if value.get("preview").and_then(Value::as_bool) == Some(true) {
             return;
         }
@@ -162,10 +158,7 @@ impl EffectsNotice {
         }
         if let Some(unsettled) = value.get("unsettled").and_then(Value::as_array) {
             for item in unsettled {
-                // A stopped write certifies an item it never reached, or only
-                // prepared, as not taken effect. Anything else (an item that
-                // was running, or one a restart cannot vouch for) may have
-                // taken effect before its receipt was lost.
+                // WHY: An interrupted write can have applied an item before losing its receipt.
                 let outcome = match item.get("state").and_then(Value::as_str) {
                     Some("not_started" | "not_applied") => EffectOutcome::Cancelled,
                     _ => EffectOutcome::Unknown,
@@ -206,8 +199,6 @@ fn safe_uuid(id: &str) -> bool {
         })
 }
 
-/// Target values choose only a fixed category. Paths and arbitrary resource
-/// slugs are never copied into generated context.
 fn category(item: &Value) -> EffectCategory {
     if item.get("kind").and_then(Value::as_str) == Some("file") {
         return EffectCategory::Files;
@@ -227,11 +218,6 @@ fn category(item: &Value) -> EffectCategory {
     }
 }
 
-/// The source includes all automatic successors through the settled head.
-/// The snapshot identifies affected events, regardless of display order.
-/// Retained calls still matter when their results are abandoned or unresolved.
-/// Read-only tools and pure streaming
-/// contribute nothing. Durable write receipts take precedence over lost replies.
 pub async fn collect_effects_notice(
     db: &LocalDb,
     job_id: &str,
@@ -309,8 +295,7 @@ pub async fn collect_effects_notice(
             match report {
                 Some((report, finalized)) => notice.write_report(&report, finalized),
                 None => {
-                    // A missing ledger does not prove that an external/file
-                    // action had no effect. No input or free-form error is read.
+                    // WHY: Missing ledger evidence does not prove an external or file action had no effect.
                     let outcome = results
                         .get(&(run_id.clone(), tool_id.clone()))
                         .copied()
@@ -457,7 +442,6 @@ mod tests {
                 }]}),
             ),
         ];
-        // The result can sort before the cut by timestamp and still be abandoned.
         source.swap(1, 2);
         let notice = collect_effects_notice(&db, "job", &source, &["cut".into(), "result".into()])
             .await

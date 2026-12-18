@@ -1,30 +1,3 @@
-//! Replace the latest delivered operator message in the same job.
-//!
-//! One operation moves through three durable stages in `message_replacements`:
-//! reserved, installed, failed. The journal owns the single editability
-//! predicate (latest ledger delivery, its revision, the job's history revision,
-//! no later operator input), and reservation, preparation and installation all
-//! ask it again, so they cannot disagree about which message is editable.
-//!
-//! 1. **Reserve** under the job's launch lock, capturing the canonical head turn.
-//!    A repeated request with the same idempotency key answers that operation's
-//!    current stage and does nothing else.
-//! 2. **Stop** the captured head outside the lock with confirmed call settlement,
-//!    then reacquire the lock and require the head, the session and the
-//!    reservation to be exactly what was captured. A send that lands meanwhile
-//!    has already failed the reservation in the transaction that accepted it;
-//!    sends are never queued behind an edit.
-//! 3. **Prepare** while reserved: the abandoned suffix, the effects notice, and
-//!    the continuation (a verified native rewind, or a cold seed of active
-//!    history before the cut). The unsafe-continuation bit is committed before
-//!    any native provider mutation. No corrected prompt is dispatched here.
-//! 4. **Install** in one transaction (`execution::jobs::replacement::install`),
-//!    then launch the installed turn through the ordinary funnel.
-//!
-//! Failure abandons rather than replays: the operation becomes `failed`, its
-//! draft is returned, and the old history stays active. A bit left set by a
-//! native preparation makes the next ordinary launch rebuild cold.
-
 use std::sync::Arc;
 
 use cairn_db::storage::message_replacements::{
@@ -44,7 +17,6 @@ use crate::models::{Event, Session};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 
-/// The message the operator may edit now, with its full editable source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditableDelivery {
@@ -56,8 +28,6 @@ pub struct EditableDelivery {
     pub source: String,
 }
 
-/// The transport constructs this from authenticated operator authority; actor
-/// identity is never accepted from the request body.
 #[derive(Debug, Clone)]
 pub struct ReplaceRequest {
     pub actor: cairn_common::identity::PrincipalRef,
@@ -69,8 +39,6 @@ pub struct ReplaceRequest {
     pub source: String,
 }
 
-/// `operation_id` is absent only when the request was refused before any
-/// operation was reserved; `draft` is the corrected text on every failure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceOutcome {
@@ -80,14 +48,12 @@ pub struct ReplaceOutcome {
     pub draft: Option<String>,
 }
 
-/// Only a complete structured source proves which part was authored text.
 pub(crate) fn editable_text(source_payload: &str) -> Option<String> {
     serde_json::from_str::<cairn_db::operator_deliveries::OperatorSource>(source_payload)
         .ok()
         .map(|source| source.text)
 }
 
-/// The target's source with only its authored text replaced.
 fn replacement_payload(source_payload: &str, text: &str) -> Option<String> {
     let mut source =
         serde_json::from_str::<cairn_db::operator_deliveries::OperatorSource>(source_payload)
@@ -106,7 +72,6 @@ fn owning_db(orch: &Orchestrator, job_id: &str) -> Result<Arc<LocalDb>, String> 
     })
 }
 
-/// The editable message, offered only to the principal who authored it.
 pub fn get_editable_operator_delivery(
     orch: &Orchestrator,
     job_id: &str,
@@ -139,9 +104,6 @@ pub fn get_editable_operator_delivery(
         }))
 }
 
-/// A replacement whose draft the operator can still recover after a reload or
-/// restart: reserved (the client polls it with the same key) or failed and not
-/// dismissed. `delivery` is the target as submitted, with its original source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingReplacement {
@@ -153,8 +115,6 @@ pub struct PendingReplacement {
     pub delivery: EditableDelivery,
 }
 
-/// Whether `operation` was requested by `actor`: the actor is part of the
-/// immutable request the transport authenticated.
 fn requested_by(
     operation: &ReplacementOperation,
     actor: &cairn_common::identity::PrincipalRef,
@@ -218,8 +178,6 @@ pub fn get_pending_operator_replacement(
     }))
 }
 
-/// Abandon a failed operation's draft. Idempotent; reserved and installed
-/// operations, and another principal's, are left untouched.
 pub fn dismiss_operator_replacement(
     orch: &Orchestrator,
     job_id: &str,
@@ -262,17 +220,9 @@ pub fn dismiss_operator_replacement(
     Ok(dismissed)
 }
 
-/// Jobs whose replacement is between reservation and its own launch. While a
-/// job is fenced every launch through the ordinary funnel refuses, so neither a
-/// send's flush nor an automatic successor can take ownership of the head being
-/// stopped, rewound and replaced. Sends are not held anywhere new: they stay in
-/// the existing queue (and have already failed the reservation), and the job is
-/// flushed when the fence lifts. Process-local, like the launch lock it
-/// complements; across a restart the reservation itself is abandoned.
 static FENCED_JOBS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Whether `job_id` is fenced by a replacement in progress.
 pub(crate) fn launch_fenced(job_id: &str) -> bool {
     FENCED_JOBS
         .lock()
@@ -280,11 +230,9 @@ pub(crate) fn launch_fenced(job_id: &str) -> bool {
         .contains(job_id)
 }
 
-/// Lifts its job's fence when dropped, on every exit path.
 struct Fence(String);
 
 impl Fence {
-    /// Raise the fence. The caller holds the job's launch lock.
     fn raise(job_id: &str) -> Self {
         FENCED_JOBS
             .lock()
@@ -303,7 +251,6 @@ impl Drop for Fence {
     }
 }
 
-/// Why a reserved operation could not install. Each becomes its failure code.
 enum Failure {
     Conflict(ReplacementConflict),
     Code(&'static str, String),
@@ -364,8 +311,6 @@ pub fn replace_operator_delivery(
     request: ReplaceRequest,
 ) -> Result<ReplaceOutcome, String> {
     let db = owning_db(orch, &request.job_id)?;
-    // A repeat of a request already accepted answers its current stage without
-    // waiting on the launch lock an in-flight replacement may hold.
     if let Some(prior) = operation_by_key(&db, &request)? {
         return Ok(if prior.request_payload == request_payload(&request) {
             outcome_of(&prior)
@@ -399,8 +344,6 @@ pub fn replace_operator_delivery(
                 request.job_id
             );
         }
-        // Never installed: whatever it holds for the successor run stops, and
-        // that run's bearer is revoked, since the run will never exist.
         crate::backends::claude_held::discard(orch, &request.job_id, &operation.id);
         let code = failure.code();
         let operation_id = operation.id.clone();
@@ -425,15 +368,6 @@ pub fn replace_operator_delivery(
     Ok(outcome_of(&current))
 }
 
-/// After a failed replacement lifts its fence, deliver the operator input the
-/// fence kept the ordinary flush from launching. An installed replacement
-/// needs none: its own launch claimed every queued item.
-///
-/// The reservation may also have blocked the queued launch of an earlier
-/// correction's turn, which admission then withdrew and kept pending, unbound.
-/// That turn is relaunched here, through the ordinary funnel under the launch
-/// lock, only while it is still the head owning the job's current correction;
-/// its launch claims any queued input too, so one launch serves both.
 fn deliver_held_input(orch: &Orchestrator, db: &Arc<LocalDb>, job_id: &str) {
     let lock = orch.job_launch_lock(job_id);
     let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -492,8 +426,6 @@ fn deliver_held_input(orch: &Orchestrator, db: &Arc<LocalDb>, job_id: &str) {
     }
 }
 
-/// Whether `job_id`'s head is a correction's pending turn no launch holds
-/// (withdrawn and kept), still owning the job's current correction.
 fn kept_correction_head(db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     let db = db.clone();
     let job_id = job_id.to_string();
@@ -593,8 +525,7 @@ fn current_session_id(db: &Arc<LocalDb>, job_id: &str) -> Result<Option<String>,
     })
 }
 
-// HTTP replay and pre-dispatch recovery have not established the replacement
-// adoption contract. Do not offer an edit that can silently duplicate its input.
+// WHY: Stateless replay cannot yet guarantee input will not be duplicated during adoption.
 fn replacement_backend_supported(db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     let db = db.clone();
     let job_id = job_id.to_string();
@@ -642,8 +573,7 @@ fn reserve(
         ));
     };
     let outcome = reserve_in(orch, db, request, head, session_id)?;
-    // Raised under the same launch lock that admitted the reservation, so no
-    // launch can slip between them.
+    // WHY: The reservation and fence must share launch authority so no turn can slip between them.
     let fence =
         matches!(outcome, ReserveOutcome::Reserved(_)).then(|| Fence::raise(&request.job_id));
     Ok((outcome, fence))
@@ -667,8 +597,6 @@ fn reserve_in(
             let head = head.clone();
             let session_id = session_id.clone();
             Box::pin(async move {
-                // The corrected source keeps every structured field of the
-                // target; only a target with editable text can be replaced.
                 let replacement = match cairn_db::operator_deliveries::latest_conn(
                     conn,
                     &request.job_id,
@@ -691,8 +619,6 @@ fn reserve_in(
                             }
                         }
                     }
-                    // Not the latest: reserve_conn answers an existing key or
-                    // reports which predicate failed, writing nothing.
                     _ => String::new(),
                 };
                 journal::reserve_conn(
@@ -727,8 +653,7 @@ fn drive(
     text: &str,
     fence: Fence,
 ) -> Result<(), Failure> {
-    // Stop outside launch authority: stopping takes the lock itself, and no
-    // database transaction is held across it.
+    // WHY: Stopping the captured turn acquires the launch lock itself.
     if let Some(run_id) = operation.captured_run_id.as_deref() {
         crate::orchestrator::lifecycle::stop_session_with_confirmed_call_settlement(
             orch,
@@ -741,8 +666,7 @@ fn drive(
     let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     revalidate(db, operation)?;
     let predecessor = load_session(db, &operation.old_session_id)?;
-    // The successor's run exists before installation only as this id, so a
-    // process prepared now is attributed to the run that will deliver it.
+    // WHY: A process prepared before installation must already be attributed to its eventual carrying run.
     let successor_run_id = cairn_common::ids::mint_child(&operation.job_id);
     let correction_id = cairn_common::ids::mint_child(&successor_run_id);
     let continuation = prepare(
@@ -787,9 +711,7 @@ fn drive(
         "db-change",
         serde_json::json!({"table": "events", "action": "insert", "runId": installed.run_id, "sessionId": installed.session_id}),
     );
-    // The launch lock is still held, so lifting the fence admits exactly this
-    // launch. Installed is final: a launch failure leaves the pending turn and
-    // its run for the ordinary launch paths, never another edit.
+    // WHY: Hold launch authority across fence release so only the installed launch can take the head.
     drop(fence);
     if let Err(error) =
         crate::execution::jobs::lifecycle::continue_job_launch_locked_for_replacement(
@@ -841,11 +763,6 @@ fn load_session(db: &Arc<LocalDb>, session_id: &str) -> Result<Session, Failure>
     .map_err(|error| Failure::Code("session_unavailable", error))
 }
 
-/// Everything the operation needs while still reserved, recorded on it before
-/// installation. Returns the continuation the installed turn will start with.
-/// End the predecessor's warm process: two processes must never hold one
-/// provider conversation. Idempotent, so it runs wherever the provider needs
-/// it gone (before a Claude rewind opens; after a Codex one reverts).
 fn release_predecessor(
     orch: &Orchestrator,
     operation: &ReplacementOperation,
@@ -962,8 +879,7 @@ fn prepare(
             "owned work from the abandoned response has not settled".into(),
         ));
     }
-    // A delivery-bound checkpoint can retain the spanning assistant event.
-    // Only the reconstructed earlier prefix represents this conservative cut.
+    // WHY: A delivery checkpoint may still contain the spanning assistant event; this cut needs an earlier prefix.
     let selection = if expanded_cut {
         RewindSelection::Cold(cairn_models::interface::rewind::ColdReason::MidTurn)
     } else {
@@ -1004,9 +920,6 @@ fn prepare(
     };
     use cairn_models::interface::rewind::RewindTakesEffect;
     let continuation = match selection {
-        // A revert-on-open rewind needs the predecessor's live provider
-        // control. Without one nothing can apply it, and nothing was mutated,
-        // so a message whose process has already gone stays editable cold.
         RewindSelection::Native(rewind)
             if rewind.takes_effect() == RewindTakesEffect::OnOpen
                 && !operation.captured_run_id.as_deref().is_some_and(|run_id| {
@@ -1020,8 +933,6 @@ fn prepare(
         RewindSelection::Native(rewind)
             if rewind.takes_effect() == RewindTakesEffect::OnFirstTurn =>
         {
-            // Composed now, while reserved, so a launch that finds the held
-            // process gone starts from exactly this prefix.
             let fallback_seed = seed()?;
             release_predecessor(orch, operation)?;
             mark_provider_unsafe(db, &operation.id)?;
@@ -1031,8 +942,6 @@ fn prepare(
                     rewind,
                     fallback_seed,
                 },
-                // Opening delivers nothing, so Claude's stored conversation is
-                // uncut and the message stays editable cold.
                 Err(error) => {
                     log::warn!(
                         "replacement {}: no held Claude process ({error}); replacing cold",
@@ -1103,7 +1012,6 @@ fn prepare(
     Ok(continuation)
 }
 
-/// The checkpoint recorded on the target delivery, bound to that delivery.
 fn checkpoint(
     db: &Arc<LocalDb>,
     operation: &ReplacementOperation,
@@ -1121,7 +1029,6 @@ fn checkpoint(
         .map_err(|error| error.to_string())
     })
     .map_err(|error| Failure::Code("prepare_failed", error))?;
-    // An unreadable checkpoint proves nothing, which selects the cold path.
     Ok(raw
         .and_then(|raw| serde_json::from_str::<ProviderCheckpoint>(&raw).ok())
         .map(|checkpoint| BoundCheckpoint {
@@ -1145,31 +1052,18 @@ fn live_conversation(predecessor: &Session) -> LiveConversation {
     }
 }
 
-/// What the boundary decision is about: the replaced delivery and the provider
-/// conversation it sits in.
 struct BoundaryScope<'a> {
     job_id: &'a str,
     delivery_id: &'a str,
     cut_item_ordinal: i64,
-    /// The head turn captured at reservation, which may be an automatic
-    /// successor with no events yet.
     captured_turn_id: &'a str,
-    /// The predecessor session's provider conversation.
     backend_id: Option<&'a str>,
 }
 
-/// Records a launch writes into a turn before its input that carry no
-/// conversation content: the system prompt, which every launch re-sends
-/// whole, and the CLI's init report. Anything else earlier in the turn is
-/// input the message followed.
 fn is_launch_bookkeeping(event: &Event) -> bool {
     is_launch_bookkeeping_type(&event.event_type)
 }
 
-/// Records a launch writes ahead of its input that are not conversation the
-/// provider received: the system prompt, the CLI's init, and the session
-/// boundary's continuity metadata. They neither put a message mid-turn nor
-/// make the history before a replaced message non-empty.
 pub fn is_launch_bookkeeping_type(event_type: &str) -> bool {
     matches!(
         event_type,
@@ -1191,9 +1085,6 @@ fn completely_reconstructed(
     )
 }
 
-/// What Cairn's own records say about the boundary, read only within the
-/// provider conversation the checkpoint would rewind: the sessions of this job
-/// that carried the predecessor's backend conversation id.
 fn boundary_evidence(
     db: &Arc<LocalDb>,
     scope: &BoundaryScope<'_>,
@@ -1242,8 +1133,6 @@ fn boundary_evidence(
     } else {
         DeliveryPosition::TurnOpening
     };
-    // The last turn before the target's own: a new run's launch records sit
-    // in the target turn ahead of its input.
     let preceding_turn = before
         .iter()
         .rev()
@@ -1312,9 +1201,6 @@ fn boundary_evidence(
     })
 }
 
-/// A tool call or result in any of the shapes a transcript stores it: its own
-/// `tool_use`/`tool_result` event, or the `toolUses` an assistant event carries.
-/// An unreadable payload counts as tool work, which only ever selects cold.
 fn event_has_tool_work(event: &Event) -> bool {
     if matches!(event.event_type.as_str(), "tool_use" | "tool_result") {
         return true;
@@ -1345,13 +1231,6 @@ fn mark_provider_unsafe(db: &Arc<LocalDb>, operation_id: &str) -> Result<(), Fai
     .map_err(|error| Failure::Code("prepare_failed", error))
 }
 
-/// Apply a verified rewind to the provider while the operation is reserved,
-/// with no input dispatched. Codex makes the cut durable on its settled live
-/// control, so an ordinary resume continues from it. Claude applies the cut
-/// only with the first input to a newly opened process; it requires that exact
-/// prepared process to survive installation, not an ordinary resume of the tip.
-/// The cold reason when a verified native boundary has no live provider
-/// control to rewind through.
 const NATIVE_CONTEXT_UNAVAILABLE: &str = "native_context_unavailable";
 
 fn prepare_native(
@@ -1375,8 +1254,6 @@ fn prepare_native(
     ))
 }
 
-/// Open and hold the Claude process the successor run `run_id` will adopt,
-/// positioned at `rewind` and given nothing.
 fn hold_claude(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -1412,9 +1289,6 @@ mod boundary_tests {
     use cairn_core_base::storage::events::Reconstruction;
     use cairn_models::interface::rewind::CodexHistoryMode;
 
-    /// Two exchanges in one provider conversation `S`, each in its own run as
-    /// a resumed launch writes them: the system prompt and the CLI's init ahead
-    /// of the operator's input. `u2` is the replaced delivery.
     async fn opening_fixture(name: &str) -> Arc<LocalDb> {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(
@@ -1445,9 +1319,6 @@ mod boundary_tests {
         Arc::new(db)
     }
 
-    /// The evidence production preparation reads for replacing `u2`, from the
-    /// canonical history reader, after `edit` (which stands in for what the
-    /// reader would report about an archived event).
     async fn evidence(
         db: &Arc<LocalDb>,
         captured_turn_id: &str,
@@ -1535,9 +1406,6 @@ mod boundary_tests {
 
     use cairn_models::interface::rewind::ColdReason;
 
-    /// A resumed run's launch records ahead of its input neither make the
-    /// message mid-turn nor stand in for the turn before it, so an ordinary
-    /// opening after a completed exchange selects each provider's rewind.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ordinary_opening_after_a_completed_exchange_selects_native() {
         let db = opening_fixture("boundary_opening").await;
@@ -1575,11 +1443,6 @@ mod boundary_tests {
         assert_eq!(cold(&evidence), [ColdReason::MidTurn; 2]);
     }
 
-    /// A session boundary is launch bookkeeping like the prompt and init: ahead
-    /// of a session's first input it leaves that input the conversation's
-    /// start, ahead of a later turn's input it leaves that input the turn's
-    /// opening, and anything the provider saw between it and the input still
-    /// makes the input mid-turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_session_boundary_ahead_of_an_input_is_launch_bookkeeping() {
         const BOUNDARY: &str = "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
@@ -1624,8 +1487,6 @@ mod boundary_tests {
         }
     }
 
-    /// The captured head is an automatic successor the stop interrupted
-    /// before it wrote anything: the abandoned suffix is not all completed.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_interrupted_automatic_successor_goes_cold() {
         let db = opening_fixture("boundary_successor").await;
@@ -1643,8 +1504,6 @@ mod boundary_tests {
         );
     }
 
-    /// An event the decision reads that was not reconstructed completely
-    /// proves nothing; one outside its scope does not matter.
     #[tokio::test(flavor = "multi_thread")]
     async fn incomplete_boundary_source_goes_cold() {
         let db = opening_fixture("boundary_source").await;

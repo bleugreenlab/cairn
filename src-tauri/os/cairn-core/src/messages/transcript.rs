@@ -1,13 +1,3 @@
-//! Insert `system:message` transcript events for messages delivered to a run.
-//!
-//! Both injection paths for queued direct messages and the channel-cursor pull
-//! in the Claude hook record a transcript event per delivered message so the
-//! UI's transcript view shows cross-agent communication. This module exposes
-//! the shared writer so the Tauri hook handler (server.rs) and the cairn-core
-//! `dispatch_tool` augmentation both use the same code path — historically
-//! only the hook recorded events, which left Codex tool-result augmentations
-//! invisible in the transcript and split Claude's record between paths.
-
 use crate::agent_process::stream::TranscriptEvent;
 use crate::messages::queued::QueuedMessage;
 use crate::messages::side_channel::SideChannelNotice;
@@ -19,39 +9,20 @@ use cairn_db::turso::params;
 use cairn_session::agent_process::stream::TranscriptJson;
 use std::sync::Arc;
 
-/// A transcript event a delivery recorded. Its `sequence` addresses it as
-/// `{home}/chat/{run_seq}/{sequence}`, which reads the event whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecordedEvent {
     pub(crate) id: String,
     pub(crate) sequence: i32,
 }
 
-/// What became of the carrying event for a set of claimed attention pushes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PushCarry {
-    /// The event landed and every push is stamped delivered by it.
     Carried(RecordedEvent),
-    /// Another delivery stamped at least one of the pushes first, so nothing
-    /// was written and the rest stay pending.
     Lost,
-    /// At least one push was superseded in place after it was rendered, so
-    /// nothing was written: the rendered text is no longer the row's content,
-    /// and stamping it would spend the newer generation unseen. Every push
-    /// stays pending, the superseded one at its newer generation.
     Superseded,
-    /// The write failed (logged) and every push stays pending.
     Failed,
 }
 
-/// Persist a single carrying event for drained attention pushes and stamp each
-/// push delivered by it, atomically (CAIRN-1881). Used by the busy-agent
-/// event-boundary drain in `dispatch`: the pushes are just another source
-/// feeding the same transcript-event + reminder sink as directs and side-channel
-/// notices. `resolved` is the whole text each push renders to, joined, so the
-/// event reads every original even when `by_reference` names pushes whose
-/// reminder only pointed here. Best-effort: an insert failure is logged and
-/// leaves the pushes pending to redeliver.
 pub(crate) async fn insert_attention_push_events(
     orch: &Orchestrator,
     run_id: &str,
@@ -69,8 +40,6 @@ pub(crate) async fn insert_attention_push_events(
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp() as i32;
     let event_id = ids::mint_child(run_id);
-    // Visible wakes use the wake-card projection; agent-only deliveries retain
-    // an internal carrying event. Both keep the resolved markdown and receipt.
     let summary = crate::orchestrator::attention_push::push_event_content_json_with_resolutions(
         &db, pushes, &resolved,
     )
@@ -145,7 +114,6 @@ pub(crate) async fn insert_attention_push_events(
     }
 }
 
-/// Ordered source items captured before joining the transport prompt.
 pub(crate) fn push_delivery_items(
     pushes: &[crate::orchestrator::attention_push::Push],
     resolved_items: &[cairn_attention::delivery::RenderedPush],
@@ -175,7 +143,6 @@ pub(crate) fn push_delivery_items(
     )
 }
 
-/// Mark a delivery receipt as having gone by reference to its own event.
 fn mark_by_reference(raw: &mut Option<serde_json::Value>) {
     match raw {
         Some(serde_json::Value::Object(map)) => {
@@ -185,8 +152,6 @@ fn mark_by_reference(raw: &mut Option<serde_json::Value>) {
     }
 }
 
-/// Record what lifted a native Codex goal pause: the job's admission or the
-/// durable condition that owned it.
 pub(crate) fn insert_goal_reactivated_sync(
     orch: &Orchestrator,
     run_id: &str,
@@ -225,7 +190,6 @@ pub(crate) fn insert_goal_reactivated_sync(
     Ok(())
 }
 
-/// Keep refused releases observable without withholding their result delivery.
 pub(crate) fn insert_goal_release_refused_sync(
     orch: &Orchestrator,
     run_id: &str,
@@ -269,14 +233,7 @@ pub(crate) fn insert_goal_release_refused_sync(
     Ok(())
 }
 
-/// Insert the one quiet marker that explains a process/session continuity seam.
-/// Its content is intentionally empty: transcript surfaces render the structured
-/// metadata as a rule, while raw readers can still inspect the exact transition.
-///
-/// `created_at` is the caller's stamp, not a fresh clock read: the boundary
-/// opens a batch (the seed and opening input that follow it) written at one
-/// captured second, and chronological readers order by `(created_at, rowid)`.
-/// A later clock here would sort the divider behind the very events it opens.
+// WHY: The divider shares the opening batch's timestamp so timestamp-ordered readers do not place it after the seed.
 pub(crate) fn insert_session_boundary_sync(
     orch: &Orchestrator,
     run_id: &str,
@@ -325,10 +282,6 @@ pub(crate) fn insert_session_boundary_sync(
     .map(|_| ())
 }
 
-/// Record what an operator Compact tore down, on the session it tore down.
-///
-/// `content` is the readable summary the transcript shows; `raw` carries the
-/// same counts as data.
 pub(crate) fn insert_operator_compact_event_sync(
     orch: &Orchestrator,
     run_id: &str,
@@ -377,20 +330,7 @@ pub(crate) fn insert_operator_compact_event_sync(
     .map(|_| ())
 }
 
-/// Write a session boundary on an existing connection, so it can join the
-/// transaction that performs the transition it marks.
-///
-/// `events`, `jobs`, and `sessions` are all `TableScope::ProjectScoped`, so a
-/// run and its job resolve to one database and the boundary is not separated
-/// from the rotation it describes by any routing seam. Writing it inside that
-/// transaction is what makes "exactly one boundary per replacement" a property
-/// of the write rather than of a retry: no committed rotation lacks its marker,
-/// and no marker survives a rotation that rolled back.
-///
-/// The emit is deliberately NOT taken here. A notification sent from inside the
-/// transaction would announce a boundary a reader could not yet see, and would
-/// be a lie outright if the transaction then failed; the rotation seam emits
-/// once, after its commit.
+// WHY: The divider commits with the rotation; that caller notifies readers only after commit.
 pub(crate) async fn insert_session_boundary_conn(
     conn: &cairn_db::storage::TrackedConnection,
     run_id: &str,
@@ -429,7 +369,6 @@ pub(crate) async fn insert_session_boundary_conn(
     Ok(())
 }
 
-/// A transcript event Cairn writes itself: no tokens, cost, or parent tool use.
 fn quiet_event(
     event_id: &str,
     run_id: &str,
@@ -459,9 +398,6 @@ fn quiet_event(
     }
 }
 
-/// Record `content` whole as a `system:message` transcript event of `run_id`
-/// and return the address that reads it back: where a result too large for its
-/// client continues when it has no other durable home.
 pub async fn record_full_result(
     orch: &Orchestrator,
     run_id: &str,
@@ -520,7 +456,6 @@ pub async fn record_full_result(
         .ok_or_else(|| "the recorded event has no address".to_string())
 }
 
-/// Insert a general quiet system message with structured metadata.
 pub(crate) fn insert_system_message_sync(
     orch: &Orchestrator,
     run_id: &str,
@@ -569,12 +504,6 @@ pub(crate) fn insert_system_message_sync(
     Ok(())
 }
 
-/// Insert the transcript event for one delivered queued message: a `user` event
-/// for the user's own follow-up, so it shows as a normal "You" block, and a
-/// `system:message` for anything else. Used by the tool-boundary `steer`
-/// delivery path in `dispatch`. `by_reference` records that the reminder
-/// pointed at this event instead of carrying the message. `None` when the
-/// insert failed (logged).
 pub(crate) async fn insert_queued_user_event(
     orch: &Orchestrator,
     run_id: &str,
@@ -624,7 +553,6 @@ pub(crate) async fn insert_queued_user_event(
     }
 }
 
-/// Render side-channel notices for model prompt injection.
 pub(crate) fn render_side_channel_prompt_block(notices: &[SideChannelNotice]) -> String {
     notices
         .iter()
@@ -633,9 +561,6 @@ pub(crate) fn render_side_channel_prompt_block(notices: &[SideChannelNotice]) ->
         .join("\n\n")
 }
 
-/// Insert the `system:message` event for one delivered side-channel notice.
-/// `by_reference` records that the reminder pointed at this event instead of
-/// carrying the notice. `None` when the insert failed (logged).
 pub(crate) async fn insert_side_channel_event(
     orch: &Orchestrator,
     run_id: &str,
@@ -700,8 +625,6 @@ pub(crate) async fn insert_side_channel_event(
     }
 }
 
-/// Synchronous counterpart for resume-prompt construction, where the notices
-/// must be claimed and recorded before the backend receives the next turn.
 pub(crate) fn insert_side_channel_events_sync(
     orch: &Orchestrator,
     run_id: &str,
@@ -798,10 +721,7 @@ fn insert_system_event_sync(
         .map_err(|error| error.to_string())
     })?;
 
-    // Emit the scoped `events` db-change AFTER the write commits — see the async
-    // twin `insert_system_event`. `event_db_change_for_run` runs its own
-    // `run_db_blocking` issue-id lookup, executed sequentially here (never nested
-    // inside the write transaction).
+    // WHY: Resolving the change's issue scope opens a separate database read; notify after commit.
     let _ = emitter.emit(
         "db-change",
         crate::notify::event_db_change_for_run(
@@ -814,13 +734,9 @@ fn insert_system_event_sync(
     Ok(())
 }
 
-/// What became of one [`insert_system_event`].
 enum SystemEventInsert {
-    /// The event landed at this sequence, and every carried push is stamped.
     Inserted(i32),
-    /// A carried push was already delivered or retired by someone else.
     Spent,
-    /// A carried push was superseded in place after it was rendered.
     Superseded,
 }
 
@@ -833,11 +749,6 @@ impl SystemEventInsert {
     }
 }
 
-/// Insert one event and return its sequence in the run. When it carries
-/// pushes, each is stamped delivered by it in the same transaction, at the
-/// generation that was rendered. If any is already spent, or has moved on to a
-/// newer generation, nothing is written: the event exists to carry exactly what
-/// the agent is shown.
 #[allow(clippy::too_many_arguments)]
 async fn insert_system_event(
     db: &Arc<LocalDb>,
@@ -893,9 +804,6 @@ async fn insert_system_event(
                     return Ok(SystemEventInsert::Superseded);
                 }
                 insert_event_conn(conn, &event).await?;
-                // CAIRN-1881: when this event carries attention pushes, stamp each
-                // delivered by it inside the same transaction as the INSERT. Roll
-                // back together → the push redelivers.
                 crate::orchestrator::attention_push::stamp_delivered_conn(conn, &pushes, &event.id)
                     .await?;
                 for (ordinal, push) in pushes.iter().enumerate() {
@@ -925,11 +833,7 @@ async fn insert_system_event(
         return Ok(outcome);
     };
 
-    // Emit the scoped `events` db-change AFTER the write transaction commits
-    // (never inside it). The live chat transcript's incremental delta cache is
-    // invalidated only by scoped `events` db-changes, so a boundary-delivered
-    // insert that skips the emit strands the transcript until the next turn
-    // boundary (invariant in notify.rs; CAIRN-2558).
+    // WHY: The scoped notification invalidates the transcript cache and must not expose an uncommitted event.
     let _ = emitter.emit(
         "db-change",
         crate::notify::event_db_change_for_run(
@@ -942,9 +846,6 @@ async fn insert_system_event(
     Ok(SystemEventInsert::Inserted(sequence))
 }
 
-/// Look up `(session_id, run_id)` for the calling run. Useful for the dispatch
-/// augmentation path, which has run_id from the request but needs the
-/// session_id to attach the transcript event to the right session.
 pub(crate) async fn run_session_for_event(db: &LocalDb, run_id: &str) -> Option<String> {
     let run_id = run_id.to_string();
     db.read(|conn| {
@@ -964,7 +865,6 @@ pub(crate) async fn run_session_for_event(db: &LocalDb, run_id: &str) -> Option<
     .flatten()
 }
 
-/// The readable address of `event_seq` in a run's transcript.
 pub async fn build_current_event_uri(
     db: &cairn_core_base::storage::LocalDb,
     run_id: &str,
@@ -995,7 +895,6 @@ pub async fn build_current_event_uri(
             else {
                 return Ok(None);
             };
-            // The run's stored ordinal, the key its chat address resolves by.
             let mut run_seq_rows = conn
                 .query("SELECT run_seq FROM runs WHERE id = ?1", (run_id.as_str(),))
                 .await?;
@@ -1029,8 +928,6 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::tempdir;
 
-    /// Records emitted events behind a shared `Arc` handle so a test can inspect
-    /// them after the emitter has been moved into `Services`.
     #[derive(Clone, Default)]
     struct RecordingEmitter {
         events: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
@@ -1072,8 +969,6 @@ mod tests {
         )
     }
 
-    /// Seed a project/issue/execution/job/run so `owning_db_for_run` resolves and
-    /// `event_db_change_for_run`'s issue-id lookup returns `issue-1`.
     async fn seed_run(db: &LocalDb, run_id: &str) {
         let run_id = run_id.to_string();
         db.write(|conn| {
@@ -1089,7 +984,6 @@ mod tests {
         }).await.unwrap();
     }
 
-    /// The scoped `events` db-changes emitted so far.
     fn events_changes(
         events: &Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     ) -> Vec<serde_json::Value> {
@@ -1409,7 +1303,6 @@ mod tests {
         }
     }
 
-    /// Content and delivery state of the one row for `key`, newest first.
     async fn push_rows(db: &LocalDb, key: &str) -> Vec<(String, String, i64, Option<String>)> {
         let key = key.to_string();
         db.read(|conn| {
@@ -1434,11 +1327,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The boundary drain reads a push, renders it (an await that a resolved PR
-    /// or diff makes long), and only then carries it. A same-key supersession
-    /// landing inside that window rewrites the row in place. The carry must not
-    /// seal the newer generation with the older text: nothing is written, the
-    /// newer content stays pending, and the next drain delivers it.
     #[tokio::test]
     async fn a_push_superseded_while_rendering_is_not_stamped_and_rides_the_next_drain() {
         use crate::orchestrator::attention_push::{list_pending, push};
@@ -1457,12 +1345,10 @@ mod tests {
         .await
         .unwrap();
 
-        // The drainer reads generation 1 and suspends at its render.
         let rendered = list_pending(&db, "job-1").await.unwrap();
         assert_eq!(rendered.len(), 1);
         assert_eq!(rendered[0].generation, 1);
 
-        // The supersession lands meanwhile: same row, generation 2.
         let (superseding_id, _) = push(
             &db,
             "job-1",
@@ -1491,7 +1377,6 @@ mod tests {
             "generation 2 is still pending, not spent by the stale render"
         );
 
-        // The next drain reads generation 2 and delivers its content.
         let next = list_pending(&db, "job-1").await.unwrap();
         assert_eq!(next[0].content_ref, "cairn://p/proj/42?second");
         let PushCarry::Carried(event) = insert_attention_push_events(
@@ -1513,9 +1398,6 @@ mod tests {
         assert!(list_pending(&db, "job-1").await.unwrap().is_empty());
     }
 
-    /// The other ordering: the stamp lands before the supersession. Generation 1
-    /// is delivered with the text that was rendered, and the newer push, finding
-    /// no pending row to supersede, starts a fresh one.
     #[tokio::test]
     async fn a_supersession_after_the_stamp_starts_a_fresh_pending_row() {
         use crate::orchestrator::attention_push::{list_pending, push};
@@ -1568,9 +1450,6 @@ mod tests {
         );
     }
 
-    /// The opening batch of a run (boundary, seed, trigger) carries one stamp,
-    /// so the chronological reader and the sequence reader agree on its order.
-    /// The fixture run was created at second 1, far from any wall clock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_opening_boundary_keeps_the_runs_stamp_and_sorts_before_its_seed() {
         use crate::transcripts::history::{load_job_history, HistoryMode};
