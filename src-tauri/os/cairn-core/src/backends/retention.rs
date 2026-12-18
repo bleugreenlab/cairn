@@ -1,18 +1,3 @@
-//! Zero data retention at the provider boundary.
-//!
-//! [`RetentionPolicy`] is shared by selection and launch. Selection filters
-//! on the workspace floor; [`admit`] makes the final decision for each call
-//! before anything is sent. The launch gate runs it for every completion and
-//! session, and the decide and embed doors run it before they build a route,
-//! so no request reaches a provider without it. What it admitted rides in the
-//! sealed [`super::Admitted`] proof, which a backend needs to send anything at
-//! all; OpenRouter turns it into `provider.zdr` on the request.
-//!
-//! Whether a provider can meet the requirement is that backend's own answer
-//! ([`super::AgentBackend::zero_data_retention`]), unless the operator
-//! declared the provider zero-retention in `zeroDataRetentionProviders`.
-//! A provider that cannot meet it is refused naming the offers that can.
-
 use cairn_models::interface::retention::{
     zdr_required_by, RequiredBy, Requirements, ZdrBasis, ZeroDataRetention,
 };
@@ -23,36 +8,25 @@ use super::{backend_for_name, AgentBackend};
 use crate::execution::model_selection::{LaunchRequirements, RuledOut};
 use crate::orchestrator::Orchestrator;
 
-/// How many offers a refusal names as the ones that can serve with zero
-/// retention.
 const ALTERNATIVES_NAMED: usize = 3;
 
-/// How a backend meets a zero-data-retention requirement for one model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZdrMet {
     pub basis: ZdrBasis,
-    /// The basis as a sentence the reply carries.
     pub detail: String,
-    /// Endpoint slugs the request must route around to keep the guarantee
-    /// (OpenRouter's Safety Retention endpoints for the model).
     pub exclude: Vec<String>,
 }
 
-/// A requirement as admitted for one call: what the reply states, and what
-/// the request must carry to keep it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ZdrAdmission {
     pub(crate) report: ZeroDataRetention,
     pub(crate) exclude: Vec<String>,
 }
 
-/// The providers the operator declared zero-retention.
 fn declared(orch: &Orchestrator) -> Vec<String> {
     crate::config::settings::load_zero_data_retention_providers(&orch.config_dir)
 }
 
-/// Whether `model` on `provider` keeps no data, by declaration or by its
-/// backend's own answer.
 fn meets(
     orch: &Orchestrator,
     declared: &[String],
@@ -157,10 +131,6 @@ impl LaunchRequirements for WorkspaceRetention<'_> {
     }
 }
 
-/// Decide `requirements` for a call of `model` on `provider` (served by
-/// `backend`) for `verb`: `Ok(None)` when nothing requires zero retention of
-/// it, the admission when the provider can keep it, and otherwise the
-/// refusal, which names the offers serving `verb` that could.
 pub(crate) fn admit(
     orch: &Orchestrator,
     provider: &str,
@@ -196,9 +166,6 @@ pub(crate) fn admit(
     }
 }
 
-/// The offers serving `verb` in scope that can serve with zero retention,
-/// named `provider/model`, less the one refused: at most
-/// [`ALTERNATIVES_NAMED`], then how many more.
 fn alternatives(
     orch: &Orchestrator,
     declared: &[String],
@@ -242,14 +209,10 @@ fn alternatives(
     named
 }
 
-/// The refusal of every backend that keeps no checkable guarantee.
 pub(crate) fn no_guarantee(name: &str) -> String {
     format!("{name} offers no zero-data-retention guarantee Cairn can check")
 }
 
-/// A custom endpoint's answer: met when its host is this machine or a private
-/// network, since then the operator runs it; refused for a public host, which
-/// may as well be a third party's hosted API.
 pub(crate) fn private_endpoint(name: &str, base_url: &str) -> Result<ZdrMet, String> {
     let host = reqwest::Url::parse(base_url)
         .ok()
@@ -267,12 +230,9 @@ pub(crate) fn private_endpoint(name: &str, base_url: &str) -> Result<ZdrMet, Str
     }
 }
 
-/// What tests of every verb share: OpenRouter's ZDR list as a script, and a
-/// workspace with OpenRouter installed on a key.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod fixtures {
-    // Only `install_openrouter` is shared beyond this crate's own tests, so the
-    // rest reads as unused in a `test-utils` build.
+    // WHY: Only install_openrouter is called outside this crate's tests; the other fixtures are unused in a test-utils build.
     #![cfg_attr(not(test), allow(dead_code))]
     use std::sync::Arc;
 
@@ -282,7 +242,6 @@ pub mod fixtures {
     use crate::models::UpdateSettings;
     use crate::orchestrator::Orchestrator;
 
-    /// A ZDR list read from a script, or an unreachable one.
     pub struct Scripted(Result<Vec<ZdrEndpoint>, String>);
 
     impl ZdrSource for Scripted {
@@ -291,10 +250,8 @@ pub mod fixtures {
         }
     }
 
-    /// One row of the list: `(model, provider, tag, safety_retention)`.
     pub type Row<'a> = (&'a str, &'a str, &'a str, bool);
 
-    /// `orch` reads `rows` as OpenRouter's ZDR list.
     pub fn zdr_list(orch: &mut Orchestrator, rows: &[Row<'_>]) {
         let endpoints = rows
             .iter()
@@ -308,7 +265,6 @@ pub mod fixtures {
         set_source(orch, Ok(endpoints));
     }
 
-    /// `orch` cannot read OpenRouter's ZDR list.
     pub fn unreadable_zdr_list(orch: &mut Orchestrator) {
         set_source(orch, Err("OpenRouter is unreachable".to_string()));
     }
@@ -321,7 +277,6 @@ pub mod fixtures {
         orch.set_models_runtime_for_test(runtime);
     }
 
-    /// Install OpenRouter in `orch` on the key `sk-or-test`.
     pub fn install_openrouter(orch: &Orchestrator) {
         let mut enabled = orch.enabled_providers();
         enabled.push("openrouter".to_string());
@@ -341,7 +296,6 @@ pub mod fixtures {
         .unwrap();
     }
 
-    /// Turn the workspace's OpenRouter zero-retention setting on.
     pub fn require_zdr_of_openrouter(orch: &Orchestrator) {
         orch.update_settings(UpdateSettings {
             openrouter_routing: Some(crate::models::OpenRouterRouting {
@@ -353,8 +307,6 @@ pub mod fixtures {
         .unwrap();
     }
 
-    /// Declare `providers` zero-retention, as an operator does in
-    /// settings.yaml.
     pub fn declare_zero_retention(orch: &Orchestrator, providers: &[&str]) {
         let path = crate::config::settings::get_settings_path(&orch.config_dir);
         let mut text = std::fs::read_to_string(&path).unwrap_or_default();

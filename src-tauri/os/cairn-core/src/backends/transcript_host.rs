@@ -1,4 +1,3 @@
-//! Transcript publication shared by native session drivers.
 use crate::orchestrator::Orchestrator;
 use crate::transcripts::stream_store::{finalize_stream_emit, process_post_commit_outbox};
 use cairn_core_base::storage::LocalDb;
@@ -14,9 +13,8 @@ pub(super) struct SessionTranscriptHost {
     pub(super) session_id: Option<String>,
     pub(super) run_db: Arc<LocalDb>,
 }
-/// The provider returns its normalized result text, not Cairn's read envelope.
-/// Join by the provider call id inside the run and persist metadata separately
-/// from the result string used by Raw and by transcript replay.
+// WHY: The provider echoes normalized result text, not Cairn's read envelope.
+// Attach metadata out of band without replacing the replayed result.
 pub(super) fn attach_read_sections(orch: &Orchestrator, event: &mut EventInsert) {
     if event.event_type != "tool_result" {
         return;
@@ -92,10 +90,6 @@ impl TranscriptHost for SessionTranscriptHost {
         let orch = &self.orch;
         let session_id = self.session_id.clone();
         {
-            // Embed events for vibe coloring (agent content) and
-            // session position (user / agent / change feeds).
-            // Position needs a session id to key on; without one
-            // we still color agent events.
             if let Some(session) = session_id.as_deref() {
                 match event_type {
                     "assistant" => {

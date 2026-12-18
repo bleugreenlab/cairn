@@ -1,13 +1,3 @@
-//! The host's half of Claude transcript retention
-//! (`cairn_session::backends::claude_transcript_retention`): what Cairn's
-//! session rows say about each conversation id the stores hold, and the
-//! schedule passes run on (`Orchestrator::spawn_claude_transcript_retention`).
-//!
-//! A pass starts from the records on disk and looks each id up, so its work is
-//! proportional to what the stores still hold rather than to every session
-//! ever closed. It reads every database and deletes nothing unless every read
-//! succeeded.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,27 +9,18 @@ pub(crate) use cairn_session::backends::claude_transcript_retention::*;
 use crate::sessions::queries::reopenable_close_reason;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// How many ids one lookup binds.
 pub(crate) const LOOKUP_BATCH: usize = 200;
 
-/// How long one pass may spend deleting.
 pub(crate) const PASS_BUDGET: Duration = Duration::from_secs(5 * 60);
 
-/// The wait after a pass its budget cut short.
 pub(crate) const BACKLOG_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
-/// The wait after a pass that finished.
 pub(crate) const STEADY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// A successor that has not launched (no confirmed conversation of its own)
-/// and is not closed: its first launch may still fork `s`.
 const UNLAUNCHED_CHILD: &str = "EXISTS(SELECT 1 FROM sessions c
            WHERE c.parent_session_id = s.id AND c.backend_id IS NULL AND c.status != 'closed')";
 
-/// The session facts for `n` conversation ids bound as `?1..?n`: every row
-/// whose confirmed `backend_id` is one of them, and every row not yet
-/// confirmed whose own id is one of them (a Claude session writes its record
-/// under its prescribed id before `backend_id` is confirmed).
+// WHY: The CLI can write under the prescribed id before it confirms the conversation.
 pub(crate) fn facts_sql(n: usize) -> String {
     let ids = (1..=n)
         .map(|index| format!("?{index}"))
@@ -54,7 +35,6 @@ pub(crate) fn facts_sql(n: usize) -> String {
     )
 }
 
-/// One database's facts for `ids`, as `(conversation id, facts)` rows.
 pub(crate) async fn session_facts(
     db: &LocalDb,
     ids: &[String],
@@ -81,8 +61,6 @@ pub(crate) async fn session_facts(
     .await
 }
 
-/// The facts for `ids` across every database, merged by id, or the first
-/// read that failed: a pass that cannot see every database deletes nothing.
 pub(crate) async fn facts_across(
     dbs: &[Arc<LocalDb>],
     ids: &[String],
@@ -105,7 +83,6 @@ fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-/// The pass's `claude_transcript_retention` runner-event detail.
 pub(crate) fn event_detail(report: &RetentionReport) -> serde_json::Value {
     serde_json::json!({
         "dry_run": report.dry_run,
@@ -128,7 +105,6 @@ pub(crate) fn event_detail(report: &RetentionReport) -> serde_json::Value {
     })
 }
 
-/// The pass in one line.
 pub(crate) fn summary(report: &RetentionReport) -> String {
     let kept = report
         .kept
@@ -196,7 +172,6 @@ mod tests {
     async fn the_lookup_finds_confirmed_and_unconfirmed_sessions_and_live_children() {
         let db =
             Arc::new(cairn_core_base::storage::migrated_test_db("claude-retention-facts").await);
-        // A: a rotation closure whose successor is closed without launching.
         session(
             &db,
             "s-a",
@@ -217,7 +192,6 @@ mod tests {
             Some("s-a"),
         )
         .await;
-        // B: a merge closure whose reopen successor has not launched yet.
         session(
             &db,
             "s-b",
@@ -229,9 +203,7 @@ mod tests {
         )
         .await;
         session(&db, "s-b-child", "open", None, None, None, Some("s-b")).await;
-        // C: an open session not yet confirmed, its record under its own id.
         session(&db, C, "open", None, None, None, None).await;
-        // D: two rows sharing one conversation (a rewind).
         session(
             &db,
             "s-d1",

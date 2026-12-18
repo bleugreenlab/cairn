@@ -1,24 +1,4 @@
-//! The launch doors: the only way a session or a completion reaches a backend.
-//!
-//! Each door asks the cairn-models facet whether the named model serves the
-//! verb it is about to be launched for ([`CatalogProvider::admit`]), and hands
-//! the backend proof that it asked. [`AgentBackend::start_session`] and
-//! [`AgentBackend::complete`] require that proof, and only this module can mint
-//! it, so a launch path that skips the gate does not compile.
-//!
-//! The gate builds the launching provider's record directly
-//! ([`Orchestrator::catalog_provider`]) rather than looking it up among the
-//! installed providers: whether a provider is installed is enforced where it
-//! always was, and is not this gate's question.
-//!
-//! The same gate decides a call's zero-data-retention requirement
-//! ([`super::retention::admit`]), and the proof carries what it admitted, so a
-//! backend that routes by retention (OpenRouter) sends the routing preference
-//! on every request, and a requirement nothing can meet is refused before any
-//! request. Decide and embed choose their offer through the catalog rather
-//! than this door; [`admit_route`] is their half of the same gate.
-//!
-//! [`CatalogProvider::admit`]: cairn_models::interface::CatalogProvider::admit
+// WHY: Installed-provider policy is enforced by the callers. This gate checks the named provider's verb without filtering against the installed catalog.
 
 use cairn_models::interface::retention::Requirements;
 use cairn_models::interface::{NoOffer, SelectedOffer};
@@ -28,25 +8,16 @@ use super::retention::ZdrAdmission;
 use super::{AgentBackend, CompletionFailure, CompletionOutcome, CompletionRequest, SessionConfig};
 use crate::orchestrator::Orchestrator;
 
-/// Proof a launch passed the verb gate, and the zero-data-retention
-/// requirement it admitted. Only this module can make one, and
-/// [`AgentBackend::start_session`]/[`AgentBackend::complete`] (and every
-/// decision and embedding route) require it, so no launch path can skip the
-/// gate.
 pub struct Admitted {
     _sealed: (),
     zero_data_retention: Option<ZdrAdmission>,
 }
 
 impl Admitted {
-    /// How the call's zero-data-retention requirement was met, when one
-    /// applied. A backend that can carry a retention routing preference must
-    /// send it whenever this is set.
     pub(crate) fn zero_data_retention(&self) -> Option<&ZdrAdmission> {
         self.zero_data_retention.as_ref()
     }
 
-    /// A proof for a test that drives a backend or adapter directly.
     #[cfg(test)]
     pub(crate) fn for_test(zero_data_retention: Option<ZdrAdmission>) -> Self {
         Self {
@@ -56,22 +27,13 @@ impl Admitted {
     }
 }
 
-/// Why a completion launched through [`complete`] did not answer.
 #[derive(Debug)]
 pub(crate) enum LaunchError {
-    /// The model does not serve completions; nothing was sent.
     Unserved(NoOffer),
-    /// The call requires zero data retention and the provider cannot keep it;
-    /// nothing was sent. The text names the offers that could.
     Retention(String),
-    /// The backend was asked and failed, on the account it names when it had
-    /// chosen one.
     Completion(CompletionFailure),
 }
 
-/// Start `config` on `backend`, which serves `provider`, once its model is
-/// admitted for sessions. A session carries no requirements of its own yet,
-/// so only the workspace's OpenRouter floor can require zero retention of it.
 pub(crate) fn start_session(
     orch: &Orchestrator,
     provider: &str,
@@ -94,8 +56,6 @@ pub(crate) fn start_session(
     backend.start_session(config, orch, admitted)
 }
 
-/// Run `request` on `backend`, which serves `provider`, once its model is
-/// admitted for completions and its requirements are met.
 pub(crate) fn complete(
     orch: &Orchestrator,
     provider: &str,
@@ -125,9 +85,6 @@ pub(crate) fn complete(
         .map_err(LaunchError::Completion)
 }
 
-/// Admit a decision or an embedding on `offer`, which the catalog already
-/// chose as serving `verb`: only its requirements are left to meet. The proof
-/// is what [`AgentBackend::decision_route`] and the embedding routes take.
 pub(crate) fn admit_route(
     orch: &Orchestrator,
     offer: &SelectedOffer,
@@ -150,10 +107,6 @@ pub(crate) fn admit_route(
     })
 }
 
-/// The proof for a capability probe: a fixed question Cairn wrote, carrying
-/// none of a caller's text, asked only to learn whether an offer can measure
-/// decisions at all. It is held to the workspace floor like any call, so an
-/// OpenRouter probe still routes only to zero-retention endpoints.
 pub(crate) fn admit_probe(orch: &Orchestrator, offer: &SelectedOffer) -> Result<Admitted, String> {
     admit_route(
         orch,
@@ -164,17 +117,12 @@ pub(crate) fn admit_probe(orch: &Orchestrator, offer: &SelectedOffer) -> Result<
     )
 }
 
-/// Why a relayed request got no route.
 #[derive(Debug)]
 pub(crate) enum RelayLaunchError {
-    /// The model does not serve the door's verb; nothing was asked of the
-    /// backend.
     Unserved(NoOffer),
     Refused(super::relay::RelayRefusal),
 }
 
-/// The route for an outside client's `request` on `backend`, which serves
-/// `provider`, once its model is admitted for the door's verb.
 pub(crate) fn relay_route(
     orch: &Orchestrator,
     provider: &str,
@@ -194,10 +142,7 @@ pub(crate) fn relay_route(
         .map_err(RelayLaunchError::Refused)
 }
 
-/// Admit a launch of `model` on `provider` for `verb`.
-///
-/// A launch that names no model runs the backend's own default, which is
-/// conversational by construction, so it is admitted.
+// WHY: Backend defaults are conversational, so a session without a model does not need a catalog offer.
 fn admit(
     orch: &Orchestrator,
     provider: &str,
@@ -242,9 +187,6 @@ mod tests {
         model
     }
 
-    /// Codex in each state its discovery can be in: listed (its image model
-    /// beside a chat model), never run (the cache is cold at startup), and
-    /// failed. The image model is declared in all three.
     async fn codex_orchestrators() -> Vec<(&'static str, Orchestrator)> {
         let listed = bare_orchestrator().await;
         listed.seed_model_catalog_for_test(ProviderModelCatalog {
@@ -272,7 +214,6 @@ mod tests {
         ]
     }
 
-    /// Counts every launch that reached it.
     struct Recording(Arc<AtomicUsize>);
 
     impl AgentBackend for Recording {
@@ -340,8 +281,6 @@ mod tests {
         }
     }
 
-    /// OpenRouter's chat endpoint as a script: answers every completion and
-    /// keeps what was sent.
     #[derive(Default)]
     struct Chat(std::sync::Mutex<Vec<serde_json::Value>>);
 
@@ -361,11 +300,6 @@ mod tests {
         }
     }
 
-    /// Every OpenRouter completion and session passes the gate's
-    /// zero-retention decision: a required call carries `provider.zdr`, a
-    /// model with no zero-retention endpoint is refused before any request,
-    /// the workspace setting requires it of a call that says nothing, and a
-    /// hosted provider with no checkable guarantee refuses it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_gate_decides_zero_retention_for_every_openrouter_completion_and_session() {
         use crate::backends::retention::fixtures::{
@@ -426,7 +360,6 @@ mod tests {
                 json!(true),
                 "a call that says nothing still carries the workspace's requirement"
             );
-            // Claude is not OpenRouter: the setting asks nothing of it.
             assert_eq!(
                 super::super::retention::admit(
                     &orch,
@@ -470,7 +403,6 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             install_openrouter(&orch);
             let mut models = orch.effective_models(None).unwrap();
-            // Keep the offers in the same band so their actual prices decide.
             let band = models.bands()[0].id.clone();
             models
                 .ladder
@@ -519,8 +451,6 @@ mod tests {
                 assert!(refusal.contains(expected), "{refusal}");
             }
 
-            // Restore the list the selected model was admitted against. Only
-            // the send is faked; the recording backend uses real retention.
             zdr_list(&mut orch, listed);
             let launched = Arc::new(AtomicUsize::new(0));
             start_session(
@@ -550,8 +480,6 @@ mod tests {
         }
     }
 
-    /// What the doors admit, whatever state Codex's discovery is in: a chat
-    /// model discovery did not list is still a chat model.
     fn doors_gate_on_the_verb(state: &str, orch: &Orchestrator) {
         {
             let launched = Arc::new(AtomicUsize::new(0));
@@ -593,8 +521,6 @@ mod tests {
                     account_id: None,
                 }))
             ));
-            // A model discovery has not listed serves what Codex serves for
-            // any model.
             start_session(
                 orch,
                 "codex",

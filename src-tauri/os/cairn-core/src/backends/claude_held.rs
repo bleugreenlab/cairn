@@ -1,29 +1,4 @@
-//! A Claude process prepared for a message replacement and held, without any
-//! input, across the replacement's installation.
-//!
-//! Claude's verified rewind (`--resume S --resume-session-at U`) cuts the
-//! conversation only when the first message is delivered into the very process
-//! opened with it; an ordinary resume before that still replays the uncut tip
-//! (`RewindTakesEffect::OnFirstTurn`). So while a replacement is reserved its
-//! process is opened here for the successor run, whose id is minted before its
-//! row exists, and kept: no input, no transcript row, no registration. The
-//! launch of the installed turn adopts that exact process
-//! ([`super::claude::ClaudeBackend`]'s start, keyed by [`HeldKey`]) and gives it
-//! the corrected message as its first input.
-//!
-//! A held process lives only in this runner's memory. Whatever loses it (a
-//! restart, its exit, a launch on another key) leaves the installed turn to its
-//! fallback, a fresh conversation seeded with the recorded safe prefix; it is
-//! never reopened with the rewind and never resumed. A replacement that fails
-//! before installation [`discard`]s it, which also revokes the bearer minted
-//! for the run that will now never exist; so does a launch of the installed
-//! turn that the funnel puts on a run other than the prepared one, or the
-//! prepared run ending without starting ([`retire_unused`]), since nothing can
-//! adopt the process after that. The registry is process-local: after a
-//! restart it is empty, so no launch can adopt a process held before it, and
-//! the startup abandonment of reserved operations leaves nothing to adopt.
-//! Nothing here establishes that a process held when the runner stopped has
-//! itself exited.
+// WHY: Claude applies the rewind to the prepared process's first input; reopening it cannot substitute for adoption.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -34,8 +9,6 @@ use super::claude::{open_claude, ClaudeOpenConfig, OpenedClaude};
 use crate::backends::SessionStart;
 use crate::orchestrator::Orchestrator;
 
-/// Exactly which held process a launch may adopt: the replacement that
-/// prepared it, its job, and the successor run it was opened for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct HeldKey {
     pub(crate) operation_id: String,
@@ -43,27 +16,16 @@ pub(crate) struct HeldKey {
     pub(crate) run_id: String,
 }
 
-/// The installed replacement whose held process the start of its successor
-/// run may adopt, read from the durable operation at that start.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldReplacementStart {
     pub(crate) operation_id: String,
     pub(crate) job_id: String,
-    /// The successor turn, where the start records what it did.
     pub(crate) turn_id: String,
-    /// Prepended to the launch's composed message when the process is gone.
     pub(crate) fallback_seed: String,
 }
 
-/// What the actual start of a held replacement's successor run delivers.
-/// Either way the launch's own composed message (effects notice, corrected
-/// text, every image and attachment the funnel resolved) is delivered whole
-/// and exactly once; nothing is stripped from it.
 pub(crate) enum HeldLaunch<P> {
-    /// Adopt the held process; this is its first input, so the cut lands.
     Adopt(P, crate::agent_process::stdin::MessageContent),
-    /// The held process is gone: a fresh conversation whose first input is the
-    /// recorded safe prefix followed by the composed message.
     Fallback(crate::agent_process::stdin::MessageContent),
 }
 
@@ -77,10 +39,7 @@ impl HeldReplacementStart {
     }
 }
 
-/// What the registry needs of a held process; the opened Claude process in
-/// production, a stand-in in tests.
 trait HeldProcess {
-    /// Whether it is still running, so adopting it can deliver the cut.
     fn alive(&mut self) -> bool;
     fn stop(self);
 }
@@ -100,7 +59,6 @@ impl HeldProcess for OpenedClaude {
     }
 }
 
-/// At most one held process per job, since a replacement fences its job.
 struct Registry<P> {
     held: HashMap<String, (HeldKey, P)>,
 }
@@ -126,9 +84,6 @@ impl<P: HeldProcess> Registry<P> {
         Ok(())
     }
 
-    /// The process held under exactly `key`, if it is still running. Whatever
-    /// the job held under another key, or held but dead, is stopped: nothing
-    /// else may ever adopt it.
     fn take(&mut self, key: &HeldKey) -> Option<P> {
         let (held_key, mut process) = self.held.remove(&key.job_id)?;
         if held_key != *key {
@@ -163,8 +118,6 @@ impl<P: HeldProcess> Registry<P> {
         }
     }
 
-    /// Remove and return what is held under exactly `key`: the same job,
-    /// operation and run. Whatever else the job holds stays held.
     fn remove_exact(&mut self, key: &HeldKey) -> Option<P> {
         match self.held.get(&key.job_id) {
             Some((held, _)) if held == key => {
@@ -174,7 +127,6 @@ impl<P: HeldProcess> Registry<P> {
         }
     }
 
-    /// Remove and return what `operation_id` holds for `job_id`.
     fn remove(&mut self, job_id: &str, operation_id: &str) -> Option<(HeldKey, P)> {
         match self.held.get(job_id) {
             Some((key, _)) if key.operation_id == operation_id => self.held.remove(job_id),
@@ -190,12 +142,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry<OpenedClaude>> {
     HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Open and hold the process a reserved replacement's successor run will
-/// adopt. `open` must be an interactive Claude rewind for `key.run_id`, with
-/// its bearer minted for that run, and `segments` the original launch's
-/// recorded prompt. Nothing is sent to the process. On failure nothing is
-/// held, and the run's bearers stay: the replacement may still install cold,
-/// and that run must be able to mint its own.
+// WHY: Do not revoke the bearers on failure: the same successor run may still install and start cold.
 pub(crate) fn open(
     orch: &Orchestrator,
     key: HeldKey,
@@ -235,8 +182,6 @@ pub(crate) fn open(
     Ok(())
 }
 
-/// Decide the actual start of `run_id`, the successor `start` was held for:
-/// adopt its process, or fall back to the recorded seed.
 pub(crate) fn launch(
     start: &HeldReplacementStart,
     run_id: &str,
@@ -245,11 +190,6 @@ pub(crate) fn launch(
     registry().launch(start, run_id, composed)
 }
 
-/// Abandon what a replacement that will never install holds for `job_id`:
-/// stop the process and revoke the bearer of the run that will never exist.
-/// Safe to call when nothing is held, and when the run's rows never were.
-/// Never called once the replacement has installed: that run is real, and its
-/// launch falls back on its own when nothing is held.
 pub(crate) fn discard(orch: &Orchestrator, job_id: &str, operation_id: &str) -> bool {
     let Some((key, opened)) = registry().remove(job_id, operation_id) else {
         return false;
@@ -266,13 +206,6 @@ pub(crate) fn discard(orch: &Orchestrator, job_id: &str, operation_id: &str) -> 
     true
 }
 
-/// Retire what is held for `key.run_id` once the launch funnel has started its
-/// installed turn on another run: the prepared run will never start, so nothing
-/// can adopt the process. Only exactly `key` is removed, under the lock
-/// adoption takes, so an adopted process, another job's hold, or a later hold
-/// on this job is never touched. The idle process is sent a kill without
-/// waiting for it to exit, and only the prepared run's bearer is revoked.
-/// Returns whether anything was held.
 pub(crate) fn retire_unused(orch: &Orchestrator, key: &HeldKey) -> bool {
     let Some(opened) = registry().remove_exact(key) else {
         return false;
@@ -291,8 +224,6 @@ pub(crate) fn retire_unused(orch: &Orchestrator, key: &HeldKey) -> bool {
     true
 }
 
-/// Stop a process that was opened but never attached. Its stdin closes as the
-/// control drops; the kill ends it if it has not already exited.
 pub(crate) fn stop_opened(opened: OpenedClaude) {
     let process = opened.launched.process.clone();
     drop(opened);
@@ -366,9 +297,6 @@ mod tests {
         }
     }
 
-    // The adopted process's first input is the launch's composed message
-    // exactly as the funnel resolved it, images included, with no seed: the
-    // rewind already keeps the prefix.
     #[test]
     fn an_adopted_process_takes_the_composed_message_whole() {
         use crate::agent_process::stdin::{MessageContent, MessageImage};

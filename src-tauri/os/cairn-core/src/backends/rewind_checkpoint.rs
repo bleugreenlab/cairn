@@ -1,25 +1,3 @@
-//! Recording, at delivery, the provider position each operator message could
-//! later be rewound to (`cairn_models::interface::rewind`).
-//!
-//! A checkpoint is bound to the operator deliveries a Cairn turn carried, right
-//! after that turn's input reached the provider, through the ledger's
-//! revision-checked setter. It is evidence for a later replacement, never a
-//! requirement: a delivery left without one is replaced cold, so every
-//! failure here is logged and the delivery itself goes on.
-//!
-//! - Codex: the `turn/start` that carried the input names the provider turn a
-//!   revert drops first; the live control reports it with the thread's history
-//!   mode and the app-server's own release ([`DeliveryReceipt`]).
-//! - Claude: the conversation resumes at the last top-level assistant event
-//!   recorded in the same provider conversation before the delivered event.
-//!   Its release is the one the run that emitted it reported in its
-//!   `system:init`, which is the binary that wrote that part of the
-//!   conversation, whatever has been installed since.
-//!
-//! Finding the checkpoint is a read of the job's history, so it runs on a
-//! pooled read; the pooled write that follows only records it, through the
-//! setter's compare-and-set, and holds no query.
-
 use std::sync::Arc;
 
 use cairn_db::storage::{DbResult, TrackedConnection};
@@ -30,15 +8,8 @@ use cairn_models::interface::rewind::{
 
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// How many of the job's earlier runs one step of the Claude walk reads.
 const RUN_PAGE: i64 = 32;
 
-/// Bind the checkpoint for the input `run_id` just delivered to every
-/// operator delivery that input carried and that has none yet: `turn_id`'s
-/// on a live process, or, at a launch's opening turn (`None`), the new run's,
-/// which carries no other turn yet. `receipt` is what the live control
-/// reported about the delivery (`SessionControl::delivery_receipt`), read
-/// right after it.
 pub(crate) fn bind_delivered_turn(
     db: &Arc<LocalDb>,
     run_id: &str,
@@ -63,14 +34,7 @@ pub(crate) fn bind_delivered_turn(
     }
 }
 
-/// Resolve the checkpoint on a pooled read, then record it in a pooled write
-/// that runs only the setter's update.
-///
-/// The two are separate transactions, so the delivery can change between
-/// them. The setter is a compare-and-set on the revision the read saw and on
-/// the delivery having no checkpoint (or this same one): a delivery replaced
-/// meanwhile, or bound meanwhile to a different checkpoint, is left as it is,
-/// and two binders that resolved the same checkpoint leave one binding.
+// WHY: Do not occupy a write slot during the history search; the revision check fences changes between the read and write.
 async fn bind_delivery(
     db: &LocalDb,
     run_id: &str,
@@ -93,7 +57,6 @@ async fn bind_delivery(
     .await
 }
 
-/// A resolved checkpoint, keyed on the delivery revision it was resolved for.
 #[derive(Clone)]
 struct Binding {
     delivery_id: String,
@@ -101,7 +64,6 @@ struct Binding {
     checkpoint: ProviderCheckpoint,
 }
 
-/// The whole of what the pooled write does.
 async fn record(conn: &TrackedConnection, binding: &Binding) -> DbResult<usize> {
     let bound = cairn_db::operator_deliveries::set_provider_checkpoint_conn(
         conn,
@@ -113,7 +75,6 @@ async fn record(conn: &TrackedConnection, binding: &Binding) -> DbResult<usize> 
     Ok(usize::from(bound))
 }
 
-/// The delivery that opened the turn's input, with the session it rode in.
 struct Opening {
     id: String,
     revision: i64,
@@ -125,11 +86,7 @@ struct Opening {
     job_id: Option<String>,
 }
 
-/// Only the turn's first operator delivery, as the opening item of its event,
-/// can sit at the boundary a checkpoint describes: everything after it in the
-/// turn (a later bundle item, a steer) follows input the rewind would also
-/// drop, so it is left without one and replaced cold. One that already has a
-/// checkpoint needs no search.
+// WHY: A rewind would also drop earlier input from this turn, so later bundle items and steers must be replaced cold.
 async fn resolve(
     conn: &TrackedConnection,
     run_id: &str,
@@ -191,24 +148,8 @@ async fn resolve(
     }))
 }
 
-/// The Claude checkpoint for a message delivered as `event_id`: the last
-/// top-level assistant event before it in the same provider conversation (the
-/// job's sessions bound to `conversation`), when that event kept its uuid and
-/// its run reported its release. An older event never stands in for a last
-/// one without a uuid: resuming there would drop context the message followed.
-///
-/// "Before" is the job history reader's canonical order
-/// (`cairn_db::storage::events::job_history`): runs by creation then rowid,
-/// and events within a run by creation then rowid. Neither timestamps alone
-/// (which tie) nor a run's local sequence (which restarts per run) order a
-/// conversation that spans rotated sessions.
-///
-/// The search walks that order backwards and stops at the first hit: the
-/// delivered run's events before the delivered one, then the job's earlier
-/// runs newest first (the history reader's own run set), each probed for its
-/// last top-level reply in the conversation. Each probe is a seek on
-/// `idx_events_type_run` over one run, and the run walk a seek on
-/// `idx_runs_job_id` over one job, so no step reads past the job.
+// WHY: An older assistant event cannot stand in for a missing anchor without dropping retained context.
+// Use canonical job history order across runs, where timestamps can tie and local sequences restart.
 async fn claude_checkpoint(
     conn: &TrackedConnection,
     job_id: &str,
@@ -270,8 +211,6 @@ async fn claude_checkpoint(
     }))
 }
 
-/// The data of `run_id`'s last top-level assistant event in `conversation`,
-/// before `before` (an event's `(created_at, rowid)`) when one is given.
 async fn last_reply_in_run(
     conn: &TrackedConnection,
     run_id: &str,
@@ -299,8 +238,6 @@ async fn last_reply_in_run(
     Ok(data)
 }
 
-/// The next page of the job's runs before `before` (a run's
-/// `(created_at, rowid)`), newest first.
 async fn earlier_runs(
     conn: &TrackedConnection,
     job_id: &str,
@@ -322,7 +259,6 @@ async fn earlier_runs(
     Ok(runs)
 }
 
-/// The release a Claude run's process reported in its `system:init`.
 async fn claude_run_release(conn: &TrackedConnection, run_id: &str) -> DbResult<Option<String>> {
     let mut rows = conn
         .query(
@@ -359,11 +295,6 @@ mod tests {
          INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
            VALUES('j','p','i','running','builder','builder','sess-2','opus',1,1);";
 
-    /// A Claude conversation `S` spanning two Cairn sessions (a rotation),
-    /// delivered as `e-d` in the second. The retained assistant event `a1`
-    /// is in the earlier run but timestamped after `e-d`, and an assistant
-    /// event after `e-d` ties its timestamp: only the canonical order picks
-    /// `a1`.
     async fn claude_conversation(name: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(format!(
@@ -416,17 +347,12 @@ mod tests {
         .unwrap()
     }
 
-    /// The source text of the item that starts at `signature`, through the
-    /// closing brace at the start of a line.
     fn item<'s>(source: &'s str, signature: &str) -> &'s str {
         let start = source.find(signature).expect(signature);
         let len = source[start..].find("\n}\n").expect("item end");
         &source[start..start + len]
     }
 
-    /// The history search runs on a pooled read, and the pooled write that
-    /// records its result issues no query at all, over `events` or anything
-    /// else: a write slot is never held across the search.
     #[tokio::test]
     async fn the_history_search_runs_on_a_read_and_the_write_only_records() {
         let source = include_str!("rewind_checkpoint.rs");
@@ -455,18 +381,13 @@ mod tests {
         assert_eq!(db.read_statement_count(), reads, "the write queried");
     }
 
-    /// Between the read that resolves a checkpoint and the write that records
-    /// it, another binder may have recorded one or the delivery been replaced.
     #[tokio::test]
     async fn a_binding_resolved_before_a_concurrent_change_records_nothing() {
         let db = claude_conversation("claude_anchor_race").await;
         let stale = resolved(&db, "run-2", "turn-2").await.expect("resolved");
-        // Another binder resolved the same checkpoint and recorded it first:
-        // the delivery keeps one binding.
         let first = resolved(&db, "run-2", "turn-2").await.expect("resolved");
         assert_eq!(recorded(&db, &first).await, 1);
         assert_eq!(checkpoint(&db, "d-0").await, Some(stale.checkpoint.clone()));
-        // A different checkpoint recorded meanwhile is never overwritten.
         let other = ProviderCheckpoint::Claude {
             pin: ProviderPin::new("2.1.999", cairn_models::managed::claude::CLAUDE_INTEGRATION),
             conversation_id: "S".to_string(),
@@ -480,7 +401,6 @@ mod tests {
         .unwrap();
         assert_eq!(recorded(&db, &stale).await, 0);
         assert_eq!(checkpoint(&db, "d-0").await, Some(other));
-        // Nor is a delivery replaced since the read.
         db.execute(
             "UPDATE operator_deliveries
              SET provider_checkpoint = NULL, current_revision = current_revision + 1
@@ -491,7 +411,6 @@ mod tests {
         .unwrap();
         assert_eq!(recorded(&db, &stale).await, 0);
         assert_eq!(checkpoint(&db, "d-0").await, None);
-        // And a delivery that already has one is not searched again.
         assert_eq!(bind(&db, "run-2", Some("turn-2"), None).await, 1);
         assert!(resolved(&db, "run-2", "turn-2").await.is_none());
     }
@@ -515,16 +434,12 @@ mod tests {
         assert_eq!(
             checkpoint(&db, "d-0").await,
             Some(ProviderCheckpoint::Claude {
-                // The release of the run that wrote the anchor, not the
-                // delivering run's.
                 pin: ProviderPin::new("2.1.337", cairn_models::managed::claude::CLAUDE_INTEGRATION),
                 conversation_id: "S".to_string(),
                 retained_assistant_uuid: "anchor-a".to_string(),
             })
         );
-        // The bundle's later item follows input a rewind would also drop.
         assert_eq!(checkpoint(&db, "d-1").await, None);
-        // A launch's opening turn binds the same way by run alone.
         db.execute(
             "UPDATE operator_deliveries SET provider_checkpoint = NULL WHERE id = 'd-0'",
             (),
@@ -557,9 +472,6 @@ mod tests {
         assert_eq!(checkpoint(&db, "d-1").await, None);
     }
 
-    /// What binding costs on a long Claude conversation in a store holding
-    /// many other replies: the read and the write timed apart. Run by name
-    /// with `--run-ignored only --no-capture`.
     #[tokio::test]
     #[ignore = "measurement: builds a large store"]
     async fn binding_cost_on_a_long_conversation() {
@@ -610,7 +522,6 @@ mod tests {
             }
         }
         let last = format!("c-{}", CONV_RUNS - 1);
-        // Odd events are user events: the delivery is the run's last one.
         let delivered = CONV_EVENTS - 1;
         db.execute_script(format!(
             "INSERT INTO operator_deliveries(id,job_id,source_payload,author_provenance,event_id,item_ordinal,run_id,session_id,turn_id,delivery_order,created_at)

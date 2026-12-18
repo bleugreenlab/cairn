@@ -5,17 +5,8 @@ use cairn_db::turso::params;
 pub use cairn_session::backends::run_state::*;
 use std::sync::Arc;
 
-/// Resolve the run's owning database ONCE at the backend session-launch
-/// boundary (CAIRN-2208). A team run's `runs` row — and the whole streaming
-/// transcript entangled with it — lives wholly in that team's synced replica,
-/// so the backend's stream/event/run-state writes must target THAT database,
-/// not the private one, or the `message_streams → runs` foreign key fails. This
-/// is the expensive async scan ([`cairn_core_base::routing::owning_db_for_run`]
-/// probes every open DB); callers resolve it once here and thread the returned
-/// handle through the reader/streaming hot path rather than re-resolving per
-/// event. Fail-closed: a team run whose replica is not open errors rather than
-/// silently writing the transcript into the private database. For a local run
-/// the private DB always carries the row, so this is a strict no-op.
+// WHY: The transcript stream's run foreign key must resolve in the owning database.
+// Resolve once at launch so the reader never scans databases per event.
 pub(in crate::backends) fn resolve_run_db(
     backend_name: &str,
     orch: &Orchestrator,
@@ -30,10 +21,6 @@ pub(in crate::backends) fn resolve_run_db(
     })
 }
 
-/// Record the account whose credential this run's process was launched with, so
-/// a later reader can attribute the run's provider requests after the session
-/// pin has moved. Best-effort: an unrecorded account reads as unknown, never as a
-/// reason to refuse the spawn.
 pub(in crate::backends) fn record_run_account(
     backend_name: &str,
     db: &Arc<LocalDb>,

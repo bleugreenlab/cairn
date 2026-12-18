@@ -1,8 +1,3 @@
-//! Claude CLI backend implementation.
-//!
-//! Resolves launch configuration and credentials, then hosts the session-owned
-//! stream-json reader and applies application lifecycle policy to its reports.
-
 use crate::agent_process::completion::ClaudeTurnOutcome;
 #[cfg(test)]
 use crate::agent_process::stream::TranscriptEvent;
@@ -52,43 +47,15 @@ pub use cairn_session::backends::claude::{
     dispatch_claude_result, log_claude_call_admission, ClaudeResultContext, CLAUDE_CALL_CONCURRENCY,
 };
 
-/// Refusal shown only when no Claude credential is configured.
 pub(crate) const NO_CLAUDE_CREDENTIAL: &str = "No Claude account is configured. Sign in to a Claude account, or add an Anthropic API key, in Settings → Providers.";
 
-/// What a Claude launch authenticates with, and the CLI home it runs in.
-/// `Debug` names the secrets' variables, never their values.
 #[derive(Debug)]
 pub(crate) struct ClaudeLaunchCredential {
-    /// The credential, and the `CLAUDE_CONFIG_DIR` naming the home.
     pub(crate) secrets: SecretEnv,
-    /// Which rotation of a managed account's token the launch was fed. An API
-    /// key never rotates, so it has none.
     pub(crate) generation: Option<u64>,
-    /// The home itself: where the CLI keeps the conversation a resume replays.
     pub(crate) config_dir: std::path::PathBuf,
 }
 
-/// Settle a launch's credential and the CLI home it runs in, failing closed.
-///
-/// A session that spawns without an explicit credential runs on whatever
-/// account is signed in at the user level: invisible to usage routing,
-/// unattributable, and impossible to switch away from when it runs out. One
-/// that spawns without a home of its own runs in the operator's `~/.claude`,
-/// with their hooks, plugins and MCP servers inside the agent's process, so
-/// every launch names one and the Claude provider refuses any that does not.
-///
-/// An API key is leased from the broker, so the value is a registered scrub
-/// target before it is handed over and the hand-over appears in the lease
-/// inventory. It runs in the API-key home every API-key account shares. The
-/// CLI reads the key from an inherited descriptor, never from its launch
-/// environment, except on Windows, which has no descriptor path
-/// (`docs/identity.md`). A managed account's presentation and home come from
-/// the installed subscription support, which is what refuses a managed
-/// account in a build without it.
-///
-/// A managed account's credential is an access token with enough life left
-/// that the process never refreshes; the generation it was is returned beside
-/// it so a live process can be pushed the next one.
 pub(crate) fn claude_launch_credential(
     orch: &Orchestrator,
     user: &cairn_core_base::identity::UserIdentity,
@@ -117,9 +84,7 @@ pub(crate) fn claude_launch_credential(
             let config_dir = subscriptions
                 .claude_home(orch, account_id)
                 .ok_or_else(|| format!("Claude profile {account_id} has no home"))?;
-            // A profile provisioned before the setting existed gains it here,
-            // before its CLI can sweep the shared transcript store on the
-            // CLI's own 30-day default. Never a reason to refuse the launch.
+            // WHY: Check before launch so an older profile cannot sweep the shared transcript store on the CLI's default schedule.
             if let Err(error) = cairn_models::claude::settings::ensure_cleanup_period(&config_dir) {
                 log::warn!("Claude profile {account_id}: {error}");
             }
@@ -133,16 +98,7 @@ pub(crate) fn claude_launch_credential(
     }
 }
 
-/// What a crashed resume reports when the provider could not resolve the
-/// conversation it was asked to replay. Deliberately descriptive rather than
-/// promissory: the digest-reseed fallback in `finalize_run` may decline (an
-/// already-attempted session, an active head turn), so the text must not
-/// guarantee a recovery.
-///
-/// `predates_api_key_home` is an API-key resume whose conversation Cairn's
-/// API-key home holds no transcript for. API-key launches used to run in the
-/// operator's `~/.claude`, and their conversations stayed there, so the reader
-/// is told why rather than left to take it for lost data.
+// WHY: The host can decline digest recovery; the diagnostic must not promise it.
 fn session_unresolvable_message(predates_api_key_home: bool) -> &'static str {
     if predates_api_key_home {
         "The provider could not resolve this session's conversation handle, so the resume produced no output. Cairn's own transcript is intact. API-key Claude sessions now keep their conversations in Cairn's own Claude directory instead of ~/.claude, so a conversation started before that change can't be resumed by the provider."
@@ -151,8 +107,6 @@ fn session_unresolvable_message(predates_api_key_home: bool) -> &'static str {
     }
 }
 
-/// The non-secret environment of a Claude launch: the run identity its MCP
-/// entry reports, and the git identity its commits are authored with.
 fn claude_launch_env(
     run_id: &str,
     user: &cairn_core_base::identity::UserIdentity,
@@ -259,8 +213,7 @@ mod tests {
     }
 }
 
-/// Parse only the CLI's known limit sentence. Callers must first establish an
-/// actual terminal HTTP 429; arbitrary error prose is not retry evidence.
+// WHY: Arbitrary error prose does not prove a retryable refusal; require a terminal HTTP 429 first.
 fn parse_claude_reset_boundary(text: &str, now: i64) -> Option<i64> {
     let clause = [
         "You've hit your session limit",
@@ -328,8 +281,7 @@ fn next_reset_in_zone<T: chrono::TimeZone>(
     for days in 0..=7 {
         let date = today.checked_add_days(chrono::Days::new(days))?;
         let local = zone.from_local_datetime(&date.and_time(time));
-        // On a fall-back day both wall-clock occurrences are possible; use the
-        // earliest still-future one. A skipped spring-forward time is not guessed.
+        // WHY: A repeated wall-clock time can name two instants; choose the earliest one still in the future.
         let candidates = match local {
             chrono::LocalResult::Single(value) => vec![value.timestamp()],
             chrono::LocalResult::Ambiguous(a, b) => vec![a.timestamp(), b.timestamp()],
@@ -346,7 +298,6 @@ fn next_reset_in_zone<T: chrono::TimeZone>(
     None
 }
 
-/// The hold a depletion puts on its account when no clock lifts it.
 fn account_hold_kind(depletion: ProviderDepletion) -> Option<AccountHoldKind> {
     match depletion {
         ProviderDepletion::RollingWindow { .. } => None,
@@ -355,8 +306,6 @@ fn account_hold_kind(depletion: ProviderDepletion) -> Option<AccountHoldKind> {
     }
 }
 
-/// How an account's owner signs in to the provider: its email where the
-/// provider reported one.
 fn signed_in_as(orch: &Orchestrator, account_id: &str) -> String {
     orch.get_credential_store()
         .and_then(|store| store.accounts.into_iter().find(|a| a.id == account_id))
@@ -364,16 +313,8 @@ fn signed_in_as(orch: &Orchestrator, account_id: &str) -> String {
         .unwrap_or_else(|| account_id.to_string())
 }
 
-/// The reason a terms hold records when the provider's own sentence was not
-/// seen: the process exited before the result that carries it.
 const TERMS_REFUSAL_UNSEEN: &str = "Anthropic's updated Consumer Terms and Privacy Policy must be accepted in claude.ai before this account can be used.";
 
-/// Fail the account over when policy allows, then yield the refused turn and arm
-/// the hold that owns it. Returns whether the account's health was persisted.
-/// On `Err` neither the yield nor the hold landed, and the caller settles the
-/// turn as the refusal it observed. The hold writes nothing to the transcript:
-/// while it lasts it is the job's state, which its chat reads live
-/// (`Orchestrator::job_provider_hold`).
 fn hold_claude_provider_limit(
     host: &ClaudeReaderHost,
     report: ProviderLimitReport<'_>,
@@ -399,9 +340,6 @@ fn hold_claude_provider_limit(
     };
     let credits = matches!(depletion, ProviderDepletion::Credits);
     let hold_kind = account_hold_kind(depletion);
-    // Fail over before holding: a limit on one account is a reason to wait only
-    // when no other eligible account can take the work. The declared reset is
-    // the account's quarantine either way.
     let rotation = rotate_depleted_account(
         &host.orch,
         &host.run_db,
@@ -423,18 +361,12 @@ fn hold_claude_provider_limit(
     let (mut reset, source) = if switched {
         (Some(now), "account_switch")
     } else if credits {
-        // Credits do not refill on a clock Cairn can see.
         (None, "credits_depleted")
     } else if hold_kind.is_some() {
-        // Nothing the provider said ends this; the operator does.
         (None, "unknown")
     } else {
         (reset, source)
     };
-    // No account can take the work now. Under Automatic policy the wait ends
-    // when the first account it may select can serve again, which is this
-    // account's own reset only when no other comes sooner. An explicit pin
-    // waits on its own account.
     let mut boundary_account: Option<String> = None;
     if let Some(rotation) = rotation
         .as_ref()
@@ -479,14 +411,12 @@ fn hold_claude_provider_limit(
         .await
         .map_err(|error| error.to_string())
     })?;
-    // The session pin may already name the replacement; the hold belongs to the
-    // account that was refused.
+    // WHY: Failover may already have moved the pin; attribute the hold to the refused account.
     let account_id = rotation
         .as_ref()
         .map(|rotation| rotation.target.account_id.clone())
         .or_else(|| host.orch.process_state.get_account_id(&host.run_id))
         .or(pinned_account);
-    // Hold even when no account is registered: identity uncertainty is not success.
     let observation = ProviderLimitObservation {
         job_id,
         run_id: host.run_id.clone(),
@@ -509,8 +439,7 @@ fn hold_claude_provider_limit(
         Ok::<_, String>(())
     })?;
     crate::orchestrator::lifecycle::warm_provider_held_run(&host.orch, &host.run_id);
-    // The warm process carries the exhausted account's credentials; the resumed
-    // turn must cold-start on the replacement pin.
+    // WHY: A warm process retains the exhausted account's credentials.
     if switched
         && matches!(
             host.orch.process_state.get_occupancy(&host.run_id),
@@ -643,8 +572,6 @@ mod reset_boundary_tests {
 
 #[cfg(test)]
 mod account_reach_tests {
-    //! A hold with no account to fail over to waits for the first account its
-    //! policy may select, and re-arms rather than launching into a refusal.
     use super::*;
     use crate::credentials::{AccountBlock, ApiProvider, ProviderAuth};
     use crate::orchestrator::wakes::{
@@ -664,8 +591,6 @@ mod account_reach_tests {
         fixture_with(name, None).await
     }
 
-    /// [`fixture`], with an Anthropic API key configured beside the two
-    /// subscription accounts when `api_key` is given.
     async fn fixture_with(name: &str, api_key: Option<&str>) -> Fixture {
         use cairn_core_base::identity::CredentialStoreExt;
         let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
@@ -739,8 +664,6 @@ mod account_reach_tests {
 
     const HOUR: i64 = 60 * 60;
 
-    /// The refused account resets at T+2h; the other is already limited until
-    /// T+1h. A 429 arrives on the refused one, declaring its reset.
     async fn limit_both(f: &Fixture) -> ProviderLimitHold {
         f.orch
             .record_account_health(
@@ -790,9 +713,6 @@ mod account_reach_tests {
             .account_id
     }
 
-    // Acceptance 4. Due at the other account's T+1h, not the refused one's
-    // T+2h; at resolution selection runs again and picks the other account,
-    // while each account keeps its own reset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn all_accounts_limited_waits_for_the_earliest_reset_and_reselects() {
         let f = fixture("earliest-reset").await;
@@ -806,12 +726,9 @@ mod account_reach_tests {
         assert_eq!(blocked_until(&f, &f.refused), Some(f.now + 2 * HOUR));
         assert_eq!(pinned(&f).await.as_deref(), Some(f.refused.as_str()));
 
-        // The other account's reset passes.
         f.orch
             .record_account_health(&f.other, Vec::new(), None)
             .unwrap();
-        // Test builds cannot spawn a managed profile, so the launch itself may
-        // be refused after the claim; selection has run by then.
         let _ = resolve_provider_limit_hold(&f.orch, &hold, due).await;
         assert_eq!(
             f.db.query_opt_i64(
@@ -848,9 +765,6 @@ mod account_reach_tests {
         assert_eq!(hold.boundary_account_id, None);
     }
 
-    // A hold is the job's state while it lasts, never a transcript row: its
-    // chat line and the provider's Fleet lane both read it off the hold, and
-    // the line is gone once the hold is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_limit_hold_is_live_state_and_writes_no_transcript_row() {
         use cairn_models::types::pool::{JobProviderHold, ProviderHold, ProviderHoldReason};
@@ -916,9 +830,6 @@ mod account_reach_tests {
         .unwrap()
     }
 
-    // The gate asks launch routing, which keeps a healthy pin before it consults
-    // policy. A policy changed to an account that cannot serve does not hold
-    // back a session whose own account has recovered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_healthy_pin_launches_though_the_policy_names_an_unavailable_account() {
         let f = fixture("healthy-pin-launches").await;
@@ -948,8 +859,6 @@ mod account_reach_tests {
         assert_eq!(pinned(&f).await.as_deref(), Some(f.refused.as_str()));
     }
 
-    // Under Automatic, routing falls back to a configured API key when no
-    // subscription can serve, so the hold launches rather than waiting on one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_api_key_fallback_launches_under_automatic() {
         let f = fixture_with("api-key-fallback-launches", Some("test-key")).await;
@@ -970,9 +879,6 @@ mod account_reach_tests {
         );
     }
 
-    // The boundary named an account that was limited again before it came due.
-    // Launching would only burn an attempt on a refusal, so the hold re-arms to
-    // the next account that can serve, here the refused one's own reset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stale_boundary_rearms_instead_of_burning_launch_attempts() {
         let f = fixture("stale-boundary").await;
@@ -1005,8 +911,6 @@ mod account_reach_tests {
             "nothing was claimed"
         );
 
-        // With every account blocked on a guess, there is no declared reset to
-        // wait for: the hold asks again on the supply re-check cadence.
         for account in [&f.refused, &f.other] {
             f.orch
                 .record_account_health(
@@ -1033,9 +937,6 @@ mod account_reach_tests {
     }
 }
 
-/// Whether a stored `runs.status` names a run that still owns its process.
-/// Parsed through [`RunStatus`] so legacy spellings map to their canonical
-/// state and no status literal is compared here.
 fn stored_run_is_active(run_status: Option<&str>) -> bool {
     run_status
         .and_then(|status| status.parse::<RunStatus>().ok())
@@ -1050,24 +951,13 @@ fn should_finalize_task_run_on_terminal_tool_eof(
     terminal_tool_called && stored_run_is_active(run_status) && is_task_spawned
 }
 
-/// How a Claude process's stdout-EOF should finalize its run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EofVerdict {
-    /// Completed: host-warmed, produced a terminal Result, or a terminal-tool
-    /// task that exited before its Result. Finalize Exited (turn marked complete).
     Exited,
-    /// Exited mid-run without a terminal Result while still running. Finalize
-    /// Crashed, which *interrupts* the running turn rather than failing it —
-    /// leaving the job resumable (Pending), not completed-and-advanced and not
-    /// cascade-failed. A blocking rate-limit exit lands here too, and is held
-    /// rather than crashed when its hold can be armed.
     Crashed,
-    /// Already terminal before EOF; nothing to finalize.
     AlreadyTerminal,
 }
 
-/// Classify an EOF outcome from process/run facts. Pure so the matrix is
-/// unit-testable; the reader thread gathers the inputs and dispatches.
 fn classify_eof(
     was_warm: bool,
     saw_terminal_result: bool,
@@ -1076,12 +966,9 @@ fn classify_eof(
     terminal_tool_called: bool,
     is_task_spawned: bool,
 ) -> EofVerdict {
-    // Host already warmed the process, or it emitted a terminal Result before
-    // closing stdout: it completed. Closing stdout afterward is never a crash.
     if was_warm || (saw_terminal_result && !saw_blocking_rate_limit) {
         return EofVerdict::Exited;
     }
-    // Task-spawned run that called its terminal tool but exited before a Result.
     if should_finalize_task_run_on_terminal_tool_eof(
         terminal_tool_called,
         run_status,
@@ -1089,14 +976,7 @@ fn classify_eof(
     ) {
         return EofVerdict::Exited;
     }
-    // No terminal Result and the run is still active: the process died
-    // mid-turn. Finalize Crashed, which *interrupts* the running turn rather than
-    // completing it — leaving the job resumable (derives Pending), not
-    // completed-and-advanced and not cascade-failed. A blocking rate-limit exit
-    // lands here too: it is recoverable on reset, and the rate-limit signal
-    // refines the diagnostic/error message in the reader thread, NOT the verdict.
-    // (Finalizing Exited would apply TurnState::Complete and advance downstream
-    // onto work the blocked account never finished.)
+    // WHY: Treating EOF without a result as completion would advance downstream work on an unfinished turn.
     if stored_run_is_active(run_status) {
         return EofVerdict::Crashed;
     }
@@ -1111,14 +991,6 @@ struct RateLimitRetryTarget {
     model: Option<String>,
 }
 
-/// The session and account a run's provider outcome belongs to.
-///
-/// Bound to the run itself, never to the job head: by the time a depletion is
-/// handled the job may already point at a successor session. The
-/// account is the one whose credentials were frozen into this run's process at
-/// launch: the registered process's, else the run's recorded launch account.
-/// The session pin is the last resort, because a failover is exactly what moves
-/// it away from the account that was refused.
 fn rate_limit_retry_target(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -1176,36 +1048,14 @@ fn rate_limit_retry_target(
     }))
 }
 
-/// Apply a verified depletion of the turn's pinned account.
-///
-/// Health is persisted against the exact pinned account before any
-/// replacement is chosen. Under Automatic policy the session is repinned by
-/// compare-and-set to the healthiest eligible account; under an explicit
-/// policy that names the depleted account the pin stays and the session fails
-/// closed. The caller settles the turn afterwards (interrupted, with its
-/// process stopped), so the next launch (a hold's wake, or a continuation)
-/// cold-launches on whatever the pin now names. The interrupted turn is never replayed here.
-///
-/// `health_recorded` is true when this turn's blocking `rate_limit_event`
-/// already recorded the provider's own block, which a reset-less re-probe
-/// quarantine must not overwrite.
-/// What depletion bookkeeping did to a run's account: the depleted account's
-/// health is recorded, and the session is repinned to a replacement when routing
-/// policy allows one and an eligible account remains.
 struct AccountRotation {
     target: RateLimitRetryTarget,
-    /// The account the session is now pinned to.
     replacement: Option<String>,
     explicitly_pinned: bool,
-    /// The account the routing policy names, if it names one.
     explicit_policy: Option<String>,
 }
 
-/// Record a depleted account's health, then repin the session away from it.
-/// Health is written first so routing already sees the account as unavailable
-/// when it picks the replacement. `observed_text` is the refusal's own words,
-/// kept as a terms hold's reason. `None` when the run has no account or the
-/// bookkeeping could not be persisted.
+// WHY: Persist health before repinning so replacement routing cannot select the refused account again.
 fn rotate_depleted_account(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
@@ -1296,7 +1146,6 @@ fn rotate_depleted_account(
         });
         match repinned {
             Ok(true) => Some(replacement_id),
-            // A concurrent repin won; report the durable winner.
             Ok(false) => cairn_core_base::storage::run_db_blocking({
                 let db = run_db.clone();
                 let session_id = target.session_id.clone();
@@ -1321,7 +1170,6 @@ fn rotate_depleted_account(
     })
 }
 
-/// Look up `(job_id, execution_id)` for a run, for the crash diagnostic.
 fn run_job_execution(db: &Arc<LocalDb>, run_id: &str) -> (Option<String>, Option<String>) {
     let db = db.clone();
     let run_id = run_id.to_string();
@@ -1351,14 +1199,8 @@ fn run_job_execution(db: &Arc<LocalDb>, run_id: &str) -> (Option<String>, Option
     .unwrap_or((None, None))
 }
 
-/// The hook settings file passed to the Claude CLI via `--settings`: it posts
-/// tool-use and prompt-submit events to the MCP callback server, which pulls
-/// channel messages and serves slash commands. A standalone file keeps the
-/// hooks scoped to Cairn runs only.
 fn hook_settings_file(mcp_callback_port: u16) -> cairn_models::interface::session::PlacedFile {
-    // The configured Cairn home, not a hardcoded `~/.cairn`: a dev instance keeps
-    // its hook settings in its own home rather than writing into the production
-    // one it is otherwise isolated from.
+    // WHY: A development instance must not place launch hooks in the production Cairn home.
     let cairn_dir = cairn_common::paths::cairn_home();
 
     let hook_command = format!(
@@ -1388,16 +1230,10 @@ fn hook_settings_file(mcp_callback_port: u16) -> cairn_models::interface::sessio
     }
 }
 
-/// Claude CLI agent backend.
 pub struct ClaudeBackend;
 
-/// What opening a Claude process needs, and nothing about persisting or
-/// registering it: the open half of a start, separable so a process can be
-/// opened for a run whose row does not exist yet (a held replacement).
-/// An ordinary start derives it from its [`SessionConfig`].
 #[derive(Debug, Clone)]
 pub(crate) struct ClaudeOpenConfig {
-    /// The run the process speaks for: its `CAIRN_RUN_ID` and lineage root.
     pub(crate) run_id: String,
     pub(crate) working_dir: String,
     pub(crate) session_start: crate::backends::SessionStart,
@@ -1407,15 +1243,12 @@ pub(crate) struct ClaudeOpenConfig {
     pub(crate) permissions: super::AgentPermissions,
     pub(crate) output_schema: Option<serde_json::Value>,
     pub(crate) mcp: cairn_models::session::mcp::McpServer,
-    /// Minted for `run_id`.
     pub(crate) mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
     pub(crate) identity: Option<cairn_core_base::identity::UserIdentity>,
-    /// `None` for an interactive process, whose input arrives on stdin.
     pub(crate) one_shot_prompt: Option<String>,
     pub(crate) prompt_profile: crate::system_prompt::PromptProfile,
     pub(crate) system_prompt_content: Option<String>,
     pub(crate) system_prompt_dynamic_tail: Option<String>,
-    /// The project segment's body, read at launch ([`SessionConfig::project_instructions`]).
     pub(crate) project_instructions: Option<String>,
 }
 
@@ -1441,13 +1274,6 @@ impl ClaudeOpenConfig {
         }
     }
 
-    /// The uniform system-prompt stack (cairn + workspace + project + role +
-    /// orientation) shared by every backend, delivered to Claude as ONE file via
-    /// --system-prompt-file, fully replacing CC's default. The file bytes equal
-    /// the persisted segment concatenation exactly. Project/local CLAUDE.md
-    /// native memory is suppressed via --setting-sources user in the CLI args,
-    /// so the project instruction layer reaches Claude only as this `project`
-    /// segment.
     pub(crate) fn prompt_segments(&self) -> Vec<crate::orchestrator::session::PromptSegment> {
         let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
         assemble_prompt_segments(
@@ -1460,20 +1286,14 @@ impl ClaudeOpenConfig {
     }
 }
 
-/// A Claude process spawned for a run and given nothing yet: no input, no
-/// transcript row, no registration. [`attach_claude`] makes it the run's
-/// process; until then whoever holds it is responsible for stopping it.
 pub(crate) struct OpenedClaude {
     pub(crate) launched: cairn_models::interface::session::LaunchedSession,
-    /// The prompt the process was launched with, recorded when it attaches.
     pub(crate) prompt_segments: Vec<crate::orchestrator::session::PromptSegment>,
     effective_model: Option<String>,
     credential_generation: Option<u64>,
     resume_predates_api_key_home: bool,
 }
 
-/// Why [`open_claude`] opened nothing. A spawn failure is the one an ordinary
-/// start reports on its run's transcript.
 #[derive(Debug)]
 pub(crate) enum OpenFailure {
     Spawn(String),
@@ -1497,10 +1317,6 @@ impl From<String> for OpenFailure {
     }
 }
 
-/// Open the Claude process `open` describes: settle its credential, repair a
-/// replayed conversation, resolve the managed CLI, spawn it, and record its
-/// lineage root for `open.run_id`. Writes no row about the run and sends no
-/// input. The one open path of every Claude session, ordinary or held.
 pub(crate) fn open_claude(
     orch: &Orchestrator,
     open: &ClaudeOpenConfig,
@@ -1508,11 +1324,7 @@ pub(crate) fn open_claude(
     start_time: std::time::Instant,
 ) -> Result<OpenedClaude, OpenFailure> {
     let session_id = Some(open.session_start.session_id().to_string());
-    // Effective model recorded on the process handle for warm-reuse
-    // reconciliation.
     let effective_model = open.model.as_ref().map(|m| m.as_str().to_string());
-    // `working_dir` is this run's process residence — the job scratch dir the
-    // CLI runs in, which is writable under the fence and reclaimed with the job.
     let system_prompt = system_prompt_placement(
         std::path::Path::new(&open.working_dir),
         &open.run_id,
@@ -1525,10 +1337,8 @@ pub(crate) fn open_claude(
         .ok_or_else(|| format!("run {} has no MCP bearer to attach Cairn with", open.run_id))?;
     let mcp_credential = crate::callback::run_bearer::mcp_credential_env(&open.mcp, mcp_bearer)?;
 
-    // Prefer the pre-resolved identity (includes project overrides).
     let identity = open.identity.clone().or_else(|| orch.get_identity());
 
-    // The Cairn-managed Claude profile, when the identity carries one.
     let managed_account = identity.as_ref().and_then(|user| match &user.claude_auth {
         Some(crate::credentials::ClaudeAuth::ManagedProfile { account_id }) => {
             Some(account_id.clone())
@@ -1536,11 +1346,6 @@ pub(crate) fn open_claude(
         _ => None,
     });
 
-    // Fail closed. A session that spawns without an explicit credential
-    // runs on whatever account is signed in at the user level: invisible to
-    // usage routing, unattributable, and impossible to switch away from
-    // when it runs out. Refusing to start says so; starting anyway looks
-    // like it worked and quietly spends someone else's subscription.
     let user = identity.ok_or_else(|| NO_CLAUDE_CREDENTIAL.to_string())?;
     let on_api_key = matches!(
         user.claude_auth,
@@ -1553,8 +1358,6 @@ pub(crate) fn open_claude(
         }
         None => SecretEnv::new(),
     };
-    // The home is also where the CLI keeps the conversation a resume
-    // replays, so the transcript repair below reads the same path.
     let ClaudeLaunchCredential {
         secrets: credential,
         generation: credential_generation,
@@ -1571,16 +1374,10 @@ pub(crate) fn open_claude(
     let spec = SessionSpec {
         start: open.session_start.clone(),
         model: open.model.as_ref().map(|model| model.to_string()),
-        // Claude's CLI replaced --max-thinking-tokens with --effort. Prefer an
-        // explicit effort; fall back to "high" for legacy presets that still
-        // only carry a (now-ignored) max_thinking_tokens budget.
         effort: open
             .reasoning_effort
             .clone()
             .or_else(|| open.max_thinking_tokens.map(|_| "high".to_string())),
-        // The three verbs are always allow-listed and native tools are
-        // disallowed, so no CLI permission prompt is ever needed: escape
-        // gating happens inside the verb handlers (the worktree fence).
         approval: super::approval_mode(open.permissions.fence),
         output_schema: open.output_schema.clone(),
         cwd: open.working_dir.clone(),
@@ -1606,11 +1403,7 @@ pub(crate) fn open_claude(
     event.session_id = session_id.as_deref();
     event.emit();
 
-    // A resume hands the CLI its own persisted conversation to replay, and a
-    // single content block the API rejects there kills the session for good:
-    // every later resume, including a well-formed operator message, fails
-    // with the same 400 (CAIRN-3263). Repair it now, while no CLI process
-    // holds the file open.
+    // WHY: Repair an invalid persisted prompt before the CLI opens the transcript; otherwise every resume can repeat the provider's rejection.
     let mut resume_predates_api_key_home = false;
     if let Some(backend_id) = open.session_start.replayed_backend_id() {
         let repair_started = std::time::Instant::now();
@@ -1619,9 +1412,6 @@ pub(crate) fn open_claude(
             std::path::Path::new(&open.working_dir),
             backend_id,
         );
-        // An API-key conversation from before API-key launches had a home
-        // of their own is in the operator's `~/.claude`, which is never
-        // read: its absence here is the whole test.
         resume_predates_api_key_home = on_api_key && !repair.transcript_found;
         let mut event = crate::resume_timing::ResumeTimingEvent::new("claude_transcript_repair")
             .elapsed(repair_started);
@@ -1637,14 +1427,10 @@ pub(crate) fn open_claude(
         event.emit();
     }
 
-    // Check if we need to evict a warm process to make room
     orch.collect_warm_if_needed();
     let spawn_started = std::time::Instant::now();
 
     let runtime = orch.models_runtime();
-    // Resolved here, against the run, so a launch held by the first
-    // install says so on its transcript and a refusal is written there;
-    // `open` then finds the release in place.
     crate::orchestrator::models::resolve_managed_cli(
         orch,
         runtime.host.as_ref(),
@@ -1689,8 +1475,6 @@ pub(crate) fn open_claude(
     })
 }
 
-/// Open the process `config` describes and attach it, with `first_input` as its
-/// first message: every Claude start that adopts no held process.
 fn start_fresh(
     orch: &Orchestrator,
     config: &SessionConfig,
@@ -1710,7 +1494,6 @@ fn start_fresh(
     );
     orch.start_attempts.handshake_began(&config.run_id);
     if !config.bidirectional {
-        // A one-shot's prompt rides its spawn.
         orch.start_attempts.delivering_input(&config.run_id);
     }
     let opened = open_claude(orch, &open, prompt_segments, start_time).map_err(|failure| {
@@ -1727,9 +1510,6 @@ fn start_fresh(
     attach_claude(orch, config, opened, run_db, first_input, start_time)
 }
 
-/// Make `opened` the process of `config.run_id`: the run goes live, the
-/// process is registered (with its credential feed), `first_input` is its first
-/// message, and its reader starts. The attach half of every Claude start.
 fn attach_claude(
     orch: &Orchestrator,
     config: &SessionConfig,
@@ -1748,11 +1528,8 @@ fn attach_claude(
     } = opened;
     let bidirectional = config.bidirectional;
 
-    // Transition run to Running AFTER successful spawn (sets started_at accurately)
     if let Err(e) = transition_run_to_live(CLAUDE_BACKEND_NAME, orch, &run_db, &config.run_id) {
         log::warn!("Failed to transition run to running: {}", e);
-        // The job is already Running: the cold start's compare-and-set or the
-        // resume's `transition_job_to_running` wrote it before the spawn.
     }
 
     let SessionEvents::ClaudeStream { stdout, stderr } = launched.events else {
@@ -1760,14 +1537,11 @@ fn attach_claude(
     };
     let confirm_backend_id_after_init = should_confirm_backend_id_after_init(&config.session_start);
 
-    // Drain stderr on its own thread, keeping a joinable handle so the
-    // reader thread can read any typed failure it classified before
-    // deciding what stdout EOF meant.
+    // WHY: The reader must see a typed refusal emitted on stderr before it classifies stdout EOF.
     let stderr_watch = stderr.map(StderrWatch::spawn);
 
     let control = Arc::new(Mutex::new(Some(launched.control)));
 
-    // Get job_id for warm process tracking
     let process_job_id: Option<String> = run_job_id(CLAUDE_BACKEND_NAME, &run_db, &config.run_id);
 
     {
@@ -1787,10 +1561,7 @@ fn attach_claude(
         );
         let fed_account = launched.facts.account_id.clone();
         active_process.facts = Some(launched.facts);
-        // Only a process with a live stdin can take a renewed credential;
-        // a one-shot runs out its turn on the one it launched with. If
-        // registering the process fails, the handle and its registration
-        // drop together.
+        // WHY: A process without live stdin cannot receive a renewed credential.
         active_process.credential_feed = credential_generation
             .filter(|_| bidirectional)
             .zip(fed_account)
@@ -1806,7 +1577,6 @@ fn attach_claude(
             .register_process(config.run_id.clone(), active_process)?;
     }
 
-    // In bidirectional mode, the first turn goes in over stdin.
     if bidirectional {
         let mut guard = control.lock().map_err(|e| e.to_string())?;
         if let Some(control) = guard.as_mut() {
@@ -1831,20 +1601,16 @@ fn attach_claude(
         }
     }
 
-    // Clone what we need for the reader thread
     let run_id = config.run_id.clone();
     let orch = orch.clone();
     let emitter = orch.services.emitter.clone();
 
     let thread_session_id = session_id.clone();
 
-    // The reader below reports this process's first output, so a boot-ramp
-    // spawn keeps warming past registration until it does. Marked here,
-    // before the reader exists and before this start returns, so the
-    // promoter never reads it unset.
+    // WHY: Set this before the reader starts or start returns, so boot-ramp promotion
+    // waits for reader output rather than registration alone.
     crate::execution::jobs::spawn_reports_first_output(&orch, &run_id);
 
-    // Spawn thread to read stdout and emit events
     thread::spawn(move || {
         ClaudeBackend::reader_thread(
             &orch,
@@ -1868,8 +1634,6 @@ fn attach_claude(
     Ok(())
 }
 
-/// A rewind continues the same Claude session, but under a new Cairn session
-/// row that has no backend id yet, so its init confirms one like a new start.
 fn should_confirm_backend_id_after_init(session_start: &crate::backends::SessionStart) -> bool {
     matches!(
         session_start,
@@ -1888,8 +1652,6 @@ impl AgentBackend for ClaudeBackend {
         cairn_common::delivery::window_share_delivery_bytes(context_window_tokens)
     }
 
-    /// Cairn installs Claude Code itself, so it is available wherever
-    /// Anthropic publishes a build for the host.
     fn is_available(&self) -> Result<(), String> {
         cairn_models::managed::claude::CLAUDE
             .host_supported()
@@ -1907,9 +1669,6 @@ impl AgentBackend for ClaudeBackend {
     }
 
     fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
-        // Whether Claude's models are usable is a property of the configured
-        // accounts, so the orchestrator routes Claude through
-        // `discover_catalog_blocking` instead.
         Err("Claude discovery requires the configured accounts".to_string())
     }
 
@@ -1931,11 +1690,6 @@ impl AgentBackend for ClaudeBackend {
         }]
     }
 
-    /// Every launch passes `--tools ""`, the CLI's allowlist of built-ins
-    /// (`cairn_models::session::claude::args`), so no built-in shell or edit
-    /// tool is declared to the model, including one a later CLI adds; the
-    /// claude-contract suite pins it and an `init` that declares one anyway is
-    /// logged as a broken tool surface.
     fn native_tools_removed(&self) -> Result<(), String> {
         Ok(())
     }
@@ -1959,19 +1713,8 @@ impl AgentBackend for ClaudeBackend {
         event.bytes = Some(config.prompt.len());
         event.emit();
 
-        // Resolve the run's owning DB ONCE (CAIRN-2208) and thread it through the
-        // transcript/stream/run-state writes below. A team run lives wholly in its
-        // synced replica; targeting the private DB would fail the
-        // message_streams→runs foreign key. Resolved before the process spawns so a
-        // closed replica fails fast rather than orphaning a live agent.
         let run_db = resolve_run_db(CLAUDE_BACKEND_NAME, orch, &config.run_id)?;
 
-        // An installed replacement's successor is decided here, at the actual
-        // start, however long admission held it and from the durable record
-        // rather than anything the launch carried: the process prepared for it
-        // while the replacement was reserved is adopted and given the corrected
-        // message as its first input, or, when that process is gone, the
-        // config's own fresh start runs from the recorded safe prefix.
         if let Some(held) =
             crate::execution::jobs::replacement::held_start_for_run(&run_db, &config.run_id)?
         {
@@ -2046,8 +1789,6 @@ impl AgentBackend for ClaudeBackend {
             .host
             .resolve_cli(Cli::Claude)
             .map_err(String::from)?;
-        // Asked once per availability question rather than per model: it runs
-        // the CLI against the account's home.
         if let Some(crate::credentials::ClaudeAuth::ManagedProfile { account_id }) =
             &selection.identity.claude_auth
         {
@@ -2074,9 +1815,6 @@ impl AgentBackend for ClaudeBackend {
         .map(|_| ())
     }
 
-    /// One tool-free round trip on the account routing chose (see
-    /// [`serve_one_shot`]), moved to the next account when the first is
-    /// refused until its owner accepts Anthropic's updated terms.
     fn complete(
         &self,
         request: CompletionRequest,
@@ -2089,11 +1827,7 @@ impl AgentBackend for ClaudeBackend {
             )
             .into());
         }
-        // An account whose owner has not accepted Anthropic's updated terms
-        // refuses every request while its usage looks untouched, so routing
-        // prefers it. Its refusal holds it out of rotation and the call is
-        // served on whichever account routing picks next. Each pass holds an
-        // account no earlier pass held, so the loop ends.
+        // WHY: Usage alone does not reveal a terms refusal. Each retry excludes the newly held account, bounding the loop.
         let mut refused: Vec<String> = Vec::new();
         loop {
             let selection = match select_routed_serving_identity(
@@ -2104,8 +1838,6 @@ impl AgentBackend for ClaudeBackend {
                 SelectionMode::Serve,
             ) {
                 Ok(selection) => selection,
-                // Routing's refusal names each account's condition, so an
-                // account held just now is reported with what lifts its hold.
                 Err(reason) => {
                     return Err(CompletionFailure {
                         error: CompletionError::Upstream(reason),
@@ -2113,9 +1845,6 @@ impl AgentBackend for ClaudeBackend {
                     })
                 }
             };
-            // From here on the call runs on the routed account, so a failure
-            // names it: the CLI's account-level refusals arrive as ordinary
-            // errors.
             let account_id = selection.account_id.clone();
             let served = serve_one_shot(orch, &request, selection);
             let refusal = match &served {
@@ -2151,7 +1880,6 @@ impl AgentBackend for ClaudeBackend {
         true
     }
 
-    /// A fresh start passes `--session-id <cairn session id>`.
     fn fresh_start_claims_session_id(&self) -> bool {
         true
     }
@@ -2183,9 +1911,6 @@ impl AgentBackend for ClaudeBackend {
     }
 
     fn call_batch_capability(&self) -> crate::backends::CallBatchCapability {
-        // Claude is permanently CLI-bound: each ephemeral call is a dedicated
-        // `claude --print` process. Measured host memory admits it; these
-        // bound only fan-out width and an unmeasurable host.
         crate::backends::CallBatchCapability {
             shape: crate::backends::CallBatchShape::DedicatedProcess,
             max_concurrency: Some(CLAUDE_CALL_CONCURRENCY),
@@ -2193,8 +1918,6 @@ impl AgentBackend for ClaudeBackend {
     }
 }
 
-/// One tool-free round trip: the CLI in print mode on the account routing
-/// chose, with no MCP server, no native tools, and nothing persisted.
 fn serve_one_shot(
     orch: &Orchestrator,
     request: &CompletionRequest,
@@ -2209,7 +1932,6 @@ fn serve_one_shot(
     let secrets = claude_launch_credential(orch, &selection.identity)
         .map_err(CompletionError::Upstream)?
         .secrets;
-    // A subscription's cost figure is notional; only an API key's is spent.
     let metered = matches!(
         selection.identity.claude_auth,
         Some(crate::credentials::ClaudeAuth::ApiKey(_))
@@ -2253,8 +1975,6 @@ fn serve_one_shot(
     let latency_ms = started.elapsed().as_millis() as u64;
     drop(scratch);
 
-    // With a schema the CLI's text is a summary; the answer is the value its
-    // StructuredOutput tool returned.
     let (text, parsed) = if request.output_schema.is_some() {
         let structured = reply.structured.ok_or_else(|| {
             CompletionError::InvalidResponse(
@@ -2283,14 +2003,6 @@ fn serve_one_shot(
     })
 }
 
-/// Claude's catalog: the shipped Claude models, offered only when a credential
-/// Cairn would actually launch a session with can use them.
-///
-/// That is a configured account — an API key, or a managed profile that is
-/// signed in — and never the CLI's own user-level login, which sessions refuse.
-/// Asking the ambient CLI instead left a runner whose only credential is a
-/// managed profile (every headless one) with no Claude models at all, and
-/// wrote a first-run `~/.claude` into a home Cairn otherwise never touches.
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
 ) -> (Vec<DiscoveredModel>, Option<String>) {
@@ -2329,8 +2041,6 @@ fn usable_claude_credential(orch: &Orchestrator) -> Result<(), String> {
     if profiles.is_empty() {
         return Err(NO_ACCOUNT.to_string());
     }
-    // Never installs: only the operator does, and the catalog is refreshed
-    // once an install lands.
     let claude = &orch.models_runtime().managed.claude;
     if claude.installed().is_none() {
         return Err(match claude.status() {
@@ -2431,7 +2141,6 @@ mod launch_contract_tests {
         values.iter().map(|value| value.to_string()).collect()
     }
 
-    /// An API-key launch's credential, in the API-key home under `/config`.
     fn api_key_credential() -> SecretEnv {
         api_key_launch(
             "brokered-key",
@@ -2439,9 +2148,6 @@ mod launch_contract_tests {
         )
     }
 
-    /// What an API-key launch's environment carries for its credential: the
-    /// descriptor naming the key where one exists, the key itself where none
-    /// does, and its home either way.
     fn api_key_env() -> [(&'static str, &'static str); 2] {
         [
             ("CLAUDE_CONFIG_DIR", "/config/claude-api-key"),
@@ -2453,9 +2159,6 @@ mod launch_contract_tests {
         ]
     }
 
-    /// The environment every Claude launch has spawned with, byte for byte.
-    /// The hardening comes from its one definition, so the contract here is
-    /// that every launch carries it, not a second copy of its contents.
     fn expected_env(credential: &[(&str, &str)]) -> HashMap<String, String> {
         let tool_timeout_ms = cairn_common::callback_contract::AGENT_MCP_TOOL_TIMEOUT
             .as_millis()
@@ -2561,7 +2264,6 @@ mod launch_contract_tests {
         assert!(!args.iter().any(|arg| arg == "--session-id"));
     }
 
-    /// Print mode reads its one prompt from stdin, so none is in the arguments.
     #[test]
     fn a_one_shot_launch_carries_no_prompt_argument() {
         let (args, _) = spawned(&spec(
@@ -2619,9 +2321,7 @@ mod launch_contract_tests {
 
     #[test]
     fn sanitized_mcp_stderr_is_surfaced_in_init_failure() {
-        // This value is deliberately NOT registered. Profile-scoped Claude can
-        // print credentials Cairn never held, so exact-value scrubbing is not
-        // sufficient at this untrusted stderr boundary.
+        // WHY: The CLI can print credentials Cairn never registered; the fixture must exercise shape-based redaction.
         let secret = "unregistered-profile-token-4Qf8Jv2Kp9";
         let diagnostic = sanitize_mcp_diagnostic(&format!(
             "MCP server cairn failed with authorization: Bearer {secret}"
@@ -2647,8 +2347,7 @@ mod stderr_failure_tests {
 
     #[test]
     fn settle_reports_a_diagnosis_the_process_printed_before_exiting() {
-        // The join in `settle` is what makes this deterministic: without it the
-        // reader thread could classify EOF before the drain recorded the line.
+        // WHY: Without the join, EOF classification can outrun the stderr drain.
         assert_eq!(
             watch_over(
                 "(node:1) ExperimentalWarning: stream/web\n\
@@ -2663,8 +2362,6 @@ mod stderr_failure_tests {
         assert_eq!(watch_over("some unrelated warning\nand another"), None);
     }
 
-    /// The drain maps each failure the wire crate recognizes to its own
-    /// backend failure; the wording itself is pinned in `claude_stream`.
     #[test]
     fn the_drain_records_the_session_id_collision_as_in_use() {
         assert_eq!(
@@ -2679,7 +2376,6 @@ mod terminal_tool_tests {
     use super::{classify_eof, should_finalize_task_run_on_terminal_tool_eof, EofVerdict};
     use crate::models::RunStatus;
 
-    /// Every status a run row can carry today, spelled as the store writes it.
     fn stored(status: RunStatus) -> String {
         status.to_string()
     }
@@ -2721,7 +2417,6 @@ mod terminal_tool_tests {
 
     #[test]
     fn classify_eof_warm_is_exited() {
-        // Host-warmed (interrupt/eviction) closes stdout: completed, not a crash.
         for status in ACTIVE {
             assert_eq!(
                 classify_eof(true, false, false, Some(&stored(status)), false, false),
@@ -2732,8 +2427,6 @@ mod terminal_tool_tests {
 
     #[test]
     fn classify_eof_terminal_result_then_eof_is_exited() {
-        // A run that emitted a terminal Result and then closed stdout completed,
-        // regardless of occupancy — belt-and-suspenders over the warm path.
         for status in ACTIVE {
             assert_eq!(
                 classify_eof(false, true, false, Some(&stored(status)), false, false),
@@ -2754,11 +2447,6 @@ mod terminal_tool_tests {
 
     #[test]
     fn classify_eof_no_result_live_not_warm_is_crashed() {
-        // No terminal Result on a live run → Crashed, which interrupts the
-        // running turn (leaving the job resumable). A blocking rate-limit exit
-        // lands here too: the rate-limit signal refines the error message, not
-        // the verdict — finalizing Exited would wrongly complete the turn and
-        // advance downstream onto work the blocked account never finished.
         assert_eq!(
             classify_eof(false, false, false, Some("live"), false, false),
             EofVerdict::Crashed
@@ -2790,9 +2478,6 @@ mod terminal_tool_tests {
     }
 }
 
-/// CAIRN-1611: a fully-emitted assistant message parked for deferred
-/// finalization must be committed, not dropped, when a terminal-tool or
-/// host-interrupt guard suppresses the in-flight stream.
 #[cfg(test)]
 mod flush_pending_tests {
     use super::{
@@ -2857,9 +2542,6 @@ mod flush_pending_tests {
             .unwrap();
     }
 
-    /// Seed the turn a resumed reader's events bind to. `events.turn_id`
-    /// references `turns(id)`, so a reader serving a turn writes nothing at all
-    /// without this row — every insert fails the foreign key.
     async fn insert_turn(orch: &Orchestrator, run_id: &str, turn_id: &str) {
         let now = chrono::Utc::now().timestamp() as i32;
         orch.db
@@ -2956,7 +2638,6 @@ mod flush_pending_tests {
             .unwrap()
     }
 
-    /// Every persisted sequence for a run, in ascending order.
     async fn sequences(orch: &Orchestrator, run_id: &str) -> Vec<i64> {
         let sql =
             format!("SELECT sequence FROM events WHERE run_id = '{run_id}' ORDER BY sequence ASC");
@@ -2967,13 +2648,8 @@ mod flush_pending_tests {
             .unwrap()
     }
 
-    /// One streamed, tool-using turn in the wire order that produced CAIRN-3290.
-    ///
-    /// The consolidated `assistant` event arrives BEFORE its trailing
-    /// `message_delta` (the order Opus-class models emit), so it parks; the
-    /// `tool_result` for its tool call then lands while the stream row is still
-    /// open holding a reserved slot. That interleaving is what made the old
-    /// counter hand the same number to two events and skip the next.
+    // WHY: A tool result can arrive after a consolidated assistant event but before the closing delta;
+    // exercise that interleaving with the stream's sequence slot still reserved.
     fn streamed_tool_turn_fixture() -> String {
         [
             r#"{"type":"system","subtype":"init","session_id":"session-1","cwd":"/tmp","model":"claude-opus-4","tools":["mcp__cairn__read","mcp__cairn__write","mcp__cairn__run"],"mcp_servers":[{"name":"cairn","status":"connected"}]}"#,
@@ -2993,8 +2669,6 @@ mod flush_pending_tests {
         .join("\n")
     }
 
-    /// CAIRN-3290: the persisted transcript for one streamed tool turn carries
-    /// each sequence exactly once, with no gap.
     #[tokio::test]
     async fn resumed_reader_persists_tool_result_while_serving_successor() {
         let orch = build_orch(test_db().await);
@@ -3048,8 +2722,6 @@ mod flush_pending_tests {
             "sequences must be exactly 0..n — no duplicate, no gap"
         );
 
-        // The turn's four durable events: the init notice, the assistant message
-        // that issued the tool call, its result, and the terminal result.
         let types = orch
             .db
             .local
@@ -3083,12 +2755,7 @@ mod flush_pending_tests {
     const STATED_INTENT: &str = "Reading both files first.";
     const TURN_REASONING_TOKENS: u32 = 412;
 
-    /// One tool-using turn as the CLI streams reasoning. A PRIVATE block (empty
-    /// text, signature only) always leads; `visible` adds the stated-intent block
-    /// a Fable-class model emits after it. Each block is closed by its own
-    /// consolidated `assistant` message, and the turn's reasoning count -- private
-    /// and visible together -- arrives last, on `message_delta`. Signatures are
-    /// placeholders; a real one must never be committed.
+    // WHY: Use synthetic signatures; never commit a provider reasoning signature.
     fn reasoning_turn_fixture(visible: Option<&str>) -> String {
         use serde_json::{json, Value};
         let sid = "session-1";
@@ -3103,8 +2770,6 @@ mod flush_pending_tests {
             stream(json!({"type": "content_block_delta", "index": index,
                           "delta": {"type": "signature_delta", "signature": "<redacted>"}}))
         };
-        // The reader fails closed on an init that lacks any core verb, so the
-        // fixture declares exactly the set the startup gate requires.
         let mut lines = vec![
             json!({"type": "system", "subtype": "init", "session_id": sid, "cwd": "/tmp",
                    "model": "claude-fable-5",
@@ -3167,7 +2832,6 @@ mod flush_pending_tests {
             .join("\n")
     }
 
-    /// Drive the real reader over `fixture` for a run serving one live turn.
     async fn replay_reasoning_turn(orch: &Orchestrator, run_id: &str, fixture: String) {
         insert_run(orch, run_id).await;
         insert_turn(orch, run_id, "turn-1").await;
@@ -3201,8 +2865,6 @@ mod flush_pending_tests {
         .unwrap();
     }
 
-    /// The persisted event types, and for each assistant row its prose (or
-    /// `<none>`) and its reasoning count (or -1), all in sequence order.
     async fn persisted_reasoning(
         orch: &Orchestrator,
         run_id: &str,
@@ -3243,8 +2905,6 @@ mod flush_pending_tests {
         (types, prose, counts)
     }
 
-    /// The text of every `system:error` the reader persisted, so a failed
-    /// event-type assertion names why the turn was refused.
     async fn persisted_errors(orch: &Orchestrator, run_id: &str) -> Vec<String> {
         orch.db
             .local
@@ -3260,10 +2920,6 @@ mod flush_pending_tests {
             .unwrap()
     }
 
-    /// A Fable-class turn states its intent AND reasons privately. The persisted
-    /// assistant event must carry both facts in their own fields: the stated
-    /// prose exactly, and the turn's whole reasoning count -- with the private
-    /// block contributing neither a separator nor a row of its own.
     #[tokio::test]
     async fn a_private_then_visible_reasoning_turn_persists_prose_and_count() {
         let orch = build_orch(test_db().await);
@@ -3289,8 +2945,6 @@ mod flush_pending_tests {
         assert_eq!(counts, [TURN_REASONING_TOKENS as i64]);
     }
 
-    /// An Opus-class turn reasons privately only: the count survives, no prose
-    /// is invented, and the private block leaves no empty row behind.
     #[tokio::test]
     async fn a_private_only_reasoning_turn_persists_the_count_and_no_prose() {
         let orch = build_orch(test_db().await);
@@ -3392,9 +3046,6 @@ mod flush_pending_tests {
         );
     }
 
-    // CAIRN-2249: a batched multi-tool turn arrives as two consolidated
-    // assistant events before the trailing message_delta. The park slot must
-    // merge them rather than overwrite, so every tool call survives.
     #[test]
     fn merge_appends_disjoint_tool_uses() {
         let mut parked = read_tool_assistant("toolu_read");
@@ -3409,8 +3060,6 @@ mod flush_pending_tests {
 
     #[test]
     fn merge_dedups_cumulative_tool_uses() {
-        // The cumulative shape: incoming repeats the parked `read` then adds
-        // `write`. Dedup-by-id must keep a single `read`.
         let mut parked = read_tool_assistant("toolu_read");
         let mut incoming = read_tool_assistant("toolu_read");
         incoming.tool_uses = Some(vec![
@@ -3441,9 +3090,6 @@ mod flush_pending_tests {
         assert_eq!(parked.content.as_deref(), Some("I'll dig"));
     }
 
-    // A parked message carrying only PRIVATE reasoning has an empty prose slot.
-    // `Some("")` is not `None`, so an `is_none()` guard here would treat that
-    // nothing as prose and swallow the visible intent arriving behind it.
     #[test]
     fn merge_adopts_incoming_prose_over_an_empty_parked_thinking() {
         let mut parked = read_tool_assistant("toolu_read");
@@ -3484,9 +3130,6 @@ mod flush_pending_tests {
         );
     }
 
-    // Reader-level regression: parking a `read` event then merging a `write`
-    // event (no pending_delta_usage) and finalizing must persist a single
-    // assistant event that carries BOTH tool calls.
     #[tokio::test]
     async fn merge_then_flush_persists_all_batched_tool_calls() {
         let orch = build_orch(test_db().await);
@@ -3501,7 +3144,6 @@ mod flush_pending_tests {
         .unwrap();
         let mut streaming_state = Some(StreamingState::new(&opened));
 
-        // Simulate the park site for a batched turn: read parked, write merged.
         let mut pending = Some(read_tool_assistant("toolu_read"));
         let write_event = write_tool_assistant("toolu_write");
         match pending.as_mut() {
@@ -3566,12 +3208,8 @@ impl ClaudeBackend {
         );
     }
 }
-/// The Claude reader's host: transcript publication, plus what the launch knew
-/// about the conversation it resumed.
 struct ClaudeReaderHost {
     transcripts: super::transcript_host::SessionTranscriptHost,
-    /// The launch resumed, on an API key, a conversation the API-key home
-    /// holds no transcript for (see [`session_unresolvable_message`]).
     resume_predates_api_key_home: bool,
 }
 
@@ -3687,9 +3325,6 @@ impl ClaudeHost for ClaudeReaderHost {
         match hold_claude_provider_limit(self, report) {
             Ok(quarantined) => quarantined,
             Err(error) => {
-                // Neither the yield nor its hold landed: settle the turn
-                // interrupted, never a completion or an unowned yield, gated
-                // on an explicit continue exactly when the hold would be.
                 crate::orchestrator::lifecycle::interrupt_run_for_provider_depletion(
                     &self.orch,
                     &self.run_id,
@@ -3740,7 +3375,6 @@ impl ClaudeHost for ClaudeReaderHost {
         )
     }
     fn credential_rejected(&self) {
-        // The reader keeps reading while the renewal runs.
         let orch = self.orch.clone();
         let run_id = self.run_id.clone();
         thread::spawn(move || orch.claude_credential_rejected(&run_id));
@@ -3780,23 +3414,13 @@ impl ClaudeHost for ClaudeReaderHost {
         let run_db = self.run_db.clone();
         let run_id = self.run_id.as_str();
         let session_id = self.session_id.clone();
-        // Stdout closed - process has terminated.
-        //
-        // A genuine self-crash still has its RunHandle in the registry at this
-        // point — the reader thread itself removes it below, only after this
-        // classification. So if the handle is already gone, the orchestrator
-        // removed it via an intentional kill (warm-process eviction, user stop,
-        // model-change restart). That is a host-initiated termination, not a
-        // crash: finalizing it as `Exited` leaves a suspended (Yielded) turn
-        // intact so a delegated-wait parent stays resumable, instead of being
-        // marked failed and cascading failure to downstream nodes.
+        // WHY: A self-crash still has its registered handle here. Host teardown removes it before EOF,
+        // so settling as a crash can incorrectly cascade failure through a yielded turn.
         let was_warm = was_host_interrupted(orch, run_id)
             || orch.process_state.get_occupancy(run_id).is_none();
         let run_status_val = run_status(CLAUDE_BACKEND_NAME, &run_db, run_id);
 
         let task_spawned = is_task_spawned_run(CLAUDE_BACKEND_NAME, &run_db, run_id);
-        // The reader has settled stderr before reporting EOF, so every arm sees
-        // any diagnosis printed while the process was exiting.
 
         match classify_eof(
             was_warm,
@@ -3814,14 +3438,6 @@ impl ClaudeHost for ClaudeReaderHost {
                 crate::orchestrator::lifecycle::finalize_run(orch, run_id, RunStatus::Exited);
             }
             EofVerdict::Crashed => {
-                // Structured diagnostic: the next 04:22-style failure must be
-                // attributable to a specific job/turn/execution and to whether a
-                // rate-limit event preceded the exit. (Child exit status is not
-                // available at stdout-EOF in the reader thread; run_status +
-                // last_event are the actionable signals here.) `finalize_run`
-                // interrupts the still-running turn rather than failing it, so the
-                // job stays resumable: a blocking rate-limit exit recovers on
-                // reset, and a genuine crash recovers via a follow-up message.
                 let (job_id, execution_id) = run_job_execution(&run_db, run_id);
                 let turn_id = orch.process_state.get_current_turn_id(run_id);
                 log::warn!(
@@ -3832,10 +3448,6 @@ impl ClaudeHost for ClaudeReaderHost {
                      saw_blocking_rate_limit={saw_blocking_rate_limit} run_status={run_status_val:?}"
                 );
 
-                // A blocking limit whose turn never reached a terminal result is
-                // the same refusal a terminal 429 is, and holds the same way.
-                // The process is gone, so the held run settles as an exit: the
-                // provider-yielded turn stays owned by its hold.
                 let mut persisted_rate_limit_quarantine = persisted_rate_limit_quarantine;
                 if saw_blocking_rate_limit && !depletion_handled {
                     let held = hold_claude_provider_limit(
@@ -3882,12 +3494,7 @@ impl ClaudeHost for ClaudeReaderHost {
                     "Process terminated unexpectedly without completing"
                 };
 
-                // Record the typed diagnosis on the run before finalizing, so
-                // the lifecycle reaction reads a durable fact off `runs` rather
-                // than re-parsing provider text. The write is guarded on the
-                // run still being active: a run another path settled between
-                // the status read above and here keeps that path's cause, and
-                // is not finalized a second time.
+                // WHY: Lifecycle reactions read the durable diagnosis. Claim only active runs so a competing finalizer keeps its cause.
                 let crash_reason = TurnEndReason::Crash.to_string();
                 let exit_reason = backend_failure
                     .map(|failure| failure.exit_reason())
@@ -3902,9 +3509,6 @@ impl ClaudeHost for ClaudeReaderHost {
     }
 }
 
-/// Claim a still-active run's crash cause. True when this caller owns the
-/// settle; a failed write is logged and treated as owning it, so a database
-/// hiccup never leaves a dead process's run live for the reaper.
 fn settle_active_run_as_crashed(
     orch: &Orchestrator,
     run_id: &str,
@@ -3935,8 +3539,6 @@ pub fn claude_runtime(
     launched_claude_runtime(orch, emitter, run_id, session_id, run_db, false)
 }
 
-/// The runtime a launched process's reader runs with, knowing whether the
-/// launch resumed an API-key conversation its home holds no transcript for.
 fn launched_claude_runtime(
     orch: &Orchestrator,
     emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
@@ -3989,11 +3591,6 @@ mod native_tools_tests {
     use cairn_models::interface::session::SessionStart;
     use cairn_models::session::claude::args::{build_claude_args, ClaudeArgsConfig};
 
-    /// `native_tools_removed` answers Ok only because the args builder empties
-    /// the CLI's built-in allowlist on every launch. Every launch shape the
-    /// builder takes is asked here, so a shape that stops passing exactly one
-    /// `--tools ""` fails this test instead of silently admitting a generation
-    /// agent with native shell or edit tools.
     #[test]
     fn claudes_native_tools_claim_holds_for_every_launch_shape_the_builder_takes() {
         assert!(ClaudeBackend.native_tools_removed().is_ok());

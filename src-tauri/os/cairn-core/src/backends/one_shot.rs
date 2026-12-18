@@ -1,11 +1,3 @@
-//! What the CLI providers share when they serve a response.
-//!
-//! Claude and Codex answer [`super::AgentBackend::complete`] with one tool-free
-//! round trip through the facet: a session opened with no MCP attachment,
-//! awaited with [`cairn_models::session::one_shot::await_one_shot`]. This module
-//! holds the pieces around that call both backends need the same way: the
-//! working directory, the default instructions, and the error mapping.
-
 use std::path::PathBuf;
 
 use cairn_models::interface::session::SessionError;
@@ -13,27 +5,16 @@ use cairn_models::session::one_shot::OneShotError;
 
 use super::{CompletionError, CompletionRequest};
 
-/// The least time a CLI one-shot is given. A CLI pays a start before it asks
-/// anything (measured: a Claude Haiku one-shot about 4 to 5 seconds end to
-/// end, a Codex one about 7), so the responses default of 15 seconds, sized
-/// for an HTTP round trip, would fail real prompts for no reason.
 const CLI_ONE_SHOT_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long a CLI one-shot may run: the request's own timeout, raised to the
-/// CLI floor.
 pub(crate) fn one_shot_timeout(request: &CompletionRequest) -> std::time::Duration {
     request.timeout.max(CLI_ONE_SHOT_MIN_TIMEOUT)
 }
 
-/// Instructions for a response that brings none of its own.
 const TOOL_FREE_INSTRUCTIONS: &str =
     "Answer the user's message directly and completely. You have no tools.";
 
-/// A response's own working directory, removed when the response is done.
-///
-/// A one-shot needs somewhere to run and to place its system prompt, and it
-/// must not be a repository. This is the one place responses assume the CLI
-/// runs on this machine; a host that runs sessions elsewhere replaces it.
+// WHY: The CLI needs a working directory but must not inherit repository context.
 pub(crate) struct ScratchGuard(PathBuf);
 
 impl ScratchGuard {
@@ -50,8 +31,6 @@ impl Drop for ScratchGuard {
     }
 }
 
-/// A fresh directory under Cairn's scratch root. Hidden (`.responses`) so it
-/// is never mistaken for a job's scratch directory.
 pub(crate) fn response_scratch_dir() -> Result<ScratchGuard, CompletionError> {
     let dir = cairn_common::scratch::scratch_root()
         .join(crate::scratch::RESPONSE_SCRATCH_DIR)
@@ -64,7 +43,6 @@ pub(crate) fn response_scratch_dir() -> Result<ScratchGuard, CompletionError> {
     Ok(ScratchGuard(dir))
 }
 
-/// The system instructions a one-shot runs with.
 pub(crate) fn instructions(request: &CompletionRequest) -> String {
     request
         .system
