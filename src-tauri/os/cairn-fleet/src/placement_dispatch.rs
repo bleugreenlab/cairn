@@ -493,6 +493,24 @@ pub fn away_for_now(reason: &PlacementRejectionReason) -> bool {
     )
 }
 
+fn pinned_interactive_compile(
+    request: &CellRequest,
+    ids_named: impl FnOnce(&str) -> Vec<String>,
+) -> Option<String> {
+    use cairn_common::wire_vocabulary::CellPriority;
+    if request.priority != CellPriority::AgentInteractive
+        || !request.command_class.is_compile_class()
+        || release_form(request).is_some()
+    {
+        return None;
+    }
+    request.pinned_executor_id.clone().or_else(|| {
+        let name = request.executor.as_ref()?.name.as_deref()?;
+        let mut ids = ids_named(name);
+        (ids.len() == 1).then(|| ids.remove(0))
+    })
+}
+
 /// Whether `request` is a lane that needs a nested Seatbelt write, whose
 /// eligible Macs depend on one another ([`crate::candidate_survey::nested_sandbox_preference`]).
 pub fn needs_nesting(request: &CellRequest) -> bool {
@@ -1293,6 +1311,17 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         stamp: Option<crate::profile_reads::NeedsStamp>,
         refused: impl FnOnce(Vec<String>),
     ) {
+        let request = {
+            let placing = self.lock_placing();
+            placing
+                .pending
+                .get(entry_id)
+                .map(|pending| pending.request.clone())
+        };
+        let Some(request) = request else {
+            return;
+        };
+        let pin = pinned_interactive_compile(&request, |name| self.executor_ids_named(name));
         let connections = self.connections.lock();
         let mut placing = self.lock_placing();
         let Some(current) = placing.core.candidates(entry_id).cloned() else {
@@ -1345,7 +1374,8 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 .into_iter()
                 .filter(|(id, _)| fresh.contains(id)),
         );
-        if next == current {
+        let pin_changed = placing.core.update_compile_pin(entry_id, pin);
+        if next == current && !pin_changed {
             return;
         }
         refused(
@@ -1416,6 +1446,8 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         } = join;
         let horizon = request.wait_horizon_unix_ms;
         let identity = (request.request_id.clone(), request.attempt_id.clone());
+        let pinned_interactive_compile =
+            pinned_interactive_compile(request, |name| self.executor_ids_named(name));
         let connections = self.connections.lock();
         let mut placing = self.lock_placing();
         let fresh = connections.len() == figured.seen.len()
@@ -1481,7 +1513,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 hosted_work,
                 resolved: figured.resolved,
                 stamp,
-                reserve_from_unix_ms: reserve_from,
                 excluded: figured.excluded,
                 warm_home: warm_home.clone(),
                 deliveries,
@@ -1502,6 +1533,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                     .executor
                     .as_ref()
                     .is_none_or(|selector| selector.name.is_none()),
+            pinned_interactive_compile,
             warm_home,
         };
         refused(
@@ -3383,10 +3415,12 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             .collect();
         let restart = pending.restart.clone();
         let resolved = pending.resolved.get(&assignment.executor_id).cloned();
-        let headroom = assignment.authorized.then_some(HeadroomAuthorization {
-            reserve_from_unix_ms: pending.reserve_from_unix_ms,
-            forecast_ms: None,
-        });
+        let headroom = assignment
+            .authorized_from_unix_ms
+            .map(|reserve_from_unix_ms| HeadroomAuthorization {
+                reserve_from_unix_ms,
+                forecast_ms: None,
+            });
         let candidates = placing.core.candidates(entry_id).map_or(0, HashMap::len);
         let need = placing
             .core
@@ -3479,5 +3513,101 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             above_ceiling: None,
             headroom,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_common::executor_protocol::{
+        CellCommandClass, ExecutorSelector, PinBasis, PlacementMobility,
+    };
+
+    #[test]
+    fn preview_shaped_request_requires_a_binding_compile_pin() {
+        let request: CellRequest = serde_json::from_value(serde_json::json!({
+            "requestId": "preview", "attemptId": "preview:1", "projectId": "project",
+            "repository": {"kind": "colocatedPath", "projectId": "project", "repositoryId": "project", "absolutePath": "/project"},
+            "baseCommit": "base", "command": "preview compile", "commandClass": "releaseBuild",
+            "placementWorkClass": "devInstances", "priority": "agentInteractive",
+            "waitHorizonUnixMs": 1_000, "timeoutMs": 2_000, "mutationPolicy": "pureVerdict",
+            "pinnedExecutorId": "local"
+        })).unwrap();
+        for (kind, expected) in [
+            ("preview", Some("local")),
+            ("noncompile", None),
+            ("warmth", None),
+            ("spill", None),
+            ("platform", None),
+            ("named", Some(cairn_config::fleet::COLOCATED_EXECUTOR_ID)),
+        ] {
+            let mut request = request.clone();
+            match kind {
+                "noncompile" => request.command_class = CellCommandClass::Other,
+                "warmth" => request.pin_basis = Some(PinBasis::Warmth),
+                "spill" | "platform" | "named" => {
+                    request.pinned_executor_id = None;
+                    request.placement_mobility = PlacementMobility::SpillEligible;
+                    if kind == "platform" {
+                        request.executor = Some(ExecutorSelector {
+                            os: Some("linux".into()),
+                            ..Default::default()
+                        });
+                    } else if kind != "spill" {
+                        request.executor = Some(ExecutorSelector {
+                            name: Some(cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME.into()),
+                            ..Default::default()
+                        });
+                    }
+                }
+                _ => {}
+            }
+            let pool = FleetRuntime::<false, ()>::default();
+            let now = unix_time_ms();
+            request.wait_horizon_unix_ms = now + 1_000;
+            let figured = Figured {
+                restart_dependent: false,
+                restart: None,
+                candidates: HashMap::new(),
+                resolved: HashMap::new(),
+                excluded: Vec::new(),
+                away: Vec::new(),
+                seen: HashMap::new(),
+            };
+            let joined = pool.join_figured(
+                PlacementJoin {
+                    entry_id: "preview",
+                    request: &request,
+                    plan: None,
+                    figured,
+                    refusal: None,
+                    stamp: None,
+                    interactive: true,
+                    execution_residency: None,
+                    hosted_work: None,
+                    queued_at: now,
+                    sequence: 0,
+                    planned_reserve_from: request.wait_horizon_unix_ms,
+                    now,
+                },
+                || crate::seat::Seat::Ordinary,
+                |_| {},
+            );
+            assert!(matches!(joined, JoinedPlacement::Joined(_)));
+            assert_eq!(
+                pool.lock_placing().core.compile_pin("preview"),
+                expected,
+                "{kind}"
+            );
+            if kind == "named" {
+                assert_eq!(
+                    pinned_interactive_compile(&request, |_| vec![
+                        "local".into(),
+                        "another".into()
+                    ]),
+                    None
+                );
+            }
+        }
     }
 }

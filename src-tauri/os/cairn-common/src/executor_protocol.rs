@@ -12375,6 +12375,11 @@ pub struct LearnedResourceEstimate {
 /// Explicit-only placement changes runner configuration and runner diagnostics.
 /// No executor link message carries the role, name intent, or structural refusal.
 /// Older executors: compatible.
+///
+/// cairn/9941 does not move the number. Older runners never authorize
+/// interactive holds. Older executors decline to hold for authorized pinned
+/// interactive compiles; the runner records the missing hold as lost and
+/// still ranks the pinned compile on freed room. Both use the existing fields.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 210;
 
 #[cfg(test)]

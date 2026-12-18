@@ -216,6 +216,7 @@ pub struct Waiting {
     /// offered there, so the caller can run it away from its home. Room is
     /// only ever held for it on the home.
     pub warm_home: Option<MachineId>,
+    pub pinned_interactive_compile: Option<MachineId>,
 }
 
 impl Waiting {
@@ -252,7 +253,7 @@ pub struct Assignment {
     /// room, or goes to the machine already holding room for the entry. The
     /// machine judges an authorized offer's precedence over its protected
     /// hold by it, and keeps the entry's hold standing if it refuses.
-    pub authorized: bool,
+    pub authorized_from_unix_ms: Option<u64>,
     /// Runner-local lifetime obligation; never sent as wire vocabulary.
     pub shared_charge_id: Option<u64>,
     /// How the machine is to admit the offer: the attempt's reservation
@@ -1017,7 +1018,8 @@ impl Dispatcher {
                 let other = &self.entries[id];
                 other.standing != Standing::Waiting
                     || other.waiting.candidates[executor_id].away
-                    || other.waiting.rank(now) <= entry.waiting.rank(now)
+                    || self.rank_on(other, executor_id, now)
+                        <= self.rank_on(entry, executor_id, now)
             })
     }
 
@@ -1177,7 +1179,8 @@ impl Dispatcher {
         admit: &mut impl FnMut(&str, &str) -> bool,
     ) -> Effects {
         self.ask_admit_again(executor_id, admit);
-        let mut effects = self.walk(executor_id, now_unix_ms, admit);
+        let mut effects = self.reconsider_compile_holds(executor_id, now_unix_ms, admit);
+        effects.absorb(self.walk(executor_id, now_unix_ms, admit));
         effects.absorb(self.ask_for_headroom(executor_id, now_unix_ms, admit));
         effects
     }
@@ -1423,7 +1426,12 @@ impl Dispatcher {
                 continue;
             }
             let capacity = room.capacity();
-            if fits(&capacity, &candidate.need).is_err() || hosts(&capacity, candidate).is_err() {
+            if fits(&capacity, &candidate.need).is_err()
+                || hosts(&capacity, candidate).is_err()
+                || (entry.waiting.pinned_interactive_compile.is_some()
+                    && room.slots.slots != 1
+                    && !entry.waiting.entitled(now_unix_ms))
+            {
                 entry.reserved_on = None;
                 effects
                     .released
@@ -1441,6 +1449,7 @@ impl Dispatcher {
             .is_none_or(|held| held.capacity != announced.capacity);
         machine.room = Some(announced);
         self.ask_admit_again(executor_id, admit);
+        effects.absorb(self.reconsider_compile_holds(executor_id, now_unix_ms, admit));
         for entry_id in adopted {
             effects.absorb(self.reserve(&entry_id, now_unix_ms, admit));
         }
@@ -1494,6 +1503,13 @@ impl Dispatcher {
                 continue;
             }
             let carries = carried.contains(entry_id.as_str());
+            let pinned = entry.waiting.pinned_interactive_compile.as_deref() == Some(executor_id)
+                && room.slots.slots == 1
+                && entry
+                    .waiting
+                    .candidates
+                    .get(executor_id)
+                    .is_some_and(|candidate| !candidate.away && candidate.need.compile);
             match entry.reserved_on.as_mut() {
                 Some(reservation) if reservation.executor_id == executor_id => {
                     let lost = reservation.generation != generation
@@ -1511,7 +1527,7 @@ impl Dispatcher {
                         entry.hold_lost.remove(executor_id);
                     }
                 }
-                None if carries && self.entitled.contains(entry_id) => {
+                None if carries && (pinned || self.entitled.contains(entry_id)) => {
                     entry.reserved_on = Some(Reservation {
                         executor_id: executor_id.to_string(),
                         generation,
@@ -1542,13 +1558,11 @@ impl Dispatcher {
         now_unix_ms: u64,
         admit: &mut impl FnMut(&str, &str) -> bool,
     ) -> Effects {
-        let Some(eligible) = self.eligible.get(executor_id) else {
-            return Effects::default();
-        };
         let mut asking: Vec<((u8, QueueRank), EntryId)> = self
-            .entitled
-            .iter()
-            .filter(|entry_id| eligible.contains(*entry_id))
+            .eligible
+            .get(executor_id)
+            .into_iter()
+            .flatten()
             .filter_map(|entry_id| {
                 let entry = self.entries.get(entry_id)?;
                 let asks = match entry
@@ -1562,8 +1576,15 @@ impl Dispatcher {
                             && self.blocker(entry, reserved, now_unix_ms).is_some()
                     }
                 };
-                (entry.standing == Standing::Waiting && asks)
-                    .then(|| (entry.waiting.rank(now_unix_ms), entry_id.clone()))
+                (entry.standing == Standing::Waiting
+                    && asks
+                    && self.reserve_from_on(entry, executor_id) <= now_unix_ms)
+                    .then(|| {
+                        (
+                            self.rank_on(entry, executor_id, now_unix_ms),
+                            entry_id.clone(),
+                        )
+                    })
             })
             .collect();
         asking.sort_by(|a, b| b.cmp(a));
@@ -1679,38 +1700,166 @@ impl Dispatcher {
         effects
     }
 
-    /// Whether `entry` must not hold room on `executor_id` at `now`: it
-    /// yields ([`Seat::yields`]), and work of a higher tier is in the
-    /// dispatcher that may run there. So every protected hold on a machine
-    /// where higher-tier work waits is that work's own tier or above, and the
-    /// executor's seniority rule for passing a hold ([`passes_protected_hold`],
-    /// by waiting-since) never lets a yielding hold stand against it.
-    ///
-    /// Work with an offer out counts as much as work waiting: it is still
-    /// owed this machine's room if the offer comes back. So the answer moves
-    /// only when an entry joins, leaves, changes machines or changes seat, and
-    /// each of those places what it bears on again
-    /// ([`Self::release_yielding_holds`], [`Self::place_ungated`]).
-    fn hold_yields_on(&self, entry: &Entry, executor_id: &str, now_unix_ms: u64) -> bool {
+    fn pinned_compile_on(&self, entry: &Entry, executor_id: &str) -> bool {
+        entry.waiting.pinned_interactive_compile.as_deref() == Some(executor_id)
+            && entry
+                .waiting
+                .candidates
+                .get(executor_id)
+                .is_some_and(|c| !c.away && c.need.compile)
+            && self
+                .room(executor_id)
+                .is_some_and(|(_, room, _)| room.slots.slots == 1)
+    }
+
+    fn reserve_from_on(&self, entry: &Entry, executor_id: &str) -> u64 {
+        if self.pinned_compile_on(entry, executor_id) {
+            entry.waiting.queued_at_unix_ms
+        } else {
+            entry.waiting.reserve_from_unix_ms
+        }
+    }
+
+    fn rank_on(&self, entry: &Entry, executor_id: &str, now: u64) -> (u8, QueueRank) {
+        let (tier, queue) = entry.waiting.rank(now);
+        let tier = if tier < 4 && self.pinned_compile_on(entry, executor_id) {
+            7
+        } else {
+            tier * 2
+        };
+        (tier, queue)
+    }
+
+    fn pinned_contest(&self, executor_id: &str) -> bool {
+        self.room(executor_id)
+            .is_some_and(|(_, room, _)| room.slots.slots == 1)
+            && self
+                .eligible
+                .get(executor_id)
+                .into_iter()
+                .flatten()
+                .any(|id| {
+                    self.entries
+                        .get(id)
+                        .is_some_and(|entry| self.pinned_compile_on(entry, executor_id))
+                })
+    }
+
+    fn yields_to(&self, entry: &Entry, other: &Entry, executor_id: &str, now: u64) -> bool {
         let seat = entry.waiting.seat;
-        if !seat.yields(now_unix_ms) {
+        let other_seat = other.waiting.seat;
+        let Some(candidate) = other
+            .waiting
+            .candidates
+            .get(executor_id)
+            .filter(|c| !c.away)
+        else {
+            return false;
+        };
+        if entry.waiting.candidates[executor_id].need.compile
+            && candidate.need.compile
+            && self.rank_on(entry, executor_id, now).0 < self.rank_on(other, executor_id, now).0
+            && (self.pinned_compile_on(other, executor_id)
+                || (matches!(other_seat, Seat::MergeQueue { .. })
+                    && self.pinned_contest(executor_id)))
+        {
+            let announced = self.machines[executor_id].room.as_ref().unwrap();
+            return (other.standing == Standing::Waiting || other.reserved_here(executor_id))
+                && !Self::release_only(other, executor_id)
+                && !other.refused_under(executor_id, announced.figures_seq)
+                && !other.turned_away_under(executor_id, announced.figures_seq)
+                && fits(&announced.room.drained(), &candidate.need).is_ok()
+                && hosts(&announced.capacity, candidate).is_ok()
+                && self.blocker(other, executor_id, now).is_none()
+                && self.shared_memory.can_offer(
+                    &other.waiting.entry_id,
+                    executor_id,
+                    self.machines[executor_id].generation,
+                    candidate.need.budget_memory_bytes,
+                    candidate.need.memory_bytes,
+                    false,
+                    now,
+                );
+        }
+        seat.yields(now) && other_seat.tier(now) > seat.tier(now)
+    }
+
+    fn precedence_waits(
+        &self,
+        entry: &Entry,
+        executor_id: &str,
+        now: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> bool {
+        if !entry.waiting.candidates[executor_id].need.compile || !self.pinned_contest(executor_id)
+        {
             return false;
         }
-        let tier = seat.tier(now_unix_ms);
+        let announced = self.machines[executor_id].room.as_ref().unwrap();
+        self.eligible[executor_id].iter().any(|id| {
+            let other = &self.entries[id];
+            if !self.yields_to(entry, other, executor_id, now) {
+                return false;
+            }
+            let need = &other.waiting.candidates[executor_id].need;
+            let releasing_hold = matches!(other.waiting.seat, Seat::MergeQueue { .. })
+                && announced.left.holds.iter().any(|hold| {
+                    hold.protected
+                        && self.entries.get(&hold.entry_id).is_some_and(|holder| {
+                            holder
+                                .waiting
+                                .candidates
+                                .get(executor_id)
+                                .is_some_and(|held| {
+                                    self.yields_to(holder, other, executor_id, now)
+                                        && fits_offer(
+                                            &announced.left,
+                                            need,
+                                            Precedence::Passes(&held.need),
+                                        )
+                                        .is_ok()
+                                })
+                        })
+                });
+            (releasing_hold
+                || (other.standing == Standing::Waiting
+                    && self.fits_left(other, executor_id, &announced.left, need, now)))
+                && admit(id, executor_id)
+        })
+    }
+
+    fn hold_yields_on(&self, entry: &Entry, executor_id: &str, now_unix_ms: u64) -> bool {
+        if !entry.waiting.seat.yields(now_unix_ms) && !self.pinned_contest(executor_id) {
+            return false;
+        }
         self.eligible
             .get(executor_id)
             .into_iter()
             .flatten()
             .filter(|other_id| **other_id != entry.waiting.entry_id)
             .filter_map(|other_id| self.entries.get(other_id))
-            .any(|other| {
-                other.waiting.seat.tier(now_unix_ms) > tier
-                    && other
-                        .waiting
-                        .candidates
-                        .get(executor_id)
-                        .is_some_and(|candidate| !candidate.away)
-            })
+            .any(|other| self.yields_to(entry, other, executor_id, now_unix_ms))
+    }
+
+    fn reconsider_compile_holds(
+        &mut self,
+        executor_id: &str,
+        now: u64,
+        admit: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Effects {
+        if !self.pinned_contest(executor_id) {
+            return Effects::default();
+        }
+        let contenders: Vec<_> = self.eligible[executor_id]
+            .iter()
+            .filter(|id| matches!(self.entries[*id].waiting.seat, Seat::MergeQueue { .. }))
+            .cloned()
+            .collect();
+        let mut effects = Effects::default();
+        for id in contenders {
+            effects.absorb(self.release_yielding_holds(&id, now, admit));
+        }
+        effects
     }
 
     /// Release the holds of waiting work that yields to `entry_id` on the
@@ -1727,7 +1876,6 @@ impl Dispatcher {
         let Some(entry) = self.entries.get(entry_id) else {
             return Effects::default();
         };
-        let tier = entry.waiting.seat.tier(now_unix_ms);
         let mut yielded: Vec<(EntryId, MachineId)> = Vec::new();
         for (executor_id, candidate) in &entry.waiting.candidates {
             if candidate.away {
@@ -1740,8 +1888,10 @@ impl Dispatcher {
                 if other_id != entry_id
                     && other.standing == Standing::Waiting
                     && other.reserved_here(executor_id)
-                    && other.waiting.seat.yields(now_unix_ms)
-                    && other.waiting.seat.tier(now_unix_ms) < tier
+                    && (other.waiting.seat.yields(now_unix_ms)
+                        || matches!(entry.waiting.seat, Seat::MergeQueue { .. }))
+                    && self.yields_to(other, entry, executor_id, now_unix_ms)
+                    && (!self.pinned_contest(executor_id) || admit(entry_id, executor_id))
                 {
                     yielded.push((other_id.clone(), executor_id.clone()));
                 }
@@ -1761,6 +1911,26 @@ impl Dispatcher {
             effects.absorb(self.place(&other_id, now_unix_ms, admit));
         }
         effects
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compile_pin(&self, entry_id: &str) -> Option<&str> {
+        self.entries
+            .get(entry_id)?
+            .waiting
+            .pinned_interactive_compile
+            .as_deref()
+    }
+
+    pub(crate) fn update_compile_pin(&mut self, entry_id: &str, pin: Option<MachineId>) -> bool {
+        self.entries.get_mut(entry_id).is_some_and(|entry| {
+            if entry.waiting.pinned_interactive_compile == pin {
+                false
+            } else {
+                entry.waiting.pinned_interactive_compile = pin;
+                true
+            }
+        })
     }
 
     /// What `entry_id` may run on, or needs there, changed: a figure was
@@ -1798,12 +1968,21 @@ impl Dispatcher {
             .hold_lost
             .retain(|machine, _| now_on.contains_key(machine));
         let mut effects = Effects::default();
-        if let Some(reserved) = entry.reserved_on.take_if(|reservation| {
-            !entry
-                .waiting
-                .candidates
-                .contains_key(&reservation.executor_id)
-        }) {
+        let authorized_here = entry.reserved_on.as_ref().is_some_and(|reservation| {
+            let id = &reservation.executor_id;
+            now_on.get(id).is_some_and(|candidate| {
+                !candidate.away
+                    && (entry.waiting.entitled(now_unix_ms)
+                        || (entry.waiting.pinned_interactive_compile.as_ref() == Some(id)
+                            && candidate.need.compile
+                            && self
+                                .machines
+                                .get(id)
+                                .and_then(|m| m.room.as_ref())
+                                .is_some_and(|room| room.room.slots.slots == 1)))
+            })
+        });
+        if let Some(reserved) = entry.reserved_on.take_if(|_| !authorized_here) {
             let generation = self
                 .machines
                 .get(&reserved.executor_id)
@@ -1837,7 +2016,11 @@ impl Dispatcher {
         before.extend(now_eligible);
         before.sort();
         before.dedup();
-        effects.absorb(self.place_ungated(before.clone(), now_unix_ms, admit));
+        let pin = self
+            .entries
+            .get(entry_id)
+            .and_then(|entry| entry.waiting.pinned_interactive_compile.clone());
+        effects.absorb(self.place_ungated(&before, pin.as_deref(), now_unix_ms, admit));
         effects.absorb(self.walk_held_for(entry_id, before, now_unix_ms, admit));
         effects
     }
@@ -2049,8 +2232,10 @@ impl Dispatcher {
         let Some(entry) = self.remove(entry_id) else {
             return effects;
         };
+        let machines: Vec<_> = entry.waiting.candidates.keys().cloned().collect();
         effects.absorb(self.place_ungated(
-            entry.waiting.candidates.keys().cloned().collect(),
+            &machines,
+            entry.waiting.pinned_interactive_compile.as_deref(),
             now_unix_ms,
             admit,
         ));
@@ -2094,7 +2279,12 @@ impl Dispatcher {
         if let Some(executor_id) = self.give_back(entry_id, entry.standing) {
             effects.absorb(self.walk(&executor_id, now_unix_ms, admit));
         }
-        effects.absorb(self.place_ungated(machines, now_unix_ms, admit));
+        effects.absorb(self.place_ungated(
+            &machines,
+            entry.waiting.pinned_interactive_compile.as_deref(),
+            now_unix_ms,
+            admit,
+        ));
         effects
     }
 
@@ -2103,12 +2293,24 @@ impl Dispatcher {
     /// ([`Self::hold_yields_on`]) left, or may no longer run there.
     fn place_ungated(
         &mut self,
-        machines: Vec<MachineId>,
+        machines: &[MachineId],
+        changed_pin: Option<&str>,
         now_unix_ms: u64,
         admit: &mut impl FnMut(&str, &str) -> bool,
     ) -> Effects {
+        let mut effects = Effects::default();
+        let mut reconsidered = HashSet::new();
+        for executor_id in machines {
+            if (changed_pin == Some(executor_id.as_str()) || self.pinned_contest(executor_id))
+                && reconsidered.insert(executor_id)
+            {
+                effects.absorb(self.walk(executor_id, now_unix_ms, admit));
+                effects.absorb(self.ask_for_headroom(executor_id, now_unix_ms, admit));
+            }
+        }
         let mut yielding: Vec<EntryId> = machines
             .iter()
+            .filter(|executor_id| !reconsidered.contains(executor_id))
             .filter_map(|executor_id| self.eligible.get(executor_id))
             .flatten()
             .filter(|entry_id| {
@@ -2123,7 +2325,6 @@ impl Dispatcher {
             .collect();
         yielding.sort();
         yielding.dedup();
-        let mut effects = Effects::default();
         for entry_id in yielding {
             effects.absorb(self.place(&entry_id, now_unix_ms, admit));
         }
@@ -2259,7 +2460,10 @@ impl Dispatcher {
                 now_unix_ms,
             ) && self.blocker(entry, executor_id, now_unix_ms).is_none()
             {
-                fitting.push((entry.waiting.rank(now_unix_ms), entry_id.clone()));
+                fitting.push((
+                    self.rank_on(entry, executor_id, now_unix_ms),
+                    entry_id.clone(),
+                ));
             } else if self
                 .idle_fallback_need(entry, executor_id, now_unix_ms)
                 .is_some()
@@ -2276,7 +2480,9 @@ impl Dispatcher {
             let entry = &self.entries[&entry_id];
             let need = entry.waiting.candidates[executor_id].need.clone();
             let left = &self.machines[executor_id].room.as_ref().unwrap().left;
-            if !self.fits_left(entry, executor_id, left, &need, now_unix_ms) {
+            if !self.fits_left(entry, executor_id, left, &need, now_unix_ms)
+                || self.precedence_waits(entry, executor_id, now_unix_ms, admit)
+            {
                 continue;
             }
             // Only entries touched by this machine's walk are considered.
@@ -2381,7 +2587,7 @@ impl Dispatcher {
         let passes = hold.entry_id == waiting.entry_id || {
             let entitled = entry.reserved_here(executor_id)
                 && waiting.horizon_unix_ms > now_unix_ms
-                && waiting.reserve_from_unix_ms <= now_unix_ms;
+                && self.reserve_from_on(entry, executor_id) <= now_unix_ms;
             passes_protected_hold(
                 need.interactive,
                 entitled && !need.interactive && fits(&left.drained(), need).is_ok(),
@@ -2560,6 +2766,7 @@ impl Dispatcher {
             if self
                 .blocker(&self.entries[entry_id], &executor_id, now_unix_ms)
                 .is_some()
+                || self.precedence_waits(&self.entries[entry_id], &executor_id, now_unix_ms, admit)
             {
                 continue;
             }
@@ -2637,6 +2844,7 @@ impl Dispatcher {
             if self
                 .blocker(&self.entries[entry_id], &executor_id, now_unix_ms)
                 .is_some()
+                || self.precedence_waits(&self.entries[entry_id], &executor_id, now_unix_ms, admit)
             {
                 continue;
             }
@@ -2674,9 +2882,6 @@ impl Dispatcher {
     ) -> Effects {
         let mut effects = Effects::default();
         let entry = &self.entries[entry_id];
-        if !entry.waiting.entitled(now_unix_ms) {
-            return effects;
-        }
         if let Some(reserved) = entry
             .reserved_on
             .as_ref()
@@ -2714,6 +2919,7 @@ impl Dispatcher {
                         })
                 });
             if still_fits
+                && self.reserve_from_on(entry, &reserved) <= now_unix_ms
                 && self.blocker(entry, &reserved, now_unix_ms).is_none()
                 && !self.hold_yields_on(entry, &reserved, now_unix_ms)
             {
@@ -2765,12 +2971,21 @@ impl Dispatcher {
             };
             if entry.refused_under(executor_id, announced.figures_seq)
                 || entry.hold_lost_under(executor_id, announced.figures_seq)
+                || self.reserve_from_on(entry, executor_id) > now_unix_ms
                 || self.hold_yields_on(entry, executor_id, now_unix_ms)
             {
                 continue;
             }
             self.work.fit_evaluations += 1;
-            if fits(&announced.room.drained(), &candidate.need).is_err()
+            if (self.pinned_compile_on(entry, executor_id)
+                && self.fits_left(
+                    entry,
+                    executor_id,
+                    &announced.left,
+                    &candidate.need,
+                    now_unix_ms,
+                ))
+                || fits(&announced.room.drained(), &candidate.need).is_err()
                 || hosts(&announced.capacity, candidate).is_err()
             {
                 continue;
@@ -2876,11 +3091,13 @@ impl Dispatcher {
                 announced.recharge();
             }
         }
+        let entry = &self.entries[entry_id];
+        let authorized_from_unix_ms = (reserve || entry.reserved_here(executor_id))
+            .then(|| self.reserve_from_on(entry, executor_id));
         let entry = self
             .entries
             .get_mut(entry_id)
             .expect("assigning a held entry");
-        let authorized = reserve || entry.reserved_here(executor_id);
         entry.turned_away.remove(executor_id);
         entry.standing = Standing::Assigned {
             executor_id: executor_id.to_string(),
@@ -2912,7 +3129,7 @@ impl Dispatcher {
             generation,
             seq,
             reserve,
-            authorized,
+            authorized_from_unix_ms,
             shared_charge_id,
             admission: need.admission,
         });
@@ -3057,7 +3274,15 @@ impl Dispatcher {
                             .blocker(entry, &reservation.executor_id, now_unix_ms)
                             .is_none()
                 });
-                let unheld = self.entitled.contains(entry_id)
+                let unheld = self.reserve_from_on(entry, executor_id) <= now_unix_ms
+                    && (!self.pinned_compile_on(entry, executor_id)
+                        || !self.fits_left(
+                            entry,
+                            executor_id,
+                            &announced.left,
+                            &candidate.need,
+                            now_unix_ms,
+                        ))
                     && !held
                     && !entry.hold_lost_under(executor_id, announced.figures_seq)
                     && !self.hold_yields_on(entry, executor_id, now_unix_ms)
@@ -3072,7 +3297,9 @@ impl Dispatcher {
                 // so it is owed nothing more until it announces.
                 let refused_twice =
                     fits && self.kept_after_second_refusal(entry_id, executor_id, now_unix_ms);
-                if unheld || (fits && !refused_twice) {
+                if (unheld || (fits && !refused_twice))
+                    && !self.precedence_waits(entry, executor_id, now_unix_ms, &mut |_, _| true)
+                {
                     stranded.push((entry_id.clone(), executor_id.clone()));
                 }
             }
@@ -3277,6 +3504,7 @@ mod tests {
             sequence: id as u64,
             horizon_unix_ms: 10 * HOUR,
             reserve_from_unix_ms: 5 * HOUR,
+            pinned_interactive_compile: None,
             candidates: machines
                 .iter()
                 .map(|machine| {
@@ -4138,7 +4366,10 @@ mod tests {
         let each = need(8, 40);
         for id in [0, 5] {
             let effects = dispatcher.enqueue(waiting(id, &["m"], &each), now, &mut yes());
-            assert!(effects.assigned[0].reserve && effects.assigned[0].authorized);
+            assert!(
+                effects.assigned[0].reserve
+                    && effects.assigned[0].authorized_from_unix_ms.is_some()
+            );
             dispatcher.decline(&format!("e{id}"), "m", 1, now, &mut yes());
         }
         // The machine holds both, protecting e5's.
@@ -4147,7 +4378,7 @@ mod tests {
         assert_eq!(effects.assigned.len(), 1);
         let offer = &effects.assigned[0];
         assert_eq!(offer.entry_id, "e0", "e0 has waited longer than e5");
-        assert!(!offer.reserve && offer.authorized);
+        assert!(!offer.reserve && offer.authorized_from_unix_ms.is_some());
         assert!(dispatcher.stranded(now).is_empty());
 
         // Not yet entitled, the same entry waits behind the hold.
@@ -4159,6 +4390,212 @@ mod tests {
         let effects = early.set_room("m", 1, 1, holding(room(32, 64), 5, &each), 0, &mut yes());
         assert_eq!(effects, Effects::default());
         assert!(early.stranded(0).is_empty());
+    }
+
+    fn single_slot_busy() -> AnnouncedRoom {
+        let mut occupied = busy(8, 64);
+        occupied.compiling = 1;
+        occupied
+    }
+
+    fn pinned_preview(now: u64, need: &Need) -> Waiting {
+        let mut interactive = need.clone();
+        interactive.interactive = true;
+        let mut preview = waiting(9, &["m"], &interactive);
+        preview.priority = CellPriority::AgentInteractive;
+        preview.pinned_interactive_compile = Some("m".into());
+        preview.may_spill = false;
+        preview.queued_at_unix_ms = now;
+        preview.reserve_from_unix_ms = preview.horizon_unix_ms;
+        preview
+    }
+
+    #[test]
+    fn pinned_preview_takes_the_first_admissible_compile_vacancy() {
+        let now = HOUR;
+        let mut each = need(8, 16);
+        each.compile = true;
+        for (priority, seat) in [
+            (CellPriority::ReviewCheck, Seat::Ordinary),
+            (CellPriority::WriteCheck, Seat::Ordinary),
+            (CellPriority::ReviewCheck, Seat::cadence(now + 100)),
+            (CellPriority::ReviewCheck, Seat::cadence(now - 100)),
+        ] {
+            for exit in [None, Some(false), Some(true)] {
+                let mut d = Dispatcher::default();
+                d.attach("m", 1);
+                d.set_room("m", 1, 1, single_slot_busy(), now, &mut yes());
+                let mut check = waiting(0, &["m"], &each);
+                check.priority = priority;
+                check.seat = seat;
+                check.reserve_from_unix_ms = now - 1;
+                d.enqueue(check, now, &mut yes());
+                d.decline("e0", "m", 1, now, &mut yes());
+                d.set_room(
+                    "m",
+                    1,
+                    2,
+                    holding(single_slot_busy(), 0, &each),
+                    now,
+                    &mut yes(),
+                );
+
+                let mut preview = pinned_preview(now + 1, &each);
+                if exit == Some(true) {
+                    preview.horizon_unix_ms = now + 2;
+                    preview.reserve_from_unix_ms = preview.horizon_unix_ms;
+                }
+                let joined = d.enqueue(preview, now + 1, &mut yes());
+                assert_eq!(offered(&joined), ["e9"]);
+                assert!(joined.assigned[0].reserve);
+                assert_eq!(joined.assigned[0].authorized_from_unix_ms, Some(now + 1));
+                d.decline("e9", "m", 2, now + 1, &mut yes());
+                if let Some(expired) = exit {
+                    let effects = if expired {
+                        let effects = d.deadline_reached(now + 2, &mut yes());
+                        assert_eq!(effects.expired, ["e9"]);
+                        effects
+                    } else {
+                        d.withdraw("e9", now + 2, &mut yes())
+                    };
+                    for assignment in effects.assigned {
+                        assert!(assignment.reserve);
+                        d.decline(&assignment.entry_id, "m", 2, now + 2, &mut yes());
+                    }
+                }
+                let opened = d.set_room(
+                    "m",
+                    1,
+                    3,
+                    holding(room(8, 64), 0, &each),
+                    now + 3,
+                    &mut yes(),
+                );
+                let claims: Vec<_> = opened
+                    .assigned
+                    .iter()
+                    .filter(|a| !a.reserve)
+                    .map(|a| a.entry_id.as_str())
+                    .collect();
+                assert_eq!(claims, [if exit.is_some() { "e0" } else { "e9" }]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stale_preview_hold_cannot_jump_the_merge_lane() {
+        let now = HOUR;
+        let mut each = need(8, 16);
+        each.compile = true;
+        let mut d = Dispatcher::default();
+        d.attach("m", 1);
+        d.set_room("m", 1, 1, single_slot_busy(), now, &mut yes());
+        let preview = pinned_preview(now, &each);
+        d.enqueue(preview, now, &mut yes());
+        d.decline("e9", "m", 1, now, &mut yes());
+        d.set_room(
+            "m",
+            1,
+            2,
+            holding(single_slot_busy(), 9, &each),
+            now + 1,
+            &mut yes(),
+        );
+        for (id, recovery) in [(1, false), (2, true)] {
+            let mut merge = waiting(id, &["m"], &each);
+            merge.seat = Seat::MergeQueue { recovery };
+            merge.queued_at_unix_ms = now + 2;
+            merge.reserve_from_unix_ms = now + 2;
+            let joined = d.enqueue(merge, now + 2, &mut yes());
+            if id == 1 {
+                assert!(joined.released.iter().any(|(id, _, _)| id == "e9"));
+            }
+            if joined
+                .assigned
+                .iter()
+                .any(|a| a.entry_id == format!("e{id}"))
+            {
+                d.decline(&format!("e{id}"), "m", 2, now + 2, &mut yes());
+            }
+        }
+        let stale = d.set_room(
+            "m",
+            1,
+            3,
+            holding(room(8, 64), 9, &each),
+            now + 3,
+            &mut yes(),
+        );
+        for assignment in stale.assigned {
+            assert!(assignment.reserve, "no claim before the stale hold clears");
+            d.decline(&assignment.entry_id, "m", 3, now + 3, &mut yes());
+        }
+        let opened = d.set_room("m", 1, 4, room(8, 64), now + 4, &mut yes());
+        assert_eq!(offered(&opened).first(), Some(&"e2"));
+        assert!(!opened.assigned[0].reserve);
+        for assignment in &opened.assigned[1..] {
+            assert_eq!(assignment.entry_id, "e1");
+            assert!(assignment.reserve);
+            d.decline(&assignment.entry_id, "m", 4, now + 4, &mut yes());
+        }
+        let claimed = d.claimed("e2", "m", now + 4, &mut yes());
+        for assignment in claimed.assigned {
+            assert!(assignment.reserve);
+            d.decline(&assignment.entry_id, "m", 4, now + 4, &mut yes());
+        }
+        let opened = d.set_room(
+            "m",
+            1,
+            5,
+            holding(room(8, 64), 1, &each),
+            now + 5,
+            &mut yes(),
+        );
+        assert_eq!(offered(&opened), ["e1"]);
+    }
+
+    #[test]
+    fn only_a_hard_pin_on_a_single_slot_entitles_interactive_compile_headroom() {
+        let now = HOUR;
+        let mut each = need(8, 16);
+        each.compile = true;
+        for (pin, cores) in [("hard", 8), ("hard", 16), ("none", 8), ("warm", 8)] {
+            let mut d = Dispatcher::default();
+            d.attach("m", 1);
+            let mut occupied = busy(cores, 64);
+            occupied.compiling = occupied.slots.slots;
+            d.set_room("m", 1, 1, occupied, now, &mut yes());
+            let mut preview = pinned_preview(now, &each);
+            if pin != "hard" {
+                preview.pinned_interactive_compile = None;
+                preview.may_spill = pin == "none";
+                if pin == "warm" {
+                    preview.warm_home = Some("m".into());
+                }
+            }
+            let local = preview.candidates["m"].clone();
+            let joined = d.enqueue(preview, now, &mut yes());
+            assert_eq!(
+                joined.assigned.len(),
+                usize::from(pin == "hard" && cores == 8)
+            );
+            assert!(joined.assigned.iter().all(|a| a.reserve));
+            d.attach("peer", 1);
+            assert!(d
+                .set_room("peer", 1, 1, room(8, 64), now + 1, &mut yes())
+                .assigned
+                .is_empty());
+            if pin == "none" {
+                let widened = d.set_candidates(
+                    "e9",
+                    HashMap::from([("m".into(), local.clone()), ("peer".into(), local)]),
+                    now + 2,
+                    &mut yes(),
+                );
+                assert_eq!(assigned_to(&widened), [("e9", "peer")]);
+                assert!(!widened.assigned[0].reserve);
+            }
+        }
     }
 
     const MINUTE: u64 = 60_000;
@@ -4355,6 +4792,29 @@ mod tests {
     /// machine, so every hold a review waits behind is ordinary or standing
     /// work, judged by the executor's own seniority rule. Nor does a one-off
     /// run take a hold where a review waits; it still holds room elsewhere.
+    #[test]
+    fn a_turned_away_merge_joiner_releases_a_yielding_hold_without_a_preview() {
+        let now = 6 * HOUR;
+        let each = need(16, 40);
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        let mut manual = waiting(0, &["a"], &each);
+        manual.seat = Seat::Deferred;
+        assert!(d.enqueue(manual, now, &mut yes()).assigned[0].reserve);
+        d.decline("e0", "a", 1, now, &mut yes());
+        assert_eq!(d.reserved_on("e0"), Some("a"));
+
+        let mut merge = waiting(1, &["a"], &each);
+        merge.seat = Seat::MergeQueue { recovery: false };
+        let joined = d.enqueue(merge, now + 1, &mut |id, _| id != "e1");
+        assert_eq!(joined.released, [("e0".to_string(), "a".to_string(), 1)]);
+        assert_eq!(d.reserved_on("e0"), None);
+        let opened = d.set_room("a", 1, 2, room(32, 64), now + 2, &mut yes());
+        assert_eq!(offered(&opened).first(), Some(&"e1"));
+        assert!(!opened.assigned[0].reserve);
+    }
+
     #[test]
     fn a_manual_hold_gives_way_to_a_review_check() {
         let now = 6 * HOUR;
@@ -5916,7 +6376,7 @@ mod tests {
         assert_eq!(d.enqueue(junior, now, &mut yes()), Effects::default());
         let freed = d.set_room("m", 1, 6, holding(room(32, 64), 0, &aged), now, &mut yes());
         assert_eq!(assigned_to(&freed), vec![("e0", "m")]);
-        assert!(!freed.assigned[0].reserve && freed.assigned[0].authorized);
+        assert!(!freed.assigned[0].reserve && freed.assigned[0].authorized_from_unix_ms.is_some());
         assert!(d.stranded(now).is_empty());
     }
 

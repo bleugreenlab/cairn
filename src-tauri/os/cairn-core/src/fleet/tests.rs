@@ -3205,6 +3205,7 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
             sequence: 0,
             horizon_unix_ms: now + 3_600_000,
             reserve_from_unix_ms: now,
+            pinned_interactive_compile: None,
             candidates: candidates(machines),
             warm_home: None,
             may_spill: true,
@@ -5980,10 +5981,13 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
 /// The machine a request pinned to `local` was placed on, or the outcome it
 /// was owed, waiting as a run batch's attempt waits: in the dispatcher until
 /// an assignment or its horizon.
+const FULL_COMPILE_SLOT_REFUSAL: &str = "needs 1 compile slot, 0 of 1 free";
+
 async fn place_interactive(
     pool: &Fleet,
     request: &CellRequest,
     policy: &ActivePlacementPolicy,
+    decline_headroom_offer: bool,
 ) -> Result<String, Box<CellOutcome>> {
     let (entry, _waiter) = pool
         .queue
@@ -6003,7 +6007,30 @@ async fn place_interactive(
         pool: pool.clone(),
         entry_id: entry.clone(),
     };
-    pool.await_assignment(&entry, request, None, policy, &mut None)
+    let mut deliveries = None;
+    if decline_headroom_offer {
+        let placement = pool
+            .await_assignment(&entry, request, None, policy, &mut deliveries)
+            .await
+            .map_err(Box::new)?;
+        assert_eq!(placement.selected.executor_id, COLOCATED_EXECUTOR_ID);
+        assert!(placement.headroom.is_some());
+        let executor = &placement.selected.executor_id;
+        let now = unix_time_ms();
+        assert!(pool.queue.offer(&entry, executor, executor, 1, now));
+        pool.queue.decline(
+            &entry,
+            executor,
+            1,
+            DeclineReason::Capacity,
+            Some(FULL_COMPILE_SLOT_REFUSAL.into()),
+            None,
+            now,
+        );
+        pool.queue.note_decline_room(&entry, executor, 1);
+        pool.dispatcher_declined(&entry, executor);
+    }
+    pool.await_assignment(&entry, request, None, policy, &mut deliveries)
         .await
         .map(|placement| placement.selected.executor_id)
         .map_err(Box::new)
@@ -6103,7 +6130,7 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
         5_000,
     );
     assert_eq!(
-        place_interactive(&pool, &shell, &policy)
+        place_interactive(&pool, &shell, &policy, false)
             .await
             .unwrap_or_else(|outcome| panic!("a shell runs beside a full machine: {outcome:?}")),
         COLOCATED_EXECUTOR_ID
@@ -6116,16 +6143,14 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
     );
     assert_eq!(compile.command_class, CellCommandClass::CargoCheck);
     let Err(CellOutcome::Unavailable { diagnostic, .. }) =
-        place_interactive(&pool, &compile, &policy)
+        place_interactive(&pool, &compile, &policy, true)
             .await
             .map_err(|outcome| *outcome)
     else {
         panic!("the compile slot stays taken past the horizon");
     };
     assert!(
-        diagnostic.contains(
-            "local: waiting for its room: no announced room fits: needs 1 compile slot, 0 of 1 free"
-        ),
+        diagnostic.contains(FULL_COMPILE_SLOT_REFUSAL),
         "{diagnostic}"
     );
     assert!(
@@ -6148,8 +6173,8 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
     assert!(
         matches!(
             &row.reason,
-            PlacementRejectionReason::WaitingForRoom { account }
-                if account.contains("1 compile slot, 0 of 1 free")
+            PlacementRejectionReason::Declined { reason: DeclineReason::Capacity, detail: Some(detail), .. }
+                if detail == FULL_COMPILE_SLOT_REFUSAL
         ),
         "{:?}",
         row.reason

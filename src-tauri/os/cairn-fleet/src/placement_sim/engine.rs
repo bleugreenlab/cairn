@@ -601,6 +601,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             reserve_from_unix_ms: e.reserve_from_ms,
             candidates: self.candidates(&e)?,
             warm_home: None,
+            pinned_interactive_compile: None,
             may_spill: e.mobility.may_spill()
                 && e.pinned_machine.is_none()
                 && e.selector.as_ref().is_none_or(|s| s.machine.is_none()),
@@ -1138,10 +1139,12 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                         .or_default() += 1;
                 }
                 // The runner's placement_for attaches headroom only for authorized offers.
-                if pending.assignment.authorized
-                    && !pending.need.interactive
+                if (!pending.need.interactive || (pending.need.compile && room.slots.slots == 1))
                     && self.now < self.entries[&id].horizon_ms
-                    && self.now >= self.entries[&id].reserve_from_ms
+                    && pending
+                        .assignment
+                        .authorized_from_unix_ms
+                        .is_some_and(|at| self.now >= at)
                     && fits(&room.drained(), &pending.need).is_ok()
                     && self
                         .executor_holds

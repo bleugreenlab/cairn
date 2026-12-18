@@ -60,6 +60,116 @@ fn arrival(id: &str, sequence: u64) -> serde_json::Value {
         "verdict_platforms":[],"historical_machine":"m01","observed_duration_ms":100,"historical_warm":false,
         "withdrawal_ms":null,"flags":[]})
 }
+struct PresentDaySeats {
+    dispatcher: DispatcherPolicy,
+    pinned: bool,
+}
+
+impl PlacementPolicy for PresentDaySeats {
+    fn apply(&mut self, mut command: PolicyCommand, now: u64) -> Effects {
+        if let PolicyCommand::Enqueue(waiting) = &mut command {
+            if waiting.priority == CellPriority::AgentInteractive {
+                waiting.pinned_interactive_compile = self.pinned.then(|| "m01".into());
+            } else if waiting.entry_id.starts_with("cadence") {
+                waiting.seat =
+                    crate::seat::Seat::cadence(if waiting.sequence == 0 { 0 } else { 55 });
+            }
+        }
+        self.dispatcher.apply(command, now)
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.dispatcher.next_deadline()
+    }
+
+    fn stranded(&self, now: u64) -> usize {
+        self.dispatcher.stranded(now)
+    }
+
+    fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+        self.dispatcher.reserved_on_link(machine, generation)
+    }
+}
+
+#[test]
+fn pinned_preview_claims_the_first_vacancy_against_successive_check_holds() {
+    for release in [100, 200, 300] {
+        let mut corpus = fixture();
+        let trace = &mut corpus.traces[0];
+        let template = trace.arrivals.remove(0);
+        trace.arrivals.clear();
+        trace.duration_ms = 2_000;
+        trace.initial_running.push(InitialRunning {
+            arrival: template.clone(),
+            machine: "m01".into(),
+            remaining_ms: release,
+        });
+        for index in 0..8 {
+            let mut check = template.clone();
+            check.id = format!(
+                "{}-{index}",
+                if index % 3 == 0 { "cadence" } else { "check" }
+            );
+            check.at_ms = index * 10;
+            check.waiting_since_ms = check.at_ms;
+            check.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + check.at_ms;
+            check.sequence = index;
+            check.reserve_from_ms = if index > 0 && index % 3 == 0 {
+                check.at_ms.max(55)
+            } else {
+                check.at_ms
+            };
+            if index % 3 == 1 {
+                check.priority = CellPriority::WriteCheck;
+            }
+            trace.arrivals.push(check);
+        }
+        let mut preview = template;
+        preview.id = "preview".into();
+        preview.at_ms = 75;
+        preview.waiting_since_ms = 75;
+        preview.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + preview.at_ms;
+        preview.sequence = 8;
+        preview.priority = CellPriority::AgentInteractive;
+        preview.work_class = PlacementWorkClass::DevInstances;
+        preview.mobility = PlacementMobility::PinnedOrColocated;
+        preview.pinned_machine = Some("m01".into());
+        preview.reserve_from_ms = preview.horizon_ms;
+        trace.arrivals.push(preview);
+
+        let trace = &corpus.traces[0];
+        let model = ServiceModel::build(&corpus);
+        let run = |pinned| {
+            run_with_policy(
+                &corpus,
+                trace,
+                &model,
+                0,
+                1.0,
+                PresentDaySeats {
+                    dispatcher: DispatcherPolicy::default(),
+                    pinned,
+                },
+            )
+            .unwrap()
+        };
+        let baseline = run(false);
+        assert_eq!(baseline.placements[0].entry_id, "cadence-0");
+        let fixed = run(true);
+        assert!(fixed.violations.is_empty(), "{:?}", fixed.violations);
+        assert_eq!(fixed.placements[0].entry_id, "preview");
+        assert_eq!(
+            fixed.placements[0].start_ms,
+            release + trace.offer_latency_ms
+        );
+        assert!(fixed.headroom_holds_installed >= 9);
+        assert_eq!(fixed.placements.len(), 9);
+        for pair in fixed.placements.windows(2) {
+            assert!(pair[1].start_ms >= pair[0].start_ms + pair[0].service_ms);
+        }
+    }
+}
+
 fn discrete(run: TraceRun) -> serde_json::Value {
     let mut value = serde_json::to_value(run).unwrap();
     value.as_object_mut().unwrap().remove("dispatcher_cpu_us");
@@ -129,7 +239,7 @@ impl PlacementPolicy for Overcommit {
                         generation: 1,
                         seq: self.next,
                         reserve: false,
-                        authorized: false,
+                        authorized_from_unix_ms: None,
                         shared_charge_id: None,
                         admission: Default::default(),
                     }],
@@ -1484,6 +1594,7 @@ fn pre_1502_adapter_preserves_valid_standing_rank_and_entitlement() {
                 reserve_from_unix_ms: entry.reserve_from_ms,
                 candidates: HashMap::new(),
                 warm_home: None,
+                pinned_interactive_compile: None,
                 may_spill: true,
             },
             entry.at_ms,
@@ -1808,7 +1919,7 @@ impl PlacementPolicy for OutsideCandidateSet {
                         generation: 1,
                         seq: 0,
                         reserve: false,
-                        authorized: false,
+                        authorized_from_unix_ms: None,
                         shared_charge_id: None,
                         admission: Default::default(),
                     }],
@@ -2022,7 +2133,7 @@ impl PlacementPolicy for PhantomAssignments {
                     generation: 1,
                     seq: 0,
                     reserve: false,
-                    authorized: false,
+                    authorized_from_unix_ms: None,
                     shared_charge_id: None,
                     admission: Default::default(),
                 });

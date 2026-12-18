@@ -65,7 +65,6 @@ pub struct Pending {
     /// What the needs were worked out from; a profile write that moves it
     /// works them out again.
     pub stamp: Option<profile_reads::NeedsStamp>,
-    pub reserve_from_unix_ms: u64,
     /// Machines whose size can never hold one process of this work (a
     /// memory-kill exclusion among them), as last figured. They are named in
     /// the why-queued account and in the decision records.

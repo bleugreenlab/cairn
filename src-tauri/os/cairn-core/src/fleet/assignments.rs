@@ -127,15 +127,6 @@ impl Fleet {
         let seat = self.seat_of(leader);
         placing.seat_reads += 1;
         let read = placing.seat_reads;
-        if let (Some(entitled_from), Some(pending)) =
-            (seat.entitled_from(), placing.pending.get_mut(&entry_id))
-        {
-            if !pending.interactive {
-                pending.reserve_from_unix_ms = pending
-                    .reserve_from_unix_ms
-                    .min(entitled_from.max(unix_time_ms()));
-            }
-        }
         self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
             core.set_seat(&entry_id, seat, now, &mut admit)
         });
@@ -725,7 +716,6 @@ impl Fleet {
                 hosted_work: None,
                 resolved: HashMap::new(),
                 stamp: None,
-                reserve_from_unix_ms: 0,
                 excluded: Vec::new(),
                 warm_home: None,
                 deliveries,
@@ -1422,6 +1412,7 @@ mod parked_tests {
             sequence,
             horizon_unix_ms: NOW + 600_000,
             reserve_from_unix_ms: NOW + 600_000,
+            pinned_interactive_compile: None,
             candidates: [(
                 "bbs".to_string(),
                 Candidate {
