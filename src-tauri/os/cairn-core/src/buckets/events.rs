@@ -11,6 +11,7 @@ pub(crate) enum EventKind {
     Issued,
     Refused,
     Served,
+    Used,
 }
 
 impl EventKind {
@@ -19,6 +20,7 @@ impl EventKind {
             Self::Issued => "issued",
             Self::Refused => "refused",
             Self::Served => "served",
+            Self::Used => "used",
         }
     }
 }
@@ -32,6 +34,8 @@ pub(crate) struct GrantScope {
     pub method: &'static str,
     pub sha256: Option<String>,
     pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_key: Option<String>,
 }
 
 pub(crate) struct GrantEvent<'a> {

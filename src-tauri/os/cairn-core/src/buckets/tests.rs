@@ -19,7 +19,7 @@ use cairn_core_base::storage::{LocalDb, SearchIndex};
 
 const DAY_MS: i64 = 86_400_000;
 
-async fn sql(orch: &Orchestrator, statement: &str) {
+pub(crate) async fn sql(orch: &Orchestrator, statement: &str) {
     orch.db.local.execute(statement, ()).await.unwrap();
 }
 
@@ -87,13 +87,13 @@ async fn insert_bucket(
         .unwrap();
 }
 
-async fn fixture() -> (Orchestrator, Arc<MemoryBackend>) {
+pub(crate) async fn fixture() -> (Orchestrator, Arc<MemoryBackend>) {
     let backend = MemoryBackend::new();
     let orch = fixture_with(BucketBlobStore::over(backend.clone(), "buckets/")).await;
     (orch, backend)
 }
 
-fn callback(run: &str) -> CallbackRequest {
+pub(crate) fn callback(run: &str) -> CallbackRequest {
     CallbackRequest {
         run_id: Some(run.into()),
         ..Default::default()
@@ -149,7 +149,7 @@ async fn begin(
         .await
 }
 
-async fn upload(
+pub(crate) async fn upload(
     orch: &Orchestrator,
     run: &str,
     bucket: &str,
@@ -812,6 +812,94 @@ async fn grant_events_carry_the_bucket_scope() {
     let refused: serde_json::Value = serde_json::from_str(&scopes[0]).unwrap();
     assert_eq!(refused["path"], "dir/a.bin");
     assert_eq!(refused["bucketId"], "b1");
+}
+
+#[tokio::test]
+async fn a_short_download_grant_and_a_use_are_journaled_with_their_scope() {
+    let (orch, _) = fixture().await;
+    upload(
+        &orch,
+        "thread-run",
+        "b1",
+        "gate/adapter_config.json",
+        Create,
+        b"{}",
+    )
+    .await
+    .unwrap();
+    let service = orch.buckets().unwrap();
+    let owner = actor(&orch, "thread-run").await;
+    let before = now_ms() / 1000;
+    let grant = service
+        .begin_download_within(
+            &owner,
+            "b1",
+            &p("gate/adapter_config.json"),
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+    let expires = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT expires_at FROM object_grant_events WHERE grant_id = ?1 AND kind = 'issued'",
+            vec![text(&grant.download_id)],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        (before + 120..=now_ms() / 1000 + 120).contains(&expires),
+        "{expires}"
+    );
+
+    let listing = service
+        .list(&owner, "b1", &["gate".to_string()], None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        listing.sensitivity,
+        cairn_common::buckets::Sensitivity::Internal
+    );
+    let digest = "d".repeat(64);
+    let use_id = service
+        .record_use(
+            &owner,
+            "b1",
+            &["gate".to_string()],
+            &digest,
+            2,
+            "bucket-dddddddddddddddd",
+            None,
+        )
+        .await
+        .unwrap();
+    let (kind, principal, scope): (String, String, String) = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT kind, principal_json, scope_json FROM object_grant_events WHERE grant_id = ?1",
+            vec![text(&use_id)],
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind, "used");
+    assert_eq!(principal, owner.principal_json());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&scope).unwrap(),
+        serde_json::json!({
+            "bucketId": "b1",
+            "bucketUri": "cairn://p/project/devops/buckets/data/gate",
+            "path": "gate",
+            "method": "USE",
+            "sha256": digest,
+            "size": 2,
+            "contentKey": "bucket-dddddddddddddddd",
+        })
+    );
 }
 
 #[tokio::test]

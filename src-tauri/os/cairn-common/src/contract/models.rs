@@ -106,7 +106,7 @@ const MODELS_DECIDE_INPUT: KeySpec =
 const MODELS_DECIDE_QUESTIONS: KeySpec = KeySpec::new(
     "questions",
     KeyType::Array(&KeyType::Object),
-    "[{name, instructions, type, adapter?}] — type choice (with options:[{value, description?}], 1-255) | predicate (yes or no) | score (with levels:[{label, description?}], 2-10, lowest first); names unique, letters, digits, _ and -; adapter names a post-context adapter for that question alone, overriding the call's (needs an offer declaring supportsPostContextAdapters)",
+    "[{name, instructions, type, adapter?}] — type choice (with options:[{value, description?}], 1-255) | predicate (yes or no) | score (with levels:[{label, description?}], 2-10, lowest first); names unique, letters, digits, _ and -; adapter names a post-context adapter for that question alone, overriding the call's, as NAME or a thread bucket prefix URI like the call's adapter (needs an offer declaring supportsPostContextAdapters)",
 );
 
 const MODELS_DECIDE_SEGMENTS: KeySpec = KeySpec::new(
@@ -124,7 +124,7 @@ const MODELS_DECIDE_IMAGES: KeySpec = KeySpec::new(
 const MODELS_DECIDE_ADAPTER: KeySpec = KeySpec::new(
     "adapter",
     KeyType::Str,
-    "NAME — the post-context adapter every question is answered under unless it names its own; one the server lists. Needs an offer declaring supportsPostContextAdapters",
+    "NAME, or a thread bucket prefix URI `cairn://p/<project>/<thread>/buckets/<bucket>/<prefix>` holding adapter_config.json + adapter_model.safetensors (+ instinct_manifest.json) — the post-context adapter every question is answered under unless it names its own. A URI must be in the calling run's project and a bucket that is not restricted; Cairn stages it on the deployment as `bucket-<sha256[:16]>`, so `bucket-*` names are reserved. Needs an offer declaring supportsPostContextAdapters",
 );
 
 const MODELS_DECIDE_PROVIDER: KeySpec = KeySpec::new(
@@ -148,7 +148,7 @@ pub(crate) const MODELS_DECIDE_RUN_TARGET: RunTargetSpec = RunTargetSpec {
         MODELS_DECIDE_IMAGES,
         MODELS_DECIDE_ADAPTER,
     ],
-    example: r#"run({commands:[{target:"cairn://models/decide",payload:{args_json:{model:"MODEL",input:"...",questions:[{name:"q",type:"predicate",instructions:"..."}]}}}]})"#,
+    example: r#"run({commands:[{target:"cairn://models/decide",payload:{args_json:{model:"MODEL",input:"...",questions:[{name:"a",type:"predicate",instructions:"...",adapter:"cairn://p/PROJECT/THREAD/buckets/adapters/gate-a"},{name:"b",type:"predicate",instructions:"...",adapter:"cairn://p/PROJECT/THREAD/buckets/adapters/gate-b"}]}}}]})"#,
 };
 
 const MODELS_EMBED_MODEL: KeySpec = KeySpec::new(

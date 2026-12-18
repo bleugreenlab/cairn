@@ -780,6 +780,7 @@ impl Fleet {
             );
         }
         self.dispatcher_detached(executor_id, generation, &sweep.released_offers);
+        self.fail_adapter_stages(executor_id, generation);
         match origin {
             ExecutorDisconnectOrigin::RunnerInitiated => {
                 self.fail_calls_for_executor(executor_id, &diagnostic);

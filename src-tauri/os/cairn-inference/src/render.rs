@@ -98,6 +98,8 @@ const ARTIFACTS: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/artifact
 
 const RUN: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/run";
 
+const ADAPTERS: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/adapters";
+
 const CACHE_MARK: &str = "\u{1}hf\u{1}";
 
 pub fn cache_dir(repo: &str) -> String {
@@ -1196,6 +1198,7 @@ fn native_start_script(
             &profile.served_name,
             &fill("{snapshot}")?,
             native.context,
+            profile.decide_supports_post_context_adapters == Some(true),
         );
         let disk_cache = native.disk_cache_bytes.unwrap_or(OMLX_DISK_CACHE_BYTES);
         command.extend([
@@ -1257,7 +1260,13 @@ fn regex_literal(text: &str) -> String {
 
 const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.log" | tail -n 6 || tail -n 10 "$run/$name.log""#;
 
-fn omlx_setup(out: &mut String, served: &str, snapshot: &str, context: Option<u64>) {
+fn omlx_setup(
+    out: &mut String,
+    served: &str,
+    snapshot: &str,
+    context: Option<u64>,
+    adapters: bool,
+) {
     let context = context
         .map(|tokens| format!(r#","max_context_window":{tokens}"#))
         .unwrap_or_default();
@@ -1271,6 +1280,12 @@ fn omlx_setup(out: &mut String, served: &str, snapshot: &str, context: Option<u6
         quote(served),
         quote(&settings),
     );
+    if adapters {
+        let _ = writeln!(
+            out,
+            "adapters=\"{ADAPTERS}\"\nmkdir -p \"$adapters\"\nln -sfn \"$adapters\" \"$models/adapters\""
+        );
+    }
 }
 
 fn native_stop_script(native: &Native, deployment: &Deployment) -> String {
@@ -2325,6 +2340,28 @@ mod tests {
     }
 
     #[test]
+    fn an_omlx_server_taking_adapters_finds_the_staged_ones_in_its_model_dir() {
+        let link = "ln -sfn \"$adapters\" \"$models/adapters\"";
+        let plain = render(&omlx_chat(), &omlx_deployment(), &studio())
+            .unwrap()
+            .start;
+        assert!(!plain.contains(link), "{plain}");
+        let mut profile = omlx_chat();
+        profile.decide_supports_post_context_adapters = Some(true);
+        let rendered = render(&profile, &omlx_deployment(), &studio()).unwrap();
+        let start = &rendered.start;
+        #[cfg(unix)]
+        parses(&[start]);
+        let made = start
+            .find(&format!(
+                "adapters=\"{ADAPTERS}\"\nmkdir -p \"$adapters\"\n{link}"
+            ))
+            .unwrap_or_else(|| panic!("{start}"));
+        assert!(start.find("mkdir -p \"$models\" \"$base\"").unwrap() < made);
+        assert!(made < start.find("'--model-dir' \"$models\"").unwrap());
+    }
+
+    #[test]
     fn an_omlx_context_is_its_models_max_context_window() {
         let mut profile = omlx_chat();
         let Engine::Native(native) = &mut profile.engine else {
@@ -2477,6 +2514,10 @@ mod tests {
             format!("{inference}/{}", executor::INFERENCE_ARTIFACTS_DIR)
         );
         assert_eq!(RUN, format!("{inference}/{}", executor::INFERENCE_RUN_DIR));
+        assert_eq!(
+            ADAPTERS,
+            format!("{inference}/{}", executor::INFERENCE_ADAPTERS_DIR)
+        );
         assert_eq!(
             executor::user_inference_dir(std::path::Path::new("/u")),
             std::path::Path::new("/u/.cairn/inference")

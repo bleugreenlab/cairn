@@ -144,6 +144,28 @@ pub fn reload_adapters(
     )?)
 }
 
+const ADAPTER_NOT_FOUND: &str = "LoRA adapter not found:";
+
+pub fn missing_adapters(error: &DecideError) -> Option<Vec<String>> {
+    let DecideError::Completion(CompletionError::Upstream(text)) = error else {
+        return None;
+    };
+    if !text.contains("HTTP 404") {
+        return None;
+    }
+    let (_, names) = text.split_once(ADAPTER_NOT_FOUND)?;
+    let names: Vec<String> = names
+        .split(',')
+        .map(|name| {
+            name.trim()
+                .trim_matches(|c: char| matches!(c, '\'' | '"' | '.' | '[' | ']'))
+                .to_string()
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
 fn adapter_endpoint(route: &DecisionRoute) -> Result<&DecisionsEndpoint, DecideError> {
     match route {
         DecisionRoute::SystemOne {

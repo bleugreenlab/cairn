@@ -27,6 +27,7 @@ pub struct BucketEntry {
 pub struct BucketListing {
     pub entries: Vec<BucketEntry>,
     pub next_after: Option<String>,
+    pub sensitivity: cairn_common::buckets::Sensitivity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +278,17 @@ impl BucketService<'_> {
         cairn_uri::bucket::validate_segments(prefix).map_err(BucketError::Invalid)?;
         let limit = limit.clamp(1, MAX_PAGE);
         self.authorize_read(actor, bucket_id, prefix).await?;
+        let sensitivity = self
+            .db()
+            .query_opt(
+                "SELECT sensitivity FROM buckets WHERE id = ?1",
+                vec![text(bucket_id)],
+                |row| row.text(0),
+            )
+            .await?
+            .ok_or_else(|| BucketError::NotFound("no bucket has that id".into()))?;
+        let sensitivity = cairn_common::buckets::Sensitivity::parse(&sensitivity)
+            .map_err(BucketError::Unavailable)?;
         let prefix = if prefix.is_empty() {
             String::new()
         } else {
@@ -307,6 +319,7 @@ impl BucketService<'_> {
         Ok(BucketListing {
             entries,
             next_after: next_after.flatten(),
+            sensitivity,
         })
     }
 
@@ -365,6 +378,7 @@ impl BucketService<'_> {
             method: "GET",
             sha256: None,
             size: None,
+            content_key: None,
         };
         authorize(
             self.orch,

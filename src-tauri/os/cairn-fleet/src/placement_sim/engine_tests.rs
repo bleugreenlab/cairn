@@ -7,7 +7,7 @@ use serde_json::json;
 /// older capture faithfully once the gates that era needed are deleted. A raise of the minimum past
 /// this era therefore carries the fixtures forward to the new minimum, and the assertion below
 /// stops the build at that raise rather than leaving every replay test to fail at run time.
-pub(in crate::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 201;
+pub(in crate::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 202;
 const _: () = assert!(
     HISTORICAL_FIXTURE_PEER_PROTOCOL >= MIN_SUPPORTED_EXECUTOR_PROTOCOL,
     "the placement-sim fixtures' era is below the supported executor minimum, which replay refuses: raise HISTORICAL_FIXTURE_PEER_PROTOCOL to the new minimum"

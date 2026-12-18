@@ -36,6 +36,7 @@ impl Lease {
             method: if self.staged { "PUT" } else { "BIND" },
             sha256: Some(self.sha256.clone()),
             size: u64::try_from(self.size_bytes).ok(),
+            content_key: None,
         }
     }
 }

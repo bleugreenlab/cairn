@@ -170,6 +170,7 @@ impl BucketService<'_> {
             method,
             sha256: None,
             size: None,
+            content_key: None,
         };
         self.store.tickets().insert(
             &token,

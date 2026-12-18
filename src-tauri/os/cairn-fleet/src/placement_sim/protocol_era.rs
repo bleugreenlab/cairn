@@ -43,7 +43,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 17] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 18] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -185,6 +185,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 17] = [
         gated_at: "6a9c04021c65",
         retired_by: "cairn://p/cairn/9983",
         minimum_raised_to: 201,
+    },
+    RetiredPeerFeature {
+        name: "PreviewTemp",
+        since: 202,
+        retired_in: 210,
+        gated_at: "545117ab8a87",
+        retired_by: "cairn://p/cairn/9882",
+        minimum_raised_to: 202,
     },
 ];
 
@@ -763,6 +771,14 @@ mod tests {
                     "cairn://p/cairn/9983",
                     201
                 ),
+                (
+                    "PreviewTemp",
+                    202,
+                    210,
+                    "545117ab8a87",
+                    "cairn://p/cairn/9882",
+                    202
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -810,10 +826,8 @@ mod tests {
         assert_eq!(corpus.header.peer_protocol_basis, HISTORICAL);
         let mut resident = corpus.traces[0].arrivals[0].clone();
         resident.id = "retired-resident".into();
-        resident.required_peer_features = vec![
-            "BranchPreviewResidency".into(),
-            "ResidencySupersededRefusal".into(),
-        ];
+        resident.required_peer_features =
+            vec!["BranchPreviewResidency".into(), "LocalWeightReuse".into()];
         corpus.traces[0].initial_running.push(InitialRunning {
             arrival: resident,
             machine: "m01".into(),
@@ -823,8 +837,7 @@ mod tests {
         let bytes = corpus.to_jsonl().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         let arrival = r#""required_peer_features":["BranchPreviewResidency"]"#;
-        let seeded =
-            r#""required_peer_features":["BranchPreviewResidency","ResidencySupersededRefusal"]"#;
+        let seeded = r#""required_peer_features":["BranchPreviewResidency","LocalWeightReuse"]"#;
         assert!(text.contains(arrival) && text.contains(seeded));
         let parsed = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
         assert_eq!(parsed.to_jsonl().unwrap(), bytes);
@@ -839,14 +852,15 @@ mod tests {
                     "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
                     "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 0},
                     "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
-                    "LocalWeightReuse": {"arrivals": 0, "seeded_occupants": 0},
+                    "LocalWeightReuse": {"arrivals": 0, "seeded_occupants": 1},
                     "ObjectPlaneMirror": {"arrivals": 0, "seeded_occupants": 0},
                     "OperatorActStop": {"arrivals": 0, "seeded_occupants": 0},
                     "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 0},
                     "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 0},
                     "PreviewSandbox": {"arrivals": 0, "seeded_occupants": 0},
+                    "PreviewTemp": {"arrivals": 0, "seeded_occupants": 0},
                     "ResidencyBesideAlone": {"arrivals": 0, "seeded_occupants": 0},
-                    "ResidencySupersededRefusal": {"arrivals": 0, "seeded_occupants": 1},
+                    "ResidencySupersededRefusal": {"arrivals": 0, "seeded_occupants": 0},
                     "StatedAdmission": {"arrivals": 0, "seeded_occupants": 0},
                     "WholeMemoryCharge": {"arrivals": 0, "seeded_occupants": 0},
                     "WithheldLogins": {"arrivals": 0, "seeded_occupants": 0}},

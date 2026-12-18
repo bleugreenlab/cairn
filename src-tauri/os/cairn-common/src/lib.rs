@@ -1,4 +1,5 @@
 pub mod abnormal_exit;
+pub mod adapter_bundle;
 pub mod adjustment;
 pub mod approvals;
 pub mod archive;

@@ -1276,3 +1276,65 @@ fn a_deadline_passing_mid_upload_sends_nothing_more() {
     assert_eq!(error, DecideError::Completion(CompletionError::Timeout));
     assert_eq!(families(&complete), ["systemone-segments"]);
 }
+
+#[test]
+fn an_omlx_adapter_404_names_the_missing_adapters() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request);
+        let body = r#"{"detail":"LoRA adapter not found: bucket-0123456789abcdef, bucket-fedcba9876543210"}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let route = DecisionRoute::SystemOne {
+        endpoint: DecisionsEndpoint {
+            provider_name: "Cairn inference".into(),
+            backend_key: "inference".into(),
+            url: format!("http://{address}/v1/systemone"),
+            headers: Vec::new(),
+            context_limits: None,
+            extras: Default::default(),
+            withdrawal: None,
+        },
+        capabilities: cairn_models_types::decision::DecideCapabilities {
+            supports_post_context_adapters: true,
+            ..cairn_models_types::decision::DecideCapabilities::measured(MeasuredBy::Native)
+        },
+    };
+    let question = DecisionQuestion {
+        name: "gate".into(),
+        instructions: "Does this pass?".into(),
+        kind: QuestionKind::Predicate,
+        adapter: Some("bucket-0123456789abcdef".into()),
+    };
+    let error = decide(
+        &crate::complete::HttpComplete,
+        DecisionCall::new(
+            &route,
+            "Inkling-2-Mini",
+            "input",
+            std::slice::from_ref(&question),
+            Duration::from_secs(5),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(
+        super::missing_adapters(&error),
+        Some(vec![
+            "bucket-0123456789abcdef".to_string(),
+            "bucket-fedcba9876543210".to_string()
+        ]),
+        "{error}"
+    );
+    let other = DecideError::Completion(CompletionError::Upstream(
+        "Cairn inference decision returned HTTP 500: LoRA adapter not found: x".into(),
+    ));
+    assert_eq!(super::missing_adapters(&other), None);
+}

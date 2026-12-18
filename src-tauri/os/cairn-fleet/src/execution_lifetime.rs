@@ -3010,6 +3010,13 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 self.deliver_blob_ack(&correlation_id, accepted, serving);
                 false
             }
+            ExecutorMessage::AdapterStaged {
+                request_id,
+                outcome,
+            } => {
+                self.deliver_adapter_staged(executor_id, &request_id, outcome);
+                false
+            }
             ExecutorMessage::PeerSourceFailed {
                 holder,
                 file,

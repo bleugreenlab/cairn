@@ -464,6 +464,7 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
         latency_ms: 120,
         cost_source: None,
         zero_data_retention: zdr,
+        adapters: Vec::new(),
     };
 
     let no_zdr = parse_decide_outcome(&unit, &make_outcome(MeasuredBy::Native, None));

@@ -162,6 +162,7 @@ impl BucketService<'_> {
             method: "PUT",
             sha256: Some(sha256.to_string()),
             size: Some(size),
+            content_key: None,
         };
         let authorized_grant_id = authorize(
             self.orch,
@@ -267,6 +268,7 @@ impl BucketService<'_> {
                     actor,
                     reqwest::Method::PUT,
                     &self.store.staging_key(&upload_id),
+                    Duration::from_secs(PRESIGN_TTL_SECS),
                 )
                 .await
             {
@@ -350,6 +352,22 @@ impl BucketService<'_> {
         bucket_id: &str,
         path: &BucketPath,
     ) -> Result<DownloadGrant, BucketError> {
+        self.begin_download_within(
+            actor,
+            bucket_id,
+            path,
+            Duration::from_secs(PRESIGN_TTL_SECS),
+        )
+        .await
+    }
+
+    pub async fn begin_download_within(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &BucketPath,
+        ttl: Duration,
+    ) -> Result<DownloadGrant, BucketError> {
         let (entry, scope, download_id) = self.readable_entry(actor, bucket_id, path).await?;
         let transfer = match self.store.presigner() {
             Some(_) => {
@@ -358,6 +376,7 @@ impl BucketService<'_> {
                         actor,
                         reqwest::Method::GET,
                         &self.store.blob_key(&entry.sha256)?,
+                        ttl,
                     )
                     .await
                 {
@@ -377,7 +396,7 @@ impl BucketService<'_> {
                 grant_id: &download_id,
                 principal: actor.principal(),
                 scope: &scope,
-                expires_at: Some(now_ms() / 1000 + PRESIGN_TTL_SECS as i64),
+                expires_at: Some(now_ms() / 1000 + ttl.as_secs() as i64),
                 reason: None,
                 bytes: None,
             },
@@ -388,6 +407,44 @@ impl BucketService<'_> {
             entry,
             transfer,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_use(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        prefix: &[String],
+        bundle_sha256: &str,
+        total_bytes: u64,
+        content_key: &str,
+        evidence: Option<&str>,
+    ) -> Result<String, BucketError> {
+        let bucket = load_live_bucket(self.db(), bucket_id).await?;
+        let use_id = uuid::Uuid::new_v4().to_string();
+        let scope = GrantScope {
+            bucket_id: bucket.id.clone(),
+            bucket_uri: bucket.address_at(prefix),
+            path: Some(prefix.join("/")),
+            method: "USE",
+            sha256: Some(bundle_sha256.to_string()),
+            size: Some(total_bytes),
+            content_key: Some(content_key.to_string()),
+        };
+        events::record(
+            self.orch,
+            GrantEvent {
+                kind: EventKind::Used,
+                grant_id: &use_id,
+                principal: actor.principal(),
+                scope: &scope,
+                expires_at: None,
+                reason: evidence,
+                bytes: None,
+            },
+        )
+        .await;
+        Ok(use_id)
     }
 
     pub async fn read_bytes(
@@ -504,6 +561,7 @@ impl BucketService<'_> {
             method: "GET",
             sha256: None,
             size: None,
+            content_key: None,
         };
         authorize(
             self.orch,
@@ -533,6 +591,7 @@ impl BucketService<'_> {
         actor: &BucketActor,
         method: reqwest::Method,
         key: &str,
+        ttl: Duration,
     ) -> Result<PresignedUrl, BucketError> {
         let presigner = self
             .store
@@ -553,7 +612,7 @@ impl BucketService<'_> {
             url,
             region: presigner.urls.region().to_string(),
             signing_time: UNIX_EPOCH + Duration::from_secs(seconds),
-            ttl: Duration::from_secs(PRESIGN_TTL_SECS),
+            ttl,
         };
         let signed = session
             .presign(

@@ -1,5 +1,5 @@
 {
-  "description": "Derived from the v200 frame: v201 adds optional command stop evidence, absent in these frames.",
+  "description": "Derived from the v201 frame: v202 adds a preview temp directory the runner sends, so the frames an executor sends are unchanged.",
   "frame": {
     "type": "result",
     "request_id": "request-v198",

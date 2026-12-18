@@ -1702,6 +1702,57 @@ async fn insert_grant_events(db: &LocalDb, prefix: &str, count: usize, at: i64) 
 }
 
 #[tokio::test]
+async fn the_used_kind_rebuild_keeps_every_row_and_both_indexes() {
+    use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+
+    let temp = tempdir().unwrap();
+    let db = LocalDb::open_unsynced_for_test(temp.path().join("pre-used.db"))
+        .await
+        .unwrap();
+    let (used, before): (Vec<_>, Vec<_>) = TURSO_MIGRATIONS
+        .iter()
+        .copied()
+        .partition(|migration| migration.name() == "object_grant_events_used");
+    assert_eq!(used.len(), 1);
+    MigrationRunner::new(before).run(&db).await.unwrap();
+    insert_grant_events(&db, "kept", 3, NOW).await;
+    MigrationRunner::new(used).run(&db).await.unwrap();
+
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT grant_id FROM object_grant_events ORDER BY grant_id"
+        )
+        .await,
+        ["kept-1", "kept-2", "kept-3"]
+    );
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'object_grant_events' ORDER BY name"
+        )
+        .await,
+        [
+            "idx_object_grant_events_grant",
+            "idx_object_grant_events_occurred"
+        ]
+    );
+    db.execute_script(
+        "INSERT INTO object_grant_events (grant_id, kind, asserted_by_json, observed, occurred_at)
+         VALUES ('use-1', 'used', '{}', 'first_hand', 1)",
+    )
+    .await
+    .unwrap();
+    assert!(db
+        .execute_script(
+            "INSERT INTO object_grant_events (grant_id, kind, asserted_by_json, observed, occurred_at)
+             VALUES ('bad-1', 'borrowed', '{}', 'first_hand', 1)",
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn object_grant_events_go_after_fourteen_days_in_pages() {
     let (_temp, db) = private_db().await;
     let expired = PAGE_ROWS * 2 + 7;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cairn_common::cow::{self, CloneOptions};
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOutcome, CellRequest, CellUnavailableReason, CommandStop,
-    OwnerDeathPolicy, PeerFeature, PersistentCellState, PlacementMobility, PlacementWorkClass,
+    OwnerDeathPolicy, PersistentCellState, PlacementMobility, PlacementWorkClass,
     PreviewProcessRole, PreviewSandbox, ProcessBatch, ProcessBatchExecution, ProcessBatchItem,
     ProcessBatchItemOutcome, ProcessSandboxMode, RepositoryLocator, ResidencyAcquireRequest,
     ResidencyFence, ResidencyFootprint, ResidencyHolder, ResidencyOperation, ResidencyResult,
@@ -1209,10 +1209,7 @@ fn preview_peer(orch: &Orchestrator) -> Result<String, Failure> {
         None => Err(cairn_failure(
             "the colocated executor is not connected, and branch previews run only there",
         )),
-        Some((id, protocol)) if protocol.supports(PeerFeature::PreviewTemp) => Ok(id),
-        Some(_) => Err(cairn_failure(
-            "the colocated executor speaks an older protocol than branch previews need; it updates with the runner",
-        )),
+        Some((id, _)) => Ok(id),
     }
 }
 

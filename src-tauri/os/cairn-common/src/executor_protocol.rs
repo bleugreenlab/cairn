@@ -11948,7 +11948,9 @@ pub struct LearnedResourceEstimate {
 /// and exports the ungranted cell scratch as `$TMPDIR`, so a confined compile
 /// cannot make a temporary file and fails. Preview work is placed only on a
 /// peer at this version.
-/// Older executors: gated by [`PeerFeature::PreviewTemp`].
+/// Older executors: raises the minimum to this version, because cairn/9882's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// cairn/9322 does not move the number. The runner measures its own impact
 /// slices locally and reuses their published observations in the write wave.
@@ -12335,7 +12337,22 @@ pub struct LearnedResourceEstimate {
 /// Older executors cannot answer the probe and would report contention as a
 /// temporary sync failure, so scratch-bearing exact filings wait for an update.
 /// Older executors: gated by [`PeerFeature::ExactScratchContention`].
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 209;
+///
+/// Version 210 (cairn/9882) lets a decision name a post-context adapter by
+/// a thread bucket URI. The runner authorizes the caller, validates the
+/// bundle and mints one short-lived grant per file, then asks the
+/// deployment's head to stage it ([`ExecutorMessage::StageAdapter`], a
+/// [`StageFile`] per file whose URL is a bearer and never logged). The head
+/// fetches, verifies each file's size and sha256, renames the bundle whole
+/// into `<inference_dir>/adapters/<content_key>`, and answers
+/// ([`ExecutorMessage::AdapterStaged`], an [`AdapterStageOutcome`]). The
+/// frames are not a [`DeploymentOperation`], because a newer deployment
+/// command supersedes a running one. What a runner gets wrong talking to an
+/// older executor: that executor drops the frame and never answers, so the
+/// runner sends it none and refuses the decision, saying the head must
+/// update first.
+/// Older executors: gated by [`PeerFeature::AdapterStaging`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 210;
 
 #[cfg(test)]
 #[test]
@@ -12450,10 +12467,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// A preview process's own temp directory ([`PreviewSandbox::temp`]),
-    /// exported as its `$TMPDIR` and granted in its policy. An older peer
-    /// exports the ungranted cell scratch instead, so no preview runs there.
-    PreviewTemp,
     /// A cited standing grant's widening ([`GrantWidening`]) and the
     /// signed-in accounts the containment evidence reports. An older peer
     /// drops the widening and reports no account, so no cited work is placed
@@ -12478,11 +12491,11 @@ pub enum PeerFeature {
     /// unfenced spawns with no floor and never reports the edge.
     KernelFloor,
     ExactScratchContention,
+    AdapterStaging,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::PreviewTemp,
         Self::StandingGrants,
         Self::HeldScratchInput,
         Self::MergeQueueLanes,
@@ -12490,6 +12503,7 @@ impl PeerFeature {
         Self::ExecutorPrivateRoots,
         Self::KernelFloor,
         Self::ExactScratchContention,
+        Self::AdapterStaging,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12500,7 +12514,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::PreviewTemp => "PreviewTemp",
             Self::StandingGrants => "StandingGrants",
             Self::HeldScratchInput => "HeldScratchInput",
             Self::MergeQueueLanes => "MergeQueueLanes",
@@ -12508,13 +12521,13 @@ impl PeerFeature {
             Self::ExecutorPrivateRoots => "ExecutorPrivateRoots",
             Self::KernelFloor => "KernelFloor",
             Self::ExactScratchContention => "ExactScratchContention",
+            Self::AdapterStaging => "AdapterStaging",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::PreviewTemp => "a branch preview process's own temp directory",
             Self::StandingGrants => "a cited standing grant's widening",
             Self::HeldScratchInput => {
                 "verification of an accepted scratch head before starting work"
@@ -12528,6 +12541,7 @@ impl PeerFeature {
                 "the Linux kernel floor that refuses kernel TLS attach to every non-operator spawn"
             }
             Self::ExactScratchContention => "exact scratch contention checks",
+            Self::AdapterStaging => "bucket adapter staging",
         }
     }
 }
@@ -12646,6 +12660,11 @@ mod peer_protocol_tests {
         }
     }
 
+    /// The frames a deployed v202 executor sends, as v202's serializer writes
+    /// them (its wire shape is v184's recording with v202's number), read by
+    /// today's decoder. A field this build added to a frame
+    /// an executor sends must default, or the oldest accepted executor stops
+    /// decoding; re-recorded from the binding commit whenever the minimum rises.
     #[test]
     fn the_oldest_accepted_executors_frames_decode() {
         fn frame(document: &str) -> String {
@@ -12653,32 +12672,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v201/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v202/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v201/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v202/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v201/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v202/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v201 Hello decodes as a Hello");
+            panic!("a v202 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v201"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v202"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v201 batch Result decodes as a completed outcome");
+            panic!("a v202 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -32167,9 +32186,6 @@ impl ProcessBatch {
     /// serializer that set it cannot drift.
     pub fn required_peer_features(&self) -> Vec<PeerFeature> {
         let mut features = Vec::new();
-        if self.sandbox_mode == ProcessSandboxMode::Preview {
-            features.push(PeerFeature::PreviewTemp);
-        }
         // An older executor would drop the widening and run the cited batch
         // narrower with no word why.
         if self.grant_widening.is_some() {
@@ -33521,6 +33537,30 @@ pub enum BlobRoot {
     WeightCache,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StageFile {
+    pub relpath: String,
+    pub sha256: String,
+    pub size: u64,
+    pub url: crate::adapter_bundle::GrantUrl,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<crate::adapter_bundle::GrantHeader>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AdapterStageOutcome {
+    #[serde(rename_all = "camelCase")]
+    Staged {
+        already_present: bool,
+        bytes: u64,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
 /// The bearer that authorizes one blob read. Secret: never logged, never
 /// rendered into a script.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -34251,6 +34291,17 @@ pub enum ExecutorMessage {
     /// Runner → executor. Stop honouring these grants.
     RevokeBlobGrants {
         grant_ids: Vec<String>,
+    },
+    StageAdapter {
+        request_id: String,
+        deployment: String,
+        content_key: String,
+        files: Vec<StageFile>,
+        deadline_ms: u64,
+    },
+    AdapterStaged {
+        request_id: String,
+        outcome: AdapterStageOutcome,
     },
     /// Executor → runner. A start this machine heads could not use `holder`
     /// for `file` (`repo@revision/path`), or for any file when `file` is
@@ -35947,6 +35998,37 @@ mod tests {
             ExecutorMessage::RevokeBlobGrants {
                 grant_ids: vec!["g1".into()],
             },
+            ExecutorMessage::StageAdapter {
+                request_id: "stage-1".into(),
+                deployment: "inkling".into(),
+                content_key: "bucket-0123456789abcdef".into(),
+                files: vec![StageFile {
+                    relpath: "adapter_config.json".into(),
+                    sha256: "ab".repeat(32),
+                    size: 361,
+                    url: crate::adapter_bundle::GrantUrl::new(
+                        "https://s3.example/blob?X-Amz-Signature=secret",
+                    ),
+                    authorization: Some(crate::adapter_bundle::GrantHeader::new(
+                        "authorization",
+                        "Bearer ticket",
+                    )),
+                }],
+                deadline_ms: 120_000,
+            },
+            ExecutorMessage::AdapterStaged {
+                request_id: "stage-1".into(),
+                outcome: AdapterStageOutcome::Staged {
+                    already_present: false,
+                    bytes: 361,
+                },
+            },
+            ExecutorMessage::AdapterStaged {
+                request_id: "stage-2".into(),
+                outcome: AdapterStageOutcome::Failed {
+                    reason: "sha mismatch".into(),
+                },
+            },
             ExecutorMessage::PeerSourceFailed {
                 holder: "local".into(),
                 file: Some("org/model@main/model.safetensors".into()),
@@ -36321,6 +36403,8 @@ mod tests {
             ObjectServeReport { .. } => 72,
             ExactScratchProbe { .. } => 73,
             ExactScratchProbeResult { .. } => 74,
+            StageAdapter { .. } => 75,
+            AdapterStaged { .. } => 76,
         }
     }
 

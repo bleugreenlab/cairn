@@ -24,6 +24,7 @@ impl BucketService<'_> {
             method: "DELETE",
             sha256: None,
             size: None,
+            content_key: None,
         };
         authorize(
             self.orch,
@@ -124,6 +125,7 @@ impl BucketService<'_> {
             method: "DELETE",
             sha256: None,
             size: None,
+            content_key: None,
         };
         authorize(
             self.orch,

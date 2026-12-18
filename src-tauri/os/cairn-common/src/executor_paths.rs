@@ -54,6 +54,7 @@ pub const INFERENCE_DIR: &str = "inference";
 pub const INFERENCE_DIR_ENV: &str = "CAIRN_INFERENCE_DIR";
 /// Native servers' pid files, logs and per-server state, by server name.
 pub const INFERENCE_RUN_DIR: &str = "run";
+pub const INFERENCE_ADAPTERS_DIR: &str = "adapters";
 /// Native runtimes made runnable, one directory per artifact hash.
 pub const INFERENCE_ARTIFACTS_DIR: &str = "artifacts";
 /// Pinned source checkouts container ranks mount, one per commit.
@@ -662,6 +663,10 @@ impl ExecutorPaths {
     /// can run to hundreds of gigabytes.
     pub fn inference_dir(&self) -> PathBuf {
         self.build_root.join(INFERENCE_DIR)
+    }
+
+    pub fn inference_adapters_dir(&self) -> PathBuf {
+        self.inference_dir().join(INFERENCE_ADAPTERS_DIR)
     }
 
     pub fn inference_roots(&self, user_home: Option<&Path>) -> Vec<PathBuf> {

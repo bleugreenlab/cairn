@@ -1,7 +1,0 @@
-{
-  "description": "Derived from the v200 frame: v201 adds optional command stop evidence, absent in these frames.",
-  "frame": {
-    "type": "claim",
-    "entry_id": "entry-v201"
-  }
-}

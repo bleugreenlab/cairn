@@ -24,6 +24,7 @@ pub mod conflict_session;
 pub mod conflict_wake;
 pub mod custom_providers;
 pub mod decide;
+pub(crate) mod decide_adapters;
 mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
@@ -31,6 +32,7 @@ pub use decide::DecideRequest;
 pub(crate) use decide::{
     DecideOutcome, DecisionAccounting, DecisionBudget, DecisionFailure, NamedDecision,
 };
+pub use decide_adapters::{AdapterBinding, AdapterStaging, AdapterUse, DecideCaller};
 pub mod base_branch_sync;
 pub mod complete;
 pub mod embed;
@@ -903,6 +905,7 @@ impl OrchestratorBuilder {
             models_runtime,
             decision_observations: Arc::default(),
             decision_segment_ids: Arc::default(),
+            decision_staged_adapters: Arc::default(),
             recipe_chooser: Arc::default(),
             token_forecaster: Arc::default(),
             mcp_binary_path: self.mcp_binary_path,
@@ -1765,6 +1768,7 @@ pub struct Orchestrator {
     /// The System One segments decisions have built, by content, so a
     /// context reused across decisions is sent once.
     decision_segment_ids: Arc<cairn_models::decide::segments::SegmentIds>,
+    decision_staged_adapters: Arc<decide_adapters::StagedAdapters>,
     /// The recipe chooser an unnamed execution create asks. Empty: none is
     /// installed until judgment has measured one on the resolution records
     /// (tenets 1222, 1243), so `defaultRecipe` answers.

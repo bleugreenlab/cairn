@@ -24,7 +24,7 @@
 //! leaves the catalog's decision offers, so selection moves past it and every
 //! surface stops offering it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,9 @@ use cairn_models::types::usage::{BillingUnit, Charge};
 use crate::backends::launch::{admit_probe, admit_route};
 use crate::backends::Admitted;
 
+use super::decide_adapters::{
+    self, AdapterCall, AdapterUse, BucketAdapters, DecideCaller, FleetStager,
+};
 use super::Orchestrator;
 
 /// Bounds each provider request. A native decision answers in under a second
@@ -380,6 +383,7 @@ struct DecideAsk<'a> {
     images: &'a [String],
     adapter: Option<&'a str>,
     deadline: Option<Instant>,
+    bucket: Option<&'a BucketAdapters>,
 }
 
 impl DecideAsk<'_> {
@@ -448,6 +452,8 @@ pub struct DecideOutcome {
     pub cost_source: Option<CostSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_data_retention: Option<ZeroDataRetention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapters: Vec<AdapterUse>,
 }
 
 impl Orchestrator {
@@ -775,6 +781,18 @@ impl Orchestrator {
         let orch = self.clone();
         let project_id = project_id.map(str::to_string);
         let decision = decision.clone();
+        let problems = decide_adapters::adapter_problems(None, &decision.questions);
+        if !problems.is_empty() {
+            return Err(DecisionFailure::Unanswerable(format!(
+                "This decision can't be sent: {}.",
+                problems.join("; ")
+            )));
+        }
+        if decide_adapters::names_bucket_uri(None, &decision.questions) {
+            return Err(DecisionFailure::Unanswerable(
+                "bucket adapters need a calling run".into(),
+            ));
+        }
         tokio::task::spawn_blocking(move || {
             let target = orch
                 .decision_target(project_id.as_deref(), &decision)
@@ -790,7 +808,7 @@ impl Orchestrator {
                 &Requirements::default(),
                 None,
             )
-            .map(|(decision, _, _)| decision)
+            .map(|(decision, _, _, _)| decision)
         })
         .await
         .map_err(|error| DecisionFailure::Failed(format!("the decision task failed: {error}")))?
@@ -810,7 +828,7 @@ impl Orchestrator {
         project_id: Option<&str>,
         request: DecideRequest,
     ) -> Result<DecideOutcome, DecisionFailure> {
-        self.decide_named_with_budget(project_id, request, None, None)
+        self.decide_named_with_budget(project_id, request, None, None, None)
             .await
     }
 
@@ -822,8 +840,9 @@ impl Orchestrator {
         project_id: Option<&str>,
         request: DecideRequest,
         deadline: Instant,
+        caller: Option<DecideCaller>,
     ) -> Result<DecideOutcome, DecisionFailure> {
-        self.decide_named_with_budget(project_id, request, None, Some(deadline))
+        self.decide_named_with_budget(project_id, request, None, Some(deadline), caller)
             .await
     }
     pub(crate) async fn decide_named_bounded(
@@ -834,7 +853,7 @@ impl Orchestrator {
     ) -> Result<DecideOutcome, DecisionFailure> {
         let deadline = budget.deadline.clone();
         deadline
-            .timeout(self.decide_named_with_budget(project_id, request, Some(budget), None))
+            .timeout(self.decide_named_with_budget(project_id, request, Some(budget), None, None))
             .await
             .map_err(|_| {
                 DecisionFailure::Failed(
@@ -845,11 +864,44 @@ impl Orchestrator {
     async fn decide_named_with_budget(
         &self,
         project_id: Option<&str>,
-        request: DecideRequest,
+        mut request: DecideRequest,
         budget: Option<DecisionBudget>,
         deadline: Option<Instant>,
+        caller: Option<DecideCaller>,
     ) -> Result<DecideOutcome, DecisionFailure> {
         let started = Instant::now();
+        let problems =
+            decide_adapters::adapter_problems(request.adapter.as_deref(), &request.questions);
+        if !problems.is_empty() {
+            return Err(DecisionFailure::Unanswerable(format!(
+                "This decision can't be sent: {}.",
+                problems.join("; ")
+            )));
+        }
+        let bucket =
+            if decide_adapters::names_bucket_uri(request.adapter.as_deref(), &request.questions) {
+                let (orch, scope, asked) = (
+                    self.clone(),
+                    project_id.map(str::to_string),
+                    request.clone(),
+                );
+                tokio::task::spawn_blocking(move || {
+                    orch.adapters_offered(scope.as_deref(), &asked)
+                })
+                .await
+                .map_err(|error| {
+                    DecisionFailure::Failed(format!("the decision task failed: {error}"))
+                })??;
+                decide_adapters::resolve(
+                    self,
+                    caller.as_ref(),
+                    &mut request.adapter,
+                    &mut request.questions,
+                )
+                .await?
+            } else {
+                None
+            };
         let orch = self.clone();
         let scope = project_id.map(str::to_string);
         let mut budget = budget;
@@ -857,9 +909,15 @@ impl Orchestrator {
             budget.pricing = Some((self.clone(), scope.clone()));
         }
         let worker = budget.as_ref().map(|b| b.accounting.worker());
-        let (mut decision, offer, admitted) = tokio::task::spawn_blocking(move || {
+        let (mut decision, offer, admitted, adapters) = tokio::task::spawn_blocking(move || {
             let _worker = worker;
-            orch.decide_named_blocking(scope.as_deref(), &request, budget.as_ref(), deadline)
+            orch.decide_named_blocking(
+                scope.as_deref(),
+                &request,
+                budget.as_ref(),
+                deadline,
+                bucket.as_ref(),
+            )
         })
         .await
         .map_err(|error| DecisionFailure::Failed(format!("the decision task failed: {error}")))??;
@@ -886,7 +944,48 @@ impl Orchestrator {
             zero_data_retention: admitted
                 .zero_data_retention()
                 .map(|admitted| admitted.report.clone()),
+            adapters,
         })
+    }
+
+    fn adapters_offered(
+        &self,
+        project_id: Option<&str>,
+        request: &DecideRequest,
+    ) -> Result<(), DecisionFailure> {
+        let named = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let Some(model) = named(&request.model) else {
+            return Ok(());
+        };
+        let provider = named(&request.provider);
+        let catalog = self
+            .catalog(&ModelScope {
+                project_id: project_id.map(str::to_string),
+            })
+            .map_err(DecisionFailure::Failed)?;
+        select(
+            &catalog,
+            OfferQuery {
+                requested: Some(&model),
+                provider: provider.as_deref(),
+                ..OfferQuery::new(VerbKind::Decide)
+            },
+            &request.questions,
+            &decide_needs(
+                &request.segments,
+                &request.images,
+                request.adapter.as_deref(),
+                &request.questions,
+            ),
+        )
+        .map(|_| ())
+        .map_err(DecisionFailure::Unanswerable)
     }
 
     fn decide_named_blocking(
@@ -895,7 +994,8 @@ impl Orchestrator {
         request: &DecideRequest,
         budget: Option<&DecisionBudget>,
         deadline: Option<Instant>,
-    ) -> Result<(Decision, SelectedOffer, Admitted), DecisionFailure> {
+        bucket: Option<&BucketAdapters>,
+    ) -> Result<(Decision, SelectedOffer, Admitted, Vec<AdapterUse>), DecisionFailure> {
         let named = |value: &Option<String>| {
             value
                 .as_deref()
@@ -937,6 +1037,7 @@ impl Orchestrator {
                 images: &request.images,
                 adapter: request.adapter.as_deref(),
                 deadline,
+                bucket,
             },
             &request.requirements,
             budget,
@@ -979,7 +1080,7 @@ impl Orchestrator {
         ask: DecideAsk<'_>,
         requirements: &Requirements,
         budget: Option<&DecisionBudget>,
-    ) -> Result<(Decision, SelectedOffer, Admitted), DecisionFailure> {
+    ) -> Result<(Decision, SelectedOffer, Admitted, Vec<AdapterUse>), DecisionFailure> {
         if let Some(budget) = budget {
             budget
                 .remaining()
@@ -1010,17 +1111,94 @@ impl Orchestrator {
             .as_ref()
             .map(|c| c as &dyn cairn_models::interface::complete::Complete)
             .unwrap_or(self.models_runtime.complete.as_ref());
-        let result = cairn_models::decide::decide(
-            transport,
-            DecisionCall {
-                segments: ask.segments,
-                images: ask.images,
-                adapter: ask.adapter,
-                segment_ids: Some(self.decision_segment_ids.as_ref()),
+        let mut adapter_uses = Vec::new();
+        let mut staging = None;
+        if let Some(adapters) = ask.bucket {
+            let selected = match &route {
+                DecisionRoute::SystemOne { endpoint, .. }
+                    if offer.provider == cairn_models::types::catalog::INFERENCE_BACKEND_KEY =>
+                {
+                    endpoint
+                }
+                _ => {
+                    return Err(DecisionFailure::Unanswerable(
+                        "bucket adapters stage only onto Cairn inference deployments".into(),
+                    ))
+                }
+            };
+            let endpoint = selected.url.clone();
+            let host = adapters
+                .handle
+                .block_on(super::inference_route::adapter_host(self, selected))
+                .map_err(DecisionFailure::Unanswerable)?;
+            decide_adapters::admit(&host, &adapters.resolved)
+                .map_err(DecisionFailure::Unanswerable)?;
+            let containment = self
+                .head_containment(&host.executor)
+                .map_err(DecisionFailure::Unanswerable)?;
+            let stager = FleetStager {
+                orch: self,
+                route: &route,
+                handle: &adapters.handle,
+            };
+            let call = AdapterCall {
+                orch: self,
+                adapters,
+                host: &host,
+                endpoint: &endpoint,
+                stager: &stager,
                 deadline: ask.deadline,
-                ..DecisionCall::new(&route, &sent, ask.input, ask.questions, DECISION_TIMEOUT)
-            },
-        );
+                containment: &containment,
+            };
+            adapter_uses = call.journal()?;
+            call.ensure(&mut adapter_uses, &HashSet::new())?;
+            staging = Some((adapters, host, endpoint, containment));
+        }
+        let send = || {
+            cairn_models::decide::decide(
+                transport,
+                DecisionCall {
+                    segments: ask.segments,
+                    images: ask.images,
+                    adapter: ask.adapter,
+                    segment_ids: Some(self.decision_segment_ids.as_ref()),
+                    deadline: ask.deadline,
+                    ..DecisionCall::new(&route, &sent, ask.input, ask.questions, DECISION_TIMEOUT)
+                },
+            )
+        };
+        let mut result = send();
+        let restage: HashSet<String> = match (&result, &staging) {
+            (Err(error), Some((adapters, _, _, _))) => {
+                let ours = adapters.keys();
+                cairn_models::decide::missing_adapters(error)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|name| ours.contains(name))
+                    .collect()
+            }
+            _ => HashSet::new(),
+        };
+        if let (false, Some((adapters, host, endpoint, containment))) =
+            (restage.is_empty(), &staging)
+        {
+            let stager = FleetStager {
+                orch: self,
+                route: &route,
+                handle: &adapters.handle,
+            };
+            AdapterCall {
+                orch: self,
+                adapters,
+                host,
+                endpoint,
+                stager: &stager,
+                deadline: ask.deadline,
+                containment,
+            }
+            .ensure(&mut adapter_uses, &restage)?;
+            result = send();
+        }
         // What a real decision reveals about the model is kept, so the next
         // save or launch does not admit an offer this one just found unable.
         match &result {
@@ -1035,7 +1213,7 @@ impl Orchestrator {
             Ok(_) => {}
         }
         result
-            .map(|decision| (decision, offer, admitted))
+            .map(|decision| (decision, offer, admitted, adapter_uses))
             .map_err(|error| {
                 if error.refuses_the_request() {
                     DecisionFailure::Unanswerable(error.to_string())

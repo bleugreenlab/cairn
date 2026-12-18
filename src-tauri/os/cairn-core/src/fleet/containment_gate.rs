@@ -4,7 +4,8 @@ use cairn_common::executor_protocol::{
 
 use crate::orchestrator::Orchestrator;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EdgeWitness {
     pub edge: EdgeId,
     pub executor_build_id: String,
@@ -13,9 +14,23 @@ pub struct EdgeWitness {
     pub measured_at_unix_ms: u64,
 }
 
+impl EdgeWitness {
+    pub fn describe(&self) -> String {
+        format!(
+            "{:?} refused, measured at {} (unix ms) under build {}, boot {}, fingerprint {}",
+            self.edge,
+            self.measured_at_unix_ms,
+            self.executor_build_id,
+            self.boot_generation,
+            self.fingerprint
+        )
+    }
+}
+
 fn gate_of(edge: EdgeId) -> Option<PeerFeature> {
     match edge {
         EdgeId::ExecutorInferenceRead => Some(PeerFeature::ExecutorPrivateRoots),
+        EdgeId::KernelTlsAttach => Some(PeerFeature::KernelFloor),
         _ => None,
     }
 }
@@ -127,6 +142,13 @@ mod tests {
         }
     }
 
+    fn scope_at_boot(build: &str, boot: &str, digest: &str) -> PositiveScope {
+        PositiveScope {
+            boot_generation: boot.into(),
+            ..scope(build, digest)
+        }
+    }
+
     fn head(disposition: EdgeDisposition, current: &str) -> ExecutorInspection {
         let mut inspection =
             crate::resource_support::executors::testing::inspection("bginf-studio", false);
@@ -202,5 +224,52 @@ mod tests {
         let mut older = head(refused("b", "f"), "f");
         older.protocol_version = Some(PeerFeature::ExecutorPrivateRoots.since() - 1);
         assert!(edge_refused(&older, EDGE).unwrap_err().contains("predates"));
+        let mut uncomputable = head(refused("b", "f"), "f");
+        if let Some(containment) = uncomputable
+            .health
+            .advertisement
+            .capabilities
+            .containment
+            .as_mut()
+        {
+            containment.current_fingerprints[0].fingerprint = None;
+        }
+        assert!(edge_refused(&uncomputable, EDGE).is_err());
+    }
+
+    #[test]
+    fn a_refusal_stands_however_old_until_its_build_boot_or_fingerprint_moves() {
+        let mut ancient = head(refused("b", "f"), "f");
+        if let Some(containment) = ancient
+            .health
+            .advertisement
+            .capabilities
+            .containment
+            .as_mut()
+        {
+            containment.observations[0].observed_at_unix_ms = 1;
+        }
+        let witness = edge_refused(&ancient, EDGE).unwrap();
+        assert_eq!(witness.measured_at_unix_ms, 1);
+        assert!(
+            witness.describe().contains("measured at 1 (unix ms)"),
+            "{}",
+            witness.describe()
+        );
+
+        let prior_boot = head(
+            EdgeDisposition::Refused {
+                scope: scope_at_boot("b", "an earlier boot", "f"),
+                observed: observed(),
+            },
+            "f",
+        );
+        for moved in [
+            prior_boot,
+            head(refused("an earlier build", "f"), "f"),
+            head(refused("b", "f"), "drifted"),
+        ] {
+            assert!(edge_refused(&moved, EDGE).is_err());
+        }
     }
 }

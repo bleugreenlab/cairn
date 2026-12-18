@@ -364,8 +364,9 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
 }
 
 use cairn_common::executor_protocol::{
-    executor_names_match, BlobGrant, BlobServing, DeploymentOperation, ExecutorMessage, HeldWeight,
-    HeldWeightRef, LocalWeight, MachineRole, PeerSourceFailure, WeightRootReport,
+    executor_names_match, AdapterStageOutcome, BlobGrant, BlobServing, DeploymentOperation,
+    ExecutorMessage, HeldWeight, HeldWeightRef, LocalWeight, MachineRole, PeerFeature,
+    PeerSourceFailure, StageFile, WeightRootReport, EXECUTOR_PROTOCOL_VERSION,
 };
 use std::{
     collections::HashMap,
@@ -447,6 +448,51 @@ pub(crate) struct PeerWeights {
     unreachable: Mutex<HashMap<(String, String), u64>>,
     grants: Mutex<HashMap<String, StartGrants>>,
     roots: Mutex<HashMap<String, Vec<String>>>,
+    stages: Mutex<HashMap<String, StageWaiter>>,
+}
+
+struct StageWaiter {
+    executor_id: String,
+    generation: u64,
+    name: String,
+    tx: oneshot::Sender<Result<AdapterStageOutcome, String>>,
+}
+
+pub struct AdapterStageRequest {
+    pub deployment: String,
+    pub content_key: String,
+    pub files: Vec<StageFile>,
+    pub deadline_ms: u64,
+}
+
+pub struct StageWait {
+    request_id: String,
+    name: String,
+    rx: oneshot::Receiver<Result<AdapterStageOutcome, String>>,
+    weights: Arc<PeerWeights>,
+}
+
+impl StageWait {
+    pub async fn outcome(
+        mut self,
+        within: std::time::Duration,
+    ) -> Result<AdapterStageOutcome, String> {
+        match tokio::time::timeout(within, &mut self.rx).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(format!("the link to {} dropped while staging", self.name)),
+            Err(_) => Err(format!(
+                "{} did not finish staging within {}s",
+                self.name,
+                within.as_secs()
+            )),
+        }
+    }
+}
+
+impl Drop for StageWait {
+    fn drop(&mut self) {
+        self.weights.stages.lock().unwrap().remove(&self.request_id);
+    }
 }
 
 pub type StartGrants = Vec<(String, Vec<String>)>;
@@ -684,6 +730,111 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
             return Err(format!("executor {holder}'s link closed"));
         }
         Ok(rx)
+    }
+
+    pub fn is_colocated(&self, executor: &str) -> bool {
+        self.connections.lock().values().any(|entry| {
+            entry.colocated && executor_names_match(executor, &executor_public_name(entry))
+        })
+    }
+
+    pub fn stage_adapter(
+        &self,
+        executor: &str,
+        request: AdapterStageRequest,
+    ) -> Result<StageWait, String> {
+        let (executor_id, generation, name, peer, sender) = {
+            let connections = self.connections.lock();
+            connections
+                .iter()
+                .find(|(_, entry)| executor_names_match(executor, &executor_public_name(entry)))
+                .map(|(id, entry)| {
+                    (
+                        id.clone(),
+                        entry.generation,
+                        executor_public_name(entry),
+                        entry.peer_protocol,
+                        entry.sender.clone(),
+                    )
+                })
+                .ok_or_else(|| format!("executor {executor} is not attached"))?
+        };
+        let feature = PeerFeature::AdapterStaging;
+        if !peer.supports(feature) {
+            return Err(format!(
+                "{name} speaks {peer}; this needs v{} for {} (it updates when the v{EXECUTOR_PROTOCOL_VERSION} artifact is published)",
+                feature.since(),
+                feature.describe()
+            ));
+        }
+        let request_id = format!("adapter-stage-{}", uuid::Uuid::new_v4());
+        let (tx, rx) = oneshot::channel();
+        self.peer_weights.stages.lock().unwrap().insert(
+            request_id.clone(),
+            StageWaiter {
+                executor_id,
+                generation,
+                name: name.clone(),
+                tx,
+            },
+        );
+        let wait = StageWait {
+            request_id: request_id.clone(),
+            name: name.clone(),
+            rx,
+            weights: self.peer_weights.clone(),
+        };
+        sender
+            .send(ExecutorMessage::StageAdapter {
+                request_id,
+                deployment: request.deployment,
+                content_key: request.content_key,
+                files: request.files,
+                deadline_ms: request.deadline_ms,
+            })
+            .map_err(|_| format!("executor {name}'s link closed"))?;
+        Ok(wait)
+    }
+
+    pub fn deliver_adapter_staged(
+        &self,
+        executor_id: &str,
+        request_id: &str,
+        outcome: AdapterStageOutcome,
+    ) {
+        let mut stages = self.peer_weights.stages.lock().unwrap();
+        if stages
+            .get(request_id)
+            .is_some_and(|waiter| waiter.executor_id == executor_id)
+        {
+            if let Some(waiter) = stages.remove(request_id) {
+                let _ = waiter.tx.send(Ok(outcome));
+            }
+        }
+    }
+
+    pub fn fail_adapter_stages(&self, executor_id: &str, generation: u64) {
+        let mut stages = self.peer_weights.stages.lock().unwrap();
+        let ended: Vec<String> = stages
+            .iter()
+            .filter(|(_, waiter)| {
+                waiter.executor_id == executor_id && waiter.generation == generation
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ended {
+            if let Some(waiter) = stages.remove(&id) {
+                let _ = waiter.tx.send(Err(format!(
+                    "the link to {} dropped while staging",
+                    waiter.name
+                )));
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn adapter_stages_waiting(&self) -> usize {
+        self.peer_weights.stages.lock().unwrap().len()
     }
 
     pub fn remember_start_grants(&self, command_id: &str, grants: StartGrants) {

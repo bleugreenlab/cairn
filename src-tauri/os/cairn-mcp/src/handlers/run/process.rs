@@ -11,8 +11,10 @@ use cairn_core_base::run_context::RunContext;
 use cairn_uri::CairnResource;
 use std::time::Duration;
 
+#[allow(clippy::too_many_arguments)]
 async fn run_model_door(
     orch: &Orchestrator,
+    request: &McpCallbackRequest,
     run_context: Option<&RunContext>,
     header: String,
     door: cairn_common::run_contract::ModelDoor,
@@ -22,7 +24,7 @@ async fn run_model_door(
 ) -> ItemOutcome {
     use cairn_common::run_contract::ModelDoor;
     let mut outcome = match door {
-        ModelDoor::Decide => run_decide(orch, run_context, header, args, timeout).await,
+        ModelDoor::Decide => run_decide(orch, request, run_context, header, args, timeout).await,
         ModelDoor::Embed => super::embed::run_embed(orch, run_context, header, args, timeout).await,
         ModelDoor::Complete => {
             run_complete(orch, run_context, header, args, timeout, interrupt).await
@@ -102,6 +104,7 @@ async fn run_complete(
 
 async fn run_decide(
     orch: &Orchestrator,
+    caller_request: &McpCallbackRequest,
     run_context: Option<&RunContext>,
     header: String,
     args: serde_json::Value,
@@ -121,9 +124,13 @@ async fn run_decide(
     let bound = super::host_item_bound(timeout);
     let project_id = run_context.map(|context| context.project_id.as_str());
     let deadline = std::time::Instant::now() + bound.limit;
+    let caller = cairn_core::internal::orchestrator::DecideCaller {
+        request: caller_request.clone(),
+        project_key: run_context.map(|context| context.project_key.clone()),
+    };
     match tokio::time::timeout(
         bound.limit,
-        orch.decide_named_until(project_id, request, deadline),
+        orch.decide_named_until(project_id, request, deadline, Some(caller)),
     )
     .await
     {
@@ -183,7 +190,10 @@ pub(crate) async fn run_one(
             args,
             timeout,
         } => {
-            run_model_door(orch, run_context, header, door, args, timeout, interrupt).await
+            run_model_door(
+                orch, request, run_context, header, door, args, timeout, interrupt,
+            )
+            .await
         }
         RunSpec::ResponseCall {
             response_id,

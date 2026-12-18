@@ -82,6 +82,71 @@ impl Route {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdapterHost {
+    pub executor: String,
+    pub deployment: String,
+    pub model_names: Vec<String>,
+    pub engine: Option<cairn_inference::profile::Server>,
+    pub native: bool,
+    pub keyed: bool,
+}
+
+pub(crate) fn route_carries_key(
+    headers: &[(String, String)],
+    key: Option<&DeploymentApiKey>,
+) -> bool {
+    key.is_some_and(|key| {
+        let bearer = key.bearer();
+        headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("authorization") && *value == bearer)
+    })
+}
+
+pub(crate) async fn adapter_host(
+    orch: &Orchestrator,
+    endpoint: &cairn_models::wire::decisions::http::DecisionsEndpoint,
+) -> Result<AdapterHost, String> {
+    let not_ours = || "bucket adapters stage only onto Cairn inference deployments".to_string();
+    let withdrawal = endpoint.withdrawal.as_ref().ok_or_else(not_ours)?;
+    let id = withdrawals()
+        .iter()
+        .find(|(_, owned)| *owned == withdrawal)
+        .map(|(id, _)| id.clone())
+        .ok_or_else(not_ours)?;
+    let inventory = served_inventory(orch).await?;
+    let deployment = inventory
+        .deployments
+        .get(&id)
+        .ok_or_else(|| format!("{id} left the inventory"))?;
+    let profile = inventory.profiles.get(&deployment.profile).ok_or_else(|| {
+        format!(
+            "{}'s profile {} is not in the inventory",
+            deployment.id, deployment.profile
+        )
+    })?;
+    let mut model_names = vec![profile.model.name.clone()];
+    for weight in &profile.model.weights {
+        if !model_names.contains(&weight.repo) {
+            model_names.push(weight.repo.clone());
+        }
+    }
+    let (native, engine) = match &profile.engine {
+        cairn_inference::profile::Engine::Native(native) => (true, Some(native.server)),
+        cairn_inference::profile::Engine::Container(container) => (false, Some(container.server)),
+        _ => (false, None),
+    };
+    Ok(AdapterHost {
+        executor: deployment.head.as_str().to_string(),
+        deployment: deployment.id.as_str().to_string(),
+        model_names,
+        engine,
+        native,
+        keyed: route_carries_key(&endpoint.headers, inference_keys::key(&id).as_ref()),
+    })
+}
+
 /// What one ask found.
 pub(crate) enum Asked {
     Ready(Route),
