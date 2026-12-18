@@ -693,4 +693,27 @@ Do something simple.
         let name = "a".repeat(64);
         assert!(validate_skill_name(&name).is_ok());
     }
+
+    #[test]
+    fn every_core_pack_skill_parses_under_its_directory_name() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/core/skills");
+        let mut parsed = 0;
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let dir = entry.unwrap().path();
+            let file = dir.join("SKILL.md");
+            if !file.is_file() {
+                continue;
+            }
+            let skill = parse_skill_markdown(&std::fs::read_to_string(&file).unwrap())
+                .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+            assert_eq!(
+                skill.id,
+                dir.file_name().unwrap().to_string_lossy(),
+                "{}",
+                file.display()
+            );
+            parsed += 1;
+        }
+        assert!(parsed > 0);
+    }
 }
