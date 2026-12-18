@@ -11,12 +11,7 @@ use cairn_models::continuation::{
     PrefixCacheState, PrefixReading, ReseedStep, ResumeBackend,
 };
 
-/// Log target for the continuation's cache-reading diagnostics.
 pub(crate) const CONTINUATION_LOG_TARGET: &str = "cairn::continuation";
-
-// ============================================================================
-// on_job_complete_impl
-// ============================================================================
 
 #[derive(Debug)]
 pub enum PushJobCoordinate {
@@ -35,10 +30,7 @@ pub enum PushJobCoordinate {
     },
 }
 
-/// Deliver an already-prepared turn to a process that became warm after the
-/// cold launch decision. The caller owns the job launch lock and the durable
-/// turn/event; this is the same occupancy-before-stdin continuation boundary as
-/// ordinary warm reuse, without allocating another run, turn, or launch claim.
+// WHY: The caller holds launch authority; attach the prepared turn before waking the process.
 pub(super) fn deliver_prepared_warm_continuation(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -114,14 +106,12 @@ pub enum GoalReactivation {
     OwnedConditionResolved(crate::agent_process::process::GoalPauseOwner),
 }
 
-/// Evidence from the authoritative jobs row. Only unowned pauses can use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JobRunnable {
     Attested,
     Unknown,
 }
 
-/// What the authoritative jobs row says about the provider goal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GoalReconciliation {
     Active,
@@ -153,32 +143,15 @@ pub struct SessionBoundary {
     to_backend: Option<String>,
     model: Option<String>,
     seed_bytes: Option<usize>,
-    /// Why this continuation cost what it did, when a prompt-cache reading was
-    /// part of choosing it. `None` on the ordinary warm continuation, which
-    /// keeps that payload byte-identical to what it has always been.
     cache: Option<CacheDecision>,
-    /// Who asked for this boundary, when it was not the system's own decision.
-    /// Absent everywhere but an operator Compact, so every other payload stays
-    /// byte-identical.
     initiated_by: Option<&'static str>,
-    /// Why a replacement happened, when its kind alone does not say. `None`
-    /// keeps every other boundary's payload byte-identical.
     reason: Option<String>,
 }
 
-/// The boundary reason for a session replaced because its first provider
-/// launch never confirmed.
 const UNCONFIRMED_FIRST_LAUNCH_BOUNDARY_REASON: &str = "unconfirmed_first_launch";
 
-/// The boundary reason for a session rebuilt automatically because the backend
-/// could not resolve its native resume handle. Without it the rebuild reads
-/// exactly like an operator's **resume from digest**, and the user watches a
-/// digest-seeded turn appear with no account of why.
 const SESSION_UNRESOLVABLE_BOUNDARY_REASON: &str = "session_unresolvable";
 
-/// The boundary reason for a successor that was to fork a closed Claude
-/// session whose native transcript is gone, and was rebuilt from its digest
-/// instead.
 const CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON: &str = "transcript_missing";
 
 impl SessionBoundary {
@@ -208,8 +181,6 @@ impl SessionBoundary {
         }
     }
 
-    /// Mark a boundary the operator asked for, as distinct from one a
-    /// continuation decided on.
     fn initiated_by_operator(mut self) -> Self {
         self.initiated_by = Some("operator");
         self
@@ -241,10 +212,6 @@ impl SessionBoundary {
         }
     }
 
-    /// Attach the cache reading that chose this continuation. Taken as an
-    /// `Option` so the caller threads one variable through both the rebuild and
-    /// the native-resume construction sites, which is what keeps the label and
-    /// the detail from being set by different branches.
     pub fn with_cache(mut self, cache: Option<CacheDecision>) -> Self {
         self.cache = cache;
         self
@@ -342,9 +309,6 @@ fn emit_resume_step(
     event.emit();
 }
 
-/// Restores early queue claims when launch preparation fails before their
-/// canonical user events are stored. Successfully persisted rows are removed
-/// one by one so a partial event-storage failure never duplicates them.
 struct ClaimedMessagesLaunchGuard<'a> {
     orch: &'a Orchestrator,
     db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
@@ -377,23 +341,13 @@ impl Drop for ClaimedMessagesLaunchGuard<'_> {
     }
 }
 
-/// Owns a newly-created successor until it is attached to a run. Any `?` in
-/// launch preparation therefore terminalizes the pending head instead of
-/// leaving the job permanently unsendable.
 pub struct PendingLaunchTurnGuard<'a> {
     orch: &'a Orchestrator,
     db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
     turn_id: Option<String>,
     run_id: Option<crate::agent_process::process::ProcessTurnOwner>,
     inserted_run_id: Option<String>,
-    /// Set once this launch has written the job `running`. A launch refused
-    /// after that point must not leave the job resting on a status only the
-    /// launch asserted, so the drop re-derives it.
     wrote_running_job_id: Option<String>,
-    /// A preclaimed successor this launch started, and the end reason its caller
-    /// named for it (`ResumeContext::unwind_preclaimed_start_as`). A launch that
-    /// fails before delivering it settles it `cancelled` here, while the job's
-    /// launch lock is still held.
     unwind_preclaimed: Option<(String, String)>,
     refusal: Option<CommittedRefusal>,
     launch_guard: Option<std::sync::MutexGuard<'a, ()>>,
@@ -427,12 +381,6 @@ impl<'a> PendingLaunchTurnGuard<'a> {
         }
     }
 
-    /// The occupancy a launch put on the process for a preclaimed successor
-    /// (owned-wait or permission) is the guard's to undo if the launch then
-    /// fails: a process that never received its prompt must not read as serving
-    /// the turn. The turn itself stays the caller's, unless the caller named an
-    /// end reason to unwind it with; then the guard settles it too, so no lock
-    /// holder ever observes a started-but-undelivered preclaimed turn.
     fn arm_preclaimed_unwind(
         &mut self,
         turn_id: &str,
@@ -479,8 +427,6 @@ impl<'a> PendingLaunchTurnGuard<'a> {
     }
 
     fn record_refusal(&mut self, session_id: &str, reason: &str) {
-        // A preclaimed successor remains its caller's to settle. Only fail a
-        // turn this launch owns, on the process registration it attached.
         let (Some(turn_id), Some(owner)) = (self.turn_id.as_deref(), self.run_id.as_ref()) else {
             return;
         };
@@ -531,7 +477,6 @@ impl<'a> PendingLaunchTurnGuard<'a> {
                 log::error!("could not record delivery refusal for turn {turn_id}: {error}")
             }
         }
-        // Leave the process owner armed so Drop restores its warm occupancy.
     }
 
     pub(super) fn adopted(&mut self) {
@@ -602,19 +547,6 @@ impl Drop for PendingLaunchTurnGuard<'_> {
                     db.write(move |conn| {
                         let turn_id = turn_id.clone();
                         Box::pin(async move {
-                            // A pending turn that owns the job's correction (an
-                            // installed replacement's successor or a recovery
-                            // turn, current or behind a reserved edit) keeps
-                            // that obligation: a failed launch unbinds it and
-                            // leaves it pending for the next launch, boot or
-                            // fence lift, by the same rule admission withdrawal
-                            // uses. Anything else, a stale correction included,
-                            // is cancelled.
-                            // A running turn is settled below exactly as
-                            // before; only a pending one is judged. A failed
-                            // ownership read (a correction chain past its
-                            // bound) rolls this write back: the turn is
-                            // neither called a correction nor cancelled.
                             use cairn_db::storage::message_replacements as journal;
                             let mut rows = conn
                                 .query(
@@ -671,8 +603,7 @@ impl Drop for PendingLaunchTurnGuard<'_> {
             }
             changed_turns.push(turn_id);
         }
-        // Durable rollback precedes unlock; publication and finalization may
-        // synchronously launch a successor or acquire launch authority themselves.
+        // WHY: Publication can reacquire launch authority; finish durable rollback before unlocking.
         drop(self.launch_guard.take());
         if let Some(refusal) = self.refusal.take() {
             crate::orchestrator::session::publish_turn_error_event(
@@ -708,20 +639,6 @@ impl Drop for PendingLaunchTurnGuard<'_> {
     }
 }
 
-/// The operator-facing refusal for a session that can never take another turn,
-/// or `None` when it can.
-///
-/// A closed or failed session is not something the caller can retry past, so
-/// the message names what WOULD work instead of reporting an internal session
-/// state: an operator who reached this while trying to intervene on a merged
-/// issue got only "Session cf7a2f00 is Closed and cannot be continued", which
-/// told them nothing they could act on (CAIRN-3253).
-///
-/// The one closed session that can still take a turn is the legacy
-/// already-terminal reconciliation, which a launch replaces with a fresh session.
-///
-/// Reopening a merged or closed issue is enough on its own: the reopen moves
-/// each job it lifts onto a fresh successor session (`issues::crud::unresolve`).
 fn closed_session_refusal(session: &Session) -> Option<String> {
     match session.status {
         SessionStatus::Open => None,
@@ -742,16 +659,8 @@ fn closed_session_refusal(session: &Session) -> Option<String> {
     }
 }
 
-/// The refusal for a cancelled job, whose cancel no resolution explains.
 const CANCELLED_JOB_REFUSAL: &str = "This node's work was cancelled, so it cannot take another turn. To carry the work forward, start it again: a new execution on its issue, or, for a sub-agent task, a new task from the agent that delegated it.";
 
-/// The launch funnel's operator-facing text for a [`DeliveryRefusal`].
-///
-/// The predicate's own descriptions are for logs; what the operator reads is
-/// what would work instead, so a closed session answers with its reason's
-/// next step (CAIRN-3253) and each other refusal with its own.
-///
-/// [`DeliveryRefusal`]: crate::messages::delivery::DeliveryRefusal
 fn launch_refusal(
     owning_db: &Arc<cairn_core_base::storage::LocalDb>,
     job_id: &str,
@@ -784,9 +693,6 @@ fn launch_refusal(
     }
 }
 
-/// Whether a job's current session refuses every further turn. Read without
-/// side effects so a delivery path can decline to nudge a job no launch could
-/// serve. A read failure answers `false`: the launch funnel refuses on its own.
 pub(crate) async fn current_session_refuses_turns(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
@@ -1160,19 +1066,6 @@ async fn retain_resolvable_pushes(
     retained
 }
 
-/// The pending attention pushes a resume of `job_id` delivers, and the prompt
-/// block they render to. Pushes are addressed to the job, never to a run, so a
-/// push raised against a run that has since crashed or rotated rides along on
-/// whichever run resumes the job next.
-///
-/// Rendering stays independent of full resource reads: every push carries its
-/// canonical URI and a compact summary, and only bounded, targeted database
-/// details are resolved for direct messages, catch-up, and terminal outcomes.
-///
-/// Errs only when the queue cannot be read, so the launch fails before any
-/// push is stamped rather than presenting itself as a resume with no pushes.
-/// A render that panics never drops a push: each falls back to its bare
-/// canonical address.
 pub async fn drain_resume_pushes(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1223,15 +1116,7 @@ pub async fn drain_resume_pushes(
     Ok((pushes, prompt, items))
 }
 
-/// Called when a job finishes. Advances the execution DAG if applicable.
-///
-/// Only advances for jobs that are part of a recipe DAG (have both `execution_id`
-/// and `recipe_node_id`). Rows missing either field are not runnable DAG jobs and
-/// are ignored here.
 pub async fn on_job_complete_impl(orch: &Orchestrator, job_id: &str) -> Result<Vec<Job>, String> {
-    // Tear down any external MCP gateway connections this job opened
-    // (cairn://mcp/... family). Connections are pooled per job id, so closing
-    // here releases the per-session server processes (e.g. Playwright browsers).
     if let Some(gateway) = orch.mcp_gateway() {
         gateway.close_session(job_id).await;
     }
@@ -1264,33 +1149,10 @@ pub async fn on_job_complete_impl(orch: &Orchestrator, job_id: &str) -> Result<V
         Some(exec_id) if recipe_node_id.is_some() => {
             crate::execution::advancement::advance_execution_with_actions(orch, &exec_id).await
         }
-        _ => Ok(vec![]), // Not a runnable DAG job, so there is no DAG to advance.
+        _ => Ok(vec![]),
     }
 }
 
-// ============================================================================
-// prepare_job
-// ============================================================================
-
-/// Where a job that inherits its parent's branch starts, resolved live-first and
-/// never failing.
-///
-/// The store is the authority: the parent's bookmark is what the branch
-/// currently means, and it is the only rung of this ladder that is a coordinate
-/// rather than a memory of one.
-///
-/// Below it sits the parent's recorded `jobs.base_commit`. That row is
-/// bookkeeping, not a coordinate (CAIRN-3224), and the standing operator ruling
-/// forbids failing a spawn over substrate state — so it stays as a fallback, but
-/// only when the store can still produce the commit it names. An unverified
-/// recorded commit is the worse failure of the two: minting a job at a commit
-/// the store cannot resolve does not fail here, it fails later inside
-/// materialization, far from the row that caused it.
-///
-/// The floor is the job's own base branch, resolved live. `resolve_base_rev`
-/// always yields something — down to jj's root commit on an unborn repository —
-/// so a parent whose branch has vanished entirely degrades to a real coordinate
-/// instead of refusing to start.
 pub fn inherited_head<F>(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1327,74 +1189,20 @@ where
     cairn_core_base::jj::resolve_base_rev(jj, store, base_ref, git_rev_parse)
 }
 
-/// The parent's durable coordinate, as an inheriting child needs to see it.
 pub struct ParentCoordinate {
-    /// The branch the child continues. Its absence preserves a deliberately
-    /// branchless parent's base coordinate.
     pub branch: Option<String>,
-    /// The parent's archival `jobs.base_commit`, the verified fallback rung of
-    /// [`inherited_head`] — never the primary coordinate.
     pub recorded_base: Option<String>,
 }
 
-/// The job facts coordinate selection reads, without the rest of the row.
 pub struct CoordinateRequest<'a> {
     pub job_id: &'a str,
     pub parent_job_id: Option<&'a str>,
-    /// A branch already recorded on the row, honored instead of minting a fresh
-    /// name. With a `recorded_base` beside it, a previous preparation of this
-    /// same job wrote both: the job is restarting on a branch it already owns.
     pub existing_branch: Option<&'a str>,
-    /// The job's own `jobs.base_commit`. A restart keeps it: base-advance moves
-    /// it as it rebases the branch, so the live base tip is not this job's base.
     pub recorded_base: Option<&'a str>,
-    /// The job's own base branch, the floor every non-inheriting job starts from.
     pub base_ref: &'a str,
-    /// The committed head a fresh mint starts at INSTEAD of the base branch,
-    /// resolved by [`crate::execution::continuity`] when an earlier execution of
-    /// the same issue left reachable commits. `None` mints at the base, which is
-    /// what a first execution and every branchless mode always do.
     pub adopt_head: Option<&'a str>,
 }
 
-/// Select the durable coordinate a job starts from, one outcome per branch mode.
-///
-/// `inherit` is the only mode that reads another job. A branch-bearing child
-/// continues its parent's branch at its **live head**. When the parent is
-/// deliberately branchless, the child preserves that mode and starts from the
-/// live base ref recorded on its own row by the delegation edge.
-///
-/// Two grades of inheritance, and the difference is what happens when the store
-/// cannot produce that head. Plain `inherit` degrades through
-/// [`inherited_head`]'s ladder, which always yields a coordinate. With
-/// `requires_parent_head` it refuses instead: nothing below the parent's live
-/// bookmark is the parent's work, so a child seeded from a recorded base or from
-/// the base branch is doing confidently wrong work rather than degraded work.
-/// Delegated tasks take the strict grade (CAIRN-3309). Both refusals — no
-/// lineage, and a branch the store cannot resolve — name the child, the parent,
-/// and what is missing, so a broken edge is legible without opening this file.
-///
-/// `isolate` mints a child branch; `none` stays on the base coordinate with no
-/// branch of its own. Both resolve base live, and neither consults a parent.
-///
-/// A job that already owns its branch (a branch and a base on its row) is a
-/// restart of itself, not a mint: it continues on that branch wherever the
-/// bookmark now sits, with its recorded base unchanged. If the store cannot
-/// resolve that bookmark the restart refuses rather than re-creating it at the
-/// base, which would silently replace the job's committed work with an empty
-/// branch of the same name (the cairn/4897 shape).
-///
-/// A mint is created at `request.adopt_head` when one is given and at the base
-/// otherwise. That is the whole of adoption at this layer: which prior head is
-/// the latest, whether carrying it is safe, and what the successor is told about
-/// it all belong to [`crate::execution::continuity`], which resolves the answer
-/// before this is called. The recorded base stays the base either way — see the
-/// note at the mint itself.
-///
-/// The DB-shaped work is passed in: `load_parent` fetches the parent's
-/// coordinate, and `mint_name` derives a fresh branch name (it is only called
-/// when a mint actually needs one). That keeps the whole decision testable
-/// against a real jj store without an orchestrator.
 pub fn select_job_coordinate<P, M, F>(
     behavior: &crate::execution::step_behavior::StepBehavior,
     request: CoordinateRequest<'_>,
@@ -1483,10 +1291,6 @@ where
         Some(branch) => branch.to_string(),
         None => mint_name()?,
     };
-    // Where the new bookmark is CREATED, which is the base unless a prior
-    // execution of this issue left committed work to carry forward. The guard
-    // below is for a name this preparation is about to create: one already in
-    // the store at another commit belongs to something else.
     let mint_point = request.adopt_head.unwrap_or(base.as_str());
     cairn_core_base::jj::require_clean_tree(
         jj,
@@ -1503,23 +1307,9 @@ where
         Some(_) => {}
         None => cairn_core_base::jj::create_bookmark_at(jj, store, &branch, mint_point)?,
     }
-    // The recorded base stays the BASE even when the mint point is ahead of it.
-    // `jobs.base_commit` is the coordinate the job's change is measured against
-    // — its diff, its PR, its pack anchor — and adopted commits are part of the
-    // change this job ships, not part of the ground it ships onto. Recording the
-    // adopted head here instead would hide the inherited work from every one of
-    // those surfaces and anchor the job on a commit no default branch reaches.
     Ok((Some(branch), Some(base)))
 }
 
-/// Ask [`crate::execution::continuity`] what this branch-minting job should do
-/// about committed work earlier executions of the same issue left behind.
-///
-/// The three halves of the answer live in three places on purpose: the database
-/// knows which prior jobs minted branches, the store knows where those branches
-/// actually are now, and the policy — which head is the latest, what counts as
-/// superseded, when there is no single answer — is pure and testable without
-/// either. This function is only the seam that joins them.
 pub fn resolve_continuation<F>(
     orch: &Orchestrator,
     jj: &cairn_core_base::jj::JjEnv,
@@ -1536,8 +1326,6 @@ where
     let (Some(issue_id), Some(execution_id)) =
         (job.issue_id.as_deref(), job.execution_id.as_deref())
     else {
-        // A project-level run belongs to no issue, so there is no series of
-        // executions for it to be the successor in.
         return Ok(Continuation::NotApplicable);
     };
 
@@ -1552,8 +1340,6 @@ where
     })?
     .clone();
 
-    // A round of an upstream contribution starts where the operator's adopt
-    // act put it, or not at all; prior branches are not consulted.
     let contribution = run_db({
         let db = owning_db.clone();
         let execution_id = execution_id.to_string();
@@ -1581,10 +1367,6 @@ where
         });
     }
 
-    // The mode is read BEFORE anything is short-circuited. A caller that named a
-    // coordinate asked a question, and the only honest answers are the head it
-    // asked for or a refusal that says why not — minting ordinary work at the
-    // base and saying nothing is neither.
     let mode = run_db(load_execution_continuity(
         owning_db.clone(),
         execution_id.to_string(),
@@ -1611,10 +1393,6 @@ where
             Ok(candidates)
         }
     })?;
-    // Only an UNASKED question may be answered without consulting the store.
-    // Every other mode with nothing enumerated still resolves to `Fresh` inside
-    // `decide`; this path exists so a first execution does not pay for a base
-    // resolution it has no use for.
     if candidates.is_empty() && !matches!(mode, crate::models::Continuity::From(_)) {
         return Ok(Continuation::Fresh { prior: Vec::new() });
     }
@@ -1647,20 +1425,14 @@ where
     Ok(continuation)
 }
 
-/// Where a job's work lives in the shared project store, as job preparation
-/// resolved it, and what continuity decided about earlier executions' work.
 pub struct StoreCoordinate {
     pub(crate) branch: Option<String>,
     pub(crate) base_commit: Option<String>,
     pub(crate) continuation: crate::execution::continuity::Continuation,
 }
 
-/// Why job preparation could not resolve a store coordinate.
 #[derive(Debug)]
 pub enum CoordinateRefusal {
-    /// The store-wide step could move a branch another operation reserves for
-    /// publication. Not a verdict on the job: it is held, and started again
-    /// once those reservations are released.
     Reserved(crate::orchestrator::ReservedElsewhere),
     Failed(String),
 }
@@ -1680,25 +1452,7 @@ impl std::fmt::Display for CoordinateRefusal {
     }
 }
 
-/// Everything job preparation does to the shared project store (the import
-/// that syncs it with the project's git, the continuity read, and the branch
-/// mint) as one critical section under the per-store lock.
-///
-/// The import spares every branch another operation reserves for publication
-/// (see [`Orchestrator::admit_store_import`]), so a retirement or landing of an
-/// unrelated branch never holds up a mint. Only creating a store that does not
-/// exist yet is refused while one is reserved, as [`CoordinateRefusal::Reserved`].
-///
-/// The lock is what keeps the mint from being silently undone. A store writer
-/// that fails partway (a base-advance rebase that conflicts, a merge fold, a
-/// seal) rolls back by restoring the store's local view to the operation it
-/// snapshotted, which rewinds every local bookmark at once. That restore is an
-/// exact undo only when every local-view write since the snapshot was the lock
-/// holder's own (see [`cairn_core_base::jj::restore_operation`]). A mint made beside such
-/// a writer is erased by its rollback, and the job then runs against a branch
-/// that no longer exists: on cairn/4897 the builder's branch was created while
-/// a conflicting sibling rebase held the lock, the rebase rolled back, and every
-/// read, write, and command the session made afterwards failed to resolve it.
+// WHY: Store rollback restores all local bookmarks and would erase a concurrent mint.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_store_coordinate<F, P, M>(
     orch: &Orchestrator,
@@ -1716,7 +1470,6 @@ where
     P: FnOnce(&str) -> Result<ParentCoordinate, String>,
     M: FnOnce() -> Result<String, String>,
 {
-    // Routed before the store lock: the journal the import is bracketed against.
     let db = run_db_borrowed(async {
         cairn_core_base::routing::owning_db_for_project(&orch.db, &job.project_id)
             .await
@@ -1736,8 +1489,6 @@ where
         refuse_fenced_coordinate(orch, store, branch)?;
     }
     let journal = db.clone();
-    // The import preserves reserved names; the mint and continuity read below
-    // use the same scope, and never name a reserved branch of their own.
     let reserved = orch
         .admit_store_import(&store_guard, None)
         .map_err(CoordinateRefusal::Reserved)?;
@@ -1754,9 +1505,6 @@ where
     ))?;
     let jj = &scoped;
 
-    // Every bookmark this preparation may create is admitted first, under the
-    // same guard: a name the acceptance journal still owes (a deleted branch
-    // re-created) is refused rather than inheriting its rows.
     let admit_new = |name: &str| -> Result<(), String> {
         if behavior.mints_branch && cairn_core_base::jj::bookmark_commit(jj, store, name).is_none()
         {
@@ -1781,8 +1529,6 @@ where
     let mut mint_name = Some(mint_name);
 
     let base_ref = job.base_branch.as_deref().unwrap_or("HEAD");
-    // A read-only upstream base is accepted only for a contribution's job, and
-    // only once the upstream poll has imported it: it never falls back.
     let upstream_base =
         run_db_borrowed(crate::execution::contribution_branch::admit_upstream_base(
             &journal,
@@ -1808,9 +1554,6 @@ where
     }
     refuse_fenced_coordinate(orch, store, base_ref)?;
 
-    // Only a job about to MINT a branch has a continuity question: an inheriting
-    // child already continues a live branch, and a job that carries a branch on
-    // its row is a restart of itself rather than a successor.
     let continuation = if behavior.mints_branch && job.branch.is_none() {
         resolve_continuation(orch, jj, store, job, base_ref, git_rev_parse.clone())?
     } else {
@@ -1823,8 +1566,6 @@ where
         refuse_fenced_coordinate(orch, store, &adopted.branch)?;
     }
 
-    // A contribution round's bookmark is minted here, at the adopted tip,
-    // and the coordinate below then finds it in place.
     let contribution_branch = match &continuation {
         crate::execution::continuity::Continuation::Contribution { adopted } => {
             let mint = mint_name
@@ -1870,8 +1611,6 @@ where
     if let Some(branch) = branch.as_deref() {
         refuse_fenced_coordinate(orch, store, branch)?;
     }
-    // Tenet 1436: the adopt acceptance is the operator's act that sets this
-    // new bookmark to merge catch-up mode, recorded in its audit trail.
     if let (
         crate::execution::continuity::Continuation::Contribution { adopted },
         Some(branch),
@@ -1904,11 +1643,6 @@ where
     })
 }
 
-/// Mint a contribution round's bookmark at the adopted fork tip. A tip the
-/// store already holds (a round continuing the head Cairn last pushed) is an
-/// ordinary bookmark create; one it has never seen is imported from the adopt
-/// act's observation ref, which is deleted either way. The caller holds the
-/// store lock.
 fn mint_contribution_branch(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1936,16 +1670,6 @@ fn mint_contribution_branch(
     )
 }
 
-/// Sync the shared store with the project's git under the per-store lock, for a
-/// synchronous caller that needs nothing else from the store held.
-///
-/// The import writes local bookmarks for every local git ref that appeared or
-/// moved. Unlocked, an import made inside another writer's rollback window is
-/// rewound by that rollback, and the export that follows the restore then
-/// deletes or rewinds the very git refs the import had just brought in.
-///
-/// `db` is project `project_id`'s owning database, whose acceptance journal the
-/// import is bracketed against (see [`Orchestrator::bracket_store_mutation`]).
 pub fn import_project_store_locked(
     orch: &Orchestrator,
     db: &std::sync::Arc<cairn_core_base::storage::LocalDb>,
@@ -1997,7 +1721,6 @@ fn refuse_fenced_coordinate(orch: &Orchestrator, store: &Path, branch: &str) -> 
     })
 }
 
-/// Admit a store import, preserving every branch fence's recorded inputs.
 fn refuse_fenced_import(
     orch: &Orchestrator,
     store: &Path,
@@ -2009,10 +1732,6 @@ fn refuse_fenced_import(
     })
 }
 
-/// The run that already owns `job_id`'s launch: its latest run is non-terminal and
-/// the job has an active turn, so a second initial turn could only be refused. A
-/// live run alone is not enough, because a warm process stays `live` with no
-/// active turn between turns, and a start against it still owes one.
 fn run_owning_launch(db: &Arc<LocalDb>, job_id: &str) -> Result<Option<String>, String> {
     let live_run = run_db({
         let db = db.clone();
@@ -2025,28 +1744,12 @@ fn run_owning_launch(db: &Arc<LocalDb>, job_id: &str) -> Result<Option<String>, 
     Ok(load_active_turn_for_continue(db.clone(), job_id.to_string())?.map(|_| run_id))
 }
 
-/// Prepare a job for execution: resolve its durable branch coordinate, create the
-/// run record and scratch residence, and store the initial user event. Returns a
-/// [`PreparedJob`] with everything the host layer needs to
-/// call `start_agent_session`, or says another launch already owns the job.
-///
-/// The job status must already be set to `"running"` by the caller before this is
-/// invoked (Tauri does this synchronously so the UI sees the change immediately).
 pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, String> {
-    // The cold-start funnel inserts a run exactly the way the resume funnel does,
-    // so it takes the same per-job launch lock (CAIRN-3283). The transport's
-    // compare-and-set on `jobs.status` admits only starts of a job not yet running;
-    // advancement dispatches a job already running, so a duplicate can arrive here
-    // past it. This lock and the recheck below keep a cold start from interleaving
-    // with a second start or a concurrent resume of the same job.
     let launch_lock = orch.job_launch_lock(job_id);
     let _launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     log::info!("[prepare_job] resolving owner for job {job_id}");
-    // Resolve the job's owning database ONCE (fail-closed) and thread it through
-    // every run/session/turn/event write below: a team job's rows live wholly in
-    // its synced replica, so prepare must read and write there, not the private DB.
     let owning_db = run_db({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
@@ -2057,38 +1760,29 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         }
     })?
     .clone();
-    // A start can pass the transport's duplicate check while the launch it
-    // duplicates is still preparing, then wait here for this lock. Preparing again
-    // would be refused at the initial turn, and that refusal reads as a failed
-    // start, which fails the job and the launch that won.
     if let Some(run_id) = run_owning_launch(&owning_db, job_id)? {
         return Ok(JobPreparation::AlreadyLaunching { run_id });
     }
-    // ---- Load job -------------------------------------------------------
     let job = run_db(load_job(
         owning_db.clone(),
         job_id.to_string(),
         "Job not found",
     ))?;
-    // ---- Load project info ----------------------------------------------
     let (repo_path, project_key) = run_db(load_project_repo_and_key(
         orch.db.clone(),
         job.project_id.clone(),
     ))?;
 
-    // ---- Execution seq (for job-activated event) ------------------------
     let exec_seq = match &job.execution_id {
         Some(exec_id) => run_db(load_execution_seq(owning_db.clone(), exec_id.clone()))?,
         None => None,
     };
-    // ---- Display ID (issue number or sequential run counter) ------------
     let display_id = run_db(load_display_id(
         owning_db.clone(),
         job.project_id.clone(),
         job.issue_id.clone(),
     ))?;
 
-    // ---- Determine node behavior ----------------------------------------
     let node_id = job
         .recipe_node_id
         .as_ref()
@@ -2126,15 +1820,6 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         "[prepare_job] job {job_id}: behavior mints_branch={mints_branch} inherits_branch={inherits_branch} step={step_name}"
     );
 
-    // ---- Virtual branch preparation -------------------------------------
-    // Agent jobs own only durable store coordinates. No directory is allocated
-    // here: the backend process resides in the job scratch directory and command
-    // execution obtains disposable executor projections separately.
-    // A child of an issue parent is cut from the parent's integration branch,
-    // which can advance on origin without Cairn (a sibling's pull request merged
-    // in GitHub's UI). Take that advance before the mint, so the child does not
-    // start from a tip origin has moved past; when it cannot be taken, the
-    // child's opening prompt says so.
     let base_note = match job.base_branch.as_deref() {
         Some(base) if mints_branch && job.branch.is_none() && !base.is_empty() => {
             crate::orchestrator::base_branch_sync::bring_base_current_for_mint(
@@ -2207,9 +1892,6 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         Err(CoordinateRefusal::Failed(error)) => return Err(error),
     };
 
-    // The archival base can move on a carry and can sit behind adopted work.
-    // Log the prepared head before any agent runs so replay attribution has an
-    // immutable first-launch coordinate, including across resumed sessions.
     let agent_start_commit = match branch.as_deref() {
         Some(branch) => match cairn_core_base::jj::bookmark_commit_checked(&jj, &store, branch) {
             Ok(commit) => commit,
@@ -2221,10 +1903,6 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         None => base_commit.clone(),
     };
 
-    // A branch's plan comparison starts at its live fork point with the base,
-    // which a restart or adopted work leaves behind the archival base commit.
-    // The bookmark exists by now, minted or not; a branchless job sits on its
-    // base.
     let plan_base = match branch.as_deref() {
         Some(branch) => Some(run_db_borrowed(super::stale_plan::live_fork_point(
             &owning_db, job_id, &store, branch,
@@ -2266,11 +1944,6 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         }),
     );
 
-    // ---- Model ----------------------------------------------------------
-    // Chosen now, at the node's own launch, and stored before the session is
-    // prepared so the session opens on the chosen provider. A launch nothing
-    // can serve now holds; its refusal still returns, and the seam that would
-    // fail the start records it on the hold instead.
     if let Err(refusal) = node_selection::select_job_model(orch, &owning_db, &job) {
         if let crate::execution::model_selection::SelectionRefusal::NoSupply(capacity) = &refusal {
             super::hold_refused_launch(
@@ -2286,23 +1959,19 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         return Err(refusal.into());
     }
 
-    // ---- Reload job with its durable branch coordinate and model --------
     let mut job = run_db(load_job(
         owning_db.clone(),
         job_id.to_string(),
         "Job not found after branch preparation",
     ))?;
 
-    // ---- Agent config ---------------------------------------------------
     let agent_config = super::config_loading::load_launch_agent_config(orch, &mut job)?;
     log::info!("[prepare_job] job {job_id}: loaded agent config");
 
-    // ---- Create session + run record --------------------------------------
     let run_id = ids::mint_child(job_id);
     let now = chrono::Utc::now().timestamp() as i32;
     let status_str = RunStatus::Starting.to_string();
 
-    // Ensure a Session record exists for this job and derive the first-start mode.
     let had_current_session = job.current_session_id.is_some();
     log::info!("[prepare_job] job {job_id}: preparing session");
     let (session_id, session_start, _) = run_db(prepare_session(
@@ -2319,10 +1988,6 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         first_launch_fork_fallback(orch, &owning_db, &job, session_start)?;
     let run_start_mode = run_start_mode(&session_start).to_string();
     if !had_current_session {
-        // `prepare_session` backfills jobs.current_session_id for older/sessionless
-        // jobs. The returned `start_job` value and earlier worktree invalidations
-        // can both predate that write, so emit an explicit jobs change to refresh
-        // chat chrome such as ContextUsage as soon as the session is known.
         let _ = orch.services.emitter.emit(
             "db-change",
             crate::notify::job_db_change_ids(
@@ -2356,10 +2021,6 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         },
     ))?;
 
-    // Admission passes from the launch lock to the claim here, while the lock is
-    // still held: from now until the transport registers the spawned process,
-    // this job has a run and a turn but no serving process — the exact shape a
-    // resume reads as idle (CAIRN-3283).
     let launch_claim = orch.claim_job_launch(job_id, &run_id);
 
     log::info!("[prepare_job] job {job_id}: run {run_id} inserted");
@@ -2382,15 +2043,10 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         ),
     );
 
-    // ---- Create initial turn ------------------------------------------------
-    // A launch that claims a job a host restart interrupted owes the agent the
-    // restart notice, whichever launcher won the job. Read it before the new
-    // turn becomes the job's latest.
     let restart_note = restart_resume_note(&owning_db, job_id);
     let turn_id = ids::mint_child(job_id);
     create_initial_turn(orch, &turn_id, &session_id, job_id)?;
 
-    // ---- Resolve inputs + build prompt ----------------------------------
     let (mut prompt, artifact_schema_info, plan_notice_base) =
         run_db_borrowed(compose_launch_inputs(
             owning_db.clone(),
@@ -2403,9 +2059,6 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
             Ok(())
         });
     }
-    // Provenance rides in the opening prompt rather than a side channel: it is
-    // the one piece of context a successor must not be able to miss, and this is
-    // the event a rebuilt or compacted session re-reads.
     for note in [continuation.briefing(), base_note, restart_note]
         .into_iter()
         .flatten()
@@ -2417,18 +2070,10 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     }
     let prompt = prompt;
 
-    // Provision the process residence independently of repository coordinates.
-    // Session startup resolves the canonical home URI and registers the readable
-    // scratch name; this early ensure guarantees a writable residence exists as
-    // soon as preparation completes.
     crate::scratch::ensure_job_scratch_dir(job_id, None);
 
     let job_model = job.model.as_ref().map(Model::new);
 
-    // ---- Store the launch prompt ----------------------------------------
-    // A fork whose transcript is gone opens on its seed: the boundary and the
-    // seed event come first, and the launch event keeps the composed prompt
-    // alone so the seed is not stored twice.
     record_reseed_markers(
         orch,
         &run_id,
@@ -2438,16 +2083,12 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         reseed_boundary.as_ref(),
         reseed_outcome.as_ref(),
     )?;
-    // Under the namespaced `user:launch` type, not `user`: this prompt is
-    // composed from the issue's resolved inputs, so a watching parent must never
-    // be shown its own issue description as something a person said (CAIRN-3408).
     store_launch_event_with_turn(orch, &run_id, &session_id, &prompt, now, Some(&turn_id))?;
     let prompt = apply_reseed_seed(prompt, reseed_outcome.as_ref());
     if let Some(commit) = agent_start_commit.as_deref() {
         log::info!("[prepare_job] job {job_id}: agent_start_commit={commit} run_id={run_id}");
     }
 
-    // ---- Emit system message for job start ------------------------------
     crate::messages::system::emit_job_event(
         orch,
         job_id,
@@ -2470,23 +2111,11 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         execution_id: job.execution_id,
         turn_id,
         start_reason: TurnStartReason::Initial,
-        // A cold start is background work unless the operator's own start
-        // command marks it otherwise (the transport's `start_job` handler).
         origin: cairn_core_base::storage::LaunchOrigin::Background,
         launch_claim: Some(launch_claim),
     })))
 }
 
-/// A job's launch prompt as composed from its resolved inputs, recording which
-/// version of each upstream artifact it embeds or references.
-///
-/// The record is what lets a revision written after launch reach the job as a
-/// diff against exactly the version it holds (`execution::artifact_revisions`).
-/// Failing to write it costs only that later notice, never the launch.
-///
-/// The third value is the base a completed plan comparison measured against,
-/// for the caller to record as pending on the launch's turn; it becomes the
-/// job's freshness checkpoint only when that turn reaches a process.
 pub async fn compose_launch_inputs(
     db: Arc<LocalDb>,
     job_id: String,
@@ -2527,63 +2156,21 @@ pub async fn compose_launch_inputs(
     Ok((prompt, schema, notice_base))
 }
 
-// ============================================================================
-// continue_job_or_enqueue
-// ============================================================================
-
-/// User-facing continue: enqueue instead of resuming when a turn is already
-/// active, so a stale composer send never 500s and never drops the message.
-///
-/// The chat composer decides send-vs-queue from a cached head-turn read; when a
-/// turn goes active just after that read was taken, a plain Enter still routes to
-/// the `continue_job` command (this path) rather than the queue. Left unguarded,
-/// that reaches [`continue_job_impl`] with a `running`/`pending` head turn, trips
-/// the active-turn guard, and returns an error the composer surfaces as a 500 —
-/// dropping the typed text (CAIRN-2657).
-///
-/// Mirroring the direct-message guard ([`crate::messages::delivery::head_turn_active`]),
-/// a message-bearing send against an active turn lands in the queue
-/// ([`crate::messages::queued::Delivery::Queue`], delivered at turn end) instead.
-/// The existing turn-end / flush-on-idle machinery already claims and delivers
-/// `queue` rows, so no new delivery code is needed. Guarding here — the
-/// authoritative layer — protects every caller of the command, not just the
-/// composer. Internal Rust callers (prompt/permission answers, wakes, delegation
-/// resume, advancement) keep calling [`continue_job_impl`] directly: they run at
-/// genuine turn boundaries where no turn is active and must not be silently
-/// converted into queued messages.
 const FORCED_DIGEST_RESUME_TRIGGER: &str = "Continue from the conversation digest above.";
 
 #[derive(Debug, Clone)]
 enum ContinuationIntent {
     Normal,
-    /// Rotate onto a digest-seeded session. `reason` names the cause on the
-    /// `digest_reseed` boundary when the system, not the operator, asked.
-    ForceDigestReseed {
-        reason: Option<String>,
-    },
-    /// An operator's cold Compact. Everything live in the old session has
-    /// already been torn down under the launch lock this continuation runs
-    /// under; the forced reseed rotates with reason `operator_compact` and
-    /// writes its boundary inside the rotation's own transaction.
+    ForceDigestReseed { reason: Option<String> },
     OperatorCompact(Option<OperatorBoundary>),
 }
 
-/// Where an operator Compact's `digest_reseed` boundary is written: the old
-/// session's last run, at the turn the Compact cancelled.
 #[derive(Debug, Clone)]
 pub struct OperatorBoundary {
     pub(crate) run_id: String,
     pub(crate) turn_id: Option<String>,
 }
 
-/// Rotate the job onto a fresh session seeded from its digest and launch it,
-/// for an operator Compact that has already torn the old session down.
-///
-/// The caller holds this job's launch lock and passes the guard in, so no
-/// racing resume can reach the old session between the teardown and this
-/// launch. Queued messages and attention pushes are claimed by this launch
-/// like any other, so whatever the operator sent while the session was stuck
-/// lands in the new session's first turn.
 pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
     orch: &Orchestrator,
     job_id: &str,
@@ -2631,18 +2218,12 @@ pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
     .map(|launch| launch.run)
 }
 
-/// The `digest_reseed` boundary reason of a replacement's cold successor.
 pub(crate) const REPLACEMENT_BOUNDARY_REASON: &str =
     cairn_db::storage::message_replacements::REPLACEMENT_BOUNDARY_REASON;
-/// Why an ordinary launch rebuilt cold after a replacement that never installed.
 const REPLACEMENT_ABANDONED_BOUNDARY_REASON: &str = "message_replacement_abandoned";
 const REPLACEMENT_FENCE_REFUSAL: &str =
     "A message replacement is in progress for this job; its input is delivered once it settles.";
 
-/// Launch an installed message replacement's pending turn while its caller
-/// holds this job's launch lock. The funnel derives the delivery, the run and
-/// the session start from the installed operation, exactly as any later launch
-/// of that turn (a held resume, boot recovery) does.
 pub(crate) fn continue_job_launch_locked_for_replacement<'a>(
     orch: &Orchestrator,
     job_id: &str,
@@ -2668,9 +2249,6 @@ pub(crate) fn continue_job_launch_locked_for_replacement<'a>(
     .map(|launch| launch.run)
 }
 
-/// The framed seed a cold replacement successor starts from: active history
-/// strictly before the cut, in the same thread or node shape and framing a
-/// forced reseed uses. Pure; fails rather than seeding from the tip.
 pub(crate) fn compose_replacement_reseed(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -2693,8 +2271,6 @@ pub(crate) fn compose_replacement_reseed(
     )
 }
 
-/// The replacement-safe seed of `job_id` ending at `boundary`, framed for the
-/// session it starts from `predecessor`.
 pub(crate) fn compose_replacement_seed_at(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -2742,9 +2318,6 @@ pub fn resume_job_from_digest(
     force_digest_reseed(WakeCause::Operator, orch, job_id, identity_override, None)
 }
 
-/// The automatic recovery for a resume whose native session handle the backend
-/// could not resolve: the same forced reseed as [`resume_job_from_digest`],
-/// with a boundary that says why the conversation was rebuilt.
 pub(crate) fn recover_unresolvable_session_from_digest(
     orch: &Orchestrator,
     job_id: &str,
@@ -2798,42 +2371,16 @@ fn force_digest_reseed(
     )
 }
 
-/// Cairn's approximate-token convention: ~4 characters per token, the same ratio
-/// the frontend's `estimateTokens` (`src/components/chat/tokenEstimate.ts`) uses,
-/// so a size read in the UI is on the scale the rest of Cairn reports. The two
-/// count characters slightly differently — Unicode scalar values here, UTF-16
-/// code units there — which is immaterial at this precision.
-///
-/// No real tokenizer belongs at this boundary: the seed goes to whichever
-/// provider the rebuilt session runs on, and each tokenizes it differently.
 const SEED_CHARS_PER_TOKEN: usize = 4;
 
-/// The size of the seed a forced digest resume would create right now.
-///
-/// The measured boundary is the seed *event*: the framing header plus the
-/// composed body, which is exactly the string rotation delivers and stores. Two
-/// things are deliberately outside it. The fixed continuation trigger appended at
-/// delivery is its own event and a constant handful of tokens, so counting it
-/// would add noise without changing a judgement. The agent's system prompt and
-/// tool definitions are outside it because no reseed changes them: this number is
-/// the projected size of the compacted seed, not the resumed session's context
-/// occupancy.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DigestPreview {
-    /// Estimated tokens in that seed content, at [`SEED_CHARS_PER_TOKEN`].
     pub estimated_tokens: i64,
-    /// What a Compact pressed now would tear down first. All zero means the
-    /// idle reseed; anything else is the cold path, and the confirmation names
-    /// exactly these counts because they come from the same read the action
-    /// makes.
     pub live_work: crate::execution::operator_compact::LiveWorkCounts,
 }
 
 impl DigestPreview {
-    /// Measure one composed seed. Reachable across the crate so the seed
-    /// composers' own test fixtures can assert on the number the menu shows,
-    /// rather than on a second calculation that resembles it.
     pub(crate) fn of(seed_content: &str) -> Self {
         Self {
             estimated_tokens: seed_content.chars().count().div_ceil(SEED_CHARS_PER_TOKEN) as i64,
@@ -2842,14 +2389,6 @@ impl DigestPreview {
     }
 }
 
-/// Compose — but never apply — the seed [`resume_job_from_digest`] would deliver,
-/// and measure it.
-///
-/// Read-only in the strong sense: it runs the same [`compose_forced_reseed`] the
-/// action runs and then throws the seed away, so the size an operator reads in
-/// the tab menu cannot describe anything other than what pressing the action
-/// would create. Both paths are previewable — a thread's compacted seed and an
-/// ordinary node's budgeted seed — because composition is read-only on both.
 pub fn preview_job_digest(orch: &Orchestrator, job_id: &str) -> Result<DigestPreview, String> {
     let owning_db = run_db({
         let dbs = orch.db.clone();
@@ -2948,12 +2487,7 @@ fn continue_job_or_enqueue_inner(
     operator: Option<&cairn_common::identity::PrincipalRef>,
     before_resume: impl FnOnce(),
 ) -> Result<Option<Run>, String> {
-    // Only a message-bearing send can be queued; a bare continue has nothing to
-    // enqueue, so it falls straight through to the resume (and its guard).
     if let Some(text) = message.filter(|m| !m.trim().is_empty()) {
-        // Message-bearing continues are compatibility ingress only. Persist first
-        // and hand launch work to a background nudge, matching the canonical
-        // enqueue command's acknowledgement boundary.
         let owning_db = run_db({
             let dbs = orch.db.clone();
             let job_id = job_id.to_string();
@@ -2988,11 +2522,6 @@ fn continue_job_or_enqueue_inner(
         );
         before_resume();
 
-        // The durable row is the acknowledgement, so nothing after it may report
-        // failure: the message is already accepted and the nudge below delivers
-        // it. The job's latest run rides along for callers keyed on runs, and a
-        // session that has never taken a turn — a freshly minted thread session —
-        // has none.
         let latest = crate::runs::queries::list_runs_for_job(owning_db, job_id)
             .map(|runs| runs.into_iter().next())
             .unwrap_or_else(|error| {
@@ -3050,85 +2579,26 @@ pub fn continue_job_or_enqueue_with_before_resume_for_test(
     )
 }
 
-// ============================================================================
-// continue_job_impl
-// ============================================================================
-
-/// Context for resuming a job after a durable suspend on the slow (>45s) path.
-///
-/// Its presence tells [`continue_job_impl`] not to store the resume message as a
-/// visible user event: the result is already rendered in place as the
-/// originating `write` call's synthetic tool_result. The message is still
-/// forwarded to the agent so the model sees it in context.
 #[derive(Debug, Clone, Default)]
 pub struct ResumeContext {
     pub resolving_hold_id: Option<String>,
-    /// When true, skip storing the resume message as a `user` transcript event.
     pub suppress_user_event: bool,
-    /// Suppress the self-suspend framing note when the hidden trigger belongs to
-    /// another typed lifecycle action, such as manual digest resume.
     pub suppress_self_suspend_note: bool,
-    /// Consume this already-claimed pending retry turn instead of creating a
-    /// follow-up. Used only by best-effort automatic backend retries.
     pub preclaimed_retry_turn_id: Option<String>,
-    /// User-facing continuation may take over an unstarted automatic retry.
-    /// Reclassifying that pending head as a follow-up resets the retry budget
-    /// and makes the sleeping timer's retry-head check fail.
     pub supersede_pending_retry: bool,
-    /// Typed operator attention that may reactivate a paused goal. Passive
-    /// bookkeeping resumes leave this absent.
     pub goal_reactivation: Option<GoalReactivation>,
-    /// Deliver without reconciling the native goal, leaving it as it stands.
-    /// Set by watchdog recovery, whose successor must be the job's only
-    /// continuation: lifting a paused goal would set it active on a Codex
-    /// thread that is idle before this turn starts (or again, if the turn is
-    /// short, right after), and Codex then starts a goal turn of its own. A
-    /// paused goal stays as it was before the cut, and the warm park has
-    /// already applied the operator's goal intent.
     pub leave_goal_untouched: bool,
-    /// Reuse this pre-created, still-pending successor turn (an owned-wait
-    /// resolution's `WaitResolved` turn, or a late permission answer's
-    /// `permission_response` turn) instead of allocating a follow-up. It is
-    /// started on the resumed run here — exactly once. Distinct from
-    /// `preclaimed_retry_turn_id`, which carries automatic-retry claim semantics.
     pub preclaimed_successor_turn_id: Option<String>,
-    /// If this launch starts `preclaimed_successor_turn_id` and then fails to
-    /// deliver its prompt, settle that turn `cancelled` with this end reason
-    /// before the job's launch lock is released, rather than leaving it
-    /// `running` for the caller. Under the lock, a `running` preclaimed
-    /// successor then always means some launch delivered it.
     pub unwind_preclaimed_start_as: Option<crate::models::TurnEndReason>,
-    /// The resume delivers a result into a tool call the native conversation is
-    /// still waiting on (a durable-suspend resolution, a permission answer). Only
-    /// that conversation can receive it, so such a resume never rotates onto a
-    /// rebuilt session. A provider-limit resolution delivers nothing and leaves
-    /// this false.
     pub answers_open_tool_call: bool,
-    /// Set only by the boot restart pass: the interrupted head turn it
-    /// compare-and-set under the job's launch lock. It alone may recover a
-    /// message replacement whose correction no model is known to have
-    /// answered. A held restart carries it as a hint: the launch honours it
-    /// only while that turn is still the job's head, and revalidates the chain.
     pub restart_target_turn_id: Option<String>,
-    /// The thread message the immediate message is, when a launch carries it
-    /// without a push (a thread's opening, on a job that has never run). Its
-    /// `user` event records the message's operator-input delivery.
     pub carried_thread_message_id: Option<String>,
-    /// Launch only while this turn is still the job's head, checked under the
-    /// job's launch lock: a turn end's flush speaks for the turn that ended,
-    /// and a successor admitted since owns the job's continuation. Refused
-    /// with [`HEAD_MOVED_REFUSAL`]. Not carried by a queue hold.
     pub expected_head_turn_id: Option<String>,
 }
 
-/// The refusal of a launch whose [`ResumeContext::expected_head_turn_id`] is no
-/// longer the job's head.
 pub(crate) const HEAD_MOVED_REFUSAL: &str =
     "the job's head turn moved past the turn this continuation was for";
 
-/// `1` when a turn newer than `?2` heads job `?1`, else `0`: the head is a
-/// different turn created after it. A head pointer that still names an older
-/// turn has not been taken by a successor.
 pub(crate) const NEWER_HEAD_SQL: &str = "SELECT COALESCE((
        SELECT h.id != t.id
               AND (h.created_at > t.created_at
@@ -3138,16 +2608,11 @@ pub(crate) const NEWER_HEAD_SQL: &str = "SELECT COALESCE((
          JOIN turns t ON t.id = ?2
         WHERE j.id = ?1), 0)";
 
-/// Persist refused continuation inputs and their cause, never credentials or
-/// operator identity. Queue and attention deliveries remain in their canonical queues.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct HeldContinuation {
     cause: WakeCause,
     operator_goal: Option<(String, Option<String>)>,
     message: Option<String>,
-    /// The part of `message` someone wrote, when it is not all of it. Absent
-    /// on a hold written before the two were kept apart, whose message was
-    /// treated as authored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message_cites: Option<String>,
     suppress_user_event: bool,
@@ -3211,7 +2676,6 @@ impl HeldContinuation {
         }
     }
 
-    /// The immediate message a prepared launch's held continuation carries.
     fn message_of(resume_json: Option<&str>) -> Option<String> {
         serde_json::from_str::<Self>(resume_json?).ok()?.message
     }
@@ -3286,11 +2750,6 @@ pub(crate) fn resume_held_continuation(
     )
 }
 
-/// Validate a pre-created successor turn (owned-wait `WaitResolved` or
-/// `permission_response`) before `continue_job_impl`
-/// reuses it: it must belong to this job and the resolved session and still be
-/// pending (its start happens here). Rejecting a mismatch keeps a stale or
-/// foreign turn from being driven as this run's successor (CAIRN-2970).
 fn validate_preclaimed_successor(
     db: Arc<LocalDb>,
     job_id: &str,
@@ -3373,10 +2832,6 @@ pub(crate) fn continue_automatic_retry(
     )
 }
 
-/// Continue an existing job with an optional follow-up message.
-///
-/// Reuses a warm process if one exists for the job's session, otherwise starts
-/// a new Claude process with `--resume`.
 pub fn continue_job_impl(
     cause: WakeCause,
     orch: &Orchestrator,
@@ -3396,24 +2851,6 @@ pub fn continue_job_impl(
     )
 }
 
-/// The launch funnel for an existing job, and the one place a resume is
-/// admitted (CAIRN-3283).
-///
-/// Deciding a job is idle, inserting its run, allocating its turn, spawning the
-/// backend process and registering that process are five separate steps with no
-/// mutual exclusion between them. Two wake facts routed concurrently for one job
-/// each evaluated the idle check before either had created a turn, so both fell
-/// through, both inserted a run, both drove the same turn row, and both spawned a
-/// process against the same session — two independent agent contexts racing every
-/// side effect of one turn. The per-job launch lock makes that whole section
-/// atomic; the recheck under it is what makes the serialization correct, since a
-/// caller that blocked and then acquired must attach to the launch it waited on
-/// rather than mint a second one.
-///
-/// Nothing is lost by attaching: [`continue_job_impl`] claims ALL of a job's
-/// pending side-channel notices, queued messages and attention pushes, so the
-/// launch already in flight carries the waiting caller's content too — and
-/// anything persisted after that claim is swept by the turn-end flush.
 fn continue_job_impl_with_intent(
     cause: WakeCause,
     orch: &Orchestrator,
@@ -3425,13 +2862,6 @@ fn continue_job_impl_with_intent(
 ) -> Result<Run, String> {
     let resume_started = std::time::Instant::now();
     let resume_id = ids::mint_child(job_id);
-    // A closed thread takes no new turns, and this is the boundary that decides
-    // what a turn is. Everything else dormancy gates — a prompt, a wake, a queued
-    // push — exists to reach this function, and the desktop's resume controls
-    // reach it WITHOUT them: they hold the session job id and resume it directly, so a gate
-    // anywhere upstream would leave the app's own send path ungated and make the
-    // read-only composer the enforcement rather than the courtesy it should be.
-    // Taken before the launch lock so a refused resume touches nothing.
     let owning_db = run_db({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
@@ -3446,9 +2876,6 @@ fn continue_job_impl_with_intent(
     }
     let launch_wait_started = std::time::Instant::now();
     let launch_lock = orch.job_launch_lock(job_id);
-    // A poisoned lock means some earlier launch panicked. What it guards is
-    // durable rows that the recheck below re-reads from scratch, so recover the
-    // guard rather than refusing this job every resume from here on.
     let _launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3476,17 +2903,11 @@ fn continue_job_impl_with_intent(
         }
     }
 
-    // A pre-created retry or owned-wait successor turn is the caller's own
-    // claimed turn (pending, validated below), not somebody else's launch.
     let owns_preclaimed_turn = prompt_resume.as_ref().is_some_and(|context| {
         context.preclaimed_retry_turn_id.is_some() || context.preclaimed_successor_turn_id.is_some()
     });
     if !owns_preclaimed_turn {
         if let Some(in_flight) = in_flight_launch(orch, job_id)? {
-            // A resume carrying in-memory content has nowhere durable to leave
-            // it, so refuse loudly instead of silently dropping the text. Every
-            // such caller runs at a genuine turn boundary, where this branch
-            // cannot fire unless something raced it.
             if message.is_some() {
                 return Err(format!(
                     "Job {} is already running a turn (run {}); this resume was refused rather than started as a second concurrent session.",
@@ -3520,28 +2941,6 @@ fn continue_job_impl_with_intent(
     .map(|launch| launch.run)
 }
 
-/// The launch already in flight for this job, if there is one. Called only under
-/// the per-job launch lock, before this resume has mutated anything.
-///
-/// A launch is in flight in either of two ways.
-///
-/// An admitted cold start holds a [`JobLaunchClaim`](crate::orchestrator::JobLaunchClaim)
-/// from `prepare_job` until its process registers. Nothing observable is serving
-/// a turn during that interval — that is the whole reason the claim exists — so
-/// it is checked first, before any turn state.
-///
-/// Otherwise both halves must agree: the job's head turn is `running` in the
-/// database AND the run driving it has a live in-process handle serving exactly
-/// that turn. Requiring both is deliberate.
-///
-/// - A `pending` head turn is not in flight: it is a pre-created retry or
-///   owned-wait successor whose owner is the caller.
-/// - An active turn whose run has no live handle is not in flight either — that
-///   is the stale turn [`reconcile_stale_active_turn_for_continue`] recovers, and
-///   the incident's own job read as idle to both nudges precisely because a run
-///   had sat in `starting` for two hours with no process behind it. Treating that
-///   as in flight would convert a rare transient race into a permanently wedged
-///   node.
 fn in_flight_launch(orch: &Orchestrator, job_id: &str) -> Result<Option<Run>, String> {
     let owning_db = run_db({
         let dbs = orch.db.clone();
@@ -3553,10 +2952,6 @@ fn in_flight_launch(orch: &Orchestrator, job_id: &str) -> Result<Option<Run>, St
         }
     })?;
 
-    // A cold start that has been admitted but whose process has not registered
-    // yet owns this job's launch, even though nothing observable is serving a
-    // turn for it. Checked before the turn state because that interval is
-    // precisely where the turn state cannot tell the two apart.
     if let Some(run_id) = orch.claimed_launch_run(job_id) {
         return run_db(load_run(
             owning_db,
@@ -3586,9 +2981,6 @@ fn in_flight_launch(orch: &Orchestrator, job_id: &str) -> Result<Option<Run>, St
     .map(Some)
 }
 
-/// Test seam for the launch recheck: the predicate is what makes serialization
-/// correct, and its two failure modes (attaching to nothing, or refusing a
-/// resume forever) are opposite and both severe.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn in_flight_launch_for_test(
     orch: &Orchestrator,
@@ -3597,14 +2989,6 @@ pub fn in_flight_launch_for_test(
     in_flight_launch(orch, job_id).map(|run| run.map(|run| run.id))
 }
 
-/// Launch a recovery continuation while its caller holds this job's launch lock.
-///
-/// This deliberately skips the public funnel's second lock acquisition, and with
-/// it the funnel's dormant-thread gate, so a caller that can reach a thread
-/// session checks dormancy itself. Each caller performs its own exact-head
-/// compare-and-set under the same guard immediately before entering here: the
-/// provider watchdog (claim epoch and head turn) and the boot resume of jobs a
-/// host restart interrupted (head turn, status, and launch claim).
 pub(crate) fn continue_job_launch_locked_for_recovery<'a>(
     orch: &Orchestrator,
     job_id: &str,
@@ -3636,12 +3020,6 @@ pub(crate) fn continue_job_launch_locked_for_recovery<'a>(
     })
 }
 
-/// Continue a job whose parked task wait a steered message set aside, while
-/// its caller holds this job's launch lock. The caller released the wait and
-/// answered its spawning calls under the same guard, so no other launch can
-/// start the successor without that answer or the goal's release. A released
-/// task wait is never a dormant thread's, which the caller checks before it
-/// takes the lock.
 pub(crate) fn continue_job_launch_locked_for_set_aside<'a>(
     orch: &Orchestrator,
     job_id: &str,
@@ -3675,14 +3053,9 @@ pub(crate) enum RecoveryContinuation {
 struct ContinuationLaunch {
     run: Run,
     turn_id: String,
-    /// `false` while durable admission still holds the launch queued.
     started: bool,
 }
 
-/// One resume's timing identity: the id every `ResumeTimingEvent` on this path
-/// is stamped with, and the instant they all measure their elapsed time from.
-/// They are two halves of one fact and are never used apart, so they travel as
-/// one parameter.
 #[derive(Clone, Copy)]
 struct ResumeTrace<'a> {
     id: &'a str,
@@ -3766,9 +3139,6 @@ fn continue_job_launch_locked(
     trace: ResumeTrace<'_>,
     mut launch_guard: Option<std::sync::MutexGuard<'_, ()>>,
 ) -> Result<ContinuationLaunch, String> {
-    // A message replacement is stopping, rewinding or installing this job's
-    // head. Whatever asked for this launch stays where it is (a queued message
-    // in its queue) and is delivered once the replacement settles.
     if crate::messages::replacement::launch_fenced(job_id) {
         return Err(REPLACEMENT_FENCE_REFUSAL.to_string());
     }
@@ -3788,10 +3158,6 @@ fn continue_job_launch_locked(
             ));
         }
     }
-    // An addressed continuation supersedes the hold, not the input it was
-    // carrying. Queued pushes stay in their queues; only inline held input is
-    // combined here, under this job's launch mutex. A release racing it blocks
-    // on that mutex and then finds the head turn moved, so it stands down.
     let addressed_hold = if cause.is_addressed() {
         run_db_borrowed(async {
             let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
@@ -3825,8 +3191,6 @@ fn continue_job_launch_locked(
         .as_ref()
         .map(|(text, cites)| ResumeMessage { text, cites })
         .or(message);
-    // An addressed continuation that supersedes a held restart inherits its
-    // restart hint, revalidated like the hold's own resume would be.
     let prompt_resume = match old_input
         .as_ref()
         .and_then(|held| held.restart_target_turn_id.clone())
@@ -3848,9 +3212,6 @@ fn continue_job_launch_locked(
     } else {
         continuation_intent
     };
-    // A replacement that never installed may have rewound the provider
-    // conversation. The old history is still active, so the next ordinary
-    // launch rebuilds its context from it rather than resuming that state.
     let unsafe_reseed = matches!(continuation_intent, ContinuationIntent::Normal)
         && super::replacement::provider_continuation_unsafe(&owning_db_for_intent, job_id)?;
     let continuation_intent = if unsafe_reseed {
@@ -3888,7 +3249,6 @@ fn continue_job_launch_locked(
         if let Err(error) =
             super::replacement::clear_provider_continuation_unsafe(&owning_db_for_intent, job_id)
         {
-            // Left set, the next launch reseeds once more: safe, only slower.
             log::warn!("could not clear the unsafe provider continuation of {job_id}: {error}");
         }
     }
@@ -3970,8 +3330,6 @@ fn continue_job_launch_locked_inner(
         id: resume_id,
         started: resume_started,
     } = trace;
-    // Resolve the job's owning database ONCE (fail-closed): a team job resumes
-    // against its synced replica, never the private DB.
     let owning_db = run_db({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
@@ -3987,16 +3345,10 @@ fn continue_job_launch_locked_inner(
     event.job_id = Some(job_id);
     event.emit();
 
-    // A recipe node's session exists from its creation, but its branch only
-    // from its start (`prepare_job`). A turn opened here for a node that never
-    // started would run on its base branch and commit there (cairn/7323).
-    // Refused before any delivery is claimed, so what is queued stays queued.
     if let Some(refusal) = run_db_borrowed(super::unstarted_node_refusal(&owning_db, job_id))? {
         return Err(refusal);
     }
 
-    // Refuse before claiming deliveries; the hold carries the exact continuation.
-    // Whatever woke the job, a turn the run queue would not seat never starts.
     if let Some(reason) = run_db_borrowed(crate::orchestrator::wakes::queue_job_refusal(
         orch, &owning_db, job_id,
     ))? {
@@ -4016,11 +3368,6 @@ fn continue_job_launch_locked_inner(
         ))?;
         return Err(reason);
     }
-    // A continuation admitted only on a paced grant is judged on its pinned
-    // account here, still before any delivery is claimed. Refused, it waits
-    // as a queue hold like any unseated continuation; admitted, it skips the
-    // inline warm delivery below for durable admission, whose fences stamp
-    // the exact grant at the final claim.
     let paced_continuation =
         match run_db_borrowed(crate::execution::pacing::fence_continuation(orch, job_id)) {
             Ok(paced) => paced,
@@ -4043,9 +3390,6 @@ fn continue_job_launch_locked_inner(
             }
         };
 
-    // Claim operator-authored follow-ups before session preparation. Delivery is
-    // the durable claim itself; provider/session setup must not hold the UI's
-    // acknowledgement behind its database and process-startup work.
     let queued_messages = match crate::messages::queued::claim_all_for_job(&owning_db, job_id) {
         Ok(messages) => messages,
         Err(error) => {
@@ -4082,7 +3426,6 @@ fn continue_job_launch_locked_inner(
             .collect(),
     };
 
-    // ---- Load job -------------------------------------------------------
     let (mut job, project_id, issue_id, project_path) = run_db(load_job_context(
         owning_db.clone(),
         orch.db.clone(),
@@ -4094,16 +3437,11 @@ fn continue_job_launch_locked_inner(
     let preclaimed_successor_turn_id = prompt_resume
         .as_ref()
         .and_then(|context| context.preclaimed_successor_turn_id.clone());
-    // An owned-wait resolution pre-creates its `WaitResolved` successor turn and
-    // hands it here to reuse; that changes reconcile, reseed, and turn-selection
-    // below (CAIRN-2970).
     let resuming_owned_wait = preclaimed_successor_turn_id.is_some();
     let answers_open_tool_call = prompt_resume
         .as_ref()
         .is_some_and(|context| context.answers_open_tool_call);
     if let Some(retry_turn_id) = preclaimed_retry_turn_id.as_deref() {
-        // A recipe node or delegated agent retries on its own warm conversation
-        // like any other job; a workflow's run is one-shot and never retried.
         if super::is_workflow_agent_config(job.agent_config_id.as_deref())
             || !pending_retry_head_matches(owning_db.clone(), job_id, retry_turn_id)?
         {
@@ -4111,18 +3449,6 @@ fn continue_job_launch_locked_inner(
         }
     }
 
-    // CAIRN-4665, enforcement point 1: a superseded execution takes no turns.
-    //
-    // Placed here because EVERY resume funnels through this function — the idle
-    // flush, the urgency nudge, parent wakes, permission and question answers,
-    // durable-suspend resolution, delegation completion, DAG actions, and watchdog recovery (which reaches it through
-    // `continue_job_launch_locked_for_recovery`). Provider session recovery and
-    // native goal continuation both terminate in that watchdog path, so they are
-    // covered here rather than needing their own guard.
-    //
-    // Unlike the device guard immediately above, this one FAILS CLOSED: a read
-    // error refuses rather than admits. A missed refusal is the incident; a
-    // spurious refusal is a legible error an operator can act on.
     if let Some(refusal) = crate::execution::canonical::job_refusal(&owning_db, job_id) {
         log::warn!(
             "canonical_fence: refused resume of job {} — its execution no longer owns the issue",
@@ -4139,13 +3465,6 @@ fn continue_job_launch_locked_inner(
             "Job has no current session to resume".to_string()
         }
     })?;
-    // A job that cannot take a turn refuses here, before the follow-up turn and
-    // the `running` transition below are written. Refusing after them left a
-    // post-resolution push (a turn-end check verdict, a base-advance failure)
-    // writing a merged issue's builder back to Running over a cancelled turn
-    // that nothing re-derived. The question is the one the idle flush and the
-    // pending list ask, so the funnel cannot launch what they decline; a read
-    // failure refuses, as the canonical gate above does.
     let refusal = run_db({
         let db = owning_db.clone();
         let job_id = job_id.to_string();
@@ -4172,19 +3491,10 @@ fn continue_job_launch_locked_inner(
     event.session_id = Some(current_session_id);
     event.emit();
 
-    // Publish the successor before any expensive or fallible session preparation.
-    // Owned-wait and retry resumes already carry their own pending turn; every
-    // ordinary resume creates the same canonical follow-up here instead of near
-    // process spawn, so head-turn liveness is continuous across turnover.
     let supersede_pending_retry = prompt_resume
         .as_ref()
         .is_some_and(|context| context.supersede_pending_retry);
-    // Capture identity before publishing our successor. Metadata and settlement
-    // text only frame the prompt and can be fetched after reserving the slot.
     let step_started = std::time::Instant::now();
-    // The canonical head is the only turn a restart hint may name. When a
-    // restart asks to resume one, a failed read refuses the launch rather
-    // than continuing it ordinarily over a correction it may owe.
     let restart_head = match restart_head_turn(&owning_db, job_id) {
         Ok(head) => head,
         Err(error)
@@ -4209,13 +3519,7 @@ fn continue_job_launch_locked_inner(
     );
     let reservation_started = std::time::Instant::now();
     let step_started = std::time::Instant::now();
-    // A correction-recovery head whose correction is no longer current owns
-    // nothing: settle it so this launch continues from a fresh turn.
     super::replacement::settle_stale_recovery_head(&owning_db, job_id)?;
-    // The boot restart pass may owe a correction its interrupted chain never
-    // got answered. Its target is a hint, honoured only while it is still the
-    // head this launch captured under the lock; the follow-up then owns the
-    // correction from its first row.
     let restart_target = prompt_resume
         .as_ref()
         .and_then(|context| context.restart_target_turn_id.as_deref())
@@ -4239,10 +3543,6 @@ fn continue_job_launch_locked_inner(
             None
         };
     emit_resume_step("resume_step_followup_turn", step_started, resume_id, job_id);
-    // An installed message replacement's pending turn carries its own delivery:
-    // whichever launch takes the turn delivers the corrected message, on the
-    // run installation pre-allocated, with the continuation it prepared. A
-    // pending correction-recovery turn delivers its correction the same way.
     let replacement = match precreated_turn_id
         .as_deref()
         .or(preclaimed_successor_turn_id.as_deref())
@@ -4251,16 +3551,11 @@ fn continue_job_launch_locked_inner(
         None => None,
     };
     let recovered_replacement = replacement.as_ref().is_some_and(|launch| launch.recovered);
-    // Read under the launch lock before a session is chosen. The seed composed
-    // from it rechecks the revision it names against the history it reads.
     let unproven_context = if replacement.is_none() {
         super::replacement::unproven_replacement_context(&owning_db, job_id)?
     } else {
         None
     };
-    // The rebuild rotates the session, which a launch already held in admission
-    // forbids. Refused here, before this launch owns the pending head it may
-    // have reused: that turn is the held launch's, and must survive.
     if unproven_context.is_some() {
         let awaiting = run_db({
             let db = owning_db.clone();
@@ -4285,10 +3580,7 @@ fn continue_job_launch_locked_inner(
             ));
         }
     }
-    // The caller's own input keeps its own transcript event; only the
-    // correction, already stored at installation, is never stored again.
     let own_message = message;
-    // The correction is the operator's own rewritten message.
     let combined_message = replacement.as_ref().map(|launch| {
         let correction = ResumeMessage::authored(&launch.message);
         match message {
@@ -4315,10 +3607,6 @@ fn continue_job_launch_locked_inner(
         launch_guard: launch_guard.take(),
     };
 
-    // ---- Transition job to Running if in terminal state -------------------
-    // Any resume makes the agent active, so the job is Running. The confirm
-    // affordance is decoupled from run state (it keys off the unconfirmed
-    // artifact), so a Running follow-up does not hide it (CAIRN-1576).
     let job_runnable = if job.status == "running" {
         JobRunnable::Attested
     } else {
@@ -4328,10 +3616,6 @@ fn continue_job_launch_locked_inner(
                 pending_launch_turn.wrote_running(job_id);
                 JobRunnable::Attested
             }
-            // Not a refusal: a job that cannot take a turn (a cancelled one
-            // among them) was refused above by `delivery_refusal`, the one
-            // answer to that question. What reaches here is a transient write
-            // failure, which the launch survives and the projection repairs.
             Err(e) => {
                 log::warn!("Failed to transition job {} to running: {}", job_id, e);
                 JobRunnable::Unknown
@@ -4347,8 +3631,6 @@ fn continue_job_launch_locked_inner(
         job_id,
     );
     let step_started = std::time::Instant::now();
-    // A recovered correction starts a conversation that never saw the
-    // interrupted turn, so the restart note has nothing to tell it.
     let restart_note = if recovered_replacement {
         None
     } else {
@@ -4360,29 +3642,6 @@ fn continue_job_launch_locked_inner(
     };
     emit_resume_step("resume_step_restart_note", step_started, resume_id, job_id);
 
-    // ---- Host agent snapshot ---------------------------------------------
-    // A run's fence and sandbox policy resolve through job → execution →
-    // snapshot → the job's own agent, so a job whose agent appears in no
-    // snapshot cannot be granted anything. This is the one funnel a turn can
-    // start from, which makes guaranteeing the snapshot here both the invariant
-    // (nothing can start a turn around it) and the backfill (a thread that
-    // predates this repairs itself on its next turn, with no migration). It must
-    // precede `load_agent_config` so the turn runs on what the ensure just
-    // wrote.
-    //
-    // This refuses the resume rather than logging and continuing. Launching
-    // anyway would not be graceful degradation: `load_agent_config` falls back to
-    // the live config files and would happily start the turn, which then refuses
-    // every `run` batch with the unresolvable-fence error this exists to make
-    // impossible — the failure moved out of the launch, where it is legible, and
-    // into the agent's tool calls, where it is not. The ensure only fails when it
-    // could not establish the invariant; a snapshot that already exists is
-    // returned without consulting the agent files at all.
-    // ---- Model ----------------------------------------------------------
-    // A job outside any recipe node (a thread's session job) that has not
-    // chosen a model chooses at its first launch, before the host snapshot
-    // derives its selection from `jobs.model`. A recipe node chose at its
-    // cold start.
     if job.recipe_node_id.is_none() {
         node_selection::select_job_model(orch, &owning_db, &job)?;
     }
@@ -4396,6 +3655,7 @@ fn continue_job_launch_locked_inner(
     }
 
     let step_started = std::time::Instant::now();
+    // WHY: Launch config can fall back to live files, but run admission needs the durable agent snapshot.
     job.execution_id = run_db_borrowed(ensure_host_agent_snapshot(
         orch,
         &job,
@@ -4415,39 +3675,15 @@ fn continue_job_launch_locked_inner(
 
     let now = chrono::Utc::now().timestamp() as i32;
 
-    // Desired backend for this turn, asked of the one resolution the spawn below
-    // asks — `jobs.model` first, the agent's selection only where it names that
-    // same model. Used to detect a model change that crosses providers so the
-    // session can rotate. Resolving it any other way here would let the rotation
-    // and the process disagree about which provider this turn runs on.
-    //
-    // This IS resolve-early, keyed to the durable fact: `jobs.model` is what the
-    // job launched with, while the agent config is re-resolved against current
-    // settings every turn. Preferring the config's selection let a workspace's
-    // model settings move an ongoing session onto another provider without any
-    // model edit (CAIRN-3798).
     let desired_backend = crate::backends::effective_backend_name(
         agent_config.as_ref().and_then(|ac| ac.selection.as_ref()),
         job.model.as_deref(),
     );
 
-    // ---- Session identity check -----------------------------------------
-    // Load Session and derive explicit continue semantics. When the requested
-    // model now implies a different backend than the session was started on, the
-    // prior backend's resume handle is invalid on the new backend, so rotate to a
-    // fresh session on the new backend rather than resuming with a wrong handle.
-    // This runs before the warm/cold split, so it covers cold continues too.
-    // Cold-resume reseed decision (CAIRN-2534) is produced in the plain-resume
-    // arm below and threaded into prompt assembly + seed-event storage.
     let mut reseed_outcome: Option<ReseedOutcome> = None;
     let mut resumes_provider_change = false;
-    // Set when this launch starts the exact run a held Claude rewind was opened
-    // for: the backend decides at the actual start whether it adopts that
-    // process or falls back, and records the boundary and any seed itself.
     let mut held_start = false;
-    // Set when the rotation itself committed this continuation's boundary.
     let mut boundary_in_rotation = false;
-    // Set when the rotation itself moved the launching turn onto its successor.
     let mut turn_adopted_in_rotation = false;
     let (forced_reseed, operator_compact, reseed_reason) = match &continuation_intent {
         ContinuationIntent::Normal => (false, None, None),
@@ -4456,18 +3692,11 @@ fn continue_job_launch_locked_inner(
     };
     let step_started = std::time::Instant::now();
     let mut session_boundary: Option<SessionBoundary> = None;
-    // A cold prefix that was priced and kept: recorded on whichever boundary the
-    // continuation ends up producing.
     let mut cache_decision: Option<CacheDecision> = None;
     let (session_id, session_start, run_start_mode) = match run_db(load_session_optional(
         owning_db.clone(),
         current_session_id.clone(),
     ))? {
-        // A correction no launch is known to have reached the model with: the
-        // conversation of this session may hold it unanswered (and Claude has
-        // claimed its id), so it is never resumed. Rotate onto a successor and
-        // start fresh from the safe prefix recorded while reserved, which ends
-        // before the corrected message; the message itself rides once as input.
         Some(session) if recovered_replacement && session.status == SessionStatus::Open => {
             let Some(continuation) = replacement_continuation.take() else {
                 unreachable!("a recovered replacement carries its continuation");
@@ -4505,8 +3734,6 @@ fn continue_job_launch_locked_inner(
             let run_start_mode = run_start_mode(&session_start).to_string();
             (new_id, session_start, run_start_mode)
         }
-        // The successor an installed replacement minted, before its first
-        // provider start confirmed a handle: start it as prepared.
         Some(session)
             if replacement_continuation.is_some()
                 && session.status == SessionStatus::Open
@@ -4515,9 +3742,6 @@ fn continue_job_launch_locked_inner(
             let Some(continuation) = replacement_continuation.take() else {
                 unreachable!("guarded by is_some");
             };
-            // A held Claude rewind is shaped as its fallback here; the backend
-            // adopts the held process instead if it is still there when the
-            // start actually runs.
             let prepared_run = replacement
                 .as_ref()
                 .and_then(|launch| launch.run_id.as_deref());
@@ -4525,8 +3749,6 @@ fn continue_job_launch_locked_inner(
                 super::replacement::ReplacementContinuation::Held { run_id, .. } => {
                     prepared_run == Some(run_id.as_str())
                 }
-                // The Codex backend claims the one native start, or falls
-                // back to the recorded seed, and records which.
                 super::replacement::ReplacementContinuation::Native { .. } => {
                     prepared_run.is_some()
                 }
@@ -4546,16 +3768,6 @@ fn continue_job_launch_locked_inner(
             let run_start_mode = run_start_mode(&session_start).to_string();
             (session.id.clone(), session_start, run_start_mode)
         }
-        // This session's context was built for the job's newest correction and
-        // no model is known to have received it (its start may have died with
-        // the host), so resuming it could continue a conversation holding
-        // neither the safe prefix nor the correction. Rebuild from one complete
-        // read of active history, which carries both and what followed; the
-        // caller's own input stays the only trigger. Any failure fails the
-        // launch rather than resuming. A forced digest reseed takes this same
-        // rebuild: the generic seed reads live thread state, not this history.
-        // An operator compaction commits its own boundary, which this rebuild
-        // cannot honour, so it is refused until a model has answered here.
         Some(session)
             if replacement.is_none()
                 && operator_compact.is_some()
@@ -4620,9 +3832,6 @@ fn continue_job_launch_locked_inner(
         Some(session) => match session.status {
             SessionStatus::Open => {
                 if forced_reseed {
-                    // The one operator-authorized replacement. Digest construction
-                    // and rotation must both succeed; on failure the old session
-                    // remains usable and nothing was discarded.
                     let (reason, rotation_boundary) = match operator_compact.as_ref() {
                         Some(boundary) => (RotationReason::OperatorCompact, boundary.as_ref()),
                         None => (RotationReason::Reseed, None),
@@ -4642,7 +3851,6 @@ fn continue_job_launch_locked_inner(
                     let run_start_mode = run_start_mode(&session_start).to_string();
                     let new_id = outcome.new_session_id.clone();
                     if operator_compact.is_some() {
-                        // Committed with the session close, or not at all.
                         boundary_in_rotation = true;
                     } else {
                         let boundary = SessionBoundary::digest_reseed(
@@ -4657,20 +3865,6 @@ fn continue_job_launch_locked_inner(
                     reseed_outcome = Some(outcome);
                     (new_id, session_start, run_start_mode)
                 } else {
-                    // Cache economics are asked only of a cold process restart.
-                    // A warm process holding the session is passed `Warm`
-                    // regardless of the clock: rotating one means tearing down a
-                    // live provider process mid-conversation, a much larger blast
-                    // radius than this decision earns. It also means the freshness
-                    // query runs only where it can change something.
-                    //
-                    // The process-lifetime sweep stops idle processes past the
-                    // cache horizon. Their next delivery takes this cold path
-                    // and can rebuild instead of paying full-prefix creation.
-                    //
-                    // A warm process on a different account than this launch will
-                    // authenticate as is no exception: it is restarted on the new
-                    // account below, and that restart is a cold launch.
                     let launch_account = launch_account_for_continuation(
                         orch,
                         &owning_db,
@@ -4697,8 +3891,6 @@ fn continue_job_launch_locked_inner(
                             cold_cause: None,
                         }
                     } else {
-                        // The lookup prices the continuation and must never gate
-                        // it: a failure reads the way an absent request does.
                         let last = match run_db(load_last_provider_request_for_session(
                             owning_db.clone(),
                             session.id.clone(),
@@ -4764,12 +3956,6 @@ fn continue_job_launch_locked_inner(
                             (new_id, session_start, run_start_mode)
                         }
                         ContinueAction::RotateUnconfirmedStart => {
-                            // The provider already holds a conversation under this
-                            // id from a launch that was rejected before confirming
-                            // it, so a retry under the same id is refused. Rotate
-                            // to a fresh id; the turn this continuation carries is
-                            // adopted onto the successor below, exactly as a
-                            // provider-change rotation's is.
                             log::info!(
                                 "Session {} launched its provider but never confirmed it; rotating job {} onto a fresh session",
                                 &session.id[..session.id.len().min(8)],
@@ -4801,10 +3987,6 @@ fn continue_job_launch_locked_inner(
                             (new_id, session_start, run_start_mode)
                         }
                         ContinueAction::RetryStart => {
-                            // A handle-less open session is a provisional startup that
-                            // never reached the backend handshake. Retry the fresh start
-                            // under the same Cairn session identity so its transcript and
-                            // pending turn remain attached rather than rotating again.
                             let mut session_start = crate::backends::SessionStart::New {
                                 session_id: session.id.clone(),
                             };
@@ -4814,10 +3996,6 @@ fn continue_job_launch_locked_inner(
                                 if let Ok(parent) = run_db(async move {
                                     crate::sessions::queries::get(db.as_ref(), &parent_id).await
                                 }) {
-                                    // A reopen's successor forks the conversation the
-                                    // resolution closed, so the node resumes with its
-                                    // context; with no native handle to fork, it is
-                                    // seeded from the closed session instead.
                                     let continues_closed_work =
                                         crate::sessions::queries::continues_closed_work(&parent);
                                     let fork_source = parent
@@ -4833,11 +4011,6 @@ fn continue_job_launch_locked_inner(
                                         warn_fork_transcript_missing(&parent, &session.id);
                                     }
                                     let fork_source = fork_source.filter(|_| !transcript_missing);
-                                    // A provider change seeds its successor here, at its
-                                    // first launch. An operator Compact seeds its own
-                                    // launch, and lands here only if that launch failed
-                                    // after the rotation committed; recomposing is what
-                                    // keeps the successor from starting with no context.
                                     if let Some(source_backend_id) = fork_source {
                                         session_start = crate::backends::SessionStart::Fork {
                                             session_id: session.id.clone(),
@@ -4849,9 +4022,6 @@ fn continue_job_launch_locked_inner(
                                             Some("provider_change" | "operator_compact")
                                         )
                                     {
-                                        // A parent with no rows (a thread pinned to
-                                        // another provider before its first turn)
-                                        // carries nothing: the successor starts fresh.
                                         let outcome = compose_successor_seed(
                                             orch,
                                             &owning_db,
@@ -4861,8 +4031,6 @@ fn continue_job_launch_locked_inner(
                                         )?;
                                         if let Some(outcome) = outcome {
                                             if continues_closed_work {
-                                                // No rotation wrote this seam's marker:
-                                                // the reopen's rotation carries none.
                                                 session_boundary = Some(closed_work_boundary(
                                                     session.backend.clone(),
                                                     &outcome,
@@ -4880,30 +4048,11 @@ fn continue_job_launch_locked_inner(
                             (session.id.clone(), session_start, run_start_mode)
                         }
                         ContinueAction::Resume => {
-                            // Native backend resume of the open session (e.g. a Codex
-                            // session carrying its stored thread id) while its prefix
-                            // is still cache-readable. Reseed is bypassed so a reply
-                            // never restarts at the system prompt (CAIRN-2598), and
-                            // at a tenth the price there is nothing to weigh it
-                            // against. A cold prefix takes `MaybeReseed` instead, to
-                            // be priced rather than rebuilt.
                             let session_start = resolve_continue_session_start(&session)?;
                             let run_start_mode = run_start_mode(&session_start).to_string();
                             (session.id.clone(), session_start, run_start_mode)
                         }
                         ContinueAction::MaybeReseed => {
-                            // Rebuild-eligible open session. It rebuilds only if the
-                            // provider's own accounting says its window is running
-                            // out; otherwise this is a native resume of the same
-                            // conversation, however long it has been waiting. Any
-                            // failure in the attempt falls open to native resume with
-                            // session state untouched.
-                            //
-                            // A resume that answers an open tool call is the
-                            // exception: the result it carries can only be
-                            // delivered into the native conversation that issued
-                            // the call, so it never rotates. Any other owned-wait
-                            // successor is adopted onto a rebuilt session below.
                             let now_secs = orch.services.clock.now();
                             let reseed = if answers_open_tool_call {
                                 ReseedDecision::NativeResume(None)
@@ -4941,11 +4090,6 @@ fn continue_job_launch_locked_inner(
                                     (new_id, session_start, run_start_mode)
                                 }
                                 ReseedDecision::NativeResume(decision) => {
-                                    // The boundary itself is built below, once the
-                                    // process decision is known. Carrying the
-                                    // reading forward rather than the conclusion is
-                                    // what keeps its label and its detail set by
-                                    // this same branch.
                                     cache_decision = decision.map(|decision| {
                                         decision.with_cold_cause(prefix_reading.cold_cause)
                                     });
@@ -4958,16 +4102,7 @@ fn continue_job_launch_locked_inner(
                     }
                 }
             }
-            // A closed or failed session cannot take another turn. Normally
-            // refused before anything was written (see `closed_session_refusal`
-            // above); this arm covers a session closed in between.
             SessionStatus::Closed => {
-                // Legacy data only. Watchdog reconciliation used to close a
-                // session whose turn it found already terminal, which replaced a
-                // native conversation for bookkeeping; it no longer closes
-                // anything, so no session minted after CAIRN-4618 can reach this
-                // arm. Installs still carry rows that did, and they must still be
-                // able to take a turn.
                 if session.terminal_reason.as_deref()
                     == Some(crate::orchestrator::lifecycle::ALREADY_TERMINAL_RECONCILED_REASON)
                 {
@@ -5006,8 +4141,6 @@ fn continue_job_launch_locked_inner(
             }
         },
         None => {
-            // No Session record found — legacy data (e.g. old Codex thread_id).
-            // Use session_id directly; it may itself be a resume handle.
             log::info!(
                 "No Session record for {}, using as-is (legacy)",
                 &current_session_id[..current_session_id.len().min(8)]
@@ -5037,34 +4170,14 @@ fn continue_job_launch_locked_inner(
         job_id,
     );
 
-    // ---- Find or create run ---------------------------------------------
-    // A delayed retry is best-effort. Recheck its durable claim immediately
-    // before allocating or waking a run so a superseding action wins cleanly.
     if let Some(retry_turn_id) = preclaimed_retry_turn_id.as_deref() {
         if !pending_retry_head_matches(owning_db.clone(), job_id, retry_turn_id)? {
             return Err("automatic retry was superseded before run launch".to_string());
         }
     }
-    // A run row this host holds no process for is not a launch in flight; it is
-    // a predecessor that never reached a terminal status, and left alone it
-    // keeps answering `latest_run_for_job` (and therefore the whole delivery
-    // ladder) on behalf of a process that does not exist (CAIRN-3291). Reap it
-    // here, where the reaper's precondition is already met: the launch lock is
-    // held, and this precedes the warm-reuse decision below, so every row is
-    // still carrying whatever process it had when this resume arrived.
     let step_started = std::time::Instant::now();
     crate::runs::reap::reap_stale_runs_for_job(orch, &owning_db, job_id);
     emit_resume_step("resume_step_reap_runs", step_started, resume_id, job_id);
-    // Reconcile a reusable process against the job's requested model *before*
-    // deciding to reuse it. `jobs.model` is the source of truth: a model change
-    // restarts the process (cold resume with the new model) so the persisted
-    // model wins. Cross-backend changes were already handled by rotation above,
-    // so any process found here is on the correct backend.
-    //
-    // The durable session pin is reconciled the same way: provider credentials
-    // are frozen into a process at spawn, so a pin that moved (an explicit
-    // continuation after depletion) restarts an idle process cold on the new
-    // account rather than reusing the spent one.
     let desired_account_id = cairn_core_base::storage::run_db_blocking({
         let db = owning_db.clone();
         let session_id = session_id.clone();
@@ -5073,11 +4186,6 @@ fn continue_job_launch_locked_inner(
     .account_id;
     let mut restarted_for_model_change = false;
     let found_process = match orch.process_state.find_process_by_session(&session_id) {
-        // A process outliving its run row means the registry and the rows have
-        // drifted: reusing it would start this turn on a closed run, which
-        // nothing can stop or settle. Ending it and launching a fresh run keeps
-        // them in step. Exited -> Live is not a legal run transition, so the
-        // row is never reopened.
         Some(found_run_id) if run_row_is_closed(&owning_db, &found_run_id)? => {
             log::error!(
                 "Process for session {} is still registered under closed run {}; stopping it and launching a new run for job {}",
@@ -5085,9 +4193,6 @@ fn continue_job_launch_locked_inner(
                 &found_run_id[..found_run_id.len().min(8)],
                 &job_id[..job_id.len().min(8)]
             );
-            // A failed release leaves the process, and its admission claim,
-            // alive and possibly still serving: a replacement beside it would
-            // be two processes on one session. Refuse until teardown succeeds.
             if !crate::orchestrator::lifecycle::release_and_stop_process(orch, &found_run_id) {
                 return Err(format!(
                     "{CLOSED_RUN_PROCESS_NOT_STOPPED}: run {found_run_id} for job {job_id}; the lifetime sweep will retry"
@@ -5126,9 +4231,6 @@ fn continue_job_launch_locked_inner(
                         &found_run_id[..found_run_id.len().min(8)]
                     );
                     restarted_for_model_change = true;
-                    // A model change ends this retained process lifetime. Release
-                    // its generation-fenced provider claim before removing the
-                    // handle that carries the only in-memory copy.
                     crate::orchestrator::lifecycle::release_and_stop_process(orch, &found_run_id);
                     None
                 }
@@ -5136,13 +4238,7 @@ fn continue_job_launch_locked_inner(
         }
         None => None,
     };
-    // A continuation admitted only on a paced grant is never written straight
-    // into a warm process: durable admission fences it at the pin and again at
-    // promotion, which hands the same warm process its prompt.
     let existing_run_id = existing_run_id.filter(|_| !paced_continuation);
-    // An owned-wait successor or an automatic retry's turn IS the intended
-    // (pending) active turn; reconcile would cancel it, and the predecessor it
-    // follows already ended, so nothing else is stale.
     if existing_run_id.is_none()
         && precreated_turn_id.is_none()
         && !resuming_owned_wait
@@ -5161,8 +4257,6 @@ fn continue_job_launch_locked_inner(
         .as_ref()
         .and_then(|launch| launch.run_id.clone())
     {
-        // Installation pre-allocated this run and wrote the corrected event on
-        // it; adopting it keeps that event on the run that delivers it.
         pending_launch_turn.inserted_run(&adopted);
         (adopted, false)
     } else {
@@ -5182,9 +4276,6 @@ fn continue_job_launch_locked_inner(
                 created_at: now,
                 updated_at: now,
                 start_mode: Some(run_start_mode.clone()),
-                // Advisory only, and logged on the prepare path already: under
-                // the per-job launch lock a pre-existing active run for this job
-                // should now be impossible, so say so if one ever appears.
                 warn_existing_active: true,
             },
         ))?;
@@ -5240,11 +4331,7 @@ fn continue_job_launch_locked_inner(
     });
     process_decision.emit();
 
-    // ---- Create successor turn for follow-up ----------------------------
     let turn_id = if let Some(successor_id) = preclaimed_successor_turn_id.as_deref() {
-        // Reuse the pre-created owned-wait successor instead of allocating a
-        // follow-up; it is started (pending -> running on this run) below like any
-        // other pending successor.
         validate_preclaimed_successor(owning_db.clone(), job_id, &session_id, successor_id)?;
         successor_id.to_string()
     } else if let Some(retry_turn_id) = preclaimed_retry_turn_id {
@@ -5281,7 +4368,6 @@ fn continue_job_launch_locked_inner(
         pending_launch_turn.turn_id = Some(turn_id.clone());
     }
 
-    // ---- Artifact schema ------------------------------------------------
     let step_started = std::time::Instant::now();
     let artifact_schema_info = run_db(find_job_downstream_artifact_schema(
         owning_db.clone(),
@@ -5294,18 +4380,6 @@ fn continue_job_launch_locked_inner(
         job_id,
     );
 
-    // When there is no explicit resume message but the user queued follow-ups,
-    // the queued content *is* the user's prompt — don't lead with the generic
-    // "Continue where you left off." placeholder (and don't store it as a "You"
-    // event; each queued message is stored as its own event below).
-    // CAIRN-1881: drain this job's pending attention pushes. Both rousing
-    // (`wake`/`interrupt`) and `passive` ride-along pushes deliver on a resume
-    // that is already happening; each is lazy-resolved so a push whose referent
-    // already resolved is skipped. They are stamped delivered atomically with
-    // their carrying event, persisted below once the prompt is assembled. A
-    // queue that cannot be read fails the launch here, before anything is
-    // stamped, so the pushes stay pending; it is never read as "no pushes",
-    // which would open the turn on the contentless continuation.
     let (drained_pushes, push_prompt, push_items) = {
         let db = owning_db.clone();
         cairn_core_base::storage::run_db_blocking(move || async move {
@@ -5322,8 +4396,6 @@ fn continue_job_launch_locked_inner(
     event.count = Some(drained_pushes.len());
     event.bytes = push_prompt.as_ref().map(String::len);
     event.emit();
-    // Persist the same compact content the agent received alongside the wake-card
-    // payload. The detail modal retains the summary and canonical resource links.
     let push_summary =
         if has_pushes {
             Some(
@@ -5359,8 +4431,6 @@ fn continue_job_launch_locked_inner(
                 Vec::new()
             }
         };
-    // A detached run batch's result is content of its own: a resume that
-    // carries one is not the contentless restart the synthetic prompt names.
     let carries_batch_result = side_channel_notices
         .iter()
         .any(|notice| notice.origin.is_owed_result());
@@ -5397,15 +4467,6 @@ fn continue_job_launch_locked_inner(
     } else {
         Some(crate::messages::transcript::render_side_channel_prompt_block(&side_channel_notices))
     };
-    // A durable self-suspend resume injects the awaited result as the suspended
-    // tool call's synthetic `tool_result` (this is exactly when
-    // `suppress_user_event` is set). From the agent's side that call looks
-    // interrupted mid-execution and then returns fine, which is disconcerting;
-    // lead the forwarded prompt with a short note that names the pause as
-    // deliberate. The note rides only in the live prompt, never a stored event,
-    // so it frames this turn without cluttering the transcript.
-    // A replacement's corrected `user` event was written when it installed;
-    // input the caller brought alongside it still gets its own event below.
     let suppress_user_event = (replacement.is_some() && own_message.is_none())
         || prompt_resume
             .as_ref()
@@ -5437,8 +4498,6 @@ fn continue_job_launch_locked_inner(
     .flatten()
     .collect();
     let resume_note = (!resume_notes.is_empty()).then(|| resume_notes.join("\n\n"));
-    // What the operator's own words cite, resolved once and placed right after
-    // them.
     let operator_text = authored_resume_text(&queued_messages, &trigger);
     let operator_references =
         if cairn_common::references::cited_resource_uris(&operator_text).is_empty() {
@@ -5458,8 +4517,6 @@ fn continue_job_launch_locked_inner(
         Some(block) => format!("{base_prompt}\n\n{block}"),
         None => base_prompt,
     };
-    // A replacement's corrected message was authored before anything queued
-    // behind it, so it leads them; otherwise queued notes precede the trigger.
     let prompt = match (replacement.is_some(), queued_block) {
         (true, Some(queued)) => assemble_resume_prompt(
             resume_note.as_deref(),
@@ -5476,13 +4533,7 @@ fn continue_job_launch_locked_inner(
             push_prompt.as_deref(),
         ),
     };
-    // Reseed: the seed (header + prior-session digest) leads the reconstructed
-    // context; the normal trigger tail follows. The seed is also stored as a
-    // collapsible `user:seed` event below, while the trigger keeps its own
-    // verbatim user event (CAIRN-2534).
     let prompt = apply_reseed_seed(prompt, reseed_outcome.as_ref());
-    // This is the single outer turn-boundary stamp. Apply it after every producer,
-    // including cold-resume reseeding, so all resumed input opens with the clock.
     let previous_turn_end = previous_turn_end_for_resume(owning_db.clone(), &turn_id)?;
     let prompt = prepend_resume_stamp(
         prompt,
@@ -5501,33 +4552,7 @@ fn continue_job_launch_locked_inner(
 
     let job_model = job.model.as_ref().map(Model::new);
 
-    // ---- Store user event -----------------------------------------------
-    // Store the user's message so the UI displays what was actually sent.
-    //
-    // Slow-path prompt resumes skip this: the answer is already rendered as the
-    // originating Question call's synthetic tool_result, so a separate "You"
-    // block would duplicate it. The message is still forwarded to the agent
-    // below for the model's context.
-    //
-    // `suppress_user_event` was resolved above (it also gates the resume note);
-    // reuse it here.
-    // Skip the default "You" event when the user supplied no explicit message and
-    // the content is carried entirely by queued follow-ups (stored individually
-    // below) — storing the empty placeholder would render a blank You block. A
-    // resume with no operator content at all still stores its event, but as the
-    // `user:continuation` marker rather than a "You" block.
-    // CAIRN-1881: persist the carrying event for the drained pushes and stamp each
-    // delivered by it, atomically (same transaction as the event INSERT). The
-    // pushes already ride in the resume prompt above, so they are delivered
-    // regardless of `suppress_user_event`; recovery redelivers only pushes whose
-    // carrying event never durably landed.
-    // Reseed: store the seed (header + digest) as a collapsible `user:seed`
-    // event ahead of every other event in this turn, so the transcript renders a
-    // divider followed by the verbatim trigger message rather than a giant seed
-    // bubble, and future digests collapse the seed to one line (CAIRN-2534).
-    // The boundary takes the same `now` as the run, seed and opening input:
-    // chronological readers order by `(created_at, rowid)`, and a fresh clock
-    // read here could sort the divider after the events it opens.
+    // WHY: A fresh timestamp can sort the boundary after its opening events in (created_at, rowid) order.
     record_reseed_markers(
         orch,
         &run_id,
@@ -5537,8 +4562,6 @@ fn continue_job_launch_locked_inner(
         session_boundary.as_ref(),
         reseed_outcome.as_ref(),
     )?;
-    // Armed the moment the stamp lands, disarmed once a process holds the prompt
-    // it stamped for; see `UndeliveredPushes`.
     let mut stamped_pushes = UndeliveredPushes {
         db: owning_db.clone(),
         carrying_event_id: None,
@@ -5564,10 +4587,6 @@ fn continue_job_launch_locked_inner(
             )?,
         );
     }
-    // Queued follow-ups — including passive "quiet" notes that rode along without
-    // waking the agent — were authored before the immediate resume message, so
-    // they render first, matching the prompt order assembled above. Each shows as
-    // its own "You" block and drops out of the pending strip.
     if has_queued {
         for queued in &queued_messages {
             snapshots::store_queued_event_with_turn(
@@ -5601,8 +4620,6 @@ fn continue_job_launch_locked_inner(
             (true, Some(own)) => own.text.to_string(),
             _ => trigger.message.clone(),
         };
-        // A synthesized continuation is stored under its own namespaced type so
-        // no surface can render it as something the operator said (CAIRN-3175).
         let carried_thread_message = prompt_resume
             .as_ref()
             .and_then(|context| context.carried_thread_message_id.as_deref())
@@ -5644,18 +4661,8 @@ fn continue_job_launch_locked_inner(
         }
     }
 
-    // ---- Warm process or new session ------------------------------------
     let started = if is_process_reuse {
-        // Establish the turn FULLY before waking the agent (CAIRN-2123). A warm
-        // agent commonly fires a tool call the instant it resumes; if the wake
-        // (`send_user_message`) preceded turn establishment, that call could
-        // land in the `Busy`-without-turn window and capture a NULL turn for any
-        // worktree-fence crossing it raised — durably parking the run with no
-        // way to resume it. Ordering occupancy (`transition_to_active` then
-        // `ServingTurn` via `begin_turn`) and the persisted DB turn
-        // (`start_turn` writes `jobs.current_turn_id`) ahead of the wake closes
-        // that window: a tool call produced on resume always observes
-        // `ServingTurn(turn)`, never `Busy`.
+        // WHY: A tool called immediately after stdin needs a durable turn to park and resume.
         if let Some(successor_id) = preclaimed_successor_turn_id.as_deref() {
             pending_launch_turn.arm_preclaimed_unwind(
                 successor_id,
@@ -5683,7 +4690,6 @@ fn continue_job_launch_locked_inner(
                 })?,
         );
 
-        // Run stays Live — no durable status change for warm reuse.
         let warm_prompt_started = std::time::Instant::now();
         let message_text = prompt.clone();
         let image_project_id = project_id.clone();
@@ -5718,12 +4724,7 @@ fn continue_job_launch_locked_inner(
         prompt_event.bytes = Some(message_content.text.len());
         prompt_event.emit();
         let stdin_started = std::time::Instant::now();
-        // The message reaches the agent exactly as written, whatever the goal's
-        // state: it runs its own turn either way. Whether the goal continues
-        // past that turn is the operator's intent, which no delivery changes.
-        // A pause the delivery may lift is lifted only once the message's turn
-        // has started: Codex starts a goal turn when a goal turns active on an
-        // idle thread, and that turn would take the message as a steer.
+        // WHY: Reactivating an idle Codex goal first can start a goal turn and turn the message into a steer.
         let reactivation = prompt_resume
             .as_ref()
             .and_then(|context| context.goal_reactivation.clone())
@@ -5752,9 +4753,6 @@ fn continue_job_launch_locked_inner(
             );
             pending_launch_turn.check_delivery(&session_id, author, delivered)?;
         } else {
-            // The message is live in Codex once this returns, so recording
-            // what happened to the goal must not fail the launch: unwinding
-            // would cancel a turn the provider already accepted.
             let delivered = crate::backends::stdin::send_user_message_reactivating_goal(
                 &orch.process_state,
                 &run_id,
@@ -5820,13 +4818,10 @@ fn continue_job_launch_locked_inner(
         stdin_event.turn_id = Some(&turn_id);
         stdin_event.bytes = Some(message_content.text.len());
         stdin_event.emit();
-        // The warm agent now holds the prompt these pushes rode in on.
         stamped_pushes.delivered();
         super::stale_plan::confirm_delivered(orch, &turn_id, &run_id);
         true
     } else {
-        // Durable admission is now the launch owner. It may remain queued, and
-        // promotion reacquires this same lock before its final state recheck.
         drop(pending_launch_turn.launch_guard.take());
         let started = super::start_prepared_job_session(
             orch,
@@ -5864,19 +4859,11 @@ fn continue_job_launch_locked_inner(
             },
             identity_override,
         )?;
-        // Durable admission now owns the exact prompt and turn, including the
-        // attention delivery stamped for it. Returning while queued must not
-        // roll any of them back: the stamp keeps a concurrent resume from
-        // draining the same pushes twice, and promotion establishes the turn
-        // once the process exists. This guard hands its delivery to admission,
-        // which returns it at every exit that ends the launch without a process
-        // (`ordinary_admission::return_undelivered_attention`).
         stamped_pushes.delivered();
         pending_launch_turn.adopted();
         started
     };
 
-    // ---- Return run -----------------------------------------------------
     let run = run_db(load_run(
         owning_db.clone(),
         run_id.clone(),
@@ -5889,32 +4876,12 @@ fn continue_job_launch_locked_inner(
     })
 }
 
-/// An attention delivery written by a launch that has not yet reached a process,
-/// reverted if it never does.
-///
-/// The carrying event and its stamps have to precede the spawn — the pushes ride
-/// in the prompt the spawn carries — so every launch opens a window in which a
-/// delivery is durably recorded and no agent has received it. Held across that
-/// window, this guard closes it: dropped still armed, by any `?` between the
-/// stamp and the spawn, it reverts the delivery so the next resume redelivers.
-/// Without it a refused launch spends the wake silently, and the node that was
-/// owed it simply never wakes.
-///
-/// A guard rather than an error branch because the window is long and every step
-/// in it can fail; `Drop` covers each one without asking a future edit to
-/// remember.
-///
-/// A cold launch disarms it once durable admission holds the launch, because the
-/// window outlives this call there. From then on admission owns the delivery and
-/// returns it by turn at every exit that ends the launch without a process
-/// (`ordinary_admission::return_undelivered_attention`).
 struct UndeliveredPushes {
     db: Arc<LocalDb>,
     carrying_event_id: Option<String>,
 }
 
 impl UndeliveredPushes {
-    /// A process now holds the prompt this delivery was written for.
     fn delivered(&mut self) {
         self.carrying_event_id = None;
     }
@@ -5934,8 +4901,6 @@ impl Drop for UndeliveredPushes {
             Ok(restored) => log::warn!(
                 "launch failed after recording an attention delivery; reverted it and returned {restored} push(es) to the pending queue for redelivery"
             ),
-            // Nothing else will clear these rows, so say plainly that a wake was
-            // lost rather than leaving it to be inferred from silence.
             Err(error) => log::error!(
                 "launch failed after recording an attention delivery, and reverting it failed ({error}); those wakes will not be redelivered"
             ),
@@ -5943,39 +4908,14 @@ impl Drop for UndeliveredPushes {
     }
 }
 
-/// Told to an agent whose last turn a host restart cut off mid-flight. The
-/// restart killed the process between a tool call and its result, so the agent
-/// cannot know from its transcript whether that call took effect.
 pub(crate) const HOST_RESTART_RESUME_NOTE: &str = "Cairn restarted while your previous turn was in progress, and that turn was interrupted. Any tool call that was in flight when it stopped has an unknown outcome: it may or may not have taken effect. Any 'the user doesn't want to proceed' or 'interrupted by user' text in that call came from the restart, not from the user. Check the worktree, and whatever your last calls touched, before re-running anything. Then continue your work.";
 
-/// Told to an agent whose last turn lost its agent process while tool calls
-/// were in flight, above the list of what each of those calls did.
 pub(crate) const PROCESS_LOST_RESUME_NOTE: &str = "The agent process serving your previous turn ended while some of its tool calls were in flight, so their results never reached you. Cairn has answered each of them below with what is known about its effect, and that list is authoritative: do not re-send a call it says took effect. Then continue your work.";
 
-/// Told to an agent whose last turn ended while some of its own calls were
-/// still open, above the list of what became of each.
 pub(crate) const TURN_ENDED_RESUME_NOTE: &str = "Your previous turn ended while some of its tool calls were still open, so their results never reached you. Cairn has answered each of them below. A wait or batch it kept reports to you as a notice when it finishes, so do not issue it again.";
 
-/// Told to an agent whose queued turn a host restart cancelled before it
-/// started, whether the turn was runless (`orphaned_pending`) or bound to a
-/// stale run that never began it (`host_restart` with no `started_at`). Nothing
-/// from that turn ran, so there is no outcome to doubt.
 pub(crate) const ORPHANED_PENDING_RESUME_NOTE: &str = "Cairn restarted before your queued turn started, so nothing from it ran. Continue from where you were.";
 
-/// The restart notice owed to the next launch of `job_id`, read from the end
-/// reason of the job's latest work turn, and from whether that turn ever started. A turn a refused launch cancelled never
-/// ran, so it does not hide the restart that preceded it: an agent whose boot resume was refused still learns about the
-/// restart on whichever launch next reaches it. Callers read this before
-/// minting the launch's own turn.
-///
-/// A turn the restart cut off mid-flight also names each call the restart
-/// settlement answered, with the settlement's own text: this prompt is the one
-/// channel that reaches the model on a native resume. A turn with none keeps the
-/// generic note, which does not claim nothing was in flight, because the
-/// transcript may never have recorded a call the process had dispatched.
-///
-/// The note frames a prompt and never gates one, so a failed read is logged and
-/// reads as no note.
 fn restart_resume_note(owning_db: &Arc<LocalDb>, job_id: &str) -> Option<String> {
     let head = restart_head_turn(owning_db, job_id).unwrap_or_else(|error| {
         log::warn!("Could not capture restart notice target: {error}");
@@ -5988,9 +4928,6 @@ fn restart_resume_note(owning_db: &Arc<LocalDb>, job_id: &str) -> Option<String>
     )
 }
 
-/// The job's canonical head turn (its own head pointer), the authority a
-/// restart hint is checked against. Never inferred from turn timestamps or
-/// session-local sequences, which tie across a session rotation.
 fn restart_head_turn(
     owning_db: &Arc<LocalDb>,
     job_id: &str,
@@ -6004,13 +4941,8 @@ fn restart_head_turn(
     })
 }
 
-/// How many launches refused before they ran the restart notice looks past.
 const RESTART_NOTE_REFUSED_LINKS: usize = 16;
 
-/// The turn a restart notice describes: `head`, or, while that is a launch
-/// the funnel refused before it ran, its explicit predecessor, at most
-/// [`RESTART_NOTE_REFUSED_LINKS`] back. It only frames the prompt and never
-/// authorizes anything, so a failed read or a longer chain omits the note.
 fn restart_note_turn_id(
     owning_db: &Arc<LocalDb>,
     job_id: &str,
@@ -6108,9 +5040,6 @@ fn restart_resume_note_for_turn(
             use crate::orchestrator::lifecycle::{
                 PROCESS_LOST_REASON, USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
             };
-            // Stop may have answered some or all calls before a process-loss
-            // claim won the turn. Native resume still needs those answers.
-            // An ordinary warm Stop is not evidence that the process ended.
             let reasons: &'static [&'static str] = if reason == "user_stop" {
                 &[PROCESS_LOST_REASON]
             } else {
@@ -6185,12 +5114,6 @@ fn artifact_handoff_resume_note(
     })
 }
 
-/// A message handed to a resume: the text the agent reads, and the part of it
-/// someone wrote (the operator, a person, or a peer agent), whose citations
-/// the resume's references block resolves. Cairn's own reports (a permission
-/// answer, a wait's result, a task's completion) cite addresses as pointers
-/// and contribute nothing to resolve. The caller that builds the message names
-/// which it is; it is never read back from the text.
 #[derive(Debug, Clone, Copy)]
 pub struct ResumeMessage<'a> {
     text: &'a str,
@@ -6207,8 +5130,6 @@ impl<'a> ResumeMessage<'a> {
     }
 }
 
-/// Two messages joined into one resume, as owned `(text, cites)`: the texts
-/// read in order, and each keeps only its own authored part for resolution.
 fn join_resume_messages(first: ResumeMessage<'_>, second: ResumeMessage<'_>) -> (String, String) {
     let cites = [first.cites, second.cites]
         .into_iter()
@@ -6218,29 +5139,12 @@ fn join_resume_messages(first: ResumeMessage<'_>, second: ResumeMessage<'_>) -> 
     (format!("{}\n\n{}", first.text, second.text), cites)
 }
 
-/// The immediate message a resume leads with, and whether Cairn wrote it.
 pub struct ResumeTrigger {
-    /// Text that becomes the resume prompt's immediate message. Empty when the
-    /// content is carried entirely by queued follow-ups or attention pushes,
-    /// which are assembled (and stored) as their own blocks.
     message: String,
-    /// True when no operator content reached this resume at all, so `message` is
-    /// [`SYNTHETIC_CONTINUATION_PROMPT`] — Cairn's own text. Every attribution
-    /// decision downstream keys off this flag.
     synthetic: bool,
-    /// The part of `message` someone wrote; empty for Cairn's own text.
     cites: String,
 }
 
-/// Who a continuation launch serves, read from the typed records of what it
-/// carries, never from delivery urgency (a peer may send `interrupt`, and an
-/// operator's Enter is `queue`). It serves an operator when it claimed a
-/// operator-kind `queued_messages` row (question resolutions carry their own
-/// authorship and never count as operator chat), when its resume context carries an operator goal
-/// reactivation (an explicit resume), or when it drained a direct push keyed
-/// with the operator-message marker (an operator's thread message, routed as a
-/// `WakeSource::User` wake). Peer messages, wakes, owned-wait resolutions,
-/// retries and watchdog recovery are background work.
 fn continuation_origin(
     claimed_queued_messages: bool,
     prompt_resume: Option<&ResumeContext>,
@@ -6263,13 +5167,6 @@ fn continuation_origin(
     }
 }
 
-/// Whose words a continuation's prompt speaks for. The prompt goes to the
-/// session as one message even when it mixes the operator's text with peer
-/// messages and Cairn's notices: the Claude CLI runs every stdin line as a
-/// turn of its own, so splitting it by author would split the turn. It is the
-/// operator's when the continuation serves the operator, by its origin or by
-/// an immediate operator message, and Cairn's otherwise, so a resume woken
-/// only by peers, notices or pushes never reaches the model as the operator.
 fn continuation_author(
     origin: cairn_core_base::storage::LaunchOrigin,
     operator_message: Option<&str>,
@@ -6284,13 +5181,6 @@ fn continuation_author(
     }
 }
 
-/// Whose words a prepared launch's prompt speaks for, whichever process ends
-/// up taking it: a cold one through `open_turn`, or a warm one that overtook
-/// the queued launch. A continuation keeps the answer [`continuation_author`]
-/// gives a warm resume, read back from the continuation it holds, so a cold
-/// start woken only by peers or notices is not delivered as the operator. A
-/// launch holding no continuation is an initial start, whose prompt is the
-/// work it was given.
 pub(super) fn prepared_launch_author(
     origin: cairn_core_base::storage::LaunchOrigin,
     resume_json: Option<&str>,
@@ -6343,16 +5233,6 @@ mod continuation_author_tests {
     }
 }
 
-/// Decide what a resume leads with, given the caller's message and whether the
-/// claims for this wake swept up queued follow-ups or attention pushes.
-///
-/// A blank message is no message: it reaches this seam only from a caller with
-/// nothing to say, and treating it as operator content would store an empty
-/// "You" block.
-/// The words a resume's references block resolves: the operator's queued notes
-/// and an authored immediate message. Cairn's own notices and its synthesized
-/// continuation cite addresses as pointers, not as material to quote, so they
-/// are left out.
 fn authored_resume_text(
     queued: &[crate::messages::queued::QueuedMessage],
     trigger: &ResumeTrigger,
@@ -6390,30 +5270,8 @@ pub fn resolve_resume_trigger(
     }
 }
 
-/// Prompt for a resume that carries no operator content at all.
-///
-/// Cairn resumes a job on its own for reasons the operator never authored — an
-/// automatic retry, a flush that found nothing pending, a suspension whose
-/// result arrives without a message. The wake still needs prompt text, so Cairn
-/// writes it. The previous text ("Continue where you left off.") read as a terse
-/// operator instruction, and agents obeyed it as one, planning around a
-/// directive nobody gave (CAIRN-3175). This text names itself as substrate
-/// instead: it says what happened, denies operator intent explicitly, and gives
-/// the safe default for a turn that was already finished.
-///
-/// Sibling to [`RESUME_AFTER_SELF_SUSPEND_NOTE`], which corrects the adjacent
-/// misattribution (CAIRN-3162): that note rebuts a *suspension* the CLI rendered
-/// as a user rejection, while this text is the *prompt* for a resume nobody
-/// asked for. A self-suspend resume with no message carries both.
 pub const SYNTHETIC_CONTINUATION_PROMPT: &str = "Automatic resume: Cairn restarted this turn after the previous one ended without completing. No message accompanies it — nobody asked you to continue, and there is no new instruction here. Pick your own work back up from where it stopped; if it was already finished, close the turn with a short status rather than starting something new.";
 
-/// Short note that leads the forwarded prompt on a durable self-suspend resume.
-///
-/// On the slow (>45s) path the awaited result is delivered as the suspended tool
-/// call's synthetic `tool_result`, so to the resumed agent that call looks
-/// interrupted mid-execution and then returns — a deliberate pause that reads
-/// like a glitch. Naming it as an intentional suspend up front removes that
-/// tension (CAIRN-2173).
 const RESUME_AFTER_SELF_SUSPEND_NOTE: &str = "Resuming after an intentional self-suspend. Your run paused itself to wait on work it had already started — delegated work (a sub-agent task or a user question), an explicit wait, or one or more long-running command batches — and resumed now that the work finished. Cairn, not the user, parked those tool calls on purpose. If the CLI described any of them as rejected or interrupted by the user, that wording was a transport artifact; the real results follow, labeled by call when there is more than one.";
 
 fn prepend_resume_stamp(
@@ -6458,18 +5316,6 @@ pub fn previous_turn_end_for_resume(
     })
 }
 
-/// Assemble a resume prompt so notes that accumulated before this wake lead and
-/// the immediate resume message follows them.
-///
-/// A `resume_note` (the self-suspend frame) leads everything when present.
-/// Queued user follow-ups — including `passive` "quiet" notes that rode along
-/// without waking the agent — were authored before the message that triggers
-/// this resume, so they precede `base_prompt`. A quiet note "A" sent before a
-/// waking message "B" is therefore delivered as "A\n\nB", matching the order the
-/// user sent them rather than reversing it. Side-channel notices and resolved
-/// attention pushes keep their established position after the immediate
-/// message. Falls back to the generic continue placeholder when every part is
-/// empty.
 pub fn assemble_resume_prompt(
     resume_note: Option<&str>,
     queued_block: Option<String>,
@@ -6508,33 +5354,10 @@ pub fn assemble_resume_prompt(
     }
 }
 
-// ============================================================================
-// Session replacement
-// ============================================================================
-//
-// The policy itself — which continuations may replace a conversation, and how a
-// cold prefix is priced — is `cairn_models::continuation`, whose module doc states
-// it. What lives here is Cairn's orchestration around it: composing seeds from
-// stored transcripts, rotating sessions, and recording the boundary.
-
-/// Header that leads a compacted THREAD seed, framing the three sections that
-/// follow. A thread is never finished, so the framing points at what keeps it
-/// cheap rather than apologizing for a reconstruction: the intent and journal
-/// are the only part of this context nothing can regenerate.
 pub const THREAD_SEED_HEADER: &str = "This thread's session was rebuilt so it stays cheap to run indefinitely. Below: your intent and journal, the tenets you proposed, a table of contents for history that has been compacted away, and the most recent turns verbatim. Every compacted chapter names what it was and where to read it in full — read one only when it bears on what you are doing now, because re-reading costs more than it saves unless the range is genuinely load-bearing. Re-read any file whose content still matters. Keep `cairn:~/db/intent/1` current and journal what you decide, learn and watch in `cairn:~/db/journal`: they are the only things here that cannot be rebuilt from the transcript.";
 
-/// Header that leads a non-thread node's seed, framing the three sections that
-/// follow.
 const RESEED_SEED_HEADER: &str = "Your underlying agent session was rebuilt, so your prior context is reconstructed below rather than carried whole: pointers to your working documents, a table of contents of earlier turns with the address that reads each in full, and your most recent turns verbatim (tool-result bodies elided). Re-read your working documents (todos/plan/board) for the current plan state before acting, re-read any file whose content still matters, and read an earlier range only when it bears on what you are doing now.";
 
-/// What a cold native resume makes the provider recreate, in bytes.
-///
-/// The one denominator both rebuild paths price against, so "what does native
-/// resume send" has a single answer rather than two that can drift. `Ok(None)`
-/// when the job's transcript was read and holds nothing to measure; `Err` when
-/// it could not be read. Either keeps the caller on native resume rather than
-/// rebuilding against a number it does not have, but only the second is a
-/// failure worth reporting.
 fn verbatim_prefix_bytes(
     resources: &Arc<dyn crate::resource_support::port::ResourcePort>,
     owning_db: &Arc<LocalDb>,
@@ -6548,23 +5371,16 @@ fn verbatim_prefix_bytes(
     })
 }
 
-/// Why an automatic rebuild happened. Rendered by [`rebuild_cause_line`] under
-/// the seed's header, so the rebuilt agent learns the rule from the instance of
-/// it that just happened to it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum RebuildCause {
-    /// No model request for `idle_secs`, which passed the provider's prompt-cache
-    /// horizon, and resuming would have re-sent `prefix_bytes` uncached.
     Idle {
         idle_secs: Option<i64>,
         horizon_secs: Option<i64>,
         prefix_bytes: i64,
     },
-    /// The launch authenticates as a different account than the last request
-    /// ran on, so the prefix is uncached whatever the clock says.
-    AccountChanged { prefix_bytes: i64 },
-    /// The last request filled `used` of `window` tokens, at or past
-    /// `threshold` of it.
+    AccountChanged {
+        prefix_bytes: i64,
+    },
     Window {
         used: i64,
         window: i64,
@@ -6584,9 +5400,6 @@ fn approx_tokens(tokens: i64) -> String {
     }
 }
 
-/// The one line naming why THIS rebuild happened, what it replaced, and which
-/// turns came through verbatim. `seed` is the seed as framed without this line;
-/// the line itself is a rounding error against the sizes it reports.
 fn rebuild_cause_line(cause: RebuildCause, seed: &str, verbatim: &VerbatimTurns) -> String {
     let resent = |prefix_bytes: i64| {
         format!(
@@ -6704,10 +5517,6 @@ mod rebuild_cause_tests {
     }
 }
 
-/// What an automatic rebuild of a cold prefix names as its cause. The idle time
-/// is measured from the last model request, the same reading the horizon is
-/// measured from, so the line never reports less idle than the horizon it
-/// claims was passed.
 fn cold_rebuild_cause(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -6732,10 +5541,6 @@ fn cold_rebuild_cause(
     }
 }
 
-/// The seed content delivered and stored on a non-thread reseed: the header,
-/// the cause line when an automatic rebuild names one, then the composed body.
-/// The trigger is appended separately at delivery and stored as its own
-/// verbatim `user` event.
 pub fn build_reseed_seed_content(composed: &str, cause_line: Option<&str>) -> String {
     match cause_line {
         Some(line) => format!("{RESEED_SEED_HEADER}\n\n{line}\n\n{composed}"),
@@ -6743,10 +5548,6 @@ pub fn build_reseed_seed_content(composed: &str, cause_line: Option<&str>) -> St
     }
 }
 
-/// The seed content delivered and stored when a thread compacts. Same shape as
-/// [`build_reseed_seed_content`] — header then body, trigger appended later —
-/// so a compacted thread seed remains an ordinary `user:seed` everywhere
-/// downstream.
 fn build_thread_seed_content(
     composed: &str,
     idle_secs: Option<i64>,
@@ -6757,10 +5558,6 @@ fn build_thread_seed_content(
         framed.push_str(line);
         framed.push_str("\n\n");
     }
-    // A rebuilt session has no felt continuity with the one before it: every
-    // relative reference in the turns below ("just now", "still running") was
-    // written against a clock the resumed agent cannot see. Naming the gap once,
-    // at the top, is what lets it read them correctly.
     if let Some(seconds) = idle_secs.filter(|seconds| *seconds >= 60) {
         framed.push_str(&format!(
             "Your last turn ended {} ago; everything below was written before that.\n\n",
@@ -6771,8 +5568,6 @@ fn build_thread_seed_content(
     framed
 }
 
-/// Prepend the reseed seed to the trigger prompt when this resume reseeded;
-/// identity otherwise. Keeps the seed-before-trigger ordering in one place.
 pub fn apply_reseed_seed(prompt: String, reseed: Option<&ReseedOutcome>) -> String {
     match reseed {
         Some(outcome) => format!("{}\n\n{}", outcome.seed_content, prompt),
@@ -6780,78 +5575,24 @@ pub fn apply_reseed_seed(prompt: String, reseed: Option<&ReseedOutcome>) -> Stri
     }
 }
 
-/// A successful automatic rebuild: the fresh session that was rotated in, and
-/// the seed (header + composed body) to deliver and store.
 pub struct ReseedOutcome {
     pub new_session_id: String,
     pub seed_content: String,
 }
 
-/// How a continuation resolved, and what reading chose it.
-///
-/// The refusal is decided deep inside the attempt while the `native_resume`
-/// boundary is built far outside it, so declining has to carry its reason back
-/// rather than collapsing to a bare `None`. That is what keeps the boundary's
-/// label and its detail set by the same branch that chose the operation.
-/// What was read about this continuation before anything was composed.
-///
-/// The three travel together because they are one snapshot of the same moment:
-/// how full the window is, how long the session has been quiet, and whether the
-/// provider still holds its prefix. Passing them as one value is what keeps the
-/// thread and digest attempts deciding from the same reading rather than each
-/// taking its own.
 #[derive(Debug, Clone, Copy)]
 struct ContinuationReadings {
-    /// The provider's own accounting of the last request, `(used, window)`.
     occupancy: Option<(i64, i64)>,
-    /// How long since this session's last event of any kind. Cosmetic: it tells
-    /// a rebuilt agent how much clock its verbatim turns were written before,
-    /// and reaches no decision.
     idle_secs: Option<i64>,
-    /// Whether the provider still holds this session's prefix.
     prefix_cache: PrefixCacheState,
-    /// Why the prefix reads cold, when it does; named in the rebuilt seed.
     cold_cause: Option<ColdCause>,
 }
 
 pub enum ReseedDecision {
-    /// A fresh session was rotated in; the caller spawns it and stores the seed.
-    /// `Some` names a rebuild that cache economics chose; `None` is a
-    /// window-pressure rebuild, which the clock had no part in and whose
-    /// boundary payload stays exactly what it has always been.
     Rebuilt(ReseedOutcome, Option<CacheDecision>),
-    /// The conversation continues natively. `Some` names a cold prefix that was
-    /// priced and kept; `None` is the ordinary warm continuation, which records
-    /// nothing new.
     NativeResume(Option<CacheDecision>),
 }
 
-/// Attempt the two automatic rebuilds an open session can undergo: the model's
-/// window is running out and something has to be given up (CAIRN-2534,
-/// CAIRN-4618), or the provider's prompt cache went cold and the bounded seed
-/// costs materially less than recreating the whole prefix (CAIRN-4757).
-///
-/// Fails open in every direction. A composition error, a missing measurement, or
-/// a failed rotation all return [`ReseedDecision::NativeResume`] with session
-/// state exactly as a native resume would have left it, because rotation is the
-/// last and only persisted mutation.
-///
-/// How long the session has been idle still reaches no viability decision. It
-/// enters here twice, and both are economic or cosmetic: `prefix_cache` prices
-/// the continuation, and `idle_secs` tells a rebuilt agent how much clock its
-/// verbatim turns were written before.
-///
-/// The digest is rendered from the prior history *before* any rotation or new
-/// event, so it can never contain itself.
-/// The account this continuation's launch will authenticate as, resolved before
-/// the cache reading so the reading prices the launch that actually happens.
-///
-/// Admission resolves the same identity later and would repin there; doing it
-/// here first means admission finds an available pin and returns early, so
-/// selection still runs once. A healthy pinned session is untouched: the
-/// resolution returns at its pin without writing or selecting anything.
-/// Resolution failure is logged and leaves the stored pin as the answer;
-/// admission keeps its own refusal.
 fn launch_account_for_continuation(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -6919,23 +5660,15 @@ pub fn attempt_session_reseed(
         cold_cause: prefix.cold_cause,
     };
 
-    // A thread is never finished, so it does not reseed from its whole
-    // transcript: it compacts, folding what its children settled into chapters.
     if thread_compaction_capability(owning_db, &job.id).is_enabled() {
         return attempt_thread_compaction(orch, owning_db, job, session, readings, target_backend);
     }
 
-    // One threshold answers one question — what fraction of a window a session
-    // may occupy before it gives something up — so an ordinary node reads the
-    // same setting a thread does rather than carrying a second knob that would
-    // drift from it.
     let threshold = orch.get_settings().thread_compact_threshold;
     match reseed_step(occupancy, threshold, prefix_cache) {
         ReseedStep::Resume => return ReseedDecision::NativeResume(None),
         ReseedStep::PriceColdRebuild => {}
         ReseedStep::RebuildForWindow => {
-            // `reseed_step` rebuilds for the window only on a reading, so a
-            // rebuild always has one to report.
             let (used, window) = occupancy.unwrap_or_default();
             let composed = match compose_forced_reseed(orch, owning_db, job, session) {
                 Ok(composed) => composed.with_cause(RebuildCause::Window {
@@ -6952,12 +5685,6 @@ pub fn attempt_session_reseed(
                 }
             };
 
-            // A successor that opens at or above the trigger rotates again on its
-            // first call, and so does its successor, forever. Rotating would only
-            // spend the conversation to buy the next rotation, so it is refused
-            // here, loudly. The seed budget makes this unreachable at default
-            // settings; this is what keeps a budget too large for its window from
-            // looping.
             let seed_tokens =
                 crate::resource_support::values::seed_tokens(composed.framed()) as i64;
             if window_pressure_reached(Some((seed_tokens, window)), threshold) {
@@ -7001,18 +5728,10 @@ pub fn attempt_session_reseed(
                 &session.id[..session.id.len().min(8)],
                 &outcome.new_session_id[..outcome.new_session_id.len().min(8)],
             );
-            // Window pressure, not economics: no cache reading participated, so the
-            // boundary records none.
             return ReseedDecision::Rebuilt(outcome, None);
         }
     }
 
-    // Past the horizon the two continuations differ only in what they send, so
-    // both sides are measured before either is chosen. The baseline is what
-    // native resume makes the provider recreate; the seed is what the rebuild
-    // would send instead — the budgeted seed, framed, the very string rotation
-    // delivers below. Composing at all costs a transcript read, which is why
-    // nothing above this line pays for it.
     let prefix_bytes = match verbatim_prefix_bytes(orch.resources(), owning_db, &job.id) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return ReseedDecision::NativeResume(None),
@@ -7083,8 +5802,6 @@ pub fn attempt_session_reseed(
     }
 }
 
-/// Record, in the log and on the session's transcript, a window-pressure
-/// rotation refused because its seed would not relieve the pressure.
 fn refuse_window_rotation(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7154,21 +5871,12 @@ fn latest_run_for_session(owning_db: &Arc<LocalDb>, session_id: &str) -> Option<
     .flatten()
 }
 
-/// A forced reseed's seed, composed but not yet applied.
-///
-/// This is the whole read-only half of [`force_session_reseed`]: everything up to
-/// the rotation that makes it durable. It exists as its own value so the size an
-/// operator is shown before pressing the action and the seed the action actually
-/// delivers are measurements of one construction, not two that can drift apart.
 enum ComposedReseed {
-    /// A thread compacts. The composition also carries the accounting its
-    /// generation record needs, so applying it costs no second composition.
     Thread {
         seed: Box<crate::resource_support::values::ThreadSeed>,
         idle_secs: Option<i64>,
         framed: String,
     },
-    /// Any other node reseeds from its budgeted node seed.
     Node {
         seed: crate::resource_support::values::NodeSeed,
         framed: String,
@@ -7176,16 +5884,12 @@ enum ComposedReseed {
 }
 
 impl ComposedReseed {
-    /// The seed content exactly as rotation would deliver and store it: framing
-    /// header first, then the composed body.
     fn framed(&self) -> &str {
         match self {
             ComposedReseed::Thread { framed, .. } | ComposedReseed::Node { framed, .. } => framed,
         }
     }
 
-    /// The same seed reframed with the line naming why an automatic rebuild
-    /// happened, so what is priced and delivered is what the agent reads.
     fn with_cause(self, cause: RebuildCause) -> Self {
         match self {
             ComposedReseed::Thread {
@@ -7210,10 +5914,7 @@ impl ComposedReseed {
     }
 }
 
-/// Why a forced reseed could not be composed.
 enum ComposeRefusal {
-    /// An ordinary node with no transcript to digest. Distinct from a failure:
-    /// there is nothing to carry, rather than something that could not be read.
     NoTranscript,
     Failed(String),
 }
@@ -7235,10 +5936,6 @@ impl From<ComposeRefusal> for String {
     }
 }
 
-/// Whether a fork of `parent` can replay `source_backend_id`. False only for
-/// a Claude parent whose native transcript is in none of Cairn's Claude stores
-/// (transcript retention removed it, or it never reached disk); every other
-/// backend forks as before.
 fn fork_source_present(orch: &Orchestrator, parent: &Session, source_backend_id: &str) -> bool {
     if parent.backend != crate::backends::CLAUDE_FAMILY_BACKEND {
         return true;
@@ -7256,9 +5953,6 @@ fn warn_fork_transcript_missing(parent: &Session, successor_id: &str) {
     );
 }
 
-/// The seed `successor_id` starts from in place of `parent`'s native
-/// conversation, or `None` when the job has no history to carry and the
-/// successor starts fresh.
 fn compose_successor_seed(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7276,8 +5970,6 @@ fn compose_successor_seed(
     }
 }
 
-/// The `digest_reseed` boundary of a successor of closed work that starts on a
-/// seed instead of a fork, naming the missing transcript when that is why.
 fn closed_work_boundary(
     backend: String,
     outcome: &ReseedOutcome,
@@ -7291,10 +5983,6 @@ fn closed_work_boundary(
     }
 }
 
-/// Write a launch's session boundary, then its seed as a collapsible
-/// `user:seed` event, both at the launch's `now` and ahead of its opening
-/// input: chronological readers order by `(created_at, rowid)`, so the divider
-/// and the seed sort before the events they open.
 fn record_reseed_markers(
     orch: &Orchestrator,
     run_id: &str,
@@ -7327,10 +6015,6 @@ fn record_reseed_markers(
     Ok(())
 }
 
-/// A first launch prepared to fork, checked against the disk outside the
-/// preparing transaction: a Claude source whose transcript is gone starts the
-/// session fresh on a digest seed instead, with the boundary that says why.
-/// Every other start is returned as it was.
 fn first_launch_fork_fallback(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7380,21 +6064,13 @@ fn first_launch_fork_fallback(
     ))
 }
 
-/// Compose the seed a forced digest resume would deliver, without mutating
-/// anything. Fails rather than returning a partial seed, exactly as the automatic
-/// reseed paths do.
 fn compose_forced_reseed(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
     session: &Session,
 ) -> Result<ComposedReseed, ComposeRefusal> {
-    // An operator forcing a digest resume on a thread gets the thread's own seed
-    // shape; there is only one way to reconstruct a thread's context.
     if thread_compaction_capability(owning_db, &job.id).is_enabled() {
-        // A thread that has never run (pinned to another provider before its
-        // first turn) has nothing to carry, exactly as an ordinary node with no
-        // rows: it rotates without a seed rather than refusing its first turn.
         let seed = compose_thread_seed_blocking(orch, owning_db, job).map_err(|error| {
             thread_seed_refusal(error, job_event_rows_exist(owning_db, &job.id))
         })?;
@@ -7413,8 +6089,6 @@ fn compose_forced_reseed(
         });
     }
 
-    // The same budget a thread seed is held to: one budget answers how large a
-    // rebuilt session may start, whatever kind of node it is.
     let budget = seed_policy_for_job(orch, owning_db, job).budget_tokens;
     let composed = {
         let db = owning_db.clone();
@@ -7424,11 +6098,6 @@ fn compose_forced_reseed(
             .map_err(ComposeRefusal::Failed)?
     };
     let Some(seed) = composed.filter(|seed| !seed.content.trim().is_empty()) else {
-        // A read error already refused above, but an empty digest is still not
-        // evidence of an empty history: the loader skips run rows whose id does
-        // not parse, and rows can render to nothing. Only a direct count of the
-        // job's event rows can say there is nothing to carry; anything else
-        // fails closed.
         return Err(empty_digest_refusal(job_event_rows_exist(
             owning_db, &job.id,
         )));
@@ -7439,9 +6108,6 @@ fn compose_forced_reseed(
     })
 }
 
-/// What a thread seed that could not be composed means, given a direct read of
-/// whether the job has any event rows: none is an empty history, and anything
-/// else keeps the composition's own error.
 fn thread_seed_refusal(error: String, event_rows_exist: Result<bool, String>) -> ComposeRefusal {
     match event_rows_exist {
         Ok(false) => ComposeRefusal::NoTranscript,
@@ -7449,10 +6115,6 @@ fn thread_seed_refusal(error: String, event_rows_exist: Result<bool, String>) ->
     }
 }
 
-/// What an empty digest rendering means, given a direct read of whether the job
-/// has any event rows at all. Only a successful read that found none is an
-/// empty history; rows the renderer could not turn into content, or a read that
-/// failed, are a failure to compose.
 fn empty_digest_refusal(event_rows_exist: Result<bool, String>) -> ComposeRefusal {
     match event_rows_exist {
         Ok(false) => ComposeRefusal::NoTranscript,
@@ -7466,10 +6128,6 @@ fn empty_digest_refusal(event_rows_exist: Result<bool, String>) -> ComposeRefusa
     }
 }
 
-/// Whether any of the job's runs carries an event row, read so a failure is an
-/// error rather than an empty answer. An archived run's rows are in its history
-/// pack, not the hot table, so it counts as having a transcript: an archived
-/// job is never read as an empty history.
 fn job_event_rows_exist(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     let db = owning_db.clone();
     let job_id = job_id.to_string();
@@ -7503,13 +6161,10 @@ pub fn force_session_reseed(
         target_backend,
         boundary,
     };
-    // Construct the complete seed before any process or session mutation.
     let composed = compose_forced_reseed(orch, owning_db, job, session)?;
     apply_composed_reseed(orch, owning_db, job, session, composed, rotation)
 }
 
-/// Apply an already-composed forced reseed: compact a thread, or rotate an
-/// ordinary node onto its node seed.
 fn apply_composed_reseed(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7518,8 +6173,6 @@ fn apply_composed_reseed(
     composed: ComposedReseed,
     rotation: Rotation<'_>,
 ) -> Result<ReseedOutcome, String> {
-    // A thread's compaction generation records why it was rebuilt. Every
-    // forced reseed but an unconfirmed start is recorded as the operator's.
     let trigger = match rotation.reason {
         RotationReason::UnconfirmedStart => CompactionTrigger::UnconfirmedStart,
         _ => CompactionTrigger::Manual,
@@ -7545,14 +6198,6 @@ fn apply_composed_reseed(
     }
 }
 
-/// Stop the live process and rotate to a fresh session carrying `seed_content`.
-///
-/// The one mutating half of every reseed, thread or not. Rotation is the last
-/// and only persisted step, so any failure before it leaves session state
-/// exactly as a native resume would have.
-///
-/// An operator Compact's `boundary` is written by the rotation transaction
-/// itself, measured from the seed it is about to deliver.
 fn rotate_with_seed(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7569,19 +6214,11 @@ fn rotate_with_seed(
     })
 }
 
-/// A successor for a session whose first launch never confirmed, and the seed
-/// it starts from when there was anything to compose.
 struct UnconfirmedStartRotation {
     new_session_id: String,
     seed: Option<String>,
 }
 
-/// Replace a session whose provider was launched under its id but never
-/// confirmed it. A thread gets its thread seed and any other node its node seed,
-/// as a forced reseed would. A node with no transcript rotates without a seed:
-/// the provider holds no conversation worth carrying, and the successor's fresh
-/// launch assembles its first prompt exactly as a retry would have, under a new
-/// id. Any other composition failure is returned with session state untouched.
 fn rotate_unconfirmed_start(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7627,9 +6264,6 @@ fn rotate_unconfirmed_start(
     }
 }
 
-/// Whether `session` carries the unconfirmed-launch mark on a backend whose
-/// fresh start claims Cairn's session id. A read failure reads as unmarked,
-/// which keeps today's same-id retry.
 fn session_has_unconfirmed_spawned_launch(owning_db: &Arc<LocalDb>, session: &Session) -> bool {
     if session.backend_id.is_some()
         || !crate::backends::backend_for_name(Some(&session.backend))
@@ -7653,12 +6287,6 @@ fn session_has_unconfirmed_spawned_launch(owning_db: &Arc<LocalDb>, session: &Se
     })
 }
 
-/// Stop the session's live process, if any, and rotate the job onto a fresh
-/// successor session. Returns the successor's id.
-///
-/// Every rotation cause enters here, carried by one [`Rotation`]. An operator
-/// Compact's boundary is written by the rotation transaction itself, as a
-/// `digest_reseed` of `seed_bytes`, the seed the successor is about to receive.
 fn rotate_job_onto_successor(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7670,8 +6298,6 @@ fn rotate_job_onto_successor(
     rotate_job_onto_successor_adopting(orch, owning_db, job, session, rotation, seed_bytes, None)
 }
 
-/// [`rotate_job_onto_successor`], moving the job's pending head turn
-/// `adopt_pending_turn` onto the successor in the rotation's own transaction.
 fn rotate_job_onto_successor_adopting(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7681,8 +6307,6 @@ fn rotate_job_onto_successor_adopting(
     seed_bytes: usize,
     adopt_pending_turn: Option<&str>,
 ) -> Result<String, String> {
-    // The caller holds the job launch lock through rotation. Admission owns a
-    // prepared launch after its in-memory claim drops, until registration.
     if let Some(run_id) = orch.claimed_launch_run(&job.id) {
         let on_session = run_db({
             let db = owning_db.clone();
@@ -7713,8 +6337,6 @@ fn rotate_job_onto_successor_adopting(
             if awaiting.is_some() || Arc::ptr_eq(&db, &local) {
                 return Ok::<_, String>(awaiting);
             }
-            // Team runs live in their replica, but prepared launch packets and
-            // the admission ledger are runner-local.
             cairn_core_base::storage::awaiting_launch_run_for_session(&local, &session_id)
                 .await
                 .map_err(|error| error.to_string())
@@ -7745,9 +6367,6 @@ fn rotate_job_onto_successor_adopting(
         }
     });
     if let Some(old_run) = orch.process_state.find_process_by_session(&session.id) {
-        // Rotation ends the old physical process even though the logical job
-        // continues. Release its provider-runtime claim before dropping the
-        // retained handle, then let the successor acquire its own generation.
         if !crate::orchestrator::lifecycle::release_and_stop_process(orch, &old_run) {
             return Err(format!(
                 "Cannot rotate session: failed to release process {old_run}"
@@ -7760,11 +6379,6 @@ fn rotate_job_onto_successor_adopting(
         let session = session.clone();
         let job_id = job.id.clone();
         let emitter = orch.services.emitter.clone();
-        // The successor inherits the source backend unless a switch was actually
-        // requested — the same rule `rotate_session` applies. Defaulting to
-        // Claude instead would move a Codex session onto Claude whenever the
-        // caller had no desired backend to name (nothing to compare against),
-        // which is reachable now that a cold Codex prefix can rebuild.
         let target_backend = target_backend.unwrap_or(&session.backend).to_string();
         async move {
             crate::sessions::queries::rotate_job_session_with_backend(
@@ -7784,19 +6398,13 @@ fn rotate_job_onto_successor_adopting(
     Ok(new_session.id)
 }
 
-/// How a reseed rotates its session: why, onto which backend, and, for an
-/// operator Compact, the boundary the rotation transaction itself writes.
 #[derive(Clone, Copy)]
 struct Rotation<'a> {
     reason: RotationReason,
-    /// `None` keeps the source session's backend.
     target_backend: Option<&'a str>,
     boundary: Option<&'a OperatorBoundary>,
 }
 
-/// Whether this job's session compacts as a thread. One resolution point, in
-/// `crate::threads`; a failure to resolve reads as "not a thread", which keeps
-/// the ordinary path.
 pub fn thread_compaction_capability(owning_db: &Arc<LocalDb>, job_id: &str) -> ThreadCompaction {
     let db = owning_db.clone();
     let job_id = job_id.to_string();
@@ -7806,15 +6414,6 @@ pub fn thread_compaction_capability(owning_db: &Arc<LocalDb>, job_id: &str) -> T
     .unwrap_or(ThreadCompaction::Disabled)
 }
 
-/// Warn that a provider compacted a thread's session on its own, and answer
-/// the warning, or `None` for a job that does not compact as a thread.
-///
-/// A thread carries its history forward through its own rebuild, which fires
-/// at `thread_compact_threshold` of the window. A provider compaction that
-/// lands first replaces the conversation with the provider's generic summary,
-/// and the thread's arc is never carried forward. Nothing is rebuilt after the
-/// fact; this warning is how a CLI change that moves the provider's compaction
-/// below Cairn's threshold gets noticed.
 pub(crate) fn warn_native_thread_compaction(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7847,11 +6446,6 @@ pub(crate) fn warn_native_thread_compaction(
     Some(warning)
 }
 
-/// The session's live context occupancy, as the provider last reported it.
-///
-/// `None` — no snapshot yet, an unrecognized model, a backend catalog without a
-/// window — leaves a warm session alone rather than guessing at a number this
-/// lossy a decision turns on.
 pub fn session_occupancy(orch: &Orchestrator, session_id: &str) -> Option<(i64, i64)> {
     let orch = orch.clone();
     let session_id = session_id.to_string();
@@ -7889,8 +6483,6 @@ fn compose_thread_seed_blocking(
     })
 }
 
-/// The seed policy `job`'s rebuilt session is composed under: its agent
-/// snapshot's override where it carries one, the workspace setting otherwise.
 fn seed_policy_for_job(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7923,19 +6515,6 @@ fn seed_policy_for_job(
     }
 }
 
-/// Compose a thread's seed, decide whether this continuation compacts, and apply
-/// it if so.
-///
-/// Composition is read-only and happens only once a reading has already decided
-/// a rebuild is on the table — the window is running out, or the prefix has gone
-/// cold. On the overwhelmingly common continuation both readings say no and this
-/// costs one cached lookup, where it used to compose an entire thread seed on
-/// every wake and throw it away.
-///
-/// The two triggers are guarded differently, because they are different
-/// obligations. Capacity has to give something up whatever it costs, so it asks
-/// only that the compaction replace *something*. Expiry has a choice, so it must
-/// show the saving before it spends the thread's continuity on one.
 fn attempt_thread_compaction(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -7960,8 +6539,6 @@ fn attempt_thread_compaction(
     let seed = match compose_thread_seed_blocking(orch, owning_db, job) {
         Ok(seed) => seed,
         Err(error) => {
-            // Fail open, exactly as the ordinary reseed attempt does: the old
-            // session and its current pointer stay usable.
             log::warn!(
                 "Thread seed composition failed for job {}; resuming natively: {error}",
                 &job.id[..job.id.len().min(8)]
@@ -7971,9 +6548,6 @@ fn attempt_thread_compaction(
     };
 
     let uncaused = build_thread_seed_content(&seed.content, idle_secs, None);
-    // A rotation that replaces nothing folds no history and spends the thread's
-    // continuity for it, so it is worse than doing nothing whatever triggered it.
-    // A continuity guard, not an economic one: no saving buys past it.
     if seed.source_bytes == 0 {
         return ReseedDecision::NativeResume(if capacity {
             None
@@ -7982,10 +6556,7 @@ fn attempt_thread_compaction(
         });
     }
 
-    // Capacity carries no cache decision: the clock had no part in choosing it,
-    // so its boundary payload stays exactly what it has always been.
     let (trigger, rotation_reason, cache_decision, prefix_bytes, framed) = if capacity {
-        // `capacity` holds only on a reading.
         let (used, window) = occupancy.unwrap_or_default();
         let cause = RebuildCause::Window {
             used,
@@ -8001,12 +6572,6 @@ fn attempt_thread_compaction(
             build_thread_seed_content(&seed.content, idle_secs, Some(&line)),
         )
     } else {
-        // The denominator is what native resume actually re-sends, measured the
-        // same way the digest path measures it. Deliberately NOT derived from
-        // `source_bytes`: that field is the dropped turns rendered through the
-        // seed's OWN digest projection, which already elides tool-result bodies,
-        // so pricing against it would compare a seed with a seed and hide most
-        // of what a compaction actually saves.
         let prefix_bytes = match verbatim_prefix_bytes(orch.resources(), owning_db, &job.id) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return ReseedDecision::NativeResume(None),
@@ -8073,29 +6638,14 @@ fn attempt_thread_compaction(
     }
 }
 
-/// A compaction that has been decided on: what to send, why, and the reading
-/// that caused it. Travelling together is what keeps them consistent — the bytes
-/// the generation records are the bytes rotation delivers, and the occupancy the
-/// log reports is the occupancy the decision turned on.
 struct DecidedCompaction {
     seed: crate::resource_support::values::ThreadSeed,
-    /// The seed exactly as it will be delivered, header and bridge line applied.
     framed: String,
     trigger: CompactionTrigger,
     occupancy: Option<(i64, i64)>,
-    /// What native resume would have re-sent, when the trigger measured it.
     prefix_bytes: Option<i64>,
 }
 
-/// Persist the generation, then rotate.
-///
-/// Order matters: the marks a seed folded into chapters are consumed in the same
-/// transaction that records the chapters, before any session moves, because the
-/// seed must be on record by the time it can reach an agent. The generation
-/// records the session it was composed from, and rotation is what makes it
-/// applied — so a rotation that fails leaves it pending, its marks still
-/// eligible and its chapters still unclaimed, and the next continuation decides
-/// exactly as it would have if this attempt had never happened.
 fn apply_thread_compaction(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -8147,8 +6697,6 @@ fn apply_thread_compaction(
 
     let outcome = rotate_with_seed(orch, owning_db, job, session, framed, rotation)?;
 
-    // Occupancy rides in the log line because it is what the warm decision turns
-    // on; the byte counts describe what the rebuild did, never why it happened.
     let occupancy = match occupancy {
         Some((used, window)) if window > 0 => {
             format!("{used}/{window} tokens ({}%)", used * 100 / window)
@@ -8172,24 +6720,15 @@ fn apply_thread_compaction(
     Ok(outcome)
 }
 
-/// Outcome of reconciling a reusable process against the job's requested model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReuseDecision {
-    /// The live process already matches (or can serve) the requested model — reuse it.
     Reuse,
-    /// The live process cannot serve the requested model and must be restarted.
     Restart,
 }
 
-/// Reconcile a reusable process against the session's durable account pin.
-///
-/// The refusal a continuation returns when the process left under a closed run
-/// could not be stopped.
 pub(crate) const CLOSED_RUN_PROCESS_NOT_STOPPED: &str =
     "a process is still registered under a closed run and could not be stopped";
 
-/// Whether the run row a registered process is held under has already closed
-/// (`exited` or `crashed`). A missing row is not evidence of closure.
 fn run_row_is_closed(db: &Arc<LocalDb>, run_id: &str) -> Result<bool, String> {
     let status = run_db({
         let db = db.clone();
@@ -8203,9 +6742,6 @@ fn run_row_is_closed(db: &Arc<LocalDb>, run_id: &str) -> Result<bool, String> {
     Ok(matches!(status.as_deref(), Some("exited" | "crashed")))
 }
 
-/// A process's provider credentials are immutable after spawn, so a moved pin
-/// can only be honoured by a cold restart, and only an idle child may be
-/// evicted for one.
 pub fn ensure_reused_process_account(
     process_state: &crate::agent_process::process::AgentProcessState,
     run_id: &str,
@@ -8226,38 +6762,19 @@ pub fn ensure_reused_process_account(
     }
 }
 
-/// Reconcile a reusable warm/active process against the job's requested model.
-///
-/// `jobs.model` and the model recorded on the live process (`RunHandle.model`,
-/// set at startup) are the source of truth. By the time this runs, any
-/// cross-backend change has already been handled by session rotation in
-/// `continue_job_impl`, so a process found for the current session is guaranteed
-/// to be on the right backend — only the model can differ here.
-///
-/// A model change resolves to `Restart` rather than an in-place `set_model`. A
-/// live switch is not trusted: for Claude the accept/reject arrives later as an
-/// async control response, so reusing the process immediately would risk running
-/// the next turn on a stale model and recording a model the process never
-/// confirmed. Restart (cold resume of the same session with the new model) is
-/// deterministic. If a restart would be required but the process is not idle,
-/// returns an error rather than killing an active or host-blocked turn.
 pub fn ensure_reused_process_model(
     process_state: &crate::agent_process::process::AgentProcessState,
     run_id: &str,
     desired_model: Option<&str>,
 ) -> Result<ReuseDecision, String> {
-    // No requested model → nothing to reconcile; reuse as-is.
     let Some(desired) = desired_model else {
         return Ok(ReuseDecision::Reuse);
     };
 
-    // Already serving the requested model → reuse.
     if process_state.get_model(run_id).as_deref() == Some(desired) {
         return Ok(ReuseDecision::Reuse);
     }
 
-    // Model diverged → restart deterministically, but refuse to tear down a
-    // process that is mid-turn or host-blocked.
     match process_state.get_occupancy(run_id) {
         Some(crate::agent_process::process::RunOccupancy::Idle) | None => {
             log::info!(
@@ -8459,7 +6976,6 @@ pub fn reconcile_stale_active_turn_for_continue_for_test(
     reconcile_stale_active_turn_for_continue(orch, job_id, session_id)
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 #[cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub mod testing {
@@ -8492,10 +7008,6 @@ pub mod testing {
         .build()
     }
 
-    /// Registers a process for each launch and serves its turn, so a cold
-    /// continuation completes its admission without a real provider. Like the
-    /// Claude backend, it writes the launch's opening line through a
-    /// `ClaudeControl`, here into the stdin it holds.
     #[derive(Default)]
     pub struct RegisteringBackend(pub Arc<Mutex<Vec<u8>>>);
 
@@ -8610,8 +7122,6 @@ pub mod testing {
         }
     }
 
-    /// Assert the reason appears once on exactly the turn and run that refused
-    /// it, rather than on an unbound event or a successor.
     #[cfg(test)]
     pub(crate) async fn assert_exact_delivery_refusal(
         orch: &Orchestrator,
@@ -8657,8 +7167,6 @@ pub mod testing {
         );
     }
 
-    /// A Claude job whose last turn completed and whose process is gone, so its
-    /// next continuation launches cold through ordinary admission.
     pub async fn idle_cold_job(name: &str) -> Orchestrator {
         let orch = test_orchestrator(migrated_test_db(name).await);
         orch.db.local.execute_script(
@@ -8681,8 +7189,6 @@ pub mod testing {
         orch
     }
 
-    /// A direct message to `j` from `sender_run_id` (`None` is a human), with
-    /// the push its delivery creates.
     pub async fn direct_message(orch: &Orchestrator, id: &str, sender_run_id: Option<&str>) {
         orch.db
             .local
@@ -8720,8 +7226,6 @@ pub mod testing {
         .unwrap();
     }
 
-    /// Resume `j` cold and return its admission row's priority and the origin
-    /// its prepared launch recorded.
     pub async fn continue_cold(
         orch: &Orchestrator,
         message: Option<&'static str>,
@@ -8758,7 +7262,6 @@ pub mod testing {
             .expect("a cold continuation enqueues an admission row")
     }
 
-    /// Records every byte a test process's stdin receives.
     #[derive(Clone)]
     pub struct CapturedStdin(pub Arc<Mutex<Vec<u8>>>);
 
@@ -8772,8 +7275,6 @@ pub mod testing {
         }
     }
 
-    /// The admission row of the job's newest prepared launch, once it has left
-    /// the queue: its state and failure detail.
     pub async fn settled_admission(orch: &Orchestrator) -> (String, Option<String>) {
         use cairn_core_base::storage::RowExt as _;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -8800,9 +7301,6 @@ pub mod testing {
         }
     }
 
-    /// A node with exactly one provider request on record, at `t = 0`. Later
-    /// events are added by each test to say what does and does not refresh the
-    /// prompt-cache horizon measured from it.
     pub async fn node_with_a_provider_request(
         name: &str,
     ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
@@ -8832,8 +7330,6 @@ pub mod testing {
         name: &str,
     ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
         let (orch, db) = node_with_a_provider_request(name).await;
-        // Eight results past `COLD_RESEED_MIN_PREFIX_BYTES` together, so a cold
-        // rebuild is priced on its ratio rather than refused on size.
         let body = "tool output line that a resumed conversation would re-send\n".repeat(480);
         let data = serde_json::json!({ "toolResult": body, "toolName": "run" }).to_string();
         for index in 0..8i64 {
@@ -8849,9 +7345,6 @@ pub mod testing {
         (orch, db)
     }
 
-    /// The prefix cache state this node's session is in at `now`, read the way
-    /// the continuation path reads it — through the freshness query, not a value
-    /// the test made up.
     pub async fn cache_state_at(
         db: &Arc<cairn_core_base::storage::LocalDb>,
         now: i64,
@@ -8866,10 +7359,6 @@ pub mod testing {
         )
     }
 
-    /// A job held at a provider limit and failed over: the session is now pinned
-    /// to `acct-b`, while its last provider request, seconds ago, ran on
-    /// `acct-a`. The held turn issued a tool call whose result is on record; a
-    /// `heavy` transcript carries enough tool output for a digest to pay.
     pub async fn failed_over_node(
         name: &str,
         heavy: bool,
@@ -8901,8 +7390,6 @@ pub mod testing {
             "toolUses": [{"id": "tu-held", "name": "run", "input": {"command": "bun run check:held-turn-marker"}}],
         });
         let body = if heavy {
-            // On its own past `COLD_RESEED_MIN_PREFIX_BYTES`, so the rebuild is
-            // priced on its ratio rather than refused on size.
             "held-turn tool output a resumed conversation would re-send\n".repeat(3_000)
         } else {
             "held-turn tool output\n".to_string()
@@ -8994,9 +7481,6 @@ mod tests {
     pub use super::testing::*;
     use super::{authored_resume_text, join_resume_messages, ResumeMessage};
 
-    /// A Claude fork replays its source's record, so it is chosen only while
-    /// that record is in one of Cairn's stores; a Codex parent keeps forking
-    /// whatever the Claude stores hold, and a refused fork's boundary says why.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_claude_fork_needs_its_transcript_on_disk() {
         const SOURCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -9050,9 +7534,6 @@ mod tests {
         let intent = super::ContinuationIntent::ForceDigestReseed {
             reason: Some("session_unresolvable".into()),
         };
-        // A thread opening's message survives the hold; a person nobody
-        // verified brings no operator goal, and a hold without one stays the
-        // payload it always was.
         let unattributed = serde_json::to_value(super::HeldContinuation::capture(
             Some(ResumeMessage::authored("hello")),
             Some(&super::ResumeContext::default()),
@@ -9070,8 +7551,6 @@ mod tests {
         let decoded: super::HeldContinuation =
             serde_json::from_str(&serde_json::to_string(&held).unwrap()).unwrap();
         assert_eq!(decoded.message_cites.as_deref(), Some(""));
-        // A hold joining Cairn's notice with authored words keeps, across its
-        // serialization, only the authored part to resolve.
         let (text, cites) = join_resume_messages(
             ResumeMessage::cairn("Denied by cairn://p/prj/1/1/parent: a write"),
             ResumeMessage::authored("compare with cairn://p/prj/3"),
@@ -9141,8 +7620,6 @@ mod tests {
             ).await.map_err(|e| e.to_string())?;
             Ok::<_, String>(db)
         }).unwrap();
-        // These are the durable answers left by the settlement-mutex orderings.
-        // Exercise the launch consumer, not just the lower-level list renderer.
         for (end_reason, read_reason, expect_note) in [
             ("provider_failure", PROCESS_LOST_REASON, true),
             ("provider_failure", USER_STOP_REASON, true),
@@ -9263,8 +7740,6 @@ mod tests {
         );
         assert_eq!(boundaries[0].raw()["model"], "fable");
         assert_eq!(boundaries[1].raw()["seedBytes"], 200);
-        // A reason is written only where one was given, so every existing
-        // boundary payload stays byte-identical.
         for boundary in &boundaries {
             assert!(boundary.raw().get("reason").is_none());
         }
@@ -9339,10 +7814,6 @@ mod tests {
         assert_eq!(head.state, crate::models::TurnState::Cancelled);
         assert!(!crate::messages::delivery::head_turn_active_sync(&db, "j"));
     }
-    /// The cairn/4710/4742/4908 leak: a push arriving seconds after a merge
-    /// nudged a `complete` builder whose session the merge had closed. The launch
-    /// refused, but only after writing a follow-up turn and `running`. Refused
-    /// now, it writes nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closed_session_refuses_before_writing_a_turn_or_running() {
         let orch = test_orchestrator(migrated_test_db("closed-session-refusal").await);
@@ -9384,9 +7855,6 @@ mod tests {
             "a refused launch never writes the job running"
         );
     }
-    /// A cancelled job seeded with the shape older builds left behind: its
-    /// current session still `open`, with `session_status`/`terminal_reason`
-    /// overriding that when given.
     async fn cancelled_job(
         file: &str,
         session_status: &str,
@@ -9412,10 +7880,6 @@ mod tests {
         .unwrap();
         (orch, db)
     }
-    /// The funnel's Running write refuses Cancelled to Running, but a failed
-    /// write there is only logged, so a cancelled job holding an open session
-    /// used to launch anyway. The shared predicate refuses it first, and nothing
-    /// is written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_job_with_an_open_session_is_refused_before_any_write() {
         let (orch, db) = cancelled_job("cancelled-open-session-refusal", "open", None).await;
@@ -9453,8 +7917,6 @@ mod tests {
             "the job stays cancelled"
         );
     }
-    /// An empty digest rendering is not an empty history. Only a successful read
-    /// that found no event rows may rotate a session without a seed.
     #[test]
     fn a_thread_with_no_rows_rotates_without_a_seed() {
         assert!(matches!(
@@ -9485,9 +7947,6 @@ mod tests {
             super::ComposeRefusal::Failed(_)
         ));
     }
-    /// Archiving drains a job's hot events into its history pack. The job still
-    /// has a transcript, so an empty digest of it must read as a failure to
-    /// render, never as an empty history that rotates without a seed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_archived_job_is_never_read_as_an_empty_history() {
         use cairn_core_base::storage::history_pack::testing::{
@@ -9521,8 +7980,6 @@ mod tests {
         assert_eq!(exists("job-1").await, Ok(true));
         assert_eq!(exists("no-such-job").await, Ok(false));
     }
-    /// An operator's composer send to an idle session is admitted ahead of
-    /// background work, and its prepared launch says why.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_operator_message_to_an_idle_cold_session_enqueues_urgent() {
         let orch = idle_cold_job("origin-operator-composer").await;
@@ -9541,10 +7998,6 @@ mod tests {
             (0, "background".to_string())
         );
     }
-    /// A resume whose pushes cannot be rendered still delivers them, each as
-    /// its canonical address, and never opens on the contentless continuation.
-    /// This test binary's resource port panics on any call, so the direct
-    /// message's references block panics mid-render.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_push_that_cannot_render_is_delivered_as_its_address() {
         use cairn_core_base::storage::RowExt as _;
@@ -9605,8 +8058,6 @@ mod tests {
             "the push is stamped to this turn"
         );
     }
-    /// The turn-end idle flush owns a rousing push left pending on an idle job:
-    /// it resumes the job, and the new turn carries and stamps the push.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_idle_flush_resumes_a_job_with_a_pending_rousing_push() {
         use cairn_core_base::storage::RowExt as _;
@@ -9649,8 +8100,6 @@ mod tests {
             .unwrap();
         assert_eq!(carrying_turn, Some(turn_id));
     }
-    /// The same ownership on the warm path: an idle job whose process is still
-    /// alive is resumed in that process, and the push reaches its stdin.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_idle_flush_delivers_a_pending_rousing_push_to_the_warm_process() {
         let orch = test_orchestrator(migrated_test_db("idle-flush-warm").await);
@@ -9720,9 +8169,6 @@ mod tests {
             written.contains(&format!("Attention update (wake): {content_ref}")),
             "{written}"
         );
-        // This job has no issue, so its briefing carries no operator-visible
-        // item and the carrying event is the internal `attention:delivery`
-        // (`push_event_type`); either way it is the event that carried the push.
         let carrying_turn = db
             .query_text(
                 "SELECT e.turn_id FROM attention_pushes p JOIN events e ON e.id=p.delivered_event_id
@@ -9830,8 +8276,6 @@ mod tests {
         }
     }
 
-    /// A resume that cannot read its pending pushes fails before stamping
-    /// anything, rather than opening on the contentless continuation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resume_that_cannot_read_its_pushes_is_refused() {
         let orch = idle_cold_job("push-read-failure").await;
@@ -9880,8 +8324,6 @@ mod tests {
             .unwrap();
         assert_eq!(stored, Some(0), "no continuation or carrying event");
     }
-    /// A machinery resume (an owned-wait resolution, a delegation result) carries
-    /// its text in memory. Carrying a message does not make it the operator's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_machinery_resume_carrying_a_message_enqueues_ordinary() {
         let orch = idle_cold_job("origin-machinery-resume").await;
@@ -9898,11 +8340,6 @@ mod tests {
             (0, "background".to_string())
         );
     }
-    /// cairn/5050: an automatic retry reserves its turn `running` before it
-    /// launches, so an operator message arriving meanwhile queues as steering
-    /// instead of launching the same turn again. A retry whose process is gone
-    /// launches cold through admission, which must start the turn the retry
-    /// reserved rather than withdraw it as no longer launchable.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cold_automatic_retry_starts_the_turn_it_reserved() {
         use cairn_core_base::storage::RowExt as _;
@@ -10053,10 +8490,6 @@ mod tests {
              INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,ended_at,updated_at) VALUES('t1','s1','r1','j',1,'yielded','initial',1,1,1,1);
              UPDATE jobs SET current_turn_id='t1' WHERE id='j';",
         ).await.unwrap();
-        // The head turn is terminal because that is the only shape a followup can
-        // be created from: a non-terminal head is refused by `create_turn_conn`,
-        // so a `running` t1 here would abort the test before it reached the
-        // rotation it exists to check.
         let successor = super::create_followup_turn(
             &orch,
             "s1",
@@ -10186,14 +8619,6 @@ mod tests {
             Some(1000)
         );
     }
-    /// Mixed provenance at the seam where it actually mixes (CAIRN-4608): the
-    /// operator's own queued text and a passive child catch-up reach one prompt,
-    /// and each keeps its own. The queued block IS the operator speaking to this
-    /// node, carried verbatim with no attribution sentence wrapped around it; the
-    /// push block carries the attribution the catch-up digest resolved for the
-    /// child it is about. Separate sections, in that order, neither inside the
-    /// other — which is what keeps a thread from reading a child's `^` as its own
-    /// unanswered message.
     #[test]
     fn queued_operator_text_and_a_child_catchup_keep_their_own_provenance() {
         let child_block =
@@ -10227,23 +8652,17 @@ mod tests {
     }
     #[test]
     fn empty_resume_falls_back_to_the_synthetic_continuation() {
-        // Second construction site: every part came back empty, so the assembled
-        // prompt is Cairn's own continuation text rather than a bare directive.
         let prompt = assemble_resume_prompt(None, None, "", None, None);
         assert_eq!(prompt, SYNTHETIC_CONTINUATION_PROMPT);
     }
     #[test]
     fn resume_without_operator_content_is_synthetic() {
-        // First construction site: no message, no queued follow-up, no attention
-        // push — Cairn is waking the job on its own.
         let trigger = resolve_resume_trigger(None, false, false);
         assert!(trigger.synthetic);
         assert_eq!(trigger.message, SYNTHETIC_CONTINUATION_PROMPT);
     }
     #[test]
     fn blank_operator_message_is_no_message() {
-        // A whitespace-only message carries no operator intent, so it resolves to
-        // the synthetic continuation instead of an empty "You" block.
         let trigger = resolve_resume_trigger(Some(ResumeMessage::authored("   \n")), false, false);
         assert!(trigger.synthetic);
         assert_eq!(trigger.message, SYNTHETIC_CONTINUATION_PROMPT);
@@ -10256,9 +8675,6 @@ mod tests {
         assert_eq!(trigger.message, "ship the fix");
         assert_eq!(trigger.cites, "ship the fix");
     }
-    /// The notices the resource-surface census found resolved as if the
-    /// operator wrote them, each as its producer words it. A denial quotes its
-    /// denier's note inside Cairn's report; that note is not resolved either.
     #[test]
     fn only_authored_words_feed_the_references_block() {
         use cairn_common::references::cited_resource_uris;
@@ -10289,8 +8705,6 @@ mod tests {
             vec!["cairn://p/prj/3".to_string()]
         );
     }
-    /// A held notice joined with an operator's message, or a correction joined
-    /// with a notice, reads as one message and resolves only the authored part.
     #[test]
     fn a_joined_resume_resolves_only_its_authored_part() {
         use cairn_common::references::cited_resource_uris;
@@ -10336,9 +8750,6 @@ mod tests {
     }
     #[test]
     fn queued_or_pushed_content_leaves_the_trigger_empty() {
-        // Queued follow-ups and attention pushes are assembled and stored as their
-        // own blocks, so the trigger contributes nothing — and is not synthetic
-        // either, because real content did reach this resume.
         for (has_queued, has_pushes) in [(true, false), (false, true)] {
             let trigger = resolve_resume_trigger(None, has_queued, has_pushes);
             assert!(trigger.message.is_empty());
@@ -10347,9 +8758,6 @@ mod tests {
     }
     #[test]
     fn self_suspend_note_leads_the_resume_prompt() {
-        // On a durable self-suspend resume the note frames the whole turn, so it
-        // leads even queued notes — the agent reads "this pause was deliberate"
-        // before the awaited result that follows.
         let prompt = assemble_resume_prompt(
             Some("NOTE"),
             Some("A".to_string()),
@@ -10361,14 +8769,9 @@ mod tests {
     }
     #[test]
     fn absent_self_suspend_note_is_omitted() {
-        // A normal (non-suspended) resume passes no note and is unchanged.
         let prompt = assemble_resume_prompt(None, None, "B", None, None);
         assert_eq!(prompt, "B");
     }
-    /// Seed a standing node holding one open Claude session on a native thread,
-    /// with a warm process bound to it so a continuation reuses that process
-    /// instead of spawning a provider the test environment has no account for.
-    /// Reuse is the ordinary warm path and the one a standing thread takes.
     async fn standing_node(name: &str) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
         let orch = test_orchestrator(migrated_test_db(name).await);
         let db = orch.db.local.clone();
@@ -10466,7 +8869,6 @@ mod tests {
         crate::execution::queue::set_parked(&orch, "ex", true)
             .await
             .unwrap();
-        // The real call completes; displacement must not replace it with Stop.
         let result = serde_json::json!({
             "eventType":"tool_result", "isError":false, "toolUseId":"call", "toolResult":"build succeeded"
         });
@@ -10511,12 +8913,6 @@ mod tests {
             Some("build succeeded")
         );
     }
-    /// cairn/7804: with the one seat taken, moving another entry above the
-    /// line seats it and displaces the running entry it pushes below. The
-    /// displaced turn's batch in flight completes and keeps its result, the
-    /// turn then stops on `Queued`, and once the seat frees (the entry above
-    /// it resolves) the displaced entry resumes on its warm session with no
-    /// one acting on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_move_above_the_full_line_displaces_the_lowest_and_it_resumes_unaided() {
         use crate::orchestrator::lifecycle::park_queue_boundary;
@@ -10569,7 +8965,6 @@ mod tests {
             .as_deref(),
             Some("j")
         );
-        // The batch already started runs to completion first.
         assert_eq!(park_queue_boundary(&orch, "r1", "j").unwrap(), Some(false));
         let result = serde_json::json!({
             "eventType":"tool_result", "isError":false, "toolUseId":"call", "toolResult":"build succeeded"
@@ -10589,8 +8984,6 @@ mod tests {
         let held = crate::execution::queue::settle(&orch).await.unwrap();
         assert_eq!(held.item("ex").unwrap().queued_label(), "Queued 1");
 
-        // The entry above it resolves: its seat frees, and the displaced entry
-        // resumes by itself on the next settle.
         db.execute_script("UPDATE issues SET merged_at=3 WHERE id='i2';")
             .await
             .unwrap();
@@ -10607,9 +9000,6 @@ mod tests {
         );
     }
 
-    /// Two seats. The warm standing node `j` (execution `ex`, ranked first)
-    /// finished its turn and waits on review of its open pull request; `busy`
-    /// runs a turn; `moved` has a launch in flight and no seat yet.
     async fn mixed_line(name: &str) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
         let (orch, db) = standing_node(name).await;
         orch.update_settings(crate::models::UpdateSettings {
@@ -10654,8 +9044,6 @@ mod tests {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
     }
 
-    /// What unseating `j` must leave alone: no hold of any kind, no stop
-    /// evidence, its session open and current, its warm process as it was.
     async fn assert_untouched(
         orch: &Orchestrator,
         db: &cairn_core_base::storage::LocalDb,
@@ -10688,11 +9076,6 @@ mod tests {
         assert_eq!(orch.process_state.get_occupancy("r1"), warm, "{step}");
     }
 
-    /// The mixed counterpart of the move above: on a full line holding a
-    /// waiter, the move takes the waiter's seat and stops nothing (no yield
-    /// hold, no stop, no session closure). When the reviewer's reply wakes
-    /// it, the queue refuses the wake into the backlog without undoing the
-    /// move; at the next vacancy it resumes on its warm session.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_move_into_a_mixed_line_unseats_the_waiter_unstopped_and_it_resumes_warm_once_woken()
     {
@@ -10721,7 +9104,6 @@ mod tests {
         crate::execution::queue::settle(&orch).await.unwrap();
         assert_untouched(&orch, &db, warm.clone(), "after a repeated settle").await;
 
-        // The reviewer replies: the wake asks the queue and is held.
         let woken = tokio::task::spawn_blocking({
             let orch = orch.clone();
             move || {
@@ -10759,7 +9141,6 @@ mod tests {
         assert_eq!(orch.process_state.get_occupancy("r1"), warm);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM queue_turn_stops").await, 0);
 
-        // A seat frees: the held wake resumes on the warm session.
         db.execute_script("UPDATE issues SET merged_at=3 WHERE id='i2';")
             .await
             .unwrap();
@@ -10777,8 +9158,6 @@ mod tests {
         assert_eq!(session_state(&db).await.1.as_deref(), Some("s1"));
     }
 
-    /// A lowered cap cuts the waiter before running work, though the waiter
-    /// ranks above it, and unseating the waiter stops nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cap_cut_unseats_the_waiter_before_running_work() {
         let (orch, db) = mixed_line("queue-mixed-cap-cut").await;
@@ -10803,10 +9182,6 @@ mod tests {
         assert_untouched(&orch, &db, warm, "after the cap cut").await;
     }
 
-    /// The operator-turn race: the queue arms a displacement on a running turn,
-    /// then the operator's message reaches it before its tool boundary. The
-    /// boundary must not stop a turn the operator is now addressing, whether
-    /// the message is still pending or already delivered into the turn.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_operator_message_after_the_displacement_is_armed_spares_the_turn() {
         use crate::orchestrator::lifecycle::park_queue_boundary;
@@ -10859,7 +9234,6 @@ mod tests {
             "the displacement is armed"
         );
 
-        // The operator writes to the agent while its batch is still running.
         db.execute_script(
             "INSERT INTO queued_messages(id,job_id,content,delivery,created_at,kind)
                VALUES('m','j','keep going','queue',2,'operator');",
@@ -10911,20 +9285,14 @@ mod tests {
             }
         };
         spared("while the message is pending").await;
-        // Delivered into the running turn (a steer), it still addresses it.
         db.execute_script("UPDATE queued_messages SET delivered_at=3 WHERE id='m';")
             .await
             .unwrap();
         spared("once the message is delivered into the turn").await;
     }
-    /// Acceptance 3. A busy node is not a node talking to its provider. None of
-    /// this reached the API, so none of it may extend the horizon.
     #[tokio::test(flavor = "current_thread")]
     async fn a_tool_result_does_not_refresh_the_cache_horizon() {
         let (_orch, db) = node_with_a_provider_request("cache-horizon-local-activity").await;
-        // Fifty-nine minutes in: a tool comes back, a system message lands, an
-        // attention notification arrives. Every token column is NULL because
-        // nothing here was a sampling request.
         db.execute_script(
             "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
                                 parent_tool_use_id, created_at, input_tokens, cache_read_tokens,
@@ -10943,9 +9311,6 @@ mod tests {
             "local activity extended a horizon only the provider can refresh"
         );
     }
-    /// Acceptance 4. A request that the provider itself reported usage for — here
-    /// a cache read, the cheap outcome the horizon exists to protect — moves the
-    /// horizon forward.
     #[tokio::test(flavor = "current_thread")]
     async fn a_provider_request_recording_a_cache_read_refreshes_the_horizon() {
         let (_orch, db) = node_with_a_provider_request("cache-horizon-cache-read").await;
@@ -10963,14 +9328,11 @@ mod tests {
             PrefixCacheState::Warm,
             "a request the provider served from cache did not refresh the horizon"
         );
-        // And it is the new request the horizon now runs from, not the old one.
         assert_eq!(
             cache_state_at(&db, 3_540 + 3_600).await,
             PrefixCacheState::Cold
         );
     }
-    /// A sub-agent's requests run against their own prefix, so they refresh their
-    /// own cache and not the parent conversation's.
     #[tokio::test(flavor = "current_thread")]
     async fn a_subagent_request_does_not_refresh_the_parent_prefix() {
         let (_orch, db) = node_with_a_provider_request("cache-horizon-subagent").await;
@@ -10989,8 +9351,6 @@ mod tests {
             "a sub-agent's own prefix was mistaken for the parent's"
         );
     }
-    /// What the node's session looks like after something ran: how many there
-    /// are, and the id and native thread of the one the job is on.
     async fn session_state(
         db: &cairn_core_base::storage::LocalDb,
     ) -> (i64, Option<String>, Option<String>) {
@@ -11007,16 +9367,6 @@ mod tests {
         .unwrap()
         .unwrap()
     }
-    /// An ordinary reply, driven all the way through the real launch path rather
-    /// than through the rotation decision alone, so a rotation anywhere in
-    /// `continue_job_impl` would show up here (CAIRN-4618).
-    ///
-    /// The reply is enqueued and nudged here rather than sent through
-    /// `continue_job_or_enqueue`, because that ingress acknowledges at the
-    /// enqueue boundary and hands the launch to a background nudge thread. Going
-    /// through it would leave this test asserting against a launch that has not
-    /// happened yet — every assertion below would pass vacuously. The nudge is
-    /// the same one that thread runs, so the path under test is unchanged.
     #[tokio::test(flavor = "current_thread")]
     async fn an_ordinary_continuation_launch_leaves_the_session_alone() {
         let (orch, db) = standing_node("standing-node-reply").await;
@@ -11108,9 +9458,6 @@ mod tests {
         );
     }
 
-    /// A provider compaction on a thread's session bypassed the thread's arc,
-    /// and says so naming the job and how full the window was; on an ordinary
-    /// node it is the provider doing its job, and says nothing.
     #[tokio::test(flavor = "current_thread")]
     async fn a_provider_compaction_warns_only_on_a_thread() {
         let (orch, db) = node_with_a_provider_request("native-thread-compaction").await;
@@ -11160,18 +9507,6 @@ mod tests {
         assert!(warning.contains("arc was not carried forward"), "{warning}");
     }
 
-    /// A passive wake: no user message, the suppressed-event shape the wake path
-    /// uses. This drives `continue_job_launch_locked_for_recovery`, which is not a
-    /// test-only door — it is the exact entry point a watchdog successor and the
-    /// stranded-jobs sweep launch through. So this is also the end-to-end proof
-    /// that a recovery successor lands on the session it was recovering rather
-    /// than a replacement, which is what `needs_fresh_session` used to guarantee
-    /// it would not (CAIRN-4618).
-    ///
-    /// A passive wake on a warm process writes no event for its turn, so the
-    /// launch has to report the turn it opened. The positive witness below is that
-    /// it did, and that the warm process is serving exactly that turn; without it
-    /// the session assertions would also pass for a wake that never landed.
     #[tokio::test(flavor = "current_thread")]
     async fn a_passive_wake_launch_leaves_the_session_alone() {
         use super::{continue_job_launch_locked_for_recovery, RecoveryContinuation, ResumeContext};
@@ -11464,8 +9799,6 @@ mod tests {
             Some("released")
         );
     }
-    /// A durable-suspend or permission answer is delivered into the tool call
-    /// the native conversation is waiting on, so it never rotates.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn answering_an_open_tool_call_never_reseeds() {
         let (orch, db) = failed_over_node("answer-keeps-native", true).await;
@@ -11484,16 +9817,10 @@ mod tests {
             assert_ne!(boundary["kind"], "digest_reseed", "{boundary}");
         }
     }
-    /// Acceptance 6. The last-request lookup prices the launch and may never
-    /// gate it: with the lookup failing, the continuation launches on today's
-    /// reading and says why in the log.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_last_request_lookup_still_launches_and_warns() {
         crate::log_capture::capture_log(super::CONTINUATION_LOG_TARGET);
         let (orch, db) = failed_over_node("failed-last-request", true).await;
-        // The lookup attributes the request through its run's account; one that
-        // is not text cannot be decoded, so the lookup fails while the schema
-        // the launch's own event writes need stays whole.
         db.execute("UPDATE runs SET account_id = X'00' WHERE id = 'r1'", ())
             .await
             .unwrap();
@@ -11509,9 +9836,6 @@ mod tests {
 
         assert_eq!(current_session(&db).await, "s1", "unknown is not cold");
     }
-    /// The pin the cache reading compares against is the one the launch will
-    /// use: an unavailable pin is repinned before the reading, and a healthy pin
-    /// is left exactly as it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_launch_account_is_resolved_before_the_cache_reading() {
         let (orch, db) = failed_over_node("launch-account-preresolved", false).await;
@@ -11563,7 +9887,6 @@ mod tests {
             .unwrap();
         let session = || async { crate::sessions::queries::get(&db, "s1").await.unwrap() };
 
-        // A healthy pin: resolution returns at the pin and writes nothing.
         let before = session().await;
         assert_eq!(
             super::launch_account_for_continuation(&orch, &db, &job, "p", &before, false)
@@ -11577,8 +9900,6 @@ mod tests {
             "a healthy pin was rewritten"
         );
 
-        // The refused account is blocked: the launch moves to the replacement
-        // before the reading, and the reading sees the move.
         orch.record_account_health(
             &refused,
             Vec::new(),
@@ -11594,8 +9915,6 @@ mod tests {
     }
     #[test]
     fn reseed_seed_orders_header_digest_then_trigger() {
-        // The seed content is HEADER + digest; applying it to the trigger yields
-        // HEADER + digest + trigger, in that order (CAIRN-2534).
         let seed_content = build_reseed_seed_content("DIGEST_BODY", None);
         assert!(seed_content.contains("DIGEST_BODY"));
 
@@ -11606,8 +9925,6 @@ mod tests {
         let delivered = apply_reseed_seed("TRIGGER".to_string(), Some(&outcome));
         assert_eq!(delivered, format!("{seed_content}\n\nTRIGGER"));
     }
-    /// Register a warm process with a recorded model and backend. The stdin is an
-    /// in-memory writer so a live `send_set_model` (Claude) succeeds in tests.
     fn register_run(
         state: &AgentProcessState,
         run_id: &str,
@@ -11649,13 +9966,6 @@ mod tests {
     }
     #[test]
     fn a_move_back_off_codex_rotates_too() {
-        // The other direction of the same change, which used to be invisible.
-        // `backend_for_model` answers None for every Claude model, so a caller
-        // that passed the inference straight through supplied None here — read as
-        // "nothing to compare" — and a Codex session with a native handle then
-        // took the Resume arm below, handing a Codex thread id to the Claude CLI
-        // the spawn actually starts. Spelling the model's provider is what makes
-        // the check symmetric.
         assert_eq!(
             decide_continue_action(
                 "codex",
@@ -11667,12 +9977,6 @@ mod tests {
             ContinueAction::RotateToBackend("claude".to_string())
         );
     }
-    /// CAIRN-3798, at the boundary that produced it. An ongoing thread carries
-    /// its model on `jobs.model`; the Thread agent's own default has since
-    /// resolved to a Codex model. Resuming must leave the Claude session exactly
-    /// where it is — the persisted model was never edited, and rotating it onto
-    /// Codex both destroyed the conversation and handed Codex a model it rejects
-    /// (HTTP 400 for `fable` on a ChatGPT account).
     #[test]
     fn an_agent_default_does_not_rotate_an_untouched_thread() {
         let thread_agent_default =
@@ -11681,9 +9985,6 @@ mod tests {
             crate::backends::effective_backend_name(Some(&thread_agent_default), Some("fable"));
         assert_eq!(desired.as_deref(), Some("claude"));
     }
-    /// The other half of the same rule: a model the operator actually chose in
-    /// the thread's model menu still moves the session onto its provider. What
-    /// changed is who may name the provider, not whether a switch takes effect.
     #[test]
     fn an_operator_model_switch_still_rotates() {
         let thread_agent_default =
@@ -11754,15 +10055,12 @@ mod tests {
         register_run(&state, "run-1", Some("sonnet"), None, None);
         let decision = ensure_reused_process_model(&state, "run-1", Some("opus")).unwrap();
         assert_eq!(decision, ReuseDecision::Restart);
-        // No unconfirmed in-place switch: tracked model is left unchanged; the
-        // fresh process records the new model at startup.
         assert_eq!(state.get_model("run-1"), Some("sonnet".to_string()));
     }
     #[test]
     fn changed_model_errors_when_busy() {
         let state = AgentProcessState::default();
         register_run(&state, "run-1", Some("opus"), None, None);
-        // Mid-turn: a restart would kill active work → error instead.
         state.begin_turn("run-1", "turn-1");
         ensure_reused_process_model(&state, "run-1", Some("sonnet")).unwrap_err();
     }
@@ -11771,8 +10069,6 @@ mod tests {
     use cairn_core_base::jj::{create_bookmark_at, ensure_project_store, JjEnv};
     use std::path::PathBuf;
     use tempfile::TempDir;
-    /// A store holding two real commits on `main`, with the tempdirs that keep
-    /// it alive.
     struct InheritFixture {
         _home: TempDir,
         _project: TempDir,
@@ -11781,8 +10077,6 @@ mod tests {
         first: String,
         second: String,
     }
-    /// `None` when jj is not resolvable on this machine, matching the skip
-    /// convention the rest of the real-store suites use.
     fn inherit_fixture() -> Option<InheritFixture> {
         let bin = jj_bin()?;
         let home = TempDir::new().unwrap();
@@ -11806,11 +10100,7 @@ mod tests {
             second,
         })
     }
-    /// A commit id that is well-formed and absent from the store — the shape a
-    /// recorded row takes after its commit is abandoned or was never fetched.
     const ABSENT_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-    /// Rung one: the store is the authority. A resolvable recorded base does not
-    /// get a say while the branch itself still resolves.
     #[test]
     #[serial_test::serial(jj)]
     fn the_live_bookmark_outranks_a_resolvable_recorded_base() {
@@ -11834,8 +10124,6 @@ mod tests {
             "the branch's own bookmark is where the branch is; the recorded row is not"
         );
     }
-    /// Rung two: the recorded base is used, but only once the branch is gone AND
-    /// the store can still produce the commit it names.
     #[test]
     #[serial_test::serial(jj)]
     fn a_resolvable_recorded_base_is_used_once_the_bookmark_is_gone() {
@@ -11860,9 +10148,6 @@ mod tests {
             "a recorded commit the store can still produce is a legitimate degraded start"
         );
     }
-    /// Rung three, and the whole point of the rung: a recorded commit the store
-    /// cannot resolve is refused, not carried forward. This is the case that
-    /// used to mint a job at a coordinate materialization would later fail on.
     #[test]
     #[serial_test::serial(jj)]
     fn an_unresolvable_recorded_base_is_refused_for_the_live_base_branch() {
@@ -11886,9 +10171,6 @@ mod tests {
             "the floor is the job's own base branch, resolved live"
         );
     }
-    /// The same floor carries a job whose parent recorded nothing at all — the
-    /// state every sub-agent task, call, and workflow child is in when its
-    /// parent's row was never written.
     #[test]
     #[serial_test::serial(jj)]
     fn an_absent_recorded_base_falls_through_to_the_live_base_branch() {
@@ -11911,9 +10193,6 @@ mod tests {
     }
     use super::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
     use crate::execution::step_behavior::StepBehavior;
-    /// Plain inheritance: degrades through the ladder when the parent's branch
-    /// cannot be resolved. The strict grade the delegation edge uses is pinned
-    /// beside the node that emits it.
     fn inherits() -> StepBehavior {
         StepBehavior {
             mints_branch: false,
@@ -12022,9 +10301,6 @@ mod tests {
             "{error}"
         );
     }
-    /// A branchless mode is not "no opinion": it puts the job on its base
-    /// branch. That is right for a node authored that way and wrong for a
-    /// delegated task, which is the substance of CAIRN-3309.
     #[test]
     #[serial_test::serial(jj)]
     fn a_branchless_mode_stays_on_the_base_branch() {
@@ -12057,9 +10333,6 @@ mod tests {
             "it starts at its base branch, regardless of where any parent's branch sits"
         );
     }
-    /// A branchless parent is a real authored coordinate, not broken lineage.
-    /// Its child remains branchless and resolves the parent's inherited base ref
-    /// live rather than minting a writable branch.
     #[test]
     #[serial_test::serial(jj)]
     fn a_branchless_parent_preserves_the_base_coordinate() {
@@ -12088,8 +10361,6 @@ mod tests {
         assert_eq!(branch, None);
         assert_eq!(base_commit.as_deref(), Some(fx.second.as_str()));
     }
-    /// The same refusal one step earlier: a job that inherits but was never
-    /// re-parented has no edge to follow at all.
     #[test]
     #[serial_test::serial(jj)]
     fn missing_lineage_refuses_the_spawn() {
@@ -12109,10 +10380,6 @@ mod tests {
         )
         .expect_err("an inheriting job with no parent_job_id must not fall through to base");
     }
-    // ---- Continuity across executions -----------------------------------
-    //
-    /// A real project with a claimed job about to prepare for the first time, as
-    /// advancement dispatches it: already `running`, with no run yet.
     async fn job_about_to_prepare(name: &str) -> Option<(TempDir, Orchestrator)> {
         jj_bin()?;
         let project = TempDir::new().unwrap();
@@ -12157,18 +10424,6 @@ mod tests {
             .build(),
         ))
     }
-    /// A second start that waited on the launch lock behind the first's
-    /// preparation finds that launch and does nothing. Preparing again would be
-    /// refused at the initial turn, and failing that start fails the winner.
-    ///
-    /// The winner is Build's builder under a confirmed plan the base moved
-    /// under, so the same real store also proves the plan-freshness seed: the
-    /// launch names the planned file the base changed and not the one it left
-    /// alone; an unmoved base, a version older than the written-commit column,
-    /// and a failed lookup each say so without the warning. Re-entry measures
-    /// to the live fork point of the branch with its base, never the builder's
-    /// own head or the archival `jobs.base_commit`. Evidence repeats until the
-    /// turn carrying it reaches a process, and then not again for that base.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_duplicate_start_behind_a_prepared_launch_leaves_it_alone() {
@@ -12217,10 +10472,8 @@ mod tests {
             Some("running")
         );
 
-        // ---- Plan freshness, on the same store ----
         const WARNING: &str = "The base moved";
         let short = |commit: &str| commit[..12].to_string();
-        // The freshness line(s) name commits; the embedded plan body names none.
         let line_naming = |text: &str, commit: &str| -> String {
             text.lines()
                 .find(|line| line.contains(&short(commit)))
@@ -12306,18 +10559,14 @@ mod tests {
             }
         };
 
-        // An unmoved base: one line naming the written commit, no warning.
         let unmoved = compose(written.clone()).await;
         let line = line_naming(&unmoved, &written);
         assert!(line.contains("none") && !line.contains("a.rs"), "{line}");
 
-        // A version stored before the column: a ceiling counted from the
-        // planner's recorded base, never presented as the written commit.
         set_written(None).await;
         let unrecorded = compose(moved.clone()).await;
         line_naming(&unrecorded, &written);
 
-        // A failed lookup is a visible diagnostic and the launch still prepares.
         set_written(Some(ABSENT_COMMIT.to_string())).await;
         db.execute_script(
             "UPDATE runs SET status='live' WHERE job_id='j';
@@ -12340,9 +10589,6 @@ mod tests {
         );
         assert_eq!(checked().await, None);
 
-        // Re-entry: the plan was written at the base the builder carries and
-        // the builder's own commit edits `a.rs`. Its own work is not the base
-        // moving, though a range ending at its head would say it was.
         set_written(Some(moved.clone())).await;
         const OWN_BRANCH: &str = "agent/p-1-builder-own";
         git(project.path(), &["checkout", "-q", "-b", OWN_BRANCH]);
@@ -12359,8 +10605,6 @@ mod tests {
             cairn_core_base::jj::bookmark_commit(&jj, &store, OWN_BRANCH).as_deref(),
             Some(own_head.as_str()),
         );
-        // The archival base is left stale at `written`: re-entry must not
-        // resolve against it.
         db.execute(
             "UPDATE jobs SET branch = ?1, base_commit = ?2 WHERE id = 'j'",
             params![OWN_BRANCH, written.as_str()],
@@ -12394,9 +10638,6 @@ mod tests {
                     .await
             }
         };
-        // The launch's notice never reached a process: the next continuation
-        // on the same base repeats it, and so does one after that until a
-        // turn carrying it is taken by a process.
         set_checked(None).await;
         for turn in [winner_turn.clone(), relaunch_turn.clone()] {
             resume(turn.clone())
@@ -12405,9 +10646,6 @@ mod tests {
             assert_eq!(pending(turn).await.as_deref(), Some(moved.as_str()));
             assert_eq!(checked().await, None, "composition does not deliver");
         }
-        // A warm process that overtook the relaunch binds and publishes its
-        // turn, then the send fails: publication is not receipt, so the
-        // evidence stays pending and the next continuation repeats it.
         let session = db
             .query_opt_text(
                 "SELECT session_id FROM runs WHERE id=?1",
@@ -12446,8 +10684,6 @@ mod tests {
         );
         assert_eq!(checked().await, None, "a failed send delivers nothing");
         assert!(resume(winner_turn.clone()).await.is_some());
-        // Receipt: the call each handoff seam makes once its backend took the
-        // prompt (a cold session start or a warm send).
         super::super::stale_plan::confirm_delivered(&orch, &relaunch_turn, &relaunch_run);
         assert_eq!(checked().await.as_deref(), Some(moved.as_str()));
         assert_eq!(
@@ -12456,9 +10692,6 @@ mod tests {
             "a delivered base is not repeated"
         );
 
-        // The builder was last told at `written`, and the base change to
-        // `a.rs` has since been carried onto its branch. The archival base
-        // still says `written`; only the live fork point finds the change.
         set_written(Some(written.clone())).await;
         set_checked(Some(written.clone())).await;
         let note = resume(winner_turn.clone())
@@ -12479,10 +10712,6 @@ mod tests {
             "the next continuation after delivery hears nothing"
         );
     }
-    /// Make the fixture's job Build's builder, fed by a completed planner
-    /// whose confirmed plan v1 names `a.rs` and `b.rs` and was written at
-    /// `written`; `main` then advances to `moved` by changing `a.rs` only.
-    /// Returns `(written, moved)`.
     async fn builder_under_a_plan_the_base_moved_under(
         project: &TempDir,
         db: &Arc<cairn_core_base::storage::LocalDb>,
@@ -12573,9 +10802,6 @@ mod tests {
         .unwrap();
         (written, moved)
     }
-    /// A warm process keeps its run `live` with no turn active. That run does not
-    /// own a launch, so a start against it still prepares one, and admission
-    /// decides later whether the warm process serves it.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_start_against_a_warm_run_still_prepares_a_launch() {
@@ -12606,12 +10832,6 @@ mod tests {
             Some(1)
         );
     }
-    /// cairn/5387 replayed. A builder owns a branch ahead of its base; a resume
-    /// finds no provider account and is refused before any process receives it,
-    /// leaving a `launch_refused` turn and a run that never attached. The node
-    /// must rest where it was, so advancement claims nothing and the cold-start
-    /// funnel is never entered; and if anything re-dispatches it anyway, the
-    /// restart continues on its own branch rather than failing on it.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_refused_resume_holds_the_node_and_leaves_its_branch_untouched() {
@@ -12626,7 +10846,6 @@ mod tests {
             .unwrap()
             .expect("the first launch records the base");
 
-        // The job's own work: a branch it owns, committed ahead of the base.
         const OWN_BRANCH: &str = "agent/p-1-review-6";
         git(project.path(), &["checkout", "-q", "-b", OWN_BRANCH]);
         std::fs::write(project.path().join("work.rs"), "pub fn work() {}\n").unwrap();
@@ -12641,7 +10860,6 @@ mod tests {
         .await
         .unwrap();
 
-        // The turn it ran to the end, as the job rests before the resume.
         db.execute_script(
             "UPDATE turns SET state='complete', ended_at=2 WHERE job_id='j';
              UPDATE runs SET status='crashed' WHERE job_id='j';",
@@ -12659,8 +10877,6 @@ mod tests {
             "the fixture's premise is a node at rest"
         );
 
-        // What the refused resume leaves behind, then the re-derivation its
-        // launch guard runs.
         db.execute_script(
             "INSERT INTO runs (id, project_id, job_id, status, session_id, exit_reason, created_at, updated_at, start_mode)
              SELECT 'refused-run', 'p', 'j', 'crashed', current_session_id, 'launch_attach_failed', 3, 3, 'resume'
@@ -12689,8 +10905,6 @@ mod tests {
             "advancement must not claim the node, which would cold-start it: {claimed:?}"
         );
 
-        // A re-dispatch from elsewhere (an owner sweep, an operator start) is a
-        // restart of a job that owns its branch, not a mint onto a stale name.
         drop(prepared(super::prepare_job(&orch, "j").expect(
             "a restart on the job's own branch ahead of its base prepares",
         )));
@@ -12723,9 +10937,6 @@ mod tests {
     use crate::db_records::DbJob;
     use crate::execution::continuity::Continuation;
     use crate::models::Continuity;
-    /// A project whose `main` holds two commits and whose
-    /// `agent/proj-1-builder-0` holds one more — the shape execution 1's death
-    /// left behind — with the store that can see both.
     struct SuccessorFixture {
         _home: TempDir,
         project: TempDir,
@@ -12735,8 +10946,6 @@ mod tests {
         dead_head: String,
     }
     const DEAD_BRANCH: &str = "agent/proj-1-builder-0";
-    /// A file that exists ONLY in execution 1's commit, so "did the successor
-    /// inherit it" is answered by the tree rather than by a commit id alone.
     const UNIQUE_FILE: &str = "packed_refs.rs";
     fn successor_fixture() -> Option<SuccessorFixture> {
         let bin = jj_bin()?;
@@ -12748,7 +10957,6 @@ mod tests {
         git(project.path(), &["commit", "-q", "-m", "second"]);
         let base = git_stdout(project.path(), &["rev-parse", "HEAD"]);
 
-        // Execution 1's work: committed, compiling, and reachable.
         git(project.path(), &["checkout", "-q", "-b", DEAD_BRANCH]);
         std::fs::write(
             project.path().join(UNIQUE_FILE),
@@ -12780,11 +10988,6 @@ mod tests {
             dead_head,
         })
     }
-    /// Seed the two executions. Execution 1's job is `failed` with its branch on
-    /// the row; its session is deliberately left `open` with a NULL terminal
-    /// reason, exactly as cairn/4602's was, so nothing here can quietly come to
-    /// depend on a tidy death. Execution 2's job is the successor about to
-    /// prepare. Returns its loaded row.
     async fn seed_successor(
         orch: &Orchestrator,
         repo_path: &str,
@@ -12833,10 +11036,6 @@ mod tests {
                     ).await?;
                     for (exec, seq) in [("exec-1", 1), ("exec-2", 2)] {
                         conn.execute(
-                            // Prior attempts are `superseded`: an issue has at
-                            // most one canonical execution, and these fixtures
-                            // model a dead attempt whose successor is being
-                            // prepared (CAIRN-4665).
                             "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot, lifecycle)
                              VALUES (?1,'build','issue-1','proj-1',?2,1,?3,?4,'superseded')",
                             params![
@@ -12890,9 +11089,6 @@ mod tests {
             requires_parent_head: false,
         }
     }
-    /// The acceptance case. Execution 1 committed a unique change and died
-    /// before publishing an artifact; execution 2's branch must open with that
-    /// commit in its history rather than at the issue's base.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_successor_inherits_the_dead_executions_committed_head() {
@@ -12960,11 +11156,6 @@ mod tests {
              job ships, so its diff and PR must still measure against main"
         );
     }
-    /// A job restarting on the branch it already owns (cairn/5387: a builder 928
-    /// commits ahead of its base, re-dispatched after a refused resume) keeps that
-    /// branch where it is and keeps its recorded base. The fresh-mint collision
-    /// guard is not asked: the bookmark being ahead of the base is the job's own
-    /// work, not a stale name.
     #[test]
     #[serial_test::serial(jj)]
     fn a_restart_keeps_its_own_branch_ahead_of_the_base() {
@@ -12999,9 +11190,6 @@ mod tests {
             "the restart leaves the branch's committed work where it was"
         );
     }
-    /// The recorded base is the job's, not the live tip: base-advance moved it
-    /// with the branch, and a restart that overwrote it with the base branch's
-    /// current tip would measure the job's diff against code it never rebased on.
     #[test]
     #[serial_test::serial(jj)]
     fn a_restart_keeps_its_recorded_base_when_the_base_branch_moved() {
@@ -13029,9 +11217,6 @@ mod tests {
 
         assert_eq!(base_commit.as_deref(), Some("recorded-base"));
     }
-    /// A restart whose branch the store cannot resolve refuses by name. Before,
-    /// it fell through to the mint and re-created the bookmark at the base: the
-    /// job resumed on an empty branch wearing its old name.
     #[test]
     #[serial_test::serial(jj)]
     fn a_restart_whose_branch_does_not_resolve_refuses() {
@@ -13064,8 +11249,6 @@ mod tests {
             "nothing was created under the lost name"
         );
     }
-    /// The fresh-mint guard still holds: a name this preparation is about to
-    /// create that already sits at another commit belongs to something else.
     #[test]
     #[serial_test::serial(jj)]
     fn a_fresh_mint_onto_a_name_at_another_commit_still_refuses() {
@@ -13092,9 +11275,6 @@ mod tests {
         )
         .expect_err("a freshly minted name colliding with other work refuses");
     }
-    /// The intentional start-over. `clean` mints at the base, and the successor
-    /// is told the prior work exists and was deliberately not carried — so
-    /// "start clean" never means "start uninformed".
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_clean_successor_starts_at_base_and_is_told_what_it_left() {
@@ -13145,12 +11325,6 @@ mod tests {
             "and does not contain the superseded work"
         );
     }
-    /// A coordinate that names nothing refuses even when NOTHING was
-    /// enumerated — the case an "is the candidate list empty?" fast path used to
-    /// swallow before the mode was ever read, minting ordinary work at the base
-    /// while the caller's exact adoption request went unanswered. A refusal here
-    /// is what keeps the two possible outcomes to "the head you named" and "why
-    /// not".
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn an_explicit_coordinate_refuses_when_nothing_was_enumerated() {
@@ -13167,8 +11341,6 @@ mod tests {
             false,
         )
         .await;
-        // Execution 1 minted nothing, so there is no candidate to match. Its
-        // session references the job, so that goes first.
         orch.db
             .local
             .execute_script(
@@ -13189,9 +11361,6 @@ mod tests {
             .refusal()
             .expect("an unanswerable coordinate must not mint at the base in silence");
     }
-    /// Work a reviewer closed is superseded, not retried. The successor starts
-    /// at the base without anyone having to say so, and is still told the branch
-    /// exists and why it was skipped.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn rejected_work_is_not_reinstated_by_a_retry() {
@@ -13214,10 +11383,6 @@ mod tests {
             .briefing()
             .expect("a rejected branch is still named");
     }
-    /// The ladder has no failing rung. With the branch gone, nothing recorded,
-    /// an unresolvable base ref, and a git that answers nothing, it still yields
-    /// a coordinate — jj's always-present root commit. Refusing to start over
-    /// substrate state is what the operator ruling forbids.
     #[test]
     #[serial_test::serial(jj)]
     fn the_ladder_yields_a_coordinate_even_when_every_rung_is_unresolvable() {
@@ -13240,12 +11405,6 @@ mod tests {
             "the ladder degrades to jj's root commit rather than failing the spawn"
         );
     }
-    /// A branch reserved for publication elsewhere in the store holds up
-    /// neither a bulk import nor a mint off main: both spare it. On the
-    /// 11-09 specimen (cairn/6681) the retirement of a merged branch failed
-    /// three unrelated builders at this import. The reserved branch stays
-    /// exactly where the reservation found it while Git moves underneath, and
-    /// the first import after the release observes the move.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn an_import_and_a_mint_spare_a_branch_reserved_for_publication() {
@@ -13358,10 +11517,6 @@ mod tests {
             incoming
         );
     }
-    /// Creating a store is blind (`jj git init` imports every ref unscoped),
-    /// so it is still refused while a branch of that store is reserved, typed
-    /// so job preparation holds rather than fails, and goes ahead once the
-    /// reservation is released.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn creating_a_store_is_refused_while_one_of_its_branches_is_reserved() {
@@ -13423,10 +11578,6 @@ mod tests {
         let prepared = prepare().expect("the store is created once the reservation is released");
         assert_eq!(prepared.branch.as_deref(), Some(MINTED));
     }
-    /// A start refused for a reservation is held, never failed: the job goes
-    /// back to `pending` with the refusal on its held run (which no projection
-    /// reads as failure), the execution's advance is durably owed, and it is
-    /// delivered exactly when the reservation is released.
     #[tokio::test]
     async fn a_start_refused_for_a_reservation_is_held_and_advanced_on_release() {
         let (effects, mut advanced) = tokio::sync::mpsc::unbounded_channel();
@@ -13704,10 +11855,6 @@ mod tests {
             .expect("unreadable fences must refuse")
             .contains("could not be read"));
     }
-    /// A mint that arrives while another writer holds the store lock waits for
-    /// that writer to finish, including its rollback, so the branch it creates
-    /// survives. Before the fix the mint ran inside the window and the restore
-    /// removed it.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_mint_during_a_locked_writers_rollback_survives_the_rollback() {
@@ -13721,7 +11868,6 @@ mod tests {
         const MINTED: &str = "agent/proj-4602-builder-1";
         const SIBLING: &str = "agent/proj-9-builder-0";
 
-        // The sibling reconcile: lock, snapshot, a local-view write of its own.
         let reconcile = orch
             .acquire_jj_store_lock(
                 &fx.store,
@@ -13749,7 +11895,6 @@ mod tests {
                 )
             });
 
-            // Give the preparation every chance to run ahead of the lock.
             std::thread::sleep(std::time::Duration::from_millis(500));
             assert_eq!(
                 cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, MINTED),
@@ -13757,7 +11902,6 @@ mod tests {
                 "the mint must wait for the writer holding the store lock"
             );
 
-            // The rebase conflicted: roll back to the snapshot, then release.
             cairn_core_base::jj::restore_operation(&fx.jj, &fx.store, &snapshot).unwrap();
             assert_eq!(
                 cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, SIBLING),
@@ -13777,11 +11921,6 @@ mod tests {
             "the job's branch exists after the rollback, at the base it was minted from"
         );
     }
-    /// The same race for a bare import. A git ref that appears in the project
-    /// while a locked writer is mid-transaction is imported only after that
-    /// writer's rollback, so the rollback's re-export cannot delete it from git.
-    /// Unlocked, the import landed inside the window, the restore rewound the
-    /// bookmark it created, and the export then removed the git ref itself.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn an_import_during_a_locked_writers_rollback_keeps_the_imported_ref() {
@@ -13800,7 +11939,6 @@ mod tests {
             )
             .await;
         let snapshot = cairn_core_base::jj::operation_id(&fx.jj, &fx.store).unwrap();
-        // A ref reaches the project's git while the writer holds the lock.
         git(fx.project.path(), &["branch", ARRIVED, &fx.base]);
 
         let imported = std::thread::scope(|scope| {
