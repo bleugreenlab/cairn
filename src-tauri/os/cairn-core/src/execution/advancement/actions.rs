@@ -1,26 +1,5 @@
 use super::*;
 
-/// Advance execution DAG and handle action/condition/checkpoint nodes.
-///
-/// Returns agent jobs that are ready to start. All operations flow through
-/// the typed effects system: `reduce_dag` produces effects, `execute_effects`
-/// processes them through the core effect loop. Actions, checkpoints,
-/// conditions, and branch-coordinate preparation are all handled inline by the loop.
-///
-/// This is the canonical entry point for DAG advancement. All callers —
-/// event listeners, direct async calls, scheduler — go through this function,
-/// which means all paths use `reduce_dag` as the single source of truth.
-///
-/// Every DAG reduction (this one and any cascading `AdvanceDag`) runs under the
-/// execution's snapshot lock, the one packet persistence and settlement take,
-/// through `WorkflowHost::execution_snapshot_guard`. So expanding delegated
-/// packets never interleaves with them: no reader sees a packet marked
-/// materialized whose job is still being created, and the reduction's snapshot
-/// rewrite cannot drop a packet persisted while it ran.
-///
-/// A failure after agent jobs were claimed hands those jobs to a runner here
-/// (see [`hand_over_claimed_jobs`]); callers see only the error, exactly as
-/// before.
 pub async fn advance_execution_with_actions(
     orch: &Orchestrator,
     execution_id: &str,
@@ -33,9 +12,6 @@ pub async fn advance_execution_with_actions(
     settle_advance(orch, result).await
 }
 
-/// Turn a workflow-layer result into the host's, first settling any agent jobs
-/// the failure left claimed and unhanded. Every host entry into advancement or
-/// the effect loop goes through this.
 pub(crate) async fn settle_advance<T>(
     orch: &Orchestrator,
     result: Result<T, cairn_workflow::advancement::AdvanceError>,
@@ -45,7 +21,6 @@ pub(crate) async fn settle_advance<T>(
         .map_err(|error| error.message)
 }
 
-/// Settle agent handovers while preserving unfinished effects for lane retry.
 pub(crate) async fn settle_advance_chain<T>(
     orch: &Orchestrator,
     result: Result<T, cairn_workflow::advancement::AdvanceError>,
@@ -65,14 +40,6 @@ pub(crate) async fn settle_advance_chain<T>(
     }
 }
 
-/// Start the agent jobs a failed advancement had already claimed.
-///
-/// A caller given an advancement error dispatches nothing, and no later
-/// advancement scans a `running` job, so without this a claimed job would sit
-/// `running` with no run until boot repair — with any parent parked on it.
-/// They are handed to the runner exactly as a successful advancement's caller
-/// would; if even that fails, each is failed through `mark_job_start_failed`,
-/// which also answers whoever waits on it.
 async fn hand_over_claimed_jobs(orch: &Orchestrator, jobs: Vec<Job>, cause: &str) {
     let handed = match orch.executor.get() {
         Some(executor) => executor
@@ -119,10 +86,6 @@ pub fn mark_job_failed(orch: &Orchestrator, job_id: &str, error: &str) -> Result
     )
 }
 
-/// Manual Re-run entry for a Blocked command checkpoint. Validates the job is a
-/// Blocked, sessionless (command) checkpoint, clears its run history for a fresh
-/// attempt cycle, re-pends it (bypassing the SHA gate — explicit user intent),
-/// and advances the DAG so it re-runs. Returns any newly ready agent jobs.
 pub async fn rerun_checkpoint_job(orch: &Orchestrator, job_id: &str) -> Result<Vec<Job>, String> {
     let result = cairn_workflow::advancement::rerun_checkpoint_job(
         &crate::workflow_host::runtime(orch),
@@ -132,8 +95,6 @@ pub async fn rerun_checkpoint_job(orch: &Orchestrator, job_id: &str) -> Result<V
     settle_advance(orch, result).await
 }
 
-/// Re-evaluate a condition that blocked and routed nowhere. Refuses a condition
-/// that already routed or has never been evaluated.
 pub async fn reevaluate_condition(
     orch: &Orchestrator,
     execution_id: &str,
@@ -148,8 +109,6 @@ pub async fn reevaluate_condition(
     settle_advance(orch, result).await
 }
 
-/// Whether `node_id` is a blocked condition that `reevaluate_condition` would
-/// accept; returns its name. Evaluates nothing.
 pub async fn reevaluable_condition(
     orch: &Orchestrator,
     execution_id: &str,
@@ -190,7 +149,6 @@ pub async fn retry_pr_publish(orch: &Orchestrator, action_run_id: &str) -> Resul
     .await
 }
 
-/// Recover a persisted PR dispatch after host restart.
 pub async fn replay_pr_publish(
     orch: &Orchestrator,
     payload: &str,

@@ -1,5 +1,3 @@
-//! Recovery of packet-backed calls which have no turn-end edge to reduce them.
-
 use crate::execution::jobs::liveness::{Liveness, WorkObserver};
 use crate::models::JobStatus;
 use crate::orchestrator::Orchestrator;
@@ -7,7 +5,6 @@ use cairn_attention::push::{push_fingerprinted_conn, Boundary, Wake};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use std::collections::BTreeMap;
 
-/// Both restart re-derivation and the periodic sweep use this entry point.
 pub(crate) async fn sweep_turnless_calls(orch: &Orchestrator) {
     let observer = match WorkObserver::read(orch).await {
         Ok(observer) => observer,
@@ -25,8 +22,6 @@ pub(crate) async fn sweep_turnless_calls(orch: &Orchestrator) {
                             cairn_db::changes::job_db_change_for_id(&db, child, "update").await;
                         let _ = orch.services.emitter.emit("db-change", change);
                     }
-                    // The caller's parked-parent healer releases exact current
-                    // dependency waits, grouped by packet origin and anchor.
                     orch.notifier.emit_change("attention_pushes");
                 }
             }
@@ -37,8 +32,6 @@ pub(crate) async fn sweep_turnless_calls(orch: &Orchestrator) {
 
 type Settled = BTreeMap<String, Vec<(String, JobStatus)>>;
 
-/// Settlement and its one parent fact commit together. There is no timestamp
-/// threshold: only positive evidence that the child's work is dead qualifies.
 async fn settle_calls(db: &LocalDb, observer: &WorkObserver) -> DbResult<Settled> {
     let observer = observer.clone();
     db.write(move |conn| {
@@ -90,8 +83,7 @@ async fn settle_calls(db: &LocalDb, observer: &WorkObserver) -> DbResult<Settled
                      Calls without a run failed because their caller ended before this call started.\n{list}",
                     children.len()
                 );
-                // The parked-parent healer owns dependency-wait wakes. This fact is
-                // always a passive ride-along, never a second wake per child.
+                // WHY: The parked-parent healer owns dependency wakes; this fact must stay passive.
                 push_fingerprinted_conn(conn, parent, &content, Wake::Passive, Boundary::Event,
                     &format!("call-recovery:{parent}"), Some(&fingerprint), true).await?;
             }
@@ -318,7 +310,6 @@ mod tests {
             facts_before, facts_after,
             "replay must not rewrite parent facts"
         );
-        // Once the claims disappear, their calls become newly recoverable.
         let recovered = settle_calls(
             &db,
             &WorkObserver::nothing().with_processes(orch.process_state.clone()),
@@ -332,9 +323,7 @@ mod tests {
             "SELECT j.id,j.status,p.status FROM jobs j JOIN delegated_packets p ON p.result_artifact_job_id=j.id ORDER BY j.id", (),
             |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
         ).await.unwrap();
-        // Rebuild the original stranded rows, then enter through real startup
-        // recovery. boot_at=0 keeps the fixture's live rows outside stale-run
-        // recovery, isolating the shared turnless settlement seam.
+        // WHY: boot_at=0 keeps the live fixture rows outside stale-run recovery.
         db.execute_script(
             "UPDATE jobs SET status='running' WHERE id IN ('failed','complete','unstarted-dead');
              UPDATE delegated_packets SET status='running'
@@ -365,8 +354,6 @@ mod tests {
             .unwrap();
         assert_eq!(restart_facts, vec![("parent".into(), "passive".into())]);
 
-        // A terminal caller is positive abandonment evidence even while its
-        // provider run still reads live; a nonterminal Unknown caller above is not.
         let packet: crate::models::DelegatedWorkPacket =
             serde_json::from_value(serde_json::json!({
                 "id": "terminal-packet", "parentJobId": "terminal-parent",

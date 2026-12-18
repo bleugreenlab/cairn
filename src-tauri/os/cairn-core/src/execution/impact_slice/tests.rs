@@ -10,9 +10,6 @@ fn selector(globs: &[&str]) -> InputSelector {
     )
 }
 
-/// The slice holds exactly the entries the cache key hashes: the same
-/// selection over the same tree, so a slice check can see only what its
-/// verdict is keyed on.
 #[test]
 fn the_slice_is_exactly_the_hashed_selection() {
     let repo = tempfile::tempdir().unwrap();
@@ -32,10 +29,6 @@ fn the_slice_is_exactly_the_hashed_selection() {
     );
 }
 
-/// The cache key is computed over the production tree listing
-/// (`jj::tree_entries`, `git ls-tree -r`), not over the gix walk the slice is
-/// built from. The two listings must select the same files, or "the slice is
-/// the key" holds only in the test.
 #[test]
 fn the_slice_matches_the_listing_the_key_is_hashed_from() {
     let repo = tempfile::tempdir().unwrap();
@@ -106,7 +99,6 @@ async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
     let (_, mut item) = lane_with_env(vec![], vec![]);
     item.timeout_ms = 5_000;
     item.command = "test -f input.txt && test -f rust-toolchain.toml && bun --version".into();
-    // Inject the probe tools at spawn; lane_env supplies the real agent PATH.
     let result = spawn(
         &root,
         scratch.path(),
@@ -315,10 +307,6 @@ fn var(key: &str, value: &str) -> (String, String) {
     (key.to_string(), value.to_string())
 }
 
-/// A transport carried by both the batch and the item reaches the command
-/// once, as a file path, holding the item's content. A surviving second copy
-/// went to `execve` whole, and an executor base-content bundle alone is past
-/// ARG_MAX.
 #[test]
 fn a_transport_on_both_batch_and_item_is_spilled_once_with_the_item_winning() {
     let scratch = tempfile::tempdir().unwrap();

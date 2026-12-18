@@ -2,9 +2,6 @@ use super::*;
 #[cfg(test)]
 use cairn_workflow::advancement::recompute::*;
 
-/// Recompute one job by id. Recipe-backed jobs route through their execution
-/// sweep; standalone jobs write the direct liveness projection through this same
-/// entry point so every caller has one answer to "what is this job's status?".
 pub fn recompute_job(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
     cairn_workflow::advancement::recompute::recompute_job(
         &crate::workflow_host::runtime(orch),
@@ -12,10 +9,6 @@ pub fn recompute_job(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
     )
 }
 
-/// Owning-db wrapper around [`reduce_delegated_child_job_conn`] for the turn-end
-/// callers that hold an `Orchestrator` + `job_id`. Emits a coarse `jobs`/
-/// `executions` change on a write so the workflow monitoring panel's spinner
-/// clears. Node-backed / non-terminal cases are a cheap no-op.
 pub fn reduce_delegated_child_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -26,40 +19,17 @@ pub fn reduce_delegated_child_job(
     )
 }
 
-/// Startup safety net for the CAIRN-2559 stuck shape: a node-less delegated
-/// child (call/workflow) that finalized its run but whose job status was never
-/// terminalized — run terminal, job `running`, caller `blocked`. The forward fix
-/// (reduce at finalize) prevents this going forward, but a host that crashed
-/// under the old code is left holding it, and `redispatch_crashed_workflows`
-/// only re-spawns workflows whose latest run is NON-terminal, so it never
-/// revisits this shape. For each stuck child, reduce its status from its
-/// turn+artifact and — if that terminalized it — fire the resume gate so the
-/// durably suspended caller wakes. Idempotent and self-gating: reduce no-ops
-/// once terminal, and resume no-ops when there is no suspended parent to wake.
-/// Best-effort over EVERY open database (local + team replicas): a team-owned
-/// workflow/call writes its job, run, turns, artifacts, and execution snapshot
-/// into the team's replica (the forward paths route through
-/// `owning_db_for_job(parent_job_id)`), so a local-only scan would miss a stuck
-/// team child entirely. `reduce`/`resume` already route by job id, so only the
-/// candidate discovery has to fan out across databases. Errors are logged, never
-/// fatal.
 pub async fn heal_stuck_delegated_children(orch: &Orchestrator) {
     super::sweep_turnless_calls(orch).await;
     let runtime = crate::workflow_host::runtime(orch);
     cairn_workflow::advancement::recompute::heal_stuck_delegated_children(&runtime).await;
-    // Then any parent still parked on children that all finished, whichever
-    // edge failed to wake it.
     heal_parked_parents(orch).await;
 }
 
-/// [`cairn_workflow::advancement::heal_parked_parents`] for this host. Runs at
-/// startup and on every process sweep.
 pub async fn heal_parked_parents(orch: &Orchestrator) -> usize {
     cairn_workflow::advancement::heal_parked_parents(&crate::workflow_host::runtime(orch)).await
 }
 
-/// The single entry point every former decider calls: run the execution sweep in
-/// a write transaction, then emit the follow-on effects keyed by each derived edge.
 pub fn recompute_execution_jobs(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
     cairn_workflow::advancement::recompute::recompute_execution_jobs(
         &crate::workflow_host::runtime(orch),
@@ -67,8 +37,6 @@ pub fn recompute_execution_jobs(orch: &Orchestrator, execution_id: &str) -> Resu
     )
 }
 
-/// Boot repair: sweep `execution_id` once, settling the stranded jobs in
-/// `settle_job_ids` quietly, and return the status changes the sweep wrote.
 pub fn settle_stranded_jobs(
     orch: &Orchestrator,
     execution_id: &str,
@@ -107,9 +75,6 @@ mod artifact_present_tests {
         db
     }
 
-    /// Seed the minimal FK chain (workspace -> project -> issue -> execution ->
-    /// job) plus a stray `checkpoint` artifact on the job. Deliberately does NOT
-    /// write the required `create-pr` output.
     async fn seed_job_with_stray_artifact(db: &LocalDb) {
         db.write(|conn| {
             Box::pin(async move {
@@ -155,13 +120,6 @@ mod artifact_present_tests {
             decision_config: None,
             context_config: None,
         };
-        // The review fixture models a builder inside a SHIPPING recipe (it
-        // writes a create-pr artifact), so the snapshot carries the pr node
-        // real build/chore shapes have. Without it the topology derivation
-        // (`is_long_running_node`) reads a single-agent snapshot as a standing
-        // recipe — the fixture's name-only inline schema resolves to no output
-        // contract — and settles the job Idle where these tests assert the
-        // completion path.
         let pr = RecipeNode {
             id: "pr".to_string(),
             node_type: RecipeNodeType::Pr,
@@ -206,10 +164,6 @@ mod artifact_present_tests {
         .unwrap()
     }
 
-    /// A single agent node with no output contract and no edges — no terminal
-    /// action node and a contract-less control-terminal — the coordinator-on-main
-    /// shape the topology derivation marks long-running, so it settles Idle at
-    /// clean turn-end.
     pub(super) fn long_running_snapshot_json() -> String {
         let node = RecipeNode {
             id: "coordinator".to_string(),
@@ -262,9 +216,6 @@ mod artifact_present_tests {
         .unwrap()
     }
 
-    /// Build an `ExecutionSnapshot` from a bundled recipe YAML, mirroring the
-    /// production snapshot build (nodes + edges carried verbatim). Agents/skills
-    /// are irrelevant to the topology derivation and left empty.
     fn snapshot_from_yaml(yaml: &str) -> ExecutionSnapshot {
         let recipe = RecipeFile::from_yaml(yaml)
             .expect("bundled recipe parses")
@@ -297,12 +248,6 @@ mod artifact_present_tests {
         }
     }
 
-    /// Assert `is_long_running_node` over every node of `snapshot`, expecting
-    /// exactly the agent node whose `agent_config_id` equals `long_running_agent`
-    /// (if any) to derive true, and every other node false. Nodes are keyed by
-    /// `agent_config_id` rather than node id because `into_recipe` reassigns node
-    /// ids to fresh UUIDs. `requires_output` is resolved through the real
-    /// terminal-contract resolver, so the derivation is exercised end to end.
     async fn assert_recipe_derivation(
         db: &LocalDb,
         name: &str,
@@ -346,22 +291,6 @@ mod artifact_present_tests {
 
     #[tokio::test]
     async fn long_running_derives_from_recipe_topology() {
-        // The long-running fact is derived from recipe topology, not a node flag:
-        // an agent node stands idle at clean turn-end iff it declares no output
-        // contract, is a control-terminal, AND its recipe ships no terminal action
-        // (`pr`/`action`) node. Every shipping recipe derives false; the standing
-        // shape now comes from transforming the Coordinator to the base branch
-        // target rather than from a second recipe file.
-        //
-        // Every node of every shipping recipe derives false — crucially including
-        // build's contract-less review sink, which is node-shape-identical to
-        // the standing coordinator (a contract-less control-terminal agent) yet
-        // sits in a recipe that DOES contain a `pr` node. That single recipe-level
-        // fact, condition (c), is exactly what separates the two.
-        //
-        // `assert_recipe_derivation` checks EVERY node, so it also pins non-agent
-        // nodes (triggers, artifacts, instructions) to false: without an
-        // agent_config a node can never derive long-running.
         let db = test_db().await;
 
         let shipping: &[(&str, &str)] = &[
@@ -394,10 +323,6 @@ mod artifact_present_tests {
             assert_recipe_derivation(&db, name, snapshot_from_yaml(yaml), None).await;
         }
 
-        // The Coordinator transformed to the base branch target is the standing
-        // shape: the transform prunes its `pr` node, leaving no terminal action
-        // node, so its `coordinator` agent node is the single node that derives
-        // long-running (the board artifact and trigger nodes do not).
         let mut standing = snapshot_from_yaml(include_str!(
             "../../../../../packs/core/recipes/coordinator.yaml"
         ));
@@ -415,10 +340,6 @@ mod artifact_present_tests {
 
     #[tokio::test]
     async fn long_running_node_settles_idle_without_advancing() {
-        // A topology-derived long-running coordinator ends its turn with no output contract: it derives
-        // Idle (non-terminal), the execution stays running, the issue reads
-        // waiting/idle, and crucially NO advance_dag fires and the job never
-        // completes — the re-firing loop the bug exhibited is gone.
         let temp = tempfile::tempdir().unwrap();
         let db = test_db().await;
         let snapshot = long_running_snapshot_json();
@@ -504,12 +425,6 @@ mod artifact_present_tests {
 
     #[tokio::test]
     async fn interrupt_and_cancel_turns_stay_resumable_for_execution_attached_job() {
-        // The execution-attached branch of `recompute_job_status_conn` must honor
-        // the `JobFacts` contract: an Interrupted/Cancelled work turn is a
-        // user-initiated pause, NOT a failure. The job rests resumable (derives
-        // Pending) so it never cascades to downstream — matching the standalone
-        // branch and the bulk sweep. Counting interrupt/cancel as failure here
-        // would report Failed while the persisted bulk value stays resumable.
         let db = test_db().await;
         let snapshot = review_snapshot_json();
         db.write(|conn| {
@@ -519,9 +434,6 @@ mod artifact_present_tests {
                 conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-review','w-review','P','prj','/tmp/prj',1,1)", ()).await?;
                 conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-review','p-review',2,'T','active','none',1,1)", ()).await?;
                 conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-review','recipe','i-review','p-review','running',1,1,?1)", (snapshot.as_str(),)).await?;
-                // Two execution-attached jobs on the same node: one paused via
-                // Interrupt, one via Cancel (turn-level cancel, not the sticky
-                // job-status override).
                 conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j-int','e-review','builder','i-review','p-review','running','builder','builder',1,1)", ()).await?;
                 conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j-cancel','e-review','builder','i-review','p-review','running','builder-2','builder',1,1)", ()).await?;
                 conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j-retry','e-review','builder','i-review','p-review','failed','builder-3','builder',1,1)", ()).await?;
@@ -634,12 +546,9 @@ mod artifact_present_tests {
 
     #[tokio::test]
     async fn stray_artifact_does_not_satisfy_missing_required_output() {
-        // The Part C guarantee: a node that declares `create-pr` but only wrote
-        // some other artifact must NOT be treated as having produced its output.
         let db = test_db().await;
         seed_job_with_stray_artifact(&db).await;
 
-        // The unnamed-contract fallback still sees any artifact.
         let any = db
             .read(|conn| Box::pin(async move { artifact_fact(conn, "j-1", None).await }))
             .await
@@ -816,8 +725,6 @@ mod port_gate_tests {
         }
     }
 
-    /// planner --context-out--> plan(user) --context-out--> builder, plus a
-    /// ctx-self `notes` doc the planner owns.
     fn snapshot_json() -> String {
         let snap = ExecutionSnapshot {
             contribution: None,
@@ -857,8 +764,6 @@ mod port_gate_tests {
         snap.to_json().unwrap()
     }
 
-    /// Seed the FK chain + a complete planner turn. Artifacts are added by the
-    /// caller to exercise the gate.
     async fn seed(db: &LocalDb) {
         let snapshot = snapshot_json();
         db.write(move |conn| {
@@ -907,10 +812,8 @@ mod port_gate_tests {
     async fn user_gate_blocks_until_terminal_artifact_confirmed() {
         let db = test_db().await;
         seed(&db).await;
-        // Turn complete, no plan yet -> Blocked (required output missing).
         assert_eq!(planner_status(&db).await, JobStatus::Blocked);
 
-        // Plan written but unconfirmed under a `user` ctx-out gate -> Blocked.
         add_artifact(&db, "a-plan", "plan", 0, 1).await;
         assert_eq!(planner_status(&db).await, JobStatus::Blocked);
     }
@@ -927,9 +830,6 @@ mod port_gate_tests {
     async fn ctx_self_confirmation_does_not_resolve_terminal_gate() {
         let db = test_db().await;
         seed(&db).await;
-        // Terminal plan is unconfirmed; a later, confirmed ctx-self `notes`
-        // artifact must NOT flip the gate (confirmation is name-scoped). Under a
-        // job-scoped latest-confirmed read this would wrongly derive Complete.
         add_artifact(&db, "a-plan", "plan", 0, 1).await;
         add_artifact(&db, "a-notes", "notes", 1, 2).await;
         assert_eq!(planner_status(&db).await, JobStatus::Blocked);
@@ -939,15 +839,9 @@ mod port_gate_tests {
     async fn approve_confirms_terminal_not_higher_versioned_ctx_self() {
         let db = test_db().await;
         seed(&db).await;
-        // Terminal `plan` written once (v1, unconfirmed under the user gate).
         add_artifact(&db, "a-plan", "plan", 0, 1).await;
-        // ctx-self `notes` patched repeatedly so its per-name chain outruns the
-        // terminal in version count (v2, v3). "Latest overall" by version DESC
-        // would resolve to notes, not plan.
         add_artifact(&db, "a-notes-1", "notes", 1, 2).await;
         add_artifact(&db, "a-notes-2", "notes", 1, 3).await;
-        // Pre-fix this derived Blocked forever: approve confirmed the higher
-        // versioned `notes` and never the terminal `plan`.
 
         let confirmed = db
             .write(|conn| {
@@ -962,25 +856,10 @@ mod port_gate_tests {
             })
             .await
             .unwrap();
-        // Approve targets the terminal `plan`, not the higher-versioned `notes`.
         assert_eq!(confirmed.output_name.as_deref(), Some("plan"));
-        // Gate now resolves -> the job completes.
         assert_eq!(planner_status(&db).await, JobStatus::Complete);
     }
 
-    // ------------------------------------------------------------------
-    // Turn-less ephemeral CALL reduction (CAIRN-2677 bug 2)
-    //
-    // A node-less ephemeral call establishes NO DB turn, so its job status can't
-    // be derived from turn facts and used to spin `running` forever after the run
-    // finalized. `reduce_delegated_child_job_conn` must derive completion from the
-    // run outcome + the return artifact (the call's completion contract) instead.
-    // ------------------------------------------------------------------
-
-    /// Seed an execution snapshot carrying a materialized CallTool packet whose
-    /// result job is `j-call`, plus the node-less call job, a run with
-    /// `run_status`, and optionally its return artifact. NO turn is created — the
-    /// exact turn-less shape the reduction must handle.
     async fn seed_call_child(db: &LocalDb, run_status: &str, has_artifact: bool) {
         let contract =
             crate::execution::delegation::resolve_delegated_output_contract(None).unwrap();
@@ -1075,9 +954,6 @@ mod port_gate_tests {
 
     #[tokio::test]
     async fn turnless_call_with_artifact_completes_even_when_run_crashed() {
-        // The call wrote its return artifact but its CLI stream crashed. The job
-        // must terminalize Complete — the artifact IS the completion contract — not
-        // spin `running` forever (CAIRN-2677 bug 2 compounding bug 1).
         let db = test_db().await;
         seed_call_child(&db, "crashed", true).await;
         assert_eq!(reduce_call(&db).await, Some(JobStatus::Complete));
@@ -1093,7 +969,6 @@ mod port_gate_tests {
 
     #[tokio::test]
     async fn turnless_call_with_live_run_stays_running() {
-        // Still working (no artifact, run non-terminal): leave it running.
         let db = test_db().await;
         seed_call_child(&db, "live", false).await;
         assert_eq!(reduce_call(&db).await, None);
@@ -1101,11 +976,6 @@ mod port_gate_tests {
     }
 }
 
-/// A warm provider process must not stand in for a completed work turn.
-///
-/// The bundled Build recipe seeded as one execution with a planner and a
-/// builder, for the warm-provider-run tests here and their create-PR
-/// composition test in cairn-resources, which writes through the real MCP host.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod warm_provider_run_testing {
     use crate::models::{
@@ -1121,9 +991,6 @@ pub mod warm_provider_run_testing {
 
     const BUILD: &str = include_str!("../../../../../packs/core/recipes/build.yaml");
 
-    /// The bundled Build recipe as an execution snapshot, plus the node ids
-    /// of its two artifact producers and its PR node. `into_recipe` mints fresh
-    /// node ids, so nodes are located by role rather than by the YAML's ids.
     pub struct Fixture {
         pub snapshot: ExecutionSnapshot,
         pub planner_node: String,
@@ -1196,9 +1063,6 @@ pub mod warm_provider_run_testing {
         db
     }
 
-    /// Seed the FK chain and one Build execution carrying both agent jobs:
-    /// the planner (`running`, the shape the wedge left behind) and the builder
-    /// (`pending`, awaiting the planner's control-out).
     pub async fn seed(db: &LocalDb, fx: &Fixture) {
         let snapshot = fx.snapshot.to_json().unwrap();
         let planner_node = fx.planner_node.clone();
@@ -1223,8 +1087,6 @@ pub mod warm_provider_run_testing {
         .unwrap();
     }
 
-    /// A work turn on `job`'s session. `end_reason` is the handoff evidence the
-    /// wedge hinged on: `complete` + `artifact_handoff` is a finished producer.
     pub async fn add_turn(
         db: &LocalDb,
         job: &str,
@@ -1273,8 +1135,6 @@ pub mod warm_provider_run_testing {
         .unwrap();
     }
 
-    /// A provider run row. `live`/`starting` is what `has_active_run_conn` reads;
-    /// a warm Codex process parks here long after its turn ends.
     pub async fn add_run(db: &LocalDb, job: &str, id: &str, status: &str) {
         let (job, id, status) = (job.to_string(), id.to_string(), status.to_string());
         db.write(move |conn| {
@@ -1333,8 +1193,6 @@ pub mod warm_provider_run_testing {
         .unwrap();
     }
 
-    /// The receiver is returned alongside the orchestrator only to keep the
-    /// effect channel open for the life of the test.
     pub type Harness = (
         Orchestrator,
         tokio::sync::mpsc::UnboundedReceiver<crate::effects::types::WorkflowEffect>,
@@ -1357,13 +1215,6 @@ pub mod warm_provider_run_testing {
     }
 }
 
-/// Codex (and Claude holding a session open) keeps its process live/warm after a
-/// terminal artifact handoff so the session can take a reply. Counting that run
-/// as work liveness pinned every artifact producer `Running`, and DAG
-/// advancement never dispatched the node downstream of a confirmed Plan or
-/// create-PR. These tests pin both halves of the fact boundary: a warm run never
-/// masks a work outcome, and it still supplies liveness in the real start/resume
-/// gap where there is no outcome to mask.
 #[cfg(test)]
 mod warm_provider_run_tests {
     use super::warm_provider_run_testing::*;
@@ -1383,9 +1234,6 @@ mod warm_provider_run_tests {
 
     #[tokio::test]
     async fn warm_run_does_not_hold_a_confirmed_plan_handoff_open() {
-        // The Planner handed off its Plan and the user confirmed it, but the
-        // Codex process stayed warm. Pre-fix the warm run counted as a live turn,
-        // the Planner read Running forever, and the Builder was never dispatched.
         let temp = tempfile::tempdir().unwrap();
         let fx = fixture();
         let db = test_db(temp.path()).await;
@@ -1404,8 +1252,6 @@ mod warm_provider_run_tests {
         crate::execution::queue::tests::seed_stored_status(&db).await;
 
         let (orch, _effects) = orchestrator(db, temp.path());
-        // A claim on a full line, taken on each side of the handoff, never
-        // reads the execution as waiting on someone.
         crate::execution::queue::tests::admit(&orch, "j-planner").await;
         let spares = |step: &'static str| {
             crate::execution::queue::tests::assert_a_claim_spares(&orch, "e-1", step)
@@ -1441,8 +1287,6 @@ mod warm_provider_run_tests {
         );
         spares("once the builder is dispatched").await;
 
-        // The fix is a derivation change, never a teardown: the warm session and
-        // its backend id are exactly as the provider left them.
         let (run_status, run_session) = orch
             .db
             .local
@@ -1477,8 +1321,6 @@ mod warm_provider_run_tests {
 
     #[tokio::test]
     async fn genuinely_running_turn_with_active_run_stays_running() {
-        // The other side of the boundary: real work in flight is still Running,
-        // and its confirmed-but-earlier artifact does not complete it early.
         let temp = tempfile::tempdir().unwrap();
         let fx = fixture();
         let db = test_db(temp.path()).await;
@@ -1487,7 +1329,6 @@ mod warm_provider_run_tests {
         add_run(&db, "j-planner", "r-planner", "live").await;
         assert_eq!(derived(&db, "j-planner").await, JobStatus::Running);
 
-        // A pending turn (queued work) with an admitted run reads the same.
         set_job_status(&db, "j-builder", "running").await;
         add_turn(&db, "j-builder", "t-build", "pending", None, 3).await;
         add_run(&db, "j-builder", "r-builder", "starting").await;
@@ -1496,10 +1337,6 @@ mod warm_provider_run_tests {
 
     #[tokio::test]
     async fn start_and_resume_gaps_with_an_active_run_stay_running() {
-        // The gap the active-run fact exists for: a run is admitted before its
-        // turn row exists (start), or resumes past a user-initiated pause
-        // (resume). Neither carries a work outcome, so the run still supplies
-        // liveness and the job must not fall back to Pending.
         let temp = tempfile::tempdir().unwrap();
         let fx = fixture();
         let db = test_db(temp.path()).await;
@@ -1522,13 +1359,6 @@ mod warm_provider_run_tests {
     }
 }
 
-/// The terminal-edge emit (CAIRN-4756).
-///
-/// The defect these pin was a level-triggered announcement: the sweep emitted
-/// `Resolved` for every touched issue that *read* terminal, so any sweep over an
-/// execution whose issue had merged long ago re-announced that merge. Startup
-/// recovery settles stale jobs across old executions, which turned every rebuild
-/// into a replay of the whole resolved tail at the watching coordinators.
 #[cfg(test)]
 mod resolution_edge_tests {
     use super::artifact_present_tests::long_running_snapshot_json;
@@ -1550,10 +1380,6 @@ mod resolution_edge_tests {
         Arc::new(db)
     }
 
-    /// A coordinator on a parent issue, watching a child issue whose execution
-    /// carries one long-running node. The node's turn is complete and its job
-    /// row still says `running` — the stale shape a host that died mid-flight
-    /// leaves behind, and exactly what startup recovery settles.
     async fn seed(db: &LocalDb) {
         let snapshot = long_running_snapshot_json();
         db.write(move |conn| {
@@ -1581,8 +1407,6 @@ mod resolution_edge_tests {
         tokio::sync::mpsc::UnboundedReceiver<crate::effects::types::WorkflowEffect>,
     );
 
-    /// One host lifetime over `db`. Two of these against the same store is what
-    /// a rebuild looks like from the database's point of view.
     fn boot(db: Arc<LocalDb>, dir: &Path, name: &str) -> Boot {
         let search =
             Arc::new(SearchIndex::open_or_create(dir.join(format!("search-{name}"))).unwrap());
@@ -1614,9 +1438,6 @@ mod resolution_edge_tests {
         db.query_one(sql, (), |row| row.text(0)).await.unwrap()
     }
 
-    /// The stale job is settled again, the way a second crash-and-recover leaves
-    /// it. Without this the second sweep would have nothing to do, and a sweep
-    /// that does nothing cannot demonstrate anything.
     async fn restore_stale_job(db: &LocalDb) {
         db.execute(
             "UPDATE jobs SET status = 'running' WHERE id = 'j-child'",
@@ -1631,8 +1452,6 @@ mod resolution_edge_tests {
         let temp = tempfile::tempdir().unwrap();
         let db = test_db(temp.path()).await;
         seed(&db).await;
-        // Merged long ago, with its projection already settled: nothing about
-        // this issue is news.
         db.execute(
             "UPDATE issues SET merged_at = 100, status = 'merged', progress = 'merged' WHERE id = 'child'",
             (),
@@ -1643,8 +1462,6 @@ mod resolution_edge_tests {
         let (orch, _effects) = boot(db.clone(), temp.path(), "only");
         recompute_execution_jobs(&orch, "e-child").unwrap();
 
-        // A long-running node rests Idle only until its issue resolves; on a
-        // merged issue its completed turn settles it Complete.
         assert_eq!(
             text_of(&db, "SELECT status FROM jobs WHERE id = 'j-child'").await,
             "complete",
@@ -1657,15 +1474,6 @@ mod resolution_edge_tests {
         );
     }
 
-    /// The acceptance criterion: a rebuild must not replay a resolution the
-    /// coordinator already received.
-    ///
-    /// Both halves of the repair are load-bearing here and neither alone is
-    /// enough to reproduce the defect. The edge stops the second sweep emitting
-    /// at all; the projection's idempotence keeps `issues.updated_at` still, so
-    /// even a level-triggered emit would carry the same generation and be
-    /// deduplicated. Reproducing the original replay takes the pre-fix code
-    /// entire.
     #[tokio::test]
     async fn a_second_boot_does_not_replay_a_resolution_the_first_delivered() {
         let temp = tempfile::tempdir().unwrap();
@@ -1685,8 +1493,6 @@ mod resolution_edge_tests {
             "the boot that resolves the child announces it"
         );
 
-        // The coordinator ran and received it. From here supersede-by-key can no
-        // longer absorb a repeat: a second emit means a second notification.
         db.execute(
             "UPDATE attention_pushes SET delivered_event_id = 'delivered' WHERE delivered_event_id IS NULL",
             (),
@@ -1694,11 +1500,7 @@ mod resolution_edge_tests {
         .await
         .unwrap();
         restore_stale_job(&db).await;
-        // Two host lifetimes are separated in time, and every timestamp here has
-        // second resolution. Without the gap both boots would stamp the same
-        // second, the old `updated_at` fingerprint would match by coincidence,
-        // and the test would report success against the very code it exists to
-        // catch.
+        // WHY: Second-resolution fingerprints would deduplicate a replay from two boots in the same second.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 
         {
@@ -1719,8 +1521,6 @@ mod resolution_edge_tests {
     }
 }
 
-/// A merged or closed issue settles every job on it to its recorded outcome or
-/// Cancelled, and says nothing while doing so.
 #[cfg(test)]
 mod terminal_issue_tests {
     use super::{recompute_execution_jobs_conn, recompute_job_status_conn};
@@ -1749,14 +1549,6 @@ mod terminal_issue_tests {
         .to_string()
     }
 
-    /// One execution on issue `i` holding:
-    /// - `builder`: cached running, its only work turn interrupted (no outcome);
-    /// - `planner`: cached complete, its work turn complete;
-    /// - `shipper`: completed its work, then had a post-resolution launch
-    ///   refused — a later cancelled follow-up turn, and the job left `running`
-    ///   by the leak (the cairn/4908 shape);
-    /// - `child`: a node-less delegated child of the builder, cached running
-    ///   with no turn of its own.
     async fn seed(db: &LocalDb, issue_status: &str) {
         let snapshot = snapshot_json();
         let issue_status = issue_status.to_string();
@@ -1791,7 +1583,6 @@ mod terminal_issue_tests {
                     .await?;
                 }
                 conn.execute("INSERT INTO jobs (id, execution_id, parent_job_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('child','e','builder','i','p','running','child','child',1,1)", ()).await?;
-                // Node-less children owe the fixed `result` artifact.
                 for job in ["child-done", "child-missing", "call-done"] {
                     conn.execute(
                         "INSERT INTO jobs (id, execution_id, parent_job_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES (?1,'e','builder','i','p','running',?1,?1,1,1)",
@@ -1841,8 +1632,6 @@ mod terminal_issue_tests {
         let db = cairn_core_base::storage::migrated_test_db("terminal-sweep.db").await;
         seed(&db, "merged").await;
 
-        // A launch claim on the builder must not hold it Running: nothing on a
-        // resolved issue is a real launch.
         let claimed: HashSet<String> = ["builder".to_string()].into_iter().collect();
         let outcome = db
             .write(|conn| {
@@ -1912,12 +1701,7 @@ mod terminal_issue_tests {
             .await
             .unwrap();
 
-        // An interrupted latest turn rests resumable on an open issue; the
-        // latest-outcome reading belongs to resolved issues only.
         assert_eq!(status_of(&db, "builder").await, "pending");
-        // A refused launch never ran, so it is not the shipper's latest work:
-        // it rests on the completion it had, rather than turning DAG-ready and
-        // being claimed for a cold start (cairn/5387).
         assert_eq!(status_of(&db, "shipper").await, "complete");
         assert_eq!(status_of(&db, "child").await, "running");
         assert!(outcome

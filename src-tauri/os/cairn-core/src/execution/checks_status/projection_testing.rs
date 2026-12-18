@@ -1,5 +1,3 @@
-//! Fixtures that construct and observe real check projections.
-
 use super::*;
 use crate::execution::cache::{
     record_fresh_check_observation, FreshCheckObservationWrite, SealedCheckCoordinate,
@@ -97,8 +95,6 @@ impl Fixture {
         );
     }
 
-    /// Record a verdict as a build with check-semantics identity `build`
-    /// recorded it.
     pub(super) fn observe_recorded(
         &self,
         head: &OwnedHeadVerdictKeys,
@@ -117,8 +113,6 @@ impl Fixture {
         );
     }
 
-    /// Record a verdict with explicit provenance: `semantics` `None` is a
-    /// row recorded before observations carried the identity.
     pub(super) fn observe_recorded_as(
         &self,
         head: &OwnedHeadVerdictKeys,
@@ -251,9 +245,6 @@ impl LandedWaveFixture {
     }
 }
 
-/// A submitted review wave outlives the source bookmark it judged: one
-/// lane passed at that head, one is still running, and a write lane fails
-/// only on the landed tree.
 pub async fn landed_wave() -> Option<LandedWaveFixture> {
     let bin = jj_bin()?;
     let check = |command: &str, impact: &str| -> CheckCommand {
@@ -388,12 +379,9 @@ pub async fn landed_wave() -> Option<LandedWaveFixture> {
     .await
     .unwrap();
     slot.cancel().set_runtime_status("wave-1", plan.clone());
-    // One lane of the wave passes; the other is still running.
     f.name = "lint-a".into();
     f.observe(&judged, true, "lint-a-pass");
 
-    // The target advances under the wave, and the merge lands: the branch
-    // is replayed onto it and both bookmarks point at the landed commit.
     git(&repo, &["checkout", "-q", "main"]);
     std::fs::write(repo.join("src/other.txt"), "main advanced").unwrap();
     git(&repo, &["add", "-A"]);

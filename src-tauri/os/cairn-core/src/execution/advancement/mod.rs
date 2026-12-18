@@ -1,8 +1,3 @@
-//! Application entry points for the durable engine in `cairn-workflow`.
-//!
-//! Host-dependent operations construct a `WorkflowRuntime`; database-only
-//! operations are re-exported directly from the engine.
-
 use crate::models::{Job, JobStatus};
 use crate::orchestrator::Orchestrator;
 

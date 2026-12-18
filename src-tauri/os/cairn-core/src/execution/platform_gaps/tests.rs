@@ -33,7 +33,6 @@ fn contract() -> HashMap<String, CheckCommand> {
             check("bun run test:rust {changedFiles}", "review", &["linux"]),
         ),
         ("win-check", check("cargo check -p w", "main", &["windows"])),
-        // The shape of the real `windows-tests`: lib tests, by name filter.
         (
             "windows-tests",
             check(
@@ -48,8 +47,6 @@ fn contract() -> HashMap<String, CheckCommand> {
     .collect()
 }
 
-/// Every macOS lane applies to both crates; the Windows lane only to `w`, as
-/// an impact gate keyed on one crate would.
 fn applicable(files: &[String]) -> HashSet<String> {
     let mut names: HashSet<String> = [
         "macos-tests",
@@ -137,7 +134,6 @@ fn tree() -> BTreeMap<String, String> {
     .collect()
 }
 
-/// A one-line change at `line` of `file`.
 fn patch(file: &str, line: u32) -> String {
     format!(
         "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -{line},1 +{line},1 @@\n-    old();\n+    work();\n"
@@ -204,7 +200,6 @@ fn a_gated_test_the_lane_selects_is_answered_only_by_the_lane_that_runs_it() {
     assert!(file.tests);
     assert_eq!(file.runners, ["macos-tests"]);
     assert_eq!(file.recommended, ["macos-tests"]);
-    // A compile lane's pass does not run the test.
     gaps[0].answer(&|lane| lane == "macos-compile");
     assert!(!gaps[0].answered);
     gaps[0].answer(&|lane| lane == "macos-tests");
@@ -218,7 +213,6 @@ fn a_gated_test_outside_every_lanes_selection_is_said_to_run_nowhere() {
     assert_eq!(gaps.len(), 1);
     let file = &gaps[0].files[0];
     assert!(file.tests);
-    // `macos-tests` runs crate `c`'s gated tests, not `w`'s.
     assert!(file.runners.is_empty());
     assert_eq!(
         file.recommended,
@@ -277,9 +271,6 @@ fn one_lane_answering_part_of_a_gap_leaves_the_files_it_does_not_cover_named() {
     );
 }
 
-/// `macos-tests` is `--lib --os-gated macos:c`: its filterset comes from the
-/// lib root, so it neither runs nor builds a gated test in an integration
-/// test or a binary of the same crate, and its pass answers neither.
 #[test]
 fn a_lib_only_test_lane_answers_a_lib_test_but_not_an_integration_or_bin_test() {
     let lib = gaps_of(&patch("c/src/consumer.rs", 1));
@@ -301,8 +292,6 @@ fn a_lib_only_test_lane_answers_a_lib_test_but_not_an_integration_or_bin_test() 
     }
 }
 
-/// `windows-tests` runs named modules through `--` filters; a gated test
-/// module it names is run by it, and a compile-only pass does not answer it.
 #[test]
 fn a_name_filtered_test_lane_runs_the_modules_it_names() {
     let mut gaps = gaps_of(&patch("w/src/lib.rs", 16));
@@ -352,10 +341,6 @@ fn a_test_selection_reads_the_targets_and_names_a_lane_runs() {
     );
 }
 
-/// A crate whose lib and bin both declare `#[cfg(target_os = "macos")] mod
-/// native;` compiles `src/native.rs` twice. A `--lib` lane builds and runs
-/// only the lib's copy, so its pass leaves the bin's copy open, and the
-/// reader still sees the file named once.
 #[test]
 fn a_module_file_shared_by_lib_and_bin_is_answered_per_target() {
     let declare = "#[cfg(target_os = \"macos\")]\nmod native;\n";
@@ -563,17 +548,13 @@ fn the_merge_line_names_the_first_verdict_and_an_answered_gap_says_nothing() {
 #[test]
 fn a_jobs_range_is_the_one_its_lanes_were_planned_or_projected_for() {
     let range = |head: &str, base: &str| Some((head.to_string(), base.to_string()));
-    // A plan recorded at the merged head wins.
     assert_eq!(
         job_range(Some("h"), range("h", "b"), range("h", "x")),
         range("h", "b")
     );
-    // A landing without a wave: the projected range answers only if it is
-    // the merged head's; nothing is resolved again from the live branch.
     assert_eq!(job_range(Some("h"), None, range("h", "b")), range("h", "b"));
     assert_eq!(job_range(Some("h"), None, range("landed", "b")), None);
     assert_eq!(job_range(Some("h"), None, None), None);
-    // A head its base already contains has no change to read.
     assert_eq!(job_range(None, None, range("h", "h")), None);
     assert_eq!(
         job_range(None, range("r", "b"), range("h", "b")),

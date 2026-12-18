@@ -1,27 +1,9 @@
-//! Derived facts' reorder: the one place the settle pass changes the order
-//! of waiting entries by fact rather than by hand or by value.
-//!
-//! Head of line says the entry's work unblocks everyone else's
-//! (`placement::head_of_line`); demand counts distinct other threads whose
-//! held work waits on an issue; support is the exact sum of its endorsers'
-//! shares. All three are recorded on every known entry, including seated and
-//! parked ones. Only movable slots are reordered: entries that are known, were
-//! not seated before this pass, are not parked and are not pinned. Those
-//! entries are stable-sorted by their fact tier ([`StoredRow::fact_tier`]:
-//! head, then demand, then exact support, all descending) back into the same
-//! slots; every other index keeps its entry. Seated work is never displaced and
-//! the fleet cap never bypassed, and because the pass decides after this step,
-//! a seat freed this pass goes to the highest (head, demand, support) waiting
-//! entry.
-
 use std::collections::{HashMap, HashSet};
 
 use super::{ExecutionFact, StoredRow};
 use crate::execution::placement::endorsement::Support;
 use crate::execution::placement::head_of_line::HeadOfLine;
 
-/// What one settle pass derived for each known entry, by execution id.
-/// Absent means none: zero demand, no support, not head of line.
 #[derive(Debug, Default, Clone)]
 pub struct DerivedFacts {
     pub demand: HashMap<String, u32>,
@@ -29,20 +11,13 @@ pub struct DerivedFacts {
     pub head: HashMap<String, HeadOfLine>,
 }
 
-/// What one facts step did to the list.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DemandStep {
-    /// A stored fact or a position changed, so the list must be stored.
     pub changed: bool,
-    /// The entries whose slots the step was free to reorder.
     pub movable: HashSet<String>,
-    /// The entries that held a seat before this pass ([`previously_seated`]).
     pub seated_before: HashSet<String>,
 }
 
-/// Protect committed incumbents, including a rerun that inherits a seated
-/// sibling's slot. Deciding on the changed rows would protect the work that
-/// slid up into a vacancy before demand had a chance to order it.
 pub fn previously_seated(
     before: &[StoredRow],
     rows: &[StoredRow],
@@ -81,10 +56,6 @@ pub fn previously_seated(
     seated
 }
 
-/// Record each live entry's derived facts (absent means none), then
-/// stable-sort movable slots by fact tier, descending. `rows` are this pass's
-/// rows after membership; `before` the stored rows it started from; `pins`
-/// the entries an explicit move protects.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_facts(
     rows: &mut [StoredRow],
@@ -97,7 +68,6 @@ pub fn plan_facts(
     cap: usize,
 ) -> DemandStep {
     let mut step = DemandStep::default();
-    // An entry no open database can read keeps its last recorded facts.
     for row in rows.iter_mut() {
         if facts.contains_key(&row.execution_id) {
             let count = derived.demand.get(&row.execution_id).copied().unwrap_or(0);
@@ -248,7 +218,6 @@ mod tests {
 
     #[test]
     fn a_demanded_entry_passes_undemanded_waiting_entries_but_no_seat() {
-        // Two seats: s1 and s2 keep theirs; d passes a and b.
         let out = run(&["s1", "s2", "a", "b", "d"], &[("d", 1)], &[], 2);
         assert_eq!(order(&out.rows), ["s1", "s2", "d", "a", "b"]);
         assert_eq!(
@@ -337,9 +306,6 @@ mod tests {
         assert_eq!(order(&rows), ["still", "was", "a", "b"]);
     }
 
-    /// Cap 30: rank 10 finishes, undemanded A waits at cap+1 and demanded B
-    /// at cap+2. B takes the freed seat 30 in the same pass, and no entry that
-    /// was seated moves.
     #[test]
     fn the_freed_seat_goes_to_demand_not_to_whoever_slid_up() {
         let mut ids: Vec<String> = (1..=30).map(|n| format!("s{n}")).collect();
@@ -399,8 +365,6 @@ mod tests {
 
     #[test]
     fn an_inherited_rerun_of_a_seated_entry_stays_seated() {
-        // `old` holds the one seat; its rerun `new` joins behind it and
-        // inherits that place, so demanded `a` does not pass it.
         let before = rows(&["old", "a"]);
         let mut facts = live(&["old", "a"]);
         let mut rerun = facts["a"].clone();
@@ -476,7 +440,6 @@ mod tests {
             "seats carry the current fact"
         );
         let before = rows.clone();
-        // Losing support retains the prior pairwise order at the head of the new band.
         plan_facts(
             &mut rows,
             &before,
@@ -533,8 +496,6 @@ mod tests {
         assert_eq!(order(&next)[29], "b");
     }
 
-    /// A head entry passes demanded and endorsed waiting entries, but never a
-    /// previously seated entry or a pinned index.
     #[test]
     fn a_head_entry_passes_demand_and_support_but_no_seat_or_pin() {
         let list = ["s1", "a", "pin", "b", "h"];
@@ -558,9 +519,6 @@ mod tests {
         assert!(step.changed);
     }
 
-    /// Cap 30: rank 10 finishes; a demanded entry waits at cap+1 and a head
-    /// entry at cap+2. The head entry takes the freed seat and no seated entry
-    /// moves.
     #[test]
     fn the_freed_seat_goes_to_the_head_entry_before_demand() {
         let mut ids: Vec<String> = (1..=30).map(|n| format!("s{n}")).collect();
@@ -595,8 +553,6 @@ mod tests {
         assert_eq!(order(&rows)[..29], expected, "no seated entry moved");
     }
 
-    /// Both sources share one band: inside it demand then support decide, and
-    /// equal facts keep their prior order.
     #[test]
     fn the_head_band_breaks_ties_on_demand_then_keeps_order() {
         let list = ["x", "q", "m", "m2", "q2"];
@@ -623,8 +579,6 @@ mod tests {
         assert_eq!(order(&rows), ["m", "q", "m2", "q2", "x"]);
     }
 
-    /// When the read no longer names an entry, it leaves the head band on that
-    /// same pass and lands at the head of its (demand, support) band.
     #[test]
     fn an_entry_that_loses_its_head_fact_lands_at_the_head_of_its_band() {
         let mut before = rows(&["was", "a", "d", "b"]);
@@ -647,8 +601,6 @@ mod tests {
         assert!(step.changed);
     }
 
-    /// A parked, unknown or pinned head entry carries its recorded reason
-    /// without moving; the unknown one keeps the reason it last had.
     #[test]
     fn parked_unknown_and_pinned_head_entries_keep_their_slots() {
         let mut before = rows(&["a", "pin", "unknown", "park", "b"]);

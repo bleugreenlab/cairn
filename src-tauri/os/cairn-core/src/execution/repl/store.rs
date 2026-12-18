@@ -1,25 +1,9 @@
-//! Durable REPL persistence: the `job_repls` identity row and the
-//! `repl_exchanges` transcript.
-//!
-//! A REPL has two halves, and the old design conflated them. The **namespace** is
-//! a live interpreter heap — it lives in the child process and there is no
-//! persisting it. The **logical REPL** is an entity with a lifecycle, a language,
-//! a dependency set, and a history, and that half is a row.
-//!
-//! So `cairn:~/repl/<slug>` is the durable identity and the interpreter process is
-//! a *generation* within it. A REPL that dies stays visible with its fate
-//! recorded; creating it again starts the next generation and continues the same
-//! transcript. Because REPL state is finally table-backed, every REPL surface in
-//! the GUI invalidates through the one app-wide `db-change` path that every other
-//! entity already uses, instead of a pane-scoped listener that dies with the pane.
-
 use uuid::Uuid;
 
 use super::{ReplBinding, ReplExchange, ReplExchangeStatus, ReplOrigin};
 use crate::callback::repl_lang::ReplLang;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// Whether a REPL's current generation still has a live interpreter process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplRowStatus {
     Running,
@@ -42,21 +26,12 @@ impl ReplRowStatus {
     }
 }
 
-/// Why a REPL's interpreter process is no longer running. Recorded on the row so
-/// death — the most significant event in a REPL's life, because it means the
-/// accumulated namespace is gone — reads as a fact rather than an absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplExitReason {
-    /// Stopped deliberately: an agent `delete`, the UI's Stop, or node teardown.
     Closed,
-    /// The child exited on its own (or its pipes closed) mid-send.
     Died,
-    /// No response within the send timeout; the session was killed.
     Timeout,
-    /// A framed line that did not parse as the protocol.
     Protocol,
-    /// The runner restarted. No REPL survives that, so any row still marked
-    /// running is a lie and is reaped at startup.
     HostRestart,
 }
 
@@ -82,7 +57,6 @@ impl ReplExitReason {
         })
     }
 
-    /// The agent-facing explanation of what this fate means for the namespace.
     pub fn describe(self) -> &'static str {
         match self {
             Self::Closed => "stopped",
@@ -94,8 +68,6 @@ impl ReplExitReason {
     }
 }
 
-/// The durable `job_repls` row: one logical REPL, across every process that has
-/// served it.
 #[derive(Debug, Clone)]
 pub struct ReplRecord {
     pub id: String,
@@ -103,25 +75,16 @@ pub struct ReplRecord {
     pub project_id: Option<String>,
     pub slug: String,
     pub interpreter: ReplLang,
-    /// Python-only preloaded packages, inherited by a resume when the create
-    /// payload omits them.
     pub deps: Vec<String>,
-    /// Which process incarnation is current; a resume bumps it.
     pub generation: i64,
     pub status: ReplRowStatus,
     pub exit_reason: Option<ReplExitReason>,
-    /// Namespace snapshot as of the last settled send (python only). A namespace
-    /// can only change as the result of a send, so this is the live namespace
-    /// while the process runs and the last known one after it dies.
     pub bindings: Vec<ReplBinding>,
     pub created_at: i64,
     pub exited_at: Option<i64>,
-    /// Load-time projection: how many exchanges the transcript holds.
     pub exchange_count: i64,
 }
 
-/// Listing projection for the facet strip and tab list: the row plus the newest
-/// exchange's status, which is what colors a REPL's facet icon.
 #[derive(Debug, Clone)]
 pub struct ReplListing {
     pub job_id: String,
@@ -182,7 +145,6 @@ const LISTING_SQL: &str = "SELECT job_id, slug, interpreter, created_at, generat
      (SELECT e.status FROM repl_exchanges e WHERE e.repl_id = job_repls.id ORDER BY e.seq DESC LIMIT 1) \
      FROM job_repls";
 
-/// The durable row for `(job, slug)`, running or exited.
 pub async fn load(db: &LocalDb, job_id: &str, slug: &str) -> DbResult<Option<ReplRecord>> {
     db.query_opt(
         format!("SELECT {RECORD_COLUMNS} FROM job_repls WHERE job_id = ?1 AND slug = ?2 LIMIT 1"),
@@ -192,7 +154,6 @@ pub async fn load(db: &LocalDb, job_id: &str, slug: &str) -> DbResult<Option<Rep
     .await
 }
 
-/// Every REPL belonging to one job, newest last.
 pub async fn list_for_job(db: &LocalDb, job_id: &str) -> DbResult<Vec<ReplListing>> {
     db.query_all(
         format!("{LISTING_SQL} WHERE job_id = ?1 ORDER BY created_at"),
@@ -202,7 +163,6 @@ pub async fn list_for_job(db: &LocalDb, job_id: &str) -> DbResult<Vec<ReplListin
     .await
 }
 
-/// Every REPL on this host (the global facet source).
 pub async fn list_all(db: &LocalDb) -> DbResult<Vec<ReplListing>> {
     db.query_all(
         format!("{LISTING_SQL} ORDER BY created_at"),
@@ -212,11 +172,6 @@ pub async fn list_all(db: &LocalDb) -> DbResult<Vec<ReplListing>> {
     .await
 }
 
-/// Open a generation for `(job, slug)`: insert the row on first create, or bump
-/// an existing row back to `running` on a resume. Returns the row as it now
-/// stands. The caller has already resolved `interpreter`/`deps` (inheriting them
-/// from an exited row when the payload omitted them), so this writes what it is
-/// given rather than deciding.
 pub async fn begin(
     db: &LocalDb,
     job_id: &str,
@@ -263,19 +218,7 @@ pub async fn begin(
     })
 }
 
-/// Record that a *specific generation's* process is gone.
-///
-/// The `generation` guard is what makes this safe to call after an `await`. A
-/// caller that owned the session when it started tearing it down may no longer
-/// own the REPL by the time this lands: stopping a child yields, and a resume can
-/// install the next generation in that window. Keyed only by `id`, a stale
-/// teardown would then mark the *live* replacement exited. Conditioning on the
-/// generation the caller actually held makes such an update match zero rows.
-///
-/// Idempotent within a generation: an already-exited row keeps its first recorded
-/// fate, because the first one is the one that explains where the namespace went.
-/// Returns the number of rows updated, so a caller can tell whether its own
-/// generation was still the current one.
+// WHY: A close can yield long enough for resume to install a replacement generation.
 pub async fn mark_exited(
     db: &LocalDb,
     repl_id: &str,
@@ -295,8 +238,6 @@ pub async fn mark_exited(
     .await
 }
 
-/// Discard an exited REPL outright, transcript included. Turso enforces foreign
-/// keys on INSERT but not on DELETE, so the child rows are swept explicitly.
 pub async fn remove(db: &LocalDb, repl_id: &str) -> DbResult<()> {
     db.execute("DELETE FROM repl_exchanges WHERE repl_id = ?1", (repl_id,))
         .await?;
@@ -305,14 +246,7 @@ pub async fn remove(db: &LocalDb, repl_id: &str) -> DbResult<()> {
     Ok(())
 }
 
-/// Persist the namespace snapshot that rode back on a generation's eval response.
-///
-/// Generation-fenced for the same reason as [`mark_exited`]: a send can receive
-/// its response and then be delayed before this write, and a close-plus-resume in
-/// that window installs the next generation with its bindings cleared. Keyed only
-/// by `id`, the late write would paint the dead generation's namespace onto the
-/// live one, so a read would confidently list variables that do not exist in the
-/// fresh interpreter — worse than reporting nothing.
+// WHY: A delayed reply from an old generation must not populate the replacement's namespace.
 pub async fn set_bindings(
     db: &LocalDb,
     repl_id: &str,
@@ -327,8 +261,6 @@ pub async fn set_bindings(
     .await
 }
 
-/// The next exchange sequence for a REPL. Monotonic across generations, so the
-/// transcript reads as one continuous history.
 pub async fn next_seq(db: &LocalDb, repl_id: &str) -> DbResult<u64> {
     let max = db
         .query_opt_i64(
@@ -339,8 +271,6 @@ pub async fn next_seq(db: &LocalDb, repl_id: &str) -> DbResult<u64> {
     Ok(max.map(|seq| seq as u64 + 1).unwrap_or(0))
 }
 
-/// Insert the submitted (pending) exchange, so a send in flight is visible
-/// rather than invisible until it lands.
 pub async fn insert_pending(
     db: &LocalDb,
     repl_id: &str,
@@ -365,8 +295,6 @@ pub async fn insert_pending(
     .await
 }
 
-/// Replace the pending row with its settled form, in place — one row per send,
-/// not two.
 pub async fn settle(db: &LocalDb, repl_id: &str, exchange: &ReplExchange) -> DbResult<u64> {
     db.execute(
         "UPDATE repl_exchanges
@@ -389,7 +317,6 @@ pub async fn settle(db: &LocalDb, repl_id: &str, exchange: &ReplExchange) -> DbR
     .await
 }
 
-/// The transcript for one REPL, oldest first, spanning every generation.
 pub async fn history(db: &LocalDb, repl_id: &str) -> DbResult<Vec<ReplExchange>> {
     db.query_all(
         "SELECT seq, origin, code, started_at, duration_ms, status, value, stdout, stderr, error, \
@@ -417,11 +344,6 @@ pub async fn history(db: &LocalDb, repl_id: &str) -> DbResult<Vec<ReplExchange>>
     .await
 }
 
-/// Startup reap. No REPL survives a runner restart, so the registry is empty by
-/// definition and any `running` row is a lie. This marks rather than reconciles
-/// (the deliberate divergence from terminal recovery): a recovered REPL process
-/// would have an empty namespace and is worth nothing, so there is nothing to
-/// reconcile — only to record. Returns how many rows were corrected.
 pub async fn reap_orphans(db: &LocalDb) -> DbResult<u64> {
     let now = chrono::Utc::now().timestamp_millis();
     let repls = db
