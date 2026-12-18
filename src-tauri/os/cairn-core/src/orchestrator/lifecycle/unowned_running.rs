@@ -1,67 +1,3 @@
-//! Running jobs that nothing will move.
-//!
-//! ## The shape
-//!
-//! A job reads `running`, but its latest work turn ended without finished work:
-//! the provider failed it, or a crash was recorded that the process outlived.
-//! Nothing durable owns the job's next transition either: no turn is pending,
-//! running or yielded, no launch is in flight, no retry is reserved, and no wait,
-//! question, permission or dependency holds it. cairn/5958's planner sat in this
-//! shape for 6h45m with its Codex process warm, until an unrelated direct
-//! message happened to resume it (cairn/6189).
-//!
-//! The queued-content idle flush cannot own this. It resumes only for
-//! deliverable waking content, which is right for its narrower contract, and
-//! pending content is work to drain, not proof that anything will resume the
-//! job. Boot recovery owns a host restart and watchdog recovery owns provider
-//! silence. This module owns what is left.
-//!
-//! ## Running with nothing behind it
-//!
-//! A job can read `running` only because a writer never finished re-deriving
-//! it: a shutdown cut off between settling a turn and re-deriving its job
-//! (cairn/9067), or an execution sweep owed when the runner stopped. Its head
-//! ended, and no run, turn or wait is behind it
-//! (`runs::queries::RUNNING_WITH_NOTHING_BEHIND_SQL`). Boot reconciliation
-//! re-derives those, and each sweep here re-derives any it finds past the
-//! grace, through the execution's sweep. A restart-cut job then reads Pending
-//! or Idle and the restart resume (`runs::queries::resume_owed_restart_turns`)
-//! owns it; a job the projection still derives `running` is this module's.
-//!
-//! ## Liveness is read, not inferred
-//!
-//! What happens depends on whether the provider behind the job's session is
-//! alive, dead, or unknowable since a time:
-//!
-//! - **Alive**: this host holds the session's process, parked warm. The
-//!   cut-turn resume (`runs::queries::resume_owed_restart_turns`) owns the job
-//!   and continues it on that process within its bound, so this module leaves
-//!   it.
-//! - **Busy**: the process is serving something, which owns the transition.
-//! - **Dead**: there is no process and no run claims to be live. The existing
-//!   death policy applies, and this module does nothing.
-//! - **Unknown since T**: there is no process, yet a run row still reads live.
-//!   A missing handle is not evidence of death, so nothing is launched. T is
-//!   that run's last recorded update.
-//!
-//! A live run row or an open session alone is never read as liveness.
-//!
-//! ## Reported once
-//!
-//! When liveness is unknown the node's watchers are told with a
-//! `child-unowned:` fact whose fingerprint is the episode turn and the cause,
-//! so repeated sweeps and boots wake nobody twice. Only a child issue's node
-//! has watchers to tell. Any other job stays visible through the operator's
-//! agent-failure entry for its turn. The failure write still reads the retry
-//! chain ([`failure_owner_at_write`]): an episode whose automatic
-//! continuations are spent is the operator's at once.
-//!
-//! ## Scope
-//!
-//! This host's private database only, the same scope as the restart resume: a
-//! team replica's job belongs to the host running it, and this host's lack of a
-//! process for it says nothing about that host.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -75,55 +11,35 @@ use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 
 use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
-/// How long an ended turn stands before the sweep calls it unowned. Every owner
-/// that acts on a turn end (a capacity retry's claim, the queued-content flush,
-/// a parent's answer) does so well inside this.
 pub(crate) const UNOWNED_GRACE_SECS: i64 = 30;
 
-/// Automatic continuations one failure episode may take. The same three the
-/// capacity retry takes, counted on the same retry chain.
 pub(crate) const CONTINUATION_BUDGET: u32 = 3;
 
-/// Slack past the first sweep pass that could continue an unowned failure,
-/// for a slow pass or a claim that lands late.
 const OWED_MARGIN_SECS: i64 = 30;
 
-/// How long after its end an unowned failure's continuation is owed: the
-/// grace, then one process-sweep interval for the first pass past it, then
-/// the margin. Past it with no successor the failure is the operator's, which
-/// covers a provider found dead (the sweep leaves it) and a sweep that never
-/// runs.
 pub(crate) const UNOWNED_OWED_SECS: i64 =
     UNOWNED_GRACE_SECS + crate::orchestrator::PROCESS_SWEEP_INTERVAL_SECS as i64 + OWED_MARGIN_SECS;
 
 pub(crate) use crate::execution::jobs::liveness::Liveness;
 use cairn_db::stored_status::notifications::{FailureOwner, OwedRecovery, RecoveryOwner};
 
-/// The job's latest work turn and what has been tried since it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Episode {
     pub(crate) turn_id: String,
     pub(crate) state: String,
     pub(crate) end_reason: String,
     pub(crate) ended_at: i64,
-    /// Consecutive automatic retries ending at this turn, this turn included.
     pub(crate) retries: u32,
-    /// A successor was claimed for this turn and never started.
     pub(crate) dispatch_failed: bool,
 }
 
 impl Episode {
-    /// A turn that ended without finished work for a reason no owner answers:
-    /// a provider failure, or a recorded crash. A user stop, an artifact
-    /// handoff, a restart and a supersession each have their own owner.
     fn is_unfinished_failure(&self) -> bool {
         self.state == "interrupted"
             && (self.end_reason == TurnEndReason::ProviderFailure.to_string()
                 || self.end_reason == TurnEndReason::Crash.to_string())
     }
 
-    /// What forbids any continuation of this episode, whatever its provider's
-    /// liveness: both facts are durable, so the failure write reads them too.
     fn spent(&self) -> Option<Cause> {
         if self.dispatch_failed {
             Some(Cause::DispatchFailed)
@@ -135,7 +51,6 @@ impl Episode {
     }
 }
 
-/// Why a stranded job was reported instead of continued.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Cause {
     BudgetSpent,
@@ -144,8 +59,6 @@ pub(crate) enum Cause {
 }
 
 impl Cause {
-    /// Stable across sweeps: nothing time-derived, so a standing fact wakes once.
-    /// The failure entry stores it and names it (`derive::failure_entry`).
     pub(crate) fn tag(&self) -> &'static str {
         match self {
             Cause::BudgetSpent => "budget_spent",
@@ -157,14 +70,10 @@ impl Cause {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
-    /// Something owns the job, or it is not this module's shape.
     Leave,
-    /// Tell the job's watchers why it was not continued.
     Report(Cause),
 }
 
-/// The whole policy, from facts already read. `launch_claimed` is an in-memory
-/// launch reservation for the job.
 pub(crate) fn decide(
     episode: &Episode,
     liveness: &Liveness,
@@ -178,21 +87,11 @@ pub(crate) fn decide(
         return Decision::Leave;
     }
     match liveness {
-        // A warm process is the cut-turn resume's to continue, within its
-        // bound, and it tells the job's party when it gives up.
         Liveness::Alive { .. } | Liveness::Busy | Liveness::Dead => Decision::Leave,
         Liveness::Unknown { since } => Decision::Report(Cause::LivenessUnknown { since: *since }),
     }
 }
 
-/// Who answers the failure just written on turn `turn_id`, decided in its
-/// writer's transaction from what [`decide`] would read that is durable: the
-/// job in this module's shape, the turn its latest work turn and an
-/// unfinished failure, and the episode not [`Episode::spent`]. Then this sweep
-/// owes it a continuation, as a debt due [`UNOWNED_OWED_SECS`] after its end.
-/// Otherwise nothing will continue it and the failure is the operator's at
-/// once. Liveness and launch reservations are in memory, so the debt's
-/// settlement and deadline answer for them.
 pub(crate) async fn failure_owner_at_write(
     conn: &cairn_core_base::storage::TrackedConnection,
     turn_id: &str,
@@ -221,15 +120,12 @@ pub(crate) async fn failure_owner_at_write(
     })
 }
 
-/// One running job nothing owns, with the evidence and the decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnownedJob {
     pub(crate) job_id: String,
     pub(crate) session_id: String,
     pub(crate) issue_id: String,
     pub(crate) issue_uri: String,
-    /// The node URI of a child issue's own node; `None` for a sub-agent task or
-    /// a node on an issue with no parent, which have no watchers to tell.
     pub(crate) child_node_uri: Option<String>,
     pub(crate) episode: Episode,
     pub(crate) decision: Decision,
@@ -240,8 +136,6 @@ impl UnownedJob {
         format!("{}:{}", self.episode.turn_id, cause.tag())
     }
 
-    /// The fact in words, as the parent reads it. `now` is a parameter so the
-    /// rendered spans can be pinned in a test.
     pub(crate) fn render(&self, node_uri: &str, cause: &Cause, now: i64) -> String {
         let clock = crate::clock::host();
         let ended = clock.age(self.episode.ended_at, now);
@@ -276,9 +170,6 @@ fn unowned_push_key(node_uri: &str) -> String {
     cairn_uri::canonicalize_uri_identity(&format!("{CHILD_UNOWNED_PUSH_PREFIX}:{node_uri}"))
 }
 
-/// Every job that reads running on an open session of a canonical execution on
-/// an unresolved issue, with no live turn and no pending wait. Workflows are
-/// excluded: a workflow run is one-shot and its caller owns its outcome.
 pub(crate) const CANDIDATE_SQL: &str = concat!(
     "SELECT j.id, j.current_session_id, i.id, p.key, i.number, e.seq,
             j.uri_segment, j.parent_job_id IS NULL
@@ -302,9 +193,6 @@ pub(crate) const CANDIDATE_SQL: &str = concat!(
         )"
 );
 
-/// The job's latest work turn. A refused launch and an automatic retry that was claimed and abandoned before it started are not
-/// work turns: the last of these is instead the evidence that a dispatch for
-/// its predecessor failed.
 const EPISODE_SQL: &str = "SELECT t.id, t.state, COALESCE(t.end_reason, ''),
             COALESCE(t.ended_at, t.updated_at),
             EXISTS (
@@ -323,8 +211,6 @@ const EPISODE_SQL: &str = "SELECT t.id, t.state, COALESCE(t.end_reason, ''),
       ORDER BY t.created_at DESC, t.sequence DESC
       LIMIT 1";
 
-/// The job's episode, with its retry chain counted on the capacity retry's
-/// own counter.
 async fn episode_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -364,8 +250,6 @@ async fn episode(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, String> 
     .map_err(|error| format!("unowned-running sweep failed to load a turn: {error}"))
 }
 
-/// Every job in `db` in this module's shape whose decision is not `Leave`.
-/// `claimed` is the set of jobs with a launch reservation in flight.
 pub(crate) async fn unowned_jobs(
     processes: &ProcessState,
     db: &LocalDb,
@@ -421,8 +305,6 @@ pub(crate) async fn unowned_jobs(
     Ok(unowned)
 }
 
-/// Tell a child node's watchers why it was not continued, once per episode and
-/// cause. Returns who a wake should rouse.
 async fn tell(db: &LocalDb, job: &UnownedJob, cause: &Cause) -> Result<Vec<String>, String> {
     let Some(node_uri) = job.child_node_uri.as_deref() else {
         return Ok(Vec::new());
@@ -441,8 +323,6 @@ async fn tell(db: &LocalDb, job: &UnownedJob, cause: &Cause) -> Result<Vec<Strin
     .await
 }
 
-/// A reported job's failure is the operator's, with the reason nothing
-/// continued it: whatever the failure write owed it, the debt opens.
 fn hand_to_operator(db: &Arc<LocalDb>, job: &UnownedJob, cause: &Cause) -> Result<(), String> {
     let turn_id = job.episode.turn_id.clone();
     let tag = cause.tag();
@@ -463,7 +343,6 @@ fn hand_to_operator(db: &Arc<LocalDb>, job: &UnownedJob, cause: &Cause) -> Resul
     })
 }
 
-/// Delete every undelivered fact whose node no longer stands reported.
 async fn withdraw_settled(db: &LocalDb, reported: &HashSet<String>) -> Result<usize, String> {
     let pending = db
         .query_all(
@@ -487,27 +366,18 @@ async fn withdraw_settled(db: &LocalDb, reported: &HashSet<String>) -> Result<us
     Ok(withdrawn)
 }
 
-/// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct UnownedSweep {
-    /// Jobs that read `running` with nothing behind them and that the
-    /// re-derivation moved off `running`.
     pub(crate) rederived: Vec<String>,
-    /// Each reported job, with the watchers its fact roused.
     pub(crate) reported: Vec<(String, Vec<String>)>,
     pub(crate) withdrawn: usize,
 }
 
-/// One pass over `db`: report what nothing owns once, and withdraw facts whose
-/// node has moved on.
 pub(crate) fn sweep_unowned_running_in(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     now: i64,
 ) -> Result<UnownedSweep, String> {
-    // A job whose turn-end tail is live has an owner: the tail, which
-    // recomputes it, settles what it owes, and flushes what waits for it. It is
-    // held like a launch in flight, however long the tail takes.
     let mut held = orch.turn_end_tails.live_jobs();
     held.extend(orch.claimed_launch_job_ids());
     let rederived = rederive_running_with_nothing_behind(orch, db, now, &held)?;
@@ -572,10 +442,6 @@ pub(crate) fn sweep_unowned_running_in(
     Ok(sweep)
 }
 
-/// Re-derive every job that reads `running` with nothing behind it and whose
-/// head ended more than [`UNOWNED_GRACE_SECS`] ago, through its execution's
-/// sweep. A job in `held` (a launch in flight, or a turn-end tail owed) is left
-/// to its owner. Returns the jobs whose status the re-derivation changed.
 fn rederive_running_with_nothing_behind(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -622,7 +488,6 @@ fn rederive_running_with_nothing_behind(
     Ok(changed)
 }
 
-/// The periodic pass, over this host's private database.
 pub(crate) fn sweep_unowned_running(orch: &Orchestrator) -> UnownedSweep {
     let now = chrono::Utc::now().timestamp();
     match sweep_unowned_running_in(orch, &orch.db.local, now) {
@@ -634,8 +499,6 @@ pub(crate) fn sweep_unowned_running(orch: &Orchestrator) -> UnownedSweep {
     }
 }
 
-/// The body a `child-unowned:` push renders at delivery, re-derived from the
-/// live rows, so a child that has moved on since says so.
 pub(crate) async fn render_unowned_push_body(
     orch: &Orchestrator,
     recipient_job_id: &str,

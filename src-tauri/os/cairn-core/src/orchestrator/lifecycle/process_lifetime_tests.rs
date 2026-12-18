@@ -69,9 +69,6 @@ async fn process_lifetime_closed_and_cancelled_record_deliberate_exits() {
     }
 }
 
-/// A yielded head turn, as a park leaves it, and the owner rows that may stand
-/// behind it. Each owner is seeded beside the same yielded turn so the turn
-/// itself is never what decides.
 const YIELDED_TURN: &str = "INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, yield_reason, start_reason, created_at, updated_at)
      VALUES ('turn', 'job', 'session', 'run', 1, 'yielded', 'wait', 'initial', 1, 1);";
 
@@ -93,7 +90,6 @@ fn owner_rows(owner: &str) -> &'static str {
              VALUES ('batch', 'job', 'run', 'running', 'test', 1);",
         "parked_batch" => "INSERT INTO run_batch_detached (request_id, job_id, run_id, state, reason, created_ms, holds_branch)
              VALUES ('batch', 'job', 'run', 'parked', 'test', 1, 0);",
-        // Settled rows own nothing: they are the history every live job carries.
         "settled" => "INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id, condition_json, state, created_at)
              VALUES ('wait', 'job', 'run', 'session', 'turn', 'tool', '{}', 'resolved', 1);
            INSERT INTO turns (id, job_id, session_id, run_id, sequence, predecessor_id, state, start_reason, created_at, updated_at)
@@ -129,9 +125,6 @@ async fn swept(orch: &Orchestrator) -> Option<String> {
     reason
 }
 
-/// Work held in the process, or about to enter it, keeps the process past the
-/// horizon and against closure and cancellation: a pending turn (a delivery
-/// awaiting launch), a running turn, and a `run` call held open on its socket.
 #[tokio::test(flavor = "multi_thread")]
 async fn process_lifetime_in_process_owners_outrank_closure_and_the_horizon() {
     for (session, job) in [("closed", "cancelled"), ("open", "running")] {
@@ -256,8 +249,7 @@ async fn process_lifetime_provider_request_predicate_and_horizon() {
         ("other", 7200, false),
     ] {
         let orch = fixture("lifetime-request", backend, "open", "running").await;
-        // Clock is injected by test_orchestrator and returns zero. Newer events
-        // with no usage or nested tool usage must not refresh the provider cache.
+        // WHY: The fixture fixes the clock at zero so event age is deterministic.
         orch.db.local.execute_script(format!(
             "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at,input_tokens)
                VALUES('provider','run','session',1,-{age},'assistant','{{}}',-{age},0);
@@ -464,9 +456,6 @@ async fn process_lifetime_exit_reason_write_failure_still_finalizes() {
     assert_eq!(run_state(&orch).await, ("exited".into(), None));
 }
 
-/// A managed-CLI swap retires an idle provider process and only it: the
-/// job's running terminal survives, and the run is recorded as retired by the
-/// swap.
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_swap_retires_an_idle_provider_and_keeps_its_terminal() {
     let orch = fixture("swap-retire", "claude", "open", "running").await;
@@ -500,9 +489,6 @@ async fn managed_swap_retires_an_idle_provider_and_keeps_its_terminal() {
     );
 }
 
-/// The swap never interrupts a process a message is bringing back to work:
-/// one whose job a launch or resume holds is left alone, and so is one that
-/// is no longer idle by the time the swap reaches it.
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_swap_leaves_a_process_being_resumed_alone() {
     let orch = fixture("swap-held", "claude", "open", "running").await;
@@ -513,7 +499,6 @@ async fn managed_swap_leaves_a_process_being_resumed_alone() {
     assert!(orch.process_state.is_warm("run"), "a held launch keeps it");
     drop(guard);
 
-    // A resume took it out of warm between the swap's snapshot and its turn.
     let orch = fixture("swap-busy", "claude", "open", "running").await;
     let handle = RunHandle::test_handle(Some("session"), Some("job"));
     orch.process_state
@@ -532,9 +517,6 @@ async fn managed_swap_leaves_a_process_being_resumed_alone() {
         .is_some());
 }
 
-/// A managed-CLI swap leaves alone a process that holds a `run` call open on
-/// its socket (an inline-hold wait), as the lifetime sweep does: the work is
-/// in that process, so tearing it down would cut it.
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_swap_leaves_a_process_holding_an_inline_run_alone() {
     let orch = fixture("swap-inline-hold", "codex", "open", "running").await;
@@ -554,15 +536,8 @@ fn with_collector(orch: &mut Orchestrator) {
     ));
 }
 
-/// cairn/6440's eligibility is one rule: cairn/6514's work-in-process test
-/// plus the warm collector's protection, both read under the launch lock. A
-/// `run` held open inline and a pending turn keep the process; a live
-/// delegated child is protected; a parked wait and a running detached batch
-/// do not keep it, because each continues the job without this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn pipe_pressure_release_is_the_owner_test_plus_the_collector_protection() {
-    // The idle pipe budget's trim (cairn/9043) retires on the same rule and
-    // differs only in the cause it records.
     for (grounds, reason) in [
         (RetireGrounds::PipePressure, "pipe_pressure_release"),
         (RetireGrounds::PipeBudget, "pipe_budget_idle"),
@@ -610,7 +585,6 @@ async fn pipe_pressure_release_is_the_owner_test_plus_the_collector_protection()
             "{reason}: a delivery stamped into a pending turn keeps its process"
         );
 
-        // A launch holding the job's lock keeps its process.
         let mut orch = fixture("pipe-release-launch", "claude", "open", "running").await;
         with_collector(&mut orch);
         register(&orch, 0);
@@ -623,8 +597,6 @@ async fn pipe_pressure_release_is_the_owner_test_plus_the_collector_protection()
         );
         drop(held);
 
-        // Without a collector to ask, protection is unknown, and unknown
-        // state never authorizes a stop.
         let orch = fixture("pipe-release-no-collector", "claude", "open", "running").await;
         register(&orch, 0);
         assert_eq!(
@@ -681,10 +653,6 @@ async fn process_lifetime_resolution_retry_keeps_unconfirmed_child_and_typed_cau
     }
 }
 
-/// A top-level delivery builder resting Idle between turns, as the `build`
-/// recipe's builder rests once its PR is open: its node wired to the PR node by
-/// `publish`, its last turn complete, its `create-pr` written and the PR open,
-/// and no wait, question or task outstanding.
 async fn idle_delivery_builder(name: &str) -> Orchestrator {
     let orch = fixture(name, "claude", "open", "idle").await;
     orch.db
@@ -711,8 +679,6 @@ async fn idle_delivery_builder(name: &str) -> Orchestrator {
     orch
 }
 
-/// The job's resting coordinates: its status, its session pointer, that
-/// session's status, and its head turn.
 async fn rest(orch: &Orchestrator) -> (String, Option<String>, String, Option<String>) {
     orch.db
         .local
@@ -735,11 +701,6 @@ async fn rest(orch: &Orchestrator) -> (String, Option<String>, String, Option<St
         .unwrap()
 }
 
-/// A top-level delivery builder is never a returned task, however long it
-/// idles: past the task-return grace its process stays, and only the prefix
-/// cache horizon or host pressure retires it. Retiring it ends the provider
-/// process and nothing else: the job still rests Idle on its open session,
-/// which its next delivery resumes.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_idle_delivery_builder_retires_only_past_its_horizon_or_under_pressure() {
     let resting = (
@@ -749,7 +710,6 @@ async fn an_idle_delivery_builder_retires_only_past_its_horizon_or_under_pressur
         Some("turn".to_string()),
     );
 
-    // Twice the task-return grace, inside Claude's hour-long horizon.
     let orch = idle_delivery_builder("delivery-grace").await;
     register(&orch, 2 * TASK_RETURN_GRACE_SECS);
     assert_eq!(
@@ -765,7 +725,6 @@ async fn an_idle_delivery_builder_retires_only_past_its_horizon_or_under_pressur
     assert!(orch.process_state.is_warm("run"));
     assert_eq!(rest(&orch).await, resting);
 
-    // Past the horizon, on the lifetime sweep's own grounds.
     let orch = idle_delivery_builder("delivery-horizon").await;
     register(&orch, 3600);
     let retired = retire_unowned_idle(&orch, "run", RetireGrounds::Lifetime { now: 0 }).unwrap();
@@ -785,13 +744,11 @@ async fn an_idle_delivery_builder_retires_only_past_its_horizon_or_under_pressur
         "retiring the process leaves the job resting"
     );
 
-    // The sweep reaches the same verdict by itself.
     let orch = idle_delivery_builder("delivery-horizon-sweep").await;
     register(&orch, 3600);
     assert_eq!(swept(&orch).await, Some("cache_horizon_idle".into()));
     assert_eq!(rest(&orch).await, resting);
 
-    // Under pressure the warm collector does not protect it.
     for (grounds, cause, reason) in [
         (
             RetireGrounds::PipePressure,

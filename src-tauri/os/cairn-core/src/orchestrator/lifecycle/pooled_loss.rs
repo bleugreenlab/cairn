@@ -1,38 +1,3 @@
-//! Sessions whose pooled Codex server was lost (cairn/9382).
-//!
-//! A shared app-server's loss is reported once by the pool, with every bound
-//! attachment it held ([`crate::backends::codex::pool::ServerLoss`]). Calls
-//! on it fail closed where the pool host hears of it. Sessions are recovered
-//! here in two phases, so nothing about one session waits on another's
-//! resume:
-//!
-//! 1. For every session, under its job's launch lock: a session the run no
-//!    longer holds is left alone (the loss is stale for it). Otherwise a turn
-//!    in flight is never reported as finished: its open tool calls are
-//!    answered as lost with the process, and it ends `codex_server_lost`, or
-//!    `codex_server_lost_tool_outstanding` when a call was outstanding, a
-//!    durable hold that the continuation funnel enforces until an explicit
-//!    Continue. The run's registration is fenced, so nothing the lost
-//!    server's reader still holds (a buffered goal turn start included) can
-//!    admit work. A held job's filer is told at once.
-//! 2. Each session is resumed on the successor concurrently, its native goal
-//!    paused before the resume, so nothing continues by itself; the pool
-//!    allows one resume per server at a time. Every attempt is bounded by
-//!    [`RECOVERY_DEADLINE`] from the loss, independently of any request or
-//!    acquisition blocked under it: at the deadline its owner abandons it, and
-//!    a result that arrives later installs nothing. An idle session ends
-//!    there; an interrupted turn without an outstanding call gets the one
-//!    automatic successor through the ordinary continuation funnel and its
-//!    admission, with the goal left as it stands. A resume that fails or runs
-//!    out of time ends the run `codex_pooled_resume_failed`; its turn, if it
-//!    had one, is held the same way, and its filer is told.
-//!
-//! A job left resting on an interrupted turn is never left quietly: the one
-//! party its shape names (its spawner, its parent's watchers, or the operator)
-//! is told it waits for Continue, whether a call was outstanding, the resume
-//! failed, or the automatic successor was refused. An idle session lost
-//! nothing, and its next message starts it again.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,17 +10,12 @@ use cairn_core_base::storage::{run_db_blocking, RowExt};
 use super::common::{job_id_for_run, settle_turn_interruption, FailureOwner};
 use super::unanswered_calls::{open_call_names, settle_unanswered_calls, InterruptCause};
 
-/// How long a lost server's sessions have, from the loss being handled, to
-/// be resumed on a successor.
 pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_secs(60);
 
-/// The exit reason an open tool call is answered with when its pooled server
-/// was lost.
 pub(crate) const CODEX_SERVER_LOST_REASON: &str = "codex_server_lost";
 
 const TOOL_OUTSTANDING_NOTICE: &str = "a tool call was in flight when its shared Codex server was lost, so whether it took effect is unknown. It waits for Continue; check what the call touched first.";
 
-/// What the loss interrupted on one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Interrupted {
     Idle,
@@ -65,22 +25,18 @@ pub(crate) enum Interrupted {
     },
 }
 
-/// What recovery did for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionRecovery {
-    /// The run no longer held the lost attachment.
     Stale,
-    /// Resumed on the successor; `continued` says whether the one automatic
-    /// successor turn was launched.
     Resumed {
         interrupted: Interrupted,
         continued: bool,
     },
-    /// Could not be resumed; the run ended `codex_pooled_resume_failed`.
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
 }
 
-/// What phase one settled for a session still held by its run.
 #[derive(Debug, Clone)]
 pub(crate) struct Settled {
     run_id: String,
@@ -88,9 +44,6 @@ pub(crate) struct Settled {
     interrupted: Interrupted,
 }
 
-/// Recover every session a lost server held: all interruptions and holds
-/// recorded first, then every resume concurrently, all within one
-/// [`RECOVERY_DEADLINE`] from now.
 pub fn recover_pooled_sessions(
     orch: &Orchestrator,
     cause: ServerLossCause,
@@ -129,7 +82,6 @@ pub fn recover_pooled_sessions(
     }
 }
 
-/// Both phases for one session, with `attempt` as its resume.
 #[cfg(test)]
 pub(crate) fn recover_session_with(
     orch: &Orchestrator,
@@ -144,9 +96,6 @@ pub(crate) fn recover_session_with(
     }
 }
 
-/// Phase one: under the job's launch lock, check the run still holds the
-/// lost attachment, settle what the loss cut off, fence the registration, and
-/// tell a held job's filer.
 fn settle_loss(orch: &Orchestrator, lost: &LostAttachment) -> Option<Settled> {
     let run_id = lost.identity.run_id.clone()?;
     let job_id = job_id_for_run(orch, &run_id);
@@ -191,8 +140,6 @@ fn settle_loss(orch: &Orchestrator, lost: &LostAttachment) -> Option<Settled> {
     })
 }
 
-/// Phase two: run `attempt` on a thread of its own and wait for it until
-/// `deadline`, then act on what it came to.
 fn resume_settled(
     orch: &Orchestrator,
     cause: ServerLossCause,
@@ -214,8 +161,6 @@ fn resume_settled(
         Err(_) if gate.abandon() => {
             Err(format!("no resume within {}s", RECOVERY_DEADLINE.as_secs()))
         }
-        // It committed just as the deadline passed: the move stands, and its
-        // answer follows.
         Err(_) => answered
             .recv()
             .unwrap_or_else(|_| Err("the resume ended without an answer".to_string())),
@@ -260,8 +205,6 @@ fn resume_settled(
                 "Its shared Codex server was lost ({}) and the session could not be resumed on a successor: {error}. Continue it to start again.",
                 cause.as_str()
             );
-            // The run ends `codex_pooled_resume_failed`, which the
-            // continuation funnel holds for an explicit Continue.
             fail_unresumed(orch, &run_id, lost, &reason);
             if let (Interrupted::Turn { turn_id, .. }, Some(job_id)) =
                 (&interrupted, job_id.as_deref())
@@ -273,10 +216,6 @@ fn resume_settled(
     }
 }
 
-/// Settle what the loss cut off on `run_id`, under its job's launch lock: a
-/// tracked turn ends `codex_server_lost` (held as
-/// `codex_server_lost_tool_outstanding` when a call was outstanding) with its
-/// open calls answered as lost, and the run's occupancy returns to idle.
 fn settle_interrupted_turn(orch: &Orchestrator, run_id: &str) -> Interrupted {
     if orch
         .process_state
@@ -304,7 +243,6 @@ fn settle_interrupted_turn(orch: &Orchestrator, run_id: &str) -> Interrupted {
                 .map_err(|error| error.to_string())
         }
     })
-    // A turn whose calls cannot be read is held, never continued blind.
     .map_or(true, |open| !open.is_empty());
     if let Err(error) = settle_unanswered_calls(
         orch,
@@ -338,23 +276,13 @@ fn settle_interrupted_turn(orch: &Orchestrator, run_id: &str) -> Interrupted {
     }
 }
 
-/// What became of the one automatic successor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Successor {
     Launched,
-    /// The job moved on (a Stop, an explicit Continue, a relaunch) after the
-    /// resume: the interrupted turn is no longer its head, or the run no
-    /// longer holds the resumed attachment. Nothing is owed for the old turn.
     StoodDown,
-    /// The continuation funnel refused it; the job waits for Continue.
     Refused,
 }
 
-/// The one automatic successor for `turn_id`, through the continuation
-/// funnel's recovery entry and its admission, with the goal left as it
-/// stands. It is reserved under the job's launch lock against the exact
-/// interrupted head and the exact resumed attachment, so a delayed recovery
-/// can never continue a head or attachment that replaced them.
 fn continue_once(
     orch: &Orchestrator,
     job_id: &str,
@@ -415,8 +343,6 @@ fn continue_once(
     }
 }
 
-/// End a session that could not be resumed, visibly and without anything to
-/// relaunch it, if the run still holds the lost attachment.
 fn fail_unresumed(orch: &Orchestrator, run_id: &str, lost: &LostAttachment, reason: &str) {
     let holds = orch
         .process_state
@@ -436,8 +362,6 @@ fn fail_unresumed(orch: &Orchestrator, run_id: &str, lost: &LostAttachment, reas
     }
 }
 
-/// Tell the one party `job_id`'s shape names that it rests on `turn_id`,
-/// interrupted, and waits for Continue.
 fn tell_waiting(orch: &Orchestrator, job_id: &str, turn_id: &str, reason: &str) {
     if !super::tell_cut_resume_given_up(
         orch,

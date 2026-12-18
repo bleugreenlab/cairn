@@ -1,38 +1,3 @@
-//! What watchdog recovery says when it gives up on a turn.
-//!
-//! Recovery that works is quiet: a successor turn, a re-armed provider goal or
-//! a turn that turned out to have ended by itself needs no one's attention. A
-//! recovery that gives up (its lease ends `recovery_failed`) leaves a turn that
-//! nothing will continue, and two parties are owed a sentence about it:
-//!
-//! - **the node**, in its own transcript, as a passive system direct written in
-//!   the same transaction that records the give-up. It is read at the node's
-//!   next turn and never starts one, so it cannot relaunch a finished job.
-//! - **its filer** (the parent node of a delegated task, or the coordinator of
-//!   the node's issue), once, at steering urgency. The filer is told after the
-//!   job has settled on the cut turn, so the notice can say what the node now
-//!   is. Each notice has a `watchdog_give_up_notices` row, written with it,
-//!   naming the lease that gave up. The recovery that gave up marks that row
-//!   ready after its own release settlement (or on finding nothing to settle),
-//!   then delivers it in a separate write. The filer is never told a status
-//!   that was not settled, and delivery recomputes nothing. The periodic sweep
-//!   (`sweep_give_up_notices`) owns whatever that recovery did not finish: it
-//!   runs the same release settlement for a give-up left unready (a restart, a
-//!   failed settlement), and retries ready notices from the last day without
-//!   their filer counterpart, so a filer that cannot be addressed yet (no run)
-//!   is told once it can be. The filer's message row is its own exactly-once record, so
-//!   dismissing the notification does not re-arm it.
-//!
-//! Both are keyed on the Cairn turn the give-up left behind. A Claude or
-//! Antigravity lease names that turn directly (`provider_turn_id` is
-//! `turns.id`); a Codex lease names Codex's own turn, so the turn comes from
-//! the target recovery resolved under its claim. A give-up before any target
-//! resolved names no turn, and is keyed on the lease instead.
-//!
-//! A turn that already ended by itself (complete, yielded, failed) is not a
-//! give-up whatever the ledger says, and gets no notice: a lease left armed
-//! after its turn completed and claimed after a restart is that shape.
-
 use cairn_db::turso::params;
 
 use crate::messages::delivery::{
@@ -46,31 +11,20 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 const NODE_KEY_PREFIX: &str = "watchdog-gave-up:node:";
 const FILER_KEY_PREFIX: &str = "watchdog-gave-up:filer:";
 
-/// How long a node notice keeps its filer's notice owed. Long enough to
-/// outlast a filer thread with no run yet; bounded so a node with no filer at
-/// all is not looked at forever.
 const OWED_FILER_WINDOW_SECS: i64 = 24 * 60 * 60;
 
-/// Where the turn a give-up left behind stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// The watchdog cut it off at `at` (`interrupted` by the recovery), after
-    /// `silent` seconds of provider silence when its lease recorded them, and
-    /// nothing continues it.
     Cut { at: i64, silent: Option<i64> },
-    /// It still reads live; its provider has been silent since `since`.
     LeftAsIs { since: i64 },
 }
 
 struct GaveUpTurn {
     job_id: String,
-    /// The idempotency key's tail: the Cairn turn id, or the lease identity
-    /// when no turn is known.
     key: String,
     standing: Standing,
 }
 
-/// A recovery reason in words, for a reader who has never seen the ledger.
 fn reason_in_words(reason: &str, detail: Option<&str>) -> String {
     let words = match reason {
         "provider_silence_recovery_budget_exhausted" => format!(
@@ -109,7 +63,6 @@ fn stamp(timestamp: i64) -> String {
     crate::clock::stamp(timestamp).unwrap_or_else(|| "an unrecorded time".to_string())
 }
 
-/// The sentence the node reads.
 fn node_sentence(standing: Standing, reason: &str, detail: Option<&str>) -> String {
     let why = reason_in_words(reason, detail);
     match standing {
@@ -128,7 +81,6 @@ fn node_sentence(standing: Standing, reason: &str, detail: Option<&str>) -> Stri
     }
 }
 
-/// The message the filer reads: the node, what it now is, and its sentence.
 fn filer_message(node_uri: &str, status: &str, node_sentence: &str) -> String {
     format!(
         "Watchdog recovery gave up on a turn of `{node_uri}`, which is now `{status}`.\n\n\
@@ -145,8 +97,6 @@ async fn latest_run_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<Opt
     .await
 }
 
-/// The Cairn turn `turn_id` on the lease's run, judged: `None` when it ended
-/// by itself, `Some(None)` when there is no such turn on the run.
 async fn judge_turn(
     conn: &TrackedConnection,
     identity: &WatchdogIdentity,
@@ -211,8 +161,6 @@ async fn last_provider_progress(
     }
 }
 
-/// The turn a give-up left behind and the node it belongs to; `None` when the
-/// turn ended by itself, or nothing on the lease leads to a job.
 async fn gave_up_turn(
     conn: &TrackedConnection,
     identity: &WatchdogIdentity,
@@ -246,9 +194,6 @@ async fn gave_up_turn(
     }))
 }
 
-/// Tell the node, in the transaction that records the give-up, that recovery
-/// gave up on its turn. `target_turn_id` is the Cairn turn recovery resolved
-/// under its claim, when it got that far. Returns whether a notice was written.
 pub(super) async fn announce_recovery_gave_up_conn(
     conn: &TrackedConnection,
     identity: &WatchdogIdentity,
@@ -289,14 +234,9 @@ pub(super) async fn announce_recovery_gave_up_conn(
     Ok(inserted)
 }
 
-/// What the recovery that gave up did to the job it released, which makes
-/// its notice ready for the filer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Settlement {
-    /// It recomputed the job, which rests on the cut turn.
     Settled,
-    /// The give-up released no cut turn (one left as it is, or a Codex turn),
-    /// so there was nothing to settle.
     NothingToSettle,
 }
 
@@ -309,9 +249,6 @@ impl Settlement {
     }
 }
 
-/// Who filed `job_id`'s work: the node that delegated a task, or the
-/// coordinator of a node's issue. A thread's own session has no filer above
-/// it; its transcript is where it hears.
 async fn filer_for_job_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<String>> {
     let mut rows = conn
         .query(
@@ -335,24 +272,11 @@ async fn filer_for_job_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<
     }
 }
 
-/// Which ready filer notices a delivery pass may take.
-///
-/// The filer is told the status the node settled as, so a notice is
-/// delivered only once it is ready: the recovery that gave up has settled the
-/// job it released (or found nothing to settle) and recorded so on its
-/// `watchdog_give_up_notices` row. Delivery itself never recomputes a job: a
-/// recompute is a live workflow sweep, and an owed message is no authority
-/// for one.
 enum Pass<'a> {
-    /// The recovery that gave up on `run_id`, right after it made its notice
-    /// ready.
     Settled { run_id: &'a str },
-    /// The periodic retry for a filer that could not be addressed then.
     Retry,
 }
 
-/// Deliver the ready filer notices `pass` may take, inside one transaction,
-/// and return the filers that were told.
 async fn deliver_owed_filer_notices_conn(
     conn: &TrackedConnection,
     now: i64,
@@ -393,10 +317,6 @@ async fn deliver_owed_filer_notices_conn(
         let Some(filer) = filer_for_job_conn(conn, &job_id).await? else {
             continue;
         };
-        // A parent already told this child stopped on this same cut, with
-        // what it returned and what to do, has its one notice of it
-        // (`messages::system`); the node's own notice keeps recovery's reason.
-        // A give-up keyed on a lease names no turn and matches no cut notice.
         let cut_turn = &message_id[node_prefix.len()..];
         if crate::messages::system::told_of_cut_conn(conn, &job_id, cut_turn, &filer).await? {
             continue;
@@ -430,13 +350,10 @@ async fn deliver_owed_filer_notices_conn(
     Ok(told)
 }
 
-/// The periodic retry: deliver every ready filer notice `db` still owes, and
-/// nudge the filers told.
 pub(crate) async fn deliver_owed_filer_notices(orch: &Orchestrator, db: &LocalDb) -> usize {
     deliver_owed_filer_notices_at(orch, db, chrono::Utc::now().timestamp()).await
 }
 
-/// [`deliver_owed_filer_notices`] as of `now`.
 pub(crate) async fn deliver_owed_filer_notices_at(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -459,9 +376,6 @@ pub(crate) async fn deliver_owed_filer_notices_at(
     }
 }
 
-/// Record that the give-up of `identity` has been settled, which makes its
-/// notice ready. A write of its own, so that a delivery failing afterwards
-/// cannot take readiness back with it.
 pub(super) async fn mark_ready(
     db: &LocalDb,
     identity: &WatchdogIdentity,
@@ -492,8 +406,6 @@ pub(super) async fn mark_ready(
     .await
 }
 
-/// The give-ups from the last day whose settlement is not yet recorded: their
-/// recovery stopped before settling (a restart), or its settlement failed.
 pub(super) async fn unready_give_ups(db: &LocalDb, now: i64) -> DbResult<Vec<WatchdogIdentity>> {
     db.query_all(
         "SELECT DISTINCT run_id, session_id, provider_turn_id, generation
@@ -512,10 +424,6 @@ pub(super) async fn unready_give_ups(db: &LocalDb, now: i64) -> DbResult<Vec<Wat
     .await
 }
 
-/// Called by the recovery that gave up on `identity`, once it has settled the
-/// job it released: mark that give-up's notice ready, then tell its filer.
-/// Returns how many filers were told. Whatever fails here, the periodic sweep
-/// finishes: an unready give-up is settled again, a ready one is retried.
 pub(super) fn tell_filer_after_settlement(
     orch: &Orchestrator,
     db: std::sync::Arc<LocalDb>,

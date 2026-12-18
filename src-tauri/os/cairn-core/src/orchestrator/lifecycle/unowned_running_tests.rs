@@ -1,12 +1,3 @@
-//! A running job whose turn ended without finished work and that nothing owns
-//! is reported once when this host cannot tell whether its provider lives, a
-//! warm one is left to the cut-turn resume, and every shape with an owner is
-//! left alone (cairn/6189).
-//!
-//! The rows are seeded directly, which is what lets each owner be added or
-//! removed one at a time. The Codex reader path that produces the shape is
-//! pinned in `backends::codex::runtime`'s tests.
-
 use std::collections::HashSet;
 
 use super::unowned_running::*;
@@ -37,7 +28,6 @@ fn alive() -> Liveness {
 
 #[test]
 fn the_decision_reports_only_an_unowned_failure_whose_liveness_is_unknown() {
-    // Every other ending has its own owner, or none is owed.
     for reason in [
         "",
         "user_stop",
@@ -74,8 +64,6 @@ fn the_decision_reports_only_an_unowned_failure_whose_liveness_is_unknown() {
     );
 }
 
-/// A parent issue with a live coordinator, and a child issue whose builder is
-/// `running` on an open session with one live run and no turns yet.
 async fn seed(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -146,7 +134,6 @@ async fn turn(
     .unwrap();
 }
 
-/// The specimen: one started turn the provider failed.
 async fn failed_turn(db: &LocalDb) {
     turn(
         db,
@@ -206,7 +193,6 @@ async fn a_warm_idle_job_whose_provider_failed_its_turn_is_left_to_the_cut_turn_
     }
 }
 
-/// Each owner, added alone to the specimen, takes the job out of scope.
 #[tokio::test]
 async fn every_owner_of_the_next_transition_suppresses_recovery() {
     let owners: &[(&str, &str)] = &[
@@ -262,8 +248,6 @@ async fn every_owner_of_the_next_transition_suppresses_recovery() {
             "UPDATE turns SET state='complete', end_reason='artifact_handoff' WHERE id='t1';",
         ),
     ];
-    // With no process and a live run the specimen is reported, so each owner
-    // must be what silences it.
     for (owner, sql) in owners {
         let db = migrated().await;
         seed(&db).await;
@@ -273,7 +257,6 @@ async fn every_owner_of_the_next_transition_suppresses_recovery() {
         assert_eq!(decisions(&db, &processes).await, vec![], "{owner}");
     }
 
-    // In-memory owners: a launch reservation, and a process that is serving.
     let db = migrated().await;
     seed(&db).await;
     failed_turn(&db).await;
@@ -291,7 +274,6 @@ async fn every_owner_of_the_next_transition_suppresses_recovery() {
 
 #[tokio::test]
 async fn liveness_is_read_from_the_process_not_from_the_run_row() {
-    // No process, yet the run reads live: unknown since its last update.
     let db = migrated().await;
     seed(&db).await;
     failed_turn(&db).await;
@@ -300,14 +282,11 @@ async fn liveness_is_read_from_the_process_not_from_the_run_row() {
         vec![Decision::Report(Cause::LivenessUnknown { since: 500 })]
     );
 
-    // No process and the run is over: death has its own policy.
     db.execute_script("UPDATE runs SET status='crashed' WHERE id='run-1';")
         .await
         .unwrap();
     assert_eq!(decisions(&db, &AgentProcessState::default()).await, vec![]);
 
-    // A warm process outranks a run row that reads crashed, and is the
-    // cut-turn resume's to continue.
     let processes = AgentProcessState::default();
     warm(&processes);
     assert_eq!(decisions(&db, &processes).await, vec![]);
@@ -338,8 +317,6 @@ async fn child_unowned_pushes(db: &LocalDb) -> Vec<(String, String, String)> {
     .unwrap()
 }
 
-/// Turn `t1`'s operator failure entry: whether it is open, when it resolved,
-/// what it still owes, and the cause the sweep named.
 async fn failure_entry(db: &LocalDb) -> Option<(i64, Option<i64>, Option<i64>, Option<String>)> {
     db.query_all(
         "SELECT cause_open, resolved_at, owed_until, json_extract(detail_json, '$.cause')
@@ -381,15 +358,12 @@ async fn an_unknowable_child_is_reported_to_its_parent_once_and_withdrawn_when_i
         )]
     );
 
-    // Every later tick sees the same episode, wakes nobody, and leaves the
-    // operator's failure entry it already opened as it was.
     let entry = failure_entry(&db).await;
     assert_eq!(
         entry,
         Some((1, None, None, Some("liveness_unknown".to_string()))),
         "the first report opens the entry with its cause"
     );
-    // A snapshot alone would miss an UPDATE that writes the same values.
     db.execute_script(
         "CREATE TABLE report_updates(id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
          INSERT INTO report_updates VALUES(1, 0);
@@ -411,9 +385,6 @@ async fn an_unknowable_child_is_reported_to_its_parent_once_and_withdrawn_when_i
     assert_eq!(failure_entry(&db).await, entry);
     assert_eq!(child_unowned_pushes(&db).await.len(), 1);
 
-    // The child moves on: no undelivered fact for it survives the next sweep
-    // (the parent's wake may already have delivered the first), and a late
-    // delivery says it moved on instead of sending the parent to look.
     db.execute_script(
         "INSERT INTO turns(id,session_id,run_id,job_id,sequence,predecessor_id,state,start_reason,created_at,started_at,updated_at)
            VALUES('t2','child-session','run-1','child-job',2,'t1','running','follow_up',2,2,2);
@@ -436,8 +407,6 @@ async fn an_unknowable_child_is_reported_to_its_parent_once_and_withdrawn_when_i
     );
 }
 
-/// The sweep never relaunches a warm job: that is the cut-turn resume's one
-/// relaunch path, and a second would double its bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sweep_never_relaunches_a_warm_job() {
     let db = migrated().await;

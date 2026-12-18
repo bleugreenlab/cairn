@@ -1,5 +1,3 @@
-//! Canonical exactly-once recovery for an expired provider-progress watchdog.
-
 use std::sync::Arc;
 
 use crate::execution::jobs::{
@@ -34,9 +32,6 @@ pub enum ProviderWatchdogRecovery {
     },
 }
 
-/// Seams for tests that must order a recovery against the session reader's
-/// completion of the turn it interrupted. Tests share one process, so a hook is
-/// registered for one database and fires only for work acting on it.
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use cairn_core_base::storage::LocalDb;
@@ -44,18 +39,9 @@ pub(crate) mod test_hooks {
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum Seam {
-        /// In recovery, once the reader has settled the turn an exact interrupt
-        /// ended, before recovery takes the job's launch lock to confirm it
-        /// still owns the job and launch the successor.
         BeforeSuccessorOwnershipCheck,
-        /// In the reader's warm transition, once the completed turn is settled
-        /// and the process parked warm, before the job's turn-end (its status
-        /// recompute and the rest) runs.
         BeforeWarmTurnEnd,
-        /// Once recovery has written its outcome, before it recomputes the
-        /// job its released claim leaves on a cut turn.
         OutcomeRecorded,
-        /// At the start of the named step of a turn-end tail.
         TurnEndTailStep(&'static str),
     }
 
@@ -66,7 +52,6 @@ pub(crate) mod test_hooks {
         Arc::as_ptr(db) as usize
     }
 
-    /// Unregisters its hook when dropped.
     pub(crate) struct HookGuard(usize, Seam);
 
     impl Drop for HookGuard {
@@ -78,7 +63,6 @@ pub(crate) mod test_hooks {
         }
     }
 
-    /// Run `hook` whenever work on `db` reaches `seam`.
     pub(crate) fn set(db: &Arc<LocalDb>, seam: Seam, hook: Hook) -> HookGuard {
         let key = key(db);
         HOOKS
@@ -102,11 +86,8 @@ pub(crate) mod test_hooks {
     }
 }
 
-/// How long a successor waits for the session's reader to settle the turn an
-/// acknowledged interrupt ended.
 const INTERRUPTED_TURN_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether the reader has settled `turn_id`, waiting up to `timeout` for it.
 fn await_turn_settled(
     db: Arc<LocalDb>,
     turn_id: &str,
@@ -135,18 +116,6 @@ fn await_turn_settled(
     }
 }
 
-/// Whether this recovery still owns the exact job coordinate it claimed.
-///
-/// This used to be `require_fresh_successor_session`, which wrote
-/// `needs_fresh_session = 1` under the same predicate so the successor would
-/// start on a replacement session. A provider that stopped emitting for the
-/// watchdog interval is uncertainty, not evidence that its thread is dead, and
-/// CAIRN-4603 already established that uncertainty may not replace a native
-/// conversation. The successor now resumes the same session; if the provider
-/// really cannot resolve it, the backend says so on the resume attempt and the
-/// digest-reseed fallback rebuilds from the transcript with a visible notice.
-/// The predicate itself is kept, because a recovery that lost its target must
-/// still stand down rather than continue a job it no longer owns.
 pub(super) fn still_owns_recovery_target(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
@@ -182,20 +151,6 @@ pub(super) fn still_owns_recovery_target(
     })
 }
 
-/// Record that the watched turn had already reached its terminal state before
-/// recovery arrived, and hand the lease its terminal reason.
-///
-/// Returns whether this recovery was in fact the settled kind. It reads the exact
-/// job/turn/lease coordinate it claimed and writes nothing to the session.
-///
-/// It used to close that session with `provider_silence_already_terminal_reconciled`
-/// and flag the job for a replacement, which is how 199 of the reference
-/// install's 1,181 native-thread replacements happened: the turn had *completed
-/// normally*, the watchdog merely noticed late, and the response was to discard a
-/// healthy provider conversation. Killing the wedged process is recoverable
-/// because a resume spawns another one against the same native thread; closing
-/// the session is not, and nothing about a late notification says the thread
-/// stopped being resumable (CAIRN-4618).
 pub(super) fn finish_settled_recovery(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
@@ -295,31 +250,15 @@ pub(super) struct CurrentRecoveryTarget {
     pub(super) cairn_turn_id: String,
     pub(super) turn_state: String,
     pub(super) job_status: String,
-    /// The state of the Cairn turn the lease itself names. Claude and
-    /// Antigravity leases name the Cairn turn; a Codex lease names the
-    /// provider's own turn, which no `turns` row carries, so it is `None`.
     pub(super) lease_turn_state: Option<String>,
 }
 
 pub(crate) const ALREADY_TERMINAL_RECONCILED_REASON: &str =
     "provider_silence_already_terminal_reconciled";
-/// The lease's turn had already ended when recovery came to act on it, so the
-/// recovery stood down: nothing killed, no successor reserved.
 pub(crate) const TARGET_TURN_COMPLETED_REASON: &str = "target_turn_completed";
 pub(super) const RECOVERY_SUCCESSOR_BUDGET: i64 = 3;
 pub(super) const RECOVERY_SUCCESSOR_WINDOW_SECS: i64 = 30 * 60;
 
-/// The triggers that will resume a job on their own, so recovery has no need to
-/// mint a successor for it.
-///
-/// Named as a constant because it has a second reader. The stalled-child sweep
-/// must agree with recovery, exactly, about which jobs resume themselves: this
-/// is the predicate that makes recovery DECLINE to start a successor
-/// ([`recover_provider_watchdog`] returns `Recovered { successor: None }` on
-/// it), and a job left session-less on purpose for that reason is waiting, not
-/// stalled. Two copies of this question would eventually disagree, and the
-/// disagreement would surface as a parent being told that recovery had
-/// exhausted its attempts on a child that recovery had deliberately left alone.
 pub(super) const PENDING_RESUME_TRIGGER_SQL: &str = "SELECT 1 WHERE
                EXISTS (SELECT 1 FROM queued_messages WHERE job_id = ?1 AND delivered_at IS NULL)
                OR EXISTS (SELECT 1 FROM agent_waits WHERE job_id = ?1 AND state IN ('pending', 'resolving'))
@@ -341,7 +280,6 @@ pub(crate) fn has_pending_resume_trigger(db: Arc<LocalDb>, job_id: &str) -> Resu
     })
 }
 
-/// [`has_pending_resume_trigger`] for a caller already inside a runtime.
 pub(super) async fn has_pending_resume_trigger_async(
     db: &LocalDb,
     job_id: &str,
@@ -356,14 +294,6 @@ pub(super) async fn has_pending_resume_trigger_async(
     .map_err(|error| error.to_string())
 }
 
-/// Whether the job a settled reconciliation just published still needs someone
-/// to move it — asked after `recompute_job`, which may have advanced it.
-///
-/// Together with `target.job_status`, this replaces the `needs_fresh_session = 1`
-/// read that used to gate the successor. That flag was doing two unrelated jobs
-/// at once: recording that the job was blocked when recovery claimed it, and
-/// requiring the successor to start on a replacement conversation. Only the first
-/// was ever wanted here, and the target already carries it (CAIRN-4618).
 fn job_is_still_live(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
@@ -378,32 +308,6 @@ fn job_is_still_live(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     })
 }
 
-/// Recompute the job of `identity`'s run, once no recovery holds a claim on
-/// its run and session, when the latest turn there is one the watchdog's
-/// interrupt cut off.
-///
-/// While a recovery holds its claim on a watchdog-cut turn, the status
-/// projection reads the turn as live work (`TurnFacts::live` in
-/// cairn-workflow), so every recompute in that window, the session reader's
-/// turn-end among them, holds the job `running` for the recovery to decide.
-/// A recovery that launches a successor moves the job's head to it, and the
-/// successor's own end settles the job. Every other exit releases the claim and
-/// leaves the job resting on the cut turn, and this is the recompute that then
-/// settles it: `idle`, `blocked` or `complete`, as the turn's own completion
-/// would have.
-///
-/// Keyed on the run and session rather than the lease's turn id, because a
-/// Codex lease names the provider's turn, which no `turns` row carries. The
-/// status projection holds a cut turn by the same rule. Nor does it recompute
-/// a cut turn the job has moved past: the turn must still be the job's work
-/// head (`cairn_db::job_head`, which steps back past launches refused before
-/// any process received them). A successor started since (by a message, the
-/// operator, or a restart's resume) owns the job's status, and recomputing it
-/// here would sweep its execution for nothing.
-///
-/// Returns what it did, or `None` when it could not say (the read or the
-/// recompute failed): a give-up notice is ready for its filer only on an
-/// answer.
 fn settle_job_released_by_recovery(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
@@ -466,15 +370,6 @@ fn settle_job_released_by_recovery(
     }
 }
 
-/// The periodic owner of watchdog give-up notices: settle every give-up whose
-/// settlement is not recorded, then deliver the ready filer notices still
-/// owed. Returns how many filers were told.
-///
-/// A give-up's recovery settles and delivers it itself; this finishes what a
-/// restart or a failure interrupted. The settlement is the one recovery runs
-/// on release ([`settle_job_released_by_recovery`]), so it recomputes only a
-/// job resting on the released, watchdog-cut turn, exactly as that recovery
-/// would have. Delivery itself recomputes nothing.
 pub(crate) async fn sweep_give_up_notices(orch: &Orchestrator, db: &LocalDb) -> usize {
     let now = chrono::Utc::now().timestamp();
     match super::watchdog_notice::unready_give_ups(db, now).await {
@@ -519,9 +414,6 @@ fn record_successor_on_lease(
         .await
         .map_err(|error| error.to_string())
     }) {
-        // The successor is already running; a lost bookkeeping write must not
-        // unwind it. The cost of the miss is one redundant sweep candidate,
-        // which `has_pending_resume_trigger` and the successor budget bound.
         log::warn!("failed to record watchdog recovery successor on its lease: {error}");
     }
 }
@@ -559,17 +451,6 @@ fn reserve_recovery_successor(
     }
 }
 
-/// Recover one exact provider turn after its durable watchdog expires.
-///
-/// The lease claim is the ownership boundary shared by the live worker and every
-/// reconciler. All destructive work happens only after that claim and a fresh
-/// check of the run, session, and Cairn head turn. A stale claimant therefore
-/// cannot kill a normally completed turn or a successor that already replaced it.
-///
-/// However it ends, a job left resting on a turn the watchdog cut off is
-/// recomputed once the claim is released ([`settle_job_released_by_recovery`]).
-/// A recovery that gave up then tells the node's filer, after that recompute,
-/// so the notice says what the node settled as ([`super::watchdog_notice`]).
 pub fn recover_provider_watchdog(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
@@ -732,9 +613,6 @@ fn recover_claimed_watchdog_turn(
     }
     let settled_without_successor =
         target.turn_state == "complete" && target.job_status == "complete";
-    // A pooled session's shared server is no process boundary: every phase
-    // ends the exact turn and continues on the same thread, never by ending
-    // a process its neighbours share.
     let pooled_session = orch
         .process_state
         .pooled_attachment(&identity.run_id)
@@ -747,8 +625,6 @@ fn recover_claimed_watchdog_turn(
         && !settled_without_successor
     {
         use cairn_models::interface::session::{ExactTurnInterrupt, ExactTurnInterruptError};
-        // Who owns the turn as the interrupt goes out: evidence counts only
-        // while that same registration and attachment still hold it.
         let pooled_owner = pooled_session.as_ref().and_then(|attachment| {
             orch.process_state
                 .capture_process_identity(&identity.run_id)
@@ -762,7 +638,6 @@ fn recover_claimed_watchdog_turn(
         );
         let interrupt_returned = std::time::Instant::now();
         match interrupted {
-            // This session cannot end one exact turn: end its process below.
             Err(ExactTurnInterruptError::Unsupported) => {}
             Ok(outcome) => {
                 let reason = match outcome {
@@ -845,22 +720,9 @@ fn recover_claimed_watchdog_turn(
                         now,
                     );
                 }
-                // Nothing but this recovery would ever continue the job: no
-                // provider resumes a turn left in doubt, and a Codex goal does
-                // not continue after an interrupt (pinned by the codex-contract
-                // case `interrupt_does_not_continue_an_active_goal`). So the
-                // process is ended below like any silent provider's, and the
-                // successor resumes the same native session. The control took
-                // the interrupt's cause back, so a late abort from the old
-                // process is not read as this recovery's, and the kill fences
-                // its reader before the successor starts.
             }
         }
     }
-    // Everything below ends the run's process. A claim is taken on a deadline
-    // that passed earlier, and the turn it names may have completed (and the
-    // job moved on) since, so the turn is judged again at the moment of acting,
-    // under the lock that admits the job's next turn.
     let launch_lock = orch.job_launch_lock(&target.job_id);
     let check_guard = launch_lock
         .lock()
@@ -962,8 +824,6 @@ fn recover_claimed_watchdog_turn(
                 TerminalPolicy::Keep
             };
             super::stop::teardown_process(orch, &identity.run_id, terminals, reason)?;
-            // No provider abort is guaranteed. Keep cut evidence on the exact
-            // turn even if the process disappeared without sending a frame.
             crate::backends::codex::store_usage_result_event(
                 orch,
                 &db,
@@ -1024,8 +884,6 @@ fn recover_claimed_watchdog_turn(
             successor: None,
         });
     }
-    // Reached with a settled turn only when this host holds no process for the
-    // run: the kill then has nothing to stop and finalizes the orphaned row.
     let settled_without_successor =
         target.turn_state == "complete" && target.job_status == "complete";
     if outage.is_none() && !settled_without_successor {
@@ -1073,10 +931,8 @@ fn recover_claimed_watchdog_turn(
             }
         }
     }
-    // Exit bookkeeping can resume the job and must run outside the launch lock.
+    // WHY: Exit bookkeeping can resume the job and reacquire its launch lock.
     drop(check_guard);
-    // The job continues in a successor, so its background terminals stay up for
-    // it: a compile or dev server is the job's work, not the silent process's.
     if let Err(error) = kill_session_with_reason(
         orch,
         &identity.run_id,
@@ -1144,10 +1000,6 @@ fn recover_claimed_watchdog_turn(
             })),
             now,
         );
-        // `target.job_status` is the status read under this recovery's claim, so
-        // it answers "was this job waiting when we arrived" without depending on
-        // what the recompute above just did; `job_is_still_live` then confirms
-        // the recompute did not already finish it.
         if target.job_status != "blocked"
             || !job_is_still_live(db.clone(), &target.job_id)?
             || has_pending_resume_trigger(db.clone(), &target.job_id)?
@@ -1201,14 +1053,6 @@ fn recover_claimed_watchdog_turn(
         });
     }
 
-    // The successor continues on the same session. A provider that stopped
-    // emitting for the watchdog interval is silence, not a death certificate for
-    // its thread: `continue_job_impl` resumes it natively, and if the provider
-    // genuinely cannot resolve it, it says so on the resume attempt and the
-    // digest-reseed fallback rebuilds from the transcript with a visible notice
-    // (CAIRN-4603, CAIRN-4618). What still has to hold is ownership — a recovery
-    // whose target moved on must stand down rather than continue a job it no
-    // longer owns.
     if !still_owns_recovery_target(db.clone(), identity, &target, claimed_at)? {
         if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
             return Ok(ProviderWatchdogRecovery::LostClaim);
@@ -1247,13 +1091,6 @@ fn recover_claimed_watchdog_turn(
     )
 }
 
-/// Continue a job after an exact interrupt ended the watched turn: a successor
-/// turn on the same session, which the run's warm process serves. This is the
-/// only continuation for every provider. It makes no goal call: a Codex goal
-/// set active on the idle thread would start a provider turn racing this
-/// successor. For the same reason the successor's delivery leaves the goal as
-/// it stands (`ResumeContext::leave_goal_untouched`): a paused goal stays
-/// paused, as it was before the cut.
 fn continue_after_exact_interrupt(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -1267,7 +1104,6 @@ fn continue_after_exact_interrupt(
         outcome,
         cairn_models::interface::session::ExactTurnInterrupt::AlreadyTerminal { .. }
     ) {
-        // The turn ended by itself; its own completion decided what follows.
         let reason = "post_tool_interrupt_already_terminal";
         finish_recovery(db, identity, claimed_at, reason, None, now)?;
         return Ok(ProviderWatchdogRecovery::Recovered {
@@ -1275,9 +1111,6 @@ fn continue_after_exact_interrupt(
             successor: None,
         });
     }
-    // The provider ended the turn and its reader settles it. A successor may
-    // start on the process only after that, or the abort the reader has yet to
-    // act on would be taken for the successor's turn.
     if !await_turn_settled(
         db.clone(),
         &target.cairn_turn_id,
@@ -1299,12 +1132,6 @@ fn continue_after_exact_interrupt(
     }
     #[cfg(test)]
     test_hooks::reach(&db, test_hooks::Seam::BeforeSuccessorOwnershipCheck);
-    // Settlement parks the process warm under this same lock, so holding it
-    // here means the successor finds the warm process. While this claim holds,
-    // the projection reads the cut turn as live, so a recompute that ran since
-    // the settlement (the reader's turn-end runs one concurrently) left the job
-    // `running`; one that ended it (an operator cancel, a resolved issue) is
-    // not continued.
     let launch_lock = orch.job_launch_lock(&target.job_id);
     let launch_guard = launch_lock
         .lock()
@@ -1372,32 +1199,15 @@ fn continue_after_exact_interrupt(
     )
 }
 
-/// How long past the bounded interrupt attempt a pooled turn whose interrupt
-/// went unconfirmed may take to show it ended before recovery escalates.
 const POOLED_INTERRUPT_EVIDENCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What a pooled turn's settlement establishes for the watchdog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TerminalEvidence {
-    /// The turn's own reader, under the registration and attachment that
-    /// owned the turn when it was interrupted, settled it from the provider's
-    /// terminal, observed at this Unix-millisecond time before the deadline.
     Exact(i64),
-    /// Someone else settled the turn or took the run: the loss of its server
-    /// (a loss reason, or a fenced registration), a teardown, a reattach.
-    /// That owner decides what follows, never the watchdog.
     OtherOwner,
-    /// Nothing settled it before the deadline, or it was first seen settled
-    /// after.
     None,
 }
 
-/// Wait until `deadline` for exact terminal evidence that `turn_id` ended.
-/// A pooled turn's reader settles it only on the provider's terminal
-/// notification for it, so a terminal row its run no longer tracks, seen
-/// while `owner` (the registration and attachment that held the turn when
-/// it was interrupted) still holds the run, is that terminal's witness. A
-/// missing row, a row still running, or a turn its run still tracks is none.
 pub(super) fn await_exact_terminal(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -1464,16 +1274,6 @@ pub(super) fn await_exact_terminal(
     }
 }
 
-/// The interrupt of a pooled session's exact turn went unanswered.
-/// Answering says nothing about the turn, so recovery waits until
-/// `evidence_deadline` (the bounded interrupt attempt plus
-/// [`POOLED_INTERRUPT_EVIDENCE_WINDOW`]) for the turn's own exact terminal
-/// evidence, and starts no successor over a turn that may still be running.
-/// Without it, a server that no longer answers is lost and its loss recovery
-/// owns the turn; on one that answers, recovery lets go of this one thread
-/// (never the server, never a neighbour), ends the run
-/// `codex_pooled_interrupt_unconfirmed`, and gives up visibly so a person
-/// decides to Continue. Nothing restarts it on its own.
 #[allow(clippy::too_many_arguments)]
 fn pooled_interrupt_unconfirmed(
     orch: &Orchestrator,
@@ -1511,11 +1311,6 @@ fn pooled_interrupt_unconfirmed(
             if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
                 return Ok(ProviderWatchdogRecovery::LostClaim);
             }
-            // The interrupt itself went unanswered; the turn's own settlement,
-            // seen at `observed`, is the evidence it ended under it. The
-            // continuation is the one an acknowledged interrupt takes: a
-            // successor on the same thread (`AlreadyTerminal` would mean the
-            // turn ended by itself and start none).
             return continue_after_exact_interrupt(
                 orch,
                 db,
@@ -1547,9 +1342,6 @@ fn pooled_interrupt_unconfirmed(
         });
     }
     let reason = super::CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON;
-    // The claim, the target and the exact attachment are checked and the
-    // thread let go under one hold of the launch lock, so nothing can take
-    // the run between the check and the release.
     let launch_lock = orch.job_launch_lock(&target.job_id);
     let guard = launch_lock
         .lock()
@@ -1592,10 +1384,8 @@ fn pooled_interrupt_unconfirmed(
             return Err(error);
         }
     }
-    // The exact attachment is let go here, under the lock that proved it is
-    // still the run's: the thread is released once, by its owner. The run
-    // is then ended outside the lock, because its finalization takes the
-    // lock itself; its teardown finds the thread already released.
+    // WHY: Release the verified attachment under the lock, then finalize outside it;
+    // finalization takes the same launch lock.
     attachment.release();
     drop(guard);
     if let Err(error) =
@@ -1626,9 +1416,6 @@ fn pooled_interrupt_unconfirmed(
     })
 }
 
-/// Launch the successor turn that continues a recovered job, under the launch
-/// lock its caller holds, and record it on the lease. `reason` names the
-/// recovery; `failure_reason` is recorded if the launch fails.
 #[allow(clippy::too_many_arguments)]
 fn launch_recovery_successor(
     orch: &Orchestrator,
@@ -1742,8 +1529,6 @@ fn launch_recovery_successor(
     }
 }
 
-/// End a claimed recovery whose turn is already over: nothing is interrupted or
-/// killed and no successor budget is spent.
 fn stand_down_stale_target(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
@@ -1783,11 +1568,6 @@ fn stand_down_stale_target(
     })
 }
 
-/// What the ledger alone says about a lease that names a Cairn turn (Claude,
-/// Antigravity): that turn has ended, or it is no longer the job's head. Those
-/// providers end the Cairn turn only when the provider ends its own, so
-/// either fact means there is no live provider turn to interrupt. A Codex
-/// lease names the provider's turn and is never judged here.
 fn lease_turn_ended(
     identity: &WatchdogIdentity,
     target: &CurrentRecoveryTarget,
@@ -1802,15 +1582,6 @@ fn lease_turn_ended(
     None
 }
 
-/// What says the turn a recovery claimed is already over, read at the moment
-/// the recovery would end its process; `None` when nothing does.
-///
-/// A lease naming a Cairn turn that has settled needs no process to testify
-/// (see [`lease_turn_ended`]). Otherwise only a process this host holds can
-/// testify about the turn it serves. With none, the kill that follows has
-/// nothing to stop and is what finalizes the orphaned row, so it is still
-/// owed. The provider's own answer outranks Cairn's turn row and warm state,
-/// which are the fallback only when the provider cannot say.
 fn watched_turn_end(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
@@ -1832,9 +1603,6 @@ fn watched_turn_end(
         &identity.provider_turn_id,
     ) {
         Some(false) => return Some("provider_turn_terminal_observed"),
-        // The provider never ended the turn, whatever Cairn's rows say: a
-        // settled Cairn turn or a warm run over it is a provider wedged
-        // mid-turn, which is what the watchdog exists to end.
         Some(true) => return None,
         None => {}
     }
@@ -1856,9 +1624,6 @@ fn successor_is_started(orch: &Orchestrator, successor: &(String, String)) -> bo
             == Some(successor.1.as_str())
 }
 
-/// Promotion is the authority for `SuccessorStarted`: durable enqueue alone is
-/// not enough. A queued recovery leaves its successor coordinate on the lease,
-/// and this hook completes that lease only after the process and turn exist.
 pub(crate) fn notify_watchdog_successor_started(
     db: Arc<LocalDb>,
     successor_run_id: &str,
@@ -2139,7 +1904,6 @@ pub(super) fn detect_missing_callback(
     if saved == 0 {
         return Ok(());
     }
-    // Ingress may have checked for a row just before we inserted it.
     if let CallbackArrival::Received(at) =
         orch.process_state
             .callback_arrival(run_id, &turn_id, call.tool, &call.tool_use_id)
@@ -2220,20 +1984,6 @@ async fn notify_missing_callback(
     }
 }
 
-/// The lease `w`, on a run of job `j`, by which
-/// [`sweep_stranded_watchdog_jobs`] owns `j`: `j`'s latest lease, terminalized
-/// as a reconciliation of an already-ended turn or as a runner outage, on
-/// `j`'s open current session, with no successor recorded.
-///
-/// The lease's own successor field is what says the reconciliation has
-/// already been continued. It replaces `needs_fresh_session`, which a
-/// successor consumed by rotating, so the flag disarmed the sweep only as a
-/// side effect of replacing a native conversation (CAIRN-4618).
-///
-/// Named because it has a second reader: the re-derivation of jobs that read
-/// `running` with nothing behind them
-/// (`runs::queries::RUNNING_WITH_NOTHING_BEHIND_SQL`) leaves exactly these
-/// jobs to this sweep, which selects a job only while it reads `running`.
 pub(crate) const STRANDED_WATCHDOG_LEASE_SQL: &str = "w.state = 'terminalized'
        AND w.terminal_reason IN ('provider_silence_already_terminal_reconciled',
                                  'runner_outage_recovery')
@@ -2397,43 +2147,6 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
     recovered
 }
 
-/// Hand every recovery claim whose claimant died with an earlier runner to the
-/// restart resume, and return how many were handed over.
-///
-/// A recovery claims its lease, interrupts the turn, and then decides what
-/// follows the cut. A runner restart in between kills the recovery, and boot
-/// finalizes its run, so the claim is left on a turn nobody will continue: the
-/// projection reads the claimed cut as live work, the restart resume does not
-/// select a truncated turn, and the periodic reconciler, once the claim is 300
-/// seconds old, finds no live run and releases it, which settles the job on a
-/// turn cut off mid-work (completing a node whose output was written, and
-/// advancing its DAG).
-///
-/// The claim is where the knowledge lives, so the lease decides and the
-/// restart resume continues. A claim qualifies when it was taken before
-/// `boot_at` (the claim's time is the lease's `updated_at`, so its claimant
-/// was a process that no longer exists), no successor is recorded, its job's
-/// head is a turn on the lease's run and session that ended
-/// `interrupted`/`watchdog_recovery`, and nothing runs the job. The head is
-/// matched on the run and session, as the status projection matches a held
-/// claim, because a Codex lease names the provider's turn rather than Cairn's. Under the job's launch lock it is re-read, then terminalized with
-/// `recovery_claimant_restarted` by the ledger's compare-and-set, and recorded
-/// on the lifecycle.
-///
-/// Nothing is recomputed here. The re-derivation that follows at boot, and
-/// the unowned-running sweep every pass, find the job reading `running` with
-/// nothing behind it and re-derive it, and the projection then reads the cut
-/// as a restart cut (Pending or Idle), which the restart resume selects. No
-/// watchdog successor budget is reserved: the restart resume's own bound
-/// limits the continuation.
-///
-/// Left as they are: a claim taken during this boot (its recovery may still be
-/// running, and the 300-second reconciler covers one that died), a claim with a
-/// queued successor (admission completes it when it promotes the successor), a
-/// claim whose turn the boot settled `host_restart` (the restart resume owns
-/// it already).
-///
-/// This host's private database only, the same scope as the restart resume.
 pub(crate) fn hand_over_dead_recovery_claims(orch: &Orchestrator, boot_at: i64, now: i64) -> usize {
     let db = orch.db.local.clone();
     let candidates = match dead_recovery_claims(db.clone(), boot_at, None) {
@@ -2460,8 +2173,6 @@ pub(crate) fn hand_over_dead_recovery_claims(orch: &Orchestrator, boot_at: i64, 
     handed_over
 }
 
-/// Hand one qualifying claim over under its job's launch lock, and record it
-/// on the lifecycle. `Ok(false)` when it no longer qualifies.
 fn hand_over_dead_recovery_claim(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2492,15 +2203,6 @@ fn hand_over_dead_recovery_claim(
     Ok(true)
 }
 
-/// Whether a recovery about to claim `identity` on `db` must not, because the
-/// lease is a claim an earlier runner's recovery left, which belongs to the
-/// restart resume. Such a claim is handed over here, so the reclaim boundary
-/// enforces the handover itself: a handover pass that failed or never ran is
-/// retried by the next pass, and never lost to a reclaim that would overwrite
-/// the claim time, the only proof its claimant died. An error here stands the
-/// recovery down too, for the same reason.
-///
-/// This host's private database only, as for the handover pass.
 fn defer_to_restart_resume(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -2533,17 +2235,13 @@ fn defer_to_restart_resume(
     }
 }
 
-/// A recovery claim [`hand_over_dead_recovery_claims`] hands over.
 struct DeadRecoveryClaim {
     job_id: String,
     identity: WatchdogIdentity,
     claimed_at: i64,
-    /// The Cairn turn the claim's recovery cut, the job's head.
     cut_turn_id: String,
 }
 
-/// Every claim [`hand_over_dead_recovery_claims`] qualifies, or, with `only`,
-/// that one lease if it still qualifies.
 fn dead_recovery_claims(
     db: Arc<LocalDb>,
     boot_at: i64,
@@ -2595,9 +2293,6 @@ fn dead_recovery_claims(
     })
 }
 
-/// Under the job's launch lock: re-read that `claim` still qualifies (a launch
-/// that reached the job since selection has moved its head or started a run),
-/// then hand it over through the ledger's compare-and-set.
 fn hand_over_dead_recovery_claim_locked(
     db: Arc<LocalDb>,
     claim: &DeadRecoveryClaim,
@@ -2618,7 +2313,6 @@ fn hand_over_dead_recovery_claim_locked(
     })
 }
 
-/// Record a recovery that worked: its lease is `terminalized`.
 fn finish_recovery(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
@@ -2652,11 +2346,6 @@ fn finish_recovery(
     }
 }
 
-/// Record a recovery that gave up: its lease is `recovery_failed`, and the
-/// node is told in the same transaction, so the ledger and the node's
-/// transcript never disagree about it ([`super::watchdog_notice`]). `target`
-/// is the Cairn turn recovery resolved under its claim, when it got that far;
-/// `detail` is the error behind `reason`, when there is one worth reading.
 fn give_up_recovery(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
@@ -2733,7 +2422,6 @@ fn record_lifecycle(
     }
 }
 
-/// The interrupt the watchdog sends when it ends one exact turn in `phase`.
 fn watchdog_interrupt_cause(
     phase: WatchdogPhase,
 ) -> cairn_models::interface::session::InterruptCause {

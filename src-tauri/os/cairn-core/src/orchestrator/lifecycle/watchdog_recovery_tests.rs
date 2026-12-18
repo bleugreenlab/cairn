@@ -14,8 +14,6 @@ use crate::runs::watchdog_ledger::{
 use cairn_core_base::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
 use std::sync::{Arc, Mutex};
 
-/// A post-tool lease whose provider turn the thread has already moved past
-/// names nothing to interrupt: recovery sends no request and stands down.
 #[tokio::test(flavor = "multi_thread")]
 async fn post_tool_lease_on_an_advanced_provider_turn_interrupts_nothing() {
     let db = migrated_test_db("post-tool-advanced-provider-turn").await;
@@ -78,17 +76,11 @@ async fn post_tool_lease_on_an_advanced_provider_turn_interrupts_nothing() {
     assert!(requests.lock().unwrap().is_empty());
 }
 
-/// The run's watchdog hears that Cairn settled a turn as soon as the turn is
-/// settled, before the warm tail. That tail can stall on provider control (the
-/// Codex goal reconcile waits up to 60 s) past a 45 s post-tool deadline, and a
-/// disarm that waited for it let the watchdog expire handoffs already done.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_watchdog_hears_a_settled_handoff_before_the_warm_tail_runs() {
     use super::watchdog_recovery::test_hooks::{self, Seam};
     use cairn_session::agent_process::host_calls::TurnSettleWitness;
 
-    /// Disarms the fixture's durable lease when told, as a backend's settler
-    /// does, and records what it was told.
     struct Told {
         db: Arc<cairn_core_base::storage::LocalDb>,
         lease: WatchdogIdentity,
@@ -178,8 +170,6 @@ async fn active_watchdog_fixture(name: &str) -> (Orchestrator, WatchdogIdentity)
     watchdog_fixture(name, "codex", WatchdogPhase::ProviderProgress).await
 }
 
-/// A live run on `backend` whose lease, armed in `phase`, is already past its
-/// deadline. The process registered for it holds a Claude control.
 async fn watchdog_fixture(
     name: &str,
     backend: &str,
@@ -357,8 +347,6 @@ async fn completed_job_reconciles_without_reserving_even_when_budget_is_exhauste
         .unwrap();
     }
 
-    // The turn completed on a process this host still holds, so recovery stands
-    // down without touching it.
     let recovery = recover_provider_watchdog(&orch, &identity, 300).unwrap();
     assert_eq!(
         recovery,
@@ -379,13 +367,6 @@ async fn completed_job_reconciles_without_reserving_even_when_budget_is_exhauste
     );
     assert_eq!(give_up_notices(&orch).await, Vec::new());
 
-    // CAIRN-4618, through the whole of `recover_provider_watchdog`: a turn that
-    // had already reached its terminal state, noticed late, costs this node
-    // nothing. The session it was holding is still open and still the job's
-    // current one. This path used to close it as
-    // `provider_silence_already_terminal_reconciled` and flag the job to start a
-    // replacement conversation on its next turn — 199 of the 1,181 native-thread
-    // replacements on the reference install.
     assert_eq!(session_status(&orch).await, "open");
     assert_eq!(
         orch.db
@@ -440,9 +421,6 @@ async fn refused_reservation_precedes_terminalization_and_preserves_resumability
     assert_eq!(session_status(&orch).await, "open");
     assert!(orch.process_state.has_process("run") == Some(true));
 
-    // A Codex lease names Codex's turn, so the node is found through the target
-    // recovery resolved; the turn still reads running, so it was left as it is.
-    // A standalone job has no filer.
     let notices = give_up_notices(&orch).await;
     assert_eq!(notices.len(), 1, "{notices:?}");
     let (recipient, urgency, content) = &notices[0];
@@ -460,8 +438,6 @@ async fn refused_reservation_precedes_terminalization_and_preserves_resumability
     );
 }
 
-/// The watchdog give-up notices written, as (recipient job, urgency, content),
-/// the filer's before the node's.
 async fn give_up_notices(orch: &Orchestrator) -> Vec<(String, String, String)> {
     orch.db
         .local
@@ -476,7 +452,6 @@ async fn give_up_notices(orch: &Orchestrator) -> Vec<(String, String, String)> {
         .unwrap()
 }
 
-/// Each give-up notice's recorded settlement, and whether it is ready.
 async fn notice_readiness(orch: &Orchestrator) -> Vec<(String, bool)> {
     orch.db
         .local
@@ -515,9 +490,6 @@ async fn job_turns_and_runs(orch: &Orchestrator) -> (i64, i64) {
         .unwrap()
 }
 
-/// A Codex recovery that ends the silent process and then cannot launch the
-/// successor gives up after the kill. The node is found through the target
-/// recovery resolved, and its sentence names what the kill left of the turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_successor_failure_after_the_kill_tells_the_node() {
     let (orch, identity) = active_watchdog_fixture("watchdog-codex-successor-fails").await;
@@ -578,11 +550,6 @@ async fn codex_successor_failure_after_the_kill_tells_the_node() {
     );
 }
 
-/// The shape behind 34 of the 36 `recovery_failed` leases on the reference
-/// install: a lease left armed after its turn completed, claimed after a
-/// restart. Recovery now stands down on such a lease before it could give up,
-/// and the notice keeps its own guard: whatever exit reaches it, a give-up on
-/// a turn that ended by itself tells the node and its filer nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_give_up_on_a_turn_that_already_completed_says_nothing() {
     let (orch, identity) = claude_post_tool_fixture_for(
@@ -650,11 +617,6 @@ async fn spend_recovery_budget(orch: &Orchestrator, identity: &WatchdogIdentity)
     }
 }
 
-/// A filer that cannot be addressed when recovery gives up (its coordinator
-/// has no run yet) is still owed the notice: its recovery marked it ready, and
-/// the periodic retry delivers it once a run exists, once. No delivery pass
-/// recomputes the node's job: a turn recovery left as it is stays as it is,
-/// even when a recompute would now settle it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_give_up_notice_waits_for_an_addressable_filer_and_arrives_once() {
     let (orch, identity) = claude_post_tool_fixture_for(
@@ -682,15 +644,12 @@ async fn a_give_up_notice_waits_for_an_addressable_filer_and_arrives_once() {
         notices[0].2.contains("left the turn as it is"),
         "{notices:?}"
     );
-    // The give-up released no cut turn, and its recovery said so.
     assert_eq!(
         notice_readiness(&orch).await,
         vec![("nothing_to_settle".to_string(), true)]
     );
     let later = chrono::Utc::now().timestamp() + 10 * 60;
 
-    // Something else cuts the turn without settling the job. A recompute would
-    // now complete the node and its execution; delivery must not be one.
     orch.db
         .local
         .execute_script(
@@ -750,12 +709,6 @@ async fn a_give_up_notice_waits_for_an_addressable_filer_and_arrives_once() {
     assert!(content.contains(&notices[1].2), "{content}");
 }
 
-/// After a restart that lost a give-up's settlement, the sweep settles the
-/// job only while the cut turn is still its work head. A successor started
-/// before the sweep (by a message, say) owns the job's status: the give-up is
-/// recorded `nothing_to_settle` and nothing is recomputed. A successor launch
-/// refused before any process received it does not count, so the job is
-/// settled on the cut turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_restart_sweep_settles_only_a_job_still_resting_on_the_cut_turn() {
     let (orch, identity) = claude_post_tool_fixture_for(
@@ -778,8 +731,6 @@ async fn the_restart_sweep_settles_only_a_job_still_resting_on_the_cut_turn() {
             .await
             .unwrap()
     };
-    // What a restart between the give-up and its settlement leaves: the turn
-    // cut and released, the notice unready.
     let lost_settlement =
         "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery',
                                   ended_at = 310 WHERE id = 'turn';
@@ -829,8 +780,6 @@ async fn the_restart_sweep_settles_only_a_job_still_resting_on_the_cut_turn() {
     );
 }
 
-/// A first delivery that fails after the give-up was settled loses nothing:
-/// readiness was recorded in its own write, and the periodic sweep delivers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_first_delivery_is_retried_by_the_sweep() {
     let (orch, identity) = claude_post_tool_fixture_for(
@@ -965,9 +914,6 @@ async fn complete_turn_with_open_session_and_blocked_job_reconciles_once() {
     assert_eq!(target.turn_state, "complete");
     assert_eq!(target.job_status, "blocked");
 
-    // Model an ordinary continuation winning the launch lock after target
-    // validation. Neither settled closure nor successor fencing may touch the
-    // newly advanced owner.
     db.execute_script(
         "INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('other-turn', 'job', 'session', 'run', 2, 'running', 'follow_up', 3, 3);
@@ -995,14 +941,8 @@ async fn complete_turn_with_open_session_and_blocked_job_reconciles_once() {
     .await
     .unwrap();
 
-    // With the target back under this recovery's ownership, the nonterminal path
-    // may proceed — and it proceeds onto the SAME session. Ownership is all this
-    // predicate decides now; it used to also set `needs_fresh_session`, which
-    // fenced the successor onto a replacement conversation on nothing more than
-    // provider silence (CAIRN-4618).
     assert!(still_owns_recovery_target(db.clone(), &identity, &target, 300).unwrap());
 
-    // Process finalization/recompute can settle the job after the recovery claim.
     db.execute("UPDATE jobs SET status = 'complete' WHERE id = 'job'", ())
         .await
         .unwrap();
@@ -1017,9 +957,6 @@ async fn complete_turn_with_open_session_and_blocked_job_reconciles_once() {
         lease.terminal_reason.as_deref(),
         Some(ALREADY_TERMINAL_RECONCILED_REASON)
     );
-    // The reconciliation publishes the terminal turn and leaves the conversation
-    // alone. A turn that finished normally, noticed late, is not a reason to
-    // discard a resumable provider thread.
     assert_eq!(
         db.query_opt(
             "SELECT status FROM sessions WHERE id = 'session'",
@@ -1034,8 +971,6 @@ async fn complete_turn_with_open_session_and_blocked_job_reconciles_once() {
     assert!(!claim_watchdog_recovery(&db, &identity, 700).await.unwrap());
 }
 
-/// A Codex run parked warm, whose control's provider-turn slot holds
-/// `serving`. `None` is exactly how the reader leaves it on `turn/completed`.
 fn register_warm_codex_process(
     orch: &Orchestrator,
     serving: Option<&str>,
@@ -1100,7 +1035,6 @@ async fn callback_diagnostic_distinguishes_serial_delivery_from_nondelivery() {
     )).await.unwrap();
     orch.process_state
         .record_callback_arrival("run", "write", Some("first"));
-    // 798 seconds elapsed in the predecessor, not in the second call's queue.
     detect_missing_callback(&orch, "run", answered).unwrap();
     let count = |kind: &'static str| async move {
         db.query_opt(
@@ -1113,8 +1047,6 @@ async fn callback_diagnostic_distinguishes_serial_delivery_from_nondelivery() {
         .unwrap()
     };
     assert_eq!(count("tool_call_not_received").await, 0);
-    // The benign specimen's read arrived 14 ms after write release. Both
-    // observations are in the same transcript second, well below either bound.
     orch.process_state
         .record_callback_arrival("run", "read", Some("serial-read"));
     db.execute(
@@ -1126,8 +1058,6 @@ async fn callback_diagnostic_distinguishes_serial_delivery_from_nondelivery() {
     .unwrap();
     detect_missing_callback(&orch, "run", answered + 450).unwrap();
     assert_eq!(count("tool_call_not_received").await, 0);
-    // In the loss specimen the preceding write answered, but the next run
-    // never reached ingress. Do not let the unrelated read satisfy its ID.
     db.execute(
         "UPDATE events SET data = replace(replace(data, 'mcp__cairn__read', 'mcp__cairn__run'),
          'serial-read', 'second') WHERE id = 'calls'",
@@ -1196,13 +1126,6 @@ async fn rebound_callback_tracking_cannot_diagnose_an_existing_assistant_event()
     );
 }
 
-/// The 11-07 specimen (cairn/6410), in its production row shape. A lease whose
-/// worker had stopped tending it passed its deadline while the turn was still
-/// working; the turn then completed, the run went warm and the job carried on,
-/// and only then did the periodic reconciler claim the lease. Recovery must
-/// read the turn's state at the moment it would act and stand down: nothing
-/// killed, no `crashed` row, no successor budget spent, and the lease closed
-/// with a typed no-op reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_claimed_after_its_turn_completed_kills_nothing() {
     use crate::runs::watchdog_reconciler::{
@@ -1230,8 +1153,6 @@ async fn lease_claimed_after_its_turn_completed_kills_nothing() {
         provider_turn_id: "provider-turn".into(),
         generation: "generation".into(),
     };
-    // Armed at 100 in `provider_progress` with the five-minute deadline, and
-    // never refreshed or heartbeaten again: the specimen's lease row.
     arm_watchdog(
         &db,
         NewWatchdogLease {
@@ -1337,17 +1258,11 @@ async fn terminal_row(orch: &Orchestrator) -> (String, Option<String>) {
         .unwrap()
 }
 
-/// A recovery that does kill (a turn genuinely silent, its successor reserved)
-/// ends only the silent provider process. The job continues, and its background
-/// terminal is the job's work: it stays running, untouched, for the successor.
-/// The specimen's casualty was a dependency compile three minutes in.
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_kill_keeps_the_jobs_background_terminals() {
     let (orch, identity) = active_watchdog_fixture("watchdog-kill-keeps-terminals").await;
     insert_running_terminal(&orch).await;
 
-    // The successor's launch is the job's business; whatever it reports, the
-    // kill has already happened by the time it runs.
     let _ = recover_provider_watchdog(&orch, &identity, 300);
 
     assert_eq!(orch.process_state.has_process("run"), Some(false));
@@ -1371,12 +1286,9 @@ async fn recovery_kill_keeps_the_jobs_background_terminals() {
             .any(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved),
         "this is the killing path, with a successor reserved"
     );
-    // No row for the kept terminal at all, so nothing here can carry the NULL
-    // exit reason cairn/6225 tracks.
     assert_eq!(terminal_row(&orch).await, ("running".into(), None));
 }
 
-/// A session control with no exact-turn interrupt.
 struct NoExactInterrupt;
 
 impl crate::agent_process::process::SessionControl for NoExactInterrupt {
@@ -1410,28 +1322,14 @@ impl crate::agent_process::process::SessionControl for NoExactInterrupt {
     }
 }
 
-/// What the job a watchdog-cut turn belongs to derives once that turn reads as
-/// settled.
 #[derive(Clone, Copy, Debug)]
 enum CutJob {
-    /// A standalone job, which rests `idle`.
     Standalone,
-    /// A recipe node whose output contract the agent already satisfied (its
-    /// `plan` artifact is written), which completes, and with it the
-    /// execution.
     ContractSatisfiedNode,
-    /// A recipe child of the coordinator with no output contract and nothing
-    /// written, the shape of a build's review node: it completes on its cut
-    /// with nothing to show for it.
     OutputlessChildNode,
-    /// A delivery builder: the agent node wired to a PR node by `publish`
-    /// (`delivery_lifecycle = 1`) whose PR is open. A clean turn end rests it
-    /// Idle until its issue resolves.
     DeliveryNode,
 }
 
-/// The recipe [`CutJob::DeliveryNode`] runs: the agent node and a PR node it
-/// publishes to.
 fn delivery_node_snapshot() -> String {
     let mut snapshot: serde_json::Value =
         serde_json::from_str(&outputless_node_snapshot()).unwrap();
@@ -1451,8 +1349,6 @@ fn delivery_node_snapshot() -> String {
     snapshot.to_string()
 }
 
-/// The one-node recipe [`CutJob::OutputlessChildNode`] runs: the agent node
-/// alone, owing nothing.
 fn outputless_node_snapshot() -> String {
     let mut snapshot: serde_json::Value =
         serde_json::from_str(&contract_satisfied_node_snapshot()).unwrap();
@@ -1464,8 +1360,6 @@ fn outputless_node_snapshot() -> String {
     snapshot.to_string()
 }
 
-/// The one-node recipe [`CutJob::ContractSatisfiedNode`] runs: an agent node
-/// whose context-out feeds a `plan` artifact that confirms automatically.
 fn contract_satisfied_node_snapshot() -> String {
     let node = |id: &str, node_type: &str, name: &str| {
         serde_json::json!({
@@ -1515,8 +1409,6 @@ fn contract_satisfied_node_snapshot() -> String {
     .to_string()
 }
 
-/// A live Claude run whose lease expired in `PostToolContinuation`, served
-/// by `control`. A Claude lease names its turn by Cairn's turn id.
 async fn claude_post_tool_fixture(
     name: &str,
     control: Box<dyn crate::agent_process::process::SessionControl>,
@@ -1590,8 +1482,6 @@ async fn claude_post_tool_fixture_for(
             .await
             .unwrap();
         }
-        // The issue was filed under a parent issue whose coordinator is
-        // mid-turn, so a wake to it is queued for that turn and starts nothing.
         db.execute_batch(
             "INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at)
                VALUES ('parent', 'project', 2, 'P', 'active', 'none', 1, 1);
@@ -1654,9 +1544,6 @@ async fn claude_post_tool_fixture_for(
     (orch, identity)
 }
 
-/// A Claude CLI's stdin. It records each stream-json line written to it, and
-/// answers the interrupt control request (`on_interrupt`) or refuses every
-/// write (`broken`).
 #[derive(Clone, Default)]
 struct ClaudeStdin {
     lines: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -1700,29 +1587,12 @@ async fn provider_limit_holds(orch: &Orchestrator) -> Option<i64> {
         .unwrap()
 }
 
-/// Which of two concurrent actors acts first once the CLI's `result` ends a
-/// turn the watchdog interrupted: recovery, which continues the job under its
-/// launch lock, or the session reader's turn-end, which recomputes the job's
-/// status from the settled turn. Both orders happen in production, because the
-/// interrupt is acknowledged as the reader takes the `result` off stdout,
-/// before its completion bookkeeping begins.
 #[derive(Clone, Copy, Debug)]
 enum InterruptRace {
-    /// Recovery confirms it owns the job and launches the successor before
-    /// the reader's turn-end runs.
     RecoveryContinuesFirst,
-    /// The reader's whole completion, its turn-end recompute included, runs
-    /// before recovery checks it still owns the job.
     ReaderTurnEndFirst,
 }
 
-/// Claude silent after a tool, interrupted exactly, with the CLI's `result`
-/// played through the real completion path on a reader thread and ordered
-/// against recovery by `race`. The CLI ends an interrupted turn with an error
-/// `result` and stays up (pinned by the claude-contract case
-/// `interrupt_is_acknowledged_and_session_survives`). Whatever the order, the
-/// turn reads as the watchdog's, the process is not killed, the job continues
-/// in a successor turn on the same run, and the provider is charged nothing.
 async fn assert_claude_post_tool_interrupt_continues_the_job(
     name: &str,
     shape: CutJob,
@@ -1765,14 +1635,11 @@ async fn assert_interrupt_continues_the_job_despite(
         }
         _ => panic!("recovery must continue the job in a successor: {state}"),
     };
-    // The job is the successor's, and live, whichever actor wrote its status
-    // last.
     assert_eq!(
         job,
         &Some(("running".to_string(), Some(successor_turn))),
         "{state}"
     );
-    // Nothing ended: the cut turn neither completed the node nor its execution.
     let expected_execution = match shape {
         CutJob::Standalone => None,
         CutJob::ContractSatisfiedNode | CutJob::OutputlessChildNode | CutJob::DeliveryNode => {
@@ -1797,25 +1664,16 @@ async fn assert_interrupt_continues_the_job_despite(
     run
 }
 
-/// What else happens around recovery's decision after the interrupt.
 #[derive(Clone, Copy, Debug)]
 enum Obstacle {
     None,
-    /// The job already spent its successor budget in the window.
     BudgetSpent,
-    /// The reservation write fails.
     ReservationRefused,
-    /// Between the reader's turn-end and recovery's check, the process
-    /// lifetime code tries to retire the warm process. Reader-first only.
     RetireAttempted,
-    /// Between the reader's turn-end and recovery's check, the run's process
-    /// exits and the run is finalized. Reader-first only.
     RunExited,
-    /// The successor's launch fails: its turn row is refused.
     LaunchRefused,
 }
 
-/// What one forced-order interrupt left behind.
 struct InterruptRun {
     orch: Orchestrator,
     identity: WatchdogIdentity,
@@ -1825,22 +1683,13 @@ struct InterruptRun {
     execution: Option<String>,
     lifecycle: Vec<crate::runs::watchdog_ledger::WatchdogLifecycle>,
     interrupts: usize,
-    /// What the [`Obstacle`] that acts between the reader's turn-end and
-    /// recovery's check did, and the job's status right after it.
     interlude: Option<String>,
-    /// Filers a delivery pass told between recovery's give-up and its own
-    /// settling of the job, for an obstacle that gives up.
     told_before_settle: usize,
-    /// Filers the periodic sweep told in that same gap, having settled the
-    /// give-up itself.
     swept_before_settle: usize,
     state: String,
 }
 
 impl InterruptRun {
-    /// The exact interrupt ended the turn as the watchdog's and parked the
-    /// process warm: one control request, the turn cut off, the run and
-    /// session intact.
     fn assert_interrupted_warm(&self) {
         let state = &self.state;
         assert!(
@@ -1864,12 +1713,6 @@ impl InterruptRun {
     }
 }
 
-/// When recovery cannot reserve a successor after the interrupt, it releases
-/// its claim and the job settles on the cut turn as that turn's completion
-/// would settle it: this node, its output written, completes and ends its
-/// execution. The same in both orders, because the reader's recompute holds
-/// the job `running` while the claim does, and recovery recomputes it on
-/// release.
 async fn assert_released_interrupt_settles_the_node(
     name: &str,
     obstacle: Obstacle,
@@ -1918,8 +1761,6 @@ async fn assert_released_interrupt_settles_the_node(
     .unwrap();
     assert_eq!(lease.state, WatchdogLeaseState::RecoveryFailed, "{state}");
 
-    // The node hears it passively in its own transcript, and its filer, the
-    // coordinator of its parent issue, hears it once with what the node now is.
     let assert_told = |notices: Vec<(String, String, String)>| {
         assert_eq!(notices.len(), 2, "{state}: {notices:?}");
         let (node, node_urgency, sentence) = &notices[1];
@@ -1951,13 +1792,11 @@ async fn assert_released_interrupt_settles_the_node(
         vec![("settled".to_string(), true)],
         "{state}"
     );
-    // The passive notice to a complete node started nothing.
     let (turns, runs) = job_turns_and_runs(&run.orch).await;
     assert_eq!(turns, 1, "{state}");
     if !matches!(obstacle, Obstacle::LaunchRefused) {
         assert_eq!(runs, 1, "{state}");
     }
-    // Another pass of the reconciler and of the owed-notice sweep adds nothing.
     crate::runs::watchdog_reconciler::reconcile_watchdog_leases(
         &run.orch.db.local,
         crate::runs::watchdog_reconciler::ReconcileScope::Periodic,
@@ -1974,7 +1813,6 @@ async fn assert_released_interrupt_settles_the_node(
     assert_told(give_up_notices(&run.orch).await);
 }
 
-/// The issue channel's lifecycle lines.
 async fn channel_lines(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
@@ -1988,8 +1826,6 @@ async fn channel_lines(orch: &Orchestrator) -> Vec<String> {
         .unwrap()
 }
 
-/// The notices of a cut the coordinator (the review's parent) received: the
-/// cut notice and the give-up filer notice, by message id.
 async fn cut_notices_to_parent(orch: &Orchestrator) -> Vec<String> {
     orch.db
         .local
@@ -2020,11 +1856,6 @@ fn assert_stopped_without_finishing(lines: &[String], state: &str) -> String {
         .clone()
 }
 
-/// A review the watchdog cut, released after recovery gave up: it completes
-/// with nothing written, the issue channel says it stopped without finishing,
-/// and its parent hears it once, by the cut notice that says it returned
-/// nothing and what to do. The give-up's filer notice stands down for it;
-/// the node's own notice still carries recovery's reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_review_whose_recovery_gave_up_tells_its_parent_once() {
     let run = run_claude_post_tool_interrupt(
@@ -2075,7 +1906,6 @@ async fn a_cut_review_whose_recovery_gave_up_tells_its_parent_once() {
         notices[0].2.contains("recovery budget"),
         "{state}: {notices:?}"
     );
-    // A later retry pass still owes the parent nothing.
     assert_eq!(
         super::deliver_owed_filer_notices(&run.orch, &run.orch.db.local).await,
         0
@@ -2083,10 +1913,6 @@ async fn a_cut_review_whose_recovery_gave_up_tells_its_parent_once() {
     assert_eq!(cut_notices_to_parent(&run.orch).await.len(), 1, "{state}");
 }
 
-/// A review cut on a recovery exit recorded as a success (no give-up), then
-/// settled by the release recompute: the channel names the cut and its
-/// silence, and the parent gets exactly one cut notice, which a replayed
-/// announcement does not repeat.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_review_with_no_give_up_tells_its_parent_once() {
     let (orch, _identity) = claude_post_tool_fixture_for(
@@ -2169,8 +1995,6 @@ async fn run_claude_post_tool_interrupt(
                 let turn_ends = turn_ends.clone();
                 let orch = orch_slot.get().unwrap().clone();
                 let (reader_tx, reader_done_tx) = reader_slot.lock().unwrap().take().unwrap();
-                // The session's reader: the CLI's `result` comes off stdout,
-                // then the host's completion policy acts on it.
                 let reader = std::thread::spawn(move || {
                     turn_ends.observe(
                         br#"{"type":"result","subtype":"error_during_execution","session_id":"claude-session","is_error":true,"terminal_reason":"aborted_streaming"}"#,
@@ -2251,8 +2075,6 @@ async fn run_claude_post_tool_interrupt(
             .unwrap(),
     }
 
-    // A gate waits on a channel its counterpart always answers; the bound only
-    // turns a broken ordering into a failure instead of a hang.
     let gate_bound = std::time::Duration::from_secs(60);
     let interlude_slot: Arc<Mutex<Option<String>>> = Arc::default();
     let (recovery_done_tx, recovery_done_rx) = mpsc::channel::<()>();
@@ -2323,10 +2145,6 @@ async fn run_claude_post_tool_interrupt(
         }
     };
 
-    // A give-up's node notice is visible before recovery settles the job it
-    // released. The delivery passes that can run in that gap, the periodic
-    // retry and another recovery's own, must leave the notice to the recovery
-    // that settles the job, so the filer hears the settled status.
     let told_before_settle = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let swept_before_settle = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let _sweep = matches!(
@@ -2341,8 +2159,6 @@ async fn run_claude_post_tool_interrupt(
             &orch.db.local.clone(),
             Seam::OutcomeRecorded,
             Arc::new(move || {
-                // The retry as it would run however long recovery stalls here:
-                // past any age a notice could reach before its settlement.
                 let aged = chrono::Utc::now().timestamp() + 400;
                 let retried = cairn_core_base::storage::run_db_blocking({
                     let orch = orch.clone();
@@ -2366,9 +2182,6 @@ async fn run_claude_post_tool_interrupt(
                     retried + other_recovery,
                     std::sync::atomic::Ordering::SeqCst,
                 );
-                // A restarted host's periodic sweep finds the give-up its
-                // recovery has not settled, settles it the way that recovery
-                // would, and only then tells the filer.
                 let swept_now =
                     cairn_core_base::storage::run_db_blocking({
                         let orch = orch.clone();
@@ -2430,8 +2243,6 @@ async fn run_claude_post_tool_interrupt(
             .map(|event| (event.kind, event.reason.as_deref()))
             .collect::<Vec<_>>()
     );
-    // Warm: the run survives the interrupt (unless the scenario ends it), and
-    // the session always does.
     if !matches!(obstacle, Obstacle::RunExited) {
         assert_eq!(
             orch.db
@@ -2478,11 +2289,6 @@ async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_proce
     .await;
 }
 
-/// The reader's whole completion, its turn-end recompute included, runs
-/// before recovery checks it still owns the job. While recovery holds the
-/// claim on the cut turn that recompute holds the job `running` rather than
-/// resting it `idle` (which nothing but recovery would resume), so recovery
-/// continues it.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_post_tool_interrupt_continues_a_job_after_the_readers_turn_end() {
     assert_claude_post_tool_interrupt_continues_the_job(
@@ -2493,8 +2299,6 @@ async fn claude_post_tool_interrupt_continues_a_job_after_the_readers_turn_end()
     .await;
 }
 
-/// A node that already wrote its output artifact, cut off mid-revision, is
-/// continued by recovery when recovery acts first.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_post_tool_interrupt_continues_a_contract_satisfied_node() {
     assert_claude_post_tool_interrupt_continues_the_job(
@@ -2505,10 +2309,6 @@ async fn claude_post_tool_interrupt_continues_a_contract_satisfied_node() {
     .await;
 }
 
-/// The same node with the reader's turn-end first. A recompute that read the
-/// cut turn as settled would complete the node and its execution, and
-/// recovery would stand down on an ended job; while recovery holds the claim on
-/// the turn, the turn is not settled, so the outcome matches the other order.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_post_tool_interrupt_does_not_complete_a_node_before_recovery_decides() {
     assert_claude_post_tool_interrupt_continues_the_job(
@@ -2519,10 +2319,6 @@ async fn claude_post_tool_interrupt_does_not_complete_a_node_before_recovery_dec
     .await;
 }
 
-/// A warm process parked for the successor its recovery claimed is work in
-/// process: the process lifetime code, which takes the same launch lock
-/// without waiting, does not retire it between the reader's turn-end and
-/// recovery's check, and recovery continues the node on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recovery_claim_keeps_its_warm_process_from_retirement() {
     let run = assert_interrupt_continues_the_job_despite(
@@ -2540,11 +2336,6 @@ async fn a_recovery_claim_keeps_its_warm_process_from_retirement() {
     );
 }
 
-/// The run's process exits after the reader's turn-end and before recovery's
-/// check. The run's finalize recomputes the node while the claim is held, so
-/// it stays `running` (its output written, it would otherwise complete and
-/// end its execution on the cut turn), and recovery, finding no warm process,
-/// continues it in a successor that resumes the session in a new process.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_exits_while_recovery_holds_the_claim_does_not_settle_the_node() {
     let run = run_claude_post_tool_interrupt(
@@ -2584,11 +2375,6 @@ async fn a_run_that_exits_while_recovery_holds_the_claim_does_not_settle_the_nod
     assert_eq!(run.execution.as_deref(), Some("running"), "{state}");
 }
 
-/// A recovery's claim at `claimed_at` on the cut turn of a contract-satisfied
-/// node, as a runner restart leaves it: the recovery died with the old runner,
-/// the reader settled the turn cut (its recompute held the node `running`,
-/// because the claim was held), and boot's finalize exited the run. This
-/// runner booted at `boot_at`.
 async fn claim_left_by_a_restart(
     name: &str,
     claimed_at: i64,
@@ -2627,7 +2413,6 @@ async fn claim_left_by_a_restart(
     (orch, identity)
 }
 
-/// Boot reconciliation, off the async runtime as startup runs it.
 async fn boot(orch: &Orchestrator) {
     let boot = orch.clone();
     tokio::task::spawn_blocking(move || {
@@ -2642,8 +2427,6 @@ async fn boot(orch: &Orchestrator) {
     .unwrap();
 }
 
-/// [`crate::orchestrator::lifecycle::hand_over_dead_recovery_claims`] on its
-/// own, off the async runtime.
 async fn hand_over(orch: &Orchestrator, now: i64) -> usize {
     let orch = orch.clone();
     tokio::task::spawn_blocking(move || {
@@ -2682,14 +2465,6 @@ async fn job_and_execution_status(orch: &Orchestrator) -> (String, String) {
         .unwrap()
 }
 
-/// cairn/9106: a runner restart while a recovery holds its claim on a cut
-/// turn. The claim was taken before this runner booted, so its claimant is
-/// gone and nothing will decide what follows the cut. Boot hands the claim to
-/// the restart resume: the lease is terminalized `recovery_claimant_restarted`
-/// once, and the node rests Pending, owed a resume, rather than reading
-/// `running` until the 300-second reconciler releases the claim and completes
-/// it (advancing its DAG) on a turn cut off mid-work. The reconciler then has
-/// nothing to take. The resume itself is pinned in `restart_resume_tests`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claim_left_by_a_restart_is_handed_to_the_restart_resume_at_boot() {
     let (orch, identity) = claim_left_by_a_restart("watchdog-claim-across-restart", 300, 400).await;
@@ -2730,10 +2505,7 @@ async fn a_claim_left_by_a_restart_is_handed_to_the_restart_resume_at_boot() {
         job_and_execution_status(&orch).await,
         ("pending".into(), "running".into())
     );
-    // Nothing gave up, so no give-up notice is owed: whether the resume takes
-    // or is given up is the restart resume's to tell.
     assert_eq!(give_up_notices(&orch).await, Vec::new());
-    // And the 300-second release never ran: no recovery stood down on it.
     let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
         .await
         .unwrap();
@@ -2745,19 +2517,11 @@ async fn a_claim_left_by_a_restart_is_handed_to_the_restart_resume_at_boot() {
     );
 }
 
-/// PR #6600 review: the 300-second reclaim must never win for a claim an
-/// earlier runner left, even when the handover pass missed it or failed. Here
-/// boot's pass never ran, and the claim is already old enough to reclaim when
-/// the reconciler reaches it. A first pass whose qualification read fails
-/// stands down without claiming, so the claim time (the only proof its
-/// claimant died) survives; the next pass hands the claim over instead of
-/// reclaiming it, and the node rests Pending, not complete.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_reconciler_never_reclaims_a_claim_an_earlier_runner_left() {
     let (orch, identity) =
         claim_left_by_a_restart("watchdog-claim-reclaim-boundary", 300, 400).await;
 
-    // The qualification read fails for one pass.
     orch.db
         .local
         .execute("ALTER TABLE turns RENAME TO turns_unreadable", ())
@@ -2796,9 +2560,6 @@ async fn the_reconciler_never_reclaims_a_claim_an_earlier_runner_left() {
     assert_eq!(give_up_notices(&orch).await, Vec::new());
 }
 
-/// cairn/9012's in-boot rule stands: a claim taken since this runner booted may
-/// belong to a recovery still deciding, so boot leaves it, and the claimed cut
-/// still holds the node `running`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claim_taken_during_this_boot_is_not_handed_over() {
     let (orch, identity) = claim_left_by_a_restart("watchdog-claim-this-boot", 300, 250).await;
@@ -2814,10 +2575,6 @@ async fn a_claim_taken_during_this_boot_is_not_handed_over() {
     );
 }
 
-/// A Codex lease names the provider's own turn, which no `turns` row carries.
-/// Its recovery continues the job with a successor like any provider's, so a
-/// claim an earlier runner left on it is handed to the restart resume too,
-/// matched on the cut turn's run and session.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_claim_from_an_earlier_boot_is_handed_over() {
     let (orch, identity) = claim_left_by_a_restart("watchdog-codex-claim", 300, 400).await;
@@ -2869,8 +2626,6 @@ async fn a_codex_claim_from_an_earlier_boot_is_handed_over() {
     );
 }
 
-/// A claim whose recovery recorded a queued successor is completed by
-/// admission when it promotes that successor, so it is not handed over.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claim_with_a_queued_successor_is_left_to_admission() {
     let (orch, identity) = claim_left_by_a_restart("watchdog-claim-queued", 300, 400).await;
@@ -2933,11 +2688,6 @@ async fn refused_successor_launch_settles_the_cut_node_and_tells_its_owners() {
     .await;
 }
 
-/// A Claude lease names its Cairn turn, which ends only when the provider ends
-/// its own. A claim on a lease whose turn has ended (`settle`) stands down on
-/// the ledger's word alone, before any interrupt, even with the process warm
-/// and registered: nothing is written to the CLI, nothing is killed, and no
-/// successor is reserved.
 async fn assert_claude_lease_on_an_ended_turn_stands_down(
     name: &str,
     shape: CutJob,
@@ -3016,10 +2766,6 @@ async fn a_claude_lease_on_a_completed_turn_of_an_idle_job_stands_down() {
     .await;
 }
 
-/// The clean Idle delivery builder (its PR open, its last turn complete,
-/// nothing pending) is no watchdog candidate: a lease left on its completed
-/// turn stands down without a successor, the job stays Idle, and the stranded
-/// sweep finds nothing to continue.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_lease_on_a_completed_turn_of_an_idle_delivery_builder_stands_down() {
     let orch = assert_claude_lease_on_an_ended_turn_stands_down(
@@ -3069,9 +2815,6 @@ async fn a_claude_lease_whose_turn_is_no_longer_the_head_stands_down() {
     .await;
 }
 
-/// A Claude interrupt that cannot be delivered is not preserved as
-/// uncertain, where nothing would ever end the silent process: recovery falls
-/// back to ending it, and the successor resumes the session.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_post_tool_interrupt_that_fails_falls_back_to_the_generic_recovery() {
     let (orch, identity) = claude_post_tool_fixture(
@@ -3085,7 +2828,6 @@ async fn claude_post_tool_interrupt_that_fails_falls_back_to_the_generic_recover
     )
     .await;
 
-    // The successor's launch is the job's business; the kill precedes it.
     let recovery = recover_provider_watchdog(&orch, &identity, 300);
     assert!(
         !matches!(
@@ -3130,15 +2872,12 @@ async fn claude_post_tool_interrupt_that_fails_falls_back_to_the_generic_recover
     assert_eq!(provider_limit_holds(&orch).await, Some(0));
 }
 
-/// A session whose control cannot interrupt one exact turn is recovered like
-/// any silent provider, by ending its process, with no interrupt attempted.
 #[tokio::test(flavor = "multi_thread")]
 async fn post_tool_silence_without_an_exact_interrupt_takes_the_generic_recovery() {
     let (orch, identity) =
         claude_post_tool_fixture("watchdog-post-tool-unsupported", Box::new(NoExactInterrupt))
             .await;
 
-    // The successor's launch is the job's business; the kill precedes it.
     let recovery = recover_provider_watchdog(&orch, &identity, 300);
     assert!(
         !matches!(
@@ -3179,10 +2918,6 @@ async fn post_tool_silence_without_an_exact_interrupt_takes_the_generic_recovery
     );
 }
 
-/// The provider's word outranks Cairn's rows. Cairn settled the turn and parked
-/// the run warm, but the provider still serves the leased turn: it is wedged
-/// mid-turn under a settled row, and every later delivery would queue behind a
-/// turn that never ends. Recovery kills it rather than standing down.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_still_serving_the_turn_is_killed_under_a_settled_cairn_turn() {
     let db = migrated_test_db("watchdog-provider-serves-settled-turn").await;
@@ -3255,24 +2990,13 @@ async fn a_provider_still_serving_the_turn_is_killed_under_a_settled_cairn_turn(
     );
 }
 
-/// What a scripted Codex app-server does with `turn/interrupt`.
 #[derive(Clone, Copy, Debug)]
 enum CodexInterruptReply {
-    /// The cairn/4634 specimen's ordering: the abort is handled by the real
-    /// completion path, with whatever cause the client recorded, before the
-    /// interrupt returns. The specimen's job was a builder node, which
-    /// recompute then derived `blocked` with its create-pr still owed; this
-    /// node-less fixture writes that status directly.
     AbortsBeforeReturning,
-    /// The reader takes `turn/completed` off the wire on its own thread: the
-    /// control's in-flight turn clears, which acknowledges the interrupt, and
-    /// the real completion path settles the turn and recomputes the job.
     EndsTurnOnReader,
-    /// Answers the request but never ends the turn.
     NeverEndsTurn,
 }
 
-/// The native goal a scripted Codex thread reports.
 #[derive(Clone, Copy, Debug)]
 enum CodexGoal {
     None,
@@ -3308,9 +3032,7 @@ fn codex_goal_json(status: Option<&str>) -> serde_json::Value {
     }
 }
 
-/// A scripted Codex app-server registered as run `run`'s live process.
 struct ScriptedCodexProcess {
-    /// Every request the control sent, in order.
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
     reader: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
@@ -3329,15 +3051,12 @@ impl ScriptedCodexProcess {
         self.methods().iter().filter(|sent| *sent == method).count()
     }
 
-    /// Wait for the reader's completion, if the interrupt started one.
     fn join_reader(&self) {
         if let Some(reader) = self.reader.lock().unwrap().take() {
             reader.join().expect("the reader's completion");
         }
     }
 
-    /// A queued successor is delivered after recovery returns, so wait for its
-    /// `turn/start`, then a moment more for a duplicate to show.
     async fn await_turn_starts(&self, expected: usize) {
         let started = std::time::Instant::now();
         while self.count("turn/start") < expected {
@@ -3352,10 +3071,6 @@ impl ScriptedCodexProcess {
     }
 }
 
-/// Register a Codex app-server for run `run`, serving provider turn
-/// `provider-turn` (Cairn's `turn`). It answers `turn/interrupt` as `reply`
-/// says, `thread/goal/get` with `goal`, `thread/goal/set` by recording the
-/// status it was sent, and `turn/start` with a fresh provider turn.
 fn register_codex_process(
     orch: &Orchestrator,
     goal: CodexGoal,
@@ -3493,15 +3208,6 @@ fn register_codex_process(
     ScriptedCodexProcess { requests, reader }
 }
 
-/// The cairn/4634 specimen, replayed. A turn's lease sat in `provider_progress`
-/// past its deadline, so recovery reserved a successor and killed the run with
-/// `provider_silence_recovery`. The teardown's interrupt produced an abort that
-/// was handled before the kill finished, and that handler used to settle the
-/// turn `complete`: `finish_settled_recovery` then read the watchdog's own kill
-/// as a natural completion, closed the lease
-/// `provider_silence_already_terminal_reconciled`, and started no successor.
-/// The turn must instead read as the watchdog's, and recovery must carry on to
-/// its successor on the same session.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completion() {
     let db = migrated_test_db("watchdog-specimen-4634").await;
@@ -3587,7 +3293,6 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
         }),
         "recovery reached its successor path: {lifecycle:?}"
     );
-    // The ledger names who stopped the turn without the lease table.
     let raw = orch
         .db
         .local
@@ -3606,7 +3311,6 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
             Some("provider_silence_recovery".into())
         ))
     );
-    // The native conversation is kept for whatever continues the job.
     assert_eq!(
         orch.db
             .local
@@ -3629,7 +3333,6 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
         ) if reason == "provider_silence_recovery" => successor.clone(),
         other => panic!("recovery must continue the job in a successor: {other:?}"),
     };
-    // Exactly one successor, on the same session.
     let successors = orch
         .db
         .local
@@ -3655,7 +3358,6 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
             .as_deref(),
         Some("session")
     );
-    // A repeated recovery of the same lease mints nothing more.
     assert_eq!(
         recover_provider_watchdog(&orch, &identity, 900),
         Ok(ProviderWatchdogRecovery::LostClaim)
@@ -3674,8 +3376,6 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
     );
 }
 
-/// A live Codex run whose lease, naming the provider's turn `provider-turn`
-/// rather than Cairn's `turn`, expired in `PostToolContinuation`.
 async fn codex_post_tool_fixture(
     name: &str,
     goal: CodexGoal,
@@ -3720,9 +3420,6 @@ async fn codex_post_tool_fixture(
     (orch, identity, process)
 }
 
-/// Make run `run` a pooled session: its handle holds a session attachment
-/// for `native-thread` on a recording pooled server, tracking
-/// `provider-turn`. Answers the requests that server receives.
 fn pool_the_run(orch: &Orchestrator) -> Arc<Mutex<Vec<serde_json::Value>>> {
     let (server, stream, requests) =
         crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
@@ -3751,10 +3448,6 @@ fn unsubscribes(requests: &Mutex<Vec<serde_json::Value>>) -> usize {
         .count()
 }
 
-/// Run `act` on another thread once the pooled watchdog has its interrupt
-/// unanswered and is waiting out its evidence window, then recover. The
-/// interrupt goes unacknowledged at `EXACT_INTERRUPT_ACK_TIMEOUT` (5 s), and
-/// the window runs 5 s past that, so the racer acts in the middle of it.
 fn recover_racing(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
@@ -3800,9 +3493,6 @@ fn assert_no_successor(
     assert_eq!(process.count("turn/start"), 0, "{state}");
 }
 
-/// A Stop lands while the pooled watchdog waits for evidence: the run is no
-/// longer the one it interrupted, so it stands down. The Stop released the
-/// thread, once; the watchdog released nothing and started nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_during_the_pooled_evidence_window_stands_the_watchdog_down() {
     let (orch, identity, process) = codex_post_tool_fixture(
@@ -3832,8 +3522,6 @@ async fn a_stop_during_the_pooled_evidence_window_stands_the_watchdog_down() {
     assert_eq!(unsubscribes(&pool), 1, "released once, by the Stop");
 }
 
-/// The server-loss recovery settles the turn first: its settlement is not
-/// the watchdog's evidence, and only the loss recovery decides what follows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_loss_settling_the_turn_first_stands_the_pooled_watchdog_down() {
     let (orch, identity, process) = codex_post_tool_fixture(
@@ -3859,8 +3547,6 @@ async fn a_loss_settling_the_turn_first_stands_the_pooled_watchdog_down() {
     assert_eq!(unsubscribes(&pool), 0, "the watchdog released nothing");
 }
 
-/// The turn ends by its own reader, but the job moved on meanwhile: a newer
-/// turn is its head. The successor is never started over it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_head_during_the_pooled_evidence_window_gets_no_successor() {
     let (orch, identity, process) = codex_post_tool_fixture(
@@ -3889,7 +3575,6 @@ async fn a_new_head_during_the_pooled_evidence_window_gets_no_successor() {
     assert_eq!(unsubscribes(&pool), 0, "the watchdog released nothing");
 }
 
-/// The turn ends by its own reader as its job ends: nothing continues it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ended_job_during_the_pooled_evidence_window_gets_no_successor() {
     let (orch, identity, process) = codex_post_tool_fixture(
@@ -3916,9 +3601,6 @@ async fn an_ended_job_during_the_pooled_evidence_window_gets_no_successor() {
     assert_eq!(unsubscribes(&pool), 0, "the watchdog released nothing");
 }
 
-/// No evidence ever comes, on a server that answers: the watchdog lets that
-/// one thread go, once, ends the run `codex_pooled_interrupt_unconfirmed`,
-/// and starts nothing; the job waits for Continue.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unconfirmed_pooled_interrupt_escalates_once_without_a_successor() {
     let (orch, identity, process) = codex_post_tool_fixture(
@@ -3984,13 +3666,6 @@ async fn session_row(orch: &Orchestrator) -> Option<(String, Option<String>)> {
         .unwrap()
 }
 
-/// Codex does not continue its goal after `turn/interrupt` (the codex-contract
-/// case `interrupt_does_not_continue_an_active_goal`), so whatever the goal's
-/// state, Complete included, recovery continues the job in one successor turn
-/// on the warm process. Recovery makes no goal call of its own. Nothing writes
-/// the job's status by hand. The real turn-end
-/// recompute runs, and the claim holds the cut turn live although the lease
-/// names the provider's turn rather than Cairn's.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_post_tool_interrupt_continues_the_job_whatever_its_goal() {
     for goal in [
@@ -4046,17 +3721,6 @@ async fn codex_post_tool_interrupt_continues_the_job_whatever_its_goal() {
             Some("turn/interrupt"),
             "{state}"
         );
-        // The goal is only read, once, by the reader's warm park; the claim
-        // holds the job `running`, so the park neither pauses it as it would
-        // an idle job's nor, the turn being watchdog-cut, lifts a pause.
-        // Neither recovery nor its successor's delivery touches it: a goal set
-        // active while the thread is idle (before the successor's turn, or
-        // after a short one) starts a provider turn of its own (codex-contract
-        // `interrupt_does_not_continue_an_active_goal`). A paused goal stays
-        // paused, as it was before the cut.
-        // The reader's park and successor delivery can send their requests in
-        // either order. A park whose turn-end tail finds the successor already
-        // heading the job leaves the goal to it and reads nothing.
         let goal_reads = methods
             .iter()
             .filter(|seen| seen.as_str() == "thread/goal/get")
@@ -4125,7 +3789,6 @@ async fn codex_post_tool_interrupt_continues_the_job_whatever_its_goal() {
         );
         assert_eq!(orch.process_state.has_process("run"), Some(true), "{state}");
 
-        // A repeated recovery of the same lease mints nothing more.
         assert_eq!(
             recover_provider_watchdog(&orch, &identity, 900),
             Ok(ProviderWatchdogRecovery::LostClaim),
@@ -4136,10 +3799,6 @@ async fn codex_post_tool_interrupt_continues_the_job_whatever_its_goal() {
     }
 }
 
-/// A Codex interrupt that is answered but never ends the turn leaves the
-/// provider in doubt, and nothing but recovery would ever continue the job:
-/// recovery ends the process like any silent provider's, and the successor
-/// resumes the same native session.
 #[tokio::test(flavor = "multi_thread")]
 async fn unacknowledged_codex_post_tool_interrupt_ends_the_process_and_continues_the_job() {
     let (orch, identity, process) = codex_post_tool_fixture(
@@ -4249,7 +3908,6 @@ async fn recovery_answer(orch: &Orchestrator, tool_use_id: &str) -> serde_json::
 #[tokio::test(flavor = "multi_thread")]
 async fn previous_boot_outage_recovery_answers_calls_without_spending_provider_budget() {
     let (orch, identity) = outage_acceptance_fixture("runner-outage-attribution", true).await;
-    // Even an already exhausted provider budget cannot block runner recovery.
     for index in 0..3 {
         append_watchdog_lifecycle(
             &orch.db.local,
@@ -4268,8 +3926,6 @@ async fn previous_boot_outage_recovery_answers_calls_without_spending_provider_b
         .await
         .unwrap();
     }
-    // This deliberately minimal fixture has no project to launch a successor;
-    // the killing and call-settlement boundaries precede that launch.
     let _ = recover_provider_watchdog(&orch, &identity, 300);
     let reasons = orch.db.local.query_opt(
         "SELECT r.exit_reason,t.end_reason FROM runs r JOIN turns t ON t.run_id=r.id WHERE r.id='run'",
