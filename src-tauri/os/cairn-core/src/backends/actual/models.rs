@@ -1,11 +1,3 @@
-//! Per-target model discovery and readiness for Actual.
-//!
-//! The unit of truth is the target, not the vendor. Actual publishes a public
-//! registry at `models.actual.inc`, but that is what Actual *offers*, not what
-//! any device has downloaded or loaded, so it is never read here. Inventory
-//! comes from asking each configured target what it can serve, and a target
-//! that cannot answer reports why instead of borrowing someone else's list.
-
 use super::Target;
 use crate::credentials::ActualTargetKind;
 use crate::orchestrator::Orchestrator;
@@ -18,32 +10,17 @@ use std::time::Duration;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What one target has to say for itself right now.
-///
-/// These are kept apart deliberately. "Reachable but holding no loaded model"
-/// and "cannot be reached at all" have completely different fixes -- load a
-/// model versus start the device or check the relay -- and collapsing them into
-/// one unhealthy state is what makes a provider panel useless at the moment it
-/// matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetState {
-    /// Answered with an inventory.
     Ready,
-    /// Up, but holding no loaded model. Actual documents 503 for this, and the
-    /// server hot-swaps models, so this is a moment rather than a defect.
     NoModelLoaded,
-    /// Reached, and it refused the credential.
     Unauthorized,
-    /// Not reachable at all.
     Unreachable,
-    /// Reached, but it does not serve model discovery, so its inventory is
-    /// unknown. Reported rather than papered over with the public registry.
     DiscoveryUnsupported,
 }
 
 impl TargetState {
-    /// What the user should do about it, in their words rather than HTTP's.
     pub fn summary(self, kind: ActualTargetKind) -> &'static str {
         match (self, kind) {
             (TargetState::Ready, _) => "Ready",
@@ -69,25 +46,19 @@ impl TargetState {
     }
 }
 
-/// One target's readiness, shaped for the settings surface.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActualTargetStatus {
     pub account_id: String,
     pub label: String,
-    /// `local` or `relay`.
     pub kind: &'static str,
     pub base_url: String,
-    /// The operator-supplied cluster pin, if any. Names a cluster; does not
-    /// authenticate to one, so it is safe to show.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<String>,
     pub state: TargetState,
     pub summary: String,
-    /// The underlying transport detail, when there is one worth showing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Model ids this target reported it can serve.
     pub models: Vec<String>,
 }
 
@@ -100,14 +71,10 @@ struct ModelsResponse {
 #[derive(Debug, Deserialize)]
 struct ModelEntry {
     id: String,
-    /// Taken only when the target actually reports it. Actual's registry
-    /// publishes a context length per model, but that describes the published
-    /// model rather than this deployment, so it is not substituted in here.
     #[serde(default, alias = "context_window")]
     context_length: Option<i64>,
 }
 
-/// Probe every configured target, in account-priority order.
 pub fn probe_targets_blocking(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -118,20 +85,13 @@ pub fn probe_targets_blocking(
         .collect()
 }
 
-/// Ask one target what it can serve.
 pub(crate) fn probe_target(target: &Target) -> ActualTargetStatus {
     probe_target_with_models(target).0
 }
 
-/// One probe, both answers: the readiness a surface shows and the model
-/// metadata the catalog needs. Kept together so building the catalog costs one
-/// request per target rather than two.
 fn probe_target_with_models(target: &Target) -> (ActualTargetStatus, Vec<(String, Option<i64>)>) {
     let (state, detail, models) = match fetch_models(target) {
         Ok(models) => (TargetState::Ready, None, models),
-        // Redacted at the one chokepoint every probe detail passes through,
-        // rather than at each classification site, so a body that echoes the
-        // relay credential cannot reach the settings panel by any path.
         Err(failure) => (
             failure.state,
             failure
@@ -160,7 +120,6 @@ struct ProbeFailure {
     detail: Option<String>,
 }
 
-/// `GET {target}/v1/models`, classified.
 fn fetch_models(target: &Target) -> Result<Vec<(String, Option<i64>)>, ProbeFailure> {
     let client = cairn_tls::blocking_client_builder()
         .connect_timeout(DISCOVERY_TIMEOUT)
@@ -183,11 +142,6 @@ fn fetch_models(target: &Target) -> Result<Vec<(String, Option<i64>)>, ProbeFail
     classify(status, &body)
 }
 
-/// Map an HTTP answer onto a readiness state.
-///
-/// The relay's error bodies are plain text (`missing_or_malformed_credential`),
-/// not JSON envelopes, so nothing here parses the body to decide -- the status
-/// decides, and the body is carried through as opaque evidence.
 fn classify(status: u16, body: &str) -> Result<Vec<(String, Option<i64>)>, ProbeFailure> {
     match status {
         200 => {
@@ -226,15 +180,7 @@ fn classify(status: u16, body: &str) -> Result<Vec<(String, Option<i64>)>, Probe
     }
 }
 
-/// Trim a body down to something worth putting in front of a person, without
-/// letting a whole HTML error page through.
 fn detail_of(body: &str) -> Option<String> {
-    // Characters, not bytes. This body is untrusted and arbitrary: a multi-byte
-    // character sitting across the cut is not an edge case but ordinary text in
-    // most of the world, and slicing a `str` off a character boundary panics
-    // rather than truncating. That panic would surface as "Actual target probe
-    // panicked" for an error the target reported perfectly well, and can unwind
-    // the discovery worker.
     const MAX: usize = 200;
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -259,7 +205,6 @@ fn error_with_causes(context: &str, error: &dyn Error) -> String {
     message
 }
 
-/// Build the Actual model catalog from every configured target.
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
 ) -> (Vec<DiscoveredModel>, Option<String>) {
@@ -275,8 +220,6 @@ pub(crate) fn discover_catalog_blocking(
     for target in &targets {
         let (status, models) = probe_target_with_models(target);
         for (id, window) in models {
-            // Targets arrive in priority order, so the highest-priority target
-            // serving a model describes it.
             context_windows.entry(id).or_insert(window);
         }
         statuses.push(status);
@@ -291,8 +234,6 @@ pub(crate) fn discover_catalog_blocking(
     (models, error)
 }
 
-/// Fold per-target inventories into one selectable list, remembering which
-/// targets serve each model in priority order.
 fn merge_targets(
     statuses: &[ActualTargetStatus],
     context_windows: &BTreeMap<String, Option<i64>>,
@@ -308,13 +249,6 @@ fn merge_targets(
     }
     merged
         .into_iter()
-        // No per-model wire is claimed. Actual fronts three request
-        // families, but they are its own surfaces over whichever weights a
-        // device has loaded rather than routes to distinct upstreams, and
-        // nothing Cairn can read names a family per model -- the public registry
-        // records HuggingFace repositories and quantizations only. Cairn speaks
-        // chat/completions to every Actual target, so there is no routing
-        // decision here for this field to inform.
         .map(|(id, serving_account_ids)| DiscoveredModel {
             maker: None,
             display_name: display_name_for(&id),
@@ -328,8 +262,6 @@ fn merge_targets(
             canonical_slug: None,
             serving_account_ids,
             pricing: None,
-            // Actual's model list does not state tool support either way, and
-            // asserting it here would be a claim the wire never made.
             supported_parameters: vec![],
             router: false,
             modalities: None,
@@ -342,16 +274,11 @@ fn merge_targets(
         .collect()
 }
 
-/// The pinned tokenizer for an Actual registry id: its `publisher/model` part
-/// names the Hugging Face repository the weights come from.
 fn tokenizer_for_registry_id(id: &str) -> Option<TokenizerRef> {
     let repository = id.split_once('@').map_or(id, |(repository, _)| repository);
     tokenizer_for(ACTUAL_BACKEND_KEY, id, Some(repository))
 }
 
-/// Actual's registry ids pin an exact revision (`publisher/model@<sha>`). The
-/// revision is what makes the id precise and is kept as the value; showing it
-/// in a picker just buries the name, so only the display copy drops it.
 fn display_name_for(id: &str) -> String {
     match id.split_once('@') {
         Some((name, _revision)) if !name.is_empty() => name.to_string(),
@@ -386,8 +313,6 @@ mod tests {
         let models = classify(200, body).unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].1, Some(131072));
-        // Absent metadata stays absent rather than being filled from the public
-        // registry, which describes the published model and not this device.
         assert_eq!(models[1].1, None);
     }
 
@@ -413,8 +338,6 @@ mod tests {
         assert_eq!(failure.detail.as_deref(), Some("no model loaded"));
     }
 
-    /// The relay answers plain text, not a JSON error envelope; classification
-    /// must therefore rest on the status code alone.
     #[test]
     fn a_plain_text_401_classifies_without_parsing_the_body() {
         let failure = classify(401, "missing_or_malformed_credential").unwrap_err();
@@ -434,7 +357,6 @@ mod tests {
                 "HTTP {status}"
             );
         }
-        // A 200 that is not a model list is equally unknown, not empty.
         assert_eq!(
             classify(200, "<html>hi</html>").unwrap_err().state,
             TargetState::DiscoveryUnsupported
@@ -453,19 +375,13 @@ mod tests {
         assert_eq!(detail_of("   "), None);
     }
 
-    /// An upstream body is untrusted, arbitrary bytes. Clipping it by byte
-    /// offset panics whenever a multi-byte character straddles the cut, which
-    /// would turn an error the target reported perfectly well into a panicked
-    /// probe -- or unwind the discovery worker.
     #[test]
     fn a_multibyte_character_across_the_limit_is_clipped_rather_than_panicking() {
-        // 199 ASCII bytes then a two-byte character, so byte 200 lands inside it.
         let straddling = format!("{}\u{e9}{}", "x".repeat(199), "y".repeat(50));
         let detail = detail_of(&straddling).expect("a non-empty body has a detail");
         assert!(detail.ends_with("..."), "{detail}");
         assert!(detail.starts_with(&"x".repeat(199)), "{detail}");
 
-        // Non-ASCII throughout, where every boundary is a multi-byte one.
         let cjk = "\u{6f22}".repeat(400);
         let detail = detail_of(&cjk).expect("a non-empty body has a detail");
         assert_eq!(
@@ -474,7 +390,6 @@ mod tests {
             "200 characters plus the ellipsis"
         );
 
-        // A body exactly at the limit is complete, so it gets no ellipsis.
         let exact = "\u{6f22}".repeat(200);
         assert_eq!(detail_of(&exact), Some(exact));
     }

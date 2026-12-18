@@ -1,27 +1,3 @@
-//! Named custom providers: OpenAI-compatible HTTP services an operator runs.
-//!
-//! This is the escape hatch between the providers Cairn ships an opinion about
-//! and the raw transport underneath. A workspace can name any number of them;
-//! each one is a `ProviderAccount` under [`ApiProvider::Custom`] holding a
-//! [`ProviderAuth::CustomEndpoint`], and its backend key is `custom:<account
-//! id>`. That account IS the provider: its id is the provider's identity, its
-//! label is the provider's name, and its auth is everything needed to reach it.
-//!
-//! Two consequences follow from keying on the account rather than on the URL or
-//! the name, and both are the point:
-//!
-//! - Renaming a provider or moving it to a new address leaves every tier
-//!   default, recorded job model, and finished session still resolving to it.
-//! - Two custom providers can serve the same model id without colliding,
-//!   because a selection is the pair `{backend, model}` and the backend half
-//!   distinguishes them. Their model ids never need mangling to stay apart,
-//!   which is what lets ids be preserved exactly.
-//!
-//! What a custom provider is NOT is machine administration. It names
-//! infrastructure the operator already runs; Cairn does not launch it, download
-//! weights into it, schedule its GPUs, or know anything about the host beyond
-//! the address it answers on.
-
 mod adapter;
 pub(crate) mod models;
 #[cfg(test)]
@@ -48,39 +24,21 @@ use cairn_models::types::image::ImageCapabilities;
 use cairn_models::wire::decisions::http::DecisionsEndpoint;
 use cairn_models::wire::openai_compat::http::Endpoint;
 
-/// One custom provider, resolved from the account that defines it.
-///
-/// Held together rather than passed around in pieces for the same reason the
-/// credential is: an address, a protocol, and a set of headers only mean
-/// anything as one endpoint.
 #[derive(Debug, Clone)]
 pub(crate) struct CustomProviderConfig {
     pub(crate) account_id: String,
-    /// The name the operator gave this provider. This is what appears in
-    /// transcripts, logs, and error text, so a failure names the thing they
-    /// think they configured rather than an opaque id.
     pub(crate) display_name: String,
     pub(crate) base_url: String,
     pub(crate) protocol: CustomProtocol,
-    /// Every header the request actually carries, credentials included.
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) models: CustomModelPolicy,
     pub(crate) sampling: CustomSampling,
     pub(crate) max_output_tokens: i64,
-    /// The embedding models declared beside the chat models, with widths.
     pub(crate) embeddings: Vec<CustomEmbeddingModel>,
-    /// What an OpenAI Images provider can draw; `None` for every other
-    /// protocol.
     pub(crate) images: Option<ImageCapabilities>,
 }
 
 impl CustomProviderConfig {
-    /// Resolve the custom provider held by `account_id`, as visible from
-    /// `project_id`.
-    ///
-    /// Scope is enforced by asking the store rather than by filtering after the
-    /// fact: a provider private to one project is simply not found from
-    /// another, so a stray backend key cannot reach across projects.
     pub(crate) fn resolve(
         orch: &Orchestrator,
         account_id: &str,
@@ -133,8 +91,6 @@ impl CustomProviderConfig {
         catalog::custom_key(&self.account_id)
     }
 
-    /// The chat-completions URL. `base_url` is already the API root, so this is
-    /// a single join rather than a guess about layout.
     pub(crate) fn chat_url(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
@@ -147,9 +103,6 @@ impl CustomProviderConfig {
         format!("{}/decisions", self.base_url)
     }
 
-    /// Refuse what a provider that is not a chat server cannot do: a Decisions
-    /// provider answers decisions, an Images provider draws, and a speech
-    /// provider speaks; none has an agent turn or a text completion to offer.
     pub(crate) fn require_turns(&self) -> Result<(), String> {
         match self.protocol {
             CustomProtocol::OpenAiChatCompletions => Ok(()),
@@ -169,13 +122,6 @@ impl CustomProviderConfig {
         }
     }
 
-    /// What this provider serves for any model it lists, fixed by its
-    /// protocol. A chat server is offered for decisions as a logprobs route;
-    /// whether it actually returns logprobs is learned from its first reply,
-    /// and one that does not is recorded unable, never guessed at. A speech
-    /// provider declares nothing provider-wide, because what a speech model
-    /// can do depends on the model: each discovered or declared model declares
-    /// its own ([`models`]).
     pub(crate) fn serves(&self) -> Vec<ServedVerb> {
         let wire = self.wire();
         let decide = |measured_by| ServedVerb {
@@ -203,8 +149,6 @@ impl CustomProviderConfig {
         }
     }
 
-    /// The catalog's name for this provider's protocol: the one place a
-    /// [`CustomProtocol`] becomes a [`Wire`].
     pub(crate) fn wire(&self) -> Wire {
         match self.protocol {
             CustomProtocol::OpenAiChatCompletions => Wire::OpenAiChatCompletions,
@@ -215,7 +159,6 @@ impl CustomProviderConfig {
         }
     }
 
-    /// The deployment that measures this provider's decisions.
     pub(crate) fn decision_route(&self) -> Result<DecisionRoute, String> {
         let provider_name = self.display_name.clone();
         let backend_key = self.backend_key();
@@ -248,12 +191,8 @@ impl CustomProviderConfig {
         }
     }
 
-    /// The deployment that draws this provider's images.
     pub(crate) fn image_route(&self) -> Result<ImageRoute, String> {
         match self.protocol {
-            // The stored headers carry a JSON content type; the image wire
-            // ignores it, because each body (a multipart edit's included)
-            // sets its own.
             CustomProtocol::OpenAiImages => Ok(ImageRoute::OpenAi(ImagesEndpoint {
                 provider_name: self.display_name.clone(),
                 backend_key: self.backend_key(),
@@ -268,7 +207,6 @@ impl CustomProviderConfig {
         }
     }
 
-    /// The deployment that speaks this provider's speech.
     pub(crate) fn speech_route(&self) -> Result<SpeechRoute, String> {
         match self.protocol {
             CustomProtocol::OpenAiSpeech => Ok(SpeechRoute::OpenAiSpeech(OpenAiSpeechEndpoint {
@@ -276,8 +214,6 @@ impl CustomProviderConfig {
                 url: format!("{}/audio/speech", self.base_url.trim_end_matches('/')),
                 headers: self.headers.clone(),
             })),
-            // ElevenLabs authenticates its socket with the key itself, which
-            // `request_headers` stored as `xi-api-key`.
             CustomProtocol::ElevenLabs => {
                 let key = self
                     .headers
@@ -305,12 +241,8 @@ impl CustomProviderConfig {
     }
 }
 
-/// The header ElevenLabs takes its API key in.
 const ELEVENLABS_KEY_HEADER: &str = "xi-api-key";
 
-/// Every header a request to a `protocol` provider carries: the content type,
-/// the key in the header that protocol authenticates with (ElevenLabs'
-/// `xi-api-key`, a bearer token everywhere else), then the operator's own.
 fn request_headers(
     protocol: CustomProtocol,
     api_key: Option<&str>,
@@ -332,18 +264,9 @@ fn request_headers(
     headers
 }
 
-/// The backend for one custom provider.
-///
-/// Carries only the account id, because [`crate::backends::backend_for_name`]
-/// resolves a backend from a key alone and has no workspace to consult. Every
-/// method that needs the provider's name, address, or credential is handed the
-/// orchestrator and resolves the whole endpoint at that point; a provider
-/// removed in between therefore fails with a message that says so rather than
-/// running against stale configuration.
 #[derive(Debug, Clone)]
 pub struct CustomBackend {
     account_id: String,
-    /// The backend key, kept whole so `name()` can return a borrow.
     key: String,
 }
 
@@ -365,10 +288,6 @@ impl CustomBackend {
 }
 
 impl AgentBackend for CustomBackend {
-    /// The backend key, not the operator's name: this is answered without a
-    /// workspace to ask, and an id is at least unambiguous. Surfaces that show
-    /// a provider to a person read the name from the provider catalog, which is
-    /// the one inventory that knows it.
     fn name(&self) -> &str {
         &self.key
     }
@@ -385,7 +304,6 @@ impl AgentBackend for CustomBackend {
         Err("a custom provider's models come from its configured endpoint".to_string())
     }
 
-    /// A provider removed in between serves nothing.
     fn serves(&self, orch: &Orchestrator, project_id: Option<&str>) -> Vec<ServedVerb> {
         self.config(orch, project_id)
             .map(|config| config.serves())
@@ -405,10 +323,6 @@ impl AgentBackend for CustomBackend {
         ))
     }
 
-    /// A custom endpoint is any OpenAI-compatible base URL, which can as well
-    /// be a third party's hosted API as the operator's own server. One on this
-    /// machine or a private network is the operator's; a public one keeps the
-    /// requirement only when the operator declares it.
     fn zero_data_retention(
         &self,
         orch: &Orchestrator,
@@ -435,9 +349,6 @@ impl AgentBackend for CustomBackend {
         model: &str,
     ) -> Result<(), String> {
         let config = self.config(orch, project_id)?;
-        // An explicitly listed provider can answer this from configuration
-        // alone, so it stays usable before the first discovery pass and while
-        // the endpoint is down.
         if let CustomModelPolicy::Explicit { ids } = &config.models {
             return if ids.iter().any(|id| id == model) {
                 Ok(())
@@ -457,9 +368,6 @@ impl AgentBackend for CustomBackend {
                     .any(|entry| entry.model == model || entry.id == model)
             });
         match discovered {
-            // A cold catalog is ignorance, not absence. Refusing here would
-            // make a freshly added provider unusable until something happened
-            // to refresh it.
             None => Ok(()),
             Some(true) => Ok(()),
             Some(false) => Err(format!("{} is not serving {model}", config.display_name)),
@@ -521,9 +429,6 @@ impl AgentBackend for CustomBackend {
         &self,
         _launch: &crate::backends::RuntimeLaunch,
     ) -> Result<crate::backends::RuntimeLaunchCapability, String> {
-        // Lanes are per provider, not shared across all custom ones: two
-        // operators' endpoints are different machines with different capacity,
-        // and pooling them would let a busy one throttle an idle one.
         Ok(crate::backends::stateless_http_runtime_capability(
             &format!("custom-http:{}", self.account_id),
         ))

@@ -15,7 +15,6 @@ use std::time::Instant;
 
 pub(super) struct OllamaAdapter {
     endpoint: Endpoint,
-    /// The Ollama host account serving the model.
     account_id: Option<String>,
 }
 
@@ -81,8 +80,6 @@ impl OllamaAdapter {
         })
     }
 
-    /// The chat family an agent turn and a one-shot completion are both built
-    /// from.
     fn chat_family(&self) -> ChatFamily {
         ChatFamily {
             endpoint: self.endpoint.clone(),
@@ -221,8 +218,6 @@ mod tests {
         let body = completion_body(&request, &adapter().chat_family()).unwrap();
         assert_eq!(body["model"], "qwen:test");
         assert_eq!(body["stream"], false);
-        // Ollama's dialect sends no effort, on a turn or a completion, and the
-        // option's own name never reaches the body.
         assert!(body.get("reasoning_effort").is_none());
         assert!(body.get("reasoningEffort").is_none());
         assert_eq!(

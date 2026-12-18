@@ -1,7 +1,3 @@
-//! One playground call to a generation's trial engine, over the endpoints
-//! every served call to a deployment uses ([`super::adapter`]), so the
-//! deployment's key and withdrawal come from the one place they always do.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,24 +22,14 @@ use crate::orchestrator::inference_generate::trial::{
 };
 use crate::orchestrator::inference_route::Route;
 
-/// How long one playground decision may take.
 const DECIDE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The name the playground's one question is asked under.
 const QUESTION: &str = "answer";
 
-/// What a playground call the operator stopped answers.
 const STOPPED: &str = "stopped";
 
-/// How often a call's Stop flag is read while it runs.
 const STOP_POLL: Duration = Duration::from_millis(25);
 
-/// Send `input` to `route`'s engine, cut off the moment `cancel` is set or
-/// the deployment is withdrawn. The call goes out under a withdrawal of its
-/// own (the mechanism stopping a deployment uses), so a Stop closes its
-/// connection, and the engine abandons the generation, whether it is a
-/// streamed chat or one whole decision or embedding request. It returns only
-/// once the call has ended.
 pub(crate) fn try_trial(
     llm: &dyn Complete,
     route: &Route,
@@ -80,8 +66,6 @@ pub(crate) fn try_trial(
     sent
 }
 
-/// Send `input` over `route`'s endpoints. A chat reply streams to `on_text`
-/// as it arrives; a decision and an embedding come back whole.
 fn send(
     llm: &dyn Complete,
     route: &Route,
@@ -173,8 +157,6 @@ fn send(
     }
 }
 
-/// One user message to `model`, with `image` (a data URL) beside the text
-/// when there is one, capped as a custom provider's output is.
 fn chat_body(model: &str, prompt: &str, image: Option<&str>) -> Value {
     let content = match image {
         Some(url) => json!([
@@ -192,7 +174,6 @@ fn chat_body(model: &str, prompt: &str, image: Option<&str>) -> Value {
     })
 }
 
-/// The one question asked: yes or no with no options, else a choice.
 fn asked(question: &str, options: &[String]) -> WireQuestion {
     if options.is_empty() {
         return WireQuestion::Predicate {
@@ -213,7 +194,6 @@ fn asked(question: &str, options: &[String]) -> WireQuestion {
     }
 }
 
-/// Each option's probability, as `cairn://models/decide` reports them.
 fn decision_shown(
     question: &str,
     options: &[String],
@@ -249,7 +229,6 @@ fn decision_shown(
     })
 }
 
-/// The two vectors' width and cosine similarity.
 fn embed_shown(reply: &EmbeddingsResponse) -> Result<EmbedShown, String> {
     let vector = |index: u32| {
         reply
@@ -284,7 +263,6 @@ fn embed_shown(reply: &EmbeddingsResponse) -> Result<EmbedShown, String> {
     })
 }
 
-/// Hands each streamed piece of a chat reply on.
 struct Sink<'a> {
     on_text: &'a mut dyn FnMut(&str),
 }
@@ -316,7 +294,6 @@ mod tests {
 
     use super::*;
 
-    /// What one call was sent to, and with what.
     #[derive(Debug, Default, Clone)]
     struct Sent {
         url: String,
@@ -324,7 +301,6 @@ mod tests {
         body: Value,
     }
 
-    /// An engine that records the call and answers `reply`.
     struct Engine {
         sent: Mutex<Option<Sent>>,
         reply: Mutex<Option<CompletionReply>>,
@@ -510,9 +486,6 @@ mod tests {
         assert!((embed.cosine - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
     }
 
-    /// An engine that takes a request and never answers it. It reports when
-    /// the request's first bytes arrive, and then when the caller closed the
-    /// connection.
     fn hanging() -> (
         String,
         std::sync::mpsc::Receiver<()>,
@@ -570,8 +543,6 @@ mod tests {
             route.api_base = api_base;
             let cancel = Arc::new(AtomicBool::new(false));
             let stopper = Arc::clone(&cancel);
-            // Stop only once the engine holds the request, so what is proven
-            // is cutting off a call in flight, not refusing one not yet sent.
             let pressed = std::thread::spawn(move || {
                 arrived
                     .recv_timeout(Duration::from_secs(10))

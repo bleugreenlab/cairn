@@ -1,12 +1,3 @@
-//! The wire adapter for a custom provider.
-//!
-//! There is no custom transport here. The endpoint is handed to the shared
-//! OpenAI-compatible chat-completions transport that OpenRouter, OpenCode, and
-//! Ollama already use, so a custom provider inherits the same streaming
-//! aggregation, fragmented-tool-call reassembly, reasoning handling, terminal-
-//! event invariant, and cancellation semantics as every other provider on that
-//! wire — and cannot drift from them.
-
 use super::CustomProviderConfig;
 use crate::backends::http_loop::{Connection, WireAdapter};
 use crate::backends::openai_compat::http::{ChatDialect, ChatReasoning, Endpoint};
@@ -23,8 +14,6 @@ use cairn_models::turn::ChatFamily;
 use serde_json::{json, Map, Value};
 use std::time::Instant;
 
-/// The sampling keys the operator configured. An unset key is left out rather
-/// than given a default, so the server's own default applies.
 pub(super) fn sampling_extras(sampling: &CustomSampling) -> Map<String, Value> {
     let mut extras = Map::new();
     if let Some(value) = sampling.repetition_penalty {
@@ -70,7 +59,6 @@ impl CustomAdapter {
         llm: &dyn Complete,
         request: CompletionRequest,
     ) -> Result<CompletionOutcome, CompletionError> {
-        // A Decisions provider has no text completion to offer.
         self.config
             .require_turns()
             .map_err(CompletionError::InvalidRequest)?;
@@ -96,8 +84,6 @@ impl CustomAdapter {
             text,
             reasoning: cairn_models::interface::complete::chat_reasoning_text(&response),
             parsed: None,
-            // Inference on hardware the operator owns has no per-token price to
-            // report. Reporting zero would claim a measurement nobody made.
             usage: response
                 .usage
                 .as_ref()
@@ -110,24 +96,12 @@ impl CustomAdapter {
         })
     }
 
-    /// The chat family every generation for this provider is built from, an
-    /// agent turn and a one-shot completion alike, so the operator's sampling
-    /// and the caller's effort reach the server by one rule.
     fn chat_family(&self) -> ChatFamily {
         ChatFamily {
             endpoint: self.endpoint.clone(),
             dialect: ChatDialect {
-                // A single tool-loop generation must stay small enough to
-                // complete promptly on operator-hosted models. Without an
-                // explicit cap, OpenAI-compatible servers commonly generate up
-                // to the model's remaining context, turning a degenerate
-                // response into tens of minutes of apparent session silence.
                 max_tokens: Some(self.config.max_output_tokens),
                 include_usage: true,
-                // OpenAI's flat `reasoning_effort`, the spelling the servers
-                // operators run (vLLM, Ollama) map onto a reasoning model's
-                // chat template, `"none"` included, so a caller can switch
-                // reasoning off as well as set its level.
                 reasoning: ChatReasoning::Effort,
                 response_format: false,
             },
@@ -151,15 +125,10 @@ impl WireAdapter for CustomAdapter {
         &self.config.display_name
     }
 
-    /// A custom provider has no default model. Every model it serves is one the
-    /// operator's endpoint decides on, so guessing one would put an id on the
-    /// wire that nothing there answers to.
     fn default_model(&self) -> &'static str {
         ""
     }
 
-    /// The credential rides in the endpoint's headers, resolved when this
-    /// adapter was built, so there is nothing further to look up per turn.
     fn connection(&self, _: &Orchestrator) -> Result<Connection, String> {
         Ok(Connection { api_key: None })
     }

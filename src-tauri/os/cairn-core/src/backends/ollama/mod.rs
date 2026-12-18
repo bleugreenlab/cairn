@@ -1,5 +1,3 @@
-//! Native Ollama HTTP backend and local model discovery.
-
 mod adapter;
 pub(crate) mod models;
 
@@ -17,8 +15,6 @@ pub(crate) const OLLAMA_BACKEND_NAME: &str = "Ollama";
 #[derive(Debug, Clone, Copy)]
 pub struct OllamaBackend;
 
-/// Resolve a model to the highest-priority configured host serving it. When the
-/// catalog is cold, prefer the first configured host so first launch remains possible.
 #[allow(dead_code)]
 pub(crate) fn ollama_host_for_model(orch: &Orchestrator, model: &str) -> Option<(String, String)> {
     ollama_host_for_model_in_project(orch, model, None)
@@ -52,9 +48,6 @@ fn ollama_host_for_model_in_project(
     select_priority_host(accounts, served_ids.as_deref())
 }
 
-/// Pick the first configured account that serves `model`. An empty or absent
-/// serving list means the catalog is cold or the model predates discovery, so
-/// fall back to the highest-priority host to keep first launch possible.
 fn select_priority_host(
     accounts: Vec<(String, String)>,
     served_ids: Option<&[String]>,
@@ -94,8 +87,6 @@ impl AgentBackend for OllamaBackend {
         Err("Ollama discovery requires configured hosts".to_string())
     }
 
-    /// An Ollama host is a machine the operator runs: there is no provider
-    /// to retain anything.
     fn zero_data_retention(
         &self,
         _orch: &Orchestrator,
@@ -209,7 +200,6 @@ impl AgentBackend for OllamaBackend {
             "ollama-http",
         ))
     }
-    /// The host the launch would be routed to, as the adapter resolves it.
     fn launch_needs_host_network(
         &self,
         orch: &Orchestrator,

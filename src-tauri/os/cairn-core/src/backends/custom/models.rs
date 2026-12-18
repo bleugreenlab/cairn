@@ -1,34 +1,3 @@
-//! Model inventory for one custom provider.
-//!
-//! Two shapes, chosen by the operator when they configure the provider:
-//! `/v1/models` for a server that enumerates, and an explicit list for one that
-//! does not. Neither is a fallback for the other. A discovery failure on a
-//! discovering provider is an error to report, not a cue to invent a list; an
-//! explicitly listed provider is never probed, so it stays selectable while its
-//! endpoint is briefly down.
-//!
-//! Model ids are preserved byte for byte in both shapes. The id is what goes
-//! back on the wire as `model`, so a tidied-up version of it is a name that no
-//! longer resolves.
-//!
-//! A listing entry may say what its model outputs, in OpenRouter's
-//! `architecture.output_modalities`. That is the server's word and is
-//! believed: an embeddings-only model serves `embed` alone, one that outputs
-//! text keeps the provider-wide claim, and one that outputs something else
-//! serves nothing. An entry that says nothing serves what the provider does.
-//! Nothing is inferred from the id, which on a custom endpoint is often the
-//! operator's alias (`embed`, `big`).
-//!
-//! An entry may also say what it stands for: vLLM's `root` names the model it
-//! loaded, and bgllm's alias entries name their target in `alias_of`. That
-//! upstream identity, not the id, is what a model's tokenizer and embedding
-//! family are looked up by, so an alias embeds exactly as its target does.
-//!
-//! Embedding models the operator declared ride on top of either shape: a
-//! listed id they name serves `embed` (and only `embed`) at the declared
-//! width, and one the listing did not name is added. Because they are the
-//! operator's word, they stay offered when the listing fails.
-
 use super::CustomProviderConfig;
 use crate::credentials::{CustomModelPolicy, CustomProtocol};
 use cairn_models::embed::{families, local_server_limits};
@@ -53,31 +22,16 @@ struct ModelsResponse {
 #[derive(Debug, Deserialize)]
 struct ModelEntry {
     id: String,
-    /// vLLM and several other servers report the served context length here.
-    /// Absent on plenty of others, which is why it is optional rather than
-    /// defaulted to something plausible.
     #[serde(default)]
     max_model_len: Option<i64>,
-    /// vLLM's source for the served model: the Hugging Face repository when it
-    /// was started from one (a local path otherwise, which pins nothing).
     #[serde(default)]
     root: Option<String>,
-    /// bgllm's alias entries name the id they stand for here (`embed` for
-    /// `qwen/qwen3-embedding-4b`): the same statement `root` makes, from a
-    /// server that serves aliases rather than renamed models.
     #[serde(default)]
     alias_of: Option<String>,
-    /// What the model takes and gives, on servers that say (OpenRouter's
-    /// shape; the plain OpenAI listing has no such field).
     #[serde(default)]
     architecture: Option<ListedArchitecture>,
 }
 
-/// The models one custom provider serves, and any error worth surfacing.
-///
-/// Returns both rather than one or the other so a provider that answered
-/// partially still contributes what it has while the panel says what went
-/// wrong.
 pub(crate) fn discover_blocking(
     config: &CustomProviderConfig,
 ) -> (Vec<DiscoveredModel>, Option<String>) {
@@ -92,12 +46,8 @@ pub(crate) fn discover_blocking(
     )
 }
 
-/// A model this provider offers, with the upstream identity its listing
-/// reported for it.
 struct Offered {
     model: DiscoveredModel,
-    /// What the listing said this id stands for (`root` or `alias_of`). None
-    /// when the listing said neither, or did not name the id at all.
     upstream: Option<String>,
 }
 
@@ -109,23 +59,11 @@ impl Offered {
         }
     }
 
-    /// The id this model's embedding family is looked up by: the upstream the
-    /// listing reported, else the id itself. When the listing failed or never
-    /// named the id, the id is all there is; an alias then names no family and
-    /// embeds with no purpose prefix, which is nothing guessed rather than a
-    /// family guessed from its name.
     fn family_id(&self) -> &str {
         self.upstream.as_deref().unwrap_or(&self.model.id)
     }
 }
 
-/// Each declared embedding model, serving `embed` over the embeddings route at
-/// its declared width. Purpose handling comes from the model's family, found
-/// through the upstream the listing reported for the declared id.
-///
-/// A listed model the server already labelled an embedding model is merged
-/// with, not replaced: the declaration wins on width and widths, and the
-/// server's reported modalities stand.
 fn declare_embeddings(config: &CustomProviderConfig, offered: &mut Vec<Offered>) {
     for declared in &config.embeddings {
         let index = match offered
@@ -172,9 +110,6 @@ fn declare_embeddings(config: &CustomProviderConfig, offered: &mut Vec<Offered>)
     }
 }
 
-/// What an embedding model serves on a local server, before any declaration:
-/// purpose and native width from its family, `native_dims` when the caller
-/// knows better, and native-only widths.
 fn embedding_capabilities(id: &str, native_dims: Option<u32>) -> EmbeddingCapabilities {
     families::capabilities(id, native_dims, false, local_server_limits(None))
 }
@@ -186,10 +121,6 @@ fn serves_embed(capabilities: EmbeddingCapabilities) -> Vec<ServedVerb> {
     }]
 }
 
-/// A `/v1/models` entry as a model, believing what its `architecture` says it
-/// outputs. Text keeps the provider-wide claim (`serves: None`); embeddings
-/// alone serve `embed`; any other output serves nothing, its modality kept
-/// verbatim. No `architecture`, or no outputs in it, says nothing.
 fn listed_model(config: &CustomProviderConfig, entry: ModelEntry) -> Offered {
     let upstream = entry.root.or(entry.alias_of);
     let mut offer = Offered {
@@ -232,7 +163,6 @@ fn listed(config: &CustomProviderConfig) -> (Vec<Offered>, Option<String>) {
     }
 }
 
-/// An ElevenLabs `GET /v1/models` entry.
 #[derive(Debug, Deserialize)]
 struct ElevenLabsModel {
     model_id: String,
@@ -244,10 +174,6 @@ struct ElevenLabsModel {
     can_do_text_to_speech: Option<bool>,
 }
 
-/// A speech provider's models: the speech models its listing shows, plus any
-/// the operator declared (an explicit list adds to discovery here rather than
-/// replacing it, for servers whose ids Cairn does not recognise). Declared
-/// models survive a failed listing: they are the operator's word.
 fn discover_speech(config: &CustomProviderConfig) -> (Vec<DiscoveredModel>, Option<String>) {
     let declared: &[String] = match &config.models {
         CustomModelPolicy::Explicit { ids } => ids,
@@ -269,10 +195,6 @@ fn discover_speech(config: &CustomProviderConfig) -> (Vec<DiscoveredModel>, Opti
     (models, error)
 }
 
-/// The speech models a speech provider lists. ElevenLabs marks them itself
-/// (`can_do_text_to_speech`); an OpenAI-compatible listing mixes chat and
-/// speech ids, so it is filtered to the ones the facet recognises
-/// (`speak::recognises`).
 fn fetch_speech(config: &CustomProviderConfig) -> Result<Vec<DiscoveredModel>, String> {
     let body = listing(config)?;
     let found: Vec<DiscoveredModel> = match config.protocol {
@@ -306,9 +228,6 @@ fn fetch_speech(config: &CustomProviderConfig) -> Result<Vec<DiscoveredModel>, S
 }
 
 fn fetch(config: &CustomProviderConfig) -> Result<Vec<ModelEntry>, String> {
-    // Unreachable through configuration, which requires a Decisions or OpenAI
-    // Images provider to list its models; refused rather than probed
-    // regardless.
     match config.protocol {
         CustomProtocol::Decisions => {
             return Err("a Decisions provider lists its models explicitly".to_string())
@@ -335,7 +254,6 @@ fn decode_listing(body: &str) -> Result<Vec<ModelEntry>, String> {
     Ok(parsed.data)
 }
 
-/// The body of `GET {base}/models`, with the provider's own headers.
 fn listing(config: &CustomProviderConfig) -> Result<String, String> {
     let client = cairn_tls::blocking_client_builder()
         .connect_timeout(DISCOVERY_TIMEOUT)
@@ -354,9 +272,7 @@ fn listing(config: &CustomProviderConfig) -> Result<String, String> {
         .text()
         .map_err(|error| with_causes("model listing body failed", &error))?;
     if !status.is_success() {
-        // The body can echo a bad credential back, so only the status is
-        // reported. The status alone distinguishes the cases that matter:
-        // unauthorized, not found, or the server being unwell.
+        // WHY: Discovery errors surface in settings, and a rejected credential can be echoed in the response body.
         return Err(format!("model listing returned HTTP {}", status.as_u16()));
     }
     Ok(body)
@@ -368,21 +284,12 @@ fn model(
     context_window: Option<i64>,
     upstream: Option<String>,
 ) -> DiscoveredModel {
-    // A chat or Decisions provider's protocol fixes what every model serves,
-    // so the provider declares it once. A speech model's capabilities depend
-    // on the model, so each declares its own.
     let serves = speak::capabilities(config.wire(), &id).map(|capabilities| {
         vec![ServedVerb {
             verb: Verb::Speak(capabilities),
             wire: config.wire(),
         }]
     });
-    // A reported upstream (`root`, `alias_of`) is the server's statement of
-    // what it serves, and is authoritative: an unknown one (a local path, a
-    // fine-tune, an unpinned repository) selects nothing even when the served
-    // id looks like a pinned repository. Only with none at all is the id the
-    // upstream identity, since vLLM serves a model under its repository id
-    // unless renamed.
     let backend_key = config.backend_key();
     let upstream = upstream.as_deref().unwrap_or(&id);
     let tokenizer = tokenizer_for(&backend_key, &id, Some(upstream));
@@ -398,16 +305,8 @@ fn model(
         supported_reasoning_efforts: vec![],
         context_window,
         canonical_slug: None,
-        // The provider is the account, so exactly one account serves every
-        // model it offers. This is what keeps two custom providers offering the
-        // same id from merging into one entry.
         serving_account_ids: vec![config.account_id.clone()],
         pricing: None,
-        // Cairn drives this provider through tool calls, so a model that cannot
-        // make them cannot run an agent. Neither the OpenAI model list nor an
-        // operator's list says whether a model supports tools, and claiming it
-        // does would be an assertion nothing here checked — the first turn is
-        // what actually answers it.
         supported_parameters: vec![],
         router: false,
         modalities: None,
@@ -487,11 +386,9 @@ mod tests {
         ));
         assert_eq!(error, None);
         assert_eq!(models.len(), 3);
-        // A chat model keeps the provider-wide claim.
         assert_eq!(find(&models, "big").serves, None);
         let qwen = embed_capabilities(find(&models, "qwen/qwen3-embedding-4b"));
         assert_eq!(qwen.native_dims, Some(2560));
-        // Purpose from the family: Qwen3 instructs its queries.
         assert!(matches!(
             &qwen.purpose,
             cairn_models::types::embedding::PurposeHandling::Prefix { document, .. } if document.is_empty()
@@ -510,12 +407,8 @@ mod tests {
             .any(|served| served.verb.kind() == VerbKind::Complete));
     }
 
-    /// The Local provider's nine models in the listing shape agreed with the
-    /// models thread: `{id, object, created, owned_by, architecture}`, the
-    /// field present on every entry but one, alias entries (`embed`) included.
     const ARCHITECTURE_LISTING: &str = include_str!("testdata/architecture_models.json");
 
-    /// What a discovering provider makes of `body`, declarations applied.
     fn discovered_from(config: &CustomProviderConfig, body: &str) -> Vec<DiscoveredModel> {
         let mut offered: Vec<Offered> = decode_listing(body)
             .unwrap()
@@ -537,7 +430,6 @@ mod tests {
         serde_json::json!({ "object": "list", "data": entries }).to_string()
     }
 
-    /// The verbs `model` is offered for: its own claim, else the provider's.
     fn offered(config: &CustomProviderConfig, model: &DiscoveredModel) -> Vec<VerbKind> {
         model
             .serves
@@ -548,9 +440,6 @@ mod tests {
             .collect()
     }
 
-    /// cairn-inference's served `/v1/models` is the listing shape this decoder
-    /// reads, so a provider pointed at it describes every model exactly as the
-    /// served list does.
     #[test]
     fn a_cairn_inference_listing_decodes_as_its_served_list_describes_it() {
         use cairn_inference::served::{listing, served_models};
@@ -608,7 +497,6 @@ mod tests {
                 model.id
             );
         }
-        // The clamp reaches the reader: the cache, not the engine's limit.
         let deepseek = "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp";
         assert_eq!(find(&decoded, deepseek).context_window, Some(681_280));
         assert_eq!(find(&decoded, deepseek).serves, None);
@@ -652,7 +540,6 @@ mod tests {
         let capabilities = embed_capabilities(nomic);
         assert_eq!(capabilities.native_dims, Some(768));
         assert_eq!(capabilities.widths, EmbeddingWidths::UpTo { min: 64 });
-        // The server's account of what it takes stands.
         assert_eq!(
             nomic.modalities.as_ref().unwrap().input,
             [Modality::Text, Modality::Image]
@@ -688,7 +575,6 @@ mod tests {
         }
     }
 
-    /// Only `embed`, declared at Qwen3-Embedding-4B's width.
     fn declares_embed(models: CustomModelPolicy) -> CustomProviderConfig {
         CustomProviderConfig {
             embeddings: vec![CustomEmbeddingModel {
@@ -707,8 +593,6 @@ mod tests {
             matches!(&qwen, PurposeHandling::Prefix { query, .. } if query.starts_with("Instruct:"))
         );
         let config = declares_embed(CustomModelPolicy::Discover);
-        // vLLM reports what it loaded as `root`; bgllm names an alias's target
-        // in `alias_of`.
         for entry in [
             serde_json::json!({"id": "embed", "object": "model", "root": "Qwen/Qwen3-Embedding-4B"}),
             serde_json::json!({"id": "embed", "object": "model", "alias_of": "qwen/qwen3-embedding-4b"}),
@@ -719,8 +603,6 @@ mod tests {
             assert_eq!(capabilities.native_dims, Some(2560), "{entry}");
         }
 
-        // Not listed: the declared id is all there is, and `embed` names no
-        // family.
         let (models, error) = discover_blocking(&declares_embed(CustomModelPolicy::Explicit {
             ids: vec!["big".into()],
         }));
@@ -753,7 +635,6 @@ mod tests {
 
     #[test]
     fn declared_models_stay_offered_when_the_listing_fails() {
-        // Nothing listens on port 9: the listing fails at once.
         let (models, error) = discover_blocking(&config(
             "http://127.0.0.1:9/v1",
             CustomModelPolicy::Discover,

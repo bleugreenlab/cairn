@@ -4,9 +4,6 @@ use cairn_models::types::catalog::{DiscoveredModel, Wire};
 fn ids(models: &[DiscoveredModel]) -> Vec<&str> {
     models.iter().map(|model| model.id.as_str()).collect()
 }
-/// The listing confirms the key and adds the alias this build does not know,
-/// unpriced, beside the declared ones; a declared alias it also lists is not
-/// repeated.
 #[test]
 fn the_listing_adds_an_unknown_alias_beside_the_declared_ids() {
     let (models, error) = assemble(Some(Ok(LISTING.to_string())));
@@ -26,8 +23,6 @@ fn the_listing_adds_an_unknown_alias_beside_the_declared_ids() {
     assert_eq!(next.pricing, None, "an undeclared alias claims no price");
     assert_eq!(next.description.as_deref(), Some("Next."));
 }
-/// A rejected key or an unreadable listing keeps the declared models and
-/// says why.
 #[test]
 fn a_failed_listing_keeps_the_declared_models_and_says_why() {
     let (models, error) = assemble(Some(Err(

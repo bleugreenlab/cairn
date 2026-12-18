@@ -77,9 +77,6 @@ impl ActualAdapter {
             text,
             reasoning: cairn_models::interface::complete::chat_reasoning_text(&response),
             parsed: None,
-            // Inference runs on hardware the user owns. There is no
-            // provider-side price to report, and deriving one from token counts
-            // would invent a cost that nobody is charging.
             usage: response
                 .usage
                 .as_ref()
@@ -92,8 +89,6 @@ impl ActualAdapter {
         })
     }
 
-    /// The chat family an agent turn and a one-shot completion are both built
-    /// from.
     fn chat_family(&self) -> ChatFamily {
         ChatFamily {
             endpoint: self.endpoint.clone(),
@@ -107,17 +102,7 @@ impl ActualAdapter {
     }
 }
 
-/// Turn a transport error into something that names the readiness state it
-/// actually represents.
-///
-/// Actual's two most common failures are both documented but neither is
-/// self-describing on the wire: a 503 means the server is up and holding no
-/// loaded model, and the relay's 401 body is the bare token
-/// `missing_or_malformed_credential`, which does not say which target rejected
-/// it. Left alone, both reach the transcript as an HTTP status and a shrug.
 pub(super) fn explain_upstream(target: &Target, message: String) -> String {
-    // Before anything else: the upstream body is echoed into the transcript, and
-    // a gateway that reflects the request would put the `ac_` key there durably.
     let message = target.redact_credential(message);
     let label = &target.label;
     if message.contains("HTTP 503") {
@@ -153,9 +138,6 @@ impl WireAdapter for ActualAdapter {
     }
 
     fn connection(&self, _: &Orchestrator) -> Result<Connection, String> {
-        // The credential travels in this target's headers, held with the
-        // endpoint it authenticates to, rather than as a loose api key the loop
-        // would have to pair back up with a base URL.
         Ok(Connection { api_key: None })
     }
 
@@ -226,8 +208,6 @@ mod tests {
         }
     }
 
-    /// A one-shot HTTP server that captures the request it received, so header
-    /// assertions test the bytes on the wire rather than the struct.
     fn adapter_for(response: String) -> (ActualAdapter, std::sync::mpsc::Receiver<String>) {
         adapter_for_target(response, local_target(), Duration::ZERO)
     }
@@ -325,8 +305,6 @@ mod tests {
         assert!(sent.contains("x-cluster-id: cluster-7"), "{sent}");
     }
 
-    /// The relay answers `text/plain` with a bare token rather than an OpenAI
-    /// JSON error envelope, so the classifier must not depend on parsing one.
     #[test]
     fn a_relay_401_names_the_credential_and_keeps_the_opaque_body() {
         let mut relay = local_target();
@@ -350,12 +328,6 @@ mod tests {
         );
     }
 
-    /// Whatever an error message says, it must never say the secret.
-    ///
-    /// The body has to actually carry the credential for this to test anything.
-    /// A gateway that reflects the request it rejected is the realistic source,
-    /// and asserting against a body that never contained the key would pass just
-    /// as happily with no redaction at all.
     #[test]
     fn upstream_explanations_never_echo_the_credential() {
         let mut relay = local_target();
@@ -395,10 +367,6 @@ mod tests {
         );
     }
 
-    /// Drive payloads through the same aggregation the streaming transport uses
-    /// and the same neutralization the turn loop consumes. This is the contract
-    /// that matters for tool use: everything between the socket and
-    /// `Generation`, with none of the orchestrator.
     fn generation_from_stream(
         chunks: Vec<serde_json::Value>,
     ) -> cairn_models::wire::Generation<ChatMessage> {
@@ -419,7 +387,6 @@ mod tests {
         .unwrap()
     }
 
-    /// One tool-call delta, as a chunk carrying only the fields present.
     fn tool_delta(
         id: Option<&str>,
         name: Option<&str>,
@@ -442,15 +409,10 @@ mod tests {
         json!({"choices": [{"index": 0, "delta": {"tool_calls": [serde_json::Value::Object(call)]}}]})
     }
 
-    /// A local model streams tool-call arguments a few characters at a time.
-    /// Reassembly has to survive the JSON being split mid-key, mid-string, and
-    /// across an escape, because no single fragment is valid JSON on its own.
     #[test]
     fn a_tool_call_fragmented_across_chunks_reassembles_into_one_call() {
         let generation = generation_from_stream(vec![
             json!({"id": "gen-1", "model": "google/gemma-4-e2b-it", "choices": [{"index": 0, "delta": {"role": "assistant"}}]}),
-            // The name itself arrives split, so a reader that took only the
-            // first fragment would dispatch a tool called "re".
             tool_delta(Some("call_1"), Some("re"), Some("")),
             tool_delta(None, Some("ad"), Some("{\"pa")),
             tool_delta(None, None, Some("ths\": [\"file:src/li")),
@@ -463,7 +425,6 @@ mod tests {
         let call = &generation.tool_calls[0];
         assert_eq!(call.id, "call_1");
         assert_eq!(call.name, "read");
-        // The reassembled arguments must be valid JSON, with the escape intact.
         let arguments: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or_else(|error| {
                 panic!("arguments were not valid JSON: {error}: {}", call.arguments)
@@ -478,8 +439,6 @@ mod tests {
         assert_eq!(generation.generation_id.as_deref(), Some("gen-1"));
     }
 
-    /// Two calls in one turn must stay two calls. The index, not arrival order,
-    /// is what separates them, and a model can interleave their fragments.
     #[test]
     fn interleaved_parallel_tool_calls_stay_separate() {
         fn indexed(
@@ -518,8 +477,6 @@ mod tests {
         assert_eq!(run_args["commands"][0]["command"], "ls");
     }
 
-    /// Text and tool calls in the same turn: the assistant's prose must survive
-    /// alongside the call rather than being replaced by it.
     #[test]
     fn streamed_text_survives_alongside_a_tool_call() {
         let generation = generation_from_stream(vec![
@@ -531,8 +488,6 @@ mod tests {
         assert_eq!(generation.tool_calls.len(), 1);
     }
 
-    /// Actual reports usage in the OpenAI shape; a turn that never streams one
-    /// must not invent counts.
     #[test]
     fn usage_is_taken_only_when_the_stream_reports_it() {
         let without = generation_from_stream(vec![
@@ -561,7 +516,6 @@ mod tests {
             ),
             Some(5)
         );
-        // Tokens are real and worth recording; a price for them is not.
         assert_eq!(outcome.usage.cost_usd, None);
     }
 }

@@ -1,13 +1,3 @@
-//! What a named custom provider promises, tested against the shape a real one
-//! actually produces.
-//!
-//! The streaming fixtures are transcribed from a vLLM 0.21 deployment serving
-//! `unsloth/Qwen3.8-27B-NVFP4` with the qwen3 reasoning parser, which is the
-//! endpoint this feature was built against. They are replayed through the same
-//! `StreamingAggregate` the live transport uses, so what they prove is a
-//! property of the shared OpenAI-compatible wire rather than of a parallel
-//! test-only parser.
-
 use super::models::discover_blocking;
 use super::CustomProviderConfig;
 use crate::backends::openai_compat::http::Endpoint;
@@ -22,22 +12,8 @@ use std::thread;
 const TEXT_STREAM: &str = include_str!("testdata/text_stream.sse");
 const TOOL_CALL_STREAM: &str = include_str!("testdata/tool_call_stream.sse");
 const REASONING_ONLY_STREAM: &str = include_str!("testdata/reasoning_only_stream.sse");
-/// Captured verbatim from a live vLLM 0.21 server (`gemma4-26b`, NVFP4) on an
-/// operator's DGX Spark, byte for byte as it came off the wire.
-///
-/// The other fixtures are written to exercise a property. This one exists to
-/// keep a real server's actual output in the suite, because the ways a real one
-/// differs from a plausible one are the ways an adapter breaks in the field:
-/// unknown sibling fields on every object (`logprobs`, `token_ids`,
-/// `stop_reason`, `prompt_token_ids`, `system_fingerprint`), a tool-call
-/// opening frame whose keys arrive in a different order than the spec's
-/// examples, argument fragments split mid-token, and — the one that actually
-/// catches code — a terminal usage frame carrying NO choices at all.
 const VLLM_LIVE_TOOL_CALL: &str = include_str!("testdata/vllm_live_tool_call.sse");
 
-/// Replay an SSE fixture through the shared aggregator exactly as the transport
-/// does: strip `data:`, parse a chunk, apply it. Returns the aggregate plus
-/// whether the stream carried a `[DONE]` sentinel.
 fn replay(fixture: &str) -> (StreamingAggregate, bool) {
     let mut aggregate = StreamingAggregate::default();
     let mut saw_done = false;
@@ -60,8 +36,6 @@ fn replay(fixture: &str) -> (StreamingAggregate, bool) {
     (aggregate, saw_done)
 }
 
-/// The body of one owned-loop generation for a provider with `sampling` and
-/// `max_output_tokens`.
 fn generation_body(sampling: CustomSampling, max_output_tokens: i64) -> serde_json::Value {
     use crate::backends::http_loop::{Connection, WireAdapter};
     use cairn_models::turn::ProtocolFamily;
@@ -83,7 +57,6 @@ fn generation_body(sampling: CustomSampling, max_output_tokens: i64) -> serde_js
     )
 }
 
-/// What a response definition's one-shot completion sends a custom provider.
 mod completion {
     use super::config;
     use crate::backends::{CompletionMessage, CompletionRequest, CompletionRole};
@@ -95,7 +68,6 @@ mod completion {
     use serde_json::{json, Value};
     use std::sync::Mutex;
 
-    /// Records the body it was asked to send and answers with an empty object.
     struct Recorder(Mutex<Option<Value>>);
 
     impl Complete for Recorder {
@@ -110,8 +82,6 @@ mod completion {
         }
     }
 
-    /// The body a definition pinned to the provider sends, its `options` turned
-    /// into the request the way the responses path turns them.
     fn sent(sampling: CustomSampling, options: &[(&str, &str)], schema: Option<Value>) -> Value {
         let mut provider = config(
             "Local",
@@ -159,7 +129,6 @@ mod completion {
 
     #[test]
     fn a_definitions_effort_is_sent_as_reasoning_effort() {
-        // "none" is how a reasoning model is switched off, so it passes as written.
         let off = sent(
             CustomSampling::default(),
             &[("reasoningEffort", "none")],
@@ -205,9 +174,6 @@ mod completion {
         }
     }
 
-    /// The call's effort and the provider's sampling are different knobs and
-    /// both ride; the schema is asked for natively whatever else is configured,
-    /// although the provider's session turns leave it off.
     #[test]
     fn the_calls_effort_the_providers_sampling_and_the_schema_all_ride() {
         let schema = json!({"type": "object", "properties": {"label": {"type": "string"}}});
@@ -236,9 +202,6 @@ fn every_agent_generation_has_a_bounded_output_budget() {
 
 #[test]
 fn a_streamed_answer_keeps_thinking_out_of_the_visible_text() {
-    // With `--reasoning-parser qwen3`, chain-of-thought streams under the bare
-    // `reasoning` key rather than `reasoning_content`. Cairn's DTO reads that
-    // spelling; this fixture is what keeps it read.
     let (aggregate, saw_done) = replay(TEXT_STREAM);
     assert_eq!(aggregate.text, "Hello, world.");
     assert_eq!(
@@ -262,9 +225,6 @@ fn a_streamed_answer_keeps_thinking_out_of_the_visible_text() {
 
 #[test]
 fn fragmented_tool_call_arguments_reassemble_into_dispatchable_calls() {
-    // The name and id arrive in one delta and the JSON arguments stream in
-    // fragments across later ones. If they do not coalesce, the turn loop sees
-    // no tool calls, skips execution, and the agent silently does nothing.
     let (aggregate, _) = replay(TOOL_CALL_STREAM);
     assert_eq!(aggregate.finish_reason(), Some("tool_calls"));
     let response = aggregate.into_response(false);
@@ -290,23 +250,11 @@ fn fragmented_tool_call_arguments_reassemble_into_dispatchable_calls() {
 
 #[test]
 fn a_real_vllm_stream_survives_its_own_extra_fields_and_a_choiceless_usage_frame() {
-    // Ground truth rather than a plausible reconstruction: replayed from bytes
-    // a live vLLM 0.21 server actually sent. Three of its properties are the
-    // ones a hand-written fixture is least likely to guess, and each would be a
-    // field failure rather than a test failure.
     let (aggregate, saw_done) = replay(VLLM_LIVE_TOOL_CALL);
 
-    // 1. Every frame carries fields Cairn does not model (`logprobs`,
-    //    `token_ids`, `stop_reason`, `prompt_token_ids`, `system_fingerprint`).
-    //    A strict deserializer would reject the whole stream, so the fact that
-    //    anything parsed at all is the assertion.
     assert_eq!(aggregate.finish_reason(), Some("tool_calls"));
     assert!(saw_done, "vLLM terminates with the [DONE] sentinel");
 
-    // 2. The usage frame carries `"choices": []`. Usage read inside a
-    //    per-choice loop would silently never be recorded, and every turn on
-    //    every custom provider would report zero tokens. Read first, because
-    //    building the response consumes the aggregate.
     let usage = aggregate
         .usage
         .clone()
@@ -314,10 +262,6 @@ fn a_real_vllm_stream_survives_its_own_extra_fields_and_a_choiceless_usage_frame
     assert_eq!(usage.prompt_tokens, Some(23));
     assert_eq!(usage.completion_tokens, Some(20));
 
-    // 3. The opening tool-call frame puts `id` and `type` BEFORE `index`, and
-    //    the arguments arrive split at points no tokenizer boundary respects
-    //    (`"src`, `/`, `lib`, `.`, `rs`). Reassembly is by index, so neither
-    //    matters — but only if reassembly is genuinely index-keyed.
     let response = aggregate.into_response(false);
     let calls = response.choices[0]
         .message
@@ -334,11 +278,6 @@ fn a_real_vllm_stream_survives_its_own_extra_fields_and_a_choiceless_usage_frame
 
 #[test]
 fn a_turn_that_ran_out_inside_thinking_is_not_an_empty_answer() {
-    // A protocol-valid stream can terminate cleanly inside reasoning with no
-    // visible content at all. It consumed tokens and produced no answer, so
-    // the distinguishing evidence — a `length` finish with reasoning present
-    // and text empty — has to survive aggregation for the turn loop to tell it
-    // apart from a model that legitimately said nothing.
     let (aggregate, _) = replay(REASONING_ONLY_STREAM);
     assert!(aggregate.text.is_empty(), "no visible content was produced");
     assert!(
@@ -434,8 +373,6 @@ fn the_chat_and_model_urls_hang_off_the_stored_api_root() {
 
 #[test]
 fn an_explicit_model_list_is_served_without_touching_the_endpoint() {
-    // The address is unroutable on purpose: an explicitly listed provider must
-    // never probe, so it stays selectable while its server is down.
     let config = config(
         "offline",
         "http://127.0.0.1:1/v1",
@@ -446,14 +383,12 @@ fn an_explicit_model_list_is_served_without_touching_the_endpoint() {
     let (models, error) = discover_blocking(&config);
     assert_eq!(error, None);
     let ids: Vec<&str> = models.iter().map(|model| model.model.as_str()).collect();
-    // Byte for byte, casing included: the id is what goes back on the wire.
     assert_eq!(ids, vec!["qwen3.8-27b", "Meta-Llama-3.1-8B-Instruct"]);
     assert!(models
         .iter()
         .all(|model| model.serving_account_ids == vec!["acc_offline".to_string()]));
 }
 
-/// A one-shot HTTP server that answers the next request with `response`.
 fn serve_once(response: String) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -473,8 +408,6 @@ fn http_response(status: &str, body: &str) -> String {
     )
 }
 
-/// Answer one request with `response` and hand back the request body exactly
-/// as it crossed the socket.
 fn serve_once_capturing(response: String) -> (String, std::sync::mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -509,7 +442,6 @@ fn serve_once_capturing(response: String) -> (String, std::sync::mpsc::Receiver<
     (format!("http://{address}/v1"), received)
 }
 
-/// The order `keys` first appear in `text`; each must be unique in it.
 fn wire_order<'a>(text: &str, keys: &[&'a str]) -> Vec<&'a str> {
     let mut positioned: Vec<(usize, &str)> = keys
         .iter()
@@ -521,10 +453,6 @@ fn wire_order<'a>(text: &str, keys: &[&'a str]) -> Vec<&'a str> {
 
 #[test]
 fn a_custom_provider_receives_a_preset_schema_required_first() {
-    // The tasklist preset is what a planning call sends a vLLM endpoint. Sorted,
-    // its task object put `agent` first and `id` fourth with the optional
-    // `backend` and `dependencies` between them, so a model writing `id` next
-    // silently dropped `dependencies` and the plan lost its DAG.
     use crate::backends::{CompletionMessage, CompletionRequest, CompletionRole};
     let reply = r#"{"choices":[{"message":{"role":"assistant","content":"{}"}}]}"#;
     let (base_url, sent) = serve_once_capturing(http_response("200 OK", reply));
@@ -615,20 +543,14 @@ fn discovery_selects_a_pinned_tokenizer_from_the_served_root_or_id() {
             .find(|pin| pin.repo == repo)
             .map(|pin| pin.digest_bytes())
     };
-    // A quantized repack is its own pin, selected by the root vLLM reports.
     assert_eq!(digest(0), pin("unsloth/Qwen3.8-27B-NVFP4"));
     assert_eq!(digest(1), pin("Qwen/Qwen3.8-27B"));
-    // A local path identifies nothing Cairn pinned.
     assert_eq!(digest(2), None);
-    // A reported root is authoritative: a served id that names a pinned
-    // repository does not override a root that names something else.
     assert_eq!(digest(3), None);
 }
 
 #[test]
 fn a_refused_model_listing_reports_the_status_without_echoing_the_body() {
-    // An endpoint can echo a rejected credential back in its error body, so
-    // only the status crosses into the catalog error a panel will render.
     let url = serve_once(http_response(
         "401 Unauthorized",
         r#"{"error":{"message":"bad key sk-secret-value"}}"#,
@@ -674,7 +596,6 @@ fn a_speech_provider_speaks_per_model_and_serves_nothing_else() {
     let openai = speech_config(CustomProtocol::OpenAiSpeech, &["kokoro", "gpt-4o-mini-tts"]);
     assert_eq!(openai.wire(), Wire::OpenAiSpeech);
     assert!(openai.serves().is_empty(), "nothing provider-wide");
-    // The endpoint is down, so the declared models stand on their own.
     let (models, error) = discover_blocking(&openai);
     assert!(
         error
@@ -707,7 +628,6 @@ fn a_speech_provider_speaks_per_model_and_serves_nothing_else() {
         config.require_turns().unwrap_err();
         config.decision_route().unwrap_err();
     }
-    // A chat provider's models still declare nothing of their own.
     let (chat, _) = discover_blocking(&config(
         "chat",
         "http://127.0.0.1:1/v1",
@@ -718,8 +638,6 @@ fn a_speech_provider_speaks_per_model_and_serves_nothing_else() {
     assert_eq!(chat[0].serves, None);
 }
 
-/// Kokoro-FastAPI's and OpenAI's listings mixed: chat, transcription,
-/// embedding and speech ids.
 const OPENAI_MIXED_MODELS: &str = r#"{"object":"list","data":[
   {"id":"gpt-4o","object":"model"},
   {"id":"tts-1","object":"model"},
@@ -729,8 +647,6 @@ const OPENAI_MIXED_MODELS: &str = r#"{"object":"list","data":[
   {"id":"kokoro","object":"model"}
 ]}"#;
 
-/// ElevenLabs' `GET /v1/models` shape: speech models and a voice-conversion
-/// one.
 const ELEVENLABS_MIXED_MODELS: &str = r#"[
   {"model_id":"eleven_flash_v2_5","name":"Eleven Flash v2.5","description":"Ultra low latency","can_do_text_to_speech":true,"can_do_voice_conversion":false},
   {"model_id":"eleven_multilingual_sts_v2","name":"Eleven Multilingual STS","can_do_text_to_speech":false,"can_do_voice_conversion":true},
@@ -786,7 +702,6 @@ fn declared_speech_models_add_to_discovery_without_duplicates() {
             "my-custom-voice-model"
         ]
     );
-    // An unrecognised declared id is still a speech model on this wire.
     assert!(models[3].serves.is_some());
 }
 
@@ -803,7 +718,6 @@ fn a_failed_speech_listing_keeps_the_declared_models() {
         error.as_deref(),
         Some("model listing returned HTTP 503; the declared models are still offered")
     );
-    // With nothing declared, the failure is the whole answer.
     let base = serve_once(http_response("200 OK", r#"{"data":[{"id":"gpt-4o"}]}"#));
     let (models, error) = discover_blocking(&discovering(CustomProtocol::OpenAiSpeech, &base, &[]));
     assert!(models.is_empty());
@@ -877,8 +791,6 @@ fn every_custom_protocol_round_trips_its_name() {
 
 #[test]
 fn an_endpoints_debug_never_renders_a_header_value() {
-    // Headers carry bearer keys, so the derived Debug would put a credential
-    // into any log line or panic that formatted an endpoint.
     let endpoint = Endpoint {
         provider_name: "Spark".into(),
         backend_key: "custom:acc_1".into(),
@@ -916,8 +828,6 @@ fn an_account_projection_shows_the_shape_of_a_provider_and_none_of_its_secrets()
     let rendered = serde_json::to_string(&info).unwrap();
     assert!(!rendered.contains("sk-secret-value"), "{rendered}");
     assert!(!rendered.contains("tenant-secret"), "{rendered}");
-    // The shape is still legible: which headers are set, that a key exists, how
-    // models are known, and what the endpoint resolved to.
     assert!(rendered.contains("x-tenant"), "{rendered}");
     assert!(rendered.contains("\"hasApiKey\":true"), "{rendered}");
     assert!(

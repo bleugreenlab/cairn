@@ -8,8 +8,6 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// A zero-retention requirement as the gate admits one, routing around
-/// `exclude`.
 pub(crate) fn admitted(exclude: &[&str]) -> ZdrAdmission {
     ZdrAdmission {
         report: ZeroDataRetention {
@@ -111,8 +109,6 @@ fn send_interrupt_sets_cancel_flag() {
     assert!(cancel.load(Ordering::SeqCst));
 }
 
-/// Byte-exact request bodies of OpenRouter's owned turn. See
-/// `http_loop::scripted` for how they are recorded.
 mod golden {
     use super::super::adapter::OpenRouterAdapter;
     use crate::backends::http_loop::scripted::{

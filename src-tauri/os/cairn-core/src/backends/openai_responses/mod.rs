@@ -1,6 +1,3 @@
-//! Application adapter for the OpenAI Responses protocol in `cairn-models`.
-//! Core supplies credentials, model selection, and history loading.
-
 pub(crate) mod conversation;
 pub(crate) mod http;
 pub(crate) use cairn_models::wire::openai_responses::wire;
@@ -12,7 +9,6 @@ use cairn_models::turn::ResponsesFamily;
 use http::ResponsesEndpoint;
 use wire::ResponsesTurn;
 
-/// A [`WireAdapter`] speaking OpenAI Responses against a configured endpoint.
 pub(crate) struct OpenAiResponsesAdapter {
     pub(crate) backend_key: &'static str,
     pub(crate) backend_name: &'static str,

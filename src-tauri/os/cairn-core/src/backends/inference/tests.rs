@@ -15,8 +15,6 @@ use crate::orchestrator::embed::testing::Scripted;
 use crate::orchestrator::inference_route::tests::waited_for;
 use crate::orchestrator::inference_route::{Asked, Route};
 
-/// The Sparks and halo as adopted from bginf, with DeepSeek declared as the
-/// operator declares it and the embedder declared an embedder.
 fn inventory() -> Inventory {
     let mut inventory = Inventory::from_yaml(
         r#"
@@ -91,12 +89,10 @@ fn served() -> Vec<ServedModel> {
     served_models(&inventory(), &measures)
 }
 
-/// This provider as the catalog holds it after a refresh.
 fn provider() -> CatalogProvider {
     provider_of(&served())
 }
 
-/// This provider as the catalog holds it after a refresh that found `served`.
 fn provider_of(served: &[ServedModel]) -> CatalogProvider {
     CatalogProvider {
         descriptor: descriptor(INFERENCE_BACKEND_KEY).unwrap().clone(),
@@ -169,7 +165,6 @@ fn a_declared_embedder_is_admitted_for_embed_and_only_embed() {
     for verb in [VerbKind::Complete, VerbKind::Session, VerbKind::Decide] {
         provider.admit(EMBEDDER, verb).unwrap_err();
     }
-    // `?serves=embed` lists it under its real name, and nothing else here.
     let listed = provider
         .listed(Some(VerbKind::Embed))
         .catalog
@@ -224,8 +219,6 @@ fn an_embedder_unknown_by_its_real_name_is_looked_up_by_its_upstream_id() {
     assert_eq!(offered_embedding(&embedder).native_dims, Some(2560));
 }
 
-/// The embedder deployed twice, on the halo and on bbs, each pinning one
-/// Q8_0 file with the given content hash; bbs's engine measured 8k.
 fn embedder_twice(halo_sha: &str, bbs_sha: &str) -> ServedModel {
     let pin = |sha: &str| {
         vec![cairn_inference::profile::WeightFile {
@@ -257,23 +250,17 @@ fn embedders_of_the_same_weights_share_one_offer_within_the_smallest_context() {
     assert!(unable(&[model]).is_empty());
 }
 
-/// Two embedders of one model that are not shown to load the same weights
-/// would key vectors of different weights under one id, so the model is not
-/// offered for embed, and the refusal says why.
 #[test]
 fn embedders_of_different_weights_are_refused_embed_by_name() {
     let model = embedder_twice("b60ae5ce", "0000ffff");
     assert!(serves_for(&model).is_empty());
     let provider = provider_of(&[model]);
     provider.admit(EMBEDDER, VerbKind::Embed).unwrap_err();
-    // A deployment that pins nothing is never shown to match.
     let mut unpinned = embedder_twice("b60ae5ce", "b60ae5ce");
     unpinned.deployments[0].weights.clear();
     assert!(matches!(embedding_offer(&unpinned), Some(Err(_))));
 }
 
-/// A model with a chat deployment and an embedding deployment serves both,
-/// each verb from the deployment that serves it.
 #[test]
 fn a_model_with_a_chat_and_an_embedding_deployment_serves_the_union() {
     let mut model = embedder();
@@ -294,14 +281,10 @@ fn a_model_with_a_chat_and_an_embedding_deployment_serves_the_union() {
             VerbKind::Embed
         ]
     );
-    // The embedder measured nothing, so the chat deployment's context is
-    // not the embedder's limit.
     assert_eq!(offered_embedding(&model).limits, local_server_limits(None));
     assert_eq!(discovered(&model).context_window, Some(32_768));
 }
 
-/// A relayed request goes to the engine under its served name, and its reply
-/// is renamed back to the id the listing shows.
 #[test]
 fn the_relay_route_sends_the_served_name_and_renames_the_reply_to_the_listed_id() {
     let route = adapter::relay_route(&embedder_ready(), "Qwen/Qwen3-Embedding-4B");
@@ -312,7 +295,6 @@ fn the_relay_route_sends_the_served_name_and_renames_the_reply_to_the_listed_id(
     );
 }
 
-/// The embedder's deployment as its head serves it once healthy.
 fn embedder_ready() -> Route {
     Route {
         deployment: "qwen3-embed-4b".into(),
@@ -327,10 +309,6 @@ fn embedder_ready() -> Route {
     }
 }
 
-/// An embedding of the unloaded embedder asks for it, waits while it loads
-/// until its deployment is healthy, and then goes to the deployment's
-/// embeddings endpoint under the engine's own name, with the purpose prefix
-/// and width its offer declares.
 #[test]
 fn an_embedding_loads_its_model_waits_for_health_and_is_sent_under_the_served_name() {
     let handle = RequestHandle {
@@ -399,8 +377,6 @@ fn an_embedding_loads_its_model_waits_for_health_and_is_sent_under_the_served_na
     );
 }
 
-/// An engine answering at another width than the offer declares has every
-/// vector refused, never stored under the declared width.
 #[test]
 fn an_embedder_answering_at_another_width_is_refused() {
     let (endpoint, sent) = embedding_target(embedder_ready());
@@ -447,7 +423,6 @@ fn an_undeclared_profile_takes_the_providers_claim() {
             "{verb}"
         );
     }
-    // An unmeasured engine advertises no context.
     assert_eq!(discovered(&fast).context_window, None);
 }
 
@@ -617,7 +592,6 @@ fn catalog_availability_unknown_measurement_and_multiple_pools_are_not_guesses()
     ready.deployments[0].pool = Some("other".into());
     view.pools.extend(ready.pools);
     view.deployments.extend(ready.deployments);
-    // A faster or healthy alternative must not overwrite the route the chooser selected.
     assert!(matches!(
         availability(&view, DSV4, VerbKind::Decide),
         Some(ModelAvailability::Loadable { .. })
@@ -632,7 +606,6 @@ fn catalog_availability_unknown_measurement_and_multiple_pools_are_not_guesses()
             pool: "other".into()
         })
     );
-    // A healthy process whose placement is no longer deployable is not warm.
     view.deployments
         .retain(|d| d.pool.as_ref().is_some_and(|p| p.as_str() != "other"));
     assert_eq!(availability(&view, DSV4, VerbKind::Decide), None);
@@ -754,8 +727,6 @@ fn profile_decision_wire_drives_offer_and_authenticated_target() {
         let target = adapter::decision_route(&ready, selected.served.verb.decide());
         assert_eq!(target.measured_by(), measurement);
         if matches!(target, DecisionRoute::SystemOne { .. }) {
-            // The same Complete boundary as the TypeSafe orchestrator tests:
-            // inspect the endpoint and actual wire body, then return its reply.
             struct LocalDecider;
             impl cairn_models::interface::complete::Complete for LocalDecider {
                 fn complete(
@@ -854,9 +825,6 @@ fn disagreeing_decision_deployments_are_unable_without_hiding_conversation() {
     assert!(decision_offer(&model).unwrap().is_ok());
 }
 
-/// A model's decide offer takes an optional System One input only when every
-/// deployment that may answer it does, and its route carries what the offer
-/// declares.
 #[test]
 fn decide_inputs_are_offered_only_when_every_deciding_deployment_takes_them() {
     use cairn_inference::profile::DecideWire;

@@ -1,8 +1,3 @@
-//! The wire adapter for Cairn's inference deployments: the shared
-//! OpenAI-compatible chat transport, pointed at the deployment a model name
-//! resolves to once that deployment is ready, under the engine's own name for
-//! the model.
-
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -25,8 +20,6 @@ use crate::messages::transcript::insert_system_message_sync;
 use crate::orchestrator::inference_route::{ready_blocking, Route};
 use crate::orchestrator::Orchestrator;
 
-/// The `Authorization` header every request to `route`'s engine carries: the
-/// deployment's own key, which Cairn minted when it started it.
 fn authorization(route: &Route) -> Option<(String, String)> {
     route
         .api_key
@@ -34,7 +27,6 @@ fn authorization(route: &Route) -> Option<(String, String)> {
         .map(|key| ("authorization".to_string(), key.bearer()))
 }
 
-/// The chat endpoint of `route`'s deployment, also used for logprobs decisions.
 pub(super) fn endpoint(route: &Route) -> Endpoint {
     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
     headers.extend(authorization(route));
@@ -47,9 +39,6 @@ pub(super) fn endpoint(route: &Route) -> Endpoint {
     }
 }
 
-/// The decision endpoint of the deployment placement selected. `offered` is
-/// what the model's decide offer declares, whose optional inputs every
-/// deciding deployment takes; the measurement is this deployment's own.
 pub(super) fn decision_route(
     route: &Route,
     offered: Option<&cairn_models::types::decision::DecideCapabilities>,
@@ -85,7 +74,6 @@ pub(super) fn decision_route(
     }
 }
 
-/// The embeddings endpoint of `route`'s deployment.
 pub(super) fn embed_route(route: &Route) -> cairn_models::interface::embed::EmbedRoute {
     let mut embed = cairn_models::embed::openai::route_for(
         INFERENCE_BACKEND_KEY,
@@ -100,11 +88,6 @@ pub(super) fn embed_route(route: &Route) -> cairn_models::interface::embed::Embe
     embed
 }
 
-/// The relay route to `route`'s deployment: its API base and key, and the
-/// engine's own name for the model, whatever name the client asked by. The
-/// reply's echo of that engine name is renamed back to `model`, the id the
-/// listing shows. The outside client's own credential is Cairn's to check,
-/// never forwarded.
 pub(super) fn relay_route(
     route: &Route,
     model: &str,
@@ -121,10 +104,6 @@ pub(super) fn relay_route(
     }
 }
 
-/// The chat family every generation on `route` is built from, an agent turn
-/// and a one-shot completion alike. The output cap is the one a custom
-/// provider defaults to, for the same reason: without one an OpenAI-compatible
-/// server generates up to the rest of the context.
 fn chat_family(route: &Route) -> ChatFamily {
     ChatFamily {
         endpoint: endpoint(route),
@@ -138,8 +117,6 @@ fn chat_family(route: &Route) -> ChatFamily {
     }
 }
 
-/// One completion on `route`. The engine is sent its own name for the model;
-/// the outcome names the model as the caller did.
 pub(super) fn complete(
     llm: &dyn Complete,
     route: &Route,
@@ -167,7 +144,6 @@ pub(super) fn complete(
         text,
         reasoning: cairn_models::interface::complete::chat_reasoning_text(&response),
         parsed: None,
-        // Inference on hardware the operator owns has no per-token price.
         usage: response
             .usage
             .as_ref()
@@ -180,7 +156,6 @@ pub(super) fn complete(
     })
 }
 
-/// Record in a session's transcript what its turn waits on.
 fn tell(
     orch: &Orchestrator,
     run_id: &str,
@@ -195,9 +170,6 @@ fn tell(
     }
 }
 
-/// Wait, on the turn's own thread and interruptibly, until `model` is ready
-/// for a session turn, saying in the transcript what the wait is on and,
-/// when there was one, that the model is ready.
 fn ready_for_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -237,24 +209,16 @@ fn ready_for_turn(
     Ok(route)
 }
 
-/// How long a turn waits before it resends a generation the engine refused
-/// for want of capacity, by how many times that generation was already sent
-/// again. A 507 passes as the generations holding the engine's memory end,
-/// which can take minutes, so the waits grow.
 const CAPACITY_BACKOFF: [Duration; 3] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
     Duration::from_secs(60),
 ];
 
-/// The longest an engine's own `Retry-After` is waited out.
 const MAX_CAPACITY_WAIT: Duration = Duration::from_secs(5 * 60);
 
-/// How often a capacity wait looks at the turn's interrupt flag.
 const CAPACITY_POLL: Duration = Duration::from_millis(100);
 
-/// Sleep for `wait` on the turn's own thread, ending early, as an error,
-/// once the turn is interrupted.
 fn wait_for_capacity(cancel: &AtomicBool, wait: Duration) -> Result<(), String> {
     let until = Instant::now() + wait;
     loop {
@@ -269,12 +233,8 @@ fn wait_for_capacity(cancel: &AtomicBool, wait: Duration) -> Result<(), String> 
     }
 }
 
-/// One agent turn's adapter. Its route is found on the turn's own thread
-/// ([`WireAdapter::prepare_turn`]), so a launch never blocks on a load.
 pub(super) struct InferenceAdapter {
-    /// The model as the run names it.
     model: String,
-    /// The run's home, which the request queue names it by.
     requester: String,
     route: Option<Route>,
 }
@@ -310,7 +270,6 @@ impl WireAdapter for InferenceAdapter {
         INFERENCE_BACKEND_NAME
     }
 
-    /// No default: every model here is a deployment's, and the run names it.
     fn default_model(&self) -> &'static str {
         ""
     }
@@ -343,12 +302,6 @@ impl WireAdapter for InferenceAdapter {
         Ok(())
     }
 
-    /// A generation cut off because its deployment is being stopped is sent
-    /// again wherever the model is served next, after the same visible,
-    /// interruptible wait a turn's first generation has. One the engine
-    /// refused for want of capacity (a 507 when its GPU memory is full) waits
-    /// first, as visibly and interruptibly, for the engine's `Retry-After` or
-    /// else a growing backoff, and then goes the same way.
     fn rerouter(
         &self,
         orch: &Orchestrator,
@@ -419,8 +372,6 @@ impl WireAdapter for InferenceAdapter {
         conversation::build_conversation_messages(orch, config, session_id, system_prompt)
     }
 
-    /// The engine's measured context when the route was measured, else what
-    /// the catalog last recorded.
     fn context_window(&self, orch: &Orchestrator, model: &str) -> Option<i64> {
         self.route
             .as_ref()

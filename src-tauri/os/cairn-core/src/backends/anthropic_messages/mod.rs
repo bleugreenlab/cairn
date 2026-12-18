@@ -1,6 +1,3 @@
-//! Application adapter for the Anthropic Messages protocol in `cairn-models`.
-//! Core supplies credentials, model selection, and history loading.
-
 pub(crate) mod conversation;
 pub(crate) mod http;
 pub(crate) use cairn_models::wire::anthropic_messages::wire;
@@ -12,11 +9,6 @@ use cairn_models::turn::MessagesFamily;
 use http::MessagesEndpoint;
 use wire::MessagesMessage;
 
-/// A [`WireAdapter`] speaking Anthropic Messages against a configured endpoint.
-///
-/// The provider supplies its identity and its endpoint as plain data and
-/// function pointers, which is what keeps this type reusable: there is no
-/// provider enum to extend and no OpenCode-shaped hole to fill.
 pub(crate) struct AnthropicMessagesAdapter {
     pub(crate) backend_key: &'static str,
     pub(crate) backend_name: &'static str,

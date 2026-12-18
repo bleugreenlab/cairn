@@ -4,7 +4,6 @@ use crate::backends::{SessionConfig, SessionStart};
 use crate::orchestrator::Orchestrator;
 pub(crate) use cairn_models::wire::openai_responses::conversation::*;
 
-/// Why a wholly empty turn is refused instead of assembled.
 const EMPTY_USER_MESSAGE: &str = "Refusing to start a turn with an empty user message: an empty input item is rejected by the provider and would poison every later replay of this conversation.";
 
 pub(crate) fn build_conversation_messages(
@@ -29,8 +28,6 @@ pub(crate) fn build_conversation_messages(
         )?);
     }
     items.push(user_item(&config.message_content));
-    // Each replayed item is its own turn; only a fresh generation groups several
-    // items (reasoning + message + calls) under one.
     Ok(items.into_iter().map(ResponsesTurn::one).collect())
 }
 

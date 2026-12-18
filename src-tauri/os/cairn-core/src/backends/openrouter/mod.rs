@@ -1,12 +1,3 @@
-//! Native OpenRouter HTTP backend.
-//!
-//! OpenRouter exposes an OpenAI-compatible chat completions API. Cairn owns the
-//! turn/tool loop for this backend so models receive Cairn's direct read/write/run
-//! tools instead of Codex/Claude host tools. The generic turn/tool driver lives
-//! in `backends/http_loop`; this module is its OpenRouter adapter (`adapter.rs`)
-//! plus its provider-specific request construction. The shared protocol lives in
-//! `backends/openai_compat`.
-
 mod adapter;
 mod http;
 pub mod models;
@@ -20,15 +11,10 @@ pub use models::decode_decision_models;
 pub(crate) use models::discover_catalog_blocking;
 pub use usage::collect_openrouter_usage_snapshot;
 
-/// The root every OpenRouter API path hangs off.
 pub(crate) const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
 
-/// The root of OpenRouter's Decisions API, which is still an alpha path:
-/// System One's `POST {base}/decisions`.
 pub(crate) const OPENROUTER_DECISIONS_BASE: &str = "https://openrouter.ai/api/alpha";
 
-/// The embeddings route on this workspace's OpenRouter key, with the headers
-/// every OpenRouter request carries and the call's routing object.
 pub(crate) fn embed_route(
     orch: &Orchestrator,
     admitted: &crate::backends::Admitted,
@@ -53,18 +39,11 @@ pub(crate) fn embed_route(
     Ok(route)
 }
 
-/// OpenRouter's answer for a zero-retention call: `model` must have at least
-/// one strictly zero-retention endpoint on OpenRouter's list, and the request
-/// then carries `provider.zdr`, ignoring the model's Safety Retention
-/// endpoints, so OpenRouter routes it only to the endpoints the list admits.
-/// An unreadable list refuses the call rather than letting it through.
 fn zero_data_retention_for(
     orch: &Orchestrator,
     model: &str,
 ) -> Result<crate::backends::retention::ZdrMet, String> {
     use cairn_models::interface::retention::ZdrBasis;
-    // A launch that names no model runs OpenRouter's router, which no
-    // endpoint list describes.
     let model = if model.trim().is_empty() {
         "openrouter/auto"
     } else {
@@ -132,7 +111,6 @@ pub(crate) fn openrouter_api_key(orch: &Orchestrator) -> Option<String> {
     openrouter_api_account(orch).map(|(_, key)| key)
 }
 
-/// The workspace's OpenRouter key and the account it belongs to.
 pub fn openrouter_api_account(orch: &Orchestrator) -> Option<(String, String)> {
     orch.get_credential_store().and_then(|store| {
         store
@@ -155,9 +133,6 @@ impl AgentBackend for OpenRouterBackend {
         cairn_common::delivery::window_share_delivery_bytes(context_window_tokens)
     }
 
-    /// The client's body goes as it was sent: Cairn's own provider-routing
-    /// object is for Cairn's requests, and a client that wants routing says so
-    /// in its body.
     fn relay_route(
         &self,
         orch: &Orchestrator,
@@ -204,9 +179,6 @@ impl AgentBackend for OpenRouterBackend {
         use std::time::Instant;
 
         let api_key = openrouter_api_key(orch).ok_or(CompletionError::BackendUnavailable)?;
-        // The session's family, routing object included: it always carries
-        // `require_parameters`, which is also what keeps a schema-constrained
-        // completion off providers that would drop the schema.
         let family = adapter::OpenRouterAdapter::new(orch, &admitted)
             .family(&Connection {
                 api_key: Some(api_key),
@@ -250,10 +222,6 @@ impl AgentBackend for OpenRouterBackend {
     }
 
     fn is_available(&self) -> Result<(), String> {
-        // Availability depends on a configured account in the owning orchestrator;
-        // `start_session` performs the authoritative check and records transcript
-        // errors. Keeping this optimistic lets Settings show the provider card and
-        // unauthenticated model catalog fallback.
         Ok(())
     }
 
@@ -266,9 +234,6 @@ impl AgentBackend for OpenRouterBackend {
         ServedVerb::conversation(Wire::OpenAiChatCompletions)
     }
 
-    /// A decision model from the `output_modalities=decisions` listing, which
-    /// discovery declares as serving `decide` over System One, answers at
-    /// the Decisions API on this workspace's key.
     fn decision_route(
         &self,
         orch: &Orchestrator,
@@ -299,9 +264,6 @@ impl AgentBackend for OpenRouterBackend {
                         ),
                         withdrawal: None,
                     },
-                    // Only decision models are listed for it (`decisions`
-                    // output modality), each with its own head; it takes
-                    // none of the optional System One inputs.
                     capabilities: cairn_models::types::decision::DecideCapabilities::measured(
                         MeasuredBy::Native,
                     ),
@@ -322,9 +284,6 @@ impl AgentBackend for OpenRouterBackend {
         zero_data_retention_for(orch, model)
     }
 
-    /// The chat listing with the image and embeddings listings merged in. The
-    /// catalog refresh reads [`discover_catalog_blocking`] directly, so a
-    /// failed media listing is reported beside chat models that did load.
     fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
         match models::discover_catalog_blocking(&[]) {
             (models, Some(error)) if models.is_empty() => Err(error),
@@ -379,8 +338,6 @@ impl AgentBackend for OpenRouterBackend {
     }
 
     fn call_batch_capability(&self) -> crate::backends::CallBatchCapability {
-        // OpenRouter runs the whole agentic loop in-process over async HTTP; a
-        // call spawns no child process. Unbounded today.
         crate::backends::CallBatchCapability {
             shape: crate::backends::CallBatchShape::InProcess,
             max_concurrency: None,

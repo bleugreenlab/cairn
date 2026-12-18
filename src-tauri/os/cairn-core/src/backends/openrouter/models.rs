@@ -15,32 +15,14 @@ use serde_json::Value;
 
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 const OPENROUTER_EMBEDDING_MODELS_URL: &str = "https://openrouter.ai/api/v1/embeddings/models";
-/// The decision models: the default listing never includes them.
 const OPENROUTER_DECISION_MODELS_URL: &str =
     "https://openrouter.ai/api/v1/models?output_modalities=decisions";
 
-/// Bounds the embeddings listing, read beside the chat listing on a refresh.
 const EMBEDDING_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
-/// Bounds the decisions listing, read beside the chat listing on a refresh.
 const DECISION_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// At most this many texts per OpenRouter embeddings request. Its API states
-/// no cap; this keeps one request well under every upstream's (OpenAI's is
-/// 2048, Cohere's 96 is enforced by OpenRouter itself).
 const OPENROUTER_EMBED_MAX_TEXTS: u32 = 128;
 
-/// Every model OpenRouter serves: the chat listing, with the image,
-/// embeddings and decisions listings merged in, and what went wrong with any
-/// of them. `previous` is the last catalog the refresh kept.
-///
-/// The four listings are read side by side, and a listing that fails is never
-/// silent. A failed chat listing answers no models, so the refresh keeps its
-/// last catalog whole rather than replacing it with media models alone. A
-/// failed image listing keeps the chat models and says `image models
-/// unavailable: ...`. A failed embeddings or decisions listing keeps the fresh
-/// chat models, carries the last listing's offers of that verb onto them, and
-/// says `embedding models unavailable: ...` or `decision models unavailable:
-/// ...`.
 pub(crate) fn discover_catalog_blocking(
     previous: &[DiscoveredModel],
 ) -> (Vec<DiscoveredModel>, Option<String>) {
@@ -63,7 +45,6 @@ pub(crate) fn discover_catalog_blocking(
     });
     let (mut models, listing_error) = assemble(chat, embeddings, decisions, previous);
     if models.is_empty() {
-        // The chat listing failed: answer nothing, keeping the last catalog.
         return (models, listing_error);
     }
     let mut errors: Vec<String> = listing_error.into_iter().collect();
@@ -114,8 +95,6 @@ fn assemble(
     (models, (!errors.is_empty()).then(|| errors.join("; ")))
 }
 
-/// Merge one verb's listing into the chat listing, or, when it failed, the
-/// last catalog's offers of that verb, saying so.
 fn merge_listing(
     models: &mut Vec<DiscoveredModel>,
     listing: Result<Vec<DiscoveredModel>, String>,
@@ -137,8 +116,6 @@ fn merge_listing(
     }
 }
 
-/// The offers of `verb` in a previous catalog, each reduced to the verbs of
-/// that kind it served, ready to merge onto a fresh chat listing.
 fn previous_offers(previous: &[DiscoveredModel], verb: VerbKind) -> Vec<DiscoveredModel> {
     previous
         .iter()
@@ -158,17 +135,12 @@ fn previous_offers(previous: &[DiscoveredModel], verb: VerbKind) -> Vec<Discover
         .collect()
 }
 
-/// Merge a verb's listing (embeddings, decisions) into the chat listing by
-/// id. A model already listed keeps what it serves and gains the listing's
-/// verbs; a new one is added as the listing describes it.
 pub(crate) fn merge_listed_models(models: &mut Vec<DiscoveredModel>, listed: Vec<DiscoveredModel>) {
     for entry in listed {
         let Some(model) = models.iter_mut().find(|model| model.id == entry.id) else {
             models.push(entry);
             continue;
         };
-        // No claim from chat discovery meant OpenRouter's provider-wide
-        // declaration, which is conversation over chat completions.
         let mut serves = model
             .serves
             .take()
@@ -178,7 +150,6 @@ pub(crate) fn merge_listed_models(models: &mut Vec<DiscoveredModel>, listed: Vec
     }
 }
 
-/// The `output_modalities=decisions` listing.
 fn discover_decision_models_blocking() -> Result<Vec<DiscoveredModel>, String> {
     let body = listing(
         OPENROUTER_DECISION_MODELS_URL,
@@ -189,12 +160,6 @@ fn discover_decision_models_blocking() -> Result<Vec<DiscoveredModel>, String> {
     decode_decision_models(&body)
 }
 
-/// Each decisions listing entry as a model serving `decide` over System One,
-/// which is what OpenRouter's Decisions API speaks for every model it lists
-/// there. Prices are the listing's own: input per token, output `0`.
-///
-/// Only an entry whose outputs name `decisions` is declared, so a listing
-/// that ignored its filter cannot turn chat models into decision offers.
 pub fn decode_decision_models(body: &str) -> Result<Vec<DiscoveredModel>, String> {
     let response: ModelsResponse = serde_json::from_str(body)
         .map_err(|error| format!("OpenRouter decision model catalog JSON failed: {error}"))?;
@@ -221,10 +186,8 @@ pub fn decode_decision_models(body: &str) -> Result<Vec<DiscoveredModel>, String
         .collect())
 }
 
-/// What OpenRouter names a decision model's output.
 const DECISIONS_MODALITY: &str = "decisions";
 
-/// The public `/api/v1/embeddings/models` listing.
 fn discover_embedding_models_blocking() -> Result<Vec<DiscoveredModel>, String> {
     let body = listing(
         OPENROUTER_EMBEDDING_MODELS_URL,
@@ -235,14 +198,6 @@ fn discover_embedding_models_blocking() -> Result<Vec<DiscoveredModel>, String> 
     decode_embedding_models(&body)
 }
 
-/// Each embeddings listing entry as a model serving `embed` over OpenAI's
-/// embeddings route.
-///
-/// The listing names no widths, so width and purpose come from the model's
-/// family; a model the family table does not know has an unknown width and is
-/// asked only for its native one. Shorter widths are offered only for OpenAI's
-/// `text-embedding-3` models, the one family OpenRouter is known to pass
-/// `dimensions` through for.
 pub(crate) fn decode_embedding_models(body: &str) -> Result<Vec<DiscoveredModel>, String> {
     let response: ModelsResponse = serde_json::from_str(body)
         .map_err(|error| format!("OpenRouter embedding model catalog JSON failed: {error}"))?;
@@ -268,7 +223,6 @@ pub(crate) fn decode_embedding_models(body: &str) -> Result<Vec<DiscoveredModel>
         .collect())
 }
 
-/// One GET of a public OpenRouter listing, with a key when there is one.
 fn listing(
     url: &str,
     api_key: Option<&str>,
@@ -312,20 +266,14 @@ fn listing(
     Ok(body)
 }
 
-/// Bounds each request of the image discovery pass.
 const IMAGE_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Merge the image listing into the chat listing by id. A model in both
-/// (Gemini's image models) keeps what it serves in chat and gains `image`;
-/// an image-only model is added as discovery found it.
 pub(crate) fn merge_image_models(models: &mut Vec<DiscoveredModel>, images: Vec<DiscoveredModel>) {
     for image in images {
         let Some(model) = models.iter_mut().find(|model| model.id == image.id) else {
             models.push(image);
             continue;
         };
-        // No claim from chat discovery meant OpenRouter's provider-wide
-        // declaration, which is conversation over chat completions.
         let mut serves = model
             .serves
             .take()
@@ -369,8 +317,6 @@ struct OpenRouterModel {
     top_provider: Option<TopProvider>,
     #[serde(default)]
     architecture: Option<ListedArchitecture>,
-    /// Every price key the provider sent, so a key Cairn cannot place is kept
-    /// rather than dropped by a fixed struct.
     #[serde(default)]
     pricing: Option<BTreeMap<String, Value>>,
     #[serde(default)]
@@ -379,8 +325,6 @@ struct OpenRouterModel {
     reasoning: Option<OpenRouterReasoning>,
     #[serde(default)]
     canonical_slug: Option<String>,
-    /// The Hugging Face repository the weights come from (empty or absent for
-    /// closed models). Selects a pinned tokenizer by exact identity.
     #[serde(default)]
     hugging_face_id: Option<String>,
 }
@@ -453,11 +397,6 @@ fn map_model(model: OpenRouterModel) -> DiscoveredModel {
     }
 }
 
-/// What a model takes and gives, and therefore what it serves over chat. A
-/// model that gives text serves Complete and Session there. One that gives no
-/// text (an image or embeddings model) serves nothing over chat, which is said
-/// rather than left to the provider-wide default; an embedding model gains
-/// `embed` from the embeddings listing.
 fn capabilities(
     architecture: Option<ListedArchitecture>,
 ) -> (Option<Modalities>, Option<Vec<ServedVerb>>) {
@@ -474,15 +413,6 @@ fn capabilities(
     (architecture.modalities(), serves)
 }
 
-/// The meter each OpenRouter price key is charged on. Every price is USD per
-/// one unit.
-///
-/// The docs name `image` and `audio` only as input costs. The live catalog
-/// settles the unit: every model priced on `image` is a Gemini model whose
-/// `image` price equals its `prompt` price, and `audio` matches Google's and
-/// OpenAI's per-million-token audio rates, so both are per token. `image_output`
-/// is per token the same way (an image model's $30 per million). A key not
-/// listed here is not guessed at.
 fn openrouter_meter(key: &str) -> Option<Meter> {
     use BillingUnit::{Requests, Tokens};
     let (charge, modality, unit) = match key {
@@ -509,8 +439,6 @@ fn openrouter_meter(key: &str) -> Option<Meter> {
 fn pricing(raw: BTreeMap<String, Value>) -> ModelPricing {
     let mut pricing = ModelPricing::default();
     for (key, value) in raw {
-        // A non-string value (`overrides`, prices tiered by prompt size) is a
-        // structure rather than a price on one meter.
         let Value::String(usd) = value else {
             continue;
         };
@@ -533,11 +461,8 @@ mod tests {
     use cairn_models::types::embedding::EmbeddingWidths;
     use cairn_models::types::usage::{BillingUnit, Charge};
 
-    /// A slice of the live `/api/v1/embeddings/models` listing (2026-10-17).
     const EMBEDDINGS: &str = include_str!("testdata/embeddings_models.json");
 
-    /// A slice of the live `/api/v1/models?output_modalities=decisions`
-    /// listing (2026-10-20), verbatim.
     const DECISIONS: &str = include_str!("testdata/decisions_models.json");
 
     fn embed_capabilities(
@@ -564,7 +489,6 @@ mod tests {
         let embeddings = decode_embedding_models(EMBEDDINGS).unwrap();
         let (models, error) = assemble(Ok(chat), Ok(embeddings), Ok(Vec::new()), &[]);
         assert_eq!(error, None);
-        // voyage-code-4 is in both listings: merged, not duplicated.
         assert_eq!(models.len(), chat_count + 3);
         let voyage = model(&models, "voyageai/voyage-code-4");
         assert_eq!(voyage.serves.as_ref().unwrap().len(), 1);
@@ -589,18 +513,14 @@ mod tests {
             Some("0.00000002")
         );
 
-        // OpenRouter is not known to pass `dimensions` through for Qwen: the
-        // family's width, native only.
         let qwen = embed_capabilities(model(&models, "qwen/qwen3-embedding-4b"));
         assert_eq!(qwen.native_dims, Some(2560));
         assert_eq!(qwen.widths, EmbeddingWidths::NativeOnly);
 
-        // A model the family table does not know: width unknown, native only.
         let liquid = embed_capabilities(model(&models, "liquid/lfm-2.5-embedding-350m:free"));
         assert_eq!(liquid.native_dims, None);
         assert_eq!(liquid.validate(), Ok(()));
 
-        // Chat models are untouched.
         assert_eq!(
             model(&models, "anthropic/claude-haiku-5.5").serves,
             Some(ServedVerb::conversation(Wire::OpenAiChatCompletions))
@@ -622,16 +542,13 @@ mod tests {
             Some("embedding models unavailable: HTTP 503; the last listing's embedding models are kept")
         );
         assert_eq!(models.len(), previous.len());
-        // An embedding-only model the chat listing never names is kept.
         assert_eq!(
             embed_capabilities(model(&models, "qwen/qwen3-embedding-4b")).native_dims,
             Some(2560)
         );
-        // A model in both listings keeps its embed verb, once.
         let voyage = model(&models, "voyageai/voyage-code-4");
         assert_eq!(voyage.serves.as_ref().unwrap().len(), 1);
         embed_capabilities(voyage);
-        // Chat models are the fresh listing's.
         assert_eq!(
             model(&models, "anthropic/claude-haiku-5.5").serves,
             Some(ServedVerb::conversation(Wire::OpenAiChatCompletions))
@@ -640,8 +557,6 @@ mod tests {
 
     #[test]
     fn a_failed_chat_listing_answers_nothing_so_the_last_catalog_stands() {
-        // Embedding models alone would replace the chat catalog the refresh
-        // keeps; an empty answer with the error keeps it whole instead.
         let (models, error) = assemble(
             Err("chat down".into()),
             decode_embedding_models(EMBEDDINGS),
@@ -652,7 +567,6 @@ mod tests {
         assert_eq!(error.as_deref(), Some("chat down"));
     }
 
-    /// The catalog a previous refresh kept: every listing, merged.
     fn previous_catalog() -> Vec<DiscoveredModel> {
         let (models, error) = assemble(
             decode_models(LIVE),
@@ -674,9 +588,6 @@ mod tests {
             .collect()
     }
 
-    /// Every decision model serves `decide` over System One and nothing
-    /// else, priced as listed: input per token, output free. TypeSafe's
-    /// chat-listed router stays a chat model.
     #[test]
     fn the_decisions_listing_serves_decide_over_system_one_at_its_listed_prices() {
         let chat = decode_models(LIVE).unwrap();
@@ -746,7 +657,6 @@ mod tests {
             kinds(&models, "typesafe/jev-1.14"),
             vec![(VerbKind::Decide, Wire::SystemOne)]
         );
-        // Both failing are both reported.
         let (_, error) = assemble(
             decode_models(LIVE),
             Err("HTTP 503".into()),
@@ -764,18 +674,11 @@ mod tests {
         );
     }
 
-    /// A listing that ignored its filter would hand back chat models; none of
-    /// them is declared a decision model.
     #[test]
     fn only_entries_that_output_decisions_are_declared_decision_models() {
         assert!(decode_decision_models(LIVE).unwrap().is_empty());
     }
 
-    /// A slice of the live `/api/v1/models` listing (2026-10-15), descriptions
-    /// trimmed, plus OpenRouter's own documented example entry (`openai/gpt-4`),
-    /// the only place `request` is priced. The pure image and embeddings entries
-    /// come from the `output_modalities=image` and `=embeddings` listings, which
-    /// the default listing Cairn reads leaves out.
     const LIVE: &str = include_str!("testdata/models.json");
 
     fn model<'a>(models: &'a [DiscoveredModel], id: &str) -> &'a DiscoveredModel {
@@ -805,7 +708,6 @@ mod tests {
         };
         assert_eq!(family("z-ai/glm-5.3").as_deref(), Some("glm-5"));
         assert_eq!(family("minimax/minimax-m3").as_deref(), Some("minimax-m3"));
-        // No upstream id, no tokenizer: the slug's resemblance is not evidence.
         assert_eq!(family("z-ai/glm-5-turbo"), None);
         assert_eq!(family("anthropic/claude-sonnet-4.5"), None);
         assert_eq!(family("z-ai/glm-5.3-prime"), None);
@@ -841,7 +743,6 @@ mod tests {
             Some("0.000003")
         );
         assert!(model.supported_parameters.contains(&"tools".to_string()));
-        // No architecture: no claim, so the provider-wide declaration applies.
         assert_eq!(model.modalities, None);
         assert_eq!(model.serves, None);
     }
@@ -868,7 +769,6 @@ mod tests {
     {
         let models = decode_models(LIVE).unwrap();
         let conversation = Some(ServedVerb::conversation(Wire::OpenAiChatCompletions));
-        // An image model that also writes text is a chat model that can draw.
         let gemini = model(&models, "google/gemini-3-pro-image");
         assert_eq!(
             gemini.modalities.as_ref().unwrap().output,
@@ -876,7 +776,6 @@ mod tests {
         );
         assert_eq!(gemini.serves, conversation);
         assert_eq!(model(&models, "openai/gpt-audio").serves, conversation);
-        // A pure image model and an embeddings model serve no verb Cairn has.
         for id in [
             "black-forest-labs/flux-3-image-klein",
             "voyageai/voyage-code-4",
@@ -909,7 +808,6 @@ mod tests {
             gemini.usd_per(Charge::Input, image, tokens),
             Some("0.000002")
         );
-        // Output image priced per token: $120 per million.
         assert_eq!(
             gemini.usd_per(Charge::Output, image, tokens),
             Some("0.00012")
@@ -951,8 +849,6 @@ mod tests {
             .unwrap();
         assert!(flux.unplaced.contains_key("image_token"));
 
-        // `overrides` is a list, not a price, so it is skipped rather than
-        // stringified; the one-hour cache write has no meter.
         let haiku = model(&models, "anthropic/claude-haiku-5.5")
             .pricing
             .as_ref()
@@ -972,7 +868,6 @@ mod tests {
     const IMAGE_ENDPOINTS: &str =
         include_str!("../../../../cairn-image-wire/testdata/openrouter/endpoints.json");
 
-    /// The image listing fixture as discovery maps it.
     fn image_models() -> Vec<DiscoveredModel> {
         use cairn_models::image_wire::openrouter::discovery::{
             read_image_models, read_model_endpoints,
@@ -995,7 +890,6 @@ mod tests {
         let mut models = decode_models(LIVE).unwrap();
         let chat_count = models.len();
         let mut images = image_models();
-        // The chat fixture's pure image model, as the image listing reports it.
         let mut klein = images
             .iter()
             .find(|model| model.id == "black-forest-labs/flux.2-klein-4b")
@@ -1027,7 +921,6 @@ mod tests {
         let gemini = model(&models, "google/gemini-3-pro-image");
         let image_verb = gemini.serves.as_ref().unwrap().last().unwrap();
         assert_eq!(image_verb.wire, Wire::OpenRouterImages);
-        // Its chat price stays; nothing the image listing adds displaces it.
         assert_eq!(
             gemini.pricing.as_ref().unwrap().usd_per(
                 Charge::Output,
@@ -1036,13 +929,11 @@ mod tests {
             ),
             Some("0.00012")
         );
-        // The pure image model that served nothing in chat serves image.
         assert_eq!(
             kinds("black-forest-labs/flux-3-image-klein"),
             vec![VerbKind::Image]
         );
         assert_eq!(kinds("black-forest-labs/flux.2-pro"), vec![VerbKind::Image]);
-        // Embeddings still serve nothing.
         assert!(kinds("voyageai/voyage-code-4").is_empty());
     }
 }

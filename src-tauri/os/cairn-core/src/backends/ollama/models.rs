@@ -56,7 +56,6 @@ struct MergedModel {
     sees_images: bool,
     completes: bool,
     embeds: bool,
-    /// The width an embedding model's vectors come back at.
     embedding_width: Option<u32>,
 }
 #[allow(dead_code)]
@@ -181,9 +180,6 @@ fn context_length(info: &serde_json::Map<String, serde_json::Value>) -> Option<i
     info.iter()
         .find_map(|(k, v)| k.ends_with(".context_length").then(|| v.as_i64()).flatten())
 }
-/// An embedding model's output width: `model_info["<arch>.embedding_length"]`,
-/// where `<arch>` is its `general.architecture`. For a chat model the same key
-/// is its hidden size, which is why it is read only for embedding models.
 fn embedding_length(info: &serde_json::Map<String, serde_json::Value>) -> Option<u32> {
     let architecture = info.get("general.architecture")?.as_str()?;
     info.get(&format!("{architecture}.embedding_length"))?
@@ -191,9 +187,6 @@ fn embedding_length(info: &serde_json::Map<String, serde_json::Value>) -> Option
         .and_then(|width| u32::try_from(width).ok())
 }
 
-/// What a model serves: nothing said for a chat model (the provider's
-/// conversation claim applies), and its own claim for one that embeds, so an
-/// embedding-only model never inherits a chat claim.
 fn served(tag: &str, entry: &MergedModel) -> Option<Vec<ServedVerb>> {
     if !entry.embeds {
         return None;
@@ -203,8 +196,6 @@ fn served(tag: &str, entry: &MergedModel) -> Option<Vec<ServedVerb>> {
     } else {
         Vec::new()
     };
-    // Ollama honours `dimensions` and re-normalises what it truncates, so a
-    // Matryoshka family's shorter widths are offered.
     let limits = local_server_limits(
         entry
             .context_window
@@ -235,9 +226,6 @@ fn merge_hosts(hosts: Vec<HostModels>) -> Vec<DiscoveredModel> {
             let is_priority_host = entry.account_ids.is_empty();
             entry.account_ids.push(host.account_id.clone());
             if is_priority_host {
-                // Discovery receives hosts in account priority order. Keep the
-                // advertised runtime metadata aligned with the host routing will
-                // select, while retaining every serving account for failover.
                 entry.context_window = context_length(&show.model_info);
                 entry.supports_tools = show.capabilities.iter().any(|c| c == "tools");
                 entry.sees_images = show.capabilities.iter().any(|c| c == "vision");
@@ -253,8 +241,6 @@ fn merge_hosts(hosts: Vec<HostModels>) -> Vec<DiscoveredModel> {
         .map(|(tag, entry)| DiscoveredModel {
             maker: None,
             serves: served(&tag, &entry),
-            // A GGUF conversion carries its own vocabulary, not guaranteed
-            // identical to the repository's tokenizer.json, so no pin applies.
             availability: None,
             availability_by_verb: Default::default(),
             tokenizer: None,
@@ -276,8 +262,6 @@ fn merge_hosts(hosts: Vec<HostModels>) -> Vec<DiscoveredModel> {
                 vec![]
             },
             router: false,
-            // `vision` is Ollama's word for also reading images; a model gives
-            // text when it completes and vectors when it embeds.
             modalities: Some(Modalities {
                 input: if entry.sees_images {
                     vec![Modality::Text, Modality::Image]
@@ -311,7 +295,6 @@ mod tests {
         }
     }
 
-    /// `/api/show` for an embedding model, as Ollama 0.40 answers it.
     fn embedder(
         capabilities: &[&str],
         architecture: &str,
@@ -372,7 +355,6 @@ mod tests {
         }]);
         assert_eq!(models.len(), 3);
         let find = |id: &str| models.iter().find(|model| model.id == id).unwrap();
-        // A chat model is unchanged: no claim of its own.
         assert_eq!(find("chat").serves, None);
         assert_eq!(
             find("chat").modalities.as_ref().unwrap().output,
@@ -411,7 +393,6 @@ mod tests {
         let served = models[0].serves.as_ref().unwrap();
         let kinds: Vec<_> = served.iter().map(|s| s.verb.kind().as_str()).collect();
         assert_eq!(kinds, ["complete", "session", "embed"]);
-        // An unknown family takes Ollama's width and no shorter ones.
         assert_eq!(embed_capabilities(&models[0]).native_dims, Some(4096));
     }
 
@@ -432,8 +413,6 @@ mod tests {
                 errors: vec![],
             },
         ]);
-        // A tag installed on two hosts stays one selectable model, described by
-        // the highest-priority host's runtime metadata.
         assert_eq!(m.len(), 2);
         let q = m.iter().find(|m| m.id == "qwen").unwrap();
         assert_eq!(q.context_window, Some(32768));
@@ -442,7 +421,6 @@ mod tests {
             q.serving_account_ids,
             vec!["a".to_string(), "b".to_string()]
         );
-        // Serving hosts are typed identity, never smuggled through canonical_slug.
         assert_eq!(q.canonical_slug, None);
 
         let llama = m.iter().find(|m| m.id == "llama").unwrap();

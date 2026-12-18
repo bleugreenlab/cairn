@@ -8,12 +8,8 @@ pub(crate) use cairn_models::wire::openai_compat::conversation::*;
 #[cfg(test)]
 use cairn_session::agent_process::stream::TranscriptJson;
 
-/// Why a wholly empty turn is refused instead of assembled.
 const EMPTY_USER_MESSAGE: &str = "Refusing to start a turn with an empty user message: an empty text block is rejected by the provider and would poison every later replay of this conversation.";
 
-/// Concatenate assembled prompt segments into the full system prompt. This is
-/// byte-identical to what `persist_system_prompt_event` records, so the wire
-/// system message equals the persisted/displayed prompt with no drift.
 pub(crate) fn build_conversation_messages(
     orch: &Orchestrator,
     config: &SessionConfig,
@@ -84,8 +80,6 @@ mod tests {
         .build()
     }
 
-    /// One session, one prior run: the launch prompt that opened the job, then
-    /// the assistant's reply.
     async fn seed_prior_run(db: &LocalDb, launch_type: &str) {
         db.execute_script(
             "
@@ -102,8 +96,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Serialized from the same struct the storage path builds, so the
-        // fixture cannot drift from what actually lands in `data`.
         let event_data = |event_type: &str, content: &str| {
             TranscriptEvent {
                 event_type: event_type.to_string(),
@@ -153,14 +145,6 @@ mod tests {
 
     const THE_TASK: &str = "Fix the panic in the CLI logger before touching anything else.";
 
-    /// A second run on the same session must rebuild a conversation that still
-    /// states the task (CAIRN-3408).
-    ///
-    /// The first request never exercises this path — it carries its prompt
-    /// directly — so a launch prompt missing from replay stays invisible until
-    /// some later turn continues with no idea what it was asked to do. Asserting
-    /// against the old `user` type in the same test proves the reconstruction is
-    /// equivalent, not merely non-empty.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_later_run_replays_the_launch_prompt_it_was_started_on() {
         for launch_type in ["user", crate::transcripts::LAUNCH_EVENT_TYPE] {

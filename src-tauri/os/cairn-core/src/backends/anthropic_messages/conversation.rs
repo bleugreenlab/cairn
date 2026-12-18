@@ -4,7 +4,6 @@ use crate::backends::{SessionConfig, SessionStart};
 use crate::orchestrator::Orchestrator;
 pub(crate) use cairn_models::wire::anthropic_messages::conversation::*;
 
-/// Why a wholly empty turn is refused instead of assembled.
 const EMPTY_USER_MESSAGE: &str = "Refusing to start a turn with an empty user message: an empty content block is rejected by the provider and would poison every later replay of this conversation.";
 
 pub(crate) fn build_conversation_messages(

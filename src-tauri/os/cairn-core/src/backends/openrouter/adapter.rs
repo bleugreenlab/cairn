@@ -1,8 +1,3 @@
-//! The OpenRouter [`WireAdapter`] behind the neutral HTTP turn loop: the api
-//! key, the backend identity, transcript replay into chat messages
-//! (`conversation`), and the chat family configured with OpenRouter's
-//! endpoint, its dialect, and its provider-routing object.
-
 use super::http::{openrouter_headers, provider_extras, Request, CHAT_URL};
 use super::{openrouter_api_key, OPENROUTER_BACKEND_KEY, OPENROUTER_BACKEND_NAME};
 use crate::backends::http_loop::{Connection, WireAdapter};
@@ -14,10 +9,6 @@ use crate::orchestrator::Orchestrator;
 use cairn_models::turn::ChatFamily;
 use serde_json::{Map, Value};
 
-/// The OpenRouter wire adapter. Holds the provider-routing extras resolved
-/// once per turn at construction (it reads settings.yaml, and the call's
-/// admitted retention), so the same object rides every tool-iteration POST
-/// without re-reading settings.
 pub(super) struct OpenRouterAdapter {
     extras: Map<String, Value>,
 }
@@ -55,9 +46,6 @@ impl WireAdapter for OpenRouterAdapter {
             .ok_or_else(|| "OpenRouter API key not configured. Add an OpenRouter API key in Settings → Providers.".to_string())
     }
 
-    /// The routing object always carries `require_parameters`, which is also
-    /// what a schema-constrained request needs: it routes only to providers
-    /// that honor every parameter sent, the schema included.
     fn family(&self, connection: &Connection) -> Result<ChatFamily, String> {
         let api_key = connection
             .api_key
@@ -102,8 +90,6 @@ impl WireAdapter for OpenRouterAdapter {
     }
 
     fn context_window(&self, orch: &Orchestrator, model: &str) -> Option<i64> {
-        // The selected model's real context window, sourced from the discovered
-        // OpenRouter catalog (not a hardcoded assumption).
         orch.context_window_for_context_tokens(OPENROUTER_BACKEND_KEY, Some(model))
     }
 }
@@ -144,8 +130,6 @@ mod tests {
         let body = completion_body(&request, &family).unwrap();
         assert_eq!(body["reasoning"], json!({"effort": "low"}));
         assert!(body.get("reasoningEffort").is_none(), "{body}");
-        // The routing object always requires parameters, which is what keeps a
-        // schema-constrained completion on providers that honour the schema.
         assert_eq!(body["provider"]["require_parameters"], json!(true));
         assert_eq!(
             body["response_format"]["json_schema"]["strict"],
