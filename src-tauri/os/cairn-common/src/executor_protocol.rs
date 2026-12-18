@@ -12168,6 +12168,12 @@ pub struct LearnedResourceEstimate {
 /// executor never parses it from the file, so metrics appear once a machine
 /// runs this build. The runner bounds every reported map again where it
 /// adopts it.
+///
+/// cairn/9914 does not move the number. An executor's slot claim cleans a
+/// returning head with `git reset --hard`, and a fresh slot's failed claim
+/// names the slot and its git diagnostic in the existing refusal
+/// `diagnostic` string. No frame or field changes; an older runner shows the
+/// longer text as it showed the shorter one.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 #[cfg(test)]
