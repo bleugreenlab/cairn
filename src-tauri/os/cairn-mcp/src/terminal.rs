@@ -4452,15 +4452,6 @@ mod terminal_finalize_tests {
         }
     }
 
-    /// A thread session owns terminals, and resolving one is what was broken:
-    /// `write cairn:~/terminal/smoke` from a thread reached a resolver with no
-    /// arm for an owner that has no issue, so the mutation was judged against the
-    /// thread resource itself and rejected.
-    ///
-    /// The target it resolves to must carry the SESSION's job (so the terminal is
-    /// owned by the thread, not orphaned), a real job-keyed working directory,
-    /// and an owner ref that omits the issue coordinate rather than reporting
-    /// issue zero.
     #[tokio::test]
     async fn a_thread_session_resolves_its_own_terminal_target() {
         let db = cairn_core_base::storage::migrated_test_db("term_thread_target.db").await;
@@ -4487,11 +4478,8 @@ mod terminal_finalize_tests {
 
         assert_eq!(target.slug, "smoke");
         assert_eq!(target.job_id.as_deref(), Some(job_id.as_str()));
-        // A thread session carries no branch, so its terminal takes the
-        // branchless residency path and ends up in the project's live checkout;
-        // `materialize_terminal_lease` overwrites this pre-lease cwd with the
-        // cell path, so what matters here is only that resolution produced a
-        // target at all.
+        // WHY: `materialize_terminal_lease` overwrites this pre-lease cwd, so the
+        // test asserts only that resolution produced a target.
         assert!(target.branch.is_none(), "a thread session owns no branch");
         let owner = target.owner_ref.expect("a thread terminal has an owner");
         assert_eq!(owner.job_id.as_deref(), Some(job_id.as_str()));
@@ -4504,8 +4492,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// A terminal addressed on a thread that has never run reports the thread,
-    /// not a missing node under issue zero.
     #[tokio::test]
     async fn a_dormant_threads_terminal_target_names_the_thread() {
         let db = cairn_core_base::storage::migrated_test_db("term_thread_dormant.db").await;
@@ -4526,18 +4512,6 @@ mod terminal_finalize_tests {
             .expect("a thread with no session has no terminal target");
     }
 
-    /// The UI's + menu resolves a terminal from the pane's JOB, and every owner
-    /// a pane can show must come out of it: an issue node, a sub-agent task
-    /// beneath one, and a thread session.
-    ///
-    /// The thread arm is the regression. A thread session job has NULL
-    /// `issue_id` and NULL `execution_id`, so the issue-shaped query this
-    /// resolution used to run dropped it and answered "Job not found" — the
-    /// frontend mutation rejected, the rejection was swallowed, and the menu
-    /// item did nothing at all (CAIRN-3841). The shape it must produce is the
-    /// reserved `(0, 0, thread-name)` coordinate, the very resource the thread's
-    /// own agent gets from `cairn:~/terminal/<slug>`, so both paths address one
-    /// terminal.
     #[tokio::test]
     async fn every_owner_of_a_pane_resolves_its_terminal_resource() {
         let db = cairn_core_base::storage::migrated_test_db("term_resource_for_job.db").await;
@@ -4587,13 +4561,6 @@ mod terminal_finalize_tests {
             "{task:?}"
         );
 
-        // A workflow is a child job for the delegation tree, yet it is addressed
-        // as a node by its own segment. This resolution now says so: deciding
-        // "task" from merely having a parent named a workflow's terminal one way
-        // here and another way in the workflow agent's own cairn:~/terminal.
-        // Both forms resolve back to this same job, and the terminal row is keyed
-        // by (job_id, slug), so what changes is only that one address is now the
-        // single one.
         let workflow = terminal_resource_for_job(&db, "j-flow", "smoke".to_string())
             .await
             .expect("a workflow resolves its terminal");
@@ -4617,14 +4584,11 @@ mod terminal_finalize_tests {
             ),
             "{thread:?}"
         );
-        // The two creation paths must name the same terminal, or a UI create and
-        // an agent read would address different things.
         assert_eq!(
             thread.to_uri(),
             "cairn://p/thr/thread-ux/terminal/smoke",
             "the UI path lands on the address the agent writes"
         );
-        // And it resolves back to the session that owns it.
         let target = resolve_terminal_resource_target(&db, &thread)
             .await
             .expect("the resolved resource round-trips to its owning job");
@@ -4674,9 +4638,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// A terminal on a job's managed branch asks for the job's execution home,
-    /// not a terminal-specific lease: the declaration it presents is the one the
-    /// job's run batches and REPLs present, so all three land in one cell.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn managed_job_terminal_acquisition_declares_the_job_execution_home() {
@@ -4719,8 +4680,6 @@ mod terminal_finalize_tests {
             "a terminal on a job's managed branch joins that job's environment"
         );
         assert_eq!(request.initial_base_commit, expected);
-        // The owner reference is read from the job row, not from whatever the
-        // caller happened to hold, so every surface builds the same attribution.
         assert_eq!(
             request.owner_ref,
             Some(CellOwnerRef {
@@ -4742,9 +4701,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// Every surface of a job must name the same residency, or the two acquirers
-    /// land in separate cells and the shared execution environment stops being
-    /// shared.
     #[tokio::test]
     async fn every_surface_of_a_job_declares_the_same_execution_home() {
         let db = cairn_core_base::storage::migrated_test_db("term_home_convergence.db").await;
@@ -4772,8 +4728,6 @@ mod terminal_finalize_tests {
         .await
         .unwrap();
 
-        // Only the first materialization commit may differ, and it is not part
-        // of residency identity: the two requests name one environment.
         assert_eq!(
             from_run.holder, from_terminal.holder,
             "a moving coordinate must not read as a second environment"
@@ -4799,9 +4753,8 @@ mod terminal_finalize_tests {
         }
     }
 
-    /// Run an async block on a throwaway current-thread runtime. Each call
-    /// creates and drops its own runtime, so the test thread carries no ambient
-    /// runtime between calls — finalize's internal `block_on` then runs safely.
+    // WHY: finalize calls `block_on` internally and panics inside an ambient
+    // runtime, so each call builds and drops its own.
     fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -4825,8 +4778,8 @@ mod terminal_finalize_tests {
         .fixture_compute_budgets()
         .jj_binary_path(test_jj_binary_path())
         .build();
-        // Outside core's own unit tests the fleet starts closed until its
-        // settings are published, as a booting server publishes them.
+        // WHY: outside core's own unit tests the fleet starts closed until its
+        // settings are published.
         orch.fleet
             .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
         orch
@@ -4921,8 +4874,8 @@ mod terminal_finalize_tests {
         .fixture_compute_budgets()
         .jj_binary_path(test_jj_binary_path())
         .build();
-        // Outside core's own unit tests the fleet starts closed until its
-        // settings are published, as a booting server publishes them.
+        // WHY: outside core's own unit tests the fleet starts closed until its
+        // settings are published.
         orch.fleet
             .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
         (orch, emitter)
@@ -5096,12 +5049,7 @@ mod terminal_finalize_tests {
     #[derive(Clone, Copy)]
     enum FakeTerminalStart {
         ImmediateExit,
-        /// Start succeeds and the process keeps running, so a shell-input
-        /// terminal can submit its command line into a live session.
         StaysRunning,
-        /// Like `StaysRunning`, but first records what the terminal's durable row
-        /// already says about itself. Everything committed by the time a process
-        /// exists is everything recovery will have if the host dies here.
         RecordRowAtStart,
         FailStart,
         DeleteBindingBeforeResponse,
@@ -5134,9 +5082,6 @@ mod terminal_finalize_tests {
         )
     }
 
-    /// A terminal an agent job owns. The seeded run identity is what carries the
-    /// agent's fence dial into the spawn; a target left without one models the
-    /// operator's own terminal, which no dial stands behind.
     async fn spawn_and_capture_terminal_process(
         orch: &Orchestrator,
         mut target: TerminalResourceTarget,
@@ -5229,12 +5174,6 @@ mod terminal_finalize_tests {
         assert_eq!(process.launch_command.as_deref(), Some("echo ready"));
     }
 
-    /// An agent's terminal *is* the command it was asked to run: the executor
-    /// receives that command as the shell's own argument, so the keyed process
-    /// dies exactly when the command finishes and reports its real status. Typing
-    /// the command into a shell that survives it — the pre-CAIRN-3153 shape — is
-    /// what left `waitFor … on:"exit"` suspended forever, because the wait
-    /// observes the death of the lifetime process and that shell never died.
     #[tokio::test(flavor = "multi_thread")]
     async fn agent_terminal_binds_its_lifetime_process_to_the_command() {
         let db = cairn_core_base::storage::migrated_test_db("term_mode_agent.db").await;
@@ -5259,9 +5198,6 @@ mod terminal_finalize_tests {
         assert_eq!(process.launch_command.as_deref(), Some("bun test"));
     }
 
-    /// The operator's side of the same seam: an interactive terminal spawns a
-    /// bare shell and gets its command as typed input, so the shell outlives the
-    /// command and hands the human a live prompt back when it finishes.
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_terminal_keeps_the_shell_as_its_lifetime_process() {
         let db = cairn_core_base::storage::migrated_test_db("term_mode_operator.db").await;
@@ -5296,8 +5232,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// A terminal with no command has nothing to bind a lifetime to, so both
-    /// modes are the same bare shell and process exit stays the honest meaning.
     #[tokio::test(flavor = "multi_thread")]
     async fn commandless_terminal_spawns_a_bare_shell_in_either_mode() {
         let db = cairn_core_base::storage::migrated_test_db("term_mode_bare.db").await;
@@ -5315,9 +5249,6 @@ mod terminal_finalize_tests {
         assert!(process.launch_command.is_none());
     }
 
-    /// A restart must re-spawn a terminal the way it was first spawned, and the
-    /// row's `title` — written by, and only by, the interactive creation path — is
-    /// the durable record of which entry point minted it.
     #[test]
     fn persisted_mode_follows_the_creating_entry_point() {
         assert_eq!(
@@ -5366,9 +5297,6 @@ mod terminal_finalize_tests {
         assert!(policy.worktree_writable);
     }
 
-    /// `ask` keeps the project's live checkout read-only, and a user-accepted dev
-    /// command does not re-open it: acceptance widens what a *fenced* spawn may
-    /// touch, never what the live checkout may become.
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_keeps_branchless_live_checkout_read_only_under_ask() {
         let db = cairn_core_base::storage::migrated_test_db("term_policy_readonly.db").await;
@@ -5382,7 +5310,6 @@ mod terminal_finalize_tests {
             "terminalCommands:\n  - name: Dev\n    command: bun dev:instance\n",
         )
         .unwrap();
-        // Shortcuts are read from the project's own trusted checkout.
         orch.db
             .local
             .execute(
@@ -5413,11 +5340,6 @@ mod terminal_finalize_tests {
         assert!(!policy.worktree_writable);
     }
 
-    /// The dial is the whole gate on the fence, including on the project's live
-    /// checkout: an `allow` agent's terminal there gets no fence profile. The
-    /// live checkout used to be confined structurally, regardless of the dial,
-    /// which is one of the surfaces that made `allow` a lie (CAIRN-3227). The
-    /// operator credential boundary is not the dial's to lift.
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_leaves_the_live_checkout_unfenced_under_allow() {
         let db = cairn_core_base::storage::migrated_test_db("term_policy_live_allow.db").await;
@@ -5438,13 +5360,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// A project terminal has no agent run behind it, so there is no dial to
-    /// consult and no fence profile. The seam once reached for the
-    /// read-only-checkout profile purely because the cwd was the live checkout
-    /// (the CAIRN-3119 family). It is still not Cairn's own process: an agent can
-    /// create one and read everything it prints, which is how an agent shell
-    /// read a dev instance's operator credential (cairn/5217), so it carries the
-    /// operator credential boundary.
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_without_a_run_behind_it_is_unfenced_but_floored() {
         let db = cairn_core_base::storage::migrated_test_db("term_policy_no_run.db").await;
@@ -5488,7 +5403,6 @@ mod terminal_finalize_tests {
             "terminalCommands:\n  - name: Dev\n    command: bun dev:instance\n",
         )
         .unwrap();
-        // Shortcuts are read from the project's own trusted checkout.
         orch.db
             .local
             .execute(
@@ -5511,8 +5425,6 @@ mod terminal_finalize_tests {
         let process =
             spawn_and_capture_terminal_process(&orch, target, fence, "bun dev:instance").await;
 
-        // Acceptance lifts the fence for the operator's own command; the
-        // operator credential is not part of what it lifts.
         assert_eq!(process.sandbox_mode, ProcessSandboxMode::CredentialFloor);
         assert!(process.sandbox_policy.is_none());
     }
@@ -5538,19 +5450,14 @@ mod terminal_finalize_tests {
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| value.clone())
         };
-        // Without TERM a shell opens by reporting that it could not set up the
-        // terminal, then guesses a type.
         assert_eq!(value("TERM").as_deref(), Some("xterm-256color"));
         assert_eq!(
             value("CAIRN_RUN_ID").as_deref(),
             Some("run-terminal-policy")
         );
         assert_eq!(value("CAIRN_WORKTREE_BRANCH").as_deref(), Some("branch"));
-        // The vector crosses to whichever machine holds the cell, so it names
-        // Cairn's own keys and nothing else. HOME, CAIRN_HOME, USER, PATH and
-        // the XDG variables are that machine's, supplied by its executor; a
-        // runner value here would override them (the shell's own HOME check
-        // lives with the executor's PTY test).
+        // WHY: HOME, CAIRN_HOME, USER, PATH and XDG come from the executor's
+        // machine, and a runner value here would override them.
         let shipped: Vec<&str> = process.env.iter().map(|(name, _)| name.as_str()).collect();
         let unexpected: Vec<&str> = shipped
             .iter()
@@ -5714,9 +5621,6 @@ mod terminal_finalize_tests {
         }
     }
 
-    /// A cell held by the residency `request` names, so the fleet's acquire-route
-    /// resolution treats a pre-registered fake as the same identity the runner is
-    /// acquiring — letting a test drive a real Acquire.
     fn terminal_slot_for_request(
         request: &ResidencyAcquireRequest,
         path: &std::path::Path,
@@ -5761,9 +5665,6 @@ mod terminal_finalize_tests {
         attach_fake_terminal_executor_signaling_stop(orch, cell, behavior, None)
     }
 
-    // Production terminal tasks precede the test fixture. The runtime-scoped
-    // task census lets an exit test join the otherwise detached cleanup without
-    // mistaking receipt of StopProcess for completion of its caller.
     const TERMINAL_TEST_TASK_BOUNDARY: u32 = line!();
 
     fn attach_fake_terminal_executor_signaling_stop(
@@ -5853,7 +5754,6 @@ mod terminal_finalize_tests {
                         }
                         FakeTerminalStart::RecordRowAtStart | FakeTerminalStart::StaysRunning => {
                             if matches!(behavior, FakeTerminalStart::RecordRowAtStart) {
-                                // The process key IS the terminal's session id.
                                 let observed: Option<String> = db
                                     .query_opt(
                                         "SELECT title FROM job_terminals WHERE session_id = ?1",
@@ -5927,9 +5827,6 @@ mod terminal_finalize_tests {
                             .into_iter()
                             .map(|site| (site.file, site.line))
                             .collect();
-                            // Delivery before StartProcess responds is the race
-                            // that creation must tolerate. A duplicate proves
-                            // finalization and event emission remain idempotent.
                             pool.handle_executor_message(
                                 "colocated",
                                 connection_generation,
@@ -5983,8 +5880,7 @@ mod terminal_finalize_tests {
                 if let ResidencyResult::State { cell: updated } = &result {
                     cell = updated.clone();
                 }
-                // The return value reports a changed snapshot, not acceptance:
-                // Acquire and failed operations can leave the account unchanged.
+                // WHY: the return value reports a changed snapshot, not acceptance.
                 pool.set_executor_snapshot(
                     "colocated",
                     connection_generation,
@@ -6027,19 +5923,14 @@ mod terminal_finalize_tests {
     }
 
     async fn await_settled_terminal_cleanup(stop_seen: tokio::sync::oneshot::Receiver<Vec<u32>>) {
-        // The channel proves the detached cleanup actually ran. Receipt alone
-        // does not prove it has consumed the response and decided about Release.
-        // Census retirement proves that decision is complete, including any
-        // Release response. Each test has its own runtime, so parallel tests
-        // cannot satisfy or delay this condition.
+        // WHY: receiving StopProcess proves nothing; only census retirement of
+        // tasks born during exit delivery proves the detached cleanup decided.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let cleanup_sites = stop_seen.await.expect("executor must observe StopProcess");
             assert!(
                 !cleanup_sites.is_empty(),
                 "cleanup must be live while awaiting StopProcess"
             );
-            // Exclude pre-existing terminal heartbeats: only tasks born during
-            // exit delivery can be the detached cleanup awaiting this response.
             let runtime = tokio::runtime::Handle::current();
             loop {
                 let census = cairn_common::task::snapshot(&runtime, usize::MAX);
@@ -6135,9 +6026,6 @@ mod terminal_finalize_tests {
                 }
             );
 
-            // Reuse the exact acquired fence, not a newly acquired environment.
-            // The fixture invalidates it on Release, so an accidental job
-            // release cannot hide behind a permissive fake refresh response.
             let followup = orch
                 .fleet
                 .operate_residency(
@@ -6182,8 +6070,6 @@ mod terminal_finalize_tests {
         terminal_ownership_lifecycle_case(false).await;
     }
 
-    // Reuse the real logical-checkout and executor transport fixtures above: a
-    // boolean-only test cannot detect a surviving runtime blocking refresh.
     async fn workflow_spawn_transport_case(replace_existing: bool, fail_stop: bool) {
         use cairn_core::internal::backends::workflow_testing::{
             spawn_workflow_process, WorkflowSpawnParams,
@@ -6299,8 +6185,6 @@ mod terminal_finalize_tests {
                         assert!(surviving, "initial dispatch must not stop a process");
                         logged.lock().unwrap().push("StopProcess");
                         stop_seen_tx.take().unwrap().send(()).unwrap();
-                        // Process a second request while stop is held, so a
-                        // fire-and-forget stop cannot masquerade as awaiting it.
                         tokio::select! {
                             result = &mut stop_ack_rx => result.unwrap(),
                             message = receiver.recv() => panic!("operation before stop acknowledgement: {message:?}"),
@@ -6316,7 +6200,6 @@ mod terminal_finalize_tests {
                             surviving = false;
                             cell.occupancy.processes.clear();
                             std::fs::write(&updated_script, new_source).unwrap();
-                            // The old exit must not finalize the replacement.
                             pool.handle_executor_message(
                                 "colocated",
                                 connection_generation,
@@ -6583,8 +6466,6 @@ mod terminal_finalize_tests {
                 .keys()
                 .any(|(candidate, _)| candidate == &residency_holder));
             if project_terminal {
-                // Stopping the last process releases first; creation rollback
-                // also attempts its fenced fallback release with no siblings.
                 assert!(releases.load(AtomicOrdering::SeqCst) > 0);
             } else {
                 assert_eq!(releases.load(AtomicOrdering::SeqCst), 0);
@@ -6641,8 +6522,6 @@ mod terminal_finalize_tests {
             assert_eq!(terminal_row_count(&orch.db.local, "fast").await, 0);
             assert!(orch.pty_state.sessions.lock().unwrap().is_empty());
             if project_terminal {
-                // Stopping the last process releases first; creation rollback
-                // also attempts its fenced fallback release with no siblings.
                 assert!(releases.load(AtomicOrdering::SeqCst) > 0);
             } else {
                 assert_eq!(releases.load(AtomicOrdering::SeqCst), 0);
@@ -6652,8 +6531,6 @@ mod terminal_finalize_tests {
         }
     }
 
-    /// Point project `p` and job `j` at a real jj checkout so a NodeTerminal
-    /// resolves to a managed job terminal on branch `main`.
     async fn seed_managed_job_terminal_checkout(orch: &Orchestrator, checkout: &std::path::Path) {
         seed(&orch.db.local).await;
         init_git_checkout(checkout);
@@ -6734,18 +6611,14 @@ mod terminal_finalize_tests {
             ],
             "the shell must not spawn until the checkout is refreshed to the tip"
         );
-        // The managed cell is a detached-HEAD checkout, so the spawned shell must
-        // carry the job's branch via CAIRN_WORKTREE_BRANCH for branch-keyed
-        // tooling (`bun run changelog`) to resolve it. Pinned at the executor
-        // boundary, mirroring the run path.
         let env = start_process
             .lock()
             .unwrap()
             .clone()
             .expect("StartProcess must carry a process specification")
             .env;
-        // The env block appends over an inherited base (like PATH), so the last
-        // occurrence is the effective value the executor applies.
+        // WHY: the env block appends over an inherited base, so the last
+        // occurrence is the value the executor applies.
         let branch = env
             .iter()
             .rev()
@@ -6759,13 +6632,6 @@ mod terminal_finalize_tests {
         executor.abort();
     }
 
-    /// The crash boundary this reconstruction exists to serve. An operator's
-    /// terminal must be recognizable as one from the moment a process exists,
-    /// because a host that dies mid-spawn leaves recovery nothing but the row.
-    /// Titling the row in a follow-up update after the spawn returned left a
-    /// window where a crash produced a titleless row, which recovery re-spawns as
-    /// a one-shot — replaying the operator's command under `shell -c` and closing
-    /// their terminal when it finished.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn interactive_terminal_row_states_its_mode_before_its_process_exists() {
@@ -6811,11 +6677,6 @@ mod terminal_finalize_tests {
         executor.abort();
     }
 
-    /// The same contract one step later: a restart must re-mint a row that makes
-    /// the same statement as the one it replaces. The re-insert hardcoded a NULL
-    /// title, so an operator's terminal came back titleless even on an ordinary
-    /// recovery — and the next one, reading that row, would take it for an agent
-    /// one-shot and replay their command under `shell -c`.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn restarted_operator_terminal_keeps_its_title_and_its_bare_shell() {
@@ -6851,8 +6712,6 @@ mod terminal_finalize_tests {
         .await
         .expect("creating an operator terminal should succeed");
 
-        // A host restart: the new runner holds no live session for the durable
-        // row, so startup fences it into recovery before reconciling it.
         orch.pty_state.sessions.lock().unwrap().clear();
         crate::terminal_host::prepare_terminal_recovery(&orch)
             .await
@@ -6890,8 +6749,6 @@ mod terminal_finalize_tests {
         executor.abort();
     }
 
-    /// A restart replaces the row and its session, and the terminal still answers
-    /// to the run that created it.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_restarted_terminal_still_names_the_run_that_created_it() {
@@ -6966,10 +6823,6 @@ mod terminal_finalize_tests {
             .unwrap()
     }
 
-    /// The executor a terminal was created with is part of it for as long as it
-    /// lives. Its row carries the selector from the create, and a restart
-    /// re-mints a row that still carries it, so the recovery after that one is
-    /// placed by the same rule.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_terminal_keeps_the_executor_it_was_created_with_across_a_restart() {
@@ -7027,9 +6880,6 @@ mod terminal_finalize_tests {
         );
         executor.abort();
     }
-
-    /// What a restart says where it happened: the machine it came back on, and,
-    /// when honouring the terminal's selector moved its environment, where from.
 
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
@@ -7115,7 +6965,6 @@ mod terminal_finalize_tests {
         assert_eq!(code, Some(0));
         assert!(tail.unwrap_or_default().contains("all done"));
 
-        // A second finalize with a different code must not re-transition the row.
         finalize_terminal_session(
             &orch,
             "s1",
@@ -7136,8 +6985,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// Give job `j` a live agent session + run + active turn so a routed wake has
-    /// a delivery target (mirrors the integration `seed_node`).
     async fn seed_live_turn(db: &LocalDb) {
         db.execute_script(
             "
@@ -7151,12 +6998,6 @@ mod terminal_finalize_tests {
         .unwrap();
     }
 
-    /// The output-wake subscribe must recover an exit that finalize already routed
-    /// (and dropped) before the subscription existed. The caller's pre-persist
-    /// `row` snapshot is stale (`None` here), so ONLY the post-persist status
-    /// re-read can observe the exit. Removing that re-read makes this fail: the
-    /// subscribe would register a watcher on the dead session and return
-    /// `OutputPersisted`, leaving the one-shot subscription unconsumed.
     #[test]
     fn output_wake_reroutes_exit_observed_only_after_persist() {
         let db = block_on(cairn_core_base::storage::migrated_test_db(
@@ -7203,9 +7044,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// The exit-only subscribe has the same recovery obligation: a fast exit that
-    /// was routed-and-dropped before the subscription persisted must be recovered
-    /// by the post-persist re-read, not left as a live `ExitSubscribed`.
     #[test]
     fn exit_wake_reroutes_exit_observed_only_after_persist() {
         let db = block_on(cairn_core_base::storage::migrated_test_db(
@@ -7249,9 +7087,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// A runner-local PTY cannot survive runner replacement. Its durable row and
-    /// one-shot exit subscription do survive, so startup must settle the row and
-    /// replay the exit fact rather than waiting for an event from a dead reader.
     #[test]
     fn startup_reconciles_subscribed_runner_local_terminal_exit() {
         let db = block_on(cairn_core_base::storage::migrated_test_db(
@@ -7310,9 +7145,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// Project terminals are owned by the project row but their exit wake belongs
-    /// to the creating agent job. Canonical-resource reconciliation must bridge
-    /// that ownership split after a runner restart.
     #[test]
     fn startup_reconciles_subscribed_project_terminal_exit() {
         let db = block_on(cairn_core_base::storage::migrated_test_db(
@@ -7360,12 +7192,8 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// Two creates of one slug that each passed the availability read, which
-    /// runs before the insert's transaction. Whichever inserts second, in
-    /// sequence or in a race the unique index settles, must be refused rather
-    /// than delete the first one's running row as if it were a lingering exited
-    /// one (cairn/6166). Looped, from two OS threads: two tasks on one test
-    /// runtime did not interleave these transactions when measured.
+    // WHY: two OS threads, because two tasks on one test runtime did not
+    // interleave these transactions when measured.
     #[test]
     fn racing_creates_of_one_slug_never_delete_the_running_row() {
         use cairn_core_base::storage::RowExt;
@@ -7418,8 +7246,6 @@ mod terminal_finalize_tests {
         }
     }
 
-    /// Reusing a slug must not transfer a prior incarnation's wake to the new
-    /// process. Creation runs this reconciliation before replacing the exited row.
     #[test]
     fn terminal_slug_reuse_retires_previous_incarnation_wake() {
         let db = block_on(cairn_core_base::storage::migrated_test_db(
@@ -7501,9 +7327,6 @@ mod terminal_finalize_tests {
 
     const THREAD_TERMINAL_URI: &str = "cairn://p/p/thread-ux/terminal/origin-watch";
 
-    /// Thread `thread-ux` in project `p`, its session job, and a live turn on
-    /// that session, so a wake routed to the thread persists as a queued message.
-    /// Returns the session job's id.
     async fn seed_live_thread(db: &LocalDb) -> String {
         db.execute_script(
             "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
@@ -7560,9 +7383,6 @@ mod terminal_finalize_tests {
             .any(|sub| sub.source_ref.as_deref() == Some(uri))
     }
 
-    /// The wake level of every terminal-exit message delivered to `job_id`,
-    /// oldest first: `wake` for one that rouses its recipient, `passive` for one
-    /// that only rides along with its next run.
     async fn terminal_exit_wake_levels(db: &LocalDb, job_id: &str) -> Vec<String> {
         db.query_all(
             "SELECT r.wake FROM messages m
@@ -7576,8 +7396,6 @@ mod terminal_finalize_tests {
         .unwrap()
     }
 
-    /// Every terminal-exit wake delivered to `job_id`, oldest first. A routed
-    /// wake is persisted as a direct message addressed to its recipient.
     async fn terminal_exit_messages(db: &LocalDb, job_id: &str) -> Vec<String> {
         db.query_all(
             "SELECT m.content FROM messages m
@@ -7591,11 +7409,6 @@ mod terminal_finalize_tests {
         .unwrap()
     }
 
-    /// The production shape (cairn/4816): a thread's terminal whose row is gone,
-    /// with its subscriber's one-shot exit wake still armed. The reconciler
-    /// parsed thread terminal URIs as a `Thread` path and skipped every one, so
-    /// the wake stayed armed across every restart. Startup must deliver it once,
-    /// saying the terminal was lost, and a second startup must deliver nothing.
     #[test]
     fn startup_settles_absent_thread_terminal_wake_once() {
         let db = block_on(cairn_core_base::storage::migrated_test_db(
@@ -7624,7 +7437,6 @@ mod terminal_finalize_tests {
         assert_eq!(messages.len(), 1, "exactly one exit wake: {messages:?}");
 
         block_on(crate::terminal_host::prepare_terminal_recovery(&orch)).unwrap();
-        // Lost as of now, so the loss is fresh news and wakes its subscriber.
         assert_eq!(
             block_on(terminal_exit_wake_levels(&orch.db.local, &thread_job)),
             vec!["wake".to_string()]
@@ -7638,9 +7450,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// A thread's session with an exited `origin-watch` terminal whose exit
-    /// landed `exited_ago` seconds ago and whose exit wake is still armed.
-    /// Returns the session job.
     fn seed_exited_thread_terminal(orch: &Orchestrator, exited_ago: i64) -> String {
         block_on(seed(&orch.db.local));
         let thread_job = block_on(seed_live_thread(&orch.db.local));
@@ -7660,10 +7469,6 @@ mod terminal_finalize_tests {
         thread_job
     }
 
-    /// The binding no-flood rule (cairn/4816 #2): an exit more than a day old
-    /// when Cairn finally settles it is delivered passively. It is recorded
-    /// where the recipient reads and consumes the one-shot, but wakes nothing,
-    /// so the first startup's backlog of weeks-old exits spends no turns.
     #[test]
     fn startup_settles_a_stale_thread_terminal_exit_passively() {
         let db = block_on(cairn_core_base::storage::migrated_test_db(
@@ -7691,9 +7496,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// The `rs/host` shape: a thread terminal whose row survived as `exited`
-    /// while its exit wake never routed. Startup replays the row's own exit,
-    /// and an exit inside the staleness window wakes its subscriber.
     #[test]
     fn startup_settles_exited_thread_terminal_wake() {
         let db = block_on(cairn_core_base::storage::migrated_test_db(
@@ -7719,8 +7521,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// A terminal owned by job `j` (an issue node) or by the `thread-ux` thread's
-    /// session, as `(owner job, resource, residency fence)`.
     async fn recoverable_terminal_owner(
         orch: &Orchestrator,
         on_thread: bool,
@@ -7764,11 +7564,6 @@ mod terminal_finalize_tests {
         .unwrap()
     }
 
-    /// The loss path behind cairn/4816. Recovery's restart replaced the
-    /// terminal's row, the start failed, and rollback deleted the replacement:
-    /// no row, an armed wake, and a reconcile loop that only logged the failure.
-    /// A restart that cannot start the terminal must instead leave it `exited`
-    /// with the failure as its reason and deliver its exit wake once.
     async fn failed_recovery_restart_case(on_thread: bool, db_name: &str) {
         let db = cairn_core_base::storage::migrated_test_db(db_name).await;
         let orch = test_orchestrator(db);
@@ -7781,13 +7576,10 @@ mod terminal_finalize_tests {
             .expect("the terminal starts");
         subscribe_terminal_exit(&orch.db.local, &job_id, &uri).await;
 
-        // A runner restart: the durable row survives, its session does not.
         orch.pty_state.sessions.lock().unwrap().clear();
         crate::terminal_host::prepare_terminal_recovery(&orch)
             .await
             .unwrap();
-        // The executor comes back holding the environment, but the terminal
-        // will not start in it again.
         executor.abort();
         let (executor, _, _, _) =
             attach_fake_terminal_executor(&orch, fence.clone(), FakeTerminalStart::FailStart);
@@ -7811,7 +7603,6 @@ mod terminal_finalize_tests {
             .collect();
         assert_eq!(watch.len(), 1, "exactly one exit wake: {messages:?}");
 
-        // The settled terminal is history now: another tick delivers nothing.
         crate::terminal_host::reconcile_terminal_lifecycle(&orch)
             .await
             .unwrap();
@@ -7831,9 +7622,6 @@ mod terminal_finalize_tests {
         failed_recovery_restart_case(false, "term_failed_restart_node.db").await;
     }
 
-    /// A failed restart whose row a concurrent restart already replaced settles
-    /// nothing: the live replacement under the slug is that other restart's
-    /// terminal, not the row this one failed to start.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_restart_never_settles_a_live_replacement_under_its_slug() {
         let db =
@@ -7870,9 +7658,6 @@ mod terminal_finalize_tests {
         executor.abort();
     }
 
-    /// A restart that succeeds keeps the terminal's exit wake: the subscription
-    /// is keyed on the terminal's canonical URI, which outlives the session the
-    /// restart replaces, and the restarted process's exit delivers it once.
     #[tokio::test(flavor = "multi_thread")]
     async fn recovered_terminal_keeps_its_exit_wake_across_the_new_session() {
         let db = cairn_core_base::storage::migrated_test_db("term_rearm_keeps_wake.db").await;
@@ -7887,8 +7672,6 @@ mod terminal_finalize_tests {
                 .expect("the terminal starts");
         subscribe_terminal_exit(&orch.db.local, &job_id, &uri).await;
 
-        // Recovery re-adopts a surviving process rather than restarting it.
-        // Model the lost process explicitly so this exercises a new session.
         let stopped = orch
             .fleet
             .operate_residency(
@@ -7922,7 +7705,6 @@ mod terminal_finalize_tests {
             .iter()
             .all(|message| !message.contains("`watch`")));
 
-        // The restarted process exits, delivered as the fleet delivers it.
         let handler = orch
             .pty_state
             .lifetime_handlers
@@ -7958,10 +7740,6 @@ mod terminal_finalize_tests {
         executor.abort();
     }
 
-    /// The re-arm a recovery restart makes after the owner was proven gone: the
-    /// row it replaces already reads `exited`. Creation's slug-reuse reconcile
-    /// used to treat that as a previous incarnation and spend the wake before
-    /// the restarted process existed, leaving it with no subscriber.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovery_restart_does_not_retire_its_own_terminals_wake() {
         let db = cairn_core_base::storage::migrated_test_db("term_rearm_own_wake.db").await;
@@ -8074,11 +7852,6 @@ mod terminal_finalize_tests {
         .is_ok());
     }
 
-    /// Regression: synthetic Cairn messages (fence denials, restart notices) are
-    /// emitted through `emit_terminal_data`, which must tee them into the
-    /// persisted log too — otherwise a post-exit read, which prefers the log over
-    /// `output_tail`, would drop exactly the diagnostic output that explains a
-    /// fence denial.
     #[test]
     fn emit_terminal_data_tees_into_the_log() {
         use cairn_core_base::services::testing::CapturingEmitter;
@@ -8098,10 +7871,8 @@ mod terminal_finalize_tests {
             }
         }
 
-        // Landed in the ring buffer (and hence `output_tail`)...
         let buffered: Vec<u8> = buffer.lock().unwrap().iter().copied().collect();
         assert!(String::from_utf8_lossy(&buffered).contains("Denied by agent fence policy"));
-        // ...and in the retained capture, so a post-exit read still shows it.
         let logged = cairn_core_base::execution_outputs::read_capture(&output_id).unwrap();
         assert!(
             String::from_utf8_lossy(&logged).contains("Denied by agent fence policy"),
@@ -8110,28 +7881,17 @@ mod terminal_finalize_tests {
         cairn_core_base::execution_outputs::remove_capture_file(&output_id);
     }
 
-    /// The disposition of an involuntarily stopped terminal, stated as one rule.
-    /// A terminal someone asked to keep running is started again by the
-    /// substrate when its executor comes back, which is why no surface offers to
-    /// do it by hand — and the rule is bounded, so a terminal that dies of its
-    /// own restart is left stopped rather than started forever.
     #[test]
     fn recovery_answers_an_executor_loss_once_and_then_leaves_the_terminal_stopped() {
         let pty_state = cairn_core_base::services::PtyState::default();
         let terminal = "cairn://p/cairn/1/1/builder/terminal/tests";
 
-        // An ordinary exit is a terminal that finished, not one to start again.
         assert!(!terminal_should_recover(&pty_state, false, terminal));
-        // An executor going away is not the terminal finishing.
         assert!(terminal_should_recover(&pty_state, true, terminal));
 
-        // Once Cairn has started it again, the next involuntary death inside the
-        // settle window is that restart failing, and it stays stopped.
         pty_state.note_terminal_restart(terminal);
         assert!(!terminal_should_recover(&pty_state, true, terminal));
 
-        // A sibling terminal in the same environment is judged on its own
-        // history, not on this one's.
         assert!(terminal_should_recover(
             &pty_state,
             true,
@@ -8139,37 +7899,20 @@ mod terminal_finalize_tests {
         ));
     }
 
-    /// One death can be delivered more than once: the fleet synthesizes a
-    /// process event from every snapshot still carrying the exited entry, and
-    /// the executor reports the exit itself. Only the first delivery finds a
-    /// running row to move, so the danger is that every later one reads its own
-    /// no-op as recovery declining the terminal — and finalizing releases the
-    /// environment, which is the one step of this that cannot be undone: a cell
-    /// handed back to the pool is not something an in-flight restart can
-    /// reclaim. Every answer other than a successful fence therefore has to
-    /// leave the terminal alone.
     #[test]
     fn only_the_delivery_that_fences_a_terminal_may_act_on_it() {
         use crate::terminal_host::TerminalRecovery;
 
-        // The delivery that moves the row owns the outcome.
         assert_eq!(
             exit_disposition(true, Some(Ok(TerminalRecovery::Fenced))),
             ExitDisposition::Recover
         );
 
-        // A second delivery of the same death finds the terminal already
-        // recovering. It must not finalize, must not release the environment
-        // the pending restart starts into, and must not announce a stop that
-        // the first delivery already announced differently.
         assert_eq!(
             exit_disposition(true, Some(Ok(TerminalRecovery::AlreadyRecovering))),
             ExitDisposition::LeaveAlone
         );
 
-        // A database that would not take the fence is answered the same way and
-        // for the stronger reason: a terminal still holding its environment can
-        // be recovered later, one whose environment was released cannot.
         assert_eq!(
             exit_disposition(
                 true,
@@ -8180,15 +7923,11 @@ mod terminal_finalize_tests {
             ExitDisposition::LeaveAlone
         );
 
-        // A row that settled by some other path is genuinely nothing recovery
-        // holds, so the ordinary ending applies.
         assert_eq!(
             exit_disposition(true, Some(Ok(TerminalRecovery::NotRecoverable))),
             ExitDisposition::Finalize
         );
 
-        // An ordinary exit, or a restart that did not hold, never consults
-        // recovery at all: the terminal is over.
         assert_eq!(exit_disposition(false, None), ExitDisposition::Finalize);
     }
 
@@ -8198,8 +7937,6 @@ mod terminal_finalize_tests {
     };
     use cairn_core::internal::fleet::SnapshotReceipt;
 
-    /// The cell an executor advertises for the terminal fixture's environment,
-    /// holding one process at `epoch` in `status`.
     fn cell_holding(
         fence: &ResidencyFence,
         process_key: &str,
@@ -8232,18 +7969,12 @@ mod terminal_finalize_tests {
         }
     }
 
-    /// The fixture environment before any terminal has started in it.
     fn pre_start_cell(fence: &ResidencyFence) -> PersistentCellState {
         let mut cell = test_terminal_slot(fence);
         cell.occupancy.processes.clear();
         cell
     }
 
-    /// Answer one fenced operation from the executor's own state, the way
-    /// `cairn-exec` does: a fence naming no residency here is `NotFound`, one
-    /// naming another epoch or incarnation is `StaleEpoch`, a renewal of a
-    /// residency that is not active is refused, and anything else answers with
-    /// the cell as it is now.
     fn answer_fenced(
         cell: &mut PersistentCellState,
         operation: ResidencyOperation,
@@ -8299,10 +8030,6 @@ mod terminal_finalize_tests {
         ResidencyResult::State { cell: cell.clone() }
     }
 
-    /// A fake executor that keeps one cell's real state and answers fenced
-    /// operations from it, but advertises that state only when the test calls
-    /// [`Self::post`]. Withholding snapshots is how a test leaves the fleet's
-    /// cached advertisement stale while the executor itself moves on.
     struct StatefulExecutor {
         orch: Orchestrator,
         generation: u64,
@@ -8311,13 +8038,10 @@ mod terminal_finalize_tests {
     }
 
     impl StatefulExecutor {
-        /// An executor that ends each resident PTY's output, as every current
-        /// executor does.
         fn attach(orch: &Orchestrator, cell: PersistentCellState) -> Self {
             Self::attach_reporting(orch, cell, true)
         }
 
-        /// An executor built before the output end, which never sends one.
         fn attach_predating_output_end(orch: &Orchestrator, cell: PersistentCellState) -> Self {
             Self::attach_reporting(orch, cell, false)
         }
@@ -8367,7 +8091,6 @@ mod terminal_finalize_tests {
             executor
         }
 
-        /// Deliver one snapshot of the executor's current state.
         fn post(&self) {
             let cell = self.cell.lock().unwrap().clone();
             self.orch.fleet.set_executor_snapshot(
@@ -8381,7 +8104,6 @@ mod terminal_finalize_tests {
             );
         }
 
-        /// Change the executor's own state without advertising it.
         fn mutate(&self, change: impl FnOnce(&mut PersistentCellState)) {
             change(&mut self.cell.lock().unwrap());
         }
@@ -8434,12 +8156,6 @@ mod terminal_finalize_tests {
         .flatten()
     }
 
-    /// The review finding on cairn/4977. The fleet's cached advertisement can
-    /// predate a terminal's start and then stop refreshing while the link stays
-    /// up, so it shows the new process as absent for as long as nothing new
-    /// arrives. Re-reading that same cache is not evidence, however long it
-    /// goes on: only the executor's own fresh answer is. When that answer later
-    /// says the process really is gone, the terminal settles.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stale_pre_start_snapshot_never_settles_a_live_terminal() {
         let db = cairn_core_base::storage::migrated_test_db("term_stale_pre_start.db").await;
@@ -8449,8 +8165,6 @@ mod terminal_finalize_tests {
         let executor = StatefulExecutor::attach(&orch, pre_start_cell(&fence));
         let session_id = spawn_node_terminal(&orch, target, "cargo test --release").await;
 
-        // The executor runs the process; the cached advertisement, taken before
-        // the start and never refreshed, does not show it.
         assert!(
             executor
                 .cell
@@ -8486,8 +8200,6 @@ mod terminal_finalize_tests {
         assert_eq!(exit_reason(&orch.db.local, &session_id).await, None);
         assert!(emitter.events_named("pty-exit").is_empty());
 
-        // Now the process is genuinely gone from the executor, still with no
-        // snapshot to say so.
         executor.mutate(|cell| {
             cell.occupancy.processes.remove(&session_id);
         });
@@ -8504,14 +8216,6 @@ mod terminal_finalize_tests {
         assert_eq!(emitter.events_named("pty-exit").len(), 1);
     }
 
-    /// cairn/4977, replayed. An executor restarts under a running `cargo test`:
-    /// the restarted executor adopts the environment's cell at the next epoch and
-    /// reports the process lost, but only under that new epoch, which the
-    /// terminal's own exit handler (fenced to the epoch it started in) discards.
-    /// Nothing else ever looked at a running row, so the terminal said
-    /// `running` indefinitely and an agent waiting on its exit waited with it.
-    /// The executor's refusal of the terminal's stale fence confirms the loss,
-    /// and the terminal settles with a typed reason that releases the wait.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_terminal_whose_executor_restarted_under_it_settles_as_process_lost() {
         let db = cairn_core_base::storage::migrated_test_db("term_process_lost.db").await;
@@ -8554,8 +8258,6 @@ mod terminal_finalize_tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(!wait.is_finished(), "a running terminal has not exited");
 
-        // The executor restarts: same incarnation, next cell epoch, the
-        // terminal's process reported lost, the cell idle and reclaimable.
         executor.mutate(|cell| {
             cell.cell_epoch += 1;
             cell.lifecycle = PersistentCellLifecycle::Idle;
@@ -8574,8 +8276,6 @@ mod terminal_finalize_tests {
         });
         executor.post();
 
-        // The lost-process event the fleet synthesizes from that snapshot
-        // carries the new epoch and does not reach the terminal. This is the gap.
         assert_eq!(
             read_terminal(&orch.db.local, &session_id).await.0,
             "running",
@@ -8610,7 +8310,6 @@ mod terminal_finalize_tests {
             "the waiting agent is told why: {resolved}"
         );
 
-        // Settling is idempotent: a later pass finds nothing running.
         assert_eq!(
             reconcile_running_terminal_liveness(&orch, &mut watch)
                 .await
@@ -8620,10 +8319,6 @@ mod terminal_finalize_tests {
         assert_eq!(emitter.events_named("pty-exit").len(), 1);
     }
 
-    /// Silence is not death. A process its executor reports running stays
-    /// running however many passes go by with no output, and an executor that
-    /// has merely gone away (its route still recorded, its cells no longer
-    /// advertised) proves nothing either.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_silent_live_terminal_is_never_settled() {
         let db = cairn_core_base::storage::migrated_test_db("term_silent_live.db").await;
@@ -8664,9 +8359,6 @@ mod terminal_finalize_tests {
         assert!(emitter.events_named("pty-exit").is_empty());
     }
 
-    /// A lease the executor gave up, with nothing left to probe: no connected
-    /// executor advertises it and no route records one. Its absence is acted on
-    /// only once it survives two snapshots received after it was first seen.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_released_lease_settles_only_after_fresh_snapshots_agree() {
         let db = cairn_core_base::storage::migrated_test_db("term_lease_gone.db").await;
@@ -8696,7 +8388,6 @@ mod terminal_finalize_tests {
         assert_eq!(read_terminal(&orch.db.local, &session_id).await.0, "exited");
     }
 
-    /// A terminal row as recovery tests read it.
     #[derive(Debug)]
     struct RecoveryState {
         status: String,
@@ -8729,9 +8420,6 @@ mod terminal_finalize_tests {
         .unwrap()
     }
 
-    /// The runner restarts: the new process holds no session, no handler and no
-    /// resident relay context, and startup fences every executor-backed
-    /// terminal into recovery.
     async fn restart_the_runner(orch: &Orchestrator) {
         orch.pty_state.sessions.lock().unwrap().clear();
         orch.pty_state.lifetime_handlers.lock().unwrap().clear();
@@ -8781,12 +8469,6 @@ mod terminal_finalize_tests {
         serde_json::from_str(&resolved).unwrap()
     }
 
-    /// cairn/7082 required 2. After a runner restart the terminal's executor
-    /// comes back having re-adopted its environment under the next epoch, so
-    /// the terminal's fence can never match again. The row settles on the next
-    /// reconcile instead of waiting out the window, through the one settlement
-    /// writer: the clock stays where it was lost, the fence is cleared, and a
-    /// wait on its exit or on its output resolves naming the loss.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovering_terminal_whose_holder_re_epoched_settles_at_once_and_releases_its_waits()
     {
@@ -8811,7 +8493,6 @@ mod terminal_finalize_tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(!on_exit.is_finished() && !on_output.is_finished());
 
-        // The executor restarted too: same incarnation, next epoch.
         executor.mutate(|cell| {
             cell.cell_epoch += 1;
             cell.residency.as_mut().unwrap().phase = ResidencyPhase::AwaitingReclaim;
@@ -8841,9 +8522,6 @@ mod terminal_finalize_tests {
         assert_eq!(output["outcome"], "terminal_exited");
     }
 
-    /// An executor that has not re-advertised yet may still bring the process
-    /// back, so the terminal keeps the whole window, and settles once it closes
-    /// with a reason that says so.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovering_terminal_nobody_re_advertised_keeps_the_window_then_settles() {
         let db = cairn_core_base::storage::migrated_test_db("term_recovering_window.db").await;
@@ -8943,8 +8621,6 @@ mod terminal_finalize_tests {
         restart_the_runner(&orch).await;
         let lost_at = recovery_state(&orch.db.local, "watch").await.lost_at;
 
-        // The advertisement still matches, but the fresh renewal is refused.
-        // A refusal contains no process-liveness verdict.
         executor.mutate(|cell| {
             cell.residency.as_mut().unwrap().phase = ResidencyPhase::AwaitingReclaim;
         });
@@ -8970,10 +8646,6 @@ mod terminal_finalize_tests {
         assert_eq!(executor.cell.lock().unwrap().occupancy.processes.len(), 1);
     }
 
-    /// cairn/7082 required 3. Two terminals share one environment when the
-    /// runner restarts and neither process survives: `auto` is started again;
-    /// `restart: never` is not, and settles with its policy as
-    /// the reason and its last output still readable.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_never_terminal_whose_process_is_gone_settles_while_its_auto_sibling_restarts() {
         let db = cairn_core_base::storage::migrated_test_db("term_never_gone.db").await;
@@ -9000,7 +8672,6 @@ mod terminal_finalize_tests {
         ));
 
         restart_the_runner(&orch).await;
-        // Neither process survived while the runner was away.
         executor.mutate(|cell| {
             cell.occupancy.processes.remove(&proof_session);
             cell.occupancy.processes.remove(&watch_session);
@@ -9017,8 +8688,6 @@ mod terminal_finalize_tests {
             proof.session_id, proof_session,
             "nothing was started for it"
         );
-        // Its last output is kept in its retained record, which says the
-        // capture is incomplete: the process was lost, not seen to exit.
         let record = cairn_core_base::execution_outputs::load_newest_for_terminal_uri(
             &orch.db.local,
             &cairn_uri::build_node_terminal_uri("p", 7, 2, "builder", "proof-7082"),
@@ -9057,10 +8726,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// bug sink #544: teardown released a terminal's row while its process was
-    /// still stopping. The exit that arrives afterwards still finalizes the
-    /// capture, with what was delivered before it, and the record outlives the
-    /// row.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exit_after_teardown_released_the_row_still_finalizes_its_capture() {
         let db = cairn_core_base::storage::migrated_test_db("term_late_exit_capture.db").await;
@@ -9125,9 +8790,6 @@ mod terminal_finalize_tests {
         executor.task.abort();
     }
 
-    /// One resident event for terminal `session`, sent the way an executor
-    /// sends it: through the fleet's ingest, which checks the link and the
-    /// fence, runs the scrubber, and dispatches to the terminal's handler.
     fn deliver(
         orch: &Orchestrator,
         link: u64,
@@ -9183,7 +8845,6 @@ mod terminal_finalize_tests {
         executor.cell.lock().unwrap().occupancy.processes[session].generation
     }
 
-    /// The newest record under `uri` once its capture has settled.
     async fn settled_capture(
         orch: &Orchestrator,
         uri: &str,
@@ -9224,9 +8885,6 @@ mod terminal_finalize_tests {
         String::from_utf8(capture.bytes).unwrap()
     }
 
-    /// An exit that reaches the runner without the stream's end may have
-    /// overtaken the final output, so the capture never claims to be complete,
-    /// and a chunk that straggles in after the exit changes nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exit_that_overtakes_the_end_of_output_is_never_recorded_complete() {
         let db = cairn_core_base::storage::migrated_test_db("term_overtaken_exit.db").await;
@@ -9265,9 +8923,6 @@ mod terminal_finalize_tests {
         assert!(!captured.contains("STRAGGLER"), "{captured:?}");
     }
 
-    /// The control for the output end. An executor built before it never sends
-    /// one, so its missing end proves nothing: the capture's completeness is
-    /// not reported, and it is never recorded `incomplete` for that alone.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_executor_predating_the_output_end_leaves_completeness_unreported() {
         let db = cairn_core_base::storage::migrated_test_db("term_unreported_end.db").await;
@@ -9297,8 +8952,6 @@ mod terminal_finalize_tests {
         assert!(captured_text(&record).contains("OLDER_SENTINEL"));
     }
 
-    /// An exit the executor announced at its drain bound, with the terminal
-    /// still held open, carries that cause by name, not the overtaking one.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exit_at_the_drain_bound_names_the_output_still_open() {
         let db = cairn_core_base::storage::migrated_test_db("term_drain_bound.db").await;
@@ -9337,21 +8990,13 @@ mod terminal_finalize_tests {
         assert_eq!(record.capture, "incomplete");
     }
 
-    /// bug sink #544 end to end. A merge resolves the issue while a test
-    /// terminal is running. The resolution teardown stops it, and the stop's
-    /// reply comes back ahead of the final output and the exit, as it can on a
-    /// real link where replies and process events travel on separate queues.
-    /// Teardown retains the pending capture until exit is proven. The final output
-    /// and exit still land in the retained record, and the URI
-    /// the exit notification names reads the final sentinel.
-    ///
-    /// The subscriber is a node on another, still-active issue: a resolved
-    /// issue's own nodes are not woken, by the attention layer's design.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_teardown_of_a_live_terminal_keeps_its_final_output_at_the_notified_uri() {
         let db = cairn_core_base::storage::migrated_test_db("term_merge_teardown_live.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
+        // WHY: a resolved issue's own nodes are not woken by design, so the
+        // subscriber sits on another, still-active issue.
         orch.db
             .local
             .execute_script(
@@ -9401,8 +9046,6 @@ mod terminal_finalize_tests {
             )
             .await
             .unwrap();
-        // The resolution enrols the issue and settles its resources;
-        // teardown follows it.
         cairn_core::execution::teardown::settle_issue_resources_for_test(
             &orch,
             "i",
@@ -9485,10 +9128,6 @@ mod terminal_finalize_tests {
         assert!(output.contains("FINAL_SENTINEL"), "{output}");
     }
 
-    /// An executor drops what a terminal writes while its link is down. After
-    /// the link comes back, the chunk numbers jump, so the capture says how
-    /// many chunks never arrived instead of claiming to be complete, and
-    /// nothing the old link still carried is taken from it.
     #[tokio::test(flavor = "multi_thread")]
     async fn chunks_lost_while_the_link_was_down_make_the_capture_incomplete() {
         let db = cairn_core_base::storage::migrated_test_db("term_link_gap.db").await;
@@ -9544,7 +9183,6 @@ mod terminal_finalize_tests {
         assert!(!captured.contains("STALE"), "{captured:?}");
     }
 
-    /// A chunk, an end or an exit delivered twice is captured and settled once.
     #[tokio::test(flavor = "multi_thread")]
     async fn events_delivered_twice_are_captured_once() {
         let db = cairn_core_base::storage::migrated_test_db("term_duplicate_events.db").await;
@@ -9589,8 +9227,6 @@ mod terminal_finalize_tests {
         assert_eq!(after.exited_at, record.exited_at);
     }
 
-    /// A capture the disk refused is never recorded complete, whatever the
-    /// stream says.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_capture_the_disk_refused_is_never_recorded_complete() {
         let db = cairn_core_base::storage::migrated_test_db("term_refused_capture.db").await;
@@ -9604,8 +9240,6 @@ mod terminal_finalize_tests {
         let link = executor.generation;
         let uri = cairn_uri::build_node_terminal_uri("p", 7, 2, "builder", "diskfull");
 
-        // The capture's file becomes a directory, so reopening it fails the way
-        // a full or read-only volume would.
         let output_id = live_capture(&orch, &session).unwrap().id;
         let record = cairn_core_base::execution_outputs::load(&orch.db.local, &output_id)
             .await
@@ -9642,11 +9276,6 @@ mod terminal_finalize_tests {
         assert_eq!(record.capture, "incomplete");
     }
 
-    /// verification 3 across a restart. A terminal the executor kept running
-    /// while the runner was away is re-adopted under the record it had, and its
-    /// exit afterwards finalizes that same record: the URI from before the
-    /// restart reads the output from both sides of it. The capture says it may
-    /// have a gap, since the runner heard nothing while it was down.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_terminal_re_adopted_after_a_runner_restart_keeps_one_record_through_its_exit() {
         let db = cairn_core_base::storage::migrated_test_db("term_readopt_retained.db").await;
@@ -9705,12 +9334,6 @@ mod terminal_finalize_tests {
         assert!(output.contains("FINAL_SENTINEL"), "{output}");
     }
 
-    /// `never` forbids a replay, never a survivor. A `restart: never` terminal
-    /// whose executor kept its process running while the runner was away is
-    /// taken back up as it was, under its own session, and nothing is started
-    /// or stopped. When that executor later goes away under it, the terminal
-    /// is finalized with its policy as the reason rather than fenced into
-    /// recovery.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_never_terminal_that_survived_is_re_adopted_and_an_executor_loss_then_ends_it() {
         let db = cairn_core_base::storage::migrated_test_db("term_never_alive.db").await;
@@ -9774,7 +9397,6 @@ mod terminal_finalize_tests {
             ResidentProcessStatus::Running { .. }
         ));
 
-        // The executor goes away under it.
         orch.fleet.handle_executor_message(
             "colocated",
             executor.generation,
@@ -9811,12 +9433,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// The limit re-adoption ships with, by execution's ruling on cairn/7082:
-    /// a fresh runner holds no relay context for a process it did not start, so
-    /// the executor's re-announcement of the survivor's relay is ignored and
-    /// every Cairn call from it is refused as unknown. The process still runs
-    /// and Cairn still owns it. cairn/5689 persists relay contexts; when it
-    /// lands, this call is authorized and this test is flipped to say so.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_re_adopted_terminals_callbacks_are_refused_until_relay_contexts_persist() {
         readopted_relay_refusal(RestartPolicy::Never).await;
@@ -9839,7 +9455,6 @@ mod terminal_finalize_tests {
         let generation = executor.cell.lock().unwrap().occupancy.processes[&session_id].generation;
 
         restart_the_runner(&orch).await;
-        // The executor's next link re-announces the relay it still serves.
         orch.fleet.resident_relays().reattach(
             "colocated",
             executor.generation,
@@ -9903,11 +9518,6 @@ mod terminal_finalize_tests {
         .expect_err("cairn/5689 has not landed: the survivor's relay is unknown");
     }
 
-    /// Review finding on PR #5278. Two terminals share a fence whose cell no
-    /// executor holds once the window has closed. Recovery answers each on its
-    /// own: the first terminal's refused re-materialisation neither stops the
-    /// second nor strips its binding, so both settle with the refusal and no
-    /// row is left recovering where nothing will ever look at it again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_rematerialisation_never_strands_its_sibling() {
         let db = cairn_core_base::storage::migrated_test_db("term_rematerialise_siblings.db").await;
@@ -9957,9 +9567,6 @@ mod terminal_finalize_tests {
         }
     }
 
-    /// A pass that read a recovering row settles that row or nothing: when a
-    /// concurrent restart has already replaced it with a new row under the same
-    /// slug, the pinned settle leaves the replacement running and bound.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pinned_settle_never_touches_the_replacement_under_its_slug() {
         let db = cairn_core_base::storage::migrated_test_db("term_settle_replacement.db").await;
@@ -9999,9 +9606,6 @@ mod terminal_finalize_tests {
         assert_eq!(replacement.residency_holder.as_deref(), Some("job:j"));
     }
 
-    /// Settling is once: a second settle of a row already settled, by either
-    /// pinned entry point, answers false and leaves its reason and its stopped
-    /// clock as the first settle wrote them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_repeated_settle_is_a_no_op() {
         let db = cairn_core_base::storage::migrated_test_db("term_settle_twice.db").await;
@@ -10057,11 +9661,6 @@ mod terminal_finalize_tests {
         assert_eq!(after.exited_at, Some(5));
     }
 
-    /// The ordinary finalizer ends a terminal but leaves it bound to its fence,
-    /// and recovery reads such a row when its executor reports the process
-    /// restartable. When that restart is refused, the refusal is the row's
-    /// reason and the binding is cleared, once: the next pass no longer selects
-    /// the row, so it is never refused, or rewritten, again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_restart_of_an_exited_bound_terminal_settles_it_once() {
         let db = cairn_core_base::storage::migrated_test_db("term_refused_exited_bound.db").await;
@@ -10117,8 +9716,6 @@ mod terminal_finalize_tests {
         assert_eq!(after.exited_at, Some(9));
     }
 
-    /// An exited row no fence binds is no longer recovery's: no settle path
-    /// selects it, and it keeps the reason it ended with.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exited_unbound_terminal_keeps_its_reason_on_every_settle_path() {
         let db = cairn_core_base::storage::migrated_test_db("term_settle_exited_unbound.db").await;
@@ -10185,9 +9782,6 @@ mod terminal_finalize_tests {
         }
     }
 
-    /// Each verdict an advertisement can produce. Only a statement that
-    /// contradicts the terminal being alive is a loss; whatever cannot answer,
-    /// or belongs to recovery, is `Unknown`.
     #[test]
     fn liveness_is_judged_only_from_what_the_executor_states() {
         let (_, fence) = test_terminal_target("tests");
@@ -10211,7 +9805,6 @@ mod terminal_finalize_tests {
             judge_terminal_process(&terminal, &at(7, 2, ResidentProcessStatus::Starting), true),
             TerminalLiveness::Alive
         );
-        // An advertisement from before this generation started proves nothing.
         assert_eq!(
             judge_terminal_process(&terminal, &at(7, 1, running_status()), true),
             TerminalLiveness::Unknown
@@ -10231,8 +9824,6 @@ mod terminal_finalize_tests {
                 exit_code: Some(101)
             })
         );
-        // A same-epoch death the executor blames on losing itself is the
-        // terminal handler's to hand to recovery, which may restart it.
         assert_eq!(
             judge_terminal_process(&terminal, &at(7, 2, exited(true)), true),
             TerminalLiveness::Unknown
@@ -10261,8 +9852,6 @@ mod terminal_finalize_tests {
             })
         );
 
-        // Nothing advertised: a recorded route is a machine that is away, no
-        // route at all is a lease that looks gone.
         assert_eq!(
             judge_terminal_process(&terminal, &[], true),
             TerminalLiveness::Unknown
@@ -10271,14 +9860,11 @@ mod terminal_finalize_tests {
             judge_terminal_process(&terminal, &[], false),
             TerminalLiveness::Lost(ProcessLoss::LeaseGone { executor: None })
         );
-        // An advertisement from an older epoch is not a contradiction.
         assert_eq!(
             judge_terminal_process(&terminal, &at(6, 2, running_status()), true),
             TerminalLiveness::Unknown
         );
 
-        // A retired environment ends a process its record still shows running,
-        // and names the executor's cause; an exit it recorded stays the answer.
         let retired = |status| {
             let mut cell = cell_holding(&fence, "sess", 7, 2, status);
             cell.residency.as_mut().unwrap().retirement = Some("teardown unverified".into());
@@ -10313,10 +9899,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// What the executor's fresh answer to a fenced renewal does with a
-    /// suspicion: its current cell is judged afresh, a refused stale fence or
-    /// an absent residency confirms the loss, and an answer that says nothing
-    /// about the process (unreachable, not active) confirms nothing.
     #[test]
     fn a_fresh_executor_answer_decides_a_suspicion() {
         let (_, fence) = test_terminal_target("tests");
@@ -10400,8 +9982,6 @@ mod terminal_finalize_tests {
             );
         }
 
-        // A retirement is confirmed by the refusal a retired residency gives a
-        // renewal, and survives the husk being swept.
         let retired = ProcessLoss::EnvironmentRetired {
             executor: "bgsrv-ub".into(),
             diagnostic: "teardown unverified".into(),
@@ -10425,8 +10005,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// An unprobeable absence needs two snapshots from every connected
-    /// executor after it was first seen; a link opened since counts from zero.
     #[test]
     fn an_unroutable_loss_waits_for_two_fresh_snapshots_from_every_executor() {
         let receipts = |entries: &[(&str, u64, u64)]| {
@@ -10449,11 +10027,9 @@ mod terminal_finalize_tests {
         assert!(!watch.unroutable_loss_confirmed("t", &receipts(&[("a", 1, 12), ("b", 2, 1)])));
         assert!(watch.unroutable_loss_confirmed("t", &receipts(&[("a", 1, 12), ("b", 2, 2)])));
 
-        // Seen alive in between: the count starts over.
         watch.clear("t");
         assert!(!watch.unroutable_loss_confirmed("t", &receipts(&[("a", 1, 12)])));
         assert!(!watch.unroutable_loss_confirmed("t", &receipts(&[("a", 1, 13)])));
-        // No connected executor can ever vouch for an absence.
         assert!(!watch.unroutable_loss_confirmed("t", &receipts(&[])));
     }
 
@@ -10476,9 +10052,6 @@ mod terminal_finalize_tests {
         .unwrap();
     }
 
-    /// cairn/4537. Delete used to only stop, so an exited terminal could not be
-    /// deleted at all: the stop's binding lookup raised a storage row-conversion
-    /// error, and a same-slug collision could never be cleared.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_an_exited_node_terminal_removes_it() {
         let db = cairn_core_base::storage::migrated_test_db("term_delete_exited_node.db").await;
@@ -10490,7 +10063,6 @@ mod terminal_finalize_tests {
             .await
             .unwrap();
         assert_eq!(terminal_status(&orch.db.local, "t").await, None);
-        // The task's terminal of the same slug belongs to another owner.
         assert_eq!(
             terminal_status(&orch.db.local, "task-t").await.as_deref(),
             Some("running")
@@ -10505,8 +10077,6 @@ mod terminal_finalize_tests {
             .unwrap_err();
     }
 
-    /// A waiter still armed on a terminal's exit when the terminal is removed
-    /// hears how it actually ended, not that Cairn lost it.
     #[tokio::test(flavor = "multi_thread")]
     async fn removing_an_exited_terminal_settles_its_exit_waiter_with_the_real_exit() {
         let db = cairn_core_base::storage::migrated_test_db("term_remove_settles_waiter.db").await;
@@ -10636,8 +10206,6 @@ mod terminal_finalize_tests {
             terminal_status(&orch.db.local, "t").await.as_deref(),
             Some("closing")
         );
-        // Create refuses the slug until the removal completes, so acting on a
-        // closing terminal must not advise creating it again.
         resize_terminal_by_session(&orch, "s1", 80, 24)
             .await
             .unwrap_err();
@@ -10647,9 +10215,6 @@ mod terminal_finalize_tests {
             .unwrap_err();
     }
 
-    /// The first delete keeps the stop-then-read workflow: the process is
-    /// stopped, the row is finalized by the exit like any other end, and only a
-    /// second delete removes it.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_running_terminal_stops_it_and_a_second_delete_removes_it() {
         let db = cairn_core_base::storage::migrated_test_db("term_delete_two_stage.db").await;
@@ -10663,7 +10228,6 @@ mod terminal_finalize_tests {
         delete_terminal_by_resource(&orch, &node_terminal_resource("dev"))
             .await
             .unwrap();
-        // Stopping is not ending: the row waits for the process's exit.
         assert_eq!(
             read_terminal(&orch.db.local, &session_id).await.0,
             "running"
@@ -10693,9 +10257,6 @@ mod terminal_finalize_tests {
         assert_eq!(remaining, None);
     }
 
-    /// The UI's close dropped an exited tab from its cache but left the row, so
-    /// the tab came back on the next refetch: the release it attempted could
-    /// never find a running terminal.
     #[tokio::test(flavor = "multi_thread")]
     async fn closing_an_exited_terminal_tab_removes_its_row() {
         let db = cairn_core_base::storage::migrated_test_db("term_close_exited_tab.db").await;
@@ -10709,9 +10270,6 @@ mod terminal_finalize_tests {
         assert_eq!(terminal_status(&orch.db.local, "t").await, None);
     }
 
-    /// After a host restart a terminal is `recovering` with no live session.
-    /// Deleting it closes it through its persisted fence, which the release
-    /// lookup must accept for the `closing` row the close leaves behind.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_recovering_terminal_closes_it_through_its_persisted_fence() {
         let db = cairn_core_base::storage::migrated_test_db("term_delete_recovering.db").await;
@@ -10756,8 +10314,6 @@ mod terminal_finalize_tests {
         crate::terminal_host::reconcile_terminal_lifecycle(&orch)
             .await
             .unwrap();
-        // A wait on the closed terminal answers rather than polling a row that
-        // is gone: nothing can make it exit now.
         let answered = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
             .await
             .expect("a wait on a closed terminal answers")
@@ -10770,8 +10326,6 @@ mod terminal_finalize_tests {
         );
     }
 
-    /// With its executor away, a recovering terminal's delete fences it as
-    /// `closing` and says the removal finishes when the executor returns.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_recovering_terminal_whose_executor_is_away_leaves_it_closing() {
         let db = cairn_core_base::storage::migrated_test_db("term_delete_recovering_away.db").await;
@@ -10798,16 +10352,11 @@ mod terminal_finalize_tests {
     }
 }
 
-/// A job's terminal cell on a colocated executor that answers every residency
-/// operation, for tests in this crate and in the transport that compose a
-/// terminal's lifecycle through the installed hosts.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod terminal_testing {
     use cairn_core::internal::orchestrator::Orchestrator;
     use std::sync::{Arc, Mutex};
 
-    /// A cell held by job `job`'s residency over the checkout at `repository`,
-    /// with no process in it yet.
     pub fn terminal_cell(
         job: &str,
         repository: &str,
@@ -10867,11 +10416,6 @@ pub mod terminal_testing {
             sticky_until_unix_ms: None,
         }
     }
-    /// Attach a colocated executor reporting `cell`, and answer every residency
-    /// operation that reaches its link the way an executor does: a start puts a
-    /// terminal process named `slug` in the cell, and a stop reports the cell and
-    /// then the process's exit. Each operation is logged by name, a start or stop
-    /// as `StartProcess:<process key>` / `StopProcess:<process key>`.
     pub fn attach_answering_executor(
         orch: &Orchestrator,
         mut cell: cairn_common::executor_protocol::PersistentCellState,
@@ -10984,10 +10528,6 @@ pub mod terminal_testing {
     }
 }
 
-/// A retire of an idle warm process is a release, never a stop of the job's
-/// terminal; an operator Stop is the control that does stop it. These drive the
-/// engine's retire and stop paths, which reach the terminal through the
-/// callback surface this crate implements.
 #[cfg(test)]
 mod release_keeps_terminal_tests {
     use super::terminal_testing::{attach_answering_executor, terminal_cell};
@@ -10997,17 +10537,12 @@ mod release_keeps_terminal_tests {
     };
     use std::sync::Arc;
 
-    /// What retires the idle warm process in
-    /// [`a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session`].
     #[derive(Clone, Copy, Debug)]
     enum IdleRelease {
-        /// A direct retire on these grounds, recorded as this cause.
         Retire(
             cairn_core::internal::orchestrator::lifecycle::RetireGrounds,
             cairn_core::internal::orchestrator::lifecycle::RetireCause,
         ),
-        /// The warm collector's memory eviction, forced by a host with no memory
-        /// available.
         MemoryEviction,
     }
 
@@ -11024,11 +10559,6 @@ mod release_keeps_terminal_tests {
         .await;
     }
 
-    /// cairn/9043: a retire to the idle pipe budget is invisible to the job in
-    /// the same way. The job settles as `complete`, as after any Keep retire of a
-    /// job whose turn finished, never failed or cancelled; nothing reads the exit
-    /// as a loss (no turn is minted for it); its terminal keeps running; and the
-    /// next message resumes the persisted session cold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pipe_budget_retire_is_invisible_and_the_next_message_resumes_the_session() {
         a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
@@ -11050,12 +10580,6 @@ mod release_keeps_terminal_tests {
         .await;
     }
 
-    /// Retiring an idle warm process, under pipe or memory pressure, is a release,
-    /// not a stop. The job's dev-server terminal, bound to a live process on an
-    /// executor, receives no stop and keeps running; the next message is delivered
-    /// through the ordinary continuation and resumes the same persisted session.
-    /// An operator Stop of the same job is the control: it does send the
-    /// terminal's process a stop, and the terminal ends.
     async fn a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
         release: IdleRelease,
         exit_reason: &str,
@@ -11092,9 +10616,6 @@ mod release_keeps_terminal_tests {
         )
         .await;
 
-        // The dev server, started through the terminal spawn path on an executor
-        // holding the job's cell: a live session whose lease names that cell's
-        // process, and the exit handler that settles its row.
         let repository = text(&db, "SELECT repo_path FROM projects WHERE id = ?1", "p")
             .await
             .expect("the project row");
@@ -11176,9 +10697,6 @@ mod release_keeps_terminal_tests {
                 .as_deref(),
             Some(exit_reason)
         );
-        // Nothing reads the exit as a loss: the job settles as complete (its
-        // turn had finished and its process is gone, as after any Keep retire),
-        // the run exited rather than failed, and no turn was minted to report it.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(
             text(&db, "SELECT status FROM jobs WHERE id = ?1", "j")
@@ -11247,7 +10765,6 @@ mod release_keeps_terminal_tests {
             Some("s-j")
         );
 
-        // Nothing the release or the delivery did reached the terminal's process.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(stops().is_empty(), "{:?}", operations.lock().unwrap());
         assert_eq!(
@@ -11262,7 +10779,6 @@ mod release_keeps_terminal_tests {
             .unwrap()
             .contains_key(&terminal));
 
-        // The control: an operator Stop of the resumed run ends the job's work.
         let resumed = text(
             &db,
             "SELECT id FROM runs WHERE job_id = ?1 AND id != 'r-j'",
@@ -11277,8 +10793,6 @@ mod release_keeps_terminal_tests {
         .await
         .unwrap()
         .unwrap();
-        // The Stop's own stop goes out first; the exit it produces settles the
-        // terminal, whose handler then releases the exited process with another.
         let expected = format!("StopProcess:{terminal}");
         let sent = stops();
         assert!(
