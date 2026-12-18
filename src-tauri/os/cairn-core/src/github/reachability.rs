@@ -1,44 +1,16 @@
-//! Whether GitHub can be reached from this machine, as one typed fact.
-//!
-//! A forge call fails in two very different ways. GitHub can answer (a 404, a
-//! merged pull request, a refused push), which is a fact about the forge. Or the
-//! request never reaches GitHub at all (no route, DNS, a connect timeout), which
-//! is a fact about this machine's network and says nothing about the pull
-//! request. Callers that act on the first kind must not mistake the second for
-//! it: an unreachable forge is retried when the route returns, an answer is not.
-//!
-//! [`ForgeUnreachable`] is the second kind. The broker's `send`, through which
-//! every GitHub API call goes, produces it for a transport failure and records
-//! every answer it gets; `git` and `gh`, which reach GitHub as subprocesses, are
-//! read through [`ForgeUnreachable::from_command_failure`]. Errors cross most of
-//! the codebase as `String`s, so the type renders as one fixed sentence and
-//! [`ForgeUnreachable::find_in`] recovers it from any error that carries it.
-//!
-//! The module also keeps the process-wide "the forge answered" signal: the
-//! first answer after a transport failure (or after this process started)
-//! advances [`subscribe`]'s generation, which is what the forge settlement in
-//! `cairn-pr`'s `actions::forge_wait` waits on.
-
 use cairn_core_base::services::TransportKind;
 use std::sync::{LazyLock, Mutex};
 
-/// GitHub could not be reached from this machine. Never an answer from GitHub.
-///
-/// The cause is a fixed phrase chosen by the failure's kind, never the raw
-/// transport text: that text can carry a URL with userinfo or a signed query,
-/// and it is logged where the failure is classified instead.
+// WHY: Transport errors can contain credentials, so user-facing causes come from a fixed vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgeUnreachable {
-    /// This machine's name, so a reader can tell whose route failed.
     pub host: String,
-    /// One of [`CAUSES`].
     pub cause: &'static str,
 }
 
 const OPENING: &str = "GitHub could not be reached from ";
 const CLOSING: &str = "). Nothing was changed on GitHub.";
 
-/// Every cause the sentence may name, one per unreachable transport kind.
 pub const CAUSES: [&str; 5] = [
     "could not connect",
     "the name did not resolve",
@@ -59,8 +31,6 @@ fn phrase(kind: TransportKind) -> Option<&'static str> {
 }
 
 impl ForgeUnreachable {
-    /// The forge being unreachable, if a transport failure of `kind` means
-    /// that. `Other` (TLS, a proxy's refusal, a protocol error) does not.
     pub fn from_kind(kind: TransportKind) -> Option<Self> {
         phrase(kind).map(|cause| Self {
             host: this_host(),
@@ -68,20 +38,14 @@ impl ForgeUnreachable {
         })
     }
 
-    /// A `git` or `gh` failure whose output says it could not reach GitHub,
-    /// or `None` for any other failure (a rejected push, a refused
-    /// credential, an answer from GitHub).
     pub fn from_command_failure(output: &str) -> Option<Self> {
         Self::find_in(output).or_else(|| command_kind(output).and_then(Self::from_kind))
     }
 
-    /// The one sentence every reply about an unreachable forge opens with.
     pub fn sentence(&self) -> String {
         format!("{OPENING}{} ({}{CLOSING}", self.host, self.cause)
     }
 
-    /// The value an error string carries, if it carries [`Self::sentence`]
-    /// with one of the fixed causes.
     pub fn find_in(text: &str) -> Option<Self> {
         let start = text.find(OPENING)? + OPENING.len();
         let rest = &text[start..];
@@ -111,10 +75,6 @@ fn this_host() -> String {
         .unwrap_or_else(|| "this machine".to_string())
 }
 
-/// The transport kind a `git` or `gh` failure reports, read only from lines
-/// that are the tool's own failure to reach a host: curl's (through git),
-/// ssh's, and gh's. Anything else in the output (a server's message, our own
-/// wrapping, a rejected push) is not read, so an answer never matches.
 fn command_kind(output: &str) -> Option<TransportKind> {
     const TOOL_LINES: &[&str] = &[
         "fatal: unable to access '",
@@ -133,9 +93,6 @@ fn command_kind(output: &str) -> Option<TransportKind> {
     })
 }
 
-/// The kind one tool failure line names, most specific first, or `None` for
-/// a tool failure that is not the network's (a certificate problem, a refused
-/// credential).
 fn line_kind(line: &str) -> Option<TransportKind> {
     let has = |needles: &[&str]| needles.iter().any(|needle| line.contains(needle));
     if has(&[
@@ -167,12 +124,9 @@ fn line_kind(line: &str) -> Option<TransportKind> {
 
 #[derive(Default)]
 struct Reach {
-    /// When a transport failure was last seen with no answer since (ms).
     unreachable_since_ms: Option<i64>,
-    /// When GitHub last answered anything (ms).
     last_answered_ms: Option<i64>,
-    /// Whether the next answer advances the generation. True at start, so the
-    /// first answer after a restart settles what an earlier process left held.
+    // WHY: The first answer after restart must release work held by the previous process.
     owed: bool,
 }
 
@@ -190,7 +144,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// A forge call failed for a transport reason.
 pub fn note_unreachable(unreachable: &ForgeUnreachable) {
     let mut reach = REACH
         .lock()
@@ -202,8 +155,6 @@ pub fn note_unreachable(unreachable: &ForgeUnreachable) {
     reach.owed = true;
 }
 
-/// GitHub answered a forge call. The first answer after a failure advances the
-/// generation [`subscribe`] watches.
 pub fn note_answered() {
     let advance = {
         let mut reach = REACH
@@ -222,7 +173,6 @@ pub fn note_answered() {
     }
 }
 
-/// When GitHub last answered a call from this process (Unix milliseconds).
 pub fn last_answered_ms() -> Option<i64> {
     REACH
         .lock()
@@ -230,7 +180,6 @@ pub fn last_answered_ms() -> Option<i64> {
         .last_answered_ms
 }
 
-/// The "the forge answered" generation.
 pub fn subscribe() -> tokio::sync::watch::Receiver<u64> {
     ANSWERED.subscribe()
 }
@@ -239,8 +188,6 @@ pub fn subscribe() -> tokio::sync::watch::Receiver<u64> {
 mod tests {
     use super::*;
 
-    /// Each unreachable kind renders its fixed phrase, round-trips through any
-    /// error that carries it, and `Other` is not unreachable.
     #[test]
     fn each_kind_renders_a_fixed_phrase_and_round_trips() {
         for (kind, cause) in [

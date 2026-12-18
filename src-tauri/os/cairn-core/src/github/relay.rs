@@ -1,12 +1,3 @@
-//! GitHub App webhooks delivered over the install's relay channel.
-//!
-//! [`crate::ingress::sync`] reads the channel and opens each event. A webhook
-//! reaches [`process_event`] one of two ways: through the App's own endpoint
-//! (`/e/:id`, signature-verified by the api), via [`crate::ingress::consume`],
-//! or as a legacy `/hook` event with no endpoint, via [`handle_github_event`].
-//! A mention of the App becomes a route fact, and a branch push reaches the
-//! base-branch sync.
-
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
@@ -35,8 +26,6 @@ pub struct CommentTrigger {
     pub body: String,
 }
 
-/// Maps only newly-created issue comments that explicitly address this app.
-/// GitHub uses `issue_comment` for both issue and pull-request conversation.
 pub fn trigger_for_event(event_type: &str, payload: &Value, app_slug: &str) -> TriggerDecision {
     if event_type != "issue_comment" || payload["action"].as_str() != Some("created") {
         return TriggerDecision::Ignore;
@@ -98,9 +87,6 @@ fn contains_mention(body: &str, app_slug: &str) -> bool {
     .any(|word| word.to_ascii_lowercase() == mention)
 }
 
-/// The issue description a mention becomes: where the comment came from, then
-/// the comment itself. The fact log rebuilds a comment fact's `body` with this
-/// from its stored fields, so the two can never disagree.
 pub(crate) fn comment_context(
     repository: &str,
     kind: &str,
@@ -156,14 +142,10 @@ pub enum ProcessEventOutcome {
     Ignored,
     UnmappedMention,
     Routed,
-    /// A push to one of a repository's branches, handed to the base-branch
-    /// sync in the background, which decides whether the branch is one it
-    /// tracks.
     BranchPush,
 }
 
 impl ProcessEventOutcome {
-    /// How an `ingress_events` row names the outcome.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Ignored => "ignored",
@@ -174,8 +156,6 @@ impl ProcessEventOutcome {
     }
 }
 
-/// The `push` fields the base-branch sync needs, when this is a push that left
-/// a branch (not a tag, not a deletion) at a new commit.
 fn branch_push(event_type: &str, payload: &Value) -> Option<BranchPush> {
     if event_type != "push" || payload["deleted"].as_bool() == Some(true) {
         return None;
@@ -209,22 +189,12 @@ impl BranchPush {
 
 #[derive(Debug, PartialEq, Eq)]
 enum BranchPushOutcome {
-    /// A push to the repository's default branch, with what the checkout pull
-    /// made of it.
     Default(crate::projects::remote::PushRemoteSyncOutcome),
     NoMatchingProject,
-    /// A branch nothing live is cut from: the store's own, and none of the
-    /// sync's business. Cairn's own pushes of agent branches land here.
     Untracked,
-    /// A tracked base branch; the sync was told where origin now points.
-    Observed {
-        project_id: String,
-    },
+    Observed { project_id: String },
 }
 
-/// Map a branch push onto its project and tell the base-branch sync where
-/// origin now points, when the branch is one it tracks. A default-branch push
-/// also fast-forwards the operator's checkout when that is safe.
 async fn handle_branch_push(
     orch: &Orchestrator,
     push: &BranchPush,
@@ -254,7 +224,6 @@ async fn handle_branch_push(
             checkout,
         } = &outcome
         {
-            // Only a reconcile that ran says where the checkout is.
             if let crate::projects::remote::CheckoutAfterPush::Examined(left) = checkout {
                 crate::orchestrator::stranded_checkout::observe(
                     orch,
@@ -316,9 +285,6 @@ async fn handle_branch_push(
     })
 }
 
-/// Handle one App webhook. `origin` is who a mention's fact is from: the
-/// verified GitHub sender for an endpoint delivery, this machine for a legacy
-/// `/hook` one nothing verified.
 pub async fn process_event(
     orch: &Orchestrator,
     event_id: i64,
@@ -328,9 +294,7 @@ pub async fn process_event(
     origin: cairn_core_base::issues::authorship::IssueAuthorship,
 ) -> Result<ProcessEventOutcome, String> {
     if let Some(push) = branch_push(event_type, payload) {
-        // Like minting, the relay's obligation ends at handing the push off:
-        // the checkout pull and store sync run detached, so a slow fetch can
-        // never hold the relay cursor.
+        // WHY: Keep fetches off the relay cursor by handing branch sync off without waiting.
         let orch = orch.clone();
         cairn_common::task::spawn(async move {
             match handle_branch_push(&orch, &push).await {
@@ -380,10 +344,7 @@ pub async fn process_event(
         .await?;
         return Ok(ProcessEventOutcome::UnmappedMention);
     };
-    // Minting is the relay's whole obligation: routes run later, from the
-    // fact log, so a route that fails or hangs cannot stall the relay cursor.
-    // A failed insert still propagates and the event is retried; the source's
-    // dedupe absorbs the retry.
+    // WHY: Commit the fact before advancing the cursor, but dispatch routes separately so they cannot stall it.
     crate::routes::mint(
         orch,
         crate::routes::Mint {
@@ -399,9 +360,6 @@ pub async fn process_event(
     Ok(ProcessEventOutcome::Routed)
 }
 
-/// Handle a GitHub App webhook the relay delivered. `opened` is its opened
-/// payload (`Ok(None)` for the relay's plaintext skip marker), and `app_slug`
-/// is `None` when no App is connected on this install.
 pub(crate) async fn handle_github_event(
     orch: &Orchestrator,
     event: &RelayEvent,
@@ -638,7 +596,6 @@ mod tests {
         let mut git = MockGitClient::new();
         git.expect_remote_get_url()
             .returning(|_| Ok("git@github.com:acme/repo.git".into()));
-        // A dirty operator checkout is left alone; the store sync still runs.
         git.expect_status()
             .returning(|_| Ok(" M src/lib.rs".into()));
         git.expect_fetch_origin_branch()
@@ -680,8 +637,6 @@ mod tests {
             state.remote_tip_source,
             Some(crate::orchestrator::base_branch_sync::Source::Push)
         );
-        // The store has not taken the pushed tip, so a pull request may have
-        // merged outside Cairn: the sync asks the pull-request host to read it.
         outside_reads.expect_read("proj", "main").await;
 
         let unmapped = branch_push("push", &push("refs/heads/main", "other/repo")).unwrap();
@@ -692,7 +647,6 @@ mod tests {
             )
         );
 
-        // An agent branch nothing is cut from is the store's own business.
         let untracked = branch_push("push", &push("refs/heads/agent/solo", "acme/repo")).unwrap();
         assert_eq!(
             handle_branch_push(&orch, &untracked).await.unwrap(),
@@ -700,8 +654,6 @@ mod tests {
         );
         assert_eq!(orch.base_branch_sync.snapshot("proj", "agent/solo"), None);
 
-        // A parent's integration branch with a live child is tracked: the
-        // push reaches the sync for that branch.
         db.execute(
             "INSERT INTO jobs (id, project_id, status, branch, base_branch, created_at, updated_at)
              VALUES ('child', 'proj', 'running', 'agent/child', 'agent/parent', 1, 1)",
@@ -727,8 +679,6 @@ mod tests {
         outside_reads.expect_read("proj", "agent/parent").await;
     }
 
-    /// A default-branch push through the App's endpoint reaches the
-    /// base-branch sync, and its row says so without keeping the body.
     #[tokio::test]
     async fn a_default_branch_push_through_the_app_endpoint_reaches_the_sync() {
         use cairn_core_base::services::testing::MockGitClient;

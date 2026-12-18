@@ -1,10 +1,3 @@
-//! Channel ledger, admission, presence, and router wake state.
-//!
-//! Shared contracts and Telegram/Discord transport live in `cairn-channels`.
-//! Provider supervision, the router, and the Discord and iMessage surfaces run
-//! above the engine in `cairn_mcp::channels`, reading and writing the state
-//! this module owns.
-
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use std::{
@@ -36,52 +29,26 @@ pub fn wake_discord_surfaces() {
     discord_surface_wake().notify_one();
 }
 
-/// The Discord surface reconciler's wake.
 pub fn discord_surface_wake() -> &'static tokio::sync::Notify {
     DISCORD_SURFACE_WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
-/// The Discord admission loop's retry wake.
 pub fn discord_admission_wake() -> &'static tokio::sync::Notify {
     DISCORD_ADMISSION_WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
-/// The Telegram admission loop's retry wake.
 pub fn telegram_admission_wake() -> &'static tokio::sync::Notify {
     TELEGRAM_ADMISSION_WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
-/// The iMessage admission loop's retry wake.
 pub fn imessage_admission_wake() -> &'static tokio::sync::Notify {
     IMESSAGE_ADMISSION_WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
-// ── Router wakes ──
-//
-// A router sweeps when something it reads has moved or when something it owes
-// falls due, and otherwise sleeps out a slow safety net. These are the
-// "something moved" half for the channel ledger: each write a sweep must act on
-// bumps an epoch and wakes the routers that read it, and a woken router
-// compares epochs to learn which of its steps are dirty.
-//
-// Two rules make that safe. An announcement is made only after the write has
-// committed, so the router it wakes reads the new row rather than consuming the
-// wake on the old one. And a router records the epochs it is about to satisfy
-// BEFORE it reads, so a write landing mid-sweep leaves the epoch ahead of what
-// the router recorded and earns one more sweep.
-//
-// Everything here is in-process and keyed by the ledger database's handle
-// instance, which is what both the writers and the routers hold. A writer in
-// another process would reach the routers only through the gate-input frames
-// and, failing those, the safety net.
-
-/// One ledger database's announcement state.
 #[derive(Default)]
 struct LedgerSignals {
     binding: AtomicU64,
     ask_action: AtomicU64,
-    /// Outbound work every channel owes, such as cleanup fanned out from one
-    /// resolution; a router's outbound epoch is this plus its own channel's.
     outbound_all: AtomicU64,
     outbound: Mutex<HashMap<String, u64>>,
     routers: Mutex<HashMap<&'static str, Arc<tokio::sync::Notify>>>,
@@ -121,14 +88,12 @@ fn ledger_signals(db: &cairn_core_base::storage::LocalDb) -> Arc<LedgerSignals> 
         .clone()
 }
 
-/// A committed write to `channel_conversation_binding` on this ledger.
 pub(crate) fn announce_binding_change(db: &cairn_core_base::storage::LocalDb) {
     let signals = ledger_signals(db);
     signals.binding.fetch_add(1, Ordering::AcqRel);
     signals.wake_all();
 }
 
-/// Committed outbound work `channel`'s sweep owes: a pending message or route.
 pub(crate) fn announce_outbound(db: &cairn_core_base::storage::LocalDb, channel: &str) {
     let signals = ledger_signals(db);
     *signals
@@ -140,23 +105,18 @@ pub(crate) fn announce_outbound(db: &cairn_core_base::storage::LocalDb, channel:
     signals.wake(channel);
 }
 
-/// Committed outbound work any channel may owe.
 pub fn announce_outbound_all(db: &cairn_core_base::storage::LocalDb) {
     let signals = ledger_signals(db);
     signals.outbound_all.fetch_add(1, Ordering::AcqRel);
     signals.wake_all();
 }
 
-/// A committed claim on an ask's domain action. `channel_ask_action` is not
-/// channel-scoped, so every router on the ledger may be the one to run it.
 pub(crate) fn announce_ask_action(db: &cairn_core_base::storage::LocalDb) {
     let signals = ledger_signals(db);
     signals.ask_action.fetch_add(1, Ordering::AcqRel);
     signals.wake_all();
 }
 
-/// Operator presence is process state, so its change reaches every router on
-/// every ledger.
 fn announce_presence_change() {
     PRESENCE_EPOCH.fetch_add(1, Ordering::AcqRel);
     let all = LEDGER_SIGNALS
@@ -171,7 +131,6 @@ fn announce_presence_change() {
     }
 }
 
-/// The announcement epochs one router reads, as of one instant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WakeEpochs {
     pub presence: u64,
@@ -180,13 +139,7 @@ pub struct WakeEpochs {
     pub ask_action: u64,
 }
 
-/// One router's registration: its own wake, which every announcement it reads
-/// notifies, and the epochs that say which announcement it was.
-///
-/// The wake is the router's own `Notify`, with exactly one waiter, so
-/// `notify_one`'s stored permit means an announcement made while the router is
-/// mid-sweep is kept for its next wait rather than lost. A single process-wide
-/// `Notify` cannot do this for several routers: `notify_one` wakes one of them.
+// WHY: Each router needs its own stored wake permit so work arriving mid-sweep is not lost.
 pub struct RouterWake {
     signals: Arc<LedgerSignals>,
     provider: &'static str,
@@ -194,7 +147,6 @@ pub struct RouterWake {
 }
 
 impl RouterWake {
-    /// Registers `provider`'s router on `db`, replacing any earlier registration.
     pub fn register(db: &cairn_core_base::storage::LocalDb, provider: &'static str) -> Self {
         let signals = ledger_signals(db);
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -231,7 +183,6 @@ impl RouterWake {
         self.notify.clone()
     }
 
-    /// Wakes this router alone: its own tasks changed what it owes.
     pub fn signal(&self) {
         self.notify.notify_one();
     }
@@ -245,10 +196,6 @@ pub fn retry_telegram_admission() {
     telegram_admission_wake().notify_waiters();
 }
 
-/// How the running provider would fit a notification: the characters its
-/// renderer would cut from `body` under `context_header` (zero when it arrives
-/// whole), and its declared message limit. `None` when the provider is not
-/// running.
 pub fn provider_notify_fit(
     provider_id: &str,
     context_header: &str,
@@ -289,8 +236,6 @@ struct DesktopActivityState {
     last_sample: Option<DesktopPresenceSample>,
 }
 
-/// The clock desktop presence ages on: tokio's, so the router's presence
-/// deadline and the ageing it waits for agree, and both honour paused time.
 type PresenceClock = tokio::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
@@ -304,23 +249,12 @@ fn desktop_activity_state() -> &'static Mutex<DesktopActivityState> {
     DESKTOP_ACTIVITY_STATE.get_or_init(|| Mutex::new(DesktopActivityState::default()))
 }
 
-/// Records activity observed by the desktop app. The runner owns the timestamp
-/// so callers cannot forge freshness with a client clock.
-///
-/// The wake is emitted for a CHANGE in inferred presence, not for the report.
-/// The desktop beacon reports every five seconds for as long as the app is open,
-/// and almost every one of those samples says exactly what the last one said;
-/// waking every channel sweep on each of them made the sweep loops' presence arm
-/// permanently ready, which doubles the sweep rate at idle and removes the sleep
-/// entirely once a sweep runs longer than its own cadence (CAIRN-4208).
 pub fn report_desktop_presence(idle_seconds: u64, locked: bool) {
     let now = PresenceClock::now();
     let changed = {
         let mut state = desktop_activity_state()
             .lock()
             .expect("desktop activity state lock poisoned");
-        // Both sides are inferred at the same instant, so this compares the
-        // sample rather than the ageing of the previous one.
         let before = desktop_inferred_presence(state.last_sample, now);
         state.last_sample = Some(DesktopPresenceSample {
             sampled_at: now,
@@ -334,8 +268,6 @@ pub fn report_desktop_presence(idle_seconds: u64, locked: bool) {
     }
 }
 
-/// Forgets the desktop's last activity sample, which is process state a test
-/// that reports one must not leave behind.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn clear_desktop_presence() {
     desktop_activity_state()
@@ -344,21 +276,13 @@ pub fn clear_desktop_presence() {
         .last_sample = None;
 }
 
-/// When resolved presence can next change with no event to announce it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceTransition {
-    /// Only an announced event changes it: a pinned mode, a locked screen, or
-    /// desktop activity that has already aged to away.
     Announced,
-    /// The last desktop sample ages from present to away after this long.
     After(Duration),
-    /// Presence comes from the provider's own fallback, which announces
-    /// nothing, so a caller that depends on it has to look again.
     Unannounced,
 }
 
-/// The time-driven half of presence. [`resolve_presence`] adds nothing to it:
-/// a pinned mode holds until it is set again, which announces.
 pub fn presence_transition() -> PresenceTransition {
     let mode = presence_state()
         .lock()
@@ -410,9 +334,6 @@ pub struct OperatorPresenceStatus {
     pub presence: OperatorPresence,
 }
 
-/// Returns the runner's single resolved presence truth without requiring a
-/// channel runtime. A missing provider fails closed to away unless the operator
-/// has explicitly pinned active, so presence consumers always have a state.
 pub async fn operator_presence_status() -> OperatorPresenceStatus {
     let runtime = runtime_slot()
         .lock()
@@ -449,7 +370,6 @@ pub fn clear_admission_state(provider: &'static str) {
     set_admission_state(provider, None);
 }
 
-/// A provider's admission state while it has no running runtime.
 pub fn admission_state(provider: &str) -> Option<(&'static str, String)> {
     admission_state_slot()
         .lock()
@@ -466,17 +386,9 @@ fn router_blocker_slot() -> &'static Mutex<HashMap<&'static str, String>> {
     ROUTER_BLOCKERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// What one provider withheld from the operator on its last routing pass,
-/// because a live agent watcher was already answerable for it (CAIRN-4732).
-///
-/// Recorded by the routing pass rather than recomputed for a status read: the
-/// pass has already asked the answerability predicate, and asking it a second
-/// time from the status surface would be a second copy of the one thing this
-/// feature keeps in one place.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HeldAsks {
     pub count: i64,
-    /// When the longest-held of them was raised to its holder.
     pub oldest_held_at: Option<i64>,
 }
 
@@ -484,7 +396,6 @@ fn held_asks_slot() -> &'static Mutex<HashMap<&'static str, HeldAsks>> {
     HELD_ASKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// What `provider`'s last routing pass held for a live agent watcher.
 pub fn held_asks(provider: &str) -> HeldAsks {
     held_asks_slot()
         .lock()
@@ -507,7 +418,6 @@ pub fn set_held_asks(provider: &'static str, count: i64, oldest_held_at: Option<
         );
 }
 
-/// Why `provider`'s router last failed to route, if it did.
 pub fn router_blocker(provider: &str) -> Option<String> {
     router_blocker_slot()
         .lock()
@@ -564,7 +474,6 @@ fn runtime_slot() -> &'static Mutex<HashMap<&'static str, Arc<dyn ChannelProvide
     CHANNEL_RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Records `runtime` as `provider`'s running channel.
 pub fn install_runtime(provider: &'static str, runtime: Arc<dyn ChannelProvider>) {
     runtime_slot()
         .lock()
@@ -572,7 +481,6 @@ pub fn install_runtime(provider: &'static str, runtime: Arc<dyn ChannelProvider>
         .insert(provider, runtime);
 }
 
-/// Forgets `provider`'s running channel.
 pub fn remove_runtime(provider: &str) {
     runtime_slot()
         .lock()
@@ -580,7 +488,6 @@ pub fn remove_runtime(provider: &str) {
         .remove(provider);
 }
 
-/// `provider`'s running channel, when one is installed.
 pub fn running_runtime(provider: &str) -> Option<Arc<dyn ChannelProvider>> {
     runtime_slot()
         .lock()
@@ -589,10 +496,6 @@ pub fn running_runtime(provider: &str) -> Option<Arc<dyn ChannelProvider>> {
         .cloned()
 }
 
-/// Whether a send on `provider_id` can reply natively now: the running
-/// provider's own answer, or, with none running, whether the provider ever can
-/// without a bridge to prove (Discord and Telegram always; iMessage only
-/// through its IMCore bridge, which an absent runtime has not shown).
 pub fn native_reply(provider_id: &str) -> bool {
     let runtime = runtime_slot()
         .lock()
@@ -605,7 +508,6 @@ pub fn native_reply(provider_id: &str) -> bool {
     }
 }
 
-/// Registers `runtime` as `provider`'s running channel until the guard drops.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn register_test_runtime(
     provider: &'static str,
@@ -665,7 +567,6 @@ fn resolve_presence(
     }
 }
 
-/// The operator's pinned presence mode.
 pub fn operator_presence_mode() -> OperatorPresenceMode {
     presence_state()
         .lock()
@@ -716,9 +617,6 @@ pub async fn operator_presence(provider: Option<&dyn ChannelProvider>) -> Operat
     )
 }
 
-/// The fields of a `channel_message` fact that the status row can know without
-/// a message: what every unaddressed message in the conversation carries. A
-/// clause key names its field directly or as `<field>Prefix`.
 const AMBIENT_STATUS_FIELDS: &[&str] = &[
     "fact",
     "presence",
@@ -730,10 +628,6 @@ const AMBIENT_STATUS_FIELDS: &[&str] = &[
     "target",
 ];
 
-/// The enabled routes in `project`'s scope whose triggers take an unaddressed
-/// message in this ambient conversation, under either operator presence. A
-/// clause's conditions on per-message fields (sender, text, ...) are assumed
-/// satisfiable: such a route consumes some of the channel's messages.
 pub async fn ambient_consuming_routes(
     orch: &crate::orchestrator::Orchestrator,
     provider_id: &str,
@@ -868,7 +762,6 @@ pub use cairn_channels::{
     StateCardMessage,
 };
 
-/// Ensure the provider projection for a new top-level thread when Discord is enabled.
 pub async fn ensure_discord_thread_surface(
     orch: &crate::orchestrator::Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -908,10 +801,6 @@ mod tests {
         wake.notify().notified().await;
     }
 
-    /// A presence change wakes EVERY router. The wake used to be one
-    /// process-wide `Notify` signalled with `notify_one`, which three provider
-    /// loops all waited on, so a change woke one provider and left the others
-    /// to their timers.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn a_presence_change_reaches_every_router() {
@@ -935,9 +824,6 @@ mod tests {
         set_operator_presence_mode(OperatorPresenceMode::Auto);
     }
 
-    /// A ledger announcement wakes only the routers that read it: the outbound
-    /// epoch is per channel, and nothing crosses to another ledger. Serialized
-    /// with the presence tests because a presence change wakes every router.
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn ledger_announcements_wake_only_the_routers_that_read_them() {

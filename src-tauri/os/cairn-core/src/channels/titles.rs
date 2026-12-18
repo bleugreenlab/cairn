@@ -1,12 +1,3 @@
-//! The name a provider gives a conversation, fetched from the provider and
-//! cached in this process.
-//!
-//! A conversation's label is derived when it is read and never stored on a
-//! row. Telegram's chat title lives only on Telegram, so it is fetched through
-//! the running provider (`getChat`) and held here for [`TITLE_TTL`]; a rename
-//! shows within that window. A provider that names nothing, fails, or times
-//! out is cached too, so a failing lookup is not retried on every read.
-
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
@@ -15,19 +6,14 @@ use std::{
 
 use super::{ChannelProvider, ConversationProvider};
 
-/// How long a fetched title stands before it is fetched again.
 const TITLE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Bounds the provider call, which runs inside a resource read.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// A title is one line of at most this many characters.
 const MAX_TITLE_CHARS: usize = 64;
 
-/// A fetched title (or its absence) and when it was fetched.
 type Fetched = (Option<String>, Instant);
 
-/// Fetched titles by `(provider, conversation)`.
 pub(crate) struct ConversationTitles {
     ttl: Duration,
     seen: Mutex<HashMap<(String, String), Fetched>>,
@@ -47,9 +33,6 @@ impl ConversationTitles {
         }
     }
 
-    /// `conversation`'s title on `provider`: the cached one while it stands,
-    /// otherwise asked of `runtime` and cached. `None` without a runtime, and
-    /// that absence is not cached, so the title appears once the provider runs.
     pub(crate) async fn get(
         &self,
         provider: &str,
@@ -90,7 +73,6 @@ impl ConversationTitles {
     }
 }
 
-/// The first line, trimmed, cut to [`MAX_TITLE_CHARS`]; `None` when empty.
 fn sanitize(title: &str) -> Option<String> {
     let line = title.lines().next().unwrap_or_default().trim();
     (!line.is_empty()).then(|| line.chars().take(MAX_TITLE_CHARS).collect())
@@ -98,9 +80,6 @@ fn sanitize(title: &str) -> Option<String> {
 
 static TITLES: OnceLock<ConversationTitles> = OnceLock::new();
 
-/// The title the running provider gives `conversation`, for its label. Only a
-/// Telegram label carries one: a Discord channel is named by its Cairn binding
-/// and an iMessage conversation by its handle.
 pub async fn conversation_title(
     provider: ConversationProvider,
     conversation: &str,
@@ -119,7 +98,6 @@ pub async fn conversation_title(
         .await
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -129,8 +107,6 @@ pub mod testing {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
-    /// A running provider that names every conversation `title`, counts the
-    /// asks, and replies natively when `native_reply` says so.
     pub struct TitledProvider {
         pub title: Option<String>,
         pub asks: AtomicUsize,

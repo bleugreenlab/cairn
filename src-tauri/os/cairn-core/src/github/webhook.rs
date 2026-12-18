@@ -1,28 +1,3 @@
-//! The GitHub App's webhook, pointed at a verified install-scoped endpoint.
-//!
-//! GitHub reveals an App's webhook secret only at manifest conversion, so the
-//! manifest still registers the legacy `/relay/hook/:channel` URL, where
-//! nothing checks a signature. [`ensure`] then mints a `github` endpoint
-//! scoped to no project under the install's relay channel, with the App's
-//! own webhook secret as the endpoint's provider secret, and repoints the
-//! App's webhook at it (URL and secret together), so the api verifies every
-//! delivery's `X-Hub-Signature-256` before it is stored. [`maintain`] runs it
-//! at startup and again whenever the App or the channel changes: the
-//! endpoint is derived state, and an install that loses it gets it back.
-//!
-//! The endpoint's name carries the App's id (`github-app-<id>`). Connecting
-//! again creates a new App with a new secret, so it gets a new endpoint and
-//! the old App's is revoked, rather than keeping one that verifies with a
-//! secret nothing signs with any more.
-//!
-//! Only an install talking to a public (https) api ever moves the App's
-//! webhook ([`Repoint::for_relay`]): a dev instance on a local api mints, and
-//! leaves a real App alone.
-//!
-//! The secret has one home, `github_app.webhook_secret`. It is registered for
-//! scrubbing under the endpoint's credential reference and never copied into
-//! the keychain: GitHub already holds it, so there is nothing to Copy.
-
 use std::time::Duration;
 
 use base64::Engine;
@@ -33,36 +8,24 @@ use crate::ingress::{channel, custody, endpoints, EndpointRecord};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::services::HttpClient;
 
-/// The api's ceiling. GitHub does not retry a delivery refused with a 429.
 const RATE_PER_MIN: i64 = 600;
-/// The api's ceiling, and GitHub's own cap on a webhook payload is larger, so
-/// nothing smaller is safe.
 const MAX_BODY_BYTES: i64 = 1 << 20;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MIN_RETRY: Duration = Duration::from_secs(60);
 const MAX_RETRY: Duration = Duration::from_secs(60 * 60);
-/// How long a settled maintainer waits before checking again with nothing to
-/// wake it: the api accepting a rejected channel again, or a webhook URL
-/// edited by hand in GitHub, sends no signal.
 const RECHECK: Duration = Duration::from_secs(60 * 60);
 
-/// What [`ensure`] found or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ensured {
-    /// No App is connected.
     NoApp,
-    /// The api rejects the install's channel, so nothing can be minted on it.
     ChannelRejected,
-    /// The App's endpoint exists; `repointed` when the App's webhook was
-    /// changed to it on this run.
     Pointed {
         endpoint_id: String,
         repointed: bool,
     },
 }
 
-/// The App's endpoint name.
 pub fn endpoint_name(app_id: i64) -> String {
     format!("github-app-{app_id}")
 }
@@ -73,7 +36,6 @@ fn generate_secret() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Every live GitHub App endpoint this install knows of.
 async fn app_endpoints(orch: &Orchestrator) -> Result<Vec<EndpointRecord>, String> {
     Ok(crate::ingress::active_endpoints(&orch.db.local)
         .await?
@@ -82,7 +44,6 @@ async fn app_endpoints(orch: &Orchestrator) -> Result<Vec<EndpointRecord>, Strin
         .collect())
 }
 
-/// The live endpoint named `name` on the channel `channel_id`.
 async fn current_endpoint(
     orch: &Orchestrator,
     channel_id: Option<&str>,
@@ -105,21 +66,14 @@ fn is_name_conflict(error: &str) -> bool {
     error.contains("(409 Conflict)")
 }
 
-/// Whether [`ensure`] may move the App's webhook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repoint {
-    /// The api is a public one: point the App at the endpoint minted on it.
     Public,
-    /// The api is a local one. Mint, but never touch the App's webhook.
     Never,
 }
 
 impl Repoint {
-    /// Decided by the api this install talks to, not by the URL the api
-    /// reports for an endpoint: a local api renders its endpoints under its
-    /// configured public base, which defaults to production's, so a dev
-    /// instance holding a real App's credentials would otherwise move that
-    /// App to a production URL for an endpoint only the local api has.
+    // WHY: A local API can advertise production URLs, so repointing depends on the relay itself.
     pub fn for_relay(relay_url: &str) -> Self {
         if relay_url.starts_with("https://") {
             Self::Public
@@ -129,12 +83,6 @@ impl Repoint {
     }
 }
 
-/// Make the App's endpoint exist and the App's webhook point at it.
-///
-/// Mints before it repoints, so the App is only ever pointed at an endpoint
-/// that already verifies. A failed repoint is an `Err` that leaves the
-/// endpoint in place; the next run sees the webhook URL still differs and
-/// tries again.
 pub async fn ensure(
     orch: &Orchestrator,
     http: &dyn HttpClient,
@@ -154,11 +102,6 @@ pub async fn ensure(
         return Ok(Ensured::ChannelRejected);
     }
 
-    // A secret that was never set, or that no longer decrypts on this
-    // machine, is replaced: the repoint below hands GitHub the new one. It
-    // is persisted only once the endpoint carries it (below). Persisted
-    // first, a failed rotation would leave the credentials holding a secret
-    // the endpoint does not verify, and a later run would hand it to GitHub.
     let (secret, secret_replaced) = match creds.webhook_secret.filter(|secret| !secret.is_empty()) {
         Some(secret) => (secret, false),
         None => (generate_secret(), true),
@@ -166,8 +109,6 @@ pub async fn ensure(
 
     let name = endpoint_name(app_id);
     if relay_channel.credentials().is_some() {
-        // Restores an endpoint the mirror lost; without it a reinstall on the
-        // same channel would mint into a name conflict.
         if let Err(error) = endpoints::refresh(orch, relay_url, REFRESH_TIMEOUT).await {
             log::debug!("could not refresh endpoints before ensuring the App's: {error}");
         }
@@ -191,9 +132,6 @@ pub async fn ensure(
             };
             match endpoints::mint(orch, relay_url, spec).await {
                 Ok(endpoint) => (endpoint, true),
-                // The name is live on this channel, but the mirror missed it.
-                // Adopt it, and rotate to the secret this install holds,
-                // since nothing says which secret it was minted with.
                 Err(error) if is_name_conflict(&error) => {
                     endpoints::refresh(orch, relay_url, REFRESH_TIMEOUT).await?;
                     let channel_id = current_channel_id(orch).await?;
@@ -210,8 +148,7 @@ pub async fn ensure(
         }
     };
     if secret_replaced {
-        // The endpoint verifies with it now. If this write fails, the next
-        // run generates another and rotates again, which is harmless.
+        // WHY: Persist only after rotation, or a retry could give GitHub a secret the endpoint cannot verify.
         credentials::update_github_credentials(&orch.db.local, |creds| {
             creds.webhook_secret = Some(secret.clone());
         })
@@ -219,8 +156,6 @@ pub async fn ensure(
     }
     custody::hold_provider_secret(&endpoint.id, &secret);
 
-    // Another App's endpoint, or this App's on a channel the install no
-    // longer has, verifies with a secret nothing signs with now.
     for stale in app_endpoints(orch)
         .await?
         .into_iter()
@@ -242,8 +177,6 @@ pub async fn ensure(
         endpoint_id: endpoint.id.clone(),
         repointed,
     };
-    // A real App's webhook is never taken from production for a local api,
-    // nor given a URL GitHub could not deliver to securely.
     if repoint == Repoint::Never || !url.starts_with("https://") {
         log::info!(
             "Not pointing the GitHub App's webhook at {url}: the relay {relay_url} is not a public https api, or the endpoint is not https"
@@ -265,11 +198,6 @@ pub async fn ensure(
     Ok(pointed(true))
 }
 
-/// Run [`ensure`] at startup, again whenever the App or the channel changes,
-/// and on a backoff after a failure, forever.
-///
-/// A failure is usually an api without endpoints yet (it answers 404), so
-/// the legacy `/hook` keeps delivering until the api is deployed.
 pub async fn maintain(orch: Orchestrator, relay_url: String) {
     let mut retry = MIN_RETRY;
     loop {
@@ -309,21 +237,15 @@ mod tests {
     const SECRET: &str = "5f0c7e2a9b1d4c6e8f0a2b4c6d8e0f1a3b5c7d9e";
     const OTHER_SECRET: &str = "c4b2a0918f7e6d5c4b3a29180f7e6d5c4b3a2918";
 
-    /// Endpoint ids are unique across the binary: custody's registry is the
-    /// process's, and tests run in parallel.
+    // WHY: The custody registry is process-wide and webhook tests run in parallel.
     static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
-    /// A stand-in api that keeps its endpoints: a live name conflicts, a
-    /// rotation or revocation finds the endpoint on its own channel only.
     #[derive(Default)]
     struct Relay {
         endpoints: Vec<Value>,
         calls: Vec<(String, String, Value)>,
-        /// Mint `http://` URLs, as a local api does.
         plain_http: bool,
-        /// How many endpoint lists to fail before answering.
         failing_lists: usize,
-        /// How many rotations to fail before answering.
         failing_rotates: usize,
     }
 
@@ -464,7 +386,6 @@ mod tests {
     }
 
     impl World {
-        /// An install on channel `ch-1` with App 1 connected.
         async fn new(temp: &std::path::Path) -> Self {
             let world = Self::bare(temp).await;
             connect_app(&world.db, 1, Some(SECRET)).await;
@@ -485,11 +406,9 @@ mod tests {
         }
 
         async fn ensure(&self, github: &MockHttpClient) -> Result<Ensured, String> {
-            // The stand-in relay is plain http; it plays a public api.
             ensure(&self.orch, github, &self.relay_url, Repoint::Public).await
         }
 
-        /// `(method, path)` of every call the api received.
         fn calls(&self) -> Vec<(String, String)> {
             self.relay
                 .lock()
@@ -500,7 +419,6 @@ mod tests {
                 .collect()
         }
 
-        /// The bodies of every call to `method path`.
         fn bodies(&self, method: &str, path: &str) -> Vec<Value> {
             self.relay
                 .lock()
@@ -520,7 +438,6 @@ mod tests {
         }
     }
 
-    /// GitHub, answering the hook config with `url` (GET and PATCH alike).
     fn github(url: &str) -> MockHttpClient {
         MockHttpClient::new().respond_to("/app/hook/config", hook(200, json!({ "url": url })))
     }
@@ -529,7 +446,6 @@ mod tests {
         HttpResponse::new(status, body.to_string().into_bytes())
     }
 
-    /// The method and body of each request to the App's hook config.
     fn hook_calls(github: &MockHttpClient) -> Vec<(HttpMethod, Option<Value>)> {
         github
             .requests()
@@ -578,7 +494,6 @@ mod tests {
             })]
         );
         let url = format!("https://api.cairn.test/e/{id}");
-        // A fresh endpoint is pointed at without asking GitHub first.
         assert_eq!(hook_calls(&github), vec![patch(&url, SECRET)]);
         let endpoint = world.endpoint(&id).await;
         assert!(endpoint.is_github_app());
@@ -600,8 +515,6 @@ mod tests {
         assert_eq!(hook_calls(&github), vec![(HttpMethod::Get, None)]);
     }
 
-    /// A name live on the api that the mirror missed (its refresh failed) is
-    /// adopted, and rotated to the secret this install holds.
     #[tokio::test]
     async fn a_mint_that_conflicts_adopts_the_live_endpoint() {
         let temp = tempfile::tempdir().unwrap();
@@ -633,8 +546,6 @@ mod tests {
         );
     }
 
-    /// A secret that is gone (never set, or it no longer decrypts here) is
-    /// replaced: persisted, rotated onto the endpoint, and handed to GitHub.
     #[tokio::test]
     async fn a_missing_secret_is_generated_persisted_rotated_and_sent() {
         let temp = tempfile::tempdir().unwrap();
@@ -666,8 +577,6 @@ mod tests {
         assert_eq!(hook_calls(&github), vec![patch(&url, &replaced)]);
     }
 
-    /// A replacement secret whose rotation failed is not kept: the next run
-    /// never hands GitHub a secret the endpoint was not last given.
     #[tokio::test]
     async fn a_failed_rotation_never_leads_to_a_patch_with_a_secret_the_endpoint_lacks() {
         let temp = tempfile::tempdir().unwrap();
@@ -677,7 +586,6 @@ mod tests {
             .await
             .unwrap();
         world.relay.lock().unwrap().failing_rotates = 1;
-        // GitHub still points elsewhere, so every run wants to repoint.
         let github = github("https://api.cairn.test/relay/hook/ch-1");
 
         assert!(world.ensure(&github).await.is_err());
@@ -758,8 +666,6 @@ mod tests {
         );
     }
 
-    /// A dev instance's local api mints `http://` URLs; a real App's webhook
-    /// is never moved to one.
     #[tokio::test]
     async fn an_http_endpoint_is_minted_but_never_pointed_at() {
         let temp = tempfile::tempdir().unwrap();
@@ -774,9 +680,6 @@ mod tests {
         assert!(github.requests().is_empty());
     }
 
-    /// A local api reports its endpoints under production's public base by
-    /// default, so the URL alone cannot tell a dev instance from production:
-    /// the api the install talks to decides.
     #[tokio::test]
     async fn an_https_endpoint_minted_on_a_local_api_is_never_pointed_at() {
         let temp = tempfile::tempdir().unwrap();
@@ -807,8 +710,6 @@ mod tests {
         );
     }
 
-    /// A re-registered channel gets its own App endpoint, the old channel's
-    /// is retired, and the App moves to the new one.
     #[tokio::test]
     async fn a_new_channel_gets_a_new_endpoint_and_the_app_follows_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -838,8 +739,6 @@ mod tests {
         );
     }
 
-    /// Connecting again creates a new App with a new secret: it gets its own
-    /// endpoint, and the old App's is revoked on the api.
     #[tokio::test]
     async fn a_new_app_gets_its_own_endpoint_and_the_old_apps_is_revoked() {
         let temp = tempfile::tempdir().unwrap();
@@ -867,10 +766,6 @@ mod tests {
         );
     }
 
-    /// The operator's re-registration of a rejected channel: one
-    /// registration, the App's endpoint minted again on the new channel by
-    /// its maintainer with no further step, and the other endpoint orphaned
-    /// for its sender to be reconfigured.
     #[tokio::test]
     async fn reregistering_a_rejected_channel_remints_the_app_and_orphans_the_rest() {
         let temp = tempfile::tempdir().unwrap();
@@ -893,9 +788,6 @@ mod tests {
         .await
         .unwrap();
         channel::mark_rejected(&world.db).await.unwrap();
-        // Started while the channel is rejected, the maintainer mints nothing
-        // and settles on its hour-long recheck: only the change signal can
-        // bring it back within the wait below.
         let maintainer =
             cairn_common::task::spawn(maintain(world.orch.clone(), world.relay_url.clone()));
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -954,8 +846,6 @@ mod tests {
         );
     }
 
-    /// The maintainer runs at startup, and again when it is told the App
-    /// changed.
     #[tokio::test]
     async fn the_maintainer_runs_again_when_the_app_changes() {
         let temp = tempfile::tempdir().unwrap();

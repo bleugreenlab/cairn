@@ -1,5 +1,3 @@
-//! Durable Discord surface intent written by the issue lifecycle.
-
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 

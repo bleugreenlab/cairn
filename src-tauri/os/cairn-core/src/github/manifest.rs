@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// GitHub App manifest for the manifest flow.
 #[derive(Debug, Serialize)]
 pub struct AppManifest {
     name: String,
@@ -29,7 +28,6 @@ pub struct Permissions {
     issues: String,
 }
 
-/// Response from GitHub's manifest flow completion endpoint.
 #[derive(Debug, Deserialize)]
 pub struct ManifestResponse {
     pub id: i64,
@@ -39,11 +37,6 @@ pub struct ManifestResponse {
     pub pem: String,
 }
 
-/// Create a GitHub App manifest configured for webhook events.
-///
-/// `name_hint` is used as the human-readable part of the app name (for example
-/// `Cairn - Alice`). When absent or empty, falls back to a hex suffix derived
-/// from the webhook channel ID.
 pub fn create_manifest(
     webhook_url: &str,
     redirect_url: &str,
@@ -77,9 +70,7 @@ pub fn create_manifest(
             contents: "write".to_string(),
             metadata: "read".to_string(),
             actions: "read".to_string(),
-            // GitHub rejects a manifest that subscribes to `issue_comment`
-            // without this permission. Mentions are only received, never
-            // answered on GitHub, so read is sufficient.
+            // WHY: GitHub requires Issues permission for an issue_comment subscription.
             issues: "read".to_string(),
         },
         default_events: vec![
@@ -93,7 +84,6 @@ pub fn create_manifest(
     }
 }
 
-/// Complete the manifest flow by exchanging the temporary code for credentials.
 pub async fn complete_manifest_flow(code: &str) -> Result<ManifestResponse, String> {
     log::info!("Completing GitHub App manifest flow...");
 
@@ -127,9 +117,6 @@ mod tests {
         assert_eq!(m.name, "Cairn abc");
     }
 
-    /// The repository permission GitHub requires (at read level or above)
-    /// before an app may subscribe to each webhook event. GitHub refuses the
-    /// whole manifest when a default event lacks its permission.
     fn required_permission(event: &str) -> Option<&'static str> {
         match event {
             "pull_request" | "pull_request_review" => Some("pull_requests"),

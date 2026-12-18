@@ -7,29 +7,14 @@ use super::ConversationAddress;
 pub const MESSAGE_CLASS_QUESTION: i64 = 1;
 pub const MESSAGE_CLASS_PERMISSION: i64 = 1 << 1;
 pub const MESSAGE_CLASS_NOTIFY: i64 = 1 << 2;
-/// Every class that delivers operator ATTENTION: questions, permissions, and
-/// notifications raised for the operator.
-///
-/// Deliberately not every bit. [`MESSAGE_CLASS_AGENT_TEXT`] is a different kind
-/// of grant -- it lets an agent speak in a conversation rather than carrying an
-/// ask to the operator -- so a gate can never request it, and a caller that
-/// wants it names it explicitly.
+// WHY: Attention grants must never implicitly grant permission to speak as an agent.
 pub const MESSAGE_CLASSES_ALL: i64 =
     MESSAGE_CLASS_QUESTION | MESSAGE_CLASS_PERMISSION | MESSAGE_CLASS_NOTIFY;
-/// The operator's grant for agents to send free text into this conversation
-/// by appending to the conversation's resource under `cairn://channels`. Discord structural surfaces (a
-/// thread's or issue's own channel) carry it by default.
 pub const MESSAGE_CLASS_AGENT_TEXT: i64 = 1 << 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingKind {
-    /// A conversation that is one thread's or issue's own surface.
     Structural,
-    /// A conversation bound to a whole project rather than to one thread: its
-    /// target is the project root and it carries exactly
-    /// [`MESSAGE_CLASS_AGENT_TEXT`]. Unaddressed text there is a
-    /// `channel_message` fact for routes to act on, and threads reply into it
-    /// with agent text. Never resolved as a [`BindingTarget`].
     Ambient,
 }
 
@@ -52,8 +37,6 @@ impl BindingTarget {
     pub fn parse(uri: &str) -> Result<Self, String> {
         let parsed = parse_uri(uri);
         if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
-            // A channel conversation binds a top-level thread: a child thread
-            // reports to its parent, not to an operator channel (tenet 1510).
             return match home.top_level() {
                 Some(name) => Ok(Self::Thread {
                     project,

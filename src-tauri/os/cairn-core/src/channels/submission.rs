@@ -1,5 +1,3 @@
-//! The engine's handoff queue for route deliveries and ledgered messages.
-
 use std::collections::HashMap;
 #[cfg(any(test, feature = "test-utils"))]
 use std::sync::Arc;
@@ -9,8 +7,6 @@ use tokio::sync::mpsc;
 
 use crate::routes::ChannelSubmission;
 
-/// What a provider's router inbox carries: a route-sink submission, or an
-/// agent message the write side has already ledgered as a `pending` intent.
 #[derive(Debug)]
 pub enum RouterSubmission {
     Route(Box<ChannelSubmission>),
@@ -21,8 +17,6 @@ static ROUTE_SUBMISSIONS: OnceLock<
     Mutex<HashMap<&'static str, mpsc::UnboundedSender<RouterSubmission>>>,
 > = OnceLock::new();
 
-/// The one provider a route submission is for: the destination's provider
-/// for a directed sink. An undirected submission is for every provider.
 fn route_submission_provider(submission: &crate::routes::ChannelSubmission) -> Option<&str> {
     submission
         .destination
@@ -49,9 +43,6 @@ pub fn unregister(provider: &str) {
         .remove(provider);
 }
 
-/// Hands an enqueued agent message to its provider's router for immediate
-/// delivery. Soft by design: the `pending` row is the durable record, so with no
-/// router running (or one that has just stopped) the next sweep delivers it.
 pub fn submit_agent_message(provider_id: &str, intent_id: &str) {
     let sender = route_submission_slot()
         .lock()
@@ -74,8 +65,6 @@ pub fn submit_agent_message(provider_id: &str, intent_id: &str) {
     }
 }
 
-/// Hands a channel route to the optional external-channel runtime. Non-channel
-/// sinks are independent of channel admission, so absence here is deliberately soft.
 pub fn submit_route(
     submission: crate::routes::ChannelSubmission,
 ) -> Result<(), Box<crate::routes::ChannelSubmission>> {
@@ -111,11 +100,7 @@ pub fn submit_route(
     delivered.then_some(()).ok_or(Box::new(submission))
 }
 
-/// Stands in for `provider`'s running router: while it lives, every route
-/// submission [`submit_route`] directs at `provider` is held here instead of
-/// reaching a transport. Captures of one provider are serialized process-wide,
-/// because its submission slot is a global and a second capture would
-/// silently take the first one's submissions.
+// WHY: Serialize captures per provider because each replaces a process-wide submission slot.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct RouteSubmissionCapture {
     provider: &'static str,
@@ -148,7 +133,6 @@ impl RouteSubmissionCapture {
         }
     }
 
-    /// Every route submission received so far, in arrival order.
     pub(crate) fn take(&mut self) -> Vec<crate::routes::ChannelSubmission> {
         let mut submissions = Vec::new();
         while let Ok(submission) = self.receiver.try_recv() {

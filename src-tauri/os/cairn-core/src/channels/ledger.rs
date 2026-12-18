@@ -29,9 +29,6 @@ pub async fn get_by_id(db: &LocalDb, id: &str) -> Result<Option<OutboundRecord>,
     .map_err(|error| error.to_string())
 }
 
-/// Atomically takes one scheduled retry. Clearing `next_attempt_at` is the
-/// retry-side claim, so concurrent sweeps cannot both cross the provider boundary;
-/// `now` stamps the attempt (see [`begin_delivery`]).
 pub async fn begin_retry_delivery(
     db: &LocalDb,
     id: &str,
@@ -47,9 +44,7 @@ pub async fn begin_retry_delivery(
     .map_err(|error| error.to_string())
 }
 
-/// Loads question choices staged by one channel conversation. Staged choices are
-/// deliberately kept in `channel_outbound`; only a complete response is allowed
-/// to enter the canonical prompt-level resolution table.
+// WHY: Only complete answers belong in the canonical resolution table; partial choices are transport-local.
 pub async fn staged_answers_for_prompt(
     db: &LocalDb,
     channel: &str,
@@ -126,10 +121,6 @@ pub struct ActiveBinding {
     pub binding_kind: String,
 }
 
-/// List every persisted binding that currently carries at least one outbound
-/// message class -- operator attention or agent text. This is a read-only
-/// registry projection; callers layer provider configuration and runtime health
-/// onto it. A zero-class row carries nothing and is not listed.
 pub async fn list_active_bindings(db: &LocalDb) -> Result<Vec<ActiveBinding>, String> {
     db.query_all(
         "SELECT provider, conversation, target_uri, message_classes, binding_kind
@@ -153,9 +144,6 @@ fn active_binding(row: &Row) -> DbResult<ActiveBinding> {
     })
 }
 
-/// The active binding of `kind` that targets `target_uri`, newest first when a
-/// guild change left more than one: the conversation
-/// `cairn://channels/discord/{project}/...` names.
 pub async fn binding_for_target(
     db: &LocalDb,
     provider: &str,
@@ -180,7 +168,6 @@ pub async fn binding_for_target(
     .map_err(|error| error.to_string())
 }
 
-/// Every active binding one conversation carries, in target order.
 pub async fn bindings_for_conversation(
     db: &LocalDb,
     provider: &str,
@@ -208,12 +195,6 @@ pub async fn record_cleanup_failure(db: &LocalDb, id: &str, error: &str) -> Resu
     .map_err(|error| error.to_string())
 }
 
-/// The domain effects a cadence sweep is allowed to attempt.
-///
-/// A parked action is deliberately absent: its refusal is waiting on an
-/// operator, not on time, so re-attempting it on a timer can only produce the
-/// same refusal and the same log line (CAIRN-4364). It comes back the moment
-/// something leases it, which is what an operator answering does.
 pub async fn pending_ask_actions(db: &LocalDb) -> Result<Vec<(String, String)>, String> {
     db.query_all(
         "SELECT action_ref, kind FROM channel_ask_action WHERE domain_resolved_at IS NULL AND parked_at IS NULL ORDER BY action_ref",
@@ -222,8 +203,6 @@ pub async fn pending_ask_actions(db: &LocalDb) -> Result<Vec<(String, String)>, 
     ).await.map_err(|error| error.to_string())
 }
 
-/// When the lease on an action runs out, in epoch milliseconds, or `None` when
-/// nothing holds it.
 pub async fn ask_action_lease_until(db: &LocalDb, action_ref: &str) -> Result<Option<i64>, String> {
     db.query_opt_i64(
         "SELECT lease_until FROM channel_ask_action WHERE action_ref = ?1",
@@ -244,17 +223,6 @@ pub async fn answers_for_action(
     ).await.map_err(|error| error.to_string())
 }
 
-/// Takes the right to run one domain effect.
-///
-/// A parked action is unleasable, and that is the whole guarantee: parking is
-/// worth nothing if a caller holding a snapshot from before the park can still
-/// take the lease. Two routers sweep concurrently and both list the same action;
-/// the one that loses the race arrives with a lease attempt that is already
-/// stale, and letting it through would clear the park, re-attempt the same
-/// refusal, and put the action back in the loop it was parked to leave.
-///
-/// Only a new answer lifts a park, in [`claim_ask_resolution`] -- an event
-/// nobody can produce by racing.
 pub async fn try_lease_ask_action(
     db: &LocalDb,
     action_ref: &str,
@@ -277,47 +245,20 @@ pub async fn try_lease_ask_action(
     ).await.map_err(|error| error.to_string())
 }
 
-/// Marks a refusal that is TERMINAL for the answer which earned it: nothing but
-/// an operator acting can change the outcome, so no amount of retrying will.
-///
-/// Every resolver failure reaches this ledger as `Err(String)`, which is why the
-/// retry machinery could not tell "the disk was full, try again" from "this
-/// answer is not allowed to approve this prompt". It retried both, and a single
-/// unapprovable answer produced ~29,000 identical log lines in a day
-/// (CAIRN-4364). The vocabulary lives here, next to the machinery that acts on
-/// it, and the resolver that mints such a refusal speaks it -- so what a failure
-/// means travels with the failure instead of being re-derived from prose by
-/// every caller that has to decide what to do about it.
 pub const OPERATOR_PENDING_REFUSAL: &str = "Refused (pending operator):";
 
-/// Whether a failure is a refusal only an operator event can lift.
-///
-/// Matched anywhere in the message rather than at its start, because a refusal
-/// is routinely wrapped by the layer that reports it.
+// WHY: Resolvers wrap errors before returning them to the ledger.
 pub fn is_operator_pending_refusal(error: &str) -> bool {
     error.contains(OPERATOR_PENDING_REFUSAL)
 }
 
-/// What became of a domain action whose effect failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AskActionFailure {
-    /// Parked by this call: no cadence attempt follows, and the answer that
-    /// earned the refusal has been withdrawn from the gate.
     Parked,
-    /// Released for a later attempt, because time can plausibly change it.
     Retryable,
-    /// The lease was already gone, so this attempt speaks for nothing.
     Stale,
 }
 
-/// Records the outcome of a failed domain effect, and decides here — once —
-/// whether it is worth attempting again.
-///
-/// The park-or-retry choice is deliberately NOT the caller's. Three surfaces now
-/// drive domain effects through this ledger, and a single one of them mistaking
-/// "this surface may not decide that" for "try again shortly" restores the whole
-/// defect: an unapprovable answer sitting on the gate, retried forever, with the
-/// operator locked out by their own replayed answer. One door, one rule.
 pub async fn record_ask_action_failure(
     db: &LocalDb,
     lease: &DomainActionLease,
@@ -349,20 +290,6 @@ async fn release_ask_action(
     ).await.map(|n| n == 1).map_err(|error| error.to_string())
 }
 
-/// Parks a domain action whose refusal only an operator can lift, and withdraws
-/// the answer that earned it.
-///
-/// The withdrawal is the half that keeps "still pending for the operator" true.
-/// A channel reply claims the first-answer-wins resolution BEFORE anything asks
-/// whether that surface may make this decision, so an answer the domain then
-/// refuses would otherwise sit on the gate forever: an operator answering the
-/// same request afterwards replays the stored winner, is refused for the same
-/// reason, and cannot get their own decision recorded. A refused answer resolved
-/// nothing, minted nothing, and woke nothing, so it holds no claim either --
-/// deleting it leaves the gate genuinely open for whoever can answer it.
-///
-/// The refusal survives as `parked_reason`, which names the surface that
-/// answered and why it could not.
 async fn park_ask_action(
     db: &LocalDb,
     lease: &DomainActionLease,
@@ -418,14 +345,7 @@ pub async fn lookup_conversation_target(
     .map_err(|error| error.to_string())
 }
 
-/// Grant or revoke ONE message class on one binding, leaving every other bit as
-/// it was. Returns whether the binding exists.
-///
-/// Single-bit rather than a whole-mask replace because the mask has several
-/// writers: the reconciler installs a structural row's defaults, migrations
-/// backfill new grants, and the operator toggles one grant at a time. A replace
-/// computed from a mask read moments earlier would silently undo whichever of
-/// those landed in between.
+// WHY: Other writers may change unrelated grant bits between a read and write.
 pub async fn set_message_class(
     db: &LocalDb,
     provider: &str,
@@ -438,9 +358,6 @@ pub async fn set_message_class(
         return Err(format!("not a single message class bit: {class}"));
     }
     let conversation = super::bindings::canonical_conversation(provider, conversation)?;
-    // Ask the row its kind before validating the target: an ambient row's
-    // target is a project root, which the thread-or-issue check below refuses
-    // with an error that would hide why the change is impossible.
     let kind = db
         .query_opt_text(
             "SELECT binding_kind FROM channel_conversation_binding
@@ -475,16 +392,12 @@ pub async fn set_message_class(
         .await
         .map_err(|error| error.to_string())?
         == 1;
-    // A mask that did not move is still announced: `changed` counts matched
-    // rows, and an announcement only costs the routers one cheap reload.
     if changed {
         super::announce_binding_change(db);
     }
     Ok(changed)
 }
 
-/// Why an ambient binding's classes never change: the CHECK pins them to agent
-/// text, and the operator's switch shows this instead of a constraint failure.
 pub const AMBIENT_CLASSES_FIXED: &str =
     "ambient conversations carry only agent text; their classes can't be changed";
 
@@ -492,9 +405,6 @@ fn canonical_persisted_target(uri: &str) -> Result<String, String> {
     canonical_binding_target(uri, super::bindings::BindingKind::Structural)
 }
 
-/// The canonical target a binding of `kind` persists. A structural binding
-/// targets a thread or issue; an ambient binding targets exactly a project
-/// root.
 fn canonical_binding_target(
     uri: &str,
     kind: super::bindings::BindingKind,
@@ -518,8 +428,6 @@ fn canonical_binding_target(
     Ok(uri)
 }
 
-/// The project key an ambient binding's target names, when it is a project
-/// root.
 fn ambient_target_project(uri: &str) -> Option<String> {
     match cairn_uri::parse_uri(uri)? {
         cairn_uri::CairnResource::Project { project } => Some(project),
@@ -527,8 +435,6 @@ fn ambient_target_project(uri: &str) -> Option<String> {
     }
 }
 
-/// The project an ambient conversation belongs to, or `None` when the
-/// conversation has no ambient binding.
 pub async fn ambient_project(
     db: &LocalDb,
     provider: &str,
@@ -546,8 +452,6 @@ pub async fn ambient_project(
     Ok(target.as_deref().and_then(ambient_target_project))
 }
 
-/// Every ambient conversation of `provider`, with its project key, in
-/// conversation order.
 pub async fn list_ambient_conversations(
     db: &LocalDb,
     provider: &str,
@@ -570,27 +474,14 @@ pub async fn list_ambient_conversations(
         .collect())
 }
 
-/// When a failed row last failed, as a SQL expression: the start of its latest
-/// attempt, overwritten by the moment that attempt's failure was recorded. A row
-/// failed before attempts were stamped falls back to what it carries: the retry
-/// it scheduled (its attempt's start plus backoff) or, with none, its creation.
 const FAILED_AT: &str = "COALESCE(last_attempt_at, next_attempt_at, created_at)";
 
-/// The `failed` rows that are a channel's current status rather than its
-/// history, as a WHERE fragment binding `?1` to the channel: those whose latest
-/// attempt is later than the channel's latest successful send. A failure the
-/// provider has since sent past keeps its own `last_error` on the row but no
-/// longer degrades the channel. Every retry restamps its row, so a delivery that
-/// is still failing is current again with each attempt until its budget is spent.
 fn current_failure() -> String {
     format!(
         "status = 'failed' AND {FAILED_AT} > COALESCE((SELECT MAX(sent.sent_at) FROM channel_outbound sent WHERE sent.channel = ?1), -1)"
     )
 }
 
-/// A provider's outbound side of its status: its current send error and its
-/// undelivered counts, both bounded by its latest successful send so a failure
-/// it has since sent past reads as history rather than as status.
 pub async fn outbound_status(
     db: &LocalDb,
     provider_id: &str,
@@ -602,7 +493,6 @@ pub async fn outbound_status(
     (last_send_error, undelivered)
 }
 
-/// The error of the channel's most recent current failure (see [`current_failure`]).
 pub async fn latest_send_error(db: &LocalDb, channel: &str) -> Result<Option<String>, String> {
     db.query_opt(
         format!(
@@ -616,11 +506,7 @@ pub async fn latest_send_error(db: &LocalDb, channel: &str) -> Result<Option<Str
     .map_err(|error| error.to_string())
 }
 
-/// Claim the only provider attempt for an intent before crossing the external
-/// side-effect boundary. `failed` is the durable ambiguous-outcome state: if the
-/// process dies after the provider sends but before `mark_sent`, later sweeps do
-/// not put the same intent on the wire again. `now` stamps the attempt, so such
-/// a failure is dated to the attempt rather than to the intent's creation.
+// WHY: Record an ambiguous outcome before sending so a process crash cannot cause a duplicate bubble.
 pub async fn begin_delivery(db: &LocalDb, id: &str, now: i64) -> Result<bool, String> {
     db.execute(
         "UPDATE channel_outbound SET status = 'failed', last_error = 'delivery outcome unknown', last_attempt_at = ?2 WHERE id = ?1 AND status = 'pending'",
@@ -631,8 +517,6 @@ pub async fn begin_delivery(db: &LocalDb, id: &str, now: i64) -> Result<bool, St
     .map_err(|error| error.to_string())
 }
 
-/// Makes a pending route recoverable, and wakes `channel`'s router: a route left
-/// pending owes a delivery its sweep has to schedule.
 pub async fn set_pending_route_submission(
     db: &LocalDb,
     channel: &str,
@@ -677,9 +561,6 @@ pub async fn is_bound(
     .map_err(|error| error.to_string())
 }
 
-/// Claims provider cleanup for any sent outbound bubble. Question cleanup uses
-/// the stricter helper above because it also carries answer-resolution meaning;
-/// thread-update retraction only needs the exactly-once side-effect claim.
 pub async fn claim_outbound_cleanup(
     db: &LocalDb,
     id: &str,
@@ -691,8 +572,6 @@ pub async fn claim_outbound_cleanup(
     ).await.map(|changed| changed == 1).map_err(|error| error.to_string())
 }
 
-/// Every `(conversation, target_uri)` key bound for `provider`: the identity
-/// `bind_target` inserts under, so a sweep can bind only what is missing.
 pub async fn bound_conversation_targets(
     db: &LocalDb,
     provider: &str,
@@ -785,23 +664,12 @@ struct IndexedBinding {
     message_classes: i64,
 }
 
-/// Every binding one provider holds, grouped by canonical target.
-///
-/// Routing asks "which conversations carry this class for this target" once per
-/// gate, which as one query per gate walked the provider's whole binding table
-/// each time (Turso plans the lookup on the primary key's provider prefix rather
-/// than on the target index). The table changes only when a binding is written,
-/// and every such write is announced ([`super::announce_binding_change`]), so a
-/// router reads it once per change and answers each gate from memory.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BindingIndex {
     by_target: std::collections::HashMap<String, Vec<IndexedBinding>>,
 }
 
 impl BindingIndex {
-    /// Every conversation whose binding carries `message_class` for the
-    /// canonical target, ordered by conversation then binding kind. Each result
-    /// becomes an independent outbound rendering.
     pub fn eligible(
         &self,
         target_uri: &str,
@@ -828,7 +696,6 @@ impl BindingIndex {
     }
 }
 
-/// One provider's bindings as a [`BindingIndex`]: one read of its rows.
 pub async fn binding_index(db: &LocalDb, provider: &str) -> Result<BindingIndex, String> {
     let rows = db
         .query_all(
@@ -857,8 +724,6 @@ pub async fn binding_index(db: &LocalDb, provider: &str) -> Result<BindingIndex,
     Ok(index)
 }
 
-/// Claims an inbound answer against a still-sent rendering. This legacy rendering
-/// race is independent of the canonical domain-action lease.
 pub async fn claim_question_answer(
     db: &LocalDb,
     id: &str,
@@ -872,8 +737,6 @@ pub async fn claim_question_answer(
     ).await.map(|changed| changed == 1).map_err(|error| error.to_string())
 }
 
-/// Preserves an inbound answer when a simultaneous live-snapshot cleanup claimed
-/// resolution first. Only the first inbound answer may fill the resolved row.
 pub async fn record_answer_after_cleanup_claim(
     db: &LocalDb,
     id: &str,
@@ -889,8 +752,6 @@ pub async fn record_answer_after_cleanup_claim(
     .map_err(|error| error.to_string())
 }
 
-/// Claims ownership of question cleanup while recording its durable resolution.
-/// Only the path that observes `sent` may perform provider side effects.
 pub async fn claim_question_cleanup(
     db: &LocalDb,
     id: &str,
@@ -905,9 +766,6 @@ pub async fn claim_question_cleanup(
     .map_err(|error| error.to_string())
 }
 
-/// Re-key a pending intent onto the conversation its delivery now addresses, so
-/// the row, its send, and any later lookup by `(conversation, binding)` agree.
-/// The caller first establishes that no other row already holds that key.
 pub async fn adopt_pending_conversation(
     db: &LocalDb,
     id: &str,
@@ -932,10 +790,6 @@ pub async fn mark_expired(db: &LocalDb, id: &str, expired_at: i64) -> Result<boo
     .map_err(|error| error.to_string())
 }
 
-/// Expire a row still owed a delivery (`pending`, or `failed` awaiting a
-/// retry) that can never be sent, recording why in `last_error`. Unlike
-/// [`mark_failed`] it spends no attempt and schedules nothing: no sweep picks
-/// the row up again.
 pub async fn expire_undeliverable(
     db: &LocalDb,
     id: &str,
@@ -974,9 +828,7 @@ pub struct OutboundRecord {
     pub attempts: i64,
     pub next_attempt_at: Option<i64>,
     pub last_attempt_at: Option<i64>,
-    /// The Cairn message id this replies to.
     pub reply_to: Option<String>,
-    /// The provider id it references natively; `None` when sent plainly.
     pub reply_to_guid: Option<String>,
 }
 
@@ -1008,23 +860,16 @@ impl OutboundRecord {
     }
 }
 
-/// Insert a pending delivery intent. Returns `false` when the channel/kind/binding
-/// uniqueness fence proves the gate was already observed by an earlier sweep.
 pub async fn insert_intent(db: &LocalDb, intent: &NewOutbound<'_>) -> Result<bool, String> {
     insert_intent_with_status(db, intent, "pending").await
 }
 
-/// What an outbound replies to: a Cairn message id in the same conversation,
-/// and the provider id the send references natively (`None` when the provider
-/// has no native reply and it goes out plainly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboundReply<'a> {
     pub to: &'a str,
     pub guid: Option<&'a str>,
 }
 
-/// [`insert_intent`] for a send that replies to an earlier message, recording
-/// both reply columns in the same insert.
 pub async fn insert_reply_intent(
     db: &LocalDb,
     intent: &NewOutbound<'_>,
@@ -1033,8 +878,6 @@ pub async fn insert_reply_intent(
     write_intent(db, intent, "pending", Some(reply)).await
 }
 
-/// Insert a delivery intent either as owed work (`pending`) or as a gate sealed
-/// at a genuine session boundary (`expired`).
 pub async fn insert_intent_with_status(
     db: &LocalDb,
     intent: &NewOutbound<'_>,
@@ -1073,16 +916,12 @@ async fn write_intent(
     .await
     .map(|changed| changed == 1)
     .map_err(|error| error.to_string())?;
-    // Only a message the sweep delivers is announced. A gate's own claim is
-    // written by the router that is delivering it in the same breath, so waking
-    // that router again would only buy it a sweep with nothing to do.
     if inserted && status == "pending" && is_swept_message_kind(intent.kind) {
         super::announce_outbound(db, intent.channel);
     }
     Ok(inserted)
 }
 
-/// The outbound kinds `deliver_pending_agent_messages` owes a delivery.
 fn is_swept_message_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -1119,7 +958,6 @@ pub async fn get_by_binding(
     ).await.map_err(|error| error.to_string())
 }
 
-/// Resolve either identifier a provider may expose as the reply target.
 pub async fn get_by_provider_guid(
     db: &LocalDb,
     channel: &str,
@@ -1132,10 +970,6 @@ pub async fn get_by_provider_guid(
     ).await.map_err(|error| error.to_string())
 }
 
-/// Intents of one kind that a sweep owes a delivery attempt now: every `pending`
-/// row, and every `failed` row whose scheduled retry is due and whose attempts
-/// are not exhausted. A `failed` row with no schedule is an ambiguous outcome
-/// (the process died mid-send) and is deliberately never re-sent.
 pub async fn list_due_deliveries(
     db: &LocalDb,
     channel: &str,
@@ -1159,8 +993,6 @@ pub async fn list_due_deliveries(
     .map_err(|error| error.to_string())
 }
 
-/// When the earliest scheduled retry of a swept message on this channel falls
-/// due, in epoch milliseconds, or `None` when no message is waiting on one.
 pub async fn next_message_retry_at(
     db: &LocalDb,
     channel: &str,
@@ -1181,7 +1013,6 @@ pub async fn next_message_retry_at(
     .map_err(|error| error.to_string())
 }
 
-/// The route intents on this channel still owed a delivery, oldest first.
 pub async fn list_pending_routes(
     db: &LocalDb,
     channel: &str,
@@ -1193,8 +1024,6 @@ pub async fn list_pending_routes(
     ).await.map_err(|error| error.to_string())
 }
 
-/// The questions this channel has on the wire, oldest first: the renderings the
-/// close pass retracts once their gate leaves the live set.
 pub async fn list_sent_questions(
     db: &LocalDb,
     channel: &str,
@@ -1281,12 +1110,6 @@ pub enum AskClaim {
     Existing(AskResolution),
 }
 
-/// Globally claims a canonical ask before any provider invokes its domain action.
-/// SQLite's primary-key insert is the serialization point across all surfaces.
-///
-/// The explicit provider, conversation, ask, and action identities are the
-/// transaction boundary; grouping them would make accidental cross-surface
-/// aliasing easier rather than clarifying this write.
 #[allow(clippy::too_many_arguments)]
 pub async fn claim_ask_resolution(
     db: &LocalDb,
@@ -1334,10 +1157,6 @@ pub async fn claim_ask_resolution(
                 params![binding_ref, action_ref.clone(), kind, answer, provider, conversation, resolved_at, resolution_id, surface, actor],
             ).await?;
             if inserted == 1 {
-                // Winning the gate is the event a parked action was waiting for.
-                // Parking vacated the gate precisely so a new answer could take
-                // it, and this claim is that answer -- so the park lifts here,
-                // where a decision was actually made, and nowhere else.
                 conn.execute(
                     "UPDATE channel_ask_action SET parked_at = NULL, parked_reason = NULL, last_error = NULL WHERE action_ref = ?1 AND domain_resolved_at IS NULL",
                     params![action_ref],
@@ -1346,7 +1165,6 @@ pub async fn claim_ask_resolution(
             Ok(inserted)
         })
     }).await.map_err(|error| error.to_string())? == 1;
-    // After the claim commits, so the router it wakes can lease what it reads.
     if inserted {
         super::announce_ask_action(db);
     }
@@ -1374,8 +1192,6 @@ pub async fn claim_ask_resolution(
     })
 }
 
-/// Records successful domain resolution and fans the winning receipt out to all
-/// provider renderings. Offline providers discover these rows on their next sweep.
 pub async fn finalize_ask_resolution(
     db: &LocalDb,
     action_ref: &str,
@@ -1404,7 +1220,6 @@ pub async fn finalize_ask_resolution(
             Ok(changed)
         })
     }).await.map_err(|error| error.to_string())?;
-    // The renderings now owe a cleanup on whichever channels carried them.
     if cleanup > 0 {
         super::announce_outbound_all(db);
     }
@@ -1480,9 +1295,6 @@ pub async fn mark_resolved(db: &LocalDb, id: &str, resolved_at: i64) -> Result<b
         .await.map(|changed| changed == 1).map_err(|error| error.to_string())
 }
 
-/// Record a provider attempt that failed at `failed_at`, spending one attempt.
-/// `next_attempt_at` schedules the retry; `None` fails the row with none, so no
-/// sweep ever re-sends it.
 pub async fn mark_failed(
     db: &LocalDb,
     id: &str,
@@ -1500,7 +1312,6 @@ pub struct UndeliveredCounts {
     pub failed: i64,
 }
 
-/// Queued rows, and the failed rows that are current (see [`current_failure`]).
 pub async fn undelivered_counts(db: &LocalDb, channel: &str) -> Result<UndeliveredCounts, String> {
     db.query_one(
         format!(
@@ -1523,8 +1334,6 @@ pub async fn get_cursor(db: &LocalDb, channel: &str) -> Result<Option<i64>, Stri
     .map_err(|error| error.to_string())
 }
 
-/// Advance a cursor monotonically so duplicate or reordered watch events cannot
-/// move restart recovery backwards.
 pub async fn advance_cursor(db: &LocalDb, channel: &str, since_rowid: i64) -> Result<i64, String> {
     db.execute(
         "INSERT INTO channel_cursor (channel, since_rowid) VALUES (?1, ?2) ON CONFLICT(channel) DO UPDATE SET since_rowid = MAX(channel_cursor.since_rowid, excluded.since_rowid)",
@@ -1545,42 +1354,20 @@ pub struct InboundRecord {
     pub received_at: i64,
     pub rejection_reason: Option<String>,
     pub acknowledged_at: Option<i64>,
-    /// For an admitted message, the canonical conversation it arrived in.
     pub conversation: Option<String>,
-    /// For an admitted message, the target it was delivered into (the project
-    /// root for unaddressed ambient text). Set exactly when the message was
-    /// admitted.
     pub target_uri: Option<String>,
-    /// For an admitted message, the kind of binding that resolved its target:
-    /// `structural`, `ambient`, or `none`.
     pub binding_kind: Option<String>,
-    /// Why the message reached its target, as [`InboundAddress::token`]
-    /// writes it. Read it through [`InboundAddress::parse`].
     pub addressed_by: Option<String>,
-    /// The message's own provider id, which a native reply to it references.
-    /// (`provider_guid` is the id of the message this one replied to.)
     pub message_guid: Option<String>,
 }
 
 const INBOUND_COLUMNS: &str = "id, channel, provider_guid, sender, text, received_at, rejection_reason, acknowledged_at, conversation, target_uri, binding_kind, addressed_by, message_guid";
 
-/// Why an admitted inbound message reached the target it did: the one encoder
-/// and decoder of `channel_inbound.addressed_by` and of a `channel_message`
-/// fact's `addressedBy` field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundAddress {
-    /// The leading addresses an ambient message opened with, as typed
-    /// (`@channels <#123>`), which the router consumed before delivering the
-    /// rest.
     Typed(String),
-    /// A native reply to the outbound row `outbound`, delivered to its sender.
     Reply { outbound: String },
-    /// Unaddressed text, delivered to the sender of the outbound row
-    /// `outbound`: the latest operator message on the transport within
-    /// [`UNADDRESSED_WINDOW_MS`].
     RecentOperatorMessage { outbound: String },
-    /// Unaddressed text with no recent operator message, delivered to the
-    /// default project's oldest open thread.
     DefaultProject { project: String },
 }
 
@@ -1589,8 +1376,7 @@ impl InboundAddress {
     const RECENT: &'static str = "recent:";
     const DEFAULT: &'static str = "default:";
 
-    /// The stored form. A typed address always starts with `@` or `<#`, so it
-    /// can never collide with the three prefixed reasons.
+    // WHY: Typed addresses start with @ or <#, disjoint from the encoded routing reasons.
     pub fn token(&self) -> String {
         match self {
             Self::Typed(typed) => typed.clone(),
@@ -1600,8 +1386,6 @@ impl InboundAddress {
         }
     }
 
-    /// Read a stored token back. Anything that is not one of the prefixed
-    /// reasons is a typed address.
     pub fn parse(token: &str) -> Self {
         if let Some(outbound) = token.strip_prefix(Self::REPLY) {
             Self::Reply {
@@ -1621,18 +1405,9 @@ impl InboundAddress {
     }
 }
 
-/// How long an operator message keeps the operator's unaddressed text on its
-/// transport: a message sent this long ago or longer no longer does.
 pub const UNADDRESSED_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// The most recent operator message on `channel` sent into `conversation`
-/// after `since_ms` (exclusive). Answered messages count, since the
-/// conversation continues.
-///
-/// Matched by conversation, never by sender: a Telegram group's operator
-/// row names the chat (`-100123`) while its inbound sender is the user who
-/// typed (`7`). An iMessage inbound's conversation is its sender's handle, so
-/// for iMessage this is the handle match.
+// WHY: A group chat's destination identifies the conversation, not the sender who typed into it.
 pub async fn latest_operator_send(
     db: &LocalDb,
     channel: &str,
@@ -1657,10 +1432,6 @@ pub async fn latest_operator_send(
         .find(|record| conversation_key(channel, &record.conversation) == conversation))
 }
 
-/// One conversation's comparable form on `channel`, whether it is written
-/// canonically (`telegram:-100123`, as inbound events carry it) or as the bare
-/// destination an operator row stores (`-100123`, `+15551234567`). An address
-/// that does not parse compares as written.
 fn conversation_key(channel: &str, conversation: &str) -> String {
     let qualified = if conversation.starts_with(&format!("{channel}:")) {
         conversation.to_string()
@@ -1700,22 +1471,17 @@ pub async fn insert_inbound(db: &LocalDb, record: &InboundRecord) -> Result<bool
     ).await.map(|changed| changed == 1).map_err(|error| error.to_string())
 }
 
-/// A message a send may reply to, found by its Cairn id within one
-/// conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyTarget {
-    /// An inbound message, with its own provider id when it was recorded.
-    Inbound { message_guid: Option<String> },
-    /// An outbound message, with the provider id its send produced, if sent.
+    Inbound {
+        message_guid: Option<String>,
+    },
     Outbound {
         provider_guid: Option<String>,
         status: String,
     },
 }
 
-/// The message `id` names among `conversation`'s rows on `provider`, inbound
-/// or outbound, or `None`. An id in any other conversation is `None` too, so a
-/// caller learns nothing about rows it does not reach.
 pub async fn reply_target(
     db: &LocalDb,
     provider: &str,
@@ -1752,7 +1518,6 @@ pub async fn reply_target(
     .map_err(|error| error.to_string())
 }
 
-/// One inbound row by id, admitted or not.
 pub async fn get_inbound(db: &LocalDb, id: &str) -> Result<Option<InboundRecord>, String> {
     db.query_opt(
         format!("SELECT {INBOUND_COLUMNS} FROM channel_inbound WHERE id = ?1"),
@@ -1763,9 +1528,6 @@ pub async fn get_inbound(db: &LocalDb, id: &str) -> Result<Option<InboundRecord>
     .map_err(|error| error.to_string())
 }
 
-/// A provider's inbound messages that were NOT admitted: rejected and
-/// unsolicited rows, newest first. Admitted messages carry a target and are
-/// left out, so ordinary traffic never floods this list.
 pub async fn list_inbound(
     db: &LocalDb,
     channel: &str,
@@ -1778,45 +1540,32 @@ pub async fn list_inbound(
     ).await.map_err(|error| error.to_string())
 }
 
-/// Which way a conversation message travelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageDirection {
     In,
     Out,
 }
 
-/// One row of a conversation's history: a `channel_inbound` or a
-/// `channel_outbound` row, projected onto the columns both directions share.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationMessage {
     pub direction: MessageDirection,
     pub id: String,
-    /// `received_at` inbound, `created_at` outbound (epoch milliseconds).
     pub at: i64,
-    /// The provider sender id inbound; the outbound `kind`.
     pub sender: String,
     pub text: String,
-    /// The rejection reason inbound (NULL when admitted); the outbound status.
     pub state: Option<String>,
-    /// The target delivered into inbound; the outbound `binding_ref`.
     pub reference: Option<String>,
     pub binding_kind: Option<String>,
-    /// The address an ambient message opened with inbound; the last delivery
-    /// error outbound.
     pub detail: Option<String>,
     pub attempts: Option<i64>,
     pub next_attempt_at: Option<i64>,
     pub sent_at: Option<i64>,
     pub resolved_at: Option<i64>,
     pub job_id: Option<String>,
-    /// Outbound only: the Cairn message id it replied to.
     pub reply_to: Option<String>,
-    /// Outbound only: the provider id it referenced natively; `None` with a
-    /// `reply_to` means it was sent plainly.
     pub reply_to_guid: Option<String>,
 }
 
-/// Which directions a conversation read takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectionFilter {
     In,
@@ -1834,7 +1583,6 @@ impl DirectionFilter {
     }
 }
 
-/// An outbound row projected onto [`ConversationMessage`]'s columns.
 const OUTBOUND_MESSAGE_COLUMNS: &str = "'out', id, created_at, kind, rendered_text, status, binding_ref, NULL, last_error, attempts, next_attempt_at, sent_at, resolved_at, job_id, reply_to, reply_to_guid";
 
 fn conversation_message(row: &Row) -> DbResult<ConversationMessage> {
@@ -1862,8 +1610,6 @@ fn conversation_message(row: &Row) -> DbResult<ConversationMessage> {
     })
 }
 
-/// The bare form some outbound rows of `conversation` are keyed under: a route
-/// row's Telegram chat id or iMessage handle. Discord rows carry the address.
 fn bare_alias(conversation: &str) -> &str {
     match conversation.split_once(':') {
         Some(("telegram" | "imessage", bare)) => bare,
@@ -1871,10 +1617,7 @@ fn bare_alias(conversation: &str) -> &str {
     }
 }
 
-/// A conversation's newest `limit` messages at or after `since_ms`, both
-/// directions interleaved, oldest first. `conversation` is the canonical
-/// address. Every row is held to `provider`: a bare alias such as a phone
-/// number can be both an iMessage handle and a Telegram chat id.
+// WHY: Bare destination aliases can overlap across providers.
 pub async fn conversation_messages(
     db: &LocalDb,
     provider: &str,
@@ -1923,12 +1666,6 @@ pub async fn conversation_messages(
     Ok(rows)
 }
 
-/// The acknowledgement a route firing sent, found from the firing itself and
-/// never from a page of messages: by the outbound id a firing recorded as
-/// `channel_outbound:{id}`, or by the route's delivery key
-/// (`route:{route}:channel-message:{inbound}`, with a `:{position}` suffix past
-/// the first sink) under the conversation a channel sink names. Held to
-/// `provider`, as [`conversation_messages`] is.
 pub async fn route_acknowledgement(
     db: &LocalDb,
     provider: &str,
@@ -1977,10 +1714,6 @@ pub async fn route_acknowledgement(
     .map_err(|error| error.to_string())
 }
 
-/// The newest activity on each of a provider's conversations, in epoch
-/// milliseconds: its latest inbound receipt or outbound send (or, unsent, its
-/// creation). Keys are the conversation strings rows carry, which for a route
-/// row on Telegram or iMessage is the bare chat id or handle.
 pub async fn last_activity(
     db: &LocalDb,
     provider: &str,
@@ -2003,9 +1736,6 @@ pub async fn last_activity(
     Ok(rows.into_iter().collect())
 }
 
-/// Operator sends on `channel` still awaiting a read receipt: sent at or after
-/// `since_ms`, with a provider guid and no `read_at`, as
-/// `(binding_ref, provider_guid)`.
 pub async fn unread_operator_sends(
     db: &LocalDb,
     channel: &str,
@@ -2023,8 +1753,6 @@ pub async fn unread_operator_sends(
     .map_err(|error| error.to_string())
 }
 
-/// Stamp the transport's read receipt on the row `provider_guid` names, once.
-/// Status and attempts are not touched: a receipt says nothing about delivery.
 pub async fn mark_read(
     db: &LocalDb,
     channel: &str,
@@ -2041,7 +1769,6 @@ pub async fn mark_read(
     .map_err(|error| error.to_string())
 }
 
-/// The transport's read receipt on one outbound row, epoch milliseconds.
 pub async fn read_at(db: &LocalDb, id: &str) -> Result<Option<i64>, String> {
     db.query_opt(
         "SELECT read_at FROM channel_outbound WHERE id = ?1",
@@ -2053,7 +1780,6 @@ pub async fn read_at(db: &LocalDb, id: &str) -> Result<Option<i64>, String> {
     .map_err(|error| error.to_string())
 }
 
-/// When the operator last wrote on a provider: its newest admitted inbound.
 pub async fn last_operator_message(db: &LocalDb, provider: &str) -> Result<Option<i64>, String> {
     db.query_opt(
         "SELECT MAX(received_at) FROM channel_inbound
@@ -2066,10 +1792,8 @@ pub async fn last_operator_message(db: &LocalDb, provider: &str) -> Result<Optio
     .map_err(|error| error.to_string())
 }
 
-/// One route firing a `channel_message` fact caused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundFiring {
-    /// The `channel_inbound` id whose fact fired it.
     pub inbound_id: String,
     pub route_id: String,
     pub status: String,
@@ -2079,8 +1803,6 @@ pub struct InboundFiring {
     pub sink_ref: Option<String>,
 }
 
-/// The route firings each inbound message's `channel_message` fact caused, in
-/// firing order. A fact's identity is `channel-message:{inbound id}`.
 pub async fn firings_for_inbound(
     db: &LocalDb,
     inbound_ids: &[String],
@@ -2259,9 +1981,6 @@ mod tests {
         );
     }
 
-    /// An ambient binding targets exactly a project root, is never a structural
-    /// target, never carries operator attention, and refuses a class change
-    /// instructively rather than with a target or CHECK error.
     #[tokio::test]
     async fn ambient_bindings_name_a_project_and_never_carry_attention() {
         use super::super::bindings::{
@@ -2342,8 +2061,6 @@ mod tests {
             MESSAGE_CLASS_PERMISSION,
             MESSAGE_CLASS_NOTIFY,
         ] {
-            // An attention gate's target is a thread or an issue; a project root
-            // is never one, so no gate can reach the ambient row.
             let index = binding_index(&db, "discord").await.unwrap();
             assert!(index.eligible("cairn://p/cairn", class).is_err());
             assert!(
@@ -2466,9 +2183,6 @@ mod tests {
             "the row keeps its own error as the archaeology record"
         );
 
-        // Its retry is claimed after that success and the process stops before
-        // the outcome is recorded. The claim dates the attempt, so the
-        // unresolved delivery is current again.
         assert!(begin_retry_delivery(&db, "failed", 30, 6).await.unwrap());
         assert_eq!(
             status(&db).await,
@@ -2510,8 +2224,6 @@ mod tests {
     #[tokio::test]
     async fn an_unstamped_failure_falls_back_to_its_schedule_then_its_creation() {
         let db = migrated_test_db("channel-ledger-unstamped-failure.db").await;
-        // Failed before attempts were stamped: one with a retry schedule, one
-        // ambiguous outcome without.
         insert_at(&db, "scheduled", "prompt-1:0", 10).await;
         insert_at(&db, "ambiguous", "prompt-2:0", 20).await;
         db.execute(
@@ -2639,8 +2351,6 @@ mod tests {
         assert_eq!(leases.iter().filter(|lease| lease.is_some()).count(), 1);
     }
 
-    /// Two transports answering one ask share one winner, and two routers
-    /// leasing its action get one lease. Looped, from OS threads.
     #[test]
     fn concurrent_transports_share_one_winner_and_one_domain_lease() {
         let runtime = cairn_core_base::storage::race_runtime();
@@ -2791,8 +2501,6 @@ mod tests {
         assert!(&winners[0].answer == desktop || &winners[0].answer == channel);
     }
 
-    /// A two-question prompt's answers in their stored, index-keyed form: what
-    /// every surface claims with.
     fn stored_answers(first: &str, second: &str) -> String {
         crate::models::question::PromptAnswers::new(
             2,
@@ -2896,16 +2604,10 @@ mod tests {
             .is_none());
     }
 
-    /// A refusal in the shape the resolver mints when only an operator may
-    /// decide, quoted through the ledger's own constant so a reworded refusal
-    /// cannot leave these tests asserting about a shape nothing produces.
     fn operator_pending() -> String {
         format!("{OPERATOR_PENDING_REFUSAL} only an operator can approve that")
     }
 
-    /// Parking takes an action out of the cadence sweep's reach AND takes the
-    /// answer that earned the refusal off the gate, which is what lets the
-    /// operator it is waiting for actually answer it.
     #[tokio::test]
     async fn a_parked_domain_action_leaves_both_the_sweep_and_the_gate() {
         let db = migrated_test_db("channel-ledger-domain-park.db").await;
@@ -2946,8 +2648,6 @@ mod tests {
             "an answer the domain refused does not go on holding the gate"
         );
 
-        // The operator answering is the event that resumes it: their claim takes
-        // the vacated gate, which lifts the park and makes the action leasable.
         let claim = claim_ask_resolution(
             &db,
             "permission",
@@ -2973,16 +2673,6 @@ mod tests {
         );
     }
 
-    /// Parking is worth nothing if a caller that listed the action BEFORE the
-    /// park can still lease it afterwards.
-    ///
-    /// Every provider sweeps on its own cadence, so two routers routinely hold
-    /// the same pending action. One of them leases it, gets the refusal, and
-    /// parks; the other's lease attempt is by then answering a question that has
-    /// already been settled. Honoring it would clear the park, re-attempt the
-    /// same refusal against an answer that parking withdrew, and land the action
-    /// back in the loop -- now failing for missing provenance instead, once per
-    /// lease expiry, which is the same spin wearing a different message.
     #[tokio::test]
     async fn a_stale_sweep_cannot_resurrect_a_parked_domain_action() {
         let db = migrated_test_db("channel-ledger-domain-park-race.db").await;
@@ -3001,7 +2691,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Two routers list the same action before either has leased it.
         let first = pending_ask_actions(&db).await.unwrap();
         let second = pending_ask_actions(&db).await.unwrap();
         assert_eq!(first, second);
@@ -3018,8 +2707,6 @@ mod tests {
             AskActionFailure::Parked
         );
 
-        // The second router acts on its snapshot after the park, and again after
-        // the lease it would have taken would have expired.
         for now in [13, 200] {
             assert!(
                 try_lease_ask_action(&db, "permission", now, 100)
@@ -3052,7 +2739,6 @@ mod tests {
             "no sweep may clear a park it did not earn"
         );
 
-        // A real answer still resumes it.
         assert!(matches!(
             claim_ask_resolution(
                 &db,
@@ -3261,8 +2947,6 @@ mod tests {
         assert_eq!(counted.last_attempt_at, Some(12));
         assert_eq!(counted.last_error.as_deref(), Some("offline"));
 
-        // Every recorded failure is an attempt the provider was called for, so
-        // each one spends; a failure with no schedule is never re-sent.
         assert!(mark_failed(&db, "counted", "thread is locked", 30, None)
             .await
             .unwrap());
@@ -3371,9 +3055,6 @@ mod tests {
         );
     }
 
-    /// Agent text is a grant to speak in a conversation, not operator attention:
-    /// it makes the row an active binding, but no gate can ask for it and it
-    /// never makes the row eligible for an attention class.
     #[tokio::test]
     async fn agent_text_is_a_binding_grant_and_never_operator_attention() {
         use super::super::bindings::{
@@ -3411,8 +3092,6 @@ mod tests {
             .is_err());
     }
 
-    /// The operator's toggle moves exactly one bit and refuses a mask or a
-    /// binding that does not exist.
     #[tokio::test]
     async fn operator_class_toggle_moves_exactly_one_bit() {
         use super::super::bindings::{
@@ -3528,8 +3207,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["discord:42/7"]
         );
-        // Ordered by conversation then kind whatever order the rows were
-        // written in, which is the order a gate's renderings go out in.
         assert_eq!(
             index
                 .eligible(target, super::super::bindings::MESSAGE_CLASS_NOTIFY)

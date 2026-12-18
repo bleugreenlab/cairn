@@ -1,28 +1,13 @@
-//! The default project: whose oldest open thread takes unaddressed phone text
-//! that neither a native reply-to nor a recent operator message claims.
-//!
-//! It is the operator's `channels.defaultProject` setting when set, otherwise
-//! the workspace's oldest project, read when the text arrives so a workspace
-//! that never set it still has an answer. The thread is the project's oldest
-//! open top-level thread, whatever it is called
-//! ([`crate::threads::oldest_open_thread`]). A default project with no open
-//! thread is refused by name rather than falling through elsewhere, and no
-//! thread is created or reopened for the text.
-
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
-/// Where the default project came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultProjectSource {
-    /// The operator's `channels.defaultProject` setting.
     Setting,
-    /// No setting: the workspace's oldest project.
     Oldest,
 }
 
 impl DefaultProjectSource {
-    /// The word `cairn://channels` renders it as.
     pub fn word(self) -> &'static str {
         match self {
             Self::Setting => "set",
@@ -33,14 +18,10 @@ impl DefaultProjectSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultProject {
-    /// The canonical project key.
     pub key: String,
     pub source: DefaultProjectSource,
 }
 
-/// The default project: the setting, else the oldest project across every
-/// database by `(created_at, key)`. `None` only when the workspace has no
-/// project at all.
 pub async fn resolve(orch: &Orchestrator) -> Result<Option<DefaultProject>, String> {
     let configured = crate::config::settings::load_settings(&orch.config_dir)
         .channels
@@ -74,17 +55,13 @@ pub async fn resolve(orch: &Orchestrator) -> Result<Option<DefaultProject>, Stri
     }))
 }
 
-/// The thread unaddressed text falls back to in a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackThread {
     pub thread_id: String,
-    /// `cairn://p/{project}/{home}`.
     pub uri: String,
     pub home: cairn_uri::ThreadHome,
 }
 
-/// The oldest open thread of the project with key `project`, or `None` when
-/// the project has no open thread or does not exist.
 pub async fn fallback_thread(
     orch: &Orchestrator,
     project: &str,
@@ -112,10 +89,6 @@ pub async fn fallback_thread(
 mod tests {
     use super::*;
 
-    /// Projects `old` (created at 10), `young` (at 20) and `empty` (at 30).
-    /// `young` has `roadmap` (born at 5), `release` (at 7) and a child of
-    /// `roadmap` born earlier than both; `old`'s only thread is closed and
-    /// `empty` has none. `settings` is the settings file's text.
     async fn orchestrator(settings: &str) -> Orchestrator {
         use crate::orchestrator::OrchestratorBuilder;
         use cairn_core_base::db::DbState;

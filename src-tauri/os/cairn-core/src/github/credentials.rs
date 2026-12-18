@@ -1,20 +1,7 @@
-//! GitHub credential management — DB operations with transparent at-rest
-//! encryption.
-//!
-//! `private_key` and `webhook_secret` are encrypted at rest (see [`crypto`]).
-//! [`get_github_credentials`] returns them decrypted, and
-//! [`update_github_credentials`] re-encrypts on write, so callers always work
-//! with plaintext. Legacy plaintext values migrate to ciphertext on the next
-//! write.
-//!
-//! The relay channel the App's webhooks arrive on is the install's, not the
-//! App's: it lives in [`crate::ingress::channel`].
-
 use super::crypto;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// GitHub credentials stored in DB.
 #[derive(Debug, Clone, Default)]
 pub struct GitHubCredentials {
     pub app_id: Option<i64>,
@@ -23,14 +10,12 @@ pub struct GitHubCredentials {
     pub private_key: Option<String>,
     pub webhook_secret: Option<String>,
     pub installation_id: Option<i64>,
-    /// App mentions from repositories that map to no project.
     pub relay_unmapped_mention_count: i64,
     pub relay_last_unmapped_event_id: Option<String>,
     pub relay_last_unmapped_repository: Option<String>,
     pub relay_last_unmapped_at: Option<String>,
 }
 
-/// Get GitHub credentials from DB.
 pub async fn get_github_credentials(db: &LocalDb) -> Result<GitHubCredentials, String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -72,10 +57,6 @@ pub async fn get_github_credentials(db: &LocalDb) -> Result<GitHubCredentials, S
     .map_err(|e| e.to_string())
 }
 
-/// Decrypt the at-rest fields in place. A field that is in our ciphertext format
-/// but fails to decrypt (wrong machine or tampering) is treated as unusable and
-/// cleared to `None` so callers report it as unconfigured rather than handing
-/// out ciphertext. Legacy plaintext passes through unchanged.
 fn decrypt_at_rest_fields(creds: &mut GitHubCredentials) {
     let machine_id = crypto::get_machine_id();
     creds.private_key = decrypt_field(
@@ -118,11 +99,6 @@ fn encrypt_field(
         .transpose()
 }
 
-/// Read-modify-write the single `github_app` row, encrypting the at-rest fields.
-///
-/// `update_fn` operates on the decrypted (plaintext) credentials. On write,
-/// `private_key` and `webhook_secret` are re-encrypted, which also migrates any
-/// legacy plaintext values to ciphertext.
 pub async fn update_github_credentials<F>(db: &LocalDb, update_fn: F) -> Result<(), String>
 where
     F: FnOnce(&mut GitHubCredentials),
@@ -190,7 +166,6 @@ where
     .map_err(|e| e.to_string())
 }
 
-/// Get installation ID for a repository owner (user or org).
 pub async fn get_installation_for_owner(db: &LocalDb, owner: &str) -> Result<Option<i64>, String> {
     let owner = owner.to_string();
     db.read(|conn| {
@@ -211,13 +186,6 @@ pub async fn get_installation_for_owner(db: &LocalDb, owner: &str) -> Result<Opt
     .map_err(|e| e.to_string())
 }
 
-/// The GitHub App's identity and signing key.
-///
-/// The only read of the stored private key for authentication, and it exists to
-/// be that: `security::broker::github` signs with the key and drops it, and a
-/// source-structure test keeps this function's only caller inside the broker.
-/// The key is returned in a [`Zeroizing`] wrapper so the copy this read makes
-/// is wiped when the signing step is done with it.
 pub(crate) async fn app_signing_key(
     db: &LocalDb,
 ) -> Result<(i64, zeroize::Zeroizing<String>), String> {
@@ -229,10 +197,6 @@ pub(crate) async fn app_signing_key(
     Ok((app_id, zeroize::Zeroizing::new(private_key)))
 }
 
-/// Which app and installation cover `owner`.
-///
-/// Non-secret: two identifiers. Looks up the installation by owner first, then
-/// falls back to the default installation.
 pub async fn installation_identity(db: &LocalDb, owner: &str) -> Result<(i64, i64), String> {
     let creds = get_github_credentials(db).await?;
     let app_id = creds.app_id.ok_or("GitHub App ID not configured")?;
@@ -248,15 +212,12 @@ pub async fn installation_identity(db: &LocalDb, owner: &str) -> Result<(i64, i6
     Ok((app_id, installation_id))
 }
 
-/// Get owner/repo from a repository path using git remote.
 pub fn get_owner_repo(repo_path: &str) -> Result<(String, String), String> {
     let remote_url = super::api::get_repo_remote(repo_path)?;
     cairn_core_base::projects::remote::parse_repo_from_url(&remote_url)
 }
 
-/// Resolve repository identity from durable PR metadata before consulting a
-/// materialized checkout. A merged issue may already have had its worktree
-/// removed when post-effect reconciliation runs.
+// WHY: Post-effect reconciliation can run after the original checkout has been removed.
 pub fn get_owner_repo_for_pr(pr_url: &str, repo_path: &str) -> Result<(String, String), String> {
     let path = pr_url
         .strip_prefix("https://github.com/")

@@ -1,23 +1,8 @@
-//! GitHub REST API client — shared between Tauri and cairn-server.
-//!
-//! Contains the subset of GitHub API operations needed by cairn-core: repo URL
-//! parsing, PR reads and merges, branch deletion, and workflow log retrieval.
-//!
-//! It holds no credential and never sees one. Every operation takes an
-//! authority — an [`AppAuthority`] or an [`InstallationAuthority`] minted by
-//! `security::broker::github` — and asks *it* to send the request, so the URL
-//! and the credential are bound in one call and no header ever comes back here.
-//! Signing the app JWT and exchanging it for an installation token used to live
-//! in this file, which is how a model-callable handler came to pass an RSA
-//! private key around by reference.
-
 use crate::security::broker::github::{AppAuthority, InstallationAuthority, API_BASE};
 use cairn_core_base::services::{HttpClient, HttpResponse};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-// Named as it always was at the call sites below; the constant itself now lives
-// beside the broker that authenticates against it.
 use API_BASE as GITHUB_API_BASE;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -267,7 +252,6 @@ pub struct AppInstallationAccount {
     pub account_type: String,
 }
 
-/// List the installations currently authorized for this GitHub App.
 pub async fn list_app_installations(
     http: &dyn HttpClient,
     app: &AppAuthority,
@@ -291,7 +275,6 @@ pub async fn list_app_installations(
     unreachable!("installation pagination always returns from a finite page")
 }
 
-/// Revoke exactly one GitHub App installation.
 pub async fn revoke_app_installation(
     http: &dyn HttpClient,
     app: &AppAuthority,
@@ -306,16 +289,6 @@ pub async fn revoke_app_installation(
     ensure_github_api_success(&resp)
 }
 
-// Authentication — signing the app JWT, exchanging it for an installation
-// token, and holding that token between calls — lives in
-// `security::broker::github`. It used to live here, which is how a
-// model-callable handler came to pass an RSA private key around by reference,
-// and how minted tokens came to sit in a process-global cache nothing could
-// revoke.
-
-// ── Rate limit ──────────────────────────────────────────────────
-
-/// Parse rate limit error from GitHub API response.
 fn parse_rate_limit_error(resp: &HttpResponse) -> Option<u64> {
     if let Ok(body) = resp.json::<serde_json::Value>() {
         if body
@@ -371,8 +344,6 @@ async fn github_get_json<T: DeserializeOwned>(
     github_get_response(http, auth, url).await?.json()
 }
 
-// ── API Response Types ──────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct PullRequest {
     pub(crate) title: String,
@@ -383,24 +354,16 @@ pub struct PullRequest {
     pub(crate) mergeable_state: Option<String>,
     pub(crate) additions: i32,
     pub(crate) deletions: i32,
-    /// How many files GitHub counts in the pull request. `merge_requests`
-    /// holds this while GitHub is fetched, and the merge commit's own count
-    /// against its first parent for pull requests merged before it was
-    /// (`pr_data::changed_files_backfill`).
     #[serde(default)]
     pub(crate) changed_files: Option<i64>,
     pub(crate) merged: bool,
-    /// The commit a merged pull request wrote to its base. GitHub also fills
-    /// this for an open pull request (a test merge), so it means nothing unless
-    /// `merged` is set.
+    // WHY: GitHub also sets this field for a test merge; it is a landing only when merged is true.
     pub(crate) merge_commit_sha: Option<String>,
     pub(crate) head: PrHead,
     #[serde(default)]
     pub(crate) base: Option<PrHead>,
-    /// RFC 3339; set once the pull request merged.
     #[serde(default)]
     pub(crate) merged_at: Option<String>,
-    /// RFC 3339; set once the pull request closed, merged or not.
     #[serde(default)]
     pub(crate) closed_at: Option<String>,
 }
@@ -457,9 +420,6 @@ pub struct Step {
     pub(crate) conclusion: Option<String>,
 }
 
-// ── URL Parsing ─────────────────────────────────────────────────
-
-/// Get repo remote URL from git directory.
 pub(crate) fn get_repo_remote(repo_path: &str) -> Result<String, String> {
     let output = cairn_common::spawn::command("git")
         .args(["remote", "get-url", "origin"])
@@ -474,17 +434,12 @@ pub(crate) fn get_repo_remote(repo_path: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-// ── API Operations ──────────────────────────────────────────────
-
-/// A repository's stable numeric id and its current `owner/name`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RepositoryIdentity {
     pub id: i64,
     pub full_name: String,
 }
 
-/// Read a repository's identity. A renamed repository answers with a redirect,
-/// which is an error here: the name the caller holds no longer names it.
 pub async fn fetch_repository(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -495,7 +450,6 @@ pub async fn fetch_repository(
     github_get_json(http, auth, &url).await
 }
 
-/// A commit's parents and tree, as GitHub reports them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitShape {
     pub parents: Vec<String>,
@@ -537,7 +491,6 @@ pub async fn fetch_commit_shape(
     })
 }
 
-/// Whether a pull request merged, and as which commit.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PullRequestMergeState {
     pub state: String,
@@ -560,9 +513,6 @@ pub async fn fetch_pr_merge_state(
     github_get_json(http, auth, &url).await
 }
 
-// ── PR API Operations ──────────────────────────────────────────
-
-/// Fetch PR details via REST API.
 pub(crate) async fn fetch_pr(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -577,15 +527,11 @@ pub(crate) async fn fetch_pr(
     github_get_json(http, auth, &url).await
 }
 
-/// One entry of GitHub's pull-request listing: enough to name the pull
-/// requests worth reading in full.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ListedPull {
     pub number: i32,
 }
 
-/// The 30 most recently updated closed pull requests (merged or not) into
-/// `base`, newest first.
 pub async fn list_closed_pulls(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -600,7 +546,6 @@ pub async fn list_closed_pulls(
     github_get_json(http, auth, &url).await
 }
 
-/// Fetch check runs for a commit via REST API.
 pub(crate) async fn fetch_check_runs(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -615,7 +560,6 @@ pub(crate) async fn fetch_check_runs(
     github_get_json(http, auth, &url).await
 }
 
-/// Fetch PR reviews via REST API.
 pub(crate) async fn fetch_reviews(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -640,7 +584,6 @@ pub struct PrCommitDetails {
     pub message: String,
 }
 
-/// Close a PR via REST API.
 pub async fn close_pr(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -668,7 +611,6 @@ pub async fn close_pr(
     Ok(())
 }
 
-/// The commit a branch on GitHub points at.
 pub async fn fetch_branch_head(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -689,9 +631,6 @@ pub async fn fetch_branch_head(
     Ok(reference.object.sha)
 }
 
-/// Every comment body on an issue or pull request, oldest first, reading at
-/// most `max_pages` pages of 100. More comments than that is an error rather
-/// than a silently partial answer.
 pub async fn list_issue_comment_bodies(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -724,7 +663,6 @@ pub async fn list_issue_comment_bodies(
     ))
 }
 
-/// Comment on an issue or pull request.
 pub async fn create_issue_comment(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -740,7 +678,6 @@ pub async fn create_issue_comment(
     ensure_github_api_success(&resp)
 }
 
-/// Fetch workflow run jobs via REST API.
 pub(crate) async fn fetch_run_jobs(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -755,7 +692,6 @@ pub(crate) async fn fetch_run_jobs(
     github_get_json(http, auth, &url).await
 }
 
-/// Fetch workflow run logs via REST API. Returns the raw log content as bytes.
 pub(crate) async fn fetch_run_logs(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -784,15 +720,12 @@ pub(crate) async fn fetch_run_logs(
     Ok(resp.body)
 }
 
-/// The App's webhook configuration, as much of it as GitHub shows: it masks
-/// the secret, so only the URL is read.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AppWebhookConfig {
     #[serde(default)]
     pub url: Option<String>,
 }
 
-/// Read the App's webhook configuration. App-level JWT authentication.
 pub async fn get_app_webhook_config(
     http: &dyn HttpClient,
     app: &AppAuthority,
@@ -804,10 +737,6 @@ pub async fn get_app_webhook_config(
     resp.json()
 }
 
-/// Point the App's webhook at `new_webhook_url`, and when `secret` is given,
-/// make it the secret GitHub signs deliveries with.
-///
-/// Requires App-level JWT authentication (not installation token).
 pub async fn update_app_webhook_url(
     http: &dyn HttpClient,
     app: &AppAuthority,
@@ -1022,8 +951,6 @@ mod tests {
             .unwrap_err();
     }
 
-    // ── parse_repo_from_url ──────────────────────────────────────
-
     #[test]
     fn parse_https_url_with_git_suffix() {
         let (owner, repo) = parse_repo_from_url("https://github.com/owner/repo.git").unwrap();
@@ -1057,15 +984,11 @@ mod tests {
         assert!(parse_repo_from_url("not-a-valid-format").is_err());
     }
 
-    // ── check_rate_limit ─────────────────────────────────────────
-
     #[test]
     fn rate_limit_429_returns_error() {
         let resp = HttpResponse::new(429, vec![]);
         assert!(check_rate_limit(&resp).is_err());
     }
-
-    // ── authenticated request fixtures ──────────────────────────────
 
     const TEST_KEY: &str = include_str!("../../tests/fixtures/test_rsa_key.pem");
 
@@ -1074,9 +997,6 @@ mod tests {
     }
 
     fn test_authority() -> InstallationAuthority {
-        // A fixture key, signed with here exactly as production signs with the
-        // stored one — the difference production makes is where the key came
-        // from, which is the broker's business rather than this client's.
         crate::security::broker::github::installation_authority_from_key(12345, 99999, TEST_KEY)
             .unwrap()
     }
@@ -1093,8 +1013,6 @@ mod tests {
             )
             .respond_to(url_pattern, HttpResponse::new(status, vec![]))
     }
-
-    // ── fetch_pr ─────────────────────────────────────────────────
 
     fn mock_with_token_and_body(
         url_pattern: &str,
@@ -1138,8 +1056,6 @@ mod tests {
         assert!(!pr.merged);
     }
 
-    // ── fetch_check_runs ─────────────────────────────────────────
-
     #[tokio::test]
     async fn fetch_check_runs_success() {
         let body = serde_json::json!({
@@ -1160,8 +1076,6 @@ mod tests {
         assert_eq!(result.check_runs[0].name, "CI");
     }
 
-    // ── close_pr ─────────────────────────────────────────────────
-
     #[tokio::test]
     async fn close_pr_success() {
         let http = mock_with_token_and("pulls/42", 200);
@@ -1177,8 +1091,6 @@ mod tests {
         let result = close_pr(&http, &auth, "owner", "repo", 42).await;
         assert!(result.is_err());
     }
-
-    // ── fetch_run_jobs ───────────────────────────────────────────
 
     #[tokio::test]
     async fn fetch_run_jobs_success() {

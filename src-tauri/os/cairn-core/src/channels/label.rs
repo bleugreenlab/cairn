@@ -1,18 +1,3 @@
-//! Labels and resource addresses for channel conversations.
-//!
-//! A conversation's provider address (`discord:GUILD/CHANNEL`, `telegram:CHAT`,
-//! `imessage:HANDLE`) is transport plumbing. Everything an agent or the operator
-//! reads names a conversation by the label derived here from its binding, and
-//! links it by the `cairn://channels/{provider}/...` URI derived here too. Both
-//! are computed when read, never stored, so neither can drift from the binding
-//! they describe.
-//!
-//! Discord URIs use Cairn names: `cairn://channels/discord/{project}` is a
-//! project's ambient channel, and `cairn://channels/discord/{project}/{thread}`
-//! or `.../{project}/{issue}` is the channel bound to that thread or issue.
-//! Telegram and iMessage have no Cairn name, so their URIs carry the provider's
-//! own chat id or handle.
-
 use cairn_uri::{encode_path_segment, parse_uri, CairnResource};
 
 use super::{bindings::BindingKind, ledger, ConversationAddress, ConversationProvider};
@@ -24,9 +9,6 @@ pub fn provider_uri(provider: ConversationProvider) -> String {
     format!("{CHANNELS_URI}/{}", provider.id())
 }
 
-/// The Discord channel name Cairn gives the surface bound to `target_uri`: the
-/// target's last segment, lowercased, with anything Discord would refuse turned
-/// into `-`. A project's ambient channel is always `ambient`.
 pub fn discord_channel_name(target_uri: Option<&str>, project_key: &str, ambient: bool) -> String {
     if ambient {
         return "ambient".into();
@@ -53,8 +35,6 @@ pub fn discord_channel_name(target_uri: Option<&str>, project_key: &str, ambient
     }
 }
 
-/// The project a binding target belongs to, and the thread name or issue number
-/// it names (`None` for a project root).
 fn target_parts(target: &str) -> Option<(String, Option<String>)> {
     let parsed = parse_uri(target)?;
     if let Some((project, home)) = cairn_uri::thread_root(&parsed) {
@@ -67,10 +47,6 @@ fn target_parts(target: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// The human name of a conversation: `#channels · cairn · Discord`,
-/// `#ambient · cairn · Discord`, `Ops · Telegram` (the chat's own `title`,
-/// fetched by `titles`) or `operator chat · Telegram` without one,
-/// `+15551234567 · iMessage`.
 pub fn conversation_label(
     provider: ConversationProvider,
     conversation: &str,
@@ -103,9 +79,6 @@ pub fn conversation_label(
     }
 }
 
-/// The `cairn://channels/...` resource a conversation is read and written at,
-/// or `None` when it has none: a Discord channel with no structural or ambient
-/// binding to name it.
 pub fn conversation_uri(
     provider: ConversationProvider,
     conversation: &str,
@@ -135,18 +108,12 @@ pub fn conversation_uri(
     }
 }
 
-/// Who wrote a message, as the conversation view and facts name them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sender<'a> {
-    /// An allowlisted person on the provider.
     Operator,
-    /// A thread or node, by its home URI.
     Agent(&'a str),
-    /// A route, by id.
     Route(&'a str),
-    /// Cairn itself: asks, reviews, notices.
     Cairn,
-    /// A provider sender the allowlist refused, by its provider id.
     Stranger(&'a str),
 }
 
@@ -160,8 +127,6 @@ pub fn sender_label(sender: Sender<'_>) -> String {
     }
 }
 
-/// A conversation a `cairn://channels/{provider}/...` URI resolved to: its
-/// canonical provider address and every active binding it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedConversation {
     pub provider: ConversationProvider,
@@ -170,13 +135,10 @@ pub struct ResolvedConversation {
 }
 
 impl ResolvedConversation {
-    /// The binding that names the conversation: its first.
     pub fn primary(&self) -> Option<&ledger::ActiveBinding> {
         self.bindings.first()
     }
 
-    /// The conversation's label, with the provider's own `title` for it when
-    /// the caller fetched one.
     pub fn label(&self, title: Option<&str>) -> String {
         let binding = self.primary();
         conversation_label(
@@ -189,9 +151,6 @@ impl ResolvedConversation {
     }
 }
 
-/// Resolve the (already percent-decoded) path segments after
-/// `cairn://channels/{provider}/` to the conversation they name. Every refusal
-/// names what the URI should look like.
 pub async fn resolve_conversation_uri(
     db: &LocalDb,
     provider: ConversationProvider,

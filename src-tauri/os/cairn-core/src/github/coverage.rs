@@ -1,10 +1,4 @@
-//! Whether Cairn's GitHub App can reach one repository.
-//!
-//! An installation existing for a repository's owner is not enough: an
-//! installation limited to selected repositories does not cover a repository
-//! added later, such as a fork the operator just created. GitHub's
-//! `GET /repos/{owner}/{repo}/installation`, asked as the app, answers for
-//! exactly that repository under both installation kinds.
+// WHY: An owner-level installation can exclude this repository, so probe repository coverage separately.
 use std::time::Duration;
 
 use crate::security::broker::github::{app_authority, API_BASE};
@@ -13,13 +7,10 @@ use cairn_core_base::storage::LocalDb;
 
 const COVERAGE_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Whether the app covers a repository, and what to do if it does not.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "status")]
 pub enum Coverage {
     Covered,
-    /// `install_url` is where the operator adds the repository: the owner's
-    /// installation settings when one exists, otherwise a new installation.
     #[serde(rename_all = "camelCase")]
     NotCovered {
         install_url: String,
@@ -30,7 +21,6 @@ pub enum Coverage {
     },
 }
 
-/// Read-only: one app-authenticated GET, bounded.
 pub async fn repository_coverage(db: &LocalDb, http: &dyn HttpClient, full_name: &str) -> Coverage {
     let Some(name) = crate::projects::inspection::repository_full_name(full_name)
         .filter(|name| name == full_name)
@@ -133,7 +123,6 @@ mod tests {
         );
     }
 
-    /// The UI matches these tags exactly (`RepositoryCoverage` in packages/ui types).
     #[test]
     fn coverage_crosses_the_wire_as_the_ui_names_it() {
         use serde_json::json;

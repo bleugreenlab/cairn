@@ -1,28 +1,9 @@
-//! Agent-authored free text sent to a bound channel conversation.
-//!
-//! The write side (an append to the conversation's own resource,
-//! `cairn://channels/{provider}/{conversation}`) admits a send and
-//! [`enqueue`]s it; the provider's router delivers it through the same
-//! `channel_outbound` intent, claim, retry, and failure path every other outbound
-//! uses. This module holds the grammar the two sides share: the ledger kind, the
-//! `binding_ref` that records the sender, and the context header rendered above
-//! the text.
-//!
-//! A `message` row is neither an ask nor a route. It carries no answerable
-//! prompt, writes no route-firing history, and is never deferred for operator
-//! presence: the gate is initiated by [`OutboundInitiator::Agent`], which is not
-//! presence aware.
-//!
-//! [`OutboundInitiator::Agent`]: super::OutboundInitiator::Agent
-
 use cairn_uri::{parse_uri, CairnResource};
 use uuid::Uuid;
 
 use super::{ledger, render_text_floor, ConversationAddress, OutboundAsk};
 use cairn_core_base::storage::{FactRow, LocalDb, RowExt};
 
-/// Whether the recipient sent agent text to the event's originating conversation
-/// during the observation window. Route-authored sends do not name a thread.
 pub fn sent_to_originating_conversation<'a>(
     local: &'a LocalDb,
     fact: &'a FactRow,
@@ -55,29 +36,21 @@ pub fn sent_to_originating_conversation<'a>(
     })
 }
 
-/// The `channel_outbound.kind` of an agent message.
 pub const KIND: &str = "message";
 
 const BINDING_PREFIX: &str = "message:";
 
-/// `message:{intent_id}:{sender_home}`. The intent id keeps every send distinct
-/// under the outbound uniqueness fence; the full canonical home records exactly
-/// which agent spoke, and is what a reply routes back to.
+// WHY: The intent ID keeps independent sends from colliding under the outbound uniqueness constraint.
 pub fn binding_ref(intent_id: &str, sender_home: &str) -> String {
     format!("{BINDING_PREFIX}{intent_id}:{sender_home}")
 }
 
-/// The sender's canonical home URI recorded in a message `binding_ref`.
 pub fn sender_home(binding_ref: &str) -> Option<&str> {
     let rest = binding_ref.strip_prefix(BINDING_PREFIX)?;
     let start = rest.find("cairn://")?;
     Some(&rest[start..])
 }
 
-/// The attribution line a provider renders above the text, derived from the
-/// sender's home at delivery time so nothing beyond the `binding_ref` is stored:
-/// `[Cairn · cairn/general]` for a thread, `[Cairn · cairn/4881 planner]` for an
-/// issue node.
 pub fn context_header(sender_home: &str) -> String {
     let parsed = parse_uri(sender_home);
     let speaker = match parsed.as_ref().and_then(cairn_uri::thread_home_path) {
@@ -108,13 +81,6 @@ pub fn context_header(sender_home: &str) -> String {
     format!("[Cairn · {speaker}]")
 }
 
-/// Record a pending `message` intent for an admitted send and hand it to the
-/// provider's router. Returns the intent id. `reply` records what the message
-/// answers; the router sends it as a native reply when it carries a provider
-/// id.
-///
-/// The row is the durable boundary: if the router is not running to receive the
-/// hand-off, the intent stays `pending` and the router's next sweep delivers it.
 pub async fn enqueue(
     ledger: &LocalDb,
     address: &ConversationAddress,
