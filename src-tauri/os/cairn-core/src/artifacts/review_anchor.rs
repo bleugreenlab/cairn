@@ -1,6 +1,3 @@
-//! A review round holds its original coordinate across task returns and other
-//! continuation turns. Only a round start or a verdict attempt advances it.
-
 use crate::execution::review_rounds::{verdict_output_conn, VERDICT_TYPE};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
@@ -53,9 +50,6 @@ async fn load_round(db: &LocalDb, job_id: &str) -> Result<Option<Round>, String>
     .map_err(|error| error.to_string())
 }
 
-/// Capture the head immediately before the turn is delivered to the agent.
-/// A later resume does not fill in a missing head. The first verdict attempt
-/// must refuse and name the commit the reviewer needs to read.
 pub(crate) async fn at_turn_start(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -131,8 +125,7 @@ pub(crate) async fn prepare_write(
         .await
         .map_err(|error| format!("{} {error}", no_head()))?
         .ok_or_else(no_head)?;
-    // A peer message can queue the next round during this turn. Until a
-    // turn actually starts that round, writes still belong to this anchor.
+    // WHY: A peer can queue the next round mid-turn; a verdict belongs to the round that actually started.
     let anchored_round = round.anchored_round.ok_or_else(|| {
         "The review round has not started; the verdict was not recorded.".to_string()
     })?;
@@ -182,8 +175,6 @@ pub(crate) async fn prepare_write(
 }
 
 impl VerdictWrite {
-    /// Used in the insertion transaction on success, or on its own for a
-    /// moved-head refusal. Never overwrite an anchor changed by another turn.
     pub(crate) async fn advance_conn(
         &self,
         conn: &TrackedConnection,

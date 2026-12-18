@@ -1,14 +1,7 @@
-//! Which contract an addressed artifact write takes: its schema, confirm
-//! policy and handoff inputs. The write path validates against it and the read
-//! path tells the agent about it, so both resolve here and cannot drift.
-
 use crate::models::ConfirmPolicy;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, DbResult, RowExt};
 
-/// Resolve the artifact schema *shape* for a node (its own schema, else inherited
-/// from a downstream context-edge target). `None` means no schema to validate
-/// against.
 async fn resolve_artifact_schema(
     orch: &Orchestrator,
     node_id: &str,
@@ -37,8 +30,6 @@ async fn resolve_artifact_schema(
     .flatten()
 }
 
-/// Whether the node publishes its PR mid-session. A read failure degrades to
-/// `false`, the handoff contract every older snapshot keeps.
 async fn resolve_is_delivery(orch: &Orchestrator, node_id: &str, execution_id: &str) -> bool {
     let node_id = node_id.to_string();
     let execution_id = execution_id.to_string();
@@ -57,8 +48,6 @@ async fn resolve_is_delivery(orch: &Orchestrator, node_id: &str, execution_id: &
     .unwrap_or(false)
 }
 
-/// Enumerate the node's `context-self` living-doc targets (name + schema) so a
-/// ctx-self write can be routed to its own schema. Empty for non-recipe jobs.
 async fn resolve_ctx_self_schemas(
     orch: &Orchestrator,
     node_id: &str,
@@ -82,28 +71,14 @@ async fn resolve_ctx_self_schemas(
     .unwrap_or_default()
 }
 
-/// The resolved artifact contract for an addressed name: which schema a write
-/// validates against, plus the terminal-interrupt and confirm inputs. Resolving
-/// this once keeps the read-side affordance (which schema the agent is told to
-/// write) and the write-side validation (which schema is enforced) from drifting.
 pub struct ResolvedArtifactContract {
-    /// Confirm policy governing whether the written artifact auto-confirms.
     pub confirm_policy: ConfirmPolicy,
-    /// Schema the addressed write validates against (`None` = no schema).
     pub validation_schema: Option<crate::models::OutputSchema>,
-    /// What the addressed name is to this node.
     pub addressed: AddressedArtifact,
-    /// Canonical name of the terminal (context-out) artifact, if any.
     pub terminal_name: Option<String>,
-    /// Whether the terminal contract carries a schema.
     pub terminal_has_schema: bool,
-    /// Names of the `context-self` living docs this node declares.
     pub context_self_names: Vec<String>,
-    /// The node publishes its PR mid-session
-    /// ([`crate::execution::jobs::is_delivery_node`]): writing its terminal
-    /// artifact opens or updates the PR and never ends the turn.
     pub delivery: bool,
-    /// The contract comes from a recipe node's own terminal artifact.
     pub recipe_terminal: bool,
 }
 
@@ -112,29 +87,15 @@ impl ResolvedArtifactContract {
         self.addressed == AddressedArtifact::ContextSelf
     }
 
-    /// Whether the addressed name is a resume gate: a `context-self` living
-    /// doc under confirmPolicy `user`, whose every written version waits
-    /// unconfirmed and parks its producer's `write` until the gate owner
-    /// answers ([`crate::execution::gates::resume_gate`]).
     pub fn is_resume_gate(&self) -> bool {
         self.is_ctx_self() && matches!(self.confirm_policy, ConfirmPolicy::User)
     }
 }
 
-/// What an addressed artifact name is to the node that would hold it. The one
-/// discriminator both the read-side affordance and the write-side confirm
-/// policy consult, so a read never describes a name differently from how a
-/// write treats it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressedArtifact {
-    /// The node's declared output artifact: its terminal name, the generic
-    /// `/artifact` alias, or any name under a schema'd but unnamed contract
-    /// (mirrors `output_artifact_name_matches`).
     Terminal,
-    /// A declared `context-self` living doc.
     ContextSelf,
-    /// A name this node does not declare. A write here borrows the terminal
-    /// schema and never arms the handoff.
     Undeclared,
 }
 
@@ -156,20 +117,6 @@ fn classify_addressed(
     }
 }
 
-/// Resolve the terminal (context-out) contract and the ctx-self living-doc
-/// targets for a job, then route by the addressed artifact name.
-///
-/// The terminal contract is the schema of the node's single `context-out` edge
-/// target (an ArtifactNode or a `pr`/action input port). It drives the confirm
-/// policy, the arming decision, and the job-completion gate. A `pr` consumer
-/// auto-confirms — the PR lifecycle is the gate (CAIRN-1219). Task jobs have no
-/// recipe node: they validate against the `return` contract every child task is
-/// started with.
-///
-/// A `context-self` living doc validates against its OWN schema and takes its
-/// own confirm policy (`user` makes it a resume gate), and NEVER arms the
-/// terminal interrupt or satisfies the output contract (repeated create+patch
-/// across the run is normal). Anything else takes the terminal contract.
 pub async fn resolve_artifact_contract(
     orch: &Orchestrator,
     job_id: &str,
@@ -200,9 +147,7 @@ pub async fn resolve_artifact_contract(
     } else if let Some(contract) =
         crate::artifacts::writes::load_job_output_contract(orch, job_id).await
     {
-        // A node-less run (an ephemeral call) carries its resolved output
-        // contract on the job row, so prompt and validation read one source
-        // (CAIRN-2481). This takes precedence over the fixed `return` fallback.
+        // WHY: The job row supplies the same resolved contract to prompting and validation for node-less calls.
         terminal_name = Some(contract.artifact_name());
         terminal_schema = Some(contract.schema_type);
     } else if task_name.is_some() {
@@ -248,16 +193,6 @@ pub async fn resolve_artifact_contract(
     }
 }
 
-/// The confirm policy an addressed write takes.
-///
-/// Two chains can be gates, and confirmation resolves each
-/// (`cairn_workflow::checkpoints::gated_chain_conn`): the terminal artifact
-/// under its node's policy, and a `context-self` living doc under its own
-/// (`self_policy`), where `user` makes it a resume gate. An undeclared name
-/// takes the terminal's schema but not its `user` policy, or it would start an
-/// unconfirmed chain nothing can confirm, and every reader of "pending
-/// approval" (`execution::approvals`) relies on an unconfirmed newest version
-/// meaning a gate.
 fn addressed_confirm_policy(
     addressed: AddressedArtifact,
     terminal_policy: ConfirmPolicy,
@@ -266,6 +201,7 @@ fn addressed_confirm_policy(
     match addressed {
         AddressedArtifact::Terminal => terminal_policy,
         AddressedArtifact::ContextSelf => self_policy.unwrap_or(ConfirmPolicy::Auto),
+        // WHY: An undeclared chain must auto-confirm: checkpoint resolution cannot confirm it.
         AddressedArtifact::Undeclared => ConfirmPolicy::Auto,
     }
 }
@@ -329,8 +265,6 @@ mod tests {
         }
     }
 
-    /// The terminal takes its node's policy and a living doc its own (`user`
-    /// makes it a resume gate); an undeclared name is never a gate.
     #[test]
     fn the_terminal_and_a_living_doc_each_take_their_own_policy() {
         use super::{addressed_confirm_policy as policy, classify_addressed as classify};

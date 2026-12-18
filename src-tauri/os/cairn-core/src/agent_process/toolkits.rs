@@ -4,8 +4,6 @@ pub use cairn_session::agent_process::toolkits::*;
 mod tests {
     use super::*;
 
-    /// A built-in the CLI declares despite `--tools ""` is named in an error
-    /// on the tool-surface target, every time it is seen.
     #[test]
     fn a_declared_built_in_trips_the_tool_surface_log_every_time() {
         crate::log_capture::capture_log(TOOL_SURFACE_LOG_TARGET);
@@ -30,7 +28,6 @@ mod tests {
         let first = logged();
         assert_eq!(first.len(), 1, "{first:?}");
 
-        // No once-per-process memory: the next session reports it again.
         assert_eq!(report_declared_surface(run, &declared), vec!["Monitor"]);
         assert_eq!(logged().len(), 2);
     }

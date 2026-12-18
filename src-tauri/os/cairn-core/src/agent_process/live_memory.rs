@@ -1,8 +1,3 @@
-//! Cached publication adapter for the runner's shared process-tree sampler.
-//!
-//! The session registry owns watch lifetimes; cairn-procmem owns the only census
-//! thread. Reads clone published evidence and never perform kernel work.
-
 use crate::agent_process::process::{AgentProcessState, RunnerMemoryObserver};
 use cairn_common::executor_protocol::MACHINE_SAMPLE_INTERVAL_MS;
 use cairn_common::process_identity::ProcessAnchor;
@@ -23,12 +18,7 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(MACHINE_SAMPLE_INTERVAL_
 #[serde(rename_all = "camelCase")]
 pub struct AgentResident {
     pub run_id: String,
-    /// Readable resident bytes (RSS): a floor when incomplete.
     pub resident_bytes: u64,
-    /// Physical footprint over the same members as `resident_bytes`, absent
-    /// when any of them has none (Windows, or Linux without a readable
-    /// `smaps_rollup`). A reader shows this where present, since RSS counts
-    /// shared pages a tree does not privately cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_footprint_bytes: Option<u64>,
     pub members: u32,
@@ -79,8 +69,6 @@ impl BatchObserver for PublicationObserver {
     }
     fn idle(&self, clocks: TickClocks) {
         if let Some(publication) = self.0.upgrade() {
-            // Retirement already publishes the last empty transition. Idle is
-            // a sampler lifecycle notification, not another publication.
             publication.publish_empty_once(clocks.unix_ms);
         }
     }
@@ -102,7 +90,7 @@ impl RunnerMemoryObserver for PublicationObserver {
     }
 }
 impl AgentMemorySampler {
-    /// Cached only. Event delivery deliberately precedes replacement of this value.
+    // WHY: Event consumers receive the reading directly; publication delivers it before updating this cache.
     pub fn latest(&self) -> AgentMemoryReading {
         self.latest
             .lock()
@@ -145,7 +133,7 @@ impl AgentMemorySampler {
             .iter()
             .any(|w| matches!(w.status, SamplingStatus::FailedSampling))
         {
-            // A failed census never re-stamps the last successful values.
+            // WHY: A failed census cannot refresh the age of the last successful reading.
             if self.latest().value().is_none() {
                 self.publish(
                     Measurement::unavailable(batch.clocks.unix_ms, MeasurementGap::SamplingFailed),
@@ -214,7 +202,7 @@ impl AgentMemorySampler {
             return;
         }
         anchors.retain(|id, anchor| current.get(id) == Some(anchor));
-        // Clearing stale rows is not a new successful census of surviving rows.
+        // WHY: Retiring a watch does not refresh the evidence for surviving watches.
         reading = Measurement::measured(reading.measured_at_unix_ms, retained);
         if current.is_empty() {
             reading.measured_at_unix_ms = unix_ms();
@@ -468,7 +456,6 @@ mod tests {
 
     #[test]
     fn golden_runner_approved_membership_corrections_use_real_censuses() {
-        // Old fresh-BFS outputs are wire fixtures, not another membership engine.
         for mechanism in ["reparent", "group", "session"] {
             let child_parent = if mechanism == "reparent" { 41 } else { 0 };
             let mut child = row(42, child_parent, Some(23));
@@ -537,7 +524,7 @@ mod tests {
         rig.state.transition_to_warm("run-a");
         rig.script.lock().unwrap().rows[1].process.parent_pid = 0;
         rig.tick();
-        rig.golden(PAIR_GOLDEN); // warm transition retained the sticky watch
+        rig.golden(PAIR_GOLDEN);
         register(&rig.state, "run-a", 43, 10);
         let reads = rig.reads.load(Ordering::SeqCst);
         rig.engine.flush_retirements_once();

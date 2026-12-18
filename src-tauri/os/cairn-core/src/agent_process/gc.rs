@@ -1,37 +1,3 @@
-//! Warm process garbage collection
-//!
-//! Manages the lifecycle of warm agent processes to prevent resource
-//! exhaustion. Warm processes are pure cache: eviction loses no work (a resume
-//! re-spawns from the persisted session), so trimming aggressively under memory
-//! pressure is always safe.
-//!
-//! ## Sizing policy (CAIRN-2543)
-//!
-//! The pool is sized to *actual memory headroom*, not an arbitrary count. When
-//! the [`MemoryProbe`] can measure the system, the GC keeps a reserve free
-//! (`max(2 GiB, 10% of RAM)`, plus room for one spawn at admission) and evicts
-//! the lowest-scoring unprotected warm processes until that budget is met —
-//! there is no count cap, so a machine that can hold 30 warm processes keeps
-//! them. Only when memory is unmeasurable does the fixed `max_warm` count cap
-//! act as a fallback, trimming the pool to the cap in one pass.
-//!
-//! Every collection plans a whole pass (not one eviction), so a parallel-spawn
-//! burst or an over-budget idle pool is trimmed in a single pass rather than
-//! one eviction per admission. The plan is ordered, and a run counts toward
-//! the budget only once it is actually retired: the orchestrator stops each
-//! through `retire_unowned_idle`, which re-reads every fence, and a refused
-//! run yields to the next.
-//!
-//! ## Relevance Scoring
-//!
-//! Among unprotected processes, the lowest-scoring are evicted first. Score:
-//! - Job status (blocked jobs get +100, high priority to keep)
-//! - Recent user view (+50 if viewed within 10 minutes)
-//! - Time decay (-10 per minute since last activity)
-//!
-//! Protected processes (a suspended parent with active children, or an
-//! unresolved owning database) are never evicted, regardless of pressure.
-
 use crate::agent_process::memory::{MemoryProbe, OsMemoryProbe};
 use crate::agent_process::process::{AgentProcessState, WarmProcess};
 use cairn_core_base::db::DbState;
@@ -48,20 +14,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Default fallback count cap on warm processes (used only when memory is
-/// unmeasurable).
 const DEFAULT_MAX_WARM_PROCESSES: usize = 6;
 
-/// Duration after which a view is considered "stale" for relevance scoring
-const VIEW_RELEVANCE_DURATION: Duration = Duration::from_secs(10 * 60); // 10 minutes
+const VIEW_RELEVANCE_DURATION: Duration = Duration::from_secs(10 * 60);
 
-/// Garbage collector for warm agent processes
 pub struct WarmProcessGC {
-    /// Fallback count cap, applied only when system memory cannot be measured.
     max_warm: usize,
-    /// Last view time for each session_id
     last_viewed: Mutex<HashMap<String, Instant>>,
-    /// Memory measurement source (real OS probe in production, stub in tests).
     probe: Arc<dyn MemoryProbe>,
 }
 
@@ -72,13 +31,10 @@ impl Default for WarmProcessGC {
 }
 
 impl WarmProcessGC {
-    /// Create a new GC with the specified fallback count cap, backed by the real
-    /// OS memory probe.
     pub fn new(max_warm: usize) -> Self {
         Self::with_probe(max_warm, Arc::new(OsMemoryProbe))
     }
 
-    /// Create a GC with an injected memory probe (for tests).
     #[cfg(feature = "test-utils")]
     pub fn with_memory_for_test(max_warm: usize, memory: super::memory::SystemMemory) -> Self {
         Self::with_probe(
@@ -95,13 +51,10 @@ impl WarmProcessGC {
         }
     }
 
-    /// System memory through the same probe eviction budgets against, so
-    /// session admission and the GC measure one host the same way.
     pub(crate) fn system_memory(&self) -> Option<crate::agent_process::memory::SystemMemory> {
         self.probe.system_memory()
     }
 
-    /// Record that a user viewed a session (issue/chat associated with a warm process)
     pub fn record_view(&self, session_id: &str) {
         if let Ok(mut views) = self.last_viewed.lock() {
             views.insert(session_id.to_string(), Instant::now());
@@ -112,7 +65,6 @@ impl WarmProcessGC {
         }
     }
 
-    /// Check if a session was viewed recently (within VIEW_RELEVANCE_DURATION)
     fn was_viewed_recently(&self, session_id: &str) -> bool {
         if let Ok(views) = self.last_viewed.lock() {
             if let Some(view_time) = views.get(session_id) {
@@ -122,14 +74,6 @@ impl WarmProcessGC {
         false
     }
 
-    /// Calculate relevance score for a process
-    ///
-    /// Higher score = more relevant = less likely to be evicted
-    ///
-    /// Scoring:
-    /// - +100: Job is blocked (awaiting checkpoint approval)
-    /// - +50: User viewed within last 10 minutes
-    /// - -10: Per minute since last activity (decay)
     pub async fn score_relevance(
         &self,
         db: &LocalDb,
@@ -162,7 +106,6 @@ impl WarmProcessGC {
     }
 
     fn score_from_bonuses(bonuses: RelevanceBonuses, seconds_since_activity: u64) -> i32 {
-        // Blocked +100, viewed recently +50, time decay -10 per minute.
         let minutes_since_activity = (seconds_since_activity / 60) as i32;
         100 * i32::from(bonuses.blocked) + 50 * i32::from(bonuses.viewed)
             - minutes_since_activity * 10
@@ -232,20 +175,7 @@ impl WarmProcessGC {
         .flatten()
     }
 
-    /// Plan one collection pass, or `None` when nothing is warm.
-    ///
-    /// Memory-aware when the probe can measure the system: keep `reserve` bytes
-    /// available (`max(2 GiB, 10% of RAM)`), plus `spawn_room`; give up the
-    /// lowest-scoring unprotected warm processes, crediting each one's
-    /// measured RSS, until the budget is satisfied. No count cap on this path:
-    /// a big idle machine keeps a big warm pool.
-    ///
-    /// Falls back to the `max_warm` count cap only when system memory is
-    /// unmeasurable, trimming the pool to the cap in one pass. Protected
-    /// processes are never candidates, regardless of pressure.
-    ///
-    /// The plan is a choice from this snapshot; the caller walks it, stopping
-    /// each run through a stop that re-reads every fence.
+    // WHY: The retirement path rechecks ownership and protection; this snapshot only ranks candidates.
     pub(crate) async fn plan_evictions(
         &self,
         process_state: &AgentProcessState,
@@ -267,10 +197,6 @@ impl WarmProcessGC {
         ))
     }
 
-    /// The unprotected warm processes among `eligible` runs, least relevant
-    /// first, for a queued admission blocked by an explicit unit ceiling. Only
-    /// processes that hold a unit in the blocked lane are eligible, since
-    /// evicting any other would free nothing the head can use.
     pub(crate) async fn unit_eviction_order(
         &self,
         process_state: &AgentProcessState,
@@ -288,11 +214,6 @@ impl WarmProcessGC {
         unit_eviction_order(self.scored_candidates(dbs, &warm).await)
     }
 
-    /// The idle runs to retire so the idle pool's pipe buffers fit `budget`,
-    /// by this collector's own protection and relevance. `weights` names the
-    /// idle runs that hold processes of their own and what each holds; a warm
-    /// run absent from it (a pooled Codex thread) is neither counted nor
-    /// chosen.
     pub(crate) async fn find_pipe_budget_evictions(
         &self,
         process_state: &AgentProcessState,
@@ -350,8 +271,6 @@ impl WarmProcessGC {
         }
     }
 
-    /// Whether this collector protects `process` now, from metadata read now
-    /// rather than from any earlier scoring pass.
     pub(crate) async fn protects(&self, dbs: &DbState, process: &WarmProcess) -> bool {
         let metadata = self
             .load_relevance_metadata(dbs, std::slice::from_ref(process))
@@ -359,7 +278,6 @@ impl WarmProcessGC {
         metadata.is_protected(&process.run_id, process.job_id.as_deref())
     }
 
-    /// How many of `warm` this collector protects now.
     pub(crate) async fn protected_count(&self, dbs: &DbState, warm: &[WarmProcess]) -> usize {
         let metadata = self.load_relevance_metadata(dbs, warm).await;
         warm.iter()
@@ -367,8 +285,6 @@ impl WarmProcessGC {
             .count()
     }
 
-    /// The unprotected runs among `warm`, least relevant first: the order
-    /// eviction would take them in, with memory headroom left out.
     pub(crate) async fn release_order(&self, dbs: &DbState, warm: &[WarmProcess]) -> Vec<String> {
         let mut candidates = self.scored_candidates(dbs, warm).await;
         candidates.sort_by_key(|candidate| candidate.score);
@@ -378,7 +294,6 @@ impl WarmProcessGC {
             .collect()
     }
 
-    /// Score every unprotected process in `warm` and measure its RSS.
     async fn scored_candidates(&self, dbs: &DbState, warm: &[WarmProcess]) -> Vec<ScoredCandidate> {
         self.scored_candidates_with_bonuses(dbs, warm)
             .await
@@ -387,7 +302,6 @@ impl WarmProcessGC {
             .collect()
     }
 
-    /// [`Self::scored_candidates`], each with the bonuses its score carries.
     async fn scored_candidates_with_bonuses(
         &self,
         dbs: &DbState,
@@ -395,7 +309,6 @@ impl WarmProcessGC {
     ) -> Vec<(ScoredCandidate, RelevanceBonuses)> {
         let metadata = self.load_relevance_metadata(dbs, warm).await;
 
-        // Score the unprotected candidates and measure their RSS.
         let mut candidates = Vec::new();
         for wp in warm {
             if metadata.is_protected(&wp.run_id, wp.job_id.as_deref()) {
@@ -508,7 +421,6 @@ impl WarmProcessGC {
         metadata
     }
 
-    /// Get current statistics
     pub fn stats(&self, process_state: &AgentProcessState) -> GCStats {
         let warm_count = process_state.warm_process_count();
         let active_count = process_state.active_process_count();
@@ -522,8 +434,6 @@ impl WarmProcessGC {
         }
     }
 
-    /// Clean up stale view records (older than VIEW_RELEVANCE_DURATION).
-    /// Called by the periodic warm sweep alongside `plan_evictions`.
     pub(crate) fn cleanup_stale_views(&self) {
         if let Ok(mut views) = self.last_viewed.lock() {
             let before = views.len();
@@ -606,23 +516,13 @@ async fn parent_has_active_children(
 struct RelevanceMetadata {
     session_ids: HashMap<String, Option<String>>,
     job_statuses: HashMap<String, String>,
-    /// Job IDs that have at least one non-terminal delegated child. These
-    /// parents are suspended waiting on those children and must never be
-    /// evicted (killing one forces a costly full reload and leaves the parent
-    /// with no live process until resume fires).
     parents_with_active_children: HashSet<String>,
-    /// Run IDs whose owning database could not be resolved or queried. GC treats
-    /// them as protected because their relevance/protection state is unknown.
+    // WHY: An unreadable owner may still protect a run or job; do not evict on missing evidence.
     unresolved_run_ids: HashSet<String>,
-    /// Job IDs whose owning database could not be resolved or queried. GC treats
-    /// them as protected because their active-child state is unknown.
     unresolved_job_ids: HashSet<String>,
 }
 
 impl RelevanceMetadata {
-    /// Whether a warm process must never be evicted, regardless of memory
-    /// pressure: a suspended parent with active children, or a run/job whose
-    /// owning database could not be resolved.
     fn is_protected(&self, run_id: &str, job_id: Option<&str>) -> bool {
         if self.unresolved_run_ids.contains(run_id) {
             return true;
@@ -638,53 +538,36 @@ impl RelevanceMetadata {
     }
 }
 
-/// What one pipe-budget lookup found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PipeBudgetEvictions {
     pub idle_count: usize,
-    /// The idle pool's pipe buffers, protected processes included.
     pub idle_bytes: u64,
-    /// What the pool's protected processes hold: never chosen.
     pub protected_bytes: u64,
-    /// What the pool's unprotected processes hold: the evictable part.
     pub candidate_bytes: u64,
-    /// Least relevant first.
     pub runs: Vec<String>,
-    /// How far over budget the pool stays once every chosen run is gone:
-    /// nonzero when protected processes alone exceed it.
     pub over_after: u64,
-    /// Each chosen run's idle age and relevance bonuses, so a retire's log
-    /// says which sessions the budget is taking and why they ranked low.
     pub chosen: HashMap<String, ChosenIdle>,
 }
 
-/// One chosen run, as the collector saw it when it chose.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChosenIdle {
     pub idle_secs: u64,
-    /// Its job is blocked (+100 relevance).
     pub blocked: bool,
-    /// Its session was viewed in the last ten minutes (+50 relevance).
     pub viewed: bool,
 }
 
-/// The relevance bonuses a warm process's score carries.
 #[derive(Clone, Copy, Debug, Default)]
 struct RelevanceBonuses {
     blocked: bool,
     viewed: bool,
 }
 
-/// A seam for tests that must order a memory eviction's stop against work
-/// that reaches the chosen run after the collector chose it. Tests share one
-/// process, so a hook is registered for one database and fires only for
-/// evictions acting on it.
+// WHY: Tests share a process, so each hook is fenced to its own database.
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use cairn_core_base::storage::LocalDb;
     use std::sync::{Arc, Mutex};
 
-    /// Receives the run id the collector is about to stop.
     pub(crate) type Hook = Arc<dyn Fn(&str) + Send + Sync>;
     static HOOKS: Mutex<Vec<(usize, Hook)>> = Mutex::new(Vec::new());
 
@@ -692,7 +575,6 @@ pub(crate) mod test_hooks {
         Arc::as_ptr(db) as usize
     }
 
-    /// Unregisters its hook when dropped.
     pub(crate) struct HookGuard(usize);
 
     impl Drop for HookGuard {
@@ -704,7 +586,6 @@ pub(crate) mod test_hooks {
         }
     }
 
-    /// Run `hook` before each memory-eviction stop of a run on `db`.
     pub(crate) fn set(db: &Arc<LocalDb>, hook: Hook) -> HookGuard {
         let key = key(db);
         HOOKS
@@ -728,7 +609,6 @@ pub(crate) mod test_hooks {
     }
 }
 
-/// Statistics about the GC state
 #[derive(Debug, Clone)]
 pub struct GCStats {
     pub max_warm: usize,
@@ -779,7 +659,6 @@ mod tests {
     }
 
     impl WarmProcessGC {
-        /// The runs a pass gives up when every stop succeeds.
         async fn chosen(
             &self,
             state: &AgentProcessState,
@@ -793,14 +672,10 @@ mod tests {
         }
     }
 
-    /// A GC whose probe reports no measurable system memory, forcing the
-    /// count-based fallback path.
     fn fallback_gc(max_warm: usize) -> WarmProcessGC {
         WarmProcessGC::with_probe(max_warm, Arc::new(StubMemoryProbe::new(None)))
     }
 
-    /// A GC whose probe reports the given system memory, driving the
-    /// budget-based memory path. RSS per pid can be layered on via the probe.
     fn memory_gc(total: u64, available: u64, probe: StubMemoryProbe) -> WarmProcessGC {
         let probe = StubMemoryProbe {
             system: Some(SystemMemory { total, available }),
@@ -833,7 +708,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A warm handle with no attached child (pid unmeasurable).
     fn warm_handle(
         session_id: Option<&str>,
         job_id: Option<&str>,
@@ -845,8 +719,6 @@ mod tests {
         handle
     }
 
-    /// A warm handle carrying a mock child with the given pid, so the memory
-    /// probe can map it to an RSS.
     fn warm_handle_with_pid(
         session_id: Option<&str>,
         job_id: Option<&str>,
@@ -875,15 +747,11 @@ mod tests {
         gc.record_view("session-1");
         gc.record_view("session-2");
 
-        // Both should be present
         assert_eq!(gc.last_viewed.lock().unwrap().len(), 2);
 
-        // Cleanup shouldn't remove recent views
         gc.cleanup_stale_views();
         assert_eq!(gc.last_viewed.lock().unwrap().len(), 2);
     }
-
-    // === Fallback (count-cap) path: memory unmeasurable ===
 
     #[tokio::test]
     async fn test_eviction_set_orders_by_relevance() {
@@ -893,7 +761,6 @@ mod tests {
         insert_run(&db, "run-keep", Some("session-keep")).await;
         insert_run(&db, "run-evict", Some("session-evict")).await;
 
-        // Fallback cap of 1: with 2 warm, exactly the lowest-scoring is evicted.
         let gc = fallback_gc(1);
         gc.record_view("session-keep");
         let state = AgentProcessState::default();
@@ -929,7 +796,6 @@ mod tests {
         let state = AgentProcessState::default();
         {
             let mut processes = state.processes.lock().unwrap();
-            // The parent is oldest/never-viewed (lowest score) but protected.
             processes.register(
                 "run-parent".to_string(),
                 warm_handle(Some("session-parent"), Some("job-parent"), 600),
@@ -940,7 +806,6 @@ mod tests {
             );
         }
 
-        // The protected parent is skipped, so the sibling is evicted instead.
         let dbs = test_db_state(&_temp, db.clone());
         assert_eq!(
             gc.chosen(&state, &dbs, SpawnRoom::None).await,
@@ -951,12 +816,10 @@ mod tests {
     #[tokio::test]
     async fn test_completed_children_do_not_protect_parent() {
         let (_temp, db) = test_db().await;
-        // All children terminal: the parent is a normal eviction candidate.
         insert_job(&db, "job-parent", "running").await;
         insert_child_job(&db, "job-child", "complete", "job-parent").await;
         insert_run(&db, "run-parent", Some("session-parent")).await;
 
-        // Cap of 0: the single unprotected warm process is trimmed.
         let gc = fallback_gc(0);
         let state = AgentProcessState::default();
         {
@@ -981,7 +844,6 @@ mod tests {
         insert_child_job(&db, "job-child", "running", "job-parent").await;
         insert_run(&db, "run-parent", Some("session-parent")).await;
 
-        // Cap of 0 wants to evict, but the only candidate is protected.
         let gc = fallback_gc(0);
         let state = AgentProcessState::default();
         {
@@ -998,8 +860,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_fallback_trims_to_max_warm_in_one_pass() {
-        // Direct regression for the old ratchet bug: 5 warm, cap 2 => 3 evicted
-        // in a single pass (not one per admission).
         let (_temp, db) = test_db().await;
         for i in 0..5 {
             insert_job(&db, &format!("job-{i}"), "running").await;
@@ -1010,7 +870,6 @@ mod tests {
         let state = AgentProcessState::default();
         {
             let mut processes = state.processes.lock().unwrap();
-            // Increasing idle time => decreasing score; run-0 oldest (lowest).
             for i in 0..5 {
                 processes.register(
                     format!("run-{i}"),
@@ -1026,7 +885,6 @@ mod tests {
         let dbs = test_db_state(&_temp, db.clone());
         let mut evicted = gc.chosen(&state, &dbs, SpawnRoom::None).await;
         evicted.sort();
-        // The 3 oldest (lowest-scoring) are run-0, run-1, run-2.
         assert_eq!(
             evicted,
             vec![
@@ -1045,7 +903,6 @@ mod tests {
 
         {
             let mut processes = state.processes.lock().unwrap();
-            // Starting (not warm) process: excluded from the warm set entirely.
             let handle = RunHandle::test_handle(Some("session-1"), None);
             processes.register("run-1".to_string(), handle);
         }
@@ -1054,12 +911,9 @@ mod tests {
         assert!(gc.chosen(&state, &dbs, SpawnRoom::None).await.is_empty());
     }
 
-    // === Memory-budget path ===
-
     #[tokio::test]
     async fn test_over_budget_trims_multiple_in_one_pass() {
         let (_temp, db) = test_db().await;
-        // Four warm processes, distinct pids/RSS, increasing idle => run-a lowest.
         let specs = [
             ("run-a", 601u32, 600),
             ("run-b", 602, 300),
@@ -1071,8 +925,6 @@ mod tests {
             insert_run(&db, run, Some(&format!("session-{run}"))).await;
         }
 
-        // 8 GiB total => reserve = max(2 GiB, 800 MiB) = 2 GiB. available 1 GiB,
-        // no spawn headroom => need 1 GiB reclaimed. At 600 MiB each that is two.
         let probe = StubMemoryProbe::default()
             .with_rss(601, 600 * MIB)
             .with_rss(602, 600 * MIB)
@@ -1108,8 +960,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_ample_headroom_keeps_large_pool() {
-        // The no-arbitrary-cap requirement: 30 warm processes and plenty of
-        // free memory => zero evictions.
         let (_temp, db) = test_db().await;
         for i in 0..30 {
             insert_job(&db, &format!("job-{i}"), "running").await;
@@ -1130,8 +980,6 @@ mod tests {
             }
         }
 
-        // 64 GiB total, 32 GiB free => reserve ~6.4 GiB, way under available even
-        // with spawn headroom. Well above DEFAULT_MAX_WARM_PROCESSES processes.
         let gc = memory_gc(64 * GIB, 32 * GIB, StubMemoryProbe::default());
         let dbs = test_db_state(&_temp, db.clone());
         assert!(
@@ -1145,7 +993,6 @@ mod tests {
     #[tokio::test]
     async fn test_protected_never_evicted_under_extreme_pressure() {
         let (_temp, db) = test_db().await;
-        // One protected parent (active child) plus two unprotected processes.
         insert_job(&db, "job-parent", "running").await;
         insert_child_job(&db, "job-child", "running", "job-parent").await;
         insert_job(&db, "job-a", "running").await;
@@ -1171,8 +1018,6 @@ mod tests {
             );
         }
 
-        // available 0 => extreme pressure: every unprotected candidate is
-        // evicted, but the protected parent never is.
         let gc = memory_gc(8 * GIB, 0, StubMemoryProbe::default());
         let dbs = test_db_state(&_temp, db.clone());
         let mut evicted = gc.chosen(&state, &dbs, SpawnRoom::None).await;
@@ -1199,9 +1044,7 @@ mod tests {
         {
             let mut processes = state.processes.lock().unwrap();
             for (run, job, idle) in [
-                // Protected despite being the stalest.
                 ("run-parent", "job-parent", 3_600),
-                // Staler than anything eligible, but holds no unit in the lane.
                 ("run-other-lane", "job-other-lane", 1_800),
                 ("run-old", "job-old", 900),
                 ("run-new", "job-new", 60),
@@ -1254,8 +1097,6 @@ mod tests {
                 );
             }
         }
-        // Equal holdings and equal bonuses; the pooled thread holds no pipes
-        // of its own and is absent from the weights.
         let weights: HashMap<String, u64> = ["run-parent", "run-old", "run-new"]
             .into_iter()
             .map(|run| (run.to_string(), 100 * 1024))
@@ -1284,9 +1125,6 @@ mod tests {
             }
         );
 
-        // A budget the protected parent alone exceeds: both others go and
-        // the pool stays over by what the parent holds beyond it. A viewed
-        // session still goes, and its pick says it was viewed.
         gc.record_view("session-run-new");
         let found = gc
             .find_pipe_budget_evictions(&state, &dbs, &weights, 40 * 1024)

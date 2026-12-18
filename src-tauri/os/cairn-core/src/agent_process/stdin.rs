@@ -1,17 +1,11 @@
 pub use cairn_session::agent_process::stdin::*;
 
-/// A stored image a message names but that was not attached to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnattachedImage {
     pub uri: String,
     pub reason: String,
 }
 
-/// A message ready for delivery, and the images it names that were left out.
-///
-/// When any were left out, `content.text` already ends with [`Self::note`], so
-/// the recipient reads the same line the transcript records. The caller's own
-/// text above it is unchanged, image references included.
 #[derive(Debug)]
 pub(crate) struct ResolvedMessage {
     pub content: MessageContent,
@@ -19,17 +13,11 @@ pub(crate) struct ResolvedMessage {
 }
 
 impl ResolvedMessage {
-    /// One line naming each image left out and why; `None` when every image
-    /// was attached.
     pub fn note(&self) -> Option<String> {
         unattached_note(&self.unattached)
     }
 
-    /// Record the note on the recipient's transcript, where the operator and
-    /// whoever sent the message (reading the recipient's chat) see it. Called
-    /// once per live delivery; a replay of stored history re-derives the same
-    /// text without recording it again. A failed record costs only the
-    /// transcript row, never the delivery.
+    // WHY: Live delivery records the same omission line sent to the recipient. History replay rebuilds the line without adding a transcript row.
     pub fn record_note(
         &self,
         orch: &crate::orchestrator::Orchestrator,
@@ -68,14 +56,6 @@ fn unattached_note(unattached: &[UnattachedImage]) -> Option<String> {
     Some(format!("Not attached by Cairn: {items}."))
 }
 
-/// Attach the stored images a message embeds with Markdown image syntax.
-///
-/// Only images in the authorized project are read. An image in another project
-/// is left unattached without touching its bytes, and an image that cannot be
-/// fetched (retired, removed, unregistered, unreadable) is left unattached too;
-/// either way the text is delivered and the result names what was left out.
-/// What still fails the delivery is the authorized project itself being
-/// unresolvable, or its key no longer matching the authority the caller holds.
 pub(crate) async fn resolve_stable_images(
     db: &cairn_core_base::db::DbState,
     authorized_project_id: &str,
@@ -95,6 +75,7 @@ pub(crate) async fn resolve_stable_images(
         let cairn_uri::CairnResource::ProjectImage { project, reference } = found.resource else {
             continue;
         };
+        // WHY: Reject foreign project references before any attachment lookup.
         if !project.eq_ignore_ascii_case(authorized_project_key) {
             unattached.push(UnattachedImage {
                 uri,
@@ -140,8 +121,6 @@ pub(crate) async fn resolve_stable_images(
     })
 }
 
-/// The database that owns the authorized project, once its key is confirmed
-/// to still be the one the caller's authority names.
 async fn authorized_owning_db(
     db: &cairn_core_base::db::DbState,
     authorized_project_id: &str,
@@ -167,10 +146,6 @@ mod tests {
     use cairn_core_base::attachments::{AttachmentProvenance, AttachmentScope};
     use std::sync::Arc;
 
-    /// Another project's image is left out on authority alone: resolving a
-    /// message that names only such an image issues no read at all, so neither
-    /// its reference row nor its blob is touched, even though the image is
-    /// stored and readable under its own project's authority.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn another_projects_image_is_never_read() {
         let db = cairn_core_base::storage::migrated_test_db("stable-images-foreign.db").await;

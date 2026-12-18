@@ -1,5 +1,3 @@
-//! Artifact query and persistence operations.
-
 pub mod contract;
 pub mod queries;
 pub(crate) mod review_anchor;
@@ -8,10 +6,6 @@ pub mod writes;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, RowExt};
 
-/// Resolve the producing job's logical bookmark, never a resident checkout's HEAD.
-/// Team repositories use this install's local route, not a synced foreign path.
-/// Provenance is diagnostic: a branchless job or a failed lookup stores unknown
-/// provenance, never blocking the artifact write itself.
 pub(crate) async fn written_at_commit(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,

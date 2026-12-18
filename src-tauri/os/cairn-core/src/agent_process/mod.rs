@@ -1,9 +1,3 @@
-//! Application integration for the session-owned process runtime.
-//!
-//! Process handles, parsing, arguments, and turn boundaries are re-exported from
-//! `cairn-session`. Core resolves attachment images and supplies workflow
-//! protection and relevance policy to warm-process eviction.
-
 pub mod completion;
 pub mod gc;
 pub mod live_memory;

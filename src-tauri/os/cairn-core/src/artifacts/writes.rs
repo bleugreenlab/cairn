@@ -1,16 +1,10 @@
-//! Persist artifact versions and capture structured outputs against the same schema.
-
 use crate::orchestrator::Orchestrator;
 use cairn_common::ids;
 use cairn_core_base::storage::{DbError, RowExt};
 use cairn_db::turso::params;
 
-/// The artifact type a recipe's review verdict is stored under. It is reserved
-/// for that output: a write that would store it any other way is refused.
 pub const REVIEW_VERDICT_TYPE: &str = crate::execution::review_rounds::VERDICT_TYPE;
 
-/// Validate `payload` against a resolved JSON Schema, returning a descriptive
-/// error naming the failing fields.
 pub fn validate_against_schema(
     schema: &serde_json::Value,
     payload: &serde_json::Value,
@@ -38,9 +32,6 @@ pub fn validate_against_schema(
     }
 }
 
-/// Load and parse a job's persisted `DelegatedOutputContract` (CAIRN-2481).
-/// `None` when the column is NULL (a child task) or the job is absent, so the
-/// caller falls through to the fixed `return` contract.
 pub async fn load_job_output_contract(
     orch: &Orchestrator,
     job_id: &str,
@@ -59,28 +50,11 @@ pub async fn load_job_output_contract(
     serde_json::from_str(&json).ok()
 }
 
-/// Server-side capture of a schema-constrained ephemeral call's NATIVE
-/// structured output as its return artifact (CAIRN-2505).
-///
-/// A node-less call constrained to a JSON Schema (Claude `--json-schema`,
-/// OpenRouter `response_format`, Codex per-turn `outputSchema`) produces its
-/// result through the provider's structured-output mechanism rather than by the
-/// model choosing to `write cairn:~/return`. When that constrained result comes
-/// back, store it as the call's return artifact directly — validated against the
-/// SAME contract the model's own write would validate against — so cheap/fast
-/// tiers reliably yield a schema-valid artifact.
-///
-/// Returns `Ok(true)` when it stored the artifact, `Ok(false)` when there is
-/// nothing to capture (the run is not a schema-bearing call, or the artifact
-/// already exists — e.g. the model also wrote it). A schema-validation failure is
-/// returned as `Err` and NEVER stored: silent provider non-conformance surfaces
-/// as a loud failure (the call resolves to null), never corrupt data.
 pub(crate) async fn capture_call_structured_output(
     orch: &Orchestrator,
     run_id: &str,
     mut value: serde_json::Value,
 ) -> Result<bool, String> {
-    // run_id -> job_id (a call's run may live in a team replica).
     let owning = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -95,14 +69,11 @@ pub(crate) async fn capture_call_structured_output(
         return Ok(false);
     };
 
-    // Only node-less calls carry a persisted output contract; every other run is
-    // left to its normal artifact-write flow (unchanged).
     let Some(contract) = load_job_output_contract(orch, &job_id).await else {
         return Ok(false);
     };
     let output_name = contract.artifact_name();
 
-    // If the model already wrote the artifact, don't overwrite it.
     if load_latest_artifact(orch, &job_id, &output_name)
         .await
         .is_some()
@@ -110,12 +81,9 @@ pub(crate) async fn capture_call_structured_output(
         return Ok(false);
     }
 
-    // Promote live-cell image references before validation and serialization so
-    // native call returns cannot persist mortal materialization paths.
+    // WHY: Materialization paths expire with the live cell; persist stable image references instead.
     crate::durable_content::normalize_json_for_run(orch, run_id, &mut value).await?;
 
-    // Validate against the resolved contract schema. A failure is loud (the
-    // artifact is never stored), so silent non-conformance can't corrupt data.
     let schema_value = crate::output_schemas::resolve_output_schema(
         orch.schema_dir.as_deref(),
         &contract.schema_type,
@@ -126,7 +94,6 @@ pub(crate) async fn capture_call_structured_output(
     let data_json = serde_json::to_string(&value)
         .map_err(|e| format!("Failed to serialize captured structured output: {e}"))?;
 
-    // A call has no review gate, so its captured artifact auto-confirms.
     let stored = store_artifact(
         orch,
         &job_id,
@@ -167,7 +134,6 @@ pub(crate) async fn capture_call_structured_output(
         }),
     );
 
-    // Re-derive the call job's status now that its terminal artifact exists.
     if let Err(e) = crate::execution::advancement::recompute_job(orch, &job_id) {
         log::warn!("recompute_job after captured call output failed for {job_id}: {e}");
     }
@@ -189,9 +155,6 @@ pub struct StoredArtifact {
     pub updated_at: i32,
 }
 
-/// Load the latest artifact version's parsed `data` and `confirmed` flag for a
-/// job. The patch path merges a partial payload over the data; the `confirmed`
-/// flag carries the one-shot confirmation across edits.
 pub async fn load_latest_artifact(
     orch: &Orchestrator,
     job_id: &str,
@@ -229,10 +192,6 @@ pub async fn load_latest_artifact(
     })
 }
 
-/// The project store lock a review verdict's write holds from resolving the
-/// head it is stamped with until its row is inserted, so no bookmark move lands
-/// between the two. `None` when the job has no local project repository, where
-/// head resolution refuses the write anyway.
 async fn verdict_store_lock(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -270,8 +229,6 @@ async fn verdict_store_lock(
     .map_err(|busy| format!("The verdict was not recorded: {busy}"))
 }
 
-/// A parking point between a review verdict's head resolution and its insert,
-/// for a test to move a bookmark in exactly that window.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod verdict_pause {
     use std::collections::HashMap;
@@ -281,8 +238,6 @@ pub mod verdict_pause {
     type Pause = (Arc<Notify>, Arc<Notify>);
     static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> = LazyLock::new(Default::default);
 
-    /// Park the next verdict write of `job_id` once its head is resolved.
-    /// Returns `(reached, resume)`.
     pub fn after_head(job_id: &str) -> Pause {
         let pause = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         PAUSES
@@ -301,8 +256,6 @@ pub mod verdict_pause {
     }
 }
 
-/// Store the next version of `(job_id, output_name)`. `written_by_job_id` is
-/// the agent job whose run wrote it, or `None`.
 #[allow(clippy::too_many_arguments)]
 pub async fn store_artifact(
     orch: &Orchestrator,
@@ -329,11 +282,6 @@ pub async fn store_artifact(
     .await
 }
 
-/// [`store_artifact`], marking the version a resume gate's when
-/// `resumes_producer`, in the same write that stores it, so no census reads it
-/// as a terminal chain's pending version in between. `holds_store_lock` is set
-/// when the calling write already holds the project's store lock, which a
-/// review verdict's write otherwise takes.
 #[allow(clippy::too_many_arguments)]
 pub async fn store_artifact_version(
     orch: &Orchestrator,
@@ -353,8 +301,7 @@ pub async fn store_artifact_version(
     let written_by_job_id = written_by_job_id.map(str::to_string);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await?;
     let is_verdict = artifact_type == REVIEW_VERDICT_TYPE;
-    // Lock order: the store lock, then the database write, as every store
-    // writer that journals its move takes them. Held until this returns.
+    // WHY: Bookmark writers take the store lock before journaling to the database. Hold that order and keep the head stable through insert.
     let _store_guard = if is_verdict && !holds_store_lock {
         verdict_store_lock(orch, &db, &job_id).await?
     } else {
@@ -406,6 +353,7 @@ pub async fn store_artifact_version(
                     written_by_job_id.as_deref(),
                 )
                 .await?;
+                // WHY: Mark a resume gate in the insert transaction so a census cannot mistake it for a terminal gate.
                 if resumes_producer {
                     conn.execute(
                         "UPDATE artifacts SET resumes_producer = 1 WHERE id = ?1",
@@ -443,12 +391,6 @@ pub async fn store_artifact_version(
     Ok(stored)
 }
 
-/// Append versions to a job's artifact chains in one write, outside the write
-/// verb: no contract, no gate, no pull-request sync. For a record Cairn itself
-/// restores (a resolved pull request's create-pr record and the draft written
-/// over it), never for a caller's content. Each entry is `(name, data,
-/// confirmed)`; the name is both the chain and the type. Returns each stored
-/// version number, in order.
 pub async fn append_restored_artifact_versions(
     orch: &Orchestrator,
     job_id: &str,
@@ -512,13 +454,6 @@ pub async fn append_restored_artifact_versions(
     Ok(stored.iter().map(|stored| stored.version).collect())
 }
 
-/// Insert the next version in an artifact's `(job_id, output_name)` chain.
-///
-/// Each distinct addressed name a node writes owns an independent version chain:
-/// the parent/version lookup is scoped to `output_name`, so a write to name A
-/// never bumps name B's version and links its parent only within its own chain.
-/// A node that only ever writes one name increments exactly as a per-job chain
-/// did.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_next_artifact_version(
     conn: &cairn_db::storage::TrackedConnection,
@@ -530,11 +465,7 @@ pub(crate) async fn insert_next_artifact_version(
     written_at_commit: Option<&str>,
     written_by_job_id: Option<&str>,
 ) -> Result<StoredArtifact, DbError> {
-    // Claim the chain before reading its head. Two transactions that insert
-    // different rows never conflict, so two concurrent writers of one chain
-    // each read the same head and took the same version. Both now bump this
-    // chain's one counter row: the second is a write-write conflict, and its
-    // transaction re-runs against the head the first committed.
+    // WHY: Disjoint inserts do not conflict. Claim the chain's counter row so a competing writer retries against the committed head.
     let chain = format!("{job_id}\u{1f}{output_name}");
     conn.execute(
         "INSERT INTO address_counters (kind, scope, last)
@@ -623,9 +554,6 @@ pub(crate) async fn insert_next_artifact_version(
     })
 }
 
-/// Hold a composed artifact write to its resolved contract: a schema (when the
-/// contract has one) refuses undeclared keys and validates the full resulting
-/// object.
 pub fn enforce_artifact_schema(
     orch: &Orchestrator,
     schema: Option<&crate::models::OutputSchema>,
@@ -639,13 +567,7 @@ pub fn enforce_artifact_schema(
     let schema_value =
         crate::output_schemas::resolve_output_schema(orch.schema_dir.as_deref(), schema)
             .map_err(|e| format!("Failed to resolve artifact schema: {e}"))?;
-    // What the CALLER submitted, before the merge folds it into the prior
-    // version: a key the artifact has no field for is a malformed write, and
-    // merging it verbatim silently corrupts the stored data (CAIRN-3283).
-    // Checked against the submitted payload rather than the merged result so an
-    // artifact already carrying stray keys stays editable. Only a patch executes
-    // `{old_string, new_string}` as an operation; on a create those are just
-    // keys the caller sent, and are held to the vocabulary like any other.
+    // WHY: Check submitted fields before merging so a caller cannot add an undeclared field, but can still edit an older version carrying one.
     let replaced_text = is_patch
         && cairn_core_base::text_edits::text_replacement::TextReplacement::requested(payload);
     let submitted_fields = if replaced_text {
@@ -658,17 +580,6 @@ pub fn enforce_artifact_schema(
     validate_against_schema(&schema_value, effective_payload)
 }
 
-/// Under a closed schema (`additionalProperties: false`), drop the undeclared
-/// keys a merge carried forward from the prior version.
-///
-/// Such a key is a fossil stored before the contract was enforced on this
-/// artifact. A closed schema can never validate an object carrying one, so
-/// keeping it would make every later edit fail on a key the caller did not
-/// send. The prior versions keep the fossil's value. A key the caller submitted
-/// (`submitted_fields`; `None` when the payload was a text-replacement
-/// operation rather than fields) is never dropped here, so one that slipped past
-/// the vocabulary check still fails validation instead of vanishing. An open
-/// schema validates stray keys clean and is left alone.
 pub fn drop_inherited_undeclared_keys(
     schema: &serde_json::Value,
     submitted_fields: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -693,21 +604,6 @@ pub fn drop_inherited_undeclared_keys(
     });
 }
 
-/// Refuse a write whose payload carries keys the artifact has no field for.
-///
-/// A field-merge patch is shallow-merged into the stored object, so an
-/// undeclared key lands in the artifact's data verbatim. That is how a board
-/// artifact ended up carrying a stray `field` key and a stale `content` tail: an
-/// agent issued `{field: "scratch", content: "..."}`, reaching for a text
-/// replacement but omitting `old_string`/`new_string`, so it was read as a field
-/// merge instead. Schema validation ran and passed, because the schema did not
-/// set `additionalProperties: false` (CAIRN-3283).
-///
-/// The schema's declared `properties` are therefore treated as the closed
-/// vocabulary for a write, whatever the schema says about additional properties
-/// for a reader. A schema that explicitly opts into extra keys
-/// (`additionalProperties: true`) is honoured; one with no `properties` at all
-/// declares no vocabulary and is left alone.
 pub fn reject_undeclared_artifact_keys(
     schema: &serde_json::Value,
     payload: &serde_json::Value,
@@ -746,8 +642,6 @@ pub fn reject_undeclared_artifact_keys(
 
 #[cfg(test)]
 mod capture_tests {
-    //! Server-side capture of a schema-constrained call's native structured
-    //! output as its return artifact (CAIRN-2505).
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
@@ -775,7 +669,6 @@ mod capture_tests {
         (orch, local)
     }
 
-    /// A call contract whose custom schema requires a numeric `score`.
     fn score_contract() -> String {
         serde_json::to_string(&crate::models::DelegatedOutputContract {
             schema_type: crate::models::OutputSchema::Custom(json!({
@@ -790,8 +683,6 @@ mod capture_tests {
         .unwrap()
     }
 
-    /// Seed a node-less call (job carrying a persisted `output_contract` + NULL
-    /// recipe_node_id) plus its run. A NULL `contract` models a non-call run.
     async fn seed_call(db: &LocalDb, job_id: &str, run_id: &str, contract: Option<String>) {
         let job_id = job_id.to_string();
         let run_id = run_id.to_string();
@@ -872,7 +763,6 @@ mod capture_tests {
         .await
         .unwrap();
 
-        // A producer without a branch still writes, with explicit unknown provenance.
         let branchless = super::store_artifact(
             &orch,
             "j-call",
@@ -1083,8 +973,6 @@ mod capture_tests {
                 initiated_via: None,
             },
         );
-        // Shaped as a stewarding launch shapes it, so the closing approval
-        // gate finds the review that follows the builder on its branch.
         crate::execution::branch_target::prune_for_contribution(&mut snapshot).unwrap();
         let snapshot = snapshot.to_json().unwrap();
         db.execute(
@@ -1155,7 +1043,7 @@ mod capture_tests {
         .await
         .unwrap();
         cairn_core_base::jj::set_bookmark_at(&jj, &store, "builder-branch", &b).unwrap();
-        start(2, "follow_up").await; // task return, no round request
+        start(2, "follow_up").await;
         assert_eq!(anchor().await.unwrap(), (1, a.clone()));
         let refusal = store_verdict(approval.clone())
             .await
@@ -1184,7 +1072,7 @@ mod capture_tests {
         .unwrap();
 
         cairn_core_base::jj::set_bookmark_at(&jj, &store, "builder-branch", &c).unwrap();
-        start(3, "follow_up").await; // system notice, also not a round request
+        start(3, "follow_up").await;
         assert_eq!(anchor().await.unwrap(), (1, b));
         db.execute(
             "UPDATE turns SET state = 'completed' WHERE id = 'turn-3'",
@@ -1257,9 +1145,6 @@ mod capture_tests {
             .unwrap();
         assert_eq!(stamp.as_deref(), Some(e.as_str()));
 
-        // Only the reviewer writes its own verdict: the builder writing it, a
-        // sub-task writing it, and a task writing a verdict of its own are
-        // refused, and nothing is stored.
         db.execute_script(
             "INSERT INTO jobs(id, execution_id, issue_id, project_id, parent_job_id, branch, status, uri_segment, created_at, updated_at)
                 VALUES('sub','e','i','p','review','builder-branch','running','sub',1,1),
@@ -1289,12 +1174,7 @@ mod capture_tests {
         assert_eq!(artifact_count(&db, "review").await, 3);
         assert_eq!(artifact_count(&db, "adhoc").await, 0);
 
-        // A bookmark move that arrives while a verdict write has resolved its
-        // head waits for the store lock, so the verdict is stamped with the
-        // head it resolved and the move lands after it.
         let (reached, resume) = super::verdict_pause::after_head("review");
-        // Another task, as a concurrent writer is: the lock refuses re-entry
-        // from the task that holds it.
         let mover = cairn_common::task::spawn({
             let (orch, store, jj, f) = (orch.clone(), store.clone(), jj.clone(), f.clone());
             async move {
@@ -1368,8 +1248,6 @@ mod capture_tests {
         );
         assert_eq!(artifact_count(&db, "j-call").await, 1);
 
-        // Idempotent: once the artifact exists, capture is a no-op (the model's
-        // own write, if any, is never clobbered and no duplicate is stored).
         assert!(
             !super::capture_call_structured_output(&orch, "r-call", json!({"score": 9}))
                 .await
@@ -1384,7 +1262,6 @@ mod capture_tests {
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "j-bad", "r-bad", Some(score_contract())).await;
 
-        // Silent provider non-conformance surfaces as a loud failure, never data.
         assert!(
             super::capture_call_structured_output(&orch, "r-bad", json!({"nope": true}))
                 .await
@@ -1398,8 +1275,6 @@ mod capture_tests {
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "j-node", "r-node", None).await;
 
-        // A run with no persisted output contract (a node, not a call) is left
-        // to its own artifact-write flow — unchanged.
         assert!(
             !super::capture_call_structured_output(&orch, "r-node", json!({"score": 7}))
                 .await
