@@ -483,6 +483,39 @@ mod through_the_store {
     }
 
     #[tokio::test]
+    async fn a_json_read_without_text_loads_no_bytes() {
+        let orch = live_capture().await;
+        let asked = |tail: bool| super::super::OutputRequest {
+            json: true,
+            tail,
+            range: None,
+            series: true,
+        };
+        let bare = super::super::load(&orch, &owner("prj", 0), asked(false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bare.bytes.is_empty());
+        assert_eq!(bare.committed_offset, BYTES.len() as u64);
+        let tailed = super::super::load(&orch, &owner("prj", 0), asked(true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tailed.bytes, BYTES);
+
+        let rendered = produce_cairn_resource(
+            &orch,
+            &desktop(),
+            &format!("{ITEM}?format=json&series=true"),
+        )
+        .await;
+        let json = serde_json::from_str::<serde_json::Value>(&rendered.content).unwrap();
+        assert_eq!(json["state"], "live");
+        assert_eq!(json["committedOffset"], BYTES.len());
+        assert!(json.get("text").is_none(), "{json}");
+    }
+
+    #[tokio::test]
     async fn a_range_read_appends_from_a_previous_end_offset() {
         let orch = live_capture().await;
         let range = |query: &str| {

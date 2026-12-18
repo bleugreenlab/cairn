@@ -553,7 +553,9 @@ async fn load(
             read_owner(
                 orch.output_access(),
                 owner,
-                asked.json.then_some(TAIL_BYTES + 1),
+                asked
+                    .json
+                    .then_some(if asked.tail { TAIL_BYTES + 1 } else { 0 }),
             )
             .await
         }
