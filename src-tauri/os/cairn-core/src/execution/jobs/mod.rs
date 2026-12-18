@@ -1,15 +1,3 @@
-//! Job lifecycle functions — start, continue, complete, create child task.
-//!
-//! All business logic lives here. Host layers (Tauri, cairn-server) provide thin
-//! wrappers that handle framework-specific concerns (async spawning, process start).
-//!
-//! ## Key functions
-//!
-//! - [`prepare_job`] — branch-coordinate and DB preparation, returns [`PreparedJob`] for session spawn.
-//! - [`continue_job_impl`] — sends follow-up message to a running/warm job.
-//! - [`on_job_complete_impl`] — DAG advancement after a job finishes.
-//! - [`create_child_task`] — user-initiated sub-agent under a running job.
-
 pub use cairn_workflow::effects::types::WakeCause;
 
 use crate::agent_process::stream::TranscriptEvent;
@@ -60,11 +48,9 @@ pub(super) fn promote_private_queue_after_reseat(orch: &crate::orchestrator::Orc
     private_lane::promote_private_lanes(orch);
 }
 
-/// Drive queued private admission deterministically without a scheduler task.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn promote_private_lanes_for_test(orch: &Orchestrator) {
-    // A background trigger's pass may hold a lane; this one then folds into
-    // it, so wait for that pass to have run on this call's behalf too.
+    // WHY: A background trigger may already own the lane; wait for its folded pass to cover this trigger too.
     private_lane::promote_private_lanes_blocking(orch);
     orch.private_lanes.wait_for_passes();
 }
@@ -89,11 +75,9 @@ pub(crate) use ordinary_admission::{
     occupant_is_stale, promote_private_lane,
     recover_on_startup as recover_ordinary_admissions_on_startup,
 };
-// The per-call Restart action reaches this via
-// `cairn_core::internal::execution::jobs::restart_call`.
+
 pub use calls::restart_call;
-// Startup call recovery (CAIRN-2548): the always-on hosts call this via
-// `cairn_core::internal::...` through the Orchestrator method.
+
 pub(crate) use calls::fail_orphaned_calls_on_startup;
 pub use child_tasks::{create_child_task, create_child_task_attributed};
 pub(crate) use goal_intent::{goal_intent_for_job, goal_intent_for_run, record_goal_intent};
@@ -111,9 +95,7 @@ pub(crate) use lifecycle::{
     continue_job_launch_locked_for_recovery, continue_job_launch_locked_for_set_aside,
     resume_held_continuation, OperatorBoundary, RecoveryContinuation,
 };
-// The branch-mode coordinate decision. Production reaches it only through
-// `prepare_job`; the delegation edge's regression imports it to run the mode it
-// emits all the way to the commit a delegated task starts from.
+
 pub use lifecycle::{
     compose_launch_inputs, continue_job_impl, continue_job_or_enqueue,
     continue_job_or_enqueue_as_operator, on_job_complete_impl, prepare_job, preview_job_digest,
@@ -145,21 +127,16 @@ pub(crate) use turns::{
     admit_codex_goal_turn, goal_admission_reads_job_status, goal_start_superseded_by_delivery,
     CodexGoalTurnAdmission,
 };
-// Delegation reaches the host-execution invariant here: a job that arrives at
-// delegation with no execution gets one carrying its OWN agent, not an empty
-// agents map.
+
 pub(crate) use snapshots::{
     ensure_host_agent_snapshot, install_prepared_host_conn, prepare_thread_host,
     seat_job_selection, seat_job_selection_conn, PreparedHost, SnapshotFreshness,
 };
-// The agent-snapshot editor establishes a session job's host through this before
-// the job's first turn, so a thread is configurable before it has ever run.
+
 pub use snapshots::ensure_job_agent_snapshot;
 pub(crate) use snapshots::store_blocking_write_result_with_resolution;
 pub use snapshots::{store_tool_result_event_with_resolution, store_tool_result_event_with_turn};
-// Exercised end-to-end by the `synthetic_continuation_event` integration test,
-// which pins the stored event type that keeps a Cairn-synthesized resume out of
-// every user-attributed surface (CAIRN-3175).
+
 #[cfg(any(test, feature = "test-utils"))]
 pub use snapshots::store_continuation_event_with_turn;
 pub use snapshots::store_launch_event_with_turn;
@@ -170,14 +147,11 @@ pub(crate) use workflow::prepare_workflow_run;
 pub(crate) use workflow::redispatch_crashed_workflows;
 pub(crate) use workflow::start_workflow_run;
 pub(crate) use workflow::CreateWorkflowRunInput;
-// The header Restart action reaches this from the host crates via
-// `cairn_core::internal::execution::jobs::restart_workflow`.
+
 pub use workflow::restart_workflow;
-// The standalone (UI-driven, caller-less) workflow launch reaches this from the
-// host crates via `cairn_core::internal::execution::jobs::launch_standalone_workflow`.
+
 pub use workflow::{launch_standalone_workflow, LaunchedWorkflow};
-// The canonical, routing-aware turn-start. Host job-start paths call this
-// instead of hand-rolling the turns UPDATE against the private DB (CAIRN-2206).
+
 #[cfg(test)]
 pub(crate) use turns::create_followup_turn;
 pub(crate) use turns::{
@@ -193,27 +167,10 @@ use snapshots::*;
 use status::*;
 use turns::*;
 
-// The canonical run projection and row mapper live in `runs::queries`. The job
-// persistence path (`load_run`, `create_run`) reuses them instead of keeping a
-// duplicate column list, so the `runs` projection has one source of truth.
 use crate::runs::queries::{run_from_row, RUN_COLUMNS};
 
-/// Exit reason of a run whose launch was held because the store-wide step of
-/// its preparation could move a branch another operation reserved for
-/// publication. Not a verdict on the work: the job projection never reads it
-/// as failed, and the job is started again once the reservation is released.
 pub const RESERVATION_HELD_EXIT_REASON: &str = "reservation_held";
 
-/// Hold `job_id`, whose start `reserved` refused, until those reservations are
-/// released, then start it again.
-///
-/// In one transaction the job returns to `pending` and a run records the
-/// refusal's text under [`RESERVATION_HELD_EXIT_REASON`], so the node says
-/// why it waits and keeps its place. The execution's advancement is then
-/// written to the effect outbox and delivered only when the reservations
-/// drop: the advance finds the job ready and starts it like any other. A
-/// reservation lives no longer than this process, so a restart's outbox
-/// replay releases a hold whose wake was lost with it.
 fn hold_start_for_reservation(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
@@ -312,10 +269,6 @@ fn hold_start_for_reservation(
     Ok(())
 }
 
-/// Hold `job_id` because nothing can serve its launch now (see
-/// [`crate::orchestrator::wakes::arm_supply_hold`]). The refused launch still
-/// returns its error; whichever seam would then fail the start finds the hold
-/// and records the run instead ([`mark_job_start_failed`]).
 pub(crate) fn hold_refused_launch(
     owning_db: &Arc<LocalDb>,
     job_id: &str,
@@ -362,16 +315,6 @@ pub(crate) fn hold_refused_launch(
     Ok(())
 }
 
-/// Mark the latest run for a job crashed and fail the job after a failed start.
-///
-/// Both a direct start and a start promoted out of ordinary admission end here,
-/// so a launch that cannot begin is terminalized the same way whichever path
-/// attempted it. A preparation failure may precede any run row; one is then
-/// inserted so the failure stays visible on the job.
-///
-/// A start refused for want of supply armed a hold before its error reached
-/// here. That job is not failed: its run records the refusal and the job
-/// re-derives as held (see [`crate::orchestrator::wakes::settle_supply_held_start`]).
 pub async fn mark_job_start_failed(
     orch: &Orchestrator,
     owning_db: &LocalDb,
@@ -491,20 +434,7 @@ pub async fn mark_job_start_failed(
     wake_waiters_of_settled_job(orch, job_id, latest_run_id.as_deref());
 }
 
-/// Answer whoever is waiting on a job that just settled without its run
-/// finalizing: one that failed to start, or a task its spawner stopped.
-///
-/// A delegated parent is normally woken by its child's run finalizing, which
-/// such a child never does, so a parent parked on it would sit there until the
-/// boot heal. The completion broadcast tells an inline waiter to re-read its
-/// children; the resume gate wakes a parked one. The gate is idempotent and
-/// self-gating, so for a job no delegated packet names — or a sibling batch
-/// still in flight — it is a no-op.
-///
-/// The gate runs on its own thread, after every piece of the caller's
-/// bookkeeping. It may launch the parent's next turn, and that launch must
-/// neither re-enter the admission path a promoted start failure arrives from
-/// nor make that path's bookkeeping wait on it.
+// WHY: The resume gate can launch the parent, so it must not re-enter admission from a promoted start failure.
 pub(crate) fn wake_waiters_of_settled_job(orch: &Orchestrator, job_id: &str, run_id: Option<&str>) {
     if let Some(run_id) = run_id {
         let _ = orch.run_completions.send(run_id.to_string());
@@ -531,11 +461,6 @@ pub(crate) fn wake_waiters_of_settled_job(orch: &Orchestrator, job_id: &str, run
     }
 }
 
-// ============================================================================
-// Public types
-// ============================================================================
-
-/// Input for creating a user-initiated child task.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateChildTaskInput {
@@ -543,20 +468,11 @@ pub struct CreateChildTaskInput {
     pub description: String,
     pub prompt: String,
     pub subagent_type: String,
-    /// The task's allotment, replacing its agent's.
     #[serde(default)]
     pub models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
 }
 
-/// The single backend handoff for a prepared ordinary cold launch.
-///
-/// Initial transport starts, delegated children, and cold continuations route
-/// through this seam before they reach the backend. Admission promotion can
-/// therefore fence and recheck one operation instead of wrapping individual
-/// backend call sites. Keeping the prepared launch claim borrowed here also
-/// guarantees it spans process registration on the direct path. It is private
-/// to `jobs` because its callers are the readiness-gated funnel: a new caller
-/// outside this module would spawn inside startup recovery's window.
+// WHY: Only the readiness-gated jobs funnel may reach this handoff, or a spawn could race startup recovery.
 #[allow(clippy::too_many_arguments)]
 fn start_ordinary_session(
     orch: &Orchestrator,
@@ -589,14 +505,6 @@ fn start_ordinary_session(
     )
 }
 
-/// Start a prepared ordinary session, or queue it behind durable admission.
-/// Returns `true` when a process already holds the prompt and `false` while the
-/// launch waits in admission's queue.
-///
-/// A launch in an execution that hosts a profile generation is admitted by the
-/// generation first, before admission can queue or spawn it: that is where the
-/// generation binds its one agent's exact job and node, and refuses every
-/// other job and any backend that keeps native shell or edit tools.
 pub fn start_prepared_job_session(
     orch: &Orchestrator,
     mut prepared: PreparedJob,
@@ -634,7 +542,6 @@ fn start_ordinary_session_now(
     )
 }
 
-/// Result of creating a child task.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateChildTaskResult {
@@ -642,26 +549,19 @@ pub struct CreateChildTaskResult {
     run_id: String,
 }
 
-/// Durable branch policy for an ephemeral call (CAIRN-2481).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CallBranchPolicy {
-    /// Inherit the caller's branch and logical head.
     #[default]
     Inherit,
-    /// Keep the call branchless; its process still resides in job scratch.
     None,
 }
 
-/// Input for creating an ephemeral agent-call run.
 pub(crate) struct CreateCallRunInput {
     pub(crate) parent_job_id: String,
-    /// The parent's task-execution id (the snapshot that carries the call
-    /// packet); falls back to the parent job's execution_id when absent.
     pub(crate) execution_id: Option<String>,
     pub(crate) subagent_type: String,
     pub(crate) description: String,
     pub(crate) prompt: String,
-    /// The call's allotment, replacing its agent's.
     pub(crate) models: Option<Vec<cairn_config::allotment::AllotmentEntry>>,
     pub(crate) output_contract: crate::models::DelegatedOutputContract,
     pub(crate) branch_policy: CallBranchPolicy,
@@ -669,18 +569,9 @@ pub(crate) struct CreateCallRunInput {
     pub(crate) phase: Option<String>,
     pub(crate) parent_tool_use_id: Option<String>,
     pub(crate) task_index: Option<i32>,
-    /// When set (a workflow-parented call that missed the journal), the call's
-    /// run is linked to this journal key so its result is journaled on
-    /// completion (CAIRN-2498). `None` for an ordinary call.
     pub(crate) workflow_journal_link: Option<crate::workflow_journal::CallLink>,
 }
 
-/// A prepared ephemeral call run: all DB rows and the transcript seed exist, but
-/// the backend session has not started yet (the caller persists the call packet
-/// first, then calls [`start_call_run`]).
-///
-/// `Clone` because the admission seam clones a queued call onto its VecDeque
-/// while the spawn path still reads the borrowed original after `start_call_run`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PreparedCallRun {
     pub(crate) job_id: String,
@@ -693,13 +584,8 @@ pub struct PreparedCallRun {
     execution_id: Option<String>,
 }
 
-/// Everything needed by the host layer to spawn a Claude process for a job.
-///
-/// Returned by [`prepare_job`] after branch preparation, DB work, run creation,
-/// and initial user-event storage are complete.
 pub struct PreparedJob {
     pub(crate) launch_branch: Option<cairn_core_base::storage::PreparedLaunchBranch>,
-    /// Exact continuation input retained atomically if routing refuses supply.
     pub resume_json: Option<String>,
     pub job_id: String,
     pub project_id: String,
@@ -713,27 +599,14 @@ pub struct PreparedJob {
     pub execution_id: Option<String>,
     pub turn_id: String,
     pub start_reason: TurnStartReason,
-    /// Who this launch serves. An operator launch is admitted as urgent, ahead
-    /// of background work; see `ordinary_admission`.
     pub origin: cairn_core_base::storage::LaunchOrigin,
-    /// Ownership of this job's launch, held from admission until the spawned
-    /// process registers. The host layer must keep it alive across the spawn and
-    /// drop it only once the process is registered or the start has failed;
-    /// dropping it early re-opens the job to a concurrent resume that would
-    /// launch a second process against this same session (CAIRN-3283).
+    // WHY: Keep this claim through process registration so a concurrent resume cannot launch a second process on the session.
     pub launch_claim: Option<crate::orchestrator::JobLaunchClaim>,
 }
 
-/// What [`prepare_job`] did with a start.
 pub enum JobPreparation {
-    /// This start owns the launch; the host starts its session.
     Prepared(Box<PreparedJob>),
-    /// Another launch of this job already holds the run and active turn this
-    /// start would have created. Nothing was prepared and nothing failed.
     AlreadyLaunching { run_id: String },
-    /// Preparation would have moved a branch another operation reserves for
-    /// publication. The job is back to `pending` with `reason` on its held
-    /// run, and starts again once the reservation is released. Nothing failed.
     HeldForReservation { reason: String },
 }
 
@@ -770,9 +643,6 @@ where
     cairn_core_base::storage::run_db_blocking(move || future)
 }
 
-/// [`run_db`] for a future that BORROWS its inputs, so a synchronous caller
-/// holding `&Orchestrator` can drive async database work without cloning the
-/// world: the bridge's scoped thread keeps the borrow alive across its join.
 fn run_db_borrowed<T>(future: impl Future<Output = Result<T, String>> + Send) -> Result<T, String>
 where
     T: Send,

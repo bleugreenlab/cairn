@@ -1,9 +1,6 @@
 use super::*;
 
-/// Capture the thread's model and agent snapshot under the same execution lock
-/// used by pin writers. A launch already preparing may have loaded its job
-/// before an edit; combining that old model with the new pin would infer a
-/// provider that neither selection named.
+// WHY: Pin writers take this execution lock; read the job model and agent snapshot together to avoid combining two pin revisions.
 pub(super) fn load_launch_agent_config(
     orch: &Orchestrator,
     job: &mut DbJob,
@@ -27,12 +24,6 @@ pub(super) fn load_launch_agent_config(
     })
 }
 
-/// Load agent config for a job — tries execution snapshot first, falls back to
-/// config files — with the model the job launched on.
-///
-/// A pinned agent carries its pin. Otherwise the model is the selection the
-/// job stored at its launch (`jobs.selection`), with its effort: every turn of
-/// a job runs on the one choice it made, never a fresh one.
 pub(super) fn load_agent_config(
     orch: &Orchestrator,
     job: &DbJob,
@@ -40,10 +31,6 @@ pub(super) fn load_agent_config(
     let Some(mut agent) = load_agent_definition(orch, job)? else {
         return Ok(None);
     };
-    // The stored selection supplies the model when the agent names none, and
-    // its effort and options when the agent's model is the one it chose (a
-    // host snapshot derives its selection from `jobs.model`, which carries no
-    // effort of its own).
     if let Some(record) = orch.job_selection(&job.id)? {
         match &agent.selection {
             None => {
@@ -70,7 +57,6 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
         return Ok(None);
     };
 
-    // Try snapshot first (ensures reproducibility for execution-based jobs)
     let mut snapshot_models = None;
     if let Some(exec_id) = &job.execution_id {
         log::info!(
@@ -102,8 +88,6 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
                 );
                 return Ok(Some(agent));
             }
-            // Snapshot agent has empty prompt — likely a placeholder from executor
-            // expansion. Fall through to config files, but keep its allotment.
             snapshot_models = Some(agent.models.clone()).filter(|models| !models.is_empty());
             log::info!(
                 "load_agent_config: snapshot agent '{}' has empty prompt, falling through to config files",
@@ -124,7 +108,6 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
         );
     }
 
-    // Fall back to config files, through the source the project selects.
     let project_id = &job.project_id;
     let roots = orch.library_roots(Some(project_id))?;
     let agent = config_agents::get_agent(&roots, aid)

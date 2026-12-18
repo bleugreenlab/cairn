@@ -205,18 +205,6 @@ pub(super) async fn count_existing_branched_jobs(
     .map_err(|e| db_error("Failed to count existing branched jobs", e))
 }
 
-/// Resolve the durable `pack_anchor` for a job when its branch coordinate is prepared.
-///
-/// A job based off the project default branch anchors directly on its own
-/// `base_commit`: that commit is reachable from the default branch, hence
-/// durable. A job whose base is an ephemeral integration branch inherits the
-/// parent job's anchor instead — either an explicitly delegated child
-/// `parent_job_id`) or a child-issue execution (its base branch is a parent
-/// issue's live branch). Inheritance reads the immediate parent's already-stored
-/// `pack_anchor`, falling back to the parent's `base_commit`; because every
-/// ancestor resolved and stored its own anchor at its own creation, one hop
-/// chases the chain to the durable root, so the rule is depth-proof for nested
-/// coordinators. Unresolvable bases stay NULL (never guessed).
 async fn resolve_pack_anchor_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job: &DbJob,
@@ -237,8 +225,6 @@ async fn resolve_pack_anchor_conn(
     Ok(base_commit.map(str::to_string))
 }
 
-/// The inherited anchor for an explicit parent job: its `pack_anchor`, else its
-/// `base_commit`.
 async fn parent_pack_anchor_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     parent_job_id: &str,
@@ -256,8 +242,6 @@ async fn parent_pack_anchor_conn(
         .map(Option::flatten)
 }
 
-/// The inherited anchor for a child-issue execution, found by the parent's
-/// integration branch.
 async fn parent_pack_anchor_by_branch_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -338,28 +322,16 @@ pub(super) async fn load_session_optional(
     .map_err(|e| db_error("Failed to load session", e))
 }
 
-/// Whether this database keeps a history catalog. [`archived_run_sql`] is
-/// constant false exactly where it does not: a team replica, where nothing is
-/// ever archived.
-///
-/// [`archived_run_sql`]: cairn_core_base::storage::events::history::archived_run_sql
 fn has_history_catalog(db: &LocalDb) -> bool {
     cairn_core_base::storage::events::history::archived_run_sql(db, "r.id") != "0"
 }
 
-/// The session's archived runs, newest event first: each run's newest event
-/// time as its catalog mapping recorded it when the run was archived, and the
-/// run's launch account. Seeks `runs` by session, then each run's mapping and
-/// catalog row by primary key.
 const ARCHIVED_SESSION_RUNS_SQL: &str = "SELECT m.last_event_at, r.account_id FROM runs r
        JOIN history_tier_runs m ON m.run_id = r.id
        JOIN history_tier h ON h.scope_id = m.scope_id
       WHERE r.session_id = ?1 AND h.evicted_at IS NOT NULL AND m.last_event_at IS NOT NULL
       ORDER BY m.last_event_at DESC LIMIT 1";
 
-/// The newest archived run of a session, as [`ARCHIVED_SESSION_RUNS_SQL`] reads
-/// it, or `None` when the database has no catalog or the session no archived
-/// run.
 async fn newest_archived_session_run(
     conn: &cairn_core_base::storage::TrackedConnection,
     catalog: bool,
@@ -377,15 +349,6 @@ async fn newest_archived_session_run(
     }
 }
 
-/// Latest event `created_at` for a session, or `None` when the session has no
-/// events yet. Backs the cold-resume staleness gate (CAIRN-2534) — the single
-/// notion of a session's last activity, reused rather than duplicated.
-///
-/// Reachable for an archived session: a node of a resolved issue can be
-/// resumed in its current session without the issue reopening, and archiving
-/// does not stop that. The session's archived runs have no hot events, so their
-/// newest event time comes from the catalog, and an archived session reads as
-/// idle since its last real activity rather than as one that never had any.
 pub(super) async fn load_last_event_time_for_session(
     db: Arc<LocalDb>,
     session_id: String,
@@ -415,37 +378,7 @@ pub(super) async fn load_last_event_time_for_session(
     .map_err(|e| db_error("Failed to load last event time", e))
 }
 
-/// When this session last made a provider sampling request, or `None` when it
-/// never has. The only clock the cache-economics decision consults (CAIRN-4757).
-///
-/// Deliberately narrower than [`load_last_event_time_for_session`], which
-/// answers a different question and should keep counting everything. A prompt
-/// cache is refreshed by a request to the provider, not by anything Cairn does
-/// locally, so the horizon must be measured from provider traffic alone.
-///
-/// The token columns are what make that measurable. They are written from the
-/// provider's own usage report, so their presence *is* the evidence that a
-/// request happened and touched the prefix. A tool result, a system event, an
-/// attention notification, or a check verdict carries none of them and so cannot
-/// extend the horizon. `parent_tool_use_id IS NULL` excludes sub-agent traffic,
-/// which runs against its own prefix and refreshes nothing here — the same
-/// filter the context-token reader applies for the same reason.
-///
-/// Unlike that reader this one keeps `result:*` events: a result row reports the
-/// usage of a request that genuinely happened, and freshness asks when, not how
-/// much.
-///
-/// The account is the launch account of the run that made the request. The
-/// session pin is deliberately not consulted: a failover is exactly what moves
-/// it, so it would name the account the request did not run on.
-///
-/// An archived run of the session has no hot events to read the token columns
-/// from, and the catalog keeps only its newest event of any kind, so that time
-/// stands in for its last request. It can only be later than the request, never
-/// earlier, and it is far past any provider's cache horizon: a run is archived
-/// only after its issue has been resolved for at least the history window. So
-/// an archived session reads as cold, as it is, rather than as one that never
-/// talked to its provider.
+// WHY: Use the request's launch account; failover can move the session pin after that request.
 pub async fn load_last_provider_request_for_session(
     db: Arc<LocalDb>,
     session_id: String,
@@ -490,11 +423,9 @@ pub async fn load_last_provider_request_for_session(
     .map_err(|e| db_error("Failed to load last provider request time", e))
 }
 
-/// The most recent request a session's own conversation made to its provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastProviderRequest {
     pub at: i64,
-    /// The account the request ran on, when its run recorded one.
     pub(super) account_id: Option<String>,
 }
 
@@ -527,9 +458,6 @@ async fn resolve_prepare_session_start_conn(
     if let Some(parent_session_id) = session.parent_session_id.as_deref() {
         match load_session_conn(conn, parent_session_id).await {
             Ok(Some(parent_session)) => {
-                // A rotation successor starts on a seed of its own, except one
-                // a reopen minted, which forks the conversation the resolution
-                // closed so the node resumes with its context.
                 let is_rotation_successor =
                     parent_session.replaced_by_id.as_deref() == Some(session.id.as_str());
                 let forks_parent = !is_rotation_successor
@@ -645,8 +573,6 @@ pub(crate) async fn prepare_session_for_test(
     prepare_session(db, job_id.to_string(), job, None, now).await
 }
 
-/// The job's latest run while it is non-terminal. A warm process counts: its run
-/// stays `live` between turns.
 pub async fn live_run_for_job(db: &LocalDb, job_id: &str) -> Result<Option<String>, String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -736,7 +662,6 @@ pub(super) async fn insert_run(db: Arc<LocalDb>, input: RunInsert) -> Result<i64
     Ok(existing_active)
 }
 
-/// The run row itself, for a caller already holding a write transaction.
 pub(super) async fn insert_run_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     input: &RunInsert,
@@ -793,13 +718,7 @@ pub(crate) struct ChildInsert {
     pub(crate) job_id: String,
     pub(crate) run_id: String,
     pub(crate) session_id: String,
-    /// The delegating parent job, or `None` for a parent-less **top-level**
-    /// node-less job — a standalone workflow launched from the UI (CAIRN-2651),
-    /// which has no caller to resume. A top-level insert allocates its segment in
-    /// the execution's own namespace and anchors packs on its own `base_commit`.
     pub(crate) parent_job_id: Option<String>,
-    /// The child's durable branch coordinate. `None` means the child is
-    /// repository-independent.
     pub(crate) branch: Option<String>,
     pub(crate) agent_config_id: String,
     pub(crate) project_id: String,
@@ -808,17 +727,10 @@ pub(crate) struct ChildInsert {
     pub(crate) description: String,
     pub(crate) model: Option<String>,
     pub(crate) selection: Option<crate::models::ModelSelection>,
-    /// Runner-owned logical head inherited or resolved at creation.
     pub(crate) base_commit: Option<String>,
-    /// JSON-serialized `DelegatedOutputContract` (CAIRN-2481): the per-run output
-    /// schema the artifact-write handler resolves for this node-less job. `None`
-    /// preserves the `task_name -> return` fallback (child tasks).
     pub(crate) output_contract: Option<String>,
-    /// Durable workflow tags persisted on the run (CAIRN-2481). No UI yet.
     pub(crate) label: Option<String>,
     pub(crate) phase: Option<String>,
-    /// Links this child job to the originating `write` tool-use for transcript
-    /// correlation; `None` for child tasks.
     pub(crate) parent_tool_use_id: Option<String>,
     pub(crate) task_index: Option<i32>,
     pub(crate) now: i32,
@@ -858,11 +770,6 @@ pub(crate) async fn insert_child_job_session_run(
                 Some(input.description.as_str()),
                 Some(input.agent_config_id.as_str()),
             );
-            // A delegated child dedupes its segment under its parent and follows
-            // the parent's durable pack lineage. A parent-less top-level node-less
-            // job (a standalone workflow launched
-            // from the UI, CAIRN-2651) allocates its segment in the execution's own
-            // top-level namespace and anchors packs on its own base commit.
             let (uri_segment, pack_anchor) = match input.parent_job_id.as_deref() {
                 Some(parent_job_id) => (
                     crate::node_segments::allocate_child_task_segment(
@@ -893,10 +800,7 @@ pub(crate) async fn insert_child_job_session_run(
                 }
             };
 
-            // A call spawned by a thread's session belongs to that thread, the
-            // same way a delegated task does: `list_jobs_for_thread` is keyed on
-            // this column alone, so without it the call is unlistable and
-            // unopenable in the thread's pane.
+            // WHY: Thread job listings key on thread_id, not the parent job chain.
             let thread_id = match input.parent_job_id.as_deref() {
                 Some(parent) => crate::threads::inherited_thread_id_conn(conn, parent).await?,
                 None => None,
@@ -943,8 +847,6 @@ pub(crate) async fn insert_child_job_session_run(
             .await
             .map_err(|e| DbError::internal(format!("Failed to create child job: {e}")))?;
 
-            // Persist the same atomic choice used at launch; a model slug alone
-            // cannot identify every provider that serves it.
             let session_backend = crate::backends::effective_backend_name(
                 input.selection.as_ref(),
                 input.model.as_deref(),
@@ -990,32 +892,12 @@ pub(crate) async fn insert_child_job_session_run(
     Ok(())
 }
 
-/// Establish a node-less child's OWN agent in its execution's snapshot, then
-/// insert the child's job, session, and run. Returns the execution the child
-/// settled on.
-///
-/// A run's fence resolves through job → execution → snapshot → the job's agent
-/// (`resolve_fence_policy`). A delegated task's agent joins the snapshot during
-/// DAG expansion and every later turn passes the resume funnel's ensure, but a
-/// node-less child (a cross-node task, an ephemeral call) is never expanded and
-/// starts its first turn straight from here. Skipping this left that whole first
-/// turn refusing every `run` batch with an unresolvable fence.
-///
-/// The snapshot is only ever ADDED to, never re-resolved: the agent entry is
-/// shared with every sibling of the same agent in this execution, and a thread
-/// child would otherwise be classed a tracking host. It is established BEFORE
-/// any row exists, so a child whose agent cannot be snapshotted is refused with
-/// nothing left behind. That ordering matters beyond tidiness: a packet-less
-/// child's status is reduced only from a turn it ran, so a child created and
-/// then failed here, before any turn, would sit `running` forever.
 pub(crate) async fn insert_child_with_agent_snapshot(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     input: ChildInsert,
 ) -> Result<Option<String>, String> {
     let Some(execution_id) = input.execution_id.clone() else {
-        // No execution to add to: the host this creates is seeded with the
-        // child's agent, and it needs the child's row to point at it.
         let job_id = input.job_id.clone();
         insert_child_job_session_run(db.clone(), input).await?;
         let job = load_job(db, job_id, "Child job not found").await?;
@@ -1100,8 +982,6 @@ mod pack_anchor_tests {
     use super::*;
     use cairn_core_base::storage::migrated_test_db;
 
-    // Realistic 40-hex shas; the resolution logic only compares strings, but
-    // matching the real shape keeps the fixtures honest.
     const ROOT_SHA: &str = "1111111111111111111111111111111111111111";
     const P2_SHA: &str = "2222222222222222222222222222222222222222";
     const CHILD_SHA: &str = "3333333333333333333333333333333333333333";
@@ -1157,7 +1037,6 @@ mod pack_anchor_tests {
 
         let (base_commit, pack_anchor) = job_anchors(&db, "job").await;
         assert_eq!(base_commit.as_deref(), Some(DEFAULT_SHA));
-        // A default-branch base is durable, so the anchor is the base_commit itself.
         assert_eq!(pack_anchor.as_deref(), Some(DEFAULT_SHA));
     }
 
@@ -1199,19 +1078,9 @@ mod pack_anchor_tests {
 
         let (base_commit, pack_anchor) = job_anchors(&db, "job-child").await;
         assert_eq!(base_commit.as_deref(), Some(CHILD_SHA));
-        // The child's base is the parent's ephemeral integration branch, so the
-        // anchor is the parent's durable anchor, not the child's own base_commit.
         assert_eq!(pack_anchor.as_deref(), Some(ROOT_SHA));
     }
 
-    /// A thread's child anchors on its OWN base commit.
-    ///
-    /// The pack anchor asks the same question branch derivation does — is my base
-    /// ephemeral, so must I inherit a durable anchor from my parent? — and reads
-    /// the same resolver to answer it. A thread confers no branch, so its child is
-    /// based on the project default, that base commit is reachable from the
-    /// default branch and therefore already durable, and the child anchors on
-    /// itself rather than borrowing the thread's anchor.
     #[tokio::test(flavor = "current_thread")]
     async fn thread_child_job_anchors_on_its_own_base_commit() {
         let db = Arc::new(migrated_test_db("pack-anchor-thread-child.db").await);
@@ -1257,16 +1126,6 @@ mod pack_anchor_tests {
         );
     }
 
-    /// A sub-agent task whose parent recorded no base still spawns.
-    ///
-    /// `create_child_task` and the ephemeral-call path both used to resolve the
-    /// parent's `jobs.base_commit` and abort when it was NULL, which failed an
-    /// agent's `write cairn:~/tasks` over a bookkeeping column that has no
-    /// bearing on whether the task can run — a child places its own runs live,
-    /// and a call owns no checkout at all. Both now carry the value as the
-    /// `Option` it is, and this is the seam where that lands: the row is
-    /// written with a NULL base, and the archival lineage still resolves from
-    /// the parent's own anchor rather than from the missing base.
     #[tokio::test(flavor = "current_thread")]
     async fn a_child_task_spawns_when_its_parent_recorded_no_base_commit() {
         let db = Arc::new(migrated_test_db("child-insert-null-base.db").await);
@@ -1284,8 +1143,6 @@ mod pack_anchor_tests {
         )
         .await
         .unwrap();
-        // The parent carries a durable anchor but never had its base recorded —
-        // exactly the state of any job that does not run through `prepare_job`.
         db.execute(
             "UPDATE jobs SET base_commit = NULL, pack_anchor = ?1 WHERE id = 'job-parent'",
             params![ROOT_SHA],
@@ -1308,7 +1165,6 @@ mod pack_anchor_tests {
                 description: "map the parser".to_string(),
                 model: None,
                 selection: None,
-                // The change under test: the parent had nothing to hand down.
                 base_commit: None,
                 output_contract: None,
                 label: None,
@@ -1353,7 +1209,6 @@ mod pack_anchor_tests {
         )
         .await
         .unwrap();
-        // The grandparent is a default-branch coordinator: its anchor is its base.
         db.execute(
             "UPDATE jobs SET base_commit = ?1, pack_anchor = ?1 WHERE id = 'job-gp'",
             params![ROOT_SHA],
@@ -1361,7 +1216,6 @@ mod pack_anchor_tests {
         .await
         .unwrap();
 
-        // Resolve the middle coordinator first: it inherits the grandparent's anchor.
         update_job_coordinate(
             db.clone(),
             "job-p2".to_string(),
@@ -1374,7 +1228,6 @@ mod pack_anchor_tests {
         let (_, p2_anchor) = job_anchors(&db, "job-p2").await;
         assert_eq!(p2_anchor.as_deref(), Some(ROOT_SHA));
 
-        // The grandchild inherits through the middle coordinator's stored anchor.
         update_job_coordinate(
             db.clone(),
             "job-c".to_string(),
@@ -1396,14 +1249,6 @@ mod load_run_tests {
     use crate::models::RunStartMode;
     use cairn_core_base::storage::migrated_test_db;
 
-    /// Regression for CAIRN-2230: `load_run` builds `SELECT {RUN_COLUMNS} FROM
-    /// runs` from the canonical run projection. Migration 0081 dropped
-    /// `runs.backend`, but a duplicate column list still named it, so the SELECT
-    /// failed to parse against the real post-0081 schema ("no such column:
-    /// backend") and surfaced on the resume/creation path as "Run not found
-    /// after creation". This drives the real `load_run` against a fully-migrated
-    /// db so the projection MUST parse, and pins the ordinals of the columns the
-    /// drop shifted (`chat_id`, `exit_reason`, `start_mode`).
     #[tokio::test(flavor = "current_thread")]
     async fn load_run_parses_against_post_0081_schema() {
         let db = Arc::new(migrated_test_db("load-run-post-0081.db").await);
@@ -1443,17 +1288,12 @@ mod load_run_tests {
         assert_eq!(run.started_at, Some(10));
         assert_eq!(run.created_at, 1);
         assert_eq!(run.updated_at, 2);
-        // Columns whose ordinals the dropped `backend` column would have shifted.
         assert_eq!(run.chat_id.as_deref(), Some("chat-1"));
         assert_eq!(run.exit_reason.as_deref(), Some("completed"));
         assert_eq!(run.start_mode, Some(RunStartMode::Resume));
     }
 }
 
-/// The fence a node-less child runs under, through both kinds of parent that can
-/// spawn one. The builder case is the bug-sink specimens' shape (an Editor task
-/// under a builder, an Investigate rescue under a builder); the thread case is a
-/// call hung off a thread's synthetic host.
 #[cfg(test)]
 mod child_agent_snapshot_tests {
     use super::*;
@@ -1465,8 +1305,6 @@ mod child_agent_snapshot_tests {
 
     const BRANCH: &str = "agent/p-1-builder-0";
 
-    /// `models: [lg]` resolves against the built-in pool defaults with no
-    /// settings file; the fence declaration is the part under test.
     fn agent(name: &str, fence: &str) -> String {
         format!(
             "---\nname: {name}\ndescription: test agent\ntools: mcp__cairn__read, mcp__cairn__run\nmodels: [lg]\nfence: {fence}\n---\n\nDo the work.\n"
@@ -1517,8 +1355,6 @@ mod child_agent_snapshot_tests {
         }
     }
 
-    /// A builder on its recipe execution `e`, whose snapshot carries exactly the
-    /// builder's own agent and nothing a child would need.
     async fn seed_builder(fx: &Fixture) {
         let snapshot = ExecutionSnapshot::new(
             RecipeSnapshot {
@@ -1582,8 +1418,6 @@ mod child_agent_snapshot_tests {
             .unwrap();
     }
 
-    /// A thread session job with its synthetic host established, as delegation
-    /// establishes it before hanging a child off it. Returns the host's id.
     async fn seed_thread(fx: &Fixture) -> String {
         for sql in [
             "INSERT INTO jobs (id, thread_id, project_id, status, agent_config_id, current_session_id,
@@ -1642,8 +1476,6 @@ mod child_agent_snapshot_tests {
             "enabledProviders: [agy]\nprivateDedicatedProcessCapacity: 1\n",
         )
         .unwrap();
-        // Keep the task at the durable admission boundary: no installed CLI,
-        // credential, checkout or live provider is needed to inspect its session.
         fx.db.execute_script(
             "INSERT INTO runtime_admission_requests(
                 request_id,workspace_key,resource_lane,launch_key,claim_json,priority,
@@ -1745,7 +1577,6 @@ mod child_agent_snapshot_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(session.backend, backend);
-            // The authoritative-backend launch guard uses this comparison.
             assert!(session.backend.eq_ignore_ascii_case(&spawning_backend));
         }
     }
@@ -1755,8 +1586,6 @@ mod child_agent_snapshot_tests {
         let fx = fixture("child-snapshot-builder.db").await;
         seed_builder(&fx).await;
 
-        // What both spawn paths did before: the bare rows, with nothing putting
-        // the child's agent where its fence resolves. The refusal names the link.
         insert_child_job_session_run(
             fx.db.clone(),
             child("bare", "b", Some("e"), Some("i"), Some(BRANCH), "rescuer"),
@@ -1821,8 +1650,6 @@ mod child_agent_snapshot_tests {
         );
     }
 
-    /// A child that would start into a refusal on every `run` batch is refused
-    /// instead, before any row of it exists.
     #[tokio::test]
     async fn a_child_whose_agent_cannot_be_snapshotted_is_never_created() {
         let fx = fixture("child-snapshot-unresolvable.db").await;
@@ -1857,10 +1684,6 @@ mod archived_clock_tests {
     };
     use cairn_core_base::storage::migrated_test_db;
 
-    /// A resolved node can be resumed in its current session after its history
-    /// is archived. Its idle clock must still measure from its last event, and
-    /// its cache clock must still say it talked to its provider, on the same
-    /// account, no earlier than it did.
     #[tokio::test]
     async fn an_archived_session_keeps_its_clocks() {
         let db = Arc::new(migrated_test_db("archived-session-clocks").await);

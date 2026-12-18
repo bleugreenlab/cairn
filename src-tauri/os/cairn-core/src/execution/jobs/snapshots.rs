@@ -6,7 +6,6 @@ pub(super) struct AgentSnapshotData {
     pub(super) agent: Option<AgentConfig>,
 }
 
-/// Store a queued message with its actual authorship and durable identity.
 pub(crate) fn store_queued_event_with_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -26,7 +25,6 @@ pub(crate) fn store_queued_event_with_turn(
     )
 }
 
-/// Exercise the resume path's durable claim and event write without a provider.
 #[cfg(feature = "test-utils")]
 pub fn deliver_queued_messages_for_test(
     orch: &Orchestrator,
@@ -121,8 +119,6 @@ pub(super) async fn load_agent_snapshot_data(
             let Some(snapshot) = snapshot else {
                 return Ok(AgentSnapshotData { agent: None });
             };
-            // Carry the snapshot's concrete atomic selection + extras straight
-            // through to the runtime AgentConfig — no re-resolution.
             let agent = snapshot
                 .agents
                 .get(&agent_config_id)
@@ -149,23 +145,13 @@ pub(super) async fn load_agent_snapshot_data(
     .map_err(|e| db_error("Failed to load execution snapshot", e))
 }
 
-/// Whether a host execution's agent snapshot still tracks the agent definition
-/// it was resolved from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapshotFreshness {
-    /// Re-resolve from the agent files, retaining explicitly edited fields.
-    /// A thread session lives for months, so definition changes must continue
-    /// reaching it even after an operator pins its model or account.
     Tracking,
-    /// Never re-resolve. An execution's snapshot IS its reproducibility
-    /// guarantee: what ran is what was captured when it started.
     Frozen,
 }
 
 impl SnapshotFreshness {
-    /// Derive freshness from job ownership. A thread's session job is the only
-    /// long-lived host; every other job belongs to an execution and stays
-    /// frozen.
     pub(crate) fn for_job(job: &DbJob) -> Self {
         match crate::threads::owner_of_job(job) {
             crate::threads::JobOwner::Thread => SnapshotFreshness::Tracking,
@@ -176,24 +162,7 @@ impl SnapshotFreshness {
     }
 }
 
-/// Guarantee that this job's host execution exists and that its snapshot carries
-/// the job's OWN agent, then return the execution id.
-///
-/// The walk that resolves a run's fence (`resolve_fence_policy`) and the OS
-/// sandbox policy beside it both go run → job → execution → snapshot →
-/// `agents[agent_config_id]`. That walk can only answer for an agent some
-/// snapshot names. A thread session job is created with `execution_id` NULL, and
-/// its first delegation stamps on a synthetic execution whose `agents` map holds
-/// only the DELEGATED agents — so a thread's own agent appeared in no snapshot
-/// anywhere and the walk resolved to nothing. Rather than teach the walk about
-/// threads, this puts the snapshot where the walk already looks, which is why
-/// `permission.rs`, `runs/batches/sandbox_policy.rs`, and `config_loading.rs` need no
-/// thread-specific branch.
-///
-/// Four cases, in order: no execution at all (create one); an execution whose
-/// snapshot lacks this agent (repair it IN PLACE, so a thread that has already
-/// delegated keeps its `delegated_packets`); a tracking host (re-resolve with
-/// edited fields retained); a frozen host (leave alone). Idempotent.
+// WHY: Fence and sandbox resolution already traverse run, job, execution and snapshot; seed that path for standing threads too.
 pub(crate) async fn ensure_host_agent_snapshot(
     orch: &Orchestrator,
     job: &DbJob,
@@ -204,8 +173,6 @@ pub(crate) async fn ensure_host_agent_snapshot(
             .await
             .map(Some);
     };
-    // A job with no agent of its own (a workflow run, say) still wants a host to
-    // book its packets in; there is simply nothing to snapshot for it.
     let Some(agent_config_id) = job.agent_config_id.as_deref() else {
         return Ok(Some(execution_id));
     };
@@ -221,12 +188,6 @@ pub(crate) async fn ensure_host_agent_snapshot(
     Ok(Some(execution_id))
 }
 
-/// The half of [`ensure_host_agent_snapshot`] that needs no job row: guarantee
-/// that an existing execution's snapshot carries `agent_config_id`, resolved
-/// with `job_model` composed in, from `project_id`'s selected config source.
-/// A caller about to create a job on that
-/// execution establishes its agent here first, so a job whose fence could never
-/// resolve is refused before any row of it exists.
 pub(crate) async fn ensure_execution_agent_snapshot(
     orch: &Orchestrator,
     execution_id: &str,
@@ -238,8 +199,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|e| e.to_string())?;
-    // Serialize the read-modify-write against `persist_task_packet`, which books
-    // delegated packets into this same snapshot.
+    // WHY: Share the execution lock with snapshot packet writers so the edit cannot overwrite their additions.
     let lock = orch.execution_lock(execution_id);
     let _guard = lock.lock().await;
 
@@ -266,8 +226,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         return Ok(());
     }
 
-    // A launch may have loaded its job before a model edit acquired this lock.
-    // Never refresh away the newer pin using that stale model.
+    // WHY: Reload the job model under the lock rather than replacing a newer pin with the pre-lock value.
     let current_model = if freshness == SnapshotFreshness::Tracking {
         db.query_opt_text(
             "SELECT model FROM jobs WHERE execution_id = ?1 AND agent_config_id = ?2 AND thread_id IS NOT NULL AND parent_job_id IS NULL LIMIT 1",
@@ -278,12 +237,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     };
     let job_model = current_model.as_deref().or(job_model);
 
-    // Establishing the invariant is loud; keeping it CURRENT is not. A stored
-    // snapshot is already a complete answer for the fence walk, so an agent
-    // definition that momentarily will not resolve — renamed, mid-edit, a config
-    // root not mounted — must not brick the turn. It just stops tracking until
-    // the definition resolves again. A snapshot that does not exist yet has no
-    // such fallback, and that case propagates below.
+    // WHY: An existing snapshot can survive a temporary config read failure; a missing snapshot cannot supply launch policy.
     let resolution = orch
         .library_roots_async(Some(project_id))
         .await
@@ -329,16 +283,6 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     write_execution_snapshot(&db, execution_id, snapshot_json).await
 }
 
-/// [`ensure_host_agent_snapshot`] addressed by job id, for a caller that holds
-/// no loaded job — the agent-snapshot editor, which needs a snapshot to edit
-/// before the job's first turn has created one.
-///
-/// A thread's session job is created with `execution_id` NULL and acquires its
-/// host on its first launch. Without this, configuring a thread would only be
-/// possible after it had already taken a turn on the defaults, which is the one
-/// moment configuring it is least useful. The operation is the launch funnel's
-/// own, and it is idempotent, so opening the editor early simply establishes
-/// what the first turn would have.
 pub async fn ensure_job_agent_snapshot(
     orch: &Orchestrator,
     job_id: &str,
@@ -351,14 +295,6 @@ pub async fn ensure_job_agent_snapshot(
     ensure_host_agent_snapshot(orch, &job, freshness).await
 }
 
-/// Seat a thread session job's explicit selection in its host, creating the
-/// host if needed. Existing agent customizations and tracking status survive.
-/// The job model and existing host pin are written in one transaction.
-///
-/// `jobs.model` stores only the name, and every launch re-resolves a tracking
-/// host from the agent files and that name; the pin seated here is the
-/// selection that re-resolution keeps the provider from
-/// ([`resolve_host_agent`]). Seating the pin does not customize other fields.
 pub(crate) async fn seat_job_selection(
     orch: &Orchestrator,
     job_id: &str,
@@ -375,7 +311,6 @@ pub(crate) async fn seat_job_selection(
         .agent_config_id
         .as_deref()
         .ok_or("the job has no agent to pin")?;
-    // Older delegation hosts may not yet carry their own thread agent.
     ensure_execution_agent_snapshot(
         orch,
         &execution_id,
@@ -406,9 +341,6 @@ pub(crate) async fn seat_job_selection(
     Ok(execution_id)
 }
 
-/// Seat the pair inside a caller's transaction while it holds the execution
-/// lock. Snapshot edits use this same writer so the pin cannot be replayed
-/// over a newer edit after the lock is released.
 pub(crate) async fn seat_job_selection_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     execution_id: &str,
@@ -443,11 +375,6 @@ pub(crate) async fn seat_job_selection_conn(
     Ok(())
 }
 
-/// A new thread's host execution with its explicit selection pinned, built
-/// before the thread's birth transaction so the birth can install it with the
-/// session ([`install_prepared_host_conn`]). A thread whose model's provider its
-/// name does not imply then never exists without its pin, not even for an
-/// instant a first turn could resolve the wrong provider in.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedHost {
     snapshot: ExecutionSnapshot,
@@ -455,8 +382,6 @@ pub(crate) struct PreparedHost {
     selection: crate::models::ModelSelection,
 }
 
-/// Read the agent files and shared skill prompts a host needs: the part of
-/// [`create_host_execution`] that cannot run inside a database transaction.
 pub(crate) async fn prepare_thread_host(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -481,7 +406,6 @@ pub(crate) async fn prepare_thread_host(
         adopted_branch: None,
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
-            // Named for its job at install, once the birth has minted it.
             id: String::new(),
             name: "Session Host".to_string(),
             description: Some("Passive host execution for a job that owns no recipe".to_string()),
@@ -512,9 +436,6 @@ pub(crate) async fn prepare_thread_host(
     })
 }
 
-/// Install a prepared host for a thread session job created in the same
-/// transaction, and seat its selection through the one pin writer
-/// ([`seat_job_selection_conn`]).
 pub(crate) async fn install_prepared_host_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     host: &PreparedHost,
@@ -550,13 +471,6 @@ pub(crate) async fn install_prepared_host_conn(
     Ok(execution_id)
 }
 
-/// Create the passive host execution for a job that owns no recipe, seeded with
-/// the job's own agent, and point the job at it.
-///
-/// The shape is the synthetic delegation host's: `seq` and `issue_id` only for
-/// an issue-owned job, `project_id` only otherwise, and a deliberately EMPTY
-/// recipe — DAG advancement then sees nothing to run, so a host execution never
-/// schedules anything of its own.
 async fn create_host_execution(
     orch: &Orchestrator,
     job: &DbJob,
@@ -566,8 +480,6 @@ async fn create_host_execution(
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job.id)
         .await
         .map_err(|e| e.to_string())?;
-    // The caller's job row may be a moment stale; a host created since is the
-    // one to use, never a second one.
     if let Some(existing) = db
         .query_opt_text(
             "SELECT execution_id FROM jobs WHERE id = ?1",
@@ -637,27 +549,7 @@ async fn create_host_execution(
     Ok(execution_id)
 }
 
-/// Load a host job's agent from configuration files ([`FileAgent::snapshot`]).
-///
-/// Loud on failure: a snapshot with an empty prompt reads as a placeholder
-/// downstream, so an unloadable agent must propagate rather than be written.
-///
-/// `jobs.model` is the authoritative launch fact — `effective_backend_name`
-/// deliberately prefers it over the config's selection (CAIRN-3798) — so when it
-/// is set the snapshot's `selection` is DERIVED from it. That is what makes the
-/// two agree instead of compete, and it is what a per-thread agent editor
-/// displays. Because a tracking host snapshot re-reads its agent every launch, a
-/// model change on the job flows into the snapshot on the next turn with no
-/// second write path.
-///
-/// The model's provider comes from a selection naming that same model:
-/// `carried`, the explicit pin the host already holds, else the agent
-/// definition's own selection. Only with neither is it
-/// inferred from the name, which cannot name a provider such as Antigravity's;
-/// a re-resolution that dropped the carried pin would move the thread onto
-/// the inferred provider on its next turn.
-///
-/// [`FileAgent::snapshot`]: crate::config::agents::FileAgent::snapshot
+// WHY: A bare model ID need not identify its provider; preserve the carried selection.
 fn resolve_host_agent(
     roots: &LibraryRoots,
     agent_config_id: &str,
@@ -680,14 +572,7 @@ fn resolve_host_agent(
     Ok(snapshot)
 }
 
-/// Skill snapshots for a host execution: only the skills the agent explicitly
-/// names.
-///
-/// The runtime reads `AgentSnapshot.skills`; this map exists for display parity
-/// with recipe executions. A tracking host rewrites its snapshot whenever the
-/// agent definition moves, and copying every skill's full prompt in each time
-/// would be a large write for a field nothing at runtime reads. An agent that
-/// names none inherits all of them, which is not an enumerable reference.
+// WHY: The snapshot skills map is display-only; copying every skill prompt would amplify tracking refresh writes.
 fn host_skill_snapshots(
     roots: &LibraryRoots,
     agent: &AgentSnapshot,
@@ -706,8 +591,6 @@ fn host_skill_snapshots(
         if !skill_ids.iter().any(|id| id == &skill.id) {
             continue;
         }
-        // Library resolution yields project first, so the first occurrence of an
-        // id wins and project skills shadow workspace ones.
         out.entry(skill.id.clone())
             .or_insert(crate::models::SkillSnapshot {
                 id: skill.id,
@@ -720,8 +603,6 @@ fn host_skill_snapshots(
     out
 }
 
-/// Overlay customized fields on a fresh definition. Missing serialized values
-/// are overrides too: clearing an optional field must not restore its default.
 fn carry_edited_fields(stored: &AgentSnapshot, resolved: &mut AgentSnapshot) -> Result<(), String> {
     let stored_fields = serde_json::to_value(stored).map_err(|e| e.to_string())?;
     let mut fresh = serde_json::to_value(&*resolved).map_err(|e| e.to_string())?;
@@ -743,9 +624,6 @@ fn carry_edited_fields(stored: &AgentSnapshot, resolved: &mut AgentSnapshot) -> 
     Ok(())
 }
 
-/// Whether a stored agent snapshot already says what a fresh resolution says.
-/// Compared through their serialized form because `AgentSnapshot` carries an
-/// inline-schema-bearing shape that cannot derive `Eq`.
 fn agent_snapshots_match(stored: &AgentSnapshot, resolved: &AgentSnapshot) -> bool {
     match (serde_json::to_value(stored), serde_json::to_value(resolved)) {
         (Ok(stored), Ok(resolved)) => stored == resolved,
@@ -776,7 +654,6 @@ async fn next_execution_seq(db: &LocalDb, issue_id: &str) -> Result<i32, String>
     Ok(max.map(|value| value as i32 + 1).unwrap_or(1))
 }
 
-/// Insert a host execution and point its job at it, in one transaction.
 async fn insert_host_execution(
     db: &LocalDb,
     execution_id: &str,
@@ -789,8 +666,6 @@ async fn insert_host_execution(
     let execution_id = execution_id.to_string();
     let recipe_id = recipe_id.to_string();
     let issue_id = job.issue_id.clone();
-    // An issue-owned host hangs off its issue; a thread-owned one has no issue to
-    // hang off, so it is anchored to the project instead.
     let project_id = job.issue_id.is_none().then(|| job.project_id.clone());
     let job_id = job.id.clone();
     db.write(move |conn| {
@@ -855,17 +730,9 @@ async fn write_execution_snapshot(
     .map_err(|e| db_error("Failed to persist host execution snapshot", e))
 }
 
-/// Returns the id of the event it inserted, which for a push-carrying event is
-/// also the delivery's identity: it is what the stamped rows point at, and
-/// therefore the one handle that can undo the delivery whole.
-/// What a stored transcript event delivers, recorded in its insert's own
-/// transaction so the delivery and its carrying event commit together.
 pub(super) enum Carries<'a> {
     Nothing,
-    /// Attention pushes, stamped delivered by the event.
     Pushes(&'a [crate::orchestrator::attention_push::PushReceipt]),
-    /// A thread message a launch carried without a push, recorded in the
-    /// operator-input ledger.
     ThreadMessage(&'a str),
 }
 
@@ -901,8 +768,6 @@ pub(super) fn store_transcript_event_with_turn(
         turn_id: turn_id.clone(),
         cost_usd: None,
     };
-    // Route the event INSERT to the run's owning replica (fail-closed): a team
-    // run's transcript lives wholly in its synced DB, never private.
     let owning = cairn_core_base::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
@@ -912,8 +777,6 @@ pub(super) fn store_transcript_event_with_turn(
                 .map_err(|e| e.to_string())
         }
     })?;
-    // CAIRN-1881: when this event carries attention pushes, stamp them delivered
-    // in the same transaction as the event INSERT (atomic delivery seam).
     let pushes = match carries {
         Carries::Pushes(pushes) if !pushes.is_empty() => {
             insert_event_stamping_pushes(owning, event, pushes.to_vec())?;
@@ -959,7 +822,6 @@ pub(super) fn store_transcript_event_with_turn(
     Ok(event_id)
 }
 
-/// Store a user event in the transcript with an explicit turn_id.
 pub(crate) fn store_user_event_with_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -980,8 +842,6 @@ pub(crate) fn store_user_event_with_turn(
     )
 }
 
-/// Store the `user` event a launch carries thread message `message_id` on,
-/// recording that message's operator-input delivery in the same transaction.
 pub(crate) fn store_thread_input_event_with_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -1003,12 +863,6 @@ pub(crate) fn store_thread_input_event_with_turn(
     )
 }
 
-/// Store the cold-resume seed as a `user:seed` event (CAIRN-2534).
-///
-/// Same shape as a user event but with the namespaced `user:seed` type so the
-/// digest renderer collapses it to one line and the frontend draws a divider
-/// instead of a giant bubble. Stored ahead of the trigger's own `user` event so
-/// the trigger stays a verbatim, visible user message.
 pub(crate) fn store_seed_event_with_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -1029,15 +883,6 @@ pub(crate) fn store_seed_event_with_turn(
     )
 }
 
-/// Store a job's opening prompt as a `user:launch` event (CAIRN-3408).
-///
-/// Every path that seeds a fresh run's transcript with the prompt that job was
-/// started on routes here: the node launch, an ephemeral agent call and its
-/// restart, a sub-task, and a workflow invocation. None of that text was typed
-/// by the operator — it is composed from the issue's resolved inputs, or written
-/// by the agent that spawned the child — so it is stored under the namespaced
-/// type rather than plain `user`, and no projection that renders `user` as a
-/// person can reach it.
 pub fn store_launch_event_with_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -1073,8 +918,6 @@ pub fn store_launch_event_with_turn(
     )
 }
 
-/// [`store_launch_event_with_turn`] against the run's current turn, for the
-/// launch paths that create their turn after seeding the transcript.
 pub(crate) fn store_launch_event(
     orch: &Orchestrator,
     run_id: &str,
@@ -1094,15 +937,6 @@ pub(crate) fn store_launch_event(
     .map(|_| ())
 }
 
-/// Store a Cairn-synthesized resume nudge as a `user:continuation` event.
-///
-/// A resume that carries no operator content at all — no message, no queued
-/// follow-up, no attention push — still needs a prompt to wake the agent, and
-/// Cairn writes that prompt itself. Storing it under the namespaced
-/// `user:continuation` type (the `user:seed` pattern) is what keeps every
-/// downstream surface from attributing Cairn's own nudge to the operator: the
-/// transcript projection collapses it to a marker line and the frontend draws
-/// system framing instead of a "You" bubble.
 pub fn store_continuation_event_with_turn(
     orch: &Orchestrator,
     run_id: &str,
@@ -1123,9 +957,6 @@ pub fn store_continuation_event_with_turn(
     )
 }
 
-/// Shared storage path for a user-slot transcript event (`user` and its
-/// `user:seed` / `user:continuation` / `user:launch` siblings): build the
-/// `TranscriptEvent` with the given `event_type` and persist it.
 #[allow(clippy::too_many_arguments)]
 fn store_user_like_event_with_turn(
     orch: &Orchestrator,
@@ -1165,13 +996,6 @@ fn store_user_like_event_with_turn(
     .map(|_| ())
 }
 
-/// Store a synthetic `tool_result` event in the transcript, attached to an
-/// existing tool call by `tool_use_id` and `turn_id`.
-///
-/// Used by the slow-path (>45s) prompt resume to render the answer in place
-/// under the originating Question (`write`) call, mirroring what the fast path
-/// gets from the CLI's own tool_result. Written directly to the DB so it is not
-/// affected by the host-interrupt suppression gate in the reader thread.
 #[allow(clippy::too_many_arguments)]
 pub fn store_tool_result_event_with_turn(
     orch: &Orchestrator,
@@ -1196,8 +1020,6 @@ pub fn store_tool_result_event_with_turn(
     )
 }
 
-/// Complete a blocking write with its opaque task/answer payload, retaining the
-/// outer batch report that was checkpointed before the producer could yield.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_blocking_write_result_with_resolution(
     orch: &Orchestrator,
@@ -1215,8 +1037,6 @@ pub(crate) fn store_blocking_write_result_with_resolution(
     let report = cairn_core_base::storage::run_db_blocking(move || async move {
         crate::callback::write_replay::complete_blocking_report(&db, &run, &tool, blocking).await
     })?;
-    // The report renders as the client renders the same call answered inline:
-    // led by its failure line, and an error whenever an item failed.
     let shown = cairn_common::delivery::change_result_text(&report);
     store_tool_result_event_with_resolution(
         orch,
@@ -1231,7 +1051,6 @@ pub(crate) fn store_blocking_write_result_with_resolution(
     )
 }
 
-/// Store a synthetic tool result with the canonical receipt that completed its ask.
 #[allow(clippy::too_many_arguments)]
 pub fn store_tool_result_event_with_resolution(
     orch: &Orchestrator,
@@ -1277,14 +1096,6 @@ pub(crate) struct AttentionDelivery<'a> {
     pub items: &'a serde_json::Value,
 }
 
-/// Persist a single carrying event for drained attention pushes and stamp each
-/// push delivered by it, atomically in the event-insert transaction
-/// (CAIRN-1881). The rendered push text rides in `content`; recovery redelivers
-/// only pushes whose carrying event never durably landed.
-///
-/// Returns the carrying event's id. The caller holds it until the launch reaches
-/// a process, because until then this delivery may still have to be undone — see
-/// [`crate::orchestrator::attention_push::revert_delivery`].
 pub(crate) fn store_attention_push_event(
     orch: &Orchestrator,
     run_id: &str,
@@ -1298,8 +1109,6 @@ pub(crate) fn store_attention_push_event(
         content,
         items: delivery_items,
     } = delivery;
-    // Empty operator projections still need a durable carrying event, without
-    // creating a chat row. The resolved prompt remains in the event content.
     let transcript_event = TranscriptEvent {
         event_type: crate::orchestrator::attention_push::push_event_type(content).to_string(),
         session_id: Some(session_id.to_string()),
@@ -1337,9 +1146,6 @@ mod host_snapshot_tests {
     use cairn_core_base::storage::{migrated_test_db, SearchIndex};
     use std::sync::Arc;
 
-    /// The shipped `thread.md` in miniature: the fence declaration is the part
-    /// under test, and `tier: lg` resolves against the built-in preset defaults
-    /// with no settings file.
     fn thread_agent(prompt: &str) -> String {
         format!(
             "---\nname: Thread\ndescription: Holds an ongoing topic\ntools: mcp__cairn__read, mcp__cairn__run\nmodels: [lg]\nfence: allow\n---\n\n{prompt}\n"
@@ -1393,7 +1199,6 @@ mod host_snapshot_tests {
             crate::config::snapshot_migrate::load(&json).unwrap()
         }
 
-        /// Run the ensure and return the execution id it settled on.
         async fn ensure(&self, job_id: &str, freshness: SnapshotFreshness) -> String {
             let job = self.job(job_id).await;
             ensure_host_agent_snapshot(&self.orch, &job, freshness)
@@ -1447,8 +1252,6 @@ mod host_snapshot_tests {
         }
     }
 
-    /// A thread session job as `ensure_thread_session` creates it: `execution_id`
-    /// NULL, agent `thread`, and the model override living on `jobs.model`.
     async fn seed_thread_session(fx: &Fixture, model: Option<&str>) {
         fx.db
             .execute(
@@ -1470,10 +1273,6 @@ mod host_snapshot_tests {
             .unwrap();
     }
 
-    /// A thread session job minted with no model (an agent appending to a
-    /// project's threads, a reopened thread) chooses one from its agent's
-    /// allotment at its first launch, stores it, runs every turn on it with
-    /// its stored launch options, and keeps it on later launches.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_thread_session_with_no_model_selects_from_its_agents_allotment() {
         use super::super::config_loading::load_agent_config;
@@ -1503,8 +1302,6 @@ mod host_snapshot_tests {
             "the unstarted session moves to the chosen provider"
         );
 
-        // The host snapshot derives its selection from `jobs.model`; the turn
-        // takes the stored effort with it.
         fx.ensure("j", SnapshotFreshness::Tracking).await;
         let agent = load_agent_config(&fx.orch, &fx.job("j").await)
             .unwrap()
@@ -1515,13 +1312,10 @@ mod host_snapshot_tests {
         );
         assert_eq!(agent.extras.as_ref(), Some(&stored.extras));
 
-        // A later launch keeps the stored choice, whatever the ladder says now.
         selection::serve_claude_and_codex(&fx.orch, selection::two_makers());
         select_job_model(&fx.orch, &fx.db, &fx.job("j").await).unwrap();
         assert_eq!(fx.orch.job_selection("j").unwrap().as_ref(), Some(&stored));
 
-        // Historical launch options must not replace an explicit provider edit
-        // simply because two providers use the same native model id.
         let mut stale_job = fx.job("j").await;
         let custom = crate::models::ModelSelection::new("custom", Model::new("gpt-5.6-sol"));
         seat_job_selection(&fx.orch, "j", &custom).await.unwrap();
@@ -1531,8 +1325,6 @@ mod host_snapshot_tests {
                 .unwrap();
         assert_eq!(agent.selection.as_ref(), Some(&custom));
 
-        // Capture must also replace a predecessor model read before the edit,
-        // so launch never combines its spelling with another provider's pin.
         let neon = crate::models::ModelSelection::new("agy", Model::new("gemini-4-neon-high"));
         seat_job_selection(&fx.orch, "j", &neon).await.unwrap();
         let agent =
@@ -1550,8 +1342,6 @@ mod host_snapshot_tests {
         );
     }
 
-    /// A thread that already ran on a provider before it had a stored choice
-    /// stays where it is rather than being moved mid-conversation.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_thread_that_already_ran_is_not_reselected() {
         use super::super::node_selection::{select_job_model, tests as selection};
@@ -1572,8 +1362,6 @@ mod host_snapshot_tests {
         assert_eq!(fx.job("j").await.model, None);
     }
 
-    /// The acceptance criterion: the fence walk resolves for a thread run through
-    /// exactly the path it uses for every other run, with no thread branch.
     #[tokio::test]
     async fn thread_run_resolves_its_fence_through_the_ordinary_walk() {
         let fx = fixture("host-snapshot-fence-walk.db").await;
@@ -1601,9 +1389,6 @@ mod host_snapshot_tests {
         );
     }
 
-    /// The state the live threads are actually in: a synthetic host holding only
-    /// the DELEGATED agent. The repair must happen in place, because the packets
-    /// booked in that same snapshot have to survive it.
     #[tokio::test]
     async fn backfill_repairs_a_delegation_only_snapshot_and_keeps_its_packets() {
         let fx = fixture("host-snapshot-backfill-delegation.db").await;
@@ -1659,8 +1444,6 @@ mod host_snapshot_tests {
             &thread_agent("Revised while tracking.")
                 .replace("models: [lg]", "models: [claude/gemini-4-neon-high]"),
         );
-        // A continuation that loaded the predecessor model before the edit must
-        // not overwrite the newer explicit provider when it eventually refreshes.
         ensure_host_agent_snapshot(&fx.orch, &stale_job, SnapshotFreshness::Tracking)
             .await
             .unwrap();
@@ -1825,9 +1608,6 @@ mod host_snapshot_tests {
         );
     }
 
-    /// An execution's snapshot is its reproducibility guarantee, so the ensure
-    /// must never re-resolve one — even though the very same call re-resolves a
-    /// thread's.
     #[tokio::test]
     async fn an_execution_owned_snapshot_stays_frozen() {
         let fx = fixture("host-snapshot-frozen-execution.db").await;
@@ -1845,8 +1625,6 @@ mod host_snapshot_tests {
         );
     }
 
-    /// Delegation's old behavior, preserved: a job with no agent of its own still
-    /// gets a host to book packets in.
     #[tokio::test]
     async fn an_agentless_job_still_gets_a_host_execution() {
         let fx = fixture("host-snapshot-agentless.db").await;
@@ -1868,9 +1646,6 @@ mod host_snapshot_tests {
         assert!(fx.snapshot(&execution_id).await.agents.is_empty());
     }
 
-    /// Establishing the invariant is loud. Launching a turn after failing to
-    /// establish it would move the failure out of the launch and into every `run`
-    /// batch the turn makes, as an unresolvable fence.
     #[tokio::test]
     async fn an_unresolvable_agent_refuses_to_establish_the_invariant() {
         let fx = fixture("host-snapshot-unresolvable-agent.db").await;
@@ -1885,9 +1660,6 @@ mod host_snapshot_tests {
         assert_eq!(fx.job_execution_id("j").await, None);
     }
 
-    /// Keeping the invariant CURRENT is not loud. A stored snapshot is already a
-    /// complete answer for the fence walk, so an agent definition that has moved
-    /// out from under a live thread stops the tracking rather than the thread.
     #[tokio::test]
     async fn an_unresolvable_agent_keeps_a_snapshot_that_already_exists() {
         let fx = fixture("host-snapshot-unresolvable-refresh.db").await;
@@ -1904,8 +1676,6 @@ mod host_snapshot_tests {
             .is_empty());
     }
 
-    /// The editor's entry point, addressed by job id: a thread configured before
-    /// it has ever taken a turn has a snapshot to configure.
     #[tokio::test]
     async fn a_thread_is_configurable_before_its_first_turn() {
         let fx = fixture("host-snapshot-before-first-turn.db").await;

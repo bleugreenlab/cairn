@@ -1,5 +1,3 @@
-//! Freshness evidence belongs beside the plan, not in its user-authored schema.
-//! All comparisons use immutable store coordinates captured for this launch.
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,9 +9,6 @@ use super::{DbJob, LocalDb, Orchestrator};
 
 const QUERY_LIMIT: Duration = Duration::from_secs(5);
 
-/// The launch's input sections, each plan followed by its freshness notice,
-/// and whether every plan comparison completed. An incomplete comparison must
-/// not advance the checkpoint, so the next re-entry retries it.
 pub(super) async fn format_launch_inputs(
     db: &LocalDb,
     inputs: &[ResolvedInput],
@@ -167,12 +162,6 @@ fn render_notice(version: i64, report: &PlannedPathChanges, now: i64) -> String 
     lines.join("\n")
 }
 
-/// Mark `turn_id` as carrying freshness evidence measured against `base`.
-/// Composing a prompt is not delivering it: the job's checkpoint advances only
-/// when this turn reaches a process ([`confirm_delivered`]). A launch that
-/// fails, a held re-entry that is withdrawn, or a head that Compact supersedes
-/// never starts its turn, so the next continuation repeats the evidence. A
-/// failed write costs one repeated notice.
 pub(super) async fn record_pending_notice(db: &LocalDb, turn_id: &str, base: &str) {
     let (turn, base) = (turn_id.to_string(), base.to_string());
     let written = db
@@ -193,12 +182,6 @@ pub(super) async fn record_pending_notice(db: &LocalDb, turn_id: &str, base: &st
     }
 }
 
-/// A process on `run_id` now holds the prompt `turn_id` carried. Advance its
-/// job's checkpoint to the base that prompt's freshness evidence measured
-/// against. Called only after the backend handoff succeeded: a cold session
-/// start, or a warm `send_user_message`, never at turn publication, which
-/// precedes the warm send. A failure is logged and costs one repeated notice;
-/// it never fails the delivery that called it.
 pub(super) fn confirm_delivered(orch: &Orchestrator, turn_id: &str, run_id: &str) {
     let confirmed = super::run_db_borrowed(async {
         let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
@@ -243,7 +226,6 @@ pub(super) async fn confirm_delivered_on(db: &LocalDb, turn_id: &str) -> Result<
     .map_err(|error| error.to_string())
 }
 
-/// The checkpoint and the base branch the job's branch is carried from.
 async fn checked_base_and_base_branch(
     db: &LocalDb,
     job_id: &str,
@@ -273,10 +255,6 @@ async fn checked_base_and_base_branch(
     .map_err(|error| error.to_string())
 }
 
-/// The live fork point of a job's branch with its base: the newest base
-/// commit the branch contains. It excludes the builder's own commits (not
-/// ancestors of the base) and base commits not yet carried (not ancestors of
-/// the branch). `jobs.base_commit` is archival and is not consulted.
 pub(super) async fn live_fork_point(
     db: &LocalDb,
     job_id: &str,
@@ -294,14 +272,6 @@ async fn fork_point(store: &Path, branch: &str, base_branch: &str) -> Result<Str
         .map_err(|error| format!("resolving `{branch}` against `{base_branch}`: {error}"))
 }
 
-/// Freshness evidence for a re-entry, given only when the live fork point is
-/// not the base the builder was last delivered evidence against. A completed
-/// comparison is recorded as pending on `turn_id`, the turn whose prompt
-/// carries it, and becomes the checkpoint only when that turn reaches a
-/// process. A lookup failure is a visible diagnostic, never silence or a claim
-/// that nothing changed, and records nothing, so the next re-entry retries.
-/// Addressed and system re-entry receive the same evidence; this helper does
-/// not admit, hold, claim or deliver.
 pub(super) async fn resume_notice(
     orch: &Orchestrator,
     db: Arc<LocalDb>,

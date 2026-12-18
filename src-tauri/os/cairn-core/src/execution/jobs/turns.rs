@@ -60,8 +60,6 @@ mod codex_goal_admission_tests {
         .unwrap()
     }
 
-    /// Session `s`'s maintained (event_count, event_revision) beside the count
-    /// of its stored events.
     async fn watermark_and_stored(db: &LocalDb) -> ((i64, i64), i64) {
         let watermark = db
             .query_opt(
@@ -218,8 +216,6 @@ mod codex_goal_admission_tests {
             .unwrap()
     }
 
-    /// A warm process whose turn Cairn settled points at no turn, so these
-    /// successors reach admission through the job's head.
     #[tokio::test(flavor = "current_thread")]
     async fn a_goal_turn_after_a_handoff_or_stop_head_is_fenced_without_a_turn() {
         for (state, end_reason, fence) in [
@@ -303,8 +299,6 @@ mod codex_goal_admission_tests {
             );
             assert_eq!(turn_count(&db).await, Some(1));
         }
-        // A delegated task waiting on its own child goes idle between turns;
-        // its goal continuation is the task's next turn.
         for status in ["idle", "blocked"] {
             let db = seeded_db().await;
             db.execute("UPDATE turns SET state='complete' WHERE id='t0'", ())
@@ -324,11 +318,6 @@ mod codex_goal_admission_tests {
         }
     }
 
-    /// A watchdog-cut turn (`interrupted/watchdog_recovery`) does not fence a
-    /// provider goal turn. Recovery continues the job itself, but should Codex
-    /// start a goal turn after the cut one (once Cairn's successor goes idle,
-    /// say), it is admitted as a successor exactly as after `complete`; only a
-    /// `user_stop` or `artifact_handoff` predecessor, or an ended job, fences it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_goal_turn_after_a_watchdog_cut_turn_is_admitted() {
         let db = seeded_db().await;
@@ -470,11 +459,6 @@ async fn claim_retry_turn_start_conn(
     Ok(changed > 0)
 }
 
-/// Atomically reserve an automatic retry turn for this run.
-///
-/// Manual continuation can only reclassify a pending retry. Once this conditional
-/// transition wins, the turn is running and the user-facing path queues steering
-/// rather than launching the same turn concurrently.
 pub(crate) fn claim_retry_turn_start(
     orch: &Orchestrator,
     turn_id: &str,
@@ -513,22 +497,9 @@ pub(crate) fn claim_retry_turn_start(
     Ok(claimed)
 }
 
-/// Whether a prepared launch's turn `t` still waits for the launch run `r` to
-/// start it: `pending`, or an automatic retry already reserved `running` on that
-/// run (see [`start_prepared_turn`]).
 pub(crate) const TURN_AWAITS_LAUNCH_SQL: &str =
     "(t.state = 'pending' OR (t.state = 'running' AND t.start_reason = 'retry' AND t.run_id = r.id))";
 
-/// Start a prepared launch's turn on `run_id`, the run whose process now holds
-/// its prompt. `launch_run_id` is the run the launch was prepared for, which
-/// differs from `run_id` when a warm process for the session overtook it.
-///
-/// A prepared turn waits `pending`, except an automatic retry's. That one was
-/// reserved `running` on its launch run before the launch was prepared
-/// ([`claim_retry_turn_start`]), so a continuation arriving while the launch
-/// waits in admission queues as steering instead of launching the same turn
-/// again. The reservation already is the start, so a reserved turn only
-/// follows its prompt to `run_id`.
 fn start_prepared_turn(
     orch: &Orchestrator,
     turn_id: &str,
@@ -1069,10 +1040,6 @@ pub(crate) fn consecutive_retry_turn_count(
     })
 }
 
-/// Atomically claims one retry successor for the expected terminal job head.
-///
-/// The predecessor identity is the idempotency boundary: if a user continuation
-/// or another retry claimant has already changed the head, this returns no work.
 pub(crate) fn claim_retry_successor_if_head_matches(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -1197,8 +1164,6 @@ pub(crate) fn abandon_pending_retry_if_head_matches(
                             i64::from(now),
                         )
                         .await?;
-                        // The retry never started: the failure it was owed to
-                        // answer is the operator's again.
                         let mut rows = conn
                             .query(
                                 "SELECT predecessor_id FROM turns WHERE id = ?1",
@@ -1281,16 +1246,6 @@ async fn get_head_turn_conn(
         .transpose()
 }
 
-/// Whether a live durable suspension owns `turn_id` on this job: a `pending` or
-/// `resolving` `agent_waits` row that either parked this turn
-/// (`predecessor_turn_id`) or has already claimed its continuation
-/// (`successor_turn_id`).
-///
-/// Ownership is a fact about the wait, not about the turn's state. Parking a
-/// turn YIELDS it and `yielded` is terminal, so a wait's window is exactly the
-/// span in which the head reads as finished while its successor is still the
-/// wait's to create. Anything deciding whether it may mint a successor must ask
-/// this first (CAIRN-4721).
 async fn durable_wait_owns_turn_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1573,14 +1528,7 @@ pub(crate) fn create_followup_turn(
     Ok(turn_id)
 }
 
-/// Start a prepared launch's turn on `run_id`, then publish it as that process's
-/// current turn.
-///
-/// The order is the constraint: Codex's reader admits the provider's first
-/// `TurnStarted` against the published turn and accepts only a turn already
-/// running on its run, so a turn published first crashes a healthy launch. The
-/// caller holds the job launch lock, which the reader takes before it reads the
-/// published turn, so the reader sees neither half of this alone.
+// WHY: The Codex reader takes the same job launch lock and requires a published turn to already be running on its run.
 pub(super) fn start_prepared_turn_and_publish(
     orch: &Orchestrator,
     turn_id: &str,
@@ -1596,11 +1544,6 @@ pub(super) fn start_prepared_turn_and_publish(
         })
 }
 
-/// Every identity field on which a stored `record` disagrees with the active
-/// launch, as a rejection reports it, or `None` when all agree. Both sides are
-/// `[session, job, run]`. A rejection outlives the process that raised it, and
-/// these ids are all it has to name the field; they carry no prompt text or
-/// credentials.
 fn launch_identity_disagreements(
     record: &str,
     stored: [Option<&str>; 3],
@@ -1621,9 +1564,6 @@ fn launch_identity_disagreements(
     (!disagreements.is_empty()).then(|| disagreements.join("; "))
 }
 
-/// Durably bind one provider-created Codex turn to exactly one Cairn turn.
-/// The event marker and successor start share a transaction, so notification
-/// replay after a host restart returns the original turn instead of minting one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CodexGoalTurnAdmission {
     Admitted(String),
@@ -1633,15 +1573,6 @@ pub(crate) enum CodexGoalTurnAdmission {
     },
 }
 
-/// Why a provider goal turn following the terminal `predecessor_id` must be
-/// fenced rather than admitted as the job's continuation, if it must.
-///
-/// A goal continuation belongs to a job that is still working: a predecessor
-/// that ended in a Stop or a handoff of its terminal artifact, or a job that
-/// has ended, leaves nothing to continue. Such a successor is the
-/// provider acting on a goal it began continuing before Cairn's pause reached
-/// it, or a notification replayed after the job settled. When the job runs
-/// again, its own admission starts the Cairn turn and reactivates the goal.
 async fn terminal_predecessor_fence_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1675,9 +1606,6 @@ async fn terminal_predecessor_fence_conn(
     )
 }
 
-/// The fence a terminal predecessor's own end reason sets, whatever its job's
-/// status: a Stop or a handoff of the terminal artifact. The reader writes
-/// both with the settle.
 fn predecessor_end_fence(
     end_reason: Option<&str>,
 ) -> Option<cairn_session::backends::codex::runtime::GoalTurnFence> {
@@ -1689,12 +1617,6 @@ fn predecessor_end_fence(
     }
 }
 
-/// Whether admitting `provider_turn_id` would decide on its job's status, the
-/// one fact a predecessor's turn-end tail writes after the reader moves on:
-/// the start is not already bound, its predecessor ([`admit_codex_goal_turn`]'s
-/// choice: `current_turn_id`, else the job's head) is settled, no durable wait
-/// owns that predecessor, and the predecessor's own end does not fence it. Every
-/// other admission reads only facts the reader has already written.
 pub(crate) fn goal_admission_reads_job_status(
     db: Arc<LocalDb>,
     job_id: &str,
@@ -1750,13 +1672,7 @@ pub(crate) fn goal_admission_reads_job_status(
     })
 }
 
-/// Whether a provider start for `provider_turn_id` is a stale native start
-/// queued behind Cairn's own delivery: the running Cairn turn
-/// `current_turn_id` has a delivered provider turn `delivered_turn_id`, a
-/// different one whose start no admission has bound yet. Codex runs one turn
-/// per thread, so a start that arrives while the delivered turn's own start is
-/// still queued was begun before that delivery. A replayed start that is
-/// already bound is never stale: its binding answers it.
+// WHY: Codex runs one turn per thread, so an unbound start queued ahead of a different delivered turn's start predates delivery.
 pub(crate) fn goal_start_superseded_by_delivery(
     db: Arc<LocalDb>,
     current_turn_id: &str,
@@ -1784,8 +1700,6 @@ pub(crate) fn goal_start_superseded_by_delivery(
     })
 }
 
-/// The refusal [`admit_codex_goal_turn`] returns for a provider turn on a run
-/// whose row is already closed.
 pub(crate) const CODEX_GOAL_TURN_ON_CLOSED_RUN: &str =
     "Codex provider turn arrived on a closed run";
 
@@ -1847,9 +1761,6 @@ pub(crate) fn admit_codex_goal_turn(
                         return Ok(CodexGoalTurnAdmission::Admitted(turn_id));
                     }
 
-                    // A provider turn arriving on a closed run would run where
-                    // nothing can stop or settle it. Refusing it ends the
-                    // reader, and with it the process the rows no longer own.
                     let mut run_rows = conn
                         .query("SELECT status FROM runs WHERE id = ?1", (run_id.as_str(),))
                         .await?;
@@ -1903,11 +1814,7 @@ pub(crate) fn admit_codex_goal_turn(
                             let state: TurnState = state
                                 .parse()
                                 .map_err(|error: String| db_internal(error))?;
-                            // Stop terminalizes the Cairn turn before pausing and
-                            // interrupting the provider under its stdin lock, so a
-                            // provider successor already in flight can arrive while
-                            // the process still points at that terminal turn. It
-                            // belongs to the stopped goal, not to a continuation.
+                            // WHY: Stop settles the Cairn turn before pausing the provider, so a native successor may already be in flight.
                             if state.is_terminal() {
                                 if let Some(fence) =
                                     terminal_predecessor_fence_conn(conn, &job_id, &current_turn_id)
@@ -1947,12 +1854,6 @@ pub(crate) fn admit_codex_goal_turn(
                         let head = get_head_turn_conn(conn, &job_id)
                             .await?
                             .ok_or_else(|| db_internal("Codex goal continuation has no predecessor"))?;
-                        // The wait comes before the state: a durable suspension
-                        // parks its turn by yielding it, and `yielded` is terminal.
-                        // Reading the state first let a provider goal notification
-                        // mistake a parked head for a finished one and mint a
-                        // successor competing with the `wait_resolved` turn the
-                        // resolution creates, leaving the job with two.
                         if durable_wait_owns_turn_conn(conn, &job_id, &head.id).await? {
                             return Ok(CodexGoalTurnAdmission::Deferred {
                                 predecessor_turn_id: head.id,
@@ -1965,8 +1866,6 @@ pub(crate) fn admit_codex_goal_turn(
                                 head.id
                             )));
                         }
-                        // A warm process whose turn Cairn settled has no current
-                        // turn, so a successor after a handoff or a Stop lands here.
                         if let Some(fence) =
                             terminal_predecessor_fence_conn(conn, &job_id, &head.id).await?
                         {
@@ -2047,7 +1946,6 @@ pub(crate) fn admit_codex_goal_turn(
                         let _ = stored::current_turn_moved(conn, &job_id, Some(&turn_id)).await?;
                         let _ = stored::job_status_written(conn, &job_id, "running").await?;
                     }
-                    // The head is now the running turn this admission claimed.
                     let _ = cairn_db::stored_status::jobs::set_head_turn(
                         conn,
                         &job_id,
@@ -2084,13 +1982,6 @@ pub(super) fn anchor_review_turn(
     ))
 }
 
-/// Flip a job's pending turn to `running` and wire it to `run_id`. Resolves the
-/// run's owning database (fail-closed via `owning_db_for_run`) so a team job's
-/// turn lands in its synced replica, then emits the scoped `turns` db-change.
-///
-/// This is the canonical turn-start the host job-start paths call. It replaced a
-/// hand-rolled duplicate in the Tauri layer that wrote the `turns` UPDATE
-/// unconditionally to the private DB, stranding a team job's turn (CAIRN-2206).
 pub fn start_turn(orch: &Orchestrator, turn_id: &str, run_id: &str) -> Result<(), String> {
     let (db, _session_id, _job_id) = run_db({
         let dbs = orch.db.clone();
@@ -2251,8 +2142,6 @@ pub(super) fn transition_job_to_running(orch: &Orchestrator, job_id: &str) -> Re
             .map_err(|e| e.to_string())
         }
     })?;
-    // Reload the full job so the jobs db-change carries the complete scoping
-    // set (issue/execution/parent/project ids), not just the partial query.
     let job = run_db({
         let db = db.clone();
         let job_id = job_id.to_string();

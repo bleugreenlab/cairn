@@ -1,9 +1,5 @@
 use super::*;
 
-/// Scan `message` for `/skill-id` tokens, prepend matched skill content,
-/// and pass through unknown slash commands unchanged. Skills resolve through
-/// `project_id`'s selected config source; a source that cannot be resolved is
-/// an error rather than a message with its skills silently dropped.
 pub fn resolve_skill_slash_command(
     orch: &Orchestrator,
     message: &str,

@@ -1,24 +1,9 @@
-//! The operator's durable on/off choice for a job's native provider goal, and
-//! the goal state the job pane's toggle shows.
-//!
-//! A Codex job can carry a native goal: once a turn ends, Codex starts the next
-//! one by itself. Whether it may is the operator's call, recorded on
-//! `jobs.goal_intent` so it survives process replacement, window rotation,
-//! compaction, and restart. Only the operator changes it: the toggle, or Stop,
-//! which turns it off. A delivered message never does; it runs its own turn and
-//! the goal stays as the operator left it.
-//!
-//! The live pause claim (`GoalPause`) is separate and records why the provider
-//! goal is paused right now. Every path that could lift that pause consults the
-//! intent first, so with the goal off nothing but the operator restarts it.
-
 use super::*;
 use crate::agent_process::process::{GoalPause, GoalPauseOwner, JobPauseState};
 use crate::backends::stdin::GoalObservation;
 use cairn_core_base::storage::run_db_blocking;
 use cairn_models::wire::codex_app_server::goal::GoalStatus;
 
-/// Whether a job's native goal may continue on its own after a turn ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GoalIntent {
@@ -43,29 +28,21 @@ impl GoalIntent {
     }
 }
 
-/// What the toggle shows for a job's goal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GoalDisplay {
-    /// Codex continues on its own after a turn ends.
     On,
-    /// The operator turned it off, or pressed Stop.
     Off,
-    /// Paused by a condition that lifts by itself.
     Waiting,
-    /// Paused, and Cairn holds no record of why.
     Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobGoalState {
-    /// Whether the job's current session is a Codex thread carrying a native
-    /// goal. Claude sessions and standing threads have none to show.
     pub visible: bool,
     pub intent: GoalIntent,
     pub state: GoalDisplay,
-    /// For `waiting`, what the goal waits on, phrased to follow "Waiting on".
     pub waiting_on: Option<String>,
 }
 
@@ -97,8 +74,6 @@ async fn goal_facts_conn(
     let session_id = row.opt_text(1)?;
     let intent = GoalIntent::from_column(&row.text(2)?);
     let backend = row.opt_text(3)?;
-    // A standing thread's objective is `None` by construction, so this one
-    // read also hides the toggle for them.
     let carries_goal = crate::todos::base_goal_objective_for_job_conn(conn, job_id)
         .await?
         .is_some();
@@ -127,7 +102,6 @@ fn load_goal_facts(orch: &Orchestrator, job_id: &str) -> Result<Option<GoalFacts
     })
 }
 
-/// The intent governing a job's goal.
 pub(crate) fn goal_intent_for_job(orch: &Orchestrator, job_id: &str) -> Result<GoalIntent, String> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
@@ -142,8 +116,6 @@ pub(crate) fn goal_intent_for_job(orch: &Orchestrator, job_id: &str) -> Result<G
     })
 }
 
-/// The intent governing a run's goal. A run with no job (a project chat) has no
-/// toggle and no goal to hold, so it reads as on.
 pub(crate) fn goal_intent_for_run(orch: &Orchestrator, run_id: &str) -> Result<GoalIntent, String> {
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
@@ -161,7 +133,6 @@ pub(crate) fn goal_intent_for_run(orch: &Orchestrator, run_id: &str) -> Result<G
     })
 }
 
-/// Persist the operator's choice and tell watchers the job changed.
 pub(crate) fn record_goal_intent(
     orch: &Orchestrator,
     job_id: &str,
@@ -185,7 +156,6 @@ pub(crate) fn record_goal_intent(
     Ok(())
 }
 
-/// The goal state the job pane's toggle shows.
 pub fn job_goal_state(orch: &Orchestrator, job_id: &str) -> Result<JobGoalState, String> {
     let facts = load_goal_facts(orch, job_id)?.ok_or_else(|| format!("Job {job_id} not found"))?;
     goal_state_from_facts(orch, &facts)
@@ -218,11 +188,9 @@ fn goal_state_from_facts(orch: &Orchestrator, facts: &GoalFacts) -> Result<JobGo
         .as_deref()
         .and_then(|session_id| orch.process_state.find_process_by_session(session_id));
     let Some(run_id) = live_run else {
-        // No process yet: the next launch opens with the goal running.
         return Ok(shown(GoalDisplay::On, None));
     };
     match crate::backends::stdin::inspect_goal(&orch.process_state, &run_id)? {
-        // A live thread without a goal has nothing for the toggle to control.
         None => Ok(hidden),
         Some(observation) => {
             let (state, waiting_on) = describe_goal(observation);
@@ -258,9 +226,6 @@ fn describe_goal(observation: GoalObservation) -> (GoalDisplay, Option<String>) 
     }
 }
 
-/// The operator's toggle. Off pauses the live goal now; On reactivates it when
-/// the job is runnable, and otherwise leaves it waiting on whatever holds it,
-/// which then lifts by itself.
 pub fn set_job_goal_intent(
     orch: &Orchestrator,
     job_id: &str,
@@ -336,7 +301,6 @@ mod tests {
         (orch, db)
     }
 
-    /// A Codex control whose provider goal is a live, mutable status.
     fn codex_control(
         status: &str,
     ) -> (
@@ -428,8 +392,6 @@ mod tests {
             Some("off")
         );
 
-        // The process is replaced: a new run of the same job opens a fresh
-        // thread whose goal the provider starts active.
         orch.process_state.processes.lock().unwrap().remove("r");
         db.execute(
             "INSERT INTO runs(id,project_id,issue_id,job_id,status,session_id,created_at,updated_at)
@@ -449,7 +411,6 @@ mod tests {
         .unwrap();
         assert_eq!(status(&relaunched), "paused", "the relaunch starts paused");
 
-        // With the goal on, a launch leaves the provider's goal alone.
         record_goal_intent(&orch, "j", GoalIntent::On).unwrap();
         let (mut control, untouched, requests) = codex_control("active");
         crate::backends::codex::apply_goal_intent_at_launch(

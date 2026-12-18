@@ -1,30 +1,11 @@
 use super::*;
 use crate::models::{ConfirmPolicy, OutputSchemaInfo};
 
-// ============================================================================
-// create_call_run
-// ============================================================================
-
-/// Create an ephemeral agent-call run: a node-less job+session+run started
-/// directly (never via DAG advancement), carrying a per-run output contract and
-/// carrying either the caller's inherited branch coordinate or no branch.
-///
-/// This is the call-primitive sibling of [`create_child_task`] (CAIRN-2481): the
-/// same real-run shape (job, session, run, event stream, backend session), but
-/// with a per-call branch policy, an enforced output schema, and durable
-/// workflow tags. The spawn pipeline persists a pre-materialized `CallTool`
-/// packet around it so the delegated-task wait/suspend/resume machinery is
-/// reused unchanged.
-///
-/// Splitting `prepare` (rows + transcript seed) from [`start_call_run`] (the
-/// backend session) lets the caller persist the call packet BETWEEN them, so a
-/// packet always exists before the run can finalize — closing the fast-finish
-/// resume race.
+// WHY: Persist the delegation packet before spawning; a fast exit can otherwise finalize before its parent can be resumed.
 pub(crate) fn prepare_call_run(
     orch: &Orchestrator,
     input: CreateCallRunInput,
 ) -> Result<PreparedCallRun, String> {
-    // Resolve the parent job's owning database (a team run lives in its replica).
     let db = run_db({
         let dbs = orch.db.clone();
         let parent_job_id = input.parent_job_id.clone();
@@ -43,15 +24,11 @@ pub(crate) fn prepare_call_run(
     let project_id = parent_job.project_id.clone();
     let issue_id = parent_job.issue_id.clone();
     let thread_id = parent_job.thread_id.clone();
-    // The call job hangs off the parent's task-execution (created/ensured by the
-    // spawn pipeline) so its snapshot carries the call packet.
     let execution_id = input
         .execution_id
         .clone()
         .or_else(|| parent_job.execution_id.clone());
 
-    // ---- Load agent config from files (mirrors create_child_task) --------
-    // The same source the call's snapshot entry is resolved from below.
     let roots = orch.library_roots(Some(&project_id))?;
     let mut agent_config: AgentConfig = {
         let file_agent = match config_agents::get_agent(&roots, &input.subagent_type) {
@@ -74,7 +51,6 @@ pub(crate) fn prepare_call_run(
         file_agent.agent_config(&project_id)
     };
 
-    // ---- Mint ids + select the model ------------------------------------
     let job_id = ids::mint_child(&project_id);
     let run_id = ids::mint_child(&job_id);
     let session_id = ids::mint_session_id().into_string();
@@ -106,15 +82,6 @@ pub(crate) fn prepare_call_run(
     agent_config.selection = Some(record.chosen.clone());
     agent_config.extras = Some(record.extras.clone());
 
-    // A call never owns a checkout. Inherit carries the parent's durable branch;
-    // None remains branchless. The session layer creates the job scratch
-    // residence independently of this coordinate.
-    //
-    // The parent's recorded base rides along as bookkeeping under either policy.
-    // It is not a coordinate anything resolves against — a call owns no checkout
-    // to place — so an unrecorded one is carried as `None` rather than refusing
-    // the call. The branch, which the caller genuinely asked to inherit, is still
-    // required.
     let (branch, base_commit) = match input.branch_policy {
         CallBranchPolicy::Inherit => (
             Some(parent_job.branch.clone().ok_or_else(|| {
@@ -127,7 +94,6 @@ pub(crate) fn prepare_call_run(
         ),
         CallBranchPolicy::None => (None, parent_job.base_commit.clone()),
     };
-    // ---- Persist job + session + run ------------------------------------
     let output_contract_json = serde_json::to_string(&input.output_contract)
         .map_err(|e| format!("Failed to serialize call output contract: {e}"))?;
 
@@ -183,9 +149,6 @@ pub(crate) fn prepare_call_run(
         ),
     );
 
-    // Link this call's run to its workflow journal key (private, runner-
-    // transient) so the completion path journals the result under
-    // (workflow_run_id, ordinal). Best-effort: journaling never blocks a call.
     if let Some(link) = input.workflow_journal_link.as_ref() {
         if let Err(e) = run_db({
             let db = orch.db.local.clone();
@@ -197,13 +160,8 @@ pub(crate) fn prepare_call_run(
         }
     }
 
-    // ---- Seed the transcript --------------------------------------------
-    // The call's prompt was written by whoever invoked the call, not typed at
-    // this job by an operator (CAIRN-3408).
     store_launch_event(orch, &run_id, &session_id, &input.prompt, now)?;
 
-    // The prompt's output-artifact instruction is built from the SAME contract
-    // that resolve_artifact_contract validates against, so they cannot drift.
     let output_schema = OutputSchemaInfo {
         schema: input.output_contract.schema_type.clone(),
         artifact_name: Some(input.output_contract.artifact_name()),
@@ -224,20 +182,11 @@ pub(crate) fn prepare_call_run(
     })
 }
 
-/// Start (or queue) a prepared call run. Split from [`prepare_call_run`] so the
-/// call packet is persisted first.
-///
-/// This is the ONLY consumer of the legacy calls-only admission ledger. Runtime
-/// cost and lane identity come from the backend's shared launch capability; the
-/// old batch descriptor is consulted only for its temporary local ceiling until
-/// promotion moves entirely to the durable runtime-admission service.
 pub(crate) fn start_call_run(
     orch: &Orchestrator,
     prepared: &PreparedCallRun,
 ) -> Result<(), String> {
-    // Resolve the backend the SAME way `start_agent_session` does, then key
-    // admission on that backend's canonical name so it can never charge a
-    // different backend than the session actually launches.
+    // WHY: Admission must charge the same resolved backend that session start will actually launch.
     let backend = crate::backends::backend_for_name(admission_backend_name(prepared).as_deref());
     let capability = backend.runtime_launch_capability(&crate::backends::RuntimeLaunch {
         is_ephemeral_call: true,
@@ -248,21 +197,6 @@ pub(crate) fn start_call_run(
         None,
         prepared.selected_model.as_ref().map(Model::as_str),
     );
-    // Stateless HTTP has no resident runtime to reconstruct and must not acquire
-    // a durable-DB failure mode merely because its independent API stream claim
-    // is non-zero.
-    //
-    // A Codex call has no pool key when it is classified, and a row without one
-    // would charge every call as a process of its own. So it starts outside
-    // admission and takes its pool slot when the backend opens it (`acquire_shard`).
-    //
-    // Both start without a durable row, so the in-memory launch claim is what
-    // keeps the stale-run sweep off the run until its process registers.
-    //
-    // Except while this machine has no network: then a call that needs it
-    // takes the durable queue with a claim that adds no process (it carries
-    // no key), so it waits through restarts and
-    // shows as a network wait, and recovery's promotion starts it.
     let undurable = capability.class == crate::backends::RuntimeClass::StatelessHttp
         || (capability.class == crate::backends::RuntimeClass::MultiplexedServer
             && capability.claim.server_instance_key.is_none());
@@ -272,16 +206,11 @@ pub(crate) fn start_call_run(
         if orch.startup_readiness.is_ready() {
             return start_call_run_now(orch, prepared);
         }
-        // No durable row can hold this class, so it waits on the readiness
-        // latch in the background, keeping its launch claim until it starts.
         let task_orch = orch.clone();
         let prepared = prepared.clone();
         orch.spawn_blocking_detached(move || {
             let orch = task_orch;
             orch.startup_readiness.wait_ready_blocking();
-            // Readiness follows the route's reconciliation, which this call
-            // was deferred before: confirmed offline, it re-enters admission
-            // and is queued durably for the network rather than started.
             let offline = needs_network && orch.host_network.offline_hold().is_some();
             if super::private_lane::run_settled(&orch, &prepared.run_id) != Some(true) {
                 let started = if offline {
@@ -314,9 +243,7 @@ pub(crate) fn start_call_run(
     let request_id = format!("call-admission:{}", prepared.run_id);
     let prepared_json = serde_json::to_string(prepared)
         .map_err(|e| format!("failed to persist prepared call identity: {e}"))?;
-    // The row and its payload commit together: a pass that leased the row
-    // before its payload existed would close it as unreadable and strand the
-    // run.
+    // WHY: Commit the payload with the queue row; a promoter closes leases whose payload it cannot reconstruct.
     run_db({
         let db = orch.db.local.clone();
         let run_id = prepared.run_id.clone();
@@ -331,8 +258,6 @@ pub(crate) fn start_call_run(
                     resource_lane: lane,
                     launch_key: cairn_core_base::storage::call_launch_key(&run_id),
                     resource_claim: if undurable {
-                        // A network hold only: the call's runtime is charged
-                        // where it always was, when it starts.
                         cairn_core_base::storage::RuntimeResourceClaim {
                             resident_process_units: 0,
                             server_instance_key: None,
@@ -362,9 +287,7 @@ pub(crate) fn start_call_run(
             .map_err(|e| e.to_string())
         }
     })?;
-    // Promotion consumes whichever request durable fairness selects. It may be
-    // an older request, so tying handoff to this enqueue's request id would drop
-    // a valid lease and leave an otherwise idle lane stuck until expiry.
+    // WHY: A fairness pass may lease an older request; dropping that lease would strand it until expiry.
     promote_call_lane(orch, &capability.lane.0, concurrency);
     Ok(())
 }
@@ -372,15 +295,10 @@ pub(crate) fn start_call_run(
 const CALL_ADMISSION_OWNER: &str = "local-call-promoter";
 const CALL_LEASE_SECONDS: i64 = 300;
 
-/// This boot's call lease owner. Boot-scoped like ordinary admission's, so
-/// startup recovery can requeue an earlier boot's leases without requeueing a
-/// call this boot already started (which would launch it a second time).
 fn call_lease_owner(orch: &Orchestrator) -> String {
     format!("{CALL_ADMISSION_OWNER}@{}", orch.boot_at)
 }
 
-/// Resolve exactly the backend reconstruction would launch, without exposing
-/// any of its prompt, agent configuration, or credentials to the inspector.
 pub(crate) fn prepared_call_provider_metadata(
     prepared_json: &str,
     server_instance_key: Option<String>,
@@ -415,8 +333,6 @@ fn decode_prepared_call(prepared_json: &str) -> Option<PreparedCallRun> {
     serde_json::from_str(prepared_json).ok()
 }
 
-/// The count bounds of the lane a prepared call admits on. A prepared call
-/// that cannot be read collapses to Claude, matching `backend_for_name`.
 fn call_lane_concurrency(
     prepared: Option<&PreparedCallRun>,
 ) -> Option<crate::backends::CallConcurrency> {
@@ -426,9 +342,6 @@ fn call_lane_concurrency(
         .max_concurrency
 }
 
-/// Close `lease` into `terminal`, fenced on the owner and generation it was
-/// read with so a replacement lease is never closed by mistake. Returns
-/// whether this write closed it.
 fn finish_call_lease(
     orch: &Orchestrator,
     lease: &cairn_core_base::storage::AdmissionRequest,
@@ -462,16 +375,6 @@ fn finish_call_lease(
     })
 }
 
-/// Lease the next call `lane` admits, measured against the same host memory
-/// envelope ordinary sessions lease against. Calls are batch work: they yield
-/// to the private ordinary-session lanes, leaving room above the reserve for
-/// every session queued there, and a call lane with nothing in flight gets no
-/// exemption from that. The backend's count bounds apply only as the fan-out
-/// cap on a measured host and as the whole bound on an unmeasurable one.
-///
-/// A lease or a hold is recorded in the host's lane ledger for
-/// `cairn://executors`; an empty queue decides nothing about a call, so it
-/// leaves the last decision standing.
 fn lease_next_call(
     orch: &Orchestrator,
     lane: &str,
@@ -529,10 +432,6 @@ fn lease_next_call(
     })
 }
 
-/// What one call lease decides against, measured now: the shared host memory
-/// envelope, and as its ceiling the count bound the backend applies on such a
-/// host (the fan-out cap when memory is measured, the unmeasured-host bound
-/// otherwise; none when the backend declares no count).
 fn call_lane_budget(
     orch: &Orchestrator,
     concurrency: Option<crate::backends::CallConcurrency>,
@@ -571,9 +470,6 @@ fn start_leased_call(
             .map_err(|e| e.to_string())
         })
     };
-    // As for an ordinary launch: a lease that lost the race with an outage of
-    // this machine's route goes back to the queue carrying its wait, and is
-    // promoted here only if the route returned during that write.
     if lease.resource_claim.requires_network {
         if let Some(hold) = orch.host_network.offline_hold() {
             let returned = run_db({
@@ -606,8 +502,6 @@ fn start_leased_call(
             return Ok(());
         }
     }
-    // As for an ordinary launch: a lease that lost the race with the
-    // fresh-pipe floor goes back to the queue, never to a failed run.
     if lease.resource_claim.spawns_dedicated_process() {
         if let Some(floor) = orch.process_floor_refusal() {
             if !transition("leased", "queued")? {
@@ -625,10 +519,6 @@ fn start_leased_call(
     if !transition("leased", "starting")? {
         return Err("runtime admission lease was replaced before call start".into());
     }
-    // Renew from here, before the backend call, as an ordinary launch does: a
-    // start can wait there for minutes, and its lease must outlive that wait.
-    // A failed start or a replaced generation changes the row, so the next
-    // fenced renewal misses and the renewer drops the lease.
     orch.admission_renewal
         .register(super::admission_renewal::RenewedLease {
             request_id: lease.request_id.clone(),
@@ -653,12 +543,6 @@ fn start_leased_call(
     Ok(())
 }
 
-/// Resolve the backend name for admission through the SAME resolution
-/// `start_agent_session` (`session.rs`) spawns with
-/// ([`crate::backends::effective_backend_name`]). Keying admission on a
-/// divergent resolution would charge one backend while launching another once
-/// real ceilings differ. `None` collapses to Claude in `backend_for_name`,
-/// matching session start.
 fn admission_backend_name(prepared: &PreparedCallRun) -> Option<String> {
     crate::backends::effective_backend_name(
         prepared.agent_config.selection.as_ref(),
@@ -666,14 +550,6 @@ fn admission_backend_name(prepared: &PreparedCallRun) -> Option<String> {
     )
 }
 
-/// Opt-in (CAIRN-2550): when `route_calls_via_openrouter` is enabled, a call
-/// selects among the OpenRouter models its allotment holds, so it runs in the
-/// zero-process in-process HTTP loop instead of a native CLI backend.
-///
-/// A call that names one model outright is never moved: a named model is
-/// never substituted. Fail-loud, never a silent native fallback: an allotment
-/// holding no OpenRouter model is refused, because quietly running natively
-/// would reintroduce the ~450 MB CLI process the user opted out of.
 fn select_call_via_openrouter(
     orch: &Orchestrator,
     project_id: &str,
@@ -714,9 +590,6 @@ fn select_call_via_openrouter(
     Ok(record)
 }
 
-/// Start the backend session for an admitted call run. The single caller of
-/// `start_agent_session` for calls, so native output-schema wiring is identical
-/// on both the start-now and admitted-later (dequeued) paths.
 fn start_call_run_now(orch: &Orchestrator, prepared: &PreparedCallRun) -> Result<(), String> {
     crate::orchestrator::session::start_agent_session(
         orch,
@@ -729,9 +602,6 @@ fn start_call_run_now(orch: &Orchestrator, prepared: &PreparedCallRun) -> Result
         None,
         Some(&prepared.agent_config),
         Some(&prepared.output_schema),
-        // A call is a node-less, one-shot prompt->JSON worker: constrain its
-        // output to the contract natively so cheap tiers return schema-valid
-        // results reliably, captured server-side (CAIRN-2505).
         true,
         false,
         prepared.execution_id.as_deref(),
@@ -740,44 +610,22 @@ fn start_call_run_now(orch: &Orchestrator, prepared: &PreparedCallRun) -> Result
         None,
     )?;
 
-    // Mark the call's process ACTIVE (CAIRN-2526). A call establishes no DB turn
-    // (it is node-less), so unlike an ordinary run it never reaches the
-    // `set_current_turn_id -> begin_turn` that flips a normal run's occupancy off
-    // `Idle`. An `Idle` process reads as between turns, and when the Claude
-    // reader's `was_host_interrupted` check read `Idle` alone it treated every
-    // `tool_result` user event as a post-interrupt transport artifact and dropped
-    // it — so a completed
-    // call's transcript kept its `tool_use` rows but stored zero results, and the
-    // drill-in tool detail rendered forever "pending". The call IS actively
-    // serving its prompt, so `Busy` is the honest occupancy; the handle exists by
-    // now (start_agent_session registered it before returning, the same ordering
-    // the normal path relies on for `set_current_turn_id`), and no tool_result
-    // can arrive before the MCP handshake completes.
+    // WHY: Calls have no database turn to mark the process busy; the Claude reader treats idle tool results as post-interrupt artifacts.
     orch.process_state.transition_to_active(&prepared.run_id);
     Ok(())
 }
 
-/// Release the call slot (if any) held by a finalized run and start the next
-/// queued call. Hooked off `finalize_run` — the single terminal choke every run
-/// passes through — so a crashed/killed call can never leak its slot. No-op for
-/// uncapped/non-call runs; idempotent, so hooking it from more than one terminal
-/// path (finalize + the stop reconcile early-return) never double-counts.
 pub(crate) fn on_call_run_finalized(orch: &Orchestrator, run_id: &str) {
     let _ = settle_call_admission(orch, run_id);
 }
 
-/// What closing one run's call admission did, for the heal sweep's log line.
 struct SettledCallAdmission {
     request_id: String,
     prior_state: String,
-    /// Whether this pass moved the row to a terminal state.
     closed: bool,
-    /// Whether a registered process handle was stopped.
     process_stopped: bool,
 }
 
-/// [`on_call_run_finalized`], reporting what it did. `None` when the run has
-/// no call admission row.
 fn settle_call_admission(orch: &Orchestrator, run_id: &str) -> Option<SettledCallAdmission> {
     let request = run_db({
         let db = orch.db.local.clone();
@@ -810,8 +658,6 @@ fn settle_call_admission(orch: &Orchestrator, run_id: &str) -> Option<SettledCal
         })
         .unwrap_or(false)
     } else if held_slot {
-        // Fenced on the lease as read, whichever boot's promoter took it: a
-        // row an earlier boot leased is released by the same write.
         finish_call_lease(orch, &request, "released", None)
     } else {
         false
@@ -819,17 +665,8 @@ fn settle_call_admission(orch: &Orchestrator, run_id: &str) -> Option<SettledCal
 
     let mut process_stopped = false;
     if held_slot {
-        // The freed slot must correspond to a DEAD process, not a warm one still
-        // holding ~450 MB of `claude` RSS — otherwise the ceiling bounds slot
-        // count while real memory keeps climbing (a paper cap). A finalized
-        // ephemeral call is one-shot and never resumed, so reap its OS process
-        // here at the instant its slot frees, tying the concurrency bound to real
-        // memory (CAIRN-2548). No-op when the kill path already removed the handle
-        // (e.g. `kill_session_with_reason`), and cheap for a queued/uncapped run
-        // (never reached — `held_slot` is false there).
+        // WHY: A one-shot call must stop holding resident memory when it gives its slot back.
         process_stopped = crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
-        // The memory this call held goes to ordinary sessions first; a queued
-        // session also holds back the call promotion below until it leases.
         super::private_lane::promote_private_lanes(orch);
     }
 
@@ -862,32 +699,11 @@ fn prepared_call_for(orch: &Orchestrator, request_id: &str) -> Option<PreparedCa
     .and_then(|p| decode_prepared_call(&p.prepared_json))
 }
 
-/// Lease and start the next launchable call on `lane`. Promotion is lane-driven
-/// rather than tied to the request which happened to trigger it: fairness may
-/// select a different queued request, and dropping that lease would strand it
-/// until expiry.
-///
-/// A lease whose run is already over is closed, never launched. Startup
-/// recovery requeues an earlier boot's rows, and a row can sit queued while its
-/// run is settled elsewhere; launching either would spawn a process for a run
-/// nothing will ever finalize again. The pass then moves on, so the slot that
-/// triggered it still goes to live work.
-///
-/// Drains the lane: leases calls until it is empty, has no room for its head,
-/// or is unreadable. One pass per lane runs at a time (see `private_lane`'s
-/// "One pass per lane, and starts beside it"); a call that finds one running
-/// returns `false` at once, and the running pass drains once more on its
-/// behalf. Each leased call starts on a thread of its own, which promotes the
-/// lane again once the start settles.
-///
-/// Returns whether this pass leased a call to start.
 fn promote_call_lane(
     orch: &Orchestrator,
     lane: &str,
     concurrency: Option<crate::backends::CallConcurrency>,
 ) -> bool {
-    // The row is durable before any pass reaches here, so a call held for
-    // startup recovery waits queued for the drain that follows readiness.
     if !orch.startup_readiness.is_ready() {
         orch.private_lanes.record(
             cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
@@ -914,8 +730,6 @@ fn promote_call_lane(
     }
 }
 
-/// Lease the lane's next call and start it on a thread of its own; `false`
-/// when there is none to start.
 fn start_next_call(
     orch: &Orchestrator,
     lane: &str,
@@ -938,8 +752,6 @@ fn start_next_call(
             );
             continue;
         };
-        // An unreadable owning database proves nothing, so only a positive
-        // answer closes the lease.
         if super::private_lane::run_settled(orch, &next.run_id) == Some(true) {
             log::warn!(
                 "call admission {}: run {} already settled; cancelling the lease instead of launching it",
@@ -959,9 +771,6 @@ fn start_next_call(
     }
 }
 
-/// Start a leased call off the lane's single-flight pass, then promote the
-/// lane again, so a start that fails or hands its lease back frees its slot
-/// for the next queued call.
 fn spawn_leased_call_start(
     orch: &Orchestrator,
     lane: &str,
@@ -976,9 +785,6 @@ fn spawn_leased_call_start(
         let orch = starter;
         let run_id = prepared.run_id.clone();
         if let Err(e) = start_leased_call(&orch, lease, prepared) {
-            // Fail-closed: an admitted-but-unstartable call must fail its run via
-            // the normal error path so the workflow await resolves — never leave
-            // it silently queued/starting.
             log::error!("admitted call {run_id} failed to start: {e}");
             crate::orchestrator::lifecycle::fail_run(
                 &orch,
@@ -991,9 +797,6 @@ fn spawn_leased_call_start(
     });
 }
 
-/// [`promote_call_lanes`] in the background, when a call is queued at all.
-/// Ordinary-session promotion runs this once its queue is drained: calls
-/// yield to queued sessions, so that is when they may admit again.
 pub(crate) fn promote_queued_call_lanes(orch: &Orchestrator) {
     let db = orch.db.local.clone();
     let queued = run_db(async move {
@@ -1010,13 +813,6 @@ pub(crate) fn promote_queued_call_lanes(orch: &Orchestrator) {
     }
 }
 
-/// Drain every call lane holding queued work as far as host memory and its
-/// count bounds admit.
-///
-/// Event-driven promotion (an enqueue, a release, an ordinary-session queue
-/// draining) covers the steady state; this is the backstop that runs at boot
-/// and on every process sweep, so a queued call is never stranded by memory or
-/// a slot that freed without an event, such as one the heal below released.
 pub(crate) fn promote_call_lanes(orch: &Orchestrator) {
     let rows = match run_db({
         let db = orch.db.local.clone();
@@ -1045,23 +841,6 @@ pub(crate) fn promote_call_lanes(orch: &Orchestrator) {
     }
 }
 
-/// Close every call admission row whose run is already over, through the one
-/// path that also stops the process behind it ([`on_call_run_finalized`], which
-/// releases the row and then runs `release_and_stop_process`). Returns how
-/// many rows were closed.
-///
-/// A row outliving its run is not a bookkeeping leak: an `active` row's
-/// heartbeat renews it forever and holds a lane unit, and once its run is
-/// settled nothing else will ever stop the process behind it. Both the boot
-/// pass and the periodic sweep run this, so a host carrying such rows heals on
-/// its own.
-///
-/// `orphans` is the boot pass's OS process table. After a restart a process the
-/// predecessor started is registered nowhere, and the only identity left is
-/// the session id in its argv. A call's session is minted for one run and never
-/// resumed, so a process naming the session of a call whose run is over cannot
-/// be live work. The periodic sweep passes `None`: on a live host every call
-/// process it started is registered, so the release path stops it.
 pub(crate) fn heal_settled_call_admissions(
     orch: &Orchestrator,
     orphans: Option<&dyn crate::agent_process::orphan::ProcessTable>,
@@ -1086,8 +865,6 @@ pub(crate) fn heal_settled_call_admissions(
             let evidence = match row.local_run_status.as_deref() {
                 Some("starting" | "live") => return None,
                 Some(status) => format!("its run is {status}"),
-                // The run lives in another database or is gone; an unreadable
-                // owning database proves nothing.
                 None => match super::private_lane::run_settled(orch, &row.run_id) {
                     Some(true) => "its run is terminal or gone in its owning database".into(),
                     _ => return None,
@@ -1103,8 +880,6 @@ pub(crate) fn heal_settled_call_admissions(
     let unregistered_holder = |row: &cairn_core_base::storage::UnsettledCallAdmission| {
         row.state != "queued" && orch.process_state.has_process(&row.run_id) == Some(false)
     };
-    // One listing for the whole pass, and only when some row could have an
-    // orphan behind it.
     let listing = orphans
         .filter(|_| settled.iter().any(|(row, _)| unregistered_holder(row)))
         .map(|table| table.list());
@@ -1112,8 +887,7 @@ pub(crate) fn heal_settled_call_admissions(
     let mut healed = 0;
     for (row, evidence) in settled {
         let run = &row.run_id[..row.run_id.len().min(8)];
-        // Orphans first, so the promotion the release triggers measures the
-        // memory they held.
+        // WHY: Stop orphan processes before release triggers promotion, so the next lease measures the reclaimed memory.
         let mut orphan_outcome = None;
         if let (Some(table), Some(entries)) = (orphans, listing.as_ref()) {
             if unregistered_holder(&row) {
@@ -1166,32 +940,7 @@ pub(crate) fn heal_settled_call_admissions(
     healed
 }
 
-/// Recover the call admission ledger after a restart, then fail fast every
-/// ephemeral call left in flight with nothing to launch it, so none strands
-/// `starting` forever (CAIRN-2548).
-///
-/// The undelivered set is exactly the runs still holding a `workflow_call`
-/// journal link. One whose admission row is still queued or in flight is left
-/// to the promoter; each other one is driven through the normal
-/// [`crate::orchestrator::lifecycle::finalize_run`]`(Crashed)` path — identical
-/// to how any other crashed call is handled — which journals the call as a
-/// failure (the workflow replay then resolves that ordinal as `null`) and
-/// drops its link. That includes a run the boot's stale-run
-/// sweep already settled `crashed`: the sweep never finalizes, so its link
-/// survives it, and the finalize re-entry is what journals it.
-///
-/// Runs at host startup BEFORE `redispatch_crashed_workflows` re-spawns the
-/// workflow scripts, so it only ever touches stale pre-crash runs, never a
-/// freshly re-issued call.
-///
-/// `orphans` is the table call processes left behind are stopped through; only
-/// a host binary passes the real one.
-///
-/// Order matters. The heal runs first, while an `active` row still says a
-/// process stood behind its call: requeueing it would erase that and turn it
-/// into a launch to retry. Only this boot's leases are spared by the requeue.
-/// Promotion then drains the lanes, closing any requeued row whose run the
-/// boot reconcile already settled rather than launching it.
+// WHY: Heal before requeueing: a requeue erases the active-row evidence that a process needs stopping.
 pub(crate) async fn fail_orphaned_calls_on_startup(
     orch: &Orchestrator,
     orphans: std::sync::Arc<dyn crate::agent_process::orphan::ProcessTable>,
@@ -1245,9 +994,6 @@ pub(crate) async fn fail_orphaned_calls_on_startup(
         )
         .await
         {
-            // Queued is recoverable state that the drain above or a later
-            // release will promote, and a leased, starting or active row is a
-            // launch this boot made. Neither is evidence the run should crash.
             if matches!(
                 request.state.as_str(),
                 "queued" | "leased" | "starting" | "active"
@@ -1259,9 +1005,6 @@ pub(crate) async fn fail_orphaned_calls_on_startup(
             .await
             .unwrap_or_else(|_| orch.db.local.clone());
         let status = orphaned_call_run_status(owning, run_id.clone()).await;
-        // A live link means the call was never finalized, whatever its run's
-        // status: an active run lost its process, and a terminal one was
-        // settled by a path that does not finalize (the stale-run sweep).
         if status.is_some() {
             crate::orchestrator::lifecycle::finalize_run(
                 orch,
@@ -1276,7 +1019,6 @@ pub(crate) async fn fail_orphaned_calls_on_startup(
     }
 }
 
-/// The stored status of a run, or `None` if the row is gone.
 async fn orphaned_call_run_status(db: Arc<LocalDb>, run_id: String) -> Option<String> {
     db.read(|conn| {
         let run_id = run_id.clone();
@@ -1292,38 +1034,6 @@ async fn orphaned_call_run_status(db: Arc<LocalDb>, run_id: String) -> Option<St
     .flatten()
 }
 
-// ============================================================================
-// restart_call (CAIRN-2516)
-// ============================================================================
-
-/// Restart an undelivered workflow child call.
-///
-/// Only legal for an in-flight/undelivered call — one whose `workflow_call`
-/// journal link still exists. A delivered call (link deleted at finalize) is
-/// rejected server-side: the script already consumed its result and re-running
-/// would diverge from the journal. The harness awaits the call by its JOB (the
-/// latest run's status), so a restart is a fresh RUN under the SAME job, ordered
-/// to avoid resolving the parked `?wait` with a premature `null` OR finalizing
-/// the job before the new run takes over:
-///
-/// 1. create a new session+run under the same job (`starting`, newest
-///    `created_at` -> the latest run -> `terminal_call_body` sees non-terminal ->
-///    the parked await keeps waiting) and seed its prompt;
-/// 2. move the journal link from the old run to the new one (delete old, store
-///    new), so the OLD run's finalize journals nothing and the NEW run journals
-///    on completion;
-/// 3. start the new backend session — this creates the new run's turn and makes
-///    it live, so a subsequent recompute tracks it;
-/// 4. hard-kill the old run. Its link is gone (no journal write) and it is no
-///    longer the latest run, so the await ignores it; the job stays live on the
-///    new run's running turn rather than briefly finalizing.
-///
-/// This ordering stays deadlock-safe under call admission. At a ceiling of 1 with
-/// the old run holding the slot, step 3's `start_call_run` enqueues the new run
-/// (admission never blocks — it returns `Queued` immediately), the new run is the
-/// latest and sits `starting` so the await stays parked, then step 4's kill drives
-/// the old run through `finalize_run` → `on_call_run_finalized`, which releases the
-/// slot and starts the queued new run.
 pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String> {
     let owning = run_db({
         let dbs = orch.db.clone();
@@ -1347,15 +1057,12 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
         ));
     }
 
-    // Resolve the latest run + its workflow tags; reject if there is none.
     let Some((old_run_id, label, phase)) =
         run_db(latest_run_row(owning.clone(), call_job_id.to_string()))?
     else {
         return Err(format!("Call job {call_job_id} has no run to restart"));
     };
 
-    // Boundary check: only an undelivered call (link still present) is
-    // restartable. Validated here, not just hidden in the UI.
     let private = orch.db.local.clone();
     let Some(link) = run_db({
         let private = private.clone();
@@ -1368,7 +1075,6 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
         ));
     };
 
-    // Reconstruct the spawn inputs from the persisted job + old run.
     let prompt = run_db(seed_user_prompt(owning.clone(), old_run_id.clone()))?
         .ok_or_else(|| format!("Call {call_job_id} has no seed prompt to restart"))?;
     let contract_json = run_db(job_output_contract(owning.clone(), call_job_id.to_string()))?
@@ -1377,13 +1083,6 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
         serde_json::from_str(&contract_json)
             .map_err(|e| format!("Failed to parse call output contract: {e}"))?;
 
-    // Retry must be idempotent on the completion contract: if the call already
-    // wrote its return artifact, its work is DONE. A user-initiated stop must
-    // never resurrect a completed call, and re-running one would waste a model
-    // call and risk overwriting a finished result (CAIRN-2677 bug 3). Deliver the
-    // existing artifact instead of re-prompting: finalize the latest (possibly
-    // warm-parked or hung) run, and the artifact-first completion mapping journals
-    // it Success and resolves the parked `agent()` await.
     let has_artifact = run_db({
         let owning = owning.clone();
         let call_job_id = call_job_id.to_string();
@@ -1415,17 +1114,7 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
     let mut agent_config = load_agent_config(orch, &job)?
         .ok_or_else(|| format!("Could not reconstruct agent config for call {call_job_id}"))?;
     let selected_model = job.model.as_deref().map(Model::new);
-    // CAIRN-2550: the original call may have been rerouted to OpenRouter by the
-    // `route_calls_via_openrouter` opt-in, which swapped `agent_config.selection` in
-    // memory but persisted only `job.model`. Reconstructing the agent config from
-    // files loses that reroute, and both admission (`admission_backend_name`) and
-    // launch (`start_agent_session`) prefer `selection.backend` over `selected_model`
-    // — so without this a restarted rerouted call could charge and launch the NATIVE
-    // backend while carrying the OpenRouter model id. Rebuild the atomic selection
-    // from the stored model so the restart is faithful to what the original call
-    // actually resolved to (correct for native calls too).
-    // A call that stored its selection already reads it back through
-    // `load_agent_config`; only a call from before that needs rebuilding.
+    // WHY: Older calls store only the model; rebuild the provider selection so OpenRouter reroutes survive restart.
     if agent_config.selection.is_none() {
         agent_config.selection = reconstructed_call_selection(job.model.as_deref());
     }
@@ -1435,8 +1124,6 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
 
     let now = chrono::Utc::now().timestamp() as i32;
 
-    // 1. New session+run under the SAME job (starting -> newest -> latest run),
-    //    then seed its transcript. No turn yet: the call start path creates it.
     run_db(insert_restart_run_rows(
         owning.clone(),
         call_job_id.to_string(),
@@ -1458,12 +1145,9 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
             Some(&job.project_id),
         ),
     );
-    // A restart replays the original call prompt into a fresh session, so it
-    // seeds the same launch event the first attempt did (CAIRN-3408).
     store_launch_event(orch, &run_id, &session_id, &prompt, now)?;
 
-    // 2. Move the journal link to the new run BEFORE killing the old run, so the
-    //    old run's finalize finds no link and journals nothing.
+    // WHY: Move the journal link before terminating the old run, or its finalizer would deliver the old attempt.
     run_db({
         let private = private.clone();
         let old_run_id = old_run_id.clone();
@@ -1475,7 +1159,6 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
         }
     })?;
 
-    // 3. Start the new backend session (creates the new turn, makes it live).
     let output_schema = crate::models::OutputSchemaInfo {
         schema: output_contract.schema_type.clone(),
         artifact_name: Some(output_contract.artifact_name()),
@@ -1493,11 +1176,9 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
         output_schema,
         execution_id: job.execution_id.clone(),
     };
+    // WHY: The parked await follows the latest run; killing first could deliver the old attempt's failure.
     start_call_run(orch, &prepared)?;
 
-    // 4. Hard-kill the old run now that the new one is live. Its link is gone so
-    //    it journals nothing, and it is no longer the latest run so the await
-    //    ignores it; the job stays live on the new run's turn.
     if let Err(e) = crate::orchestrator::lifecycle::kill_session_with_reason(
         orch,
         &old_run_id,
@@ -1510,11 +1191,6 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
     Ok(())
 }
 
-/// Rebuild the atomic backend+model selection a restarted call must launch with,
-/// from the persisted `job.model`. `backend_for_model` maps an OpenRouter model id
-/// (`~...`/`.../...`/`openrouter/auto`) back to the `openrouter` backend, so a call
-/// the opt-in rerouted to OpenRouter is restored to OpenRouter rather than a native
-/// backend derived from a stale file reconstruction. `None` model → no override.
 fn reconstructed_call_selection(job_model: Option<&str>) -> Option<crate::models::ModelSelection> {
     job_model.map(|model| {
         let backend = crate::backends::backend_for_model(model).unwrap_or("claude");
@@ -1522,8 +1198,6 @@ fn reconstructed_call_selection(job_model: Option<&str>) -> Option<crate::models
     })
 }
 
-/// Whether a job's parent node carries the synthetic `agent_config_id =
-/// "workflow"`. Gates [`restart_call`] to genuine workflow child calls.
 fn job_parent_is_workflow(orch: &Orchestrator, call_job_id: &str) -> Result<bool, String> {
     let dbs = orch.db.clone();
     let call_job_id = call_job_id.to_string();
@@ -1552,8 +1226,6 @@ fn job_parent_is_workflow(orch: &Orchestrator, call_job_id: &str) -> Result<bool
     Ok(super::is_workflow_agent_config(aid.as_deref()))
 }
 
-/// `(run_id, label, phase)` of the latest run for a job (by `created_at`), or
-/// `None` when it has no run.
 async fn latest_run_row(
     db: Arc<LocalDb>,
     job_id: String,
@@ -1563,9 +1235,7 @@ async fn latest_run_row(
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    // `rowid DESC` tiebreaks the second-resolution `created_at`
-                    // so the latest run is deterministic when two runs share a
-                    // timestamp (a fast restart), matching the wait path.
+                    // WHY: Timestamps can tie on fast restarts; use the same rowid tie-break as the wait path.
                     "SELECT id, label, phase FROM runs \
                      WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     (job_id.as_str(),),
@@ -1581,22 +1251,14 @@ async fn latest_run_row(
     .map_err(|e| e.to_string())
 }
 
-/// The prompt a call run was launched on (its earliest user-slot event).
-///
-/// `restart_call` reconstructs its spawn inputs from this and refuses the
-/// restart outright when it comes back empty, so the type set here is
-/// load-bearing rather than cosmetic. A call seeded since CAIRN-3408 stores
-/// `user:launch`; the plain `user` type stays in the set because runs recorded
-/// before that keep it, and a restart must not become impossible for them.
 async fn seed_user_prompt(db: Arc<LocalDb>, run_id: String) -> Result<Option<String>, String> {
     db.read(|conn| {
         let run_id = run_id.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    // A bound parameter inside an `IN (...)` list does not
-                    // reliably match here, so the launch type is compared with
-                    // its own equality term.
+                    // WHY: Older calls seeded plain user events; restart refuses a call without a seed.
+                    // Compare the bound launch type separately; a parameter inside the IN list does not reliably match here.
                     "SELECT data FROM events \
                      WHERE run_id = ?1 AND (event_type = 'user' OR event_type = ?2) \
                      ORDER BY sequence ASC, rowid ASC LIMIT 1",
@@ -1622,7 +1284,6 @@ async fn seed_user_prompt(db: Arc<LocalDb>, run_id: String) -> Result<Option<Str
     .map_err(|e| e.to_string())
 }
 
-/// The stored `output_contract` JSON for a job, or `None`.
 async fn job_output_contract(db: Arc<LocalDb>, job_id: String) -> Result<Option<String>, String> {
     db.read(|conn| {
         let job_id = job_id.clone();
@@ -1643,9 +1304,6 @@ async fn job_output_contract(db: Arc<LocalDb>, job_id: String) -> Result<Option<
     .map_err(|e| e.to_string())
 }
 
-/// Insert a fresh session + `starting` run under an EXISTING call job and point
-/// the job's `current_session_id` at the new session. The restart analogue of
-/// the run/session tail of `insert_child_job_session_run`, minus the job insert.
 #[allow(clippy::too_many_arguments)]
 async fn insert_restart_run_rows(
     db: Arc<LocalDb>,
@@ -1708,7 +1366,6 @@ mod admission_backend_tests_support {
     use super::*;
     use crate::models::{AgentConfig, ConfirmPolicy, OutputSchema, OutputSchemaInfo};
 
-    /// A Claude call as `prepare_call_run` would build it.
     pub(super) fn prepared_for(run_id: &str) -> PreparedCallRun {
         PreparedCallRun {
             job_id: "j".into(),
@@ -1785,10 +1442,6 @@ mod admission_backend_tests {
         }
     }
 
-    /// The reviewer's example: an explicit OpenRouter selection carrying a
-    /// concrete `gpt-5` model must admit against OpenRouter — model-derivation
-    /// alone would wrongly charge Codex. The atomic selection wins, matching
-    /// what `start_agent_session` launches.
     #[test]
     fn selection_backend_wins_over_model_derivation() {
         for (backend, model) in [("openrouter", "gpt-5"), ("agy", "gemini-4-neon")] {
@@ -1800,15 +1453,12 @@ mod admission_backend_tests {
         }
     }
 
-    /// Model-derivation answers when no selection is set.
     #[test]
     fn model_derivation_answers_a_bare_config() {
         let p = prepared(None, Some("gpt-5"));
         assert_eq!(admission_backend_name(&p).as_deref(), Some("codex"));
     }
 
-    /// A Claude model names Claude outright rather than leaving it implied, so
-    /// admission and `start_agent_session` charge and launch the same provider.
     #[test]
     fn claude_model_keys_claude() {
         let p = prepared(None, Some("sonnet"));
@@ -1820,10 +1470,6 @@ mod admission_backend_tests {
 mod route_calls_tests {
     use super::*;
 
-    /// Restart must reconstruct an OpenRouter selection from a persisted OpenRouter
-    /// model id, so a rerouted call that is restarted stays on OpenRouter rather
-    /// than falling back to a native backend (which both admission and launch would
-    /// otherwise pick from the file-reconstructed selection).
     #[test]
     fn reconstructed_call_selection_preserves_openrouter_reroute() {
         let s = reconstructed_call_selection(Some("~anthropic/claude-sonnet-latest")).unwrap();
@@ -1837,7 +1483,6 @@ mod route_calls_tests {
         );
     }
 
-    /// Native models reconstruct to their native backends; no model → no override.
     #[test]
     fn reconstructed_call_selection_native_models() {
         assert_eq!(
@@ -1902,9 +1547,6 @@ mod restart_call_tests {
         (orch, local)
     }
 
-    /// Seed a workflow node job `j-wf` and a child call job `j-call` with a live
-    /// run `call-run`, but NO `workflow_call` link — i.e. an already-delivered
-    /// call. `parent_agent` sets the parent node's `agent_config_id`.
     async fn seed_call(db: &LocalDb, parent_agent: &str) {
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)".to_string(),
@@ -1919,7 +1561,6 @@ mod restart_call_tests {
         }
     }
 
-    /// Store a call run's opening prompt under `event_type`.
     async fn seed_launch_event(db: &LocalDb, event_type: &str, content: &str) {
         let data = serde_json::to_string(&crate::agent_process::stream::TranscriptEvent {
             event_type: event_type.to_string(),
@@ -1947,13 +1588,6 @@ mod restart_call_tests {
         .unwrap();
     }
 
-    /// `restart_call` reconstructs its spawn inputs from the run's opening
-    /// prompt and refuses the restart when it finds none, so namespacing that
-    /// event (CAIRN-3408) without widening this lookup would have turned every
-    /// call restart into a hard "has no seed prompt to restart" failure.
-    ///
-    /// Both types are asserted: new calls store `user:launch`, and runs recorded
-    /// before the change keep `user` and must stay restartable.
     #[tokio::test]
     async fn a_call_restart_recovers_its_launch_prompt_under_either_type() {
         for event_type in ["user", crate::transcripts::LAUNCH_EVENT_TYPE] {
@@ -1973,8 +1607,6 @@ mod restart_call_tests {
         }
     }
 
-    /// A call whose `workflow_call` link is gone is delivered; restarting it
-    /// would diverge from the journal, so it is rejected at the boundary.
     #[tokio::test]
     async fn delivered_call_restart_is_rejected() {
         let (orch, db) = orch_with_db().await;
@@ -1982,7 +1614,6 @@ mod restart_call_tests {
         restart_call(&orch, "j-call").expect_err("delivered call must be rejected");
     }
 
-    /// A non-workflow child call is refused before any link lookup.
     #[tokio::test]
     async fn non_workflow_call_restart_is_rejected() {
         let (orch, db) = orch_with_db().await;
@@ -1990,7 +1621,6 @@ mod restart_call_tests {
         restart_call(&orch, "j-call").expect_err("non-workflow call must be rejected");
     }
 
-    /// The stored status of a run, or `None` when the row is gone.
     async fn run_status_now(db: &LocalDb, run_id: &str) -> Option<String> {
         let run_id = run_id.to_string();
         db.read(|conn| {
@@ -2007,19 +1637,11 @@ mod restart_call_tests {
         .flatten()
     }
 
-    /// A workflow call left in-flight by a host crash (its `workflow_call` link
-    /// still present, run `starting`, no admission row) is failed on startup so
-    /// it cannot strand `starting` forever (CAIRN-2548): the run terminalizes,
-    /// its link drops, and its ordinal journals a failure so the workflow
-    /// replay resolves it as null. Recovery runs in the real order, behind the
-    /// stale-run sweep that settles the run first.
     #[tokio::test]
     async fn startup_fails_an_orphaned_undelivered_call() {
         use crate::workflow_journal::{self, CallLink, JournalStatus};
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "workflow").await;
-        // Make `call-run` an undelivered, in-flight call: reset it to `starting`
-        // and record its journal link, as a live workflow call would.
         db.execute(
             "UPDATE runs SET status = 'starting' WHERE id = 'call-run'",
             (),
@@ -2038,7 +1660,6 @@ mod restart_call_tests {
         .await
         .unwrap();
 
-        // The run was stamped at t=1, so it predates this boot.
         crate::runs::queries::reconcile_stale_runs(
             &orch,
             orch.services.emitter.as_ref(),
@@ -2051,13 +1672,10 @@ mod restart_call_tests {
         )
         .await;
 
-        // Terminalized, not stranded.
         assert_eq!(
             run_status_now(&db, "call-run").await.as_deref(),
             Some("crashed")
         );
-        // Link dropped and the ordinal journaled as a failure -> the workflow
-        // replay resolves this call as null instead of hanging.
         assert!(workflow_journal::load_call_link(&db, "call-run")
             .await
             .unwrap()
@@ -2069,9 +1687,6 @@ mod restart_call_tests {
         assert_eq!(entry.status, JournalStatus::Failure);
     }
 
-    /// A delivered call (no `workflow_call` link) is untouched by the startup
-    /// sweep — only undelivered in-flight calls are failed, so a call the replay
-    /// will re-issue is never pre-emptively killed.
     #[tokio::test]
     async fn startup_leaves_calls_without_a_link_untouched() {
         let (orch, db) = orch_with_db().await;
@@ -2089,16 +1704,12 @@ mod restart_call_tests {
         )
         .await;
 
-        // No link -> not in the undelivered set -> left exactly as-is.
         assert_eq!(
             run_status_now(&db, "call-run").await.as_deref(),
             Some("starting")
         );
     }
 
-    // ---- Call admission rows outliving their runs (cairn/5336) ------------
-
-    /// Base rows every call-admission scenario hangs its calls off.
     async fn seed_call_project(db: &LocalDb) {
         db.execute_script(
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1);
@@ -2117,9 +1728,6 @@ mod restart_call_tests {
         serde_json::to_string(&prepared).unwrap()
     }
 
-    /// One call: its job, session, run (`run_status`, created long past the
-    /// stale-run grace) and its admission row in `state` with its prepared
-    /// payload, exactly as `start_call_run` persists them.
     async fn seed_call_admission(
         db: &LocalDb,
         run: &str,
@@ -2166,10 +1774,6 @@ mod restart_call_tests {
         );
     }
 
-    /// A call waiting minutes for its promoter to reach process registration is
-    /// covered by its row however long it waits; once the row is `active` and
-    /// no handle stands behind it, the run IS stale, and settling it releases
-    /// the row instead of leaving it to hold a lane unit forever.
     #[tokio::test]
     async fn a_waiting_call_row_is_cover_and_an_active_one_without_a_process_is_reaped_and_released(
     ) {
@@ -2203,8 +1807,7 @@ mod restart_call_tests {
             4,
         )
         .await;
-        // Its own lane, so the slot its release frees promotes nothing: a
-        // promoted call here would try to spawn a real CLI and fail its run.
+        // WHY: Isolate this lane so closing its lease cannot spawn a real CLI from the test.
         db.execute(
             "UPDATE runtime_admission_requests SET resource_lane='isolated' WHERE request_id='call-admission:call-active'",
             (),
@@ -2212,8 +1815,6 @@ mod restart_call_tests {
         .await
         .unwrap();
 
-        // Every run was created at t=1, far past the grace, and none has a
-        // handle. Only the active one lacks a claim.
         assert_eq!(crate::runs::reap::reap_stale_runs(&orch), 1);
         for run in ["call-queued", "call-leased", "call-starting"] {
             assert_eq!(
@@ -2230,9 +1831,6 @@ mod restart_call_tests {
         assert_eq!(admission_state(&db, "call-queued").await, "queued");
     }
 
-    /// The incident's step 5: the run was settled while its process was still
-    /// spawning, so the process's real exit reaches `finalize_run` as a
-    /// re-entry. It must still release the row and stop the process.
     #[tokio::test]
     async fn finalizing_an_already_crashed_call_still_releases_its_row_and_stops_its_process() {
         let (orch, db) = orch_with_db().await;
@@ -2263,7 +1861,6 @@ mod restart_call_tests {
         );
     }
 
-    /// Settling a run withdraws its queued call row in the same write.
     #[tokio::test]
     async fn settling_a_stale_run_cancels_its_queued_call_row() {
         let (_orch, db) = orch_with_db().await;
@@ -2290,12 +1887,6 @@ mod restart_call_tests {
         assert_eq!(admission_state(&db, "call-run").await, "cancelled");
     }
 
-    /// The host state cairn/5336 measured, seeded exactly, heals in one boot
-    /// pass: active rows whose run crashed are released and their processes
-    /// stopped (a registered warm one through its handle, an unregistered one
-    /// by the session id in its argv), a queued row whose run crashed is
-    /// cancelled, an earlier boot's lease is released, and a call this boot
-    /// already leased is left alone.
     #[tokio::test]
     async fn boot_recovery_heals_call_rows_whose_runs_are_over_and_stops_their_processes() {
         use crate::agent_process::orphan::RecordingProcessTable;
@@ -2366,12 +1957,6 @@ mod restart_call_tests {
         );
     }
 
-    /// A workflow call whose process died with the previous host, recovered in
-    /// the real startup order: the stale-run sweep settles its run `crashed`
-    /// first, then call recovery runs. The call must still end the way any
-    /// crashed call does (its ordinal journaled as a failure so the workflow
-    /// replay resolves it as `null`, its `workflow_call` link dropped) and its
-    /// admission row must be closed, whether the run was `starting` or `live`.
     #[tokio::test]
     async fn boot_recovery_after_the_stale_run_sweep_still_fails_an_orphaned_workflow_call() {
         use crate::agent_process::orphan::RecordingProcessTable;
@@ -2394,8 +1979,6 @@ mod restart_call_tests {
             )
             .await
             .unwrap();
-            // Every call is wrapped in a pre-materialized CallTool packet; it
-            // is what lets the sweep's turnless-call reducer fail the job.
             let packet = crate::execution::delegation::create_call_packet(
                 crate::execution::delegation::CreateCallPacketInput {
                     parent_job_id: "j-wf",
@@ -2442,7 +2025,6 @@ mod restart_call_tests {
             .await
             .unwrap();
 
-            // Seeded runs are stamped at t=1, so they predate this boot.
             crate::runs::queries::reconcile_stale_runs(
                 &orch,
                 orch.services.emitter.as_ref(),
@@ -2479,8 +2061,6 @@ mod restart_call_tests {
                 "a {run_status} call's job ends terminal"
             );
 
-            // A second pass has nothing left to journal: the link was the only
-            // thing that made the call recoverable, and it is gone.
             fail_orphaned_calls_on_startup(&orch, Arc::new(RecordingProcessTable::default())).await;
             assert!(workflow_journal::list_undelivered_call_run_ids(&db)
                 .await
@@ -2516,9 +2096,6 @@ mod restart_call_tests {
         .flatten()
     }
 
-    /// The periodic sweep heals the same state without a restart, and a lane
-    /// whose dead rows held every unit admits again: a queued row whose run
-    /// crashed is closed by the promoter rather than launched.
     #[tokio::test]
     async fn the_sweep_releases_dead_rows_and_promotion_never_launches_a_settled_run() {
         let (orch, db) = orch_with_db().await;
@@ -2535,7 +2112,6 @@ mod restart_call_tests {
         register_call_process(&orch, "dead-warm");
         seed_call_admission(&db, "dead-queued", "crashed", "queued", None, 2).await;
 
-        // Promotion alone reaches the queued row first: it must close it.
         promote_call_lanes(&orch);
         assert_eq!(admission_state(&db, "dead-queued").await, "cancelled");
         assert_eq!(orch.process_state.has_process("dead-queued"), Some(false));
@@ -2550,10 +2126,6 @@ mod restart_call_tests {
         );
     }
 
-    /// The call lane's claim parked in the database: triggers fold into the
-    /// running pass instead of claiming beside it, and its rerun claims the
-    /// call enqueued after its own claim was taken. The call's run is already
-    /// over, so the claim closes it rather than launching a process.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_parked_call_claim_folds_every_trigger_and_its_rerun_claims_what_they_enqueued() {
         use crate::execution::jobs::parked_writes::{
@@ -2613,8 +2185,6 @@ mod restart_call_tests {
         assert_eq!(waiting_from(&db, "runtime_admission.rs"), 0);
     }
 
-    /// Records, as each call's backend start begins, whether its lease is
-    /// already registered for renewal.
     struct RenewalProbe {
         seen: Arc<std::sync::Mutex<Vec<bool>>>,
     }
@@ -2644,7 +2214,6 @@ mod restart_call_tests {
             orch: &Orchestrator,
             _admitted: crate::backends::Admitted,
         ) -> Result<(), String> {
-            // seed_call_admission writes generation 1; the lease makes it 2.
             let registered = orch
                 .admission_renewal
                 .is_registered(&format!("call-admission:{}", config.run_id), 2);
@@ -2660,8 +2229,6 @@ mod restart_call_tests {
         }
     }
 
-    /// A call's lease is renewed from before its backend start, as an
-    /// ordinary launch's is, so a start that waits minutes keeps its lease.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_call_lease_is_registered_for_renewal_before_its_backend_starts() {
         let (orch, db) = orch_with_db().await;
@@ -2692,10 +2259,6 @@ mod restart_call_tests {
         assert_eq!(admission_state(&db, "call-run").await, "active");
     }
 
-    /// The call lane's form of the ordinary lane's pipe-floor handback test:
-    /// a call whose lease the floor overtook goes back to the queue, its
-    /// start's re-promotion is refused at the claim, and it starts once the
-    /// floor clears.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_call_handed_back_at_the_pipe_floor_is_not_leased_again_until_the_floor_clears() {
         use crate::execution::jobs::parked_writes::{
@@ -2745,7 +2308,6 @@ mod restart_call_tests {
         release.add_permits(1);
         holder.await.unwrap();
         pass.await.unwrap();
-        // seed_call_admission writes generation 1; the one lease made it 2.
         assert_eq!(lease().await, ("queued".to_string(), 2));
 
         let writes = db.write_transaction_count();
@@ -2761,14 +2323,10 @@ mod restart_call_tests {
         assert_eq!(starts.lock().unwrap().len(), 1);
     }
 
-    /// cairn/6017: the call lane's last decision is named beside the ordinary
-    /// lane of the same name. A call held back so queued sessions keep room
-    /// says how much room it left them; once it leases, it reads as admitted.
     #[tokio::test]
     async fn the_session_admission_section_names_a_held_call_with_its_room_and_a_leased_one_as_admitted(
     ) {
         use crate::agent_process::memory::SystemMemory;
-        // 16 GiB total, 4 GiB available: a 2 GiB reserve and 2 GiB of headroom.
         let orch = orch_with_db_and_probe(Some(SystemMemory {
             total: 16 << 30,
             available: 4 << 30,
@@ -2777,8 +2335,6 @@ mod restart_call_tests {
         let db = orch.db.local.clone();
         seed_call_project(&db).await;
         seed_call_admission(&db, "call-run", "starting", "queued", None, 1).await;
-        // Two ordinary sessions queued on `claude-cli` in the private
-        // workspace: the call (1 GiB) must leave 1 GiB for each of them.
         for n in 1..=2 {
             db.execute_script(format!(
                 "INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,state,lease_owner,lease_generation,lease_expires_at,created_at,updated_at)
@@ -2794,8 +2350,6 @@ mod restart_call_tests {
             .unwrap()
             .is_none());
 
-        // One session leaves the queue: the call now fits beside the room it
-        // still keeps for the other.
         db.execute(
             "UPDATE runtime_admission_requests SET state='cancelled' WHERE request_id='session-2'",
             (),

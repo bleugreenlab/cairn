@@ -1,29 +1,3 @@
-//! What this host can observe of a job's work, as opposed to what its rows say.
-//!
-//! A job's status and its turn's state are labels written at a transition
-//! (tenet 785): they record what was last decided, not what is running now. A
-//! job left `running` behind a turn whose process died reads exactly like one
-//! mid-turn. Everything that has to know whether work is actually under way
-//! (the node summary and the unowned-running
-//! sweep) reads it here, from evidence:
-//!
-//! - **A process.** This host's registry holds an agent handle for the job's
-//!   session, parked warm or serving, or a bound workflow runtime for its run.
-//! - **A launch in flight.** A launch owns a job from admission until its
-//!   process registers: first through the in-memory launch claim, then, once
-//!   the launch is durably enqueued, through its admission row (the reaper's
-//!   reading, `crate::runs::reap`).
-//! - **An advance in flight.** Before any launch, a job is owned on its way by
-//!   this host: an execution started or released this boot whose advance this
-//!   process carries, a durable `advance_dag` outbox entry a restart replays,
-//!   or a `running` claim advancement made this boot
-//!   ([`cairn_core_base::jobs::queries::claim_predates_boot`]) that prepares it.
-//! - **A run row that still reads live.** On its own this is not liveness: with
-//!   no process behind it, liveness is unknown since that row's last update.
-//!
-//! [`Liveness`] is the reading of the first and third; the policy of what to do
-//! about it (continue, report, count, render) belongs to each caller.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -31,30 +5,22 @@ use crate::agent_process::process::AgentProcessState as ProcessState;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Whether the provider behind a job's session is alive, as this host can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Liveness {
-    /// This host holds the session's process, parked warm between turns.
     Alive { run_id: String },
-    /// This host holds the session's process and it is serving something.
     Busy,
-    /// No process, and no run of the job claims to be live.
     Dead,
-    /// No process, yet a run row still reads live; `since` is its last update.
     Unknown { since: i64 },
 }
 
-/// What this host's process registry holds for a job.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum ProcessReading {
     #[default]
     Absent,
-    /// An agent handle for the job's session, parked warm.
-    Warm { run_id: String },
-    /// An agent handle serving a turn or awaiting the host, or a bound
-    /// workflow runtime.
+    Warm {
+        run_id: String,
+    },
     Serving,
-    /// The registry could not be inspected. Not evidence that nothing runs.
     Unreadable,
 }
 
@@ -64,8 +30,6 @@ impl ProcessReading {
     }
 }
 
-/// The one reading of liveness: a process first, then a run row that still
-/// reads live, whose last update is when liveness became unknown.
 pub(crate) fn liveness(process: &ProcessReading, live_run_since: Option<i64>) -> Liveness {
     match process {
         ProcessReading::Warm { run_id } => Liveness::Alive {
@@ -79,7 +43,6 @@ pub(crate) fn liveness(process: &ProcessReading, live_run_since: Option<i64>) ->
     }
 }
 
-/// The agent handle this host holds for `session_id`.
 pub(crate) fn session_process(processes: &ProcessState, session_id: &str) -> ProcessReading {
     match processes.find_process_by_session(session_id) {
         Some(run_id) if processes.is_warm(&run_id) => ProcessReading::Warm { run_id },
@@ -88,11 +51,7 @@ pub(crate) fn session_process(processes: &ProcessState, session_id: &str) -> Pro
     }
 }
 
-/// The last update of job `j`'s newest run that still reads live, or NULL.
-/// Expects a `jobs` row aliased `j`; seeks `idx_runs_job_id`. Written as
-/// `ORDER BY .. LIMIT 1`, not `MAX`, because the planner flattens an aggregate
-/// subquery inside a join into a walk of every run, where this form stays a
-/// per-job seek.
+// WHY: The query planner flattens MAX in the joined subquery into a scan; ORDER BY/LIMIT keeps the per-job index seek.
 macro_rules! live_run_since_sql {
     () => {
         "(SELECT live_run.updated_at FROM runs live_run
@@ -107,7 +66,6 @@ const LIVE_RUN_SINCE_SQL: &str = concat!(
     " FROM jobs j WHERE j.id = ?1"
 );
 
-/// The liveness of `job_id`'s provider on `session_id`, read now.
 pub(crate) async fn read_liveness(
     processes: &ProcessState,
     db: &LocalDb,
@@ -128,26 +86,9 @@ pub(crate) async fn read_liveness(
     Ok(liveness(&process, since))
 }
 
-/// Executions whose advance is durably owed: an `advance_dag` outbox entry not
-/// yet done. Seeks `idx_effect_outbox_kind_dedupe`.
 pub(crate) const ADVANCING_EXECUTIONS_SQL: &str = "SELECT DISTINCT dedupe_key FROM effect_outbox
       WHERE kind = 'advance_dag' AND state IN ('pending', 'running')";
 
-/// One observation of the work this host can see, taken once per decision or
-/// pass and carried across every job it classifies.
-///
-/// The launch evidence is captured when the observation is read, the claims
-/// before the admission rows; each process is looked up later, as each job is
-/// classified. A launch takes each stage before letting go of the one before
-/// (its claim until its admission row commits, its row until its process
-/// registers), so one read in that order always catches it at some stage and
-/// it never reads as free capacity. The owed advances are read before any job
-/// row too: an advance claims its jobs before its entry is done, so a row read
-/// later shows either the entry's job still pending or the claim it made.
-///
-/// A job's own launch lock is deliberately not evidence: admission decides a
-/// job's start while holding that lock, and would read the job as its own
-/// launch.
 #[derive(Clone)]
 pub struct WorkObserver {
     processes: Option<Arc<ProcessState>>,
@@ -157,8 +98,6 @@ pub struct WorkObserver {
     boot_at: i64,
 }
 
-/// A live, non-owning source for projections whose rebuild outlives a request.
-/// It observes afresh on every read without keeping the runner or its caches alive.
 pub(crate) struct WorkObserverSource {
     db: Weak<cairn_core_base::db::DbState>,
     processes: Weak<ProcessState>,
@@ -191,15 +130,14 @@ impl WorkObserverSource {
             .claims
             .upgrade()
             .ok_or("work observer launch claims are gone")?;
+        // WHY: Read claims before admission rows and processes after both to catch launches as ownership moves forward.
         let claimed_jobs = claims
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .keys()
             .cloned()
             .collect();
-        // One connection for both durable facts: this read runs under the
-        // admission lock, where each extra checkout is a wait every decision
-        // queued behind it shares.
+        // WHY: Reuse one checkout because this observation can run under the admission lock.
         let (admitted_runs, advancing_executions) = db
             .local
             .read(|conn| {
@@ -227,14 +165,10 @@ impl WorkObserverSource {
 }
 
 impl WorkObserver {
-    /// Read this host's launch evidence in acquisition order, then its owed
-    /// advances. Admission rows and the outbox are runner-local, so they come
-    /// from this host's own database whichever database the jobs live in.
     pub async fn read(orch: &Orchestrator) -> Result<Self, String> {
         orch.work_observer_source().read().await
     }
 
-    /// An observation that sees no process, no launch and no owed advance.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn nothing() -> Self {
         Self {
@@ -252,9 +186,6 @@ impl WorkObserver {
         self
     }
 
-    /// Read a job's process, launch and run evidence in the caller's snapshot.
-    /// A launch claim is busy work even before its run exists. Missing jobs
-    /// cannot prove a caller dead.
     pub async fn job_conn(
         &self,
         conn: &cairn_core_base::storage::TrackedConnection,
@@ -326,21 +257,6 @@ impl WorkObserver {
         ))
     }
 
-    /// Whether a job with no turn is still owned on its way to a launch:
-    ///
-    /// - `pending`: its execution's advance is owed in the outbox, or the job
-    ///   was minted this boot (`began_at`, when a start or release created it)
-    ///   in an execution that has run no turn yet, so this process carries its
-    ///   first advance;
-    /// - `running`: a claim advancement recorded this boot (`claimed_at` at or
-    ///   after the boot) whose launch has not ended without a turn. A claim
-    ///   with no recorded time is no evidence of this boot's launch.
-    ///   ([`cairn_core_base::jobs::queries::claim_predates_boot`] reads the other side of
-    ///   the same line for display, where a missing time reads as preparing.)
-    ///
-    /// A predecessor host's claim, a failed launch, a pending node behind
-    /// predecessors that ran, and an execution from an earlier boot nothing
-    /// will advance are owned by nothing, whatever their label says.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn placed_for_launch(
         &self,
@@ -361,7 +277,6 @@ impl WorkObserver {
         }
     }
 
-    /// An observation that sees a launch claimed for each of `jobs`.
     #[cfg(test)]
     pub(crate) fn launching<'a>(jobs: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
@@ -370,8 +285,6 @@ impl WorkObserver {
         }
     }
 
-    /// Whether a launch for `job_id` is between admission and its process:
-    /// claimed in memory, or durably admitted on one of `runs`.
     pub(crate) fn launch_in_flight(&self, job_id: &str, runs: &[Option<&str>]) -> bool {
         self.claimed_jobs.contains(job_id)
             || runs
@@ -380,8 +293,6 @@ impl WorkObserver {
                 .any(|run| self.admitted_runs.contains(*run))
     }
 
-    /// The process this host holds for a job: an agent handle for its
-    /// session, else any process (agent or workflow runtime) for one of `runs`.
     pub(crate) fn process(
         &self,
         session_id: Option<&str>,

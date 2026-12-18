@@ -1,56 +1,20 @@
-//! Installation and launch of a message replacement: the job-lifecycle half of
-//! [`crate::messages::replacement`].
-//!
-//! Installation is one owning-database transaction. It mints the successor
-//! Cairn session (linked to its predecessor), the pending successor turn, a
-//! normal `starting` run, the physical corrected `user` event on that run, the
-//! event's delivery-ledger row, and the journal's `installed` stage. Nothing
-//! about the provider is touched there: the continuation was prepared while the
-//! operation was reserved.
-//!
-//! The installed operation is the job's durable launch intent. Whichever launch
-//! takes its pending turn (the one that follows installation, a held resume, or
-//! boot recovery) finds it here, adopts the pre-allocated run instead of
-//! inserting another, and delivers the corrected message with the persisted
-//! continuation. Until that turn starts, the run counts as a launch claim (see
-//! `message_replacements::installed_launch_run_ids_conn`), so neither the
-//! stale-run reaper nor the boot sweep settles it.
-
 use super::*;
 use cairn_db::storage::message_replacements::{
     self as journal, ReplacementConflict, ReplacementOperation,
 };
 use cairn_session::agent_process::stream::TranscriptJson as _;
 
-/// How the successor session reaches the context before the cut, chosen while
-/// the operation was reserved. Every arm is safe to launch more than once: no
-/// launch re-applies a rewind or resumes a conversation that still holds the
-/// abandoned suffix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ReplacementContinuation {
-    /// The provider conversation was rewound to just before the message, and
-    /// the cut is durable (Codex). The Codex backend decides at the actual
-    /// start of the prepared run ([`native_start_for_run`]): the first start
-    /// in the boot that prepared it resumes the rewound conversation; any
-    /// other start (a retry, a restart, another run) is a fresh conversation
-    /// from `fallback_seed`, since the corrected message may already have
-    /// reached the provider.
     Native {
         #[serde(rename = "conversationId")]
         conversation_id: String,
         #[serde(rename = "fallbackSeed")]
         fallback_seed: String,
-        /// The boot that applied the rewind. A missing value never matches.
         #[serde(rename = "preparedBoot", default)]
         prepared_boot: i64,
     },
-    /// A Claude process was opened at the rewind while the operation was
-    /// reserved and is held, without input, for the successor run `run_id`
-    /// ([`crate::backends::claude_held`]). Its cut lands only with the first
-    /// message into that process, so the backend adopts it when the run
-    /// actually starts; when it is gone, the launch is a fresh conversation
-    /// from `fallback_seed`, composed while reserved.
     Held {
         #[serde(rename = "runId")]
         run_id: String,
@@ -58,8 +22,10 @@ pub(crate) enum ReplacementContinuation {
         #[serde(rename = "fallbackSeed")]
         fallback_seed: String,
     },
-    /// A fresh provider conversation seeded from active history before the cut.
-    Cold { reason: String, seed: String },
+    Cold {
+        reason: String,
+        seed: String,
+    },
 }
 
 impl ReplacementContinuation {
@@ -70,15 +36,6 @@ impl ReplacementContinuation {
         }
     }
 
-    /// The provider start a launch of the installed successor `session_id`
-    /// makes, and the seed the launch delivers and records when that start is
-    /// fresh. A held rewind is shaped as a fresh conversation, never a resume
-    /// or a second rewind. When the launch starts the exact run the
-    /// continuation was prepared for (`starts_prepared_run`), it carries no
-    /// seed: the backend decides at the actual start (adopting the held Claude
-    /// process, or claiming the one native Codex start) or prepends the
-    /// recorded seed itself, and records which. Any other launch of the turn
-    /// is seeded here like a cold replacement.
     pub(crate) fn launch_start(
         self,
         session_id: &str,
@@ -118,8 +75,6 @@ pub(crate) struct Installed {
     pub(crate) event_id: String,
 }
 
-/// Install `operation` (already prepared) in one transaction. A conflict is
-/// returned before anything is written. The caller holds the job's launch lock.
 pub(crate) async fn install(
     db: &LocalDb,
     operation: &ReplacementOperation,
@@ -180,8 +135,6 @@ pub(crate) async fn install(
                 TurnStartReason::FollowUp,
             )
             .await?;
-            // The new run belongs to the same issue and project as every run of
-            // this job; the target's own run is the one certainly present.
             let mut rows = conn
                 .query(
                     "SELECT issue_id, project_id FROM runs WHERE id = ?1",
@@ -252,8 +205,6 @@ pub(crate) async fn install(
                 },
             )
             .await?;
-            // Validated above in this same transaction, so a conflict here is a
-            // broken invariant; failing rolls every write above back.
             if let Err(conflict) = journal::install_conn(
                 conn,
                 &journal::InstallRecord {
@@ -271,8 +222,6 @@ pub(crate) async fn install(
                     conflict.code()
                 )));
             }
-            // Advance delivery identity only after the journal validates the
-            // original target. Both writes remain in this transaction.
             cairn_db::operator_deliveries::record_replacement_conn(
                 conn,
                 &target,
@@ -297,27 +246,13 @@ pub(crate) async fn install(
     .map_err(|error| error.to_string())
 }
 
-/// What a launch of an installed replacement's pending turn delivers.
 pub(crate) struct ReplacementLaunch {
-    /// The pre-allocated run, when it is still `starting` and can be adopted.
     pub(crate) run_id: Option<String>,
-    /// The effects notice as generated context, then the corrected text, then
-    /// any operator message delivered after it into the recovered chain.
     pub(crate) message: String,
     pub(crate) continuation: ReplacementContinuation,
-    /// No launch carrying the correction is known to have reached the model
-    /// (a host restart cut it off, or admission withdrew it): the conversation
-    /// that may hold it unanswered is never resumed, so this launch starts a
-    /// fresh one, on a successor session, from the recorded safe prefix.
     pub(crate) recovered: bool,
 }
 
-/// Whether the boot restart pass, resuming `restart_turn_id` (the head it
-/// compare-and-set under the job's launch lock), owes the job an installed
-/// correction its interrupted chain left unanswered. When it does, the
-/// follow-up is created as a correction-recovery turn, which owns the
-/// correction durably from its first row. A chain past its bound is an error,
-/// so the launch is refused before any turn is created.
 pub(crate) fn owed_by_restart(
     db: &Arc<LocalDb>,
     job_id: &str,
@@ -337,8 +272,6 @@ pub(crate) fn owed_by_restart(
     })
     .and_then(|binding| match binding {
         Some(journal::CorrectionBinding::Current(_)) => Ok(true),
-        // The edit's own stop settles this head; the chain keeps its
-        // ownership, so nothing launches over it meanwhile.
         Some(journal::CorrectionBinding::Blocked) => Err(RECOVERY_BLOCKED.to_string()),
         Some(journal::CorrectionBinding::Stale) | None => Ok(false),
     })
@@ -347,9 +280,6 @@ pub(crate) fn owed_by_restart(
 const RECOVERY_BLOCKED: &str =
     "An edit is reserved on this job; its unanswered correction is recovered once the edit settles.";
 
-/// Cancel the job's pending correction-recovery head when its correction is no
-/// longer the job's current history, so the launch that found it continues
-/// from a fresh turn. A current or blocked recovery head is left alone.
 pub(crate) fn settle_stale_recovery_head(db: &Arc<LocalDb>, job_id: &str) -> Result<(), String> {
     let db = db.clone();
     let job_id = job_id.to_string();
@@ -407,20 +337,6 @@ pub(crate) fn settle_stale_recovery_head(db: &Arc<LocalDb>, job_id: &str) -> Res
     })
 }
 
-/// The replacement a launch of `turn_id` must deliver, if the turn is an
-/// installed operation's pending successor, or a pending correction-recovery
-/// turn whose chain still binds the job's current correction
-/// ([`journal::correction_for_pending_turn_conn`], revalidated on every
-/// launch that takes it).
-///
-/// A launch already queued for admission carries the corrected message in its
-/// prepared packet, so a second launch of the same turn is refused rather than
-/// delivering it twice. The admission ledger is runner-local.
-///
-/// A held Claude continuation whose prepared run is no longer `starting` is
-/// launched on another run, so the process held for the prepared run is
-/// retired here ([`crate::backends::claude_held::retire_unused`]), after the
-/// read and only under its exact key.
 pub(crate) fn launch_for_turn(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -447,9 +363,6 @@ pub(crate) fn launch_for_turn(
                         let session = operation.new_session_id.clone();
                         return Ok(Ok(Some((operation, Vec::new(), adoptable, false, session))));
                     }
-                    // A recovery turn owns its correction: one that cannot be
-                    // delivered now is refused, never continued ordinarily
-                    // over a conversation that may hold it unanswered.
                     Ok(match journal::correction_for_pending_turn_conn(conn, &turn_id).await? {
                         None => Ok(None),
                         Some(journal::CorrectionBinding::Current(recovered)) => {
@@ -535,8 +448,6 @@ pub(crate) fn launch_for_turn(
     Ok(Some(launch))
 }
 
-/// What an installed replacement delivers: the effects notice as generated
-/// context, then the corrected text.
 fn delivered_message(operation: &ReplacementOperation) -> Result<String, String> {
     let source: cairn_db::operator_deliveries::OperatorSource =
         serde_json::from_str(&operation.replacement_payload)
@@ -559,9 +470,6 @@ fn continuation_of(
         .map_err(|error| format!("replacement continuation is unreadable: {error}"))
 }
 
-/// The held start of `run_id`, read when its process actually starts: present
-/// only when the run is an installed replacement's successor whose
-/// continuation is a held Claude rewind for exactly this run.
 pub(crate) fn held_start_for_run(
     db: &Arc<LocalDb>,
     run_id: &str,
@@ -598,12 +506,6 @@ pub(crate) fn held_start_for_run(
     })
 }
 
-/// Retire the Claude process held for `run_id` once that run reads durably
-/// terminal: a prepared successor run that ended without starting (a Stop of
-/// its pending turn, a failed launch) can never adopt it. Only the installed
-/// operation whose held continuation names exactly this run is retired, under
-/// its full key; an adopted process is no longer held, so this is a no-op for
-/// it, as for every ordinary run. Reads outside any transaction.
 pub(crate) fn retire_held_for_terminal_run(orch: &Orchestrator, run_id: &str) {
     let found = {
         let dbs = orch.db.clone();
@@ -665,11 +567,6 @@ pub(crate) fn retire_held_for_terminal_run(orch: &Orchestrator, run_id: &str) {
     }
 }
 
-/// Record what the actual start of a held replacement's successor did, on its
-/// turn: an adopted process continues the rewound conversation in a new
-/// process; a lost one started fresh from the recorded seed, stored as the
-/// turn's `user:seed` event (never an operator delivery). Reads and writes
-/// nothing of the installed operation, which is immutable.
 pub(crate) fn record_held_start(
     orch: &Orchestrator,
     start: &crate::backends::claude_held::HeldReplacementStart,
@@ -691,14 +588,6 @@ pub(crate) fn record_held_start(
     )
 }
 
-/// The boundary, and for a fresh start the seed, of an installed
-/// replacement's successor whose backend decided its own start.
-///
-/// Idempotent per (operation, run, outcome): a start that fails after
-/// recording and is retried on the same run with the same outcome writes
-/// nothing more. Both rows land in one transaction, so a start never leaves a
-/// boundary without its seed. A retry that reaches the other outcome is a
-/// different start and records its own boundary.
 #[allow(clippy::too_many_arguments)]
 fn record_prepared_start(
     orch: &Orchestrator,
@@ -756,7 +645,6 @@ fn record_prepared_start(
     Ok(())
 }
 
-/// What one actual start of a prepared successor decided.
 struct PreparedStart<'a> {
     operation_id: &'a str,
     backend: &'a str,
@@ -768,8 +656,6 @@ struct PreparedStart<'a> {
     native: bool,
 }
 
-/// The id of the `kind` row `start` records, fixed by its operation, run and
-/// outcome: the same start always names the same rows.
 fn prepared_start_event_id(start: &PreparedStart<'_>, kind: &str) -> String {
     use sha2::{Digest, Sha256};
     let outcome = if start.native { "native" } else { "fallback" };
@@ -851,7 +737,6 @@ fn prepared_start_events(start: &PreparedStart<'_>, now: i32) -> Vec<EventInsert
     events
 }
 
-/// Insert each of `events` whose id is not already stored; how many landed.
 async fn insert_absent_events_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     events: &[EventInsert],
@@ -874,9 +759,6 @@ async fn insert_absent_events_conn(
     Ok(inserted)
 }
 
-/// The native start of `run_id`, read when its process actually starts:
-/// present only when the run is the prepared successor of an installed
-/// replacement whose continuation is a native rewind.
 #[derive(Debug, Clone)]
 pub(crate) struct NativeReplacementStart {
     pub(crate) operation_id: String,
@@ -886,6 +768,7 @@ pub(crate) struct NativeReplacementStart {
     pub(crate) prepared_boot: i64,
 }
 
+// WHY: Only the prepared run may claim the rewound Codex conversation, once; a retry must not resume a suffix the first attempt may have changed.
 pub(crate) fn native_start_for_run(
     db: &Arc<LocalDb>,
     run_id: &str,
@@ -923,12 +806,6 @@ pub(crate) fn native_start_for_run(
     })
 }
 
-/// Whether this actual start of `run_id` in boot `boot_at` is the one that
-/// may resume the rewound conversation: the boot that applied the rewind, and
-/// the first start to claim it. Claiming before the process opens means a
-/// start that fails afterwards leaves every later start fresh, even though the
-/// corrected message may never have been sent: a fresh start from the safe
-/// prefix is always correct, a second resume is not.
 pub(crate) fn claim_native_start(
     db: &Arc<LocalDb>,
     start: &NativeReplacementStart,
@@ -953,11 +830,6 @@ pub(crate) fn claim_native_start(
     })
 }
 
-/// The decision the actual start of `run_id` makes about a native
-/// replacement: `None` unless the start is the unseeded resume of the rewound
-/// thread the launch shapes for the prepared run (a launch that already chose
-/// the fresh, seeded start is left as it is); otherwise the start and whether
-/// it claimed the one native resume.
 pub(crate) fn decide_native_start(
     db: &Arc<LocalDb>,
     run_id: &str,
@@ -976,7 +848,6 @@ pub(crate) fn decide_native_start(
     Ok(Some((native, claimed)))
 }
 
-/// Record what the actual start of a native replacement's successor did.
 pub(crate) fn record_native_start(
     orch: &Orchestrator,
     start: &NativeReplacementStart,
@@ -999,15 +870,8 @@ pub(crate) fn record_native_start(
     )
 }
 
-/// Only Claude holds a prepared process across installation.
 const CLAUDE_HELD_BACKEND: &str = "claude";
 
-/// The open-only launch of the process a reserved Claude rewind holds for the
-/// successor run `run_id`, from the original launch alone: the replaced
-/// response's run's own recorded system prompt, the job's home, residence,
-/// model and agent settings, and the predecessor session's pinned account.
-/// Nothing here reads the abandoned suffix or a current seed, and no row is
-/// written; the bearer is minted for `run_id`, the run installation creates.
 pub(crate) fn held_open_config(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -1106,7 +970,6 @@ pub(crate) fn held_open_config(
             mcp_bearer: Some(bearer),
             identity: Some(identity),
             one_shot_prompt: None,
-            // The recorded segments are the prompt; nothing is re-assembled.
             prompt_profile: Default::default(),
             system_prompt_content: None,
             system_prompt_dynamic_tail: None,
@@ -1116,10 +979,6 @@ pub(crate) fn held_open_config(
     ))
 }
 
-/// The job's current session when its context was built for the newest
-/// installed correction and no model is known to have received it
-/// ([`journal::unproven_replacement_context_conn`]); an ordinary launch then
-/// rebuilds from active history rather than resuming it.
 pub(crate) fn unproven_replacement_context(
     db: &Arc<LocalDb>,
     job_id: &str,
@@ -1138,10 +997,6 @@ pub(crate) fn unproven_replacement_context(
 
 pub(crate) const UNPROVEN_COMPACT_REFUSAL: &str = "This conversation was rebuilt for a corrected message that no reply has confirmed yet, so it cannot be compacted. Send a message first; compact after the agent answers.";
 
-/// Refuse an operator compaction while the job's current session holds a
-/// correction's context no model is known to have received: a compaction
-/// commits its own boundary and seed, which cannot carry that context safely.
-/// A lineage that cannot be read refuses too.
 pub(crate) fn refuse_unproven_correction_context(
     db: &Arc<LocalDb>,
     job_id: &str,
@@ -1152,8 +1007,6 @@ pub(crate) fn refuse_unproven_correction_context(
     }
 }
 
-/// Whether a native continuation may have been changed by a replacement that
-/// never installed; the next ordinary launch must then rebuild cold.
 pub(crate) fn provider_continuation_unsafe(
     db: &Arc<LocalDb>,
     job_id: &str,
@@ -1201,10 +1054,6 @@ mod continuation_tests {
         .unwrap()
     }
 
-    // A held rewind lives only in the runner that prepared it. Every launch of
-    // its turn, after a restart or admission delay included, is shaped as a
-    // fresh conversation from the seed recorded while reserved: never a resume
-    // of the uncut conversation, never a second rewind.
     #[test]
     fn a_held_rewind_launches_fresh_from_its_recorded_seed() {
         let held = ReplacementContinuation::Held {
@@ -1218,11 +1067,9 @@ mod continuation_tests {
         let fresh = SessionStart::New {
             session_id: "successor".to_string(),
         };
-        // Another run of the turn: seeded here, like a cold replacement.
         let (start, seed) = held.clone().launch_start("successor", false);
         assert_eq!(start, fresh);
         assert_eq!(seed.as_deref(), Some("SAFE PREFIX"));
-        // The held run itself: unseeded, since the backend decides at start.
         let (start, seed) = held.launch_start("successor", true);
         assert_eq!(start, fresh);
         assert!(seed.is_none());
@@ -1236,9 +1083,6 @@ mod continuation_tests {
         }
     }
 
-    // Only a launch of the prepared run may resume the rewound thread, and
-    // even then the backend decides at the actual start; any other launch of
-    // the turn is seeded here.
     #[test]
     fn a_native_rewind_resumes_only_through_its_prepared_run() {
         let (start, seed) = native(7).launch_start("successor", true);
@@ -1252,7 +1096,6 @@ mod continuation_tests {
             }
         );
         assert_eq!(seed.as_deref(), Some("SAFE PREFIX"));
-        // A continuation recorded before the boot was kept never matches one.
         let legacy: ReplacementContinuation = serde_json::from_value(serde_json::json!({
             "kind": "native", "conversationId": "thread", "fallbackSeed": "SAFE PREFIX"
         }))
@@ -1260,10 +1103,6 @@ mod continuation_tests {
         assert_eq!(legacy, native(0));
     }
 
-    // The actual start claims the one native start: only in the boot that
-    // applied the rewind, and only once. A restart before the first start, a
-    // queued launch replayed in a later boot, and a retry after a start that
-    // failed once it had claimed all start fresh from the recorded seed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_native_start_is_claimed_once_in_its_preparing_boot() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("native-actual-start").await);
@@ -1297,7 +1136,6 @@ mod continuation_tests {
             .flatten()
         };
 
-        // Restart before the first start: the rewind's boot is gone.
         let restarted = native_start_for_run(&db, "run-restarted").unwrap().unwrap();
         assert!(!claim_native_start(&db, &restarted, "run-restarted", 7).unwrap());
         assert_eq!(token(&db, "op-restarted"), None);
@@ -1311,17 +1149,12 @@ mod continuation_tests {
             ),
             ("turn-op-native", "thread", "SAFE PREFIX")
         );
-        // A queued launch replayed in a later boot, before any start.
         assert!(!claim_native_start(&db, &start, "run-native", 8).unwrap());
-        // The first start in the preparing boot.
         assert!(claim_native_start(&db, &start, "run-native", 7).unwrap());
         assert_eq!(token(&db, "op-native").as_deref(), Some("7:run-native"));
-        // Its retry after a failed start, in the same boot and run.
         assert!(!claim_native_start(&db, &start, "run-native", 7).unwrap());
         assert_eq!(token(&db, "op-native").as_deref(), Some("7:run-native"));
 
-        // Admission withdrew the prepared run before any backend start, in
-        // the preparing boot: its native start is spent.
         installed(&db, "op-withdrawn", "run-withdrawn", &native(7)).await;
         let spent = {
             let db = db.clone();
@@ -1345,9 +1178,7 @@ mod continuation_tests {
             Some("withdrawn:run-withdrawn")
         );
 
-        // A restart within the same second as the preparing boot: the boot
-        // clock repeats, so only startup's spending of every unused native
-        // start keeps the restarted host from resuming the rewound thread.
+        // WHY: Boot timestamps can tie within a second; startup spending, not the timestamp alone, fences rewind reuse.
         installed(&db, "op-same-second", "run-same-second", &native(7)).await;
         journal::invalidate_native_starts_on_start(&db, 7)
             .await
@@ -1366,11 +1197,6 @@ mod continuation_tests {
         assert_eq!(token(&db, "op-native").as_deref(), Some("7:run-native"));
     }
 
-    // The actual start decides only the unseeded resume of the rewound thread.
-    // A start the launch already shaped fresh and seeded is left alone and
-    // claims nothing, so its seed is delivered once and a later resume of the
-    // prepared run could still claim; a resume of another conversation is not
-    // this replacement's.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_actual_start_decides_only_the_unseeded_native_resume() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("native-start-shape").await);
@@ -1403,9 +1229,6 @@ mod continuation_tests {
         assert!(!claimed, "a second actual start falls back");
     }
 
-    // A start that recorded and then failed is retried on the same run: the
-    // same outcome writes nothing more, in one transaction with its seed. The
-    // other outcome is a different start and records its own boundary.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_retried_prepared_start_records_its_boundary_and_seed_once() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("prepared-start-once").await);
@@ -1457,9 +1280,6 @@ mod continuation_tests {
         assert_eq!(rows("user:seed"), Some(1));
     }
 
-    /// The job, session, run and turn that the fixtures' replacement and event
-    /// rows reference. Every pooled connection enforces foreign keys, so the
-    /// parents must exist.
     async fn seed_job(db: &LocalDb) {
         db.execute_batch(&format!(
             "{}
@@ -1493,11 +1313,6 @@ mod continuation_tests {
         .unwrap();
     }
 
-    // The actual start of the held run reads the installed operation itself,
-    // so a launch that admission delayed or a restart replayed decides the
-    // same way. With no held process in this runner it falls back: a fresh
-    // conversation whose first input is the recorded seed and then the
-    // launch's own composed message, every image kept.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_held_run_that_lost_its_process_starts_from_the_recorded_seed() {
         use crate::agent_process::stdin::{MessageContent, MessageImage};

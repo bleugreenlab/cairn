@@ -1,13 +1,5 @@
 use super::*;
 
-// ============================================================================
-// create_child_task
-// ============================================================================
-
-/// Create a user-initiated child task under a running job.
-///
-/// The child inherits the parent's durable branch coordinate. A new backend session is started
-/// immediately (not via DAG advancement).
 pub fn create_child_task(
     orch: &Orchestrator,
     input: CreateChildTaskInput,
@@ -15,7 +7,6 @@ pub fn create_child_task(
     create_child_task_inner(orch, input, None)
 }
 
-/// The invoke transport has already established the creating operator's identity.
 pub fn create_child_task_attributed(
     orch: &Orchestrator,
     mut input: CreateChildTaskInput,
@@ -24,8 +15,6 @@ pub fn create_child_task_attributed(
 ) -> Result<CreateChildTaskResult, String> {
     if let Some(source) = source {
         source.validate_content(&input.prompt)?;
-        // Titles are reused in system goals and parent censuses. Editable
-        // instructions must have one home, not a second immutable text copy.
         input.description = "Operator task".to_string();
     }
     create_child_task_inner(orch, input, Some((actor, source)))
@@ -39,7 +28,6 @@ fn create_child_task_inner(
         Option<&cairn_db::operator_deliveries::OperatorSource>,
     )>,
 ) -> Result<CreateChildTaskResult, String> {
-    // Resolve the parent job's owning database (a team run lives in its replica).
     let db = run_db({
         let dbs = orch.db.clone();
         let parent_job_id = input.parent_job_id.clone();
@@ -49,7 +37,6 @@ fn create_child_task_inner(
                 .map_err(|e| e.to_string())
         }
     })?;
-    // ---- Load parent job ------------------------------------------------
     let parent_job = run_db(load_job(
         db.clone(),
         input.parent_job_id.clone(),
@@ -60,14 +47,11 @@ fn create_child_task_inner(
     let thread_id = parent_job.thread_id.clone();
     let execution_id = parent_job.execution_id.clone();
 
-    // ---- Load agent config from files -----------------------------------
-    // The same source the child's snapshot entry is resolved from below.
     let roots = orch.library_roots(Some(&project_id))?;
     let mut agent_config: AgentConfig = {
         let file_agent = match config_agents::get_agent(&roots, &input.subagent_type) {
             Ok(Some(agent)) => agent,
             Ok(None) => {
-                // Fall back to searching by name
                 let agents = config_agents::list_agents(&roots).unwrap_or_default();
                 let mut found = None;
                 for result in agents {
@@ -85,14 +69,11 @@ fn create_child_task_inner(
         file_agent.agent_config(&project_id)
     };
 
-    // ---- Create job + run -----------------------------------------------
     let job_id = ids::mint_child(&project_id);
     let run_id = ids::mint_child(&job_id);
     let session_id = ids::mint_session_id().into_string();
     let now = chrono::Utc::now().timestamp() as i32;
 
-    // A child task starts now, so it selects now, and the record is stored
-    // with the job below.
     let record = orch.select_for_agent(
         &project_id,
         input.models.as_deref(),
@@ -114,12 +95,6 @@ fn create_child_task_inner(
             input.parent_job_id
         )
     })?;
-    // The parent's recorded base is carried forward as bookkeeping, never as a
-    // coordinate: a child task resolves its own placement live at run time
-    // (`resolve_current_for_read`), and this row's only consumer is the
-    // `pack_anchor` lineage, which already prefers the parent's own anchor.
-    // Its absence therefore has nothing to do with whether this task can run,
-    // and refusing the spawn over it was substrate state failing a verb.
     let base_commit = parent_job.base_commit.clone();
 
     let execution_id = run_db_borrowed(insert_child_with_agent_snapshot(
@@ -139,9 +114,6 @@ fn create_child_task_inner(
             model: selected_model.as_ref().map(|m| m.to_string()),
             selection: Some(record.chosen.clone()),
             base_commit,
-            // A cross-node child task keeps the fixed `return` contract via the
-            // artifact-write handler's `task_name -> return` fallback; it does not
-            // persist a per-run output_contract (CAIRN-2481).
             output_contract: None,
             label: None,
             phase: None,
@@ -180,7 +152,6 @@ fn create_child_task_inner(
         ),
     );
 
-    // ---- Store the launch prompt ----------------------------------------
     if let Some((actor, source)) = operator {
         let queue_id = ids::mint_child(&job_id);
         let message = crate::messages::queued::enqueue_idempotent_attributed(
@@ -205,7 +176,6 @@ fn create_child_task_inner(
             snapshots::Carries::Nothing,
         )?;
     } else {
-        // Agent delegation is launch context, never operator-authored input.
         store_launch_event_with_turn(
             orch,
             &run_id,
@@ -216,7 +186,6 @@ fn create_child_task_inner(
         )?;
     }
 
-    // ---- Output schema --------------------------------------------------
     let output_schema = OutputSchemaInfo {
         schema: OutputSchema::Preset("return".to_string()),
         artifact_name: Some("result".to_string()),
@@ -225,7 +194,6 @@ fn create_child_task_inner(
         description: Some("Submit the task result".to_string()),
     };
 
-    // ---- Start backend session -------------------------------------------
     super::start_prepared_job_session(
         orch,
         PreparedJob {

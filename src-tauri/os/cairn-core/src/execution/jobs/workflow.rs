@@ -1,17 +1,3 @@
-//! Workflow run lifecycle (CAIRN-2487): the workflow sibling of `calls.rs`.
-//!
-//! A workflow run is a node-less job+session+run whose process is a supervised
-//! `bun <script>` (see `backends/workflow.rs`), NOT an agent session. It reuses
-//! the same real-run row shape as an ephemeral call — `insert_child_job_session_run`,
-//! a per-run `output_contract`, and a durable branch policy — so the delegated
-//! task/call wait/suspend/resume tail runs it unchanged. It differs from a call
-//! in skipping ALL agent-config/model/preset resolution (a script has no model)
-//! and in creating its own initial turn here (a call's turn is created by
-//! `start_agent_session`, which the lean workflow path bypasses).
-//!
-//! CAIRN-2498 adds the `workflow_run` re-dispatch record and the startup
-//! `redispatch_crashed_workflows` pass that re-spawns an interrupted run for its
-//! SAME run_id so the journal replays completed calls.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -20,19 +6,12 @@ use super::turns::create_initial_turn_db;
 use super::*;
 use crate::models::DelegatedOutputContract;
 
-/// The synthetic `agent_config_id` that marks a job as a workflow node. No
-/// agent config by this name exists: a workflow job's process is a script that
-/// takes no conversational turns, so nothing may load a config for it or
-/// resume it as an agent.
 pub(crate) const WORKFLOW_AGENT_CONFIG_ID: &str = "workflow";
 
-/// Whether a job's `agent_config_id` marks it as a workflow node.
 pub fn is_workflow_agent_config(agent_config_id: Option<&str>) -> bool {
     agent_config_id == Some(WORKFLOW_AGENT_CONFIG_ID)
 }
 
-/// Whether `job_id` is a workflow node in `db`. A job that is not there reads
-/// as not one.
 pub async fn is_workflow_job(db: &LocalDb, job_id: &str) -> Result<bool, String> {
     let agent_config_id = db
         .query_opt_text(
@@ -45,23 +24,14 @@ pub async fn is_workflow_job(db: &LocalDb, job_id: &str) -> Result<bool, String>
 }
 
 pub(crate) struct CreateWorkflowRunInput {
-    /// The delegating caller job, or `None` for a standalone launch (CAIRN-2651)
-    /// whose anchor context is provided explicitly below. A standalone workflow
-    /// is a **top-level** node-less job with no caller to resume.
     pub parent_job_id: Option<String>,
-    /// Standalone anchor: the project the run lives under. Required when
-    /// `parent_job_id` is `None`; derived from the parent job otherwise.
     pub project_id: Option<String>,
-    /// Standalone anchor: the issue whose execution hosts the run.
     pub issue_id: Option<String>,
-    /// Standalone logical branch anchor.
     pub base_branch: Option<String>,
     pub execution_id: Option<String>,
     pub workflow_id: String,
-    /// Absolute path to the workflow's resolved script entry.
     pub script_path: PathBuf,
     pub description: String,
-    /// The validated named args, forwarded to the script as `CAIRN_WORKFLOW_ARGS`.
     pub args_json: String,
     pub output_contract: DelegatedOutputContract,
     pub branch_policy: CallBranchPolicy,
@@ -85,22 +55,13 @@ pub(crate) struct PreparedWorkflowRun {
     pub execution_id: Option<String>,
     pub turn_id: String,
     pub workflow_id: String,
-    /// The declared output artifact name (`CAIRN_WORKFLOW_OUTPUT`); the harness
-    /// `output()` writes `cairn:~/{name}` to complete the run.
     pub output_name: String,
 }
 
-/// Mint the job+session+run rows and the initial turn for a workflow run, seed
-/// its transcript, and return the handle `start_workflow_run` spawns from.
-///
-/// Split from [`start_workflow_run`] so the caller can persist the workflow
-/// packet BETWEEN them (closing the fast-finish resume race), exactly as
-/// `prepare_call_run`/`start_call_run` do.
 pub(crate) fn prepare_workflow_run(
     orch: &Orchestrator,
     input: CreateWorkflowRunInput,
 ) -> Result<PreparedWorkflowRun, String> {
-    // Resolve the durable branch coordinate. No workflow owns or shares a checkout.
     let (db, project_id, issue_id, thread_id, execution_id, anchor_branch, inherited_head) =
         match input.parent_job_id.clone() {
             Some(parent_job_id) => {
@@ -141,9 +102,7 @@ pub(crate) fn prepare_workflow_run(
                     .execution_id
                     .clone()
                     .ok_or("Standalone workflow requires an execution_id")?;
-                // Route to the project's owning DB (the team replica for a team
-                // project, the private DB otherwise) so a standalone team-project
-                // launch lands its rows beside that project's issue/execution.
+                // WHY: Keep standalone team workflow rows with their owning execution and issue, not in the runner's private database.
                 let db = run_db({
                     let dbs = orch.db.clone();
                     let project_id = project_id.clone();
@@ -217,8 +176,6 @@ pub(crate) fn prepare_workflow_run(
             session_id: session_id.clone(),
             parent_job_id: input.parent_job_id.clone(),
             branch,
-            // A workflow has no agent; the synthetic id marks the job as a workflow
-            // node without loading an agent config.
             agent_config_id: WORKFLOW_AGENT_CONFIG_ID.to_string(),
             project_id: project_id.clone(),
             issue_id: issue_id.clone(),
@@ -260,20 +217,14 @@ pub(crate) fn prepare_workflow_run(
         ),
     );
 
-    // Seed the transcript with the invocation, anchoring the turn.
     let seed = format!(
         "Workflow `{}` invoked.\n\nArgs:\n{}",
         input.workflow_id, input.args_json
     );
     store_launch_event(orch, &run_id, &session_id, &seed, now)?;
 
-    // Create the initial turn (pending) and point the job at it; the backend
-    // moves it to running once the process spawns.
     super::turns::create_initial_turn(orch, &turn_id, &session_id, &job_id)?;
 
-    // Record the durable spawn params (private, runner-transient) so a crash
-    // mid-run is re-dispatchable for the SAME run_id on startup. Best-effort:
-    // the run still starts if this write fails; only re-dispatch is forfeited.
     let workflow_run_row = WorkflowRunRow {
         run_id: run_id.clone(),
         job_id: job_id.clone(),
@@ -329,12 +280,6 @@ pub(crate) fn prepare_workflow_run(
     })
 }
 
-/// The durable spawn parameters of a workflow run, recorded in `workflow_run`
-/// (private, runner-transient) so startup re-dispatch can re-spawn the SAME
-/// run_id after a crash. The run row alone cannot reconstruct the process (the
-/// script path and args are not on it), so this is the re-dispatch source of
-/// truth. `turn_id` is intentionally absent: re-dispatch mints a fresh turn,
-/// since the crashed run's turn is terminal (interrupted).
 #[derive(Debug, Clone)]
 pub(crate) struct WorkflowRunRow {
     pub run_id: String,
@@ -349,15 +294,9 @@ pub(crate) struct WorkflowRunRow {
     pub script_path: String,
     pub args_json: String,
     pub output_name: String,
-    /// The invoking project repo's `node_modules`, recorded diagnostically. It no
-    /// longer drives resolution — the harness is linked into a `node_modules`
-    /// beside the script at spawn (see `backends::workflow::ensure_harness_link`).
     pub node_path: Option<String>,
 }
 
-/// Record a workflow run's spawn parameters. Best-effort at spawn time: a
-/// failure only forfeits re-dispatch of THIS run on a later crash, never the
-/// run itself.
 pub(crate) async fn persist_workflow_run_row(
     db: &LocalDb,
     row: &WorkflowRunRow,
@@ -398,10 +337,6 @@ pub(crate) async fn persist_workflow_run_row(
     .map_err(|e| e.to_string())
 }
 
-/// Load every recorded workflow run's spawn parameters. Startup re-dispatch
-/// filters these by each run's live status via routing (a workflow run may live
-/// in a team replica while this private table does not), so no run-status join
-/// happens here.
 pub(crate) async fn load_all_workflow_run_rows(
     db: &LocalDb,
 ) -> Result<Vec<WorkflowRunRow>, String> {
@@ -441,8 +376,6 @@ pub(crate) async fn load_all_workflow_run_rows(
     .map_err(|e| e.to_string())
 }
 
-/// Drop a workflow run's spawn record once the run reaches a terminal outcome,
-/// so it is never re-dispatched and the table stays bounded.
 pub(crate) async fn delete_workflow_run_row(db: &LocalDb, run_id: &str) -> Result<(), String> {
     let run_id = run_id.to_string();
     db.write(move |conn| {
@@ -460,11 +393,6 @@ pub(crate) async fn delete_workflow_run_row(db: &LocalDb, run_id: &str) -> Resul
     .map_err(|e| e.to_string())
 }
 
-/// The invoking project repo's `node_modules` directory, when it exists on disk,
-/// recorded on the `workflow_run` row as a diagnostic of where the workflow was
-/// invoked from. It no longer drives harness resolution (see
-/// `backends::workflow::ensure_harness_link`). Returns `None` for a repo with no
-/// installed dependencies.
 async fn project_node_modules(db: Arc<LocalDb>, project_id: String) -> Option<String> {
     let repo_path: String = db
         .read(|conn| {
@@ -488,14 +416,6 @@ async fn project_node_modules(db: Arc<LocalDb>, project_id: String) -> Option<St
         .then(|| node_modules.to_string_lossy().into_owned())
 }
 
-/// Re-dispatch every workflow run that was still in flight when the host died
-/// (CAIRN-2498). For each durable `workflow_run` record whose run is
-/// non-terminal, terminalize its orphaned turn, reset the run, mint a fresh
-/// turn, and re-spawn `bun <script>` for the SAME run_id — so the workflow
-/// journal (keyed by that run_id) replays the calls it already completed instead
-/// of re-running them. Best-effort and idempotent: a stale record (the run
-/// finished before its record was cleared) is dropped rather than re-run. Called
-/// once at host startup, after the callback server is bound.
 pub(crate) async fn redispatch_crashed_workflows(orch: &Orchestrator) {
     let rows = match load_all_workflow_run_rows(&orch.db.local).await {
         Ok(rows) => rows,
@@ -520,17 +440,6 @@ pub(crate) async fn redispatch_crashed_workflows(orch: &Orchestrator) {
     }
 }
 
-/// Re-dispatch a single workflow run at startup. Returns `Ok(true)` when a
-/// process was re-spawned, `Ok(false)` when the record was stale (dropped),
-/// preserved (a user-restartable terminal run), or unrebuildable.
-///
-/// Record fate for a terminal run splits (CAIRN-2516): a run is never
-/// auto-re-dispatched here, but its record is PRESERVED when the run is
-/// user-restartable (a deliberate `user_stop`, or a `failed` script) so the
-/// header Restart survives an app relaunch — while a genuinely stale (missing)
-/// row and a cleanly-completed leftover are dropped so the table stays bounded.
-/// A non-terminal (crashed) run is re-spawned in place via
-/// [`respawn_workflow_run`].
 async fn redispatch_one_workflow(
     orch: &Orchestrator,
     row: &WorkflowRunRow,
@@ -539,8 +448,6 @@ async fn redispatch_one_workflow(
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
 
-    // A missing run is a stale record (the run finished before its record was
-    // cleared); drop it.
     let Some(status) = current_run_status(&owning, &row.run_id).await? else {
         let _ = delete_workflow_run_row(&orch.db.local, &row.run_id).await;
         return Ok(false);
@@ -549,9 +456,6 @@ async fn redispatch_one_workflow(
         status.as_str(),
         "exited" | "failed" | "complete" | "completed"
     ) {
-        // Terminal: never auto-re-dispatched. Preserve the record only when the
-        // run is user-restartable so an explicit Restart works across a relaunch;
-        // drop a cleanly-completed leftover.
         let exit_reason = current_run_exit_reason(&owning, &row.run_id).await?;
         let restartable = status == "failed" || exit_reason.as_deref() == Some("user_stop");
         if !restartable {
@@ -560,41 +464,26 @@ async fn redispatch_one_workflow(
         return Ok(false);
     }
 
-    // Non-terminal (crashed): re-spawn in place.
     respawn_workflow_run(orch, owning, row).await
 }
 
-/// Reset a workflow run and re-spawn its supervised `bun <script>` for the SAME
-/// run_id, so the workflow journal (keyed by run_id) replays the calls it already
-/// completed. The re-dispatch tail shared by the startup crash sweep
-/// ([`redispatch_one_workflow`]) and the explicit header [`restart_workflow`].
-/// Returns `Ok(false)` when the record cannot be rebuilt (no session id).
 async fn respawn_workflow_run(
     orch: &Orchestrator,
     owning: Arc<LocalDb>,
     row: &WorkflowRunRow,
 ) -> Result<bool, String> {
-    // Profile generation no longer runs as a workflow. Startup retires such
-    // runs; refusing here keeps one from respawning even when that could not run.
     if row.workflow_id == crate::orchestrator::inference_generate::RETIRED_WORKFLOW {
         return Err(format!(
             "workflow run {} is a retired profile generation and is not restarted; start a new generation from Settings > Inference",
             row.run_id
         ));
     }
-    // Without a session id the turn cannot be rebuilt; leave the record for a
-    // future pass rather than spawn a malformed run.
     let Some(session_id) = row.session_id.clone() else {
         return Ok(false);
     };
 
-    // Terminalize the prior run's orphaned turn(s) and reset the run to
-    // `starting` so the spawn path (which only transitions starting -> live) can
-    // re-mint it under the SAME run_id.
     reset_run_for_redispatch(&owning, &row.run_id, &row.job_id).await?;
 
-    // Fresh pending turn (the prior turn is now terminal, clearing the
-    // active-turn guard).
     let turn_id = ids::mint_child(&row.run_id);
     create_initial_turn_db(
         owning.clone(),
@@ -613,7 +502,6 @@ async fn respawn_workflow_run(
         PathBuf::from(&row.package_path),
         PathBuf::from(&row.script_path),
     );
-    // `_view` is held until the runtime's assets have been read from it.
     let (_view, package_path, script_path) =
         tokio::task::spawn_blocking(move || redispatch_package(&home, &package, &script))
             .await
@@ -645,13 +533,6 @@ async fn respawn_workflow_run(
     Ok(true)
 }
 
-/// The package and entry a re-dispatch runs, and the snapshot to hold while
-/// they are read. A Workspace project's workflow was recorded inside a
-/// committed view (`project-config-views/<project>/<commit>/...`), which
-/// retention may have retired since; the recorded commit is re-acquired, so
-/// its view is verified against the commit or rebuilt from it, and both paths
-/// are derived from that snapshot. A commit that no longer declares the
-/// entry is refused. In-repository paths run as recorded.
 fn redispatch_package(
     home: &Path,
     package: &Path,
@@ -693,16 +574,6 @@ fn redispatch_package(
     Ok((Some(view), root.join(package_rel), root.join(script_rel)))
 }
 
-/// Explicitly re-dispatch a stopped or failed workflow node (CAIRN-2516).
-///
-/// The header Restart action: load the kept `workflow_run` record for the node's
-/// job and run the re-dispatch tail directly — WITHOUT the startup sweep's
-/// terminal-status skip, since we intentionally re-run a terminal (Stopped or
-/// Failed) run. The fresh `bun <script>` runs for the SAME run_id, so the journal
-/// replays completed calls with zero new call jobs and continues live from the
-/// first un-journaled call. Rejects a workflow whose latest run is still live
-/// (nothing stopped to restart) or whose record is gone (a cleanly-completed
-/// workflow is not restartable).
 pub async fn restart_workflow(orch: &Orchestrator, workflow_job_id: &str) -> Result<(), String> {
     let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, workflow_job_id)
         .await
@@ -712,8 +583,6 @@ pub async fn restart_workflow(orch: &Orchestrator, workflow_job_id: &str) -> Res
             "No restartable workflow record for job {workflow_job_id} (already completed?)"
         ));
     };
-    // Refuse to restart a run that is still live — that would spawn a second
-    // process for the same run_id.
     match current_run_status(&owning, &row.run_id).await? {
         Some(status)
             if matches!(
@@ -731,9 +600,6 @@ pub async fn restart_workflow(orch: &Orchestrator, workflow_job_id: &str) -> Res
     respawn_workflow_run(orch, owning, &row).await.map(|_| ())
 }
 
-/// Load a workflow run's spawn record by its node job id (the header Restart
-/// path). `None` when no record exists (a cleanly-completed workflow's record
-/// was dropped, so it is not restartable).
 pub(crate) async fn load_workflow_run_row_by_job(
     db: &LocalDb,
     job_id: &str,
@@ -775,12 +641,6 @@ pub(crate) async fn load_workflow_run_row_by_job(
     .map_err(|e| e.to_string())
 }
 
-/// Whether a `workflow_run` re-dispatch record still exists for a job (private,
-/// runner-transient DB). The record survives exactly the restartable terminal
-/// states (deliberate stop / script failure / crash) and is dropped only on
-/// clean completion — so this is the liveness signal that gates ephemeral
-/// workflow-worktree reclaim: while the record lives, the worktree must survive
-/// so `restart_workflow` can respawn from its durable branch coordinate.
 pub(crate) async fn workflow_run_record_exists(db: &LocalDb, job_id: &str) -> Result<bool, String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -799,7 +659,6 @@ pub(crate) async fn workflow_run_record_exists(db: &LocalDb, job_id: &str) -> Re
     .map_err(|e| e.to_string())
 }
 
-/// The `exit_reason` of a run row, or `None` when unset or the row is gone.
 async fn current_run_exit_reason(db: &LocalDb, run_id: &str) -> Result<Option<String>, String> {
     let run_id = run_id.to_string();
     db.read(|conn| {
@@ -821,7 +680,6 @@ async fn current_run_exit_reason(db: &LocalDb, run_id: &str) -> Result<Option<St
     .map_err(|e| e.to_string())
 }
 
-/// Status of a run row, or `None` when the row is gone.
 async fn current_run_status(db: &LocalDb, run_id: &str) -> Result<Option<String>, String> {
     let run_id = run_id.to_string();
     db.read(|conn| {
@@ -840,9 +698,6 @@ async fn current_run_status(db: &LocalDb, run_id: &str) -> Result<Option<String>
     .map_err(|e| e.to_string())
 }
 
-/// Terminalize a crashed workflow run's orphaned turn(s) (running -> interrupted,
-/// pending -> failed, matching the startup recovery matrix) and reset the run to
-/// `starting`, clearing its crash exit fields, so it can be re-spawned in place.
 async fn reset_run_for_redispatch(db: &LocalDb, run_id: &str, job_id: &str) -> Result<(), String> {
     let run_id = run_id.to_string();
     let job_id = job_id.to_string();
@@ -876,16 +731,13 @@ async fn reset_run_for_redispatch(db: &LocalDb, run_id: &str, job_id: &str) -> R
                     .await?;
             }
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
-            // `started_at` restarts with the run: the stale-run reaper measures
-            // its grace from it, and the old value would leave a re-dispatched
-            // run looking long dead before its spawn claims the launch.
+            // WHY: The stale-run reaper measures its grace interval from started_at.
             conn.execute(
                 "UPDATE runs SET status = 'starting', exit_reason = NULL, exited_at = NULL, error_message = NULL, \
                  started_at = ?1, updated_at = ?1 WHERE id = ?2",
                 params![now, run_id.as_str()],
             )
             .await?;
-            // Every pending and running turn of the job ended above.
             let _ =
                 cairn_db::stored_status::jobs::set_no_turn_running(conn, &job_id, i64::from(now))
                     .await?;
@@ -896,7 +748,6 @@ async fn reset_run_for_redispatch(db: &LocalDb, run_id: &str, job_id: &str) -> R
     .map_err(|e| e.to_string())
 }
 
-/// Spawn the supervised `bun <script>` process for a prepared workflow run.
 pub(crate) async fn start_workflow_run(
     orch: &Orchestrator,
     prepared: &PreparedWorkflowRun,
@@ -922,8 +773,6 @@ pub(crate) async fn start_workflow_run(
     .await
 }
 
-/// The addressing a standalone launch returns so the UI can open the new
-/// workflow node's monitoring panel and re-find it later.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchedWorkflow {
@@ -936,27 +785,7 @@ pub struct LaunchedWorkflow {
     pub run_id: String,
 }
 
-/// Launch a workflow with NO caller (CAIRN-2651): the standalone, UI-driven
-/// entry point, the sibling of the agent-driven `spawn_workflow_packets`.
-///
-/// There is no parent job to suspend/resume, so this mints its own anchor — a
-/// lightweight issue with a single execution — and creates the workflow as a
-/// **top-level** node-less job under it (`parent_job_id IS NULL`). Everything
-/// downstream is the existing workflow machinery: the same monitoring panel data,
-/// stop/restart, journaled replay + startup re-dispatch, and `workflow_run`
-/// record lifetime. Only the caller-less start and the anchor are new; the
-/// process exit → outcome mapping is unchanged (`backends::workflow`), and the
-/// completion tail reduces this node-less top-level job off its own output
-/// contract (`reduce_delegated_child_job`), with the resume step a clean no-op.
-///
-/// The anchor is an **issue** (not a recipe-style issue-less manual execution)
-/// because a workflow's harness resolves `cairn:~/` through `lookup_home_uri`,
-/// which needs an issue NUMBER to build the node URI
-/// (`cairn://p/proj/N/EXEC/NODE`). Recipe agent nodes tolerate an issue-less
-/// execution; a workflow's node addressability does not. The tradeoff (a
-/// lightweight issue per ad-hoc run) is the honest cost of reusing the
-/// issue-anchored execution model rather than inventing a parallel surface.
-/// `title` names the anchor issue; `Workflow: <name>` when `None`.
+// WHY: Workflow-relative Cairn addresses need an issue number even for a caller-less launch.
 pub async fn launch_standalone_workflow(
     orch: &Orchestrator,
     project_id: &str,
@@ -964,7 +793,6 @@ pub async fn launch_standalone_workflow(
     args_json: serde_json::Value,
     title: Option<String>,
 ) -> Result<LaunchedWorkflow, String> {
-    // 1. Resolve project addressing + repo path + default branch.
     let owning = cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -991,12 +819,8 @@ pub async fn launch_standalone_workflow(
             .await
             .map_err(|e| e.to_string())?
     };
-    // The stored default branch anchors standalone workflows that opt into a
-    // repository coordinate. A `branch: none` workflow never uses it.
     let base_branch = stored_default_branch.unwrap_or_else(|| "main".to_string());
 
-    // 2. Resolve the workflow package + validate args through the SAME validator
-    //    the agent invoke path uses (one validator, not a parallel one).
     let workflow = crate::config::workflows::get_workflow(
         &orch.library_roots_async(Some(project_id)).await?,
         workflow_id,
@@ -1013,7 +837,6 @@ pub async fn launch_standalone_workflow(
     let contract =
         crate::execution::delegation::resolve_delegated_output_contract(workflow.output.as_ref())?;
 
-    // 3. Mint the anchor issue.
     let display_name = if workflow.name.trim().is_empty() {
         workflow_id
     } else {
@@ -1042,7 +865,6 @@ pub async fn launch_standalone_workflow(
         crate::notify::issue_db_change(&issue, "insert"),
     );
 
-    // 4. Mint the single execution that hosts the workflow node.
     let now = chrono::Utc::now().timestamp() as i32;
     let execution_id = ids::mint_child(project_id);
     let snapshot = crate::models::ExecutionSnapshot {
@@ -1051,7 +873,6 @@ pub async fn launch_standalone_workflow(
         adopted_branch: None,
         branch_target: Default::default(),
         continuity: Default::default(),
-        // A workflow host node runs no recipe agents, so nothing was routed.
         recipe: crate::models::RecipeSnapshot {
             id: format!("workflow-{workflow_id}"),
             name: format!("Workflow: {display_name}"),
@@ -1120,9 +941,6 @@ pub async fn launch_standalone_workflow(
         ),
     );
 
-    // 5. Create the top-level node-less workflow job + turn, then spawn the
-    //    supervised process. No delegated packet is persisted — there is no caller
-    //    to resume.
     let branch_policy = match workflow.branch {
         crate::config::workflows::WorkflowBranchMode::None => super::CallBranchPolicy::None,
         crate::config::workflows::WorkflowBranchMode::Inherit => super::CallBranchPolicy::Inherit,
@@ -1149,15 +967,7 @@ pub async fn launch_standalone_workflow(
     )?;
 
     if let Err(e) = start_workflow_run(orch, &prepared).await {
-        // The anchor (issue + execution + job/run/turn) and the `workflow_run`
-        // re-dispatch record are already persisted. A spawn failure (missing
-        // `bun`, MCP auth, a process-spawn error) must NOT leave a durable issue
-        // with a forever-`starting` workflow that startup re-dispatch would
-        // resurrect and that Restart refuses (not stopped/failed). Reclaim the
-        // Drop the re-dispatch record so it is never respawned, record why in
-        // the node's transcript, and terminalize the run
-        // Failed — which reduces the top-level job → execution → issue Failed —
-        // before surfacing the error to the dialog.
+        // WHY: Remove the durable launch record on spawn failure so startup cannot redispatch a permanently starting workflow.
         let _ = delete_workflow_run_row(&orch.db.local, &prepared.run_id).await;
         crate::orchestrator::session::insert_error_event(
             orch,
@@ -1169,7 +979,6 @@ pub async fn launch_standalone_workflow(
         return Err(e);
     }
 
-    // Resolve the node's addressing for the UI to open + re-find it.
     let node_segment = {
         let job_id = prepared.job_id.clone();
         owning
@@ -1254,8 +1063,6 @@ mod redispatch_tests {
 
     async fn seed_crashed_run(db: &LocalDb) {
         for sql in [
-            // FK chain: workspace -> project -> issue -> execution -> job ->
-            // session, then the crashed run + orphaned turns.
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
             "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',4,'T','active',1,1)",
@@ -1264,7 +1071,6 @@ mod redispatch_tests {
             "INSERT INTO sessions (id, job_id, created_at, updated_at) VALUES ('sess','j-wf',1,1)",
             "INSERT INTO runs (id, job_id, issue_id, status, created_at, updated_at) \
              VALUES ('wf-run','j-wf','i','crashed',1,1)",
-            // The crashed work turn (running) plus a stray pending successor.
             "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, \
              start_reason, created_at, updated_at) \
              VALUES ('t-run','sess','wf-run','j-wf',1,'running','initial',1,1)",
@@ -1310,8 +1116,6 @@ mod redispatch_tests {
         }
     }
 
-    /// Seed a terminal workflow run + its `workflow_run` record. `with_run=false`
-    /// records only the spawn row (a stale record whose run is gone).
     async fn seed_terminal_run(
         db: &LocalDb,
         tag: &str,
@@ -1361,11 +1165,6 @@ mod redispatch_tests {
         persist_workflow_run_row(db, &row).await.unwrap();
     }
 
-    /// The startup sweep must NOT resurrect a deliberately-stopped workflow (the
-    /// trap this issue turns on) and must PRESERVE the records that make an
-    /// explicit Restart work across an app relaunch (a `user_stop` exit and a
-    /// `failed` script), while still pruning a stale record and a cleanly-
-    /// completed leftover so the table stays bounded.
     #[tokio::test]
     async fn startup_sweep_preserves_restartable_terminal_records_and_prunes_the_rest() {
         let (orch, db) = orch_with_db().await;
@@ -1379,7 +1178,6 @@ mod redispatch_tests {
 
         let rows = load_all_workflow_run_rows(&db).await.unwrap();
         let ids: std::collections::HashSet<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
-        // Preserved: user_stop + failed are user-restartable.
         assert!(
             ids.contains("wf-stop"),
             "a stopped workflow's record must survive the sweep for Restart"
@@ -1388,7 +1186,6 @@ mod redispatch_tests {
             ids.contains("wf-fail"),
             "a failed workflow's record must survive the sweep for Restart"
         );
-        // Pruned: cleanly-completed leftover + stale (missing-run) record.
         assert!(
             !ids.contains("wf-done"),
             "a cleanly-completed leftover is dropped"
@@ -1397,7 +1194,6 @@ mod redispatch_tests {
             !ids.contains("wf-missing"),
             "a stale missing-run record is dropped"
         );
-        // The stopped run was NOT re-dispatched: it stays terminal.
         assert_eq!(
             current_run_status(&db, "wf-stop").await.unwrap().as_deref(),
             Some("exited")
@@ -1425,8 +1221,6 @@ mod redispatch_tests {
 
     #[tokio::test]
     async fn workflow_run_record_exists_tracks_the_row_by_job() {
-        // The reclaim guard keys on this: a live record (restartable workflow)
-        // keeps the ephemeral worktree; once dropped, reclaim proceeds.
         let db = migrated_db().await;
         persist_workflow_run_row(&db, &sample_row()).await.unwrap();
         assert!(workflow_run_record_exists(&db, "j-wf").await.unwrap());
@@ -1435,9 +1229,6 @@ mod redispatch_tests {
         assert!(!workflow_run_record_exists(&db, "j-wf").await.unwrap());
     }
 
-    /// The reset makes a crashed run re-spawnable: its run returns to `starting`
-    /// (the only status the spawn path transitions from) and its orphaned turns
-    /// terminalize so the fresh-turn active-turn guard passes.
     #[tokio::test]
     async fn reset_terminalizes_turns_and_resets_run() {
         let db = migrated_db().await;
@@ -1455,8 +1246,6 @@ mod redispatch_tests {
         );
         assert_eq!(turn_state(&db, "t-pend").await.as_deref(), Some("failed"));
     }
-
-    // ---- Standalone (caller-less) launch (CAIRN-2651) ----
 
     async fn job_status(db: &LocalDb, job_id: &str) -> Option<String> {
         let job_id = job_id.to_string();
@@ -1493,9 +1282,6 @@ mod redispatch_tests {
         .flatten()
     }
 
-    /// Seed a standalone workflow anchor: a project/issue/execution plus a
-    /// **top-level** node-less workflow job (no parent), a terminal `turn`, and
-    /// optionally its `return` output artifact.
     async fn seed_standalone_workflow(db: &LocalDb, turn: &str, with_artifact: bool) {
         let contract = serde_json::to_string(
             &crate::execution::delegation::resolve_delegated_output_contract(None).unwrap(),
@@ -1544,10 +1330,6 @@ mod redispatch_tests {
         }
     }
 
-    /// A standalone launch mints a TOP-LEVEL, node-less workflow job: no parent to
-    /// resume, no recipe node for the DAG sweep, the synthetic `workflow` agent id,
-    /// an addressable segment, and its OWN output contract for the caller-less
-    /// reduction. No delegated packet is written (there is no caller).
     #[tokio::test]
     async fn standalone_prepare_mints_top_level_nodeless_workflow_job() {
         let (orch, db) = orch_with_db().await;
@@ -1652,9 +1434,6 @@ mod redispatch_tests {
         assert!(segment.is_some(), "addressable node segment allocated");
     }
 
-    /// Completion mapping (success): exit 0 with the output artifact → the turn is
-    /// Complete, and the caller-less reduction derives the top-level workflow job
-    /// Complete off its OWN contract, rolling the anchor execution to `complete`.
     #[tokio::test]
     async fn standalone_workflow_reduces_complete_with_artifact() {
         let (orch, db) = orch_with_db().await;
@@ -1666,9 +1445,6 @@ mod redispatch_tests {
         assert_eq!(exec_status(&db, "e").await.as_deref(), Some("complete"));
     }
 
-    /// Completion mapping (failure): a Failed turn (the shape a non-zero exit or
-    /// exit-0-without-artifact produces via `fail_run`) reduces the top-level job
-    /// Failed and rolls the anchor execution to `failed`.
     #[tokio::test]
     async fn standalone_workflow_reduces_failed_on_failure() {
         let (orch, db) = orch_with_db().await;
@@ -1680,8 +1456,6 @@ mod redispatch_tests {
         assert_eq!(exec_status(&db, "e").await.as_deref(), Some("failed"));
     }
 
-    /// A live (running) turn is non-terminal: the reduction is a clean no-op and
-    /// the job/execution stay `running` (an indeterminate crash stays resumable).
     #[tokio::test]
     async fn standalone_workflow_reduce_is_a_noop_while_running() {
         let (orch, db) = orch_with_db().await;
@@ -1693,9 +1467,6 @@ mod redispatch_tests {
         assert_eq!(exec_status(&db, "e").await.as_deref(), Some("running"));
     }
 
-    /// A Workspace workflow restarted after its view was retired runs the
-    /// bytes of the commit it was recorded at, not HEAD's and not whatever a
-    /// still-present view holds.
     #[test]
     fn a_restarted_workspace_workflow_runs_its_recorded_commit() {
         use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
@@ -1725,7 +1496,6 @@ mod redispatch_tests {
             .transaction(recorded.sha(), &principal, "v2", &[entry("v2")])
             .unwrap();
         drop(recorded);
-        // Retired by retention while the workflow was down.
         std::fs::remove_dir_all(&root).unwrap();
 
         let (view, package_path, script_path) =
@@ -1736,10 +1506,8 @@ mod redispatch_tests {
             (package.clone(), script.clone())
         );
         assert_eq!(std::fs::read(&script_path).unwrap(), b"v1");
-        // A view edited since is refused, never run.
         std::fs::write(&script_path, b"v9").unwrap();
         assert!(redispatch_package(home.path(), &package, &script).is_err());
-        // An in-repository workflow runs from its recorded paths.
         let in_tree = home.path().join("repo/.cairn/workflows/flow");
         let (view, package_path, _) =
             redispatch_package(home.path(), &in_tree, &in_tree.join("main.ts")).unwrap();
