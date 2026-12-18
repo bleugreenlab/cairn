@@ -1,5 +1,3 @@
-//! Fixture for an execution whose PR node is wired to a producer's Create-PR artifact.
-
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
@@ -106,9 +104,6 @@ pub async fn merge_journal_test_db() -> LocalDb {
     db
 }
 
-/// A real checkout in the state the 12-10 repair failures left: a jj export
-/// moved `main` from `before` to `tip` (as the reflog records), and HEAD is
-/// attached at `tip` while the index and files are still `before`'s.
 pub struct StaleCheckout {
     temp: tempfile::TempDir,
     pub tip: String,

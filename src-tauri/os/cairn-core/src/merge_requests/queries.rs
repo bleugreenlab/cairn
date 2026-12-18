@@ -2,10 +2,6 @@ use crate::models::{Check, MergeableState, PrCache, PrDataSummary, PrState};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// Project an accepted local bookmark into its open pull requests. Callers hold
-/// the store writer lock and pass the exact accepted head, even when export is
-/// pending. A job may publish a shared branch, so ownership is the project and
-/// source branch, not the invoking job or a PR targeting that branch.
 pub(crate) async fn synchronize_accepted_branch_head(
     db: &LocalDb,
     project_id: &str,
@@ -22,25 +18,12 @@ pub(crate) async fn synchronize_accepted_branch_head(
     Ok(())
 }
 
-/// Whether a locally sealed managed-workspace commit may wait for the next
-/// explicit publication barrier or must advance an already external PR head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicationRequirement {
     DeferredUntilPublication,
     RequiredForOpenPr,
 }
 
-/// Resolve publication from every durable owner of a managed branch: the one
-/// rule for whether a managed branch's head must reach origin now, consulted by
-/// every path that advances one (the commit verbs and the base-advance replay).
-/// A remote, open PR makes publication mandatory when it is attached to the
-/// routed job, when the branch is its head, or when the branch is its base.
-/// The base counts because GitHub presents a child PR against its base's copy on
-/// origin: an integration branch child PRs target must stay current there even
-/// though no PR of its own exists yet. The project's default branch is excluded
-/// from that clause, because only a landing ever moves its origin copy. Query
-/// failure is intentionally left to callers to classify as `RequiredForOpenPr`;
-/// uncertainty must never make a possibly-public branch local-only.
 pub async fn publication_requirement_for_managed_branch(
     db: &LocalDb,
     job_id: &str,
@@ -191,11 +174,6 @@ mod publication_requirement_tests {
         );
     }
 
-    /// A Coordinator's integration branch has no pull request of its own while
-    /// its children's pull requests target it on GitHub, which presents each
-    /// child against origin's copy of that base. The base is therefore one a
-    /// pull request needs. The default branch is the base of nearly every pull
-    /// request and is never published by this rule: only a landing moves it.
     #[tokio::test]
     async fn a_base_that_open_pull_requests_target_requires_publication() {
         let db = cairn_core_base::storage::migrated_test_db("publication-base-branch.db").await;
@@ -261,8 +239,6 @@ fn pr_cache_from_row(row: &cairn_db::turso::Row) -> DbResult<PrCache> {
         .unwrap_or_default();
     let status = row.text(7)?;
 
-    // A non-positive number is not a pull request binding; see `bound_pr_number`
-    // in `merge_requests::context`.
     let pr_number = row.opt_i64(2)?.filter(|value| *value > 0).map(|v| v as i32);
     let is_local = row.opt_i64(18)?.unwrap_or(0) != 0;
 
@@ -273,13 +249,6 @@ fn pr_cache_from_row(row: &cairn_db::turso::Row) -> DbResult<PrCache> {
         pr_url: row.opt_text(3)?.unwrap_or_default(),
         title: row.opt_text(4)?,
         body: row.opt_text(5)?,
-        // This is the cached read: no probe runs here, so it may not assert more
-        // than the row can support. Cairn's recorded merge is authoritative: a
-        // squash Cairn published onto the target is merged though GitHub shows
-        // the pull request closed. Otherwise GitHub's last-seen state stands
-        // when present, and an unresolved change is OPEN only when there is
-        // something open to point at — a bound pull request, or a local-only
-        // change that is open by construction.
         state: if status == "merged" {
             PrState::Merged
         } else {
@@ -320,10 +289,6 @@ pub async fn get_summaries_for_action_runs(
 
     let mut summaries = Vec::new();
     for action_run_id in action_run_ids {
-        // A first-class `pr` node now links its `merge_requests` row to the
-        // producing builder job (`parent_job_id`) so the durable key is a real
-        // `jobs.id`. Keep the action_run id as a fallback for legacy rows that
-        // could not be repaired.
         let mut owner_ids = Vec::new();
         if let Some(parent_job_id) = parent_job_id_for_action_run(db, action_run_id).await? {
             owner_ids.push(parent_job_id);

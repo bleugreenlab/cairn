@@ -1,15 +1,9 @@
-//! Attribution and actions shared at the pull-request resolution boundary.
-
 use crate::orchestrator::Orchestrator;
 
 tokio::task_local! {
-    /// The authenticated run whose PR action is resolving an issue, so the
-    /// resolution's cascade keeps that caller alive to receive its answer.
     static MERGE_RESPONSE_RUN: Option<String>;
 }
 
-/// The run a resolution in progress must preserve: set only inside
-/// [`preserve_merge_response`].
 pub fn merge_response_run() -> Option<String> {
     MERGE_RESPONSE_RUN.try_with(Clone::clone).ok().flatten()
 }
@@ -23,7 +17,8 @@ impl Drop for MergeResponseGuard<'_> {
     fn drop(&mut self) {
         if let Some(run) = self.run {
             let mut responses = self.orch.resolution_responses().lock().unwrap();
-            // A resolved caller remains protected until its provider handoff or EOF.
+            // WHY: Keep a terminal caller protected until provider handoff or EOF; this write must
+            // not tear down the transport for its own reply.
             if responses.get(run) == Some(&None) {
                 responses.remove(run);
             }
@@ -31,8 +26,6 @@ impl Drop for MergeResponseGuard<'_> {
     }
 }
 
-/// Run `operation` with `response_run_id` registered as the caller whose
-/// response transport a resolution must not tear down.
 pub async fn preserve_merge_response<T>(
     orch: &Orchestrator,
     response_run_id: Option<&str>,
@@ -89,8 +82,6 @@ impl PrResolutionAttribution {
             surface: path,
         }
     }
-    /// A merge or close Cairn did not perform, seen on GitHub by a refresh.
-    /// Nobody inside Cairn acted, so there is no principal to name.
     pub fn github_observation() -> Self {
         Self {
             actor_kind: "unjournaled",
@@ -100,12 +91,8 @@ impl PrResolutionAttribution {
     }
 }
 
-/// The surface a refresh journals when it observes a resolution Cairn did not
-/// perform.
 const GITHUB_OBSERVATION_SURFACE: &str = "github-refresh-observation";
 
-/// Who a journaled resolution names, as the PR artifact and the issue summary
-/// both render it.
 pub fn resolution_actor_label(
     actor_kind: Option<&str>,
     actor_identity: Option<&str>,
@@ -125,19 +112,14 @@ pub fn resolution_actor_label(
     }
 }
 
-/// A pull request's title and body as one GitHub fetch saw them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubProse {
     pub title: String,
     pub body: Option<String>,
 }
 
-/// A gate a caller asks the merge to prove before landing. A precondition only
-/// ever adds a refusal; it never relaxes another gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergePrecondition {
-    /// The change is exactly an upstream tool-pin bump the base revision's
-    /// `pinBumps` config describes, verified at the head being landed.
     PinBump,
 }
 
@@ -154,10 +136,6 @@ impl std::str::FromStr for MergePrecondition {
     }
 }
 
-/// Read `payload.precondition` for a PR action. Absent is `None`; anything
-/// present must be exactly the string `"pinBump"` on a merge, because a
-/// misspelled or mistyped precondition that was silently ignored would land
-/// the merge without the gate its caller asked for.
 pub fn parse_merge_precondition(
     precondition: Option<&serde_json::Value>,
     action: &str,
@@ -178,15 +156,10 @@ pub fn parse_merge_precondition(
         .map_err(|error| format!("payload.precondition: {error}"))
 }
 
-/// How one recovery ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandingRecovery {
-    /// The landing is on the target and now recorded as this commit.
     Recorded(String),
-    /// The publication did not happen and now cannot.
     NotLanded(String),
-    /// Nothing conclusive yet; left for the next pass.
     Undetermined(String),
-    /// Another call in this process is driving the attempt.
     Busy,
 }

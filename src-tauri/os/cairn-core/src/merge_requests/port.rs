@@ -1,5 +1,3 @@
-//! The engine's entry points into pull-request actions.
-
 use std::collections::HashMap;
 
 use futures_util::future::BoxFuture;
@@ -9,15 +7,9 @@ use crate::models::{ActionRun, PrCache};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// What opening (or updating) a pull request did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrOpened {
-    /// The pull request's URL, or `local://<branch>` for a project without an
-    /// origin.
     pub url: String,
-    /// The head the publication carried, read back from it; for a project
-    /// without an origin, the sealed head the step read. The PR step records
-    /// it as the producer's submission (`merge_requests::submission`).
     pub published_head: Option<String>,
 }
 

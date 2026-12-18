@@ -1,5 +1,3 @@
-//! Durable landing intents and outcome queries shared by PR and operator work.
-
 use cairn_core_base::landing::{
     parse_intent, recorded_publication, OperatorRequestSubject, Publication, PublicationDetail,
 };
@@ -9,41 +7,26 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
-/// The attempt-id prefix of a merge-queue batch's publication, which the
-/// journal's `job_id` column carries as its owner.
 pub const MERGE_QUEUE_ATTEMPT_PREFIX: &str = "mq-";
 
-/// Whether `attempt_id` is a merge-queue batch's publication.
 pub fn is_merge_queue_attempt(attempt_id: &str) -> bool {
     attempt_id.starts_with(MERGE_QUEUE_ATTEMPT_PREFIX)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationOutcome {
-    /// Definitive refusal: no publication happened and no recovery hold is needed.
     Refused(String),
-    /// The target no longer held the expected old commit, or the update was
-    /// not a fast-forward. Nothing was published.
     TargetMoved { observed: Option<String> },
-    /// The transport cannot say whether the update was applied.
     Unknown(String),
-    /// The update was applied; `detail` is what the landing recorded beyond an
-    /// ordinary one.
     Accepted { detail: Option<String> },
 }
 
-/// An ungated publication whose outcome was never settled.
 pub struct PendingPublication {
     pub attempt_id: String,
     pub project_id: String,
-    /// `None` for an operator request's publication.
     pub merge_request_id: Option<String>,
-    /// The operator request a publication with no merge request belongs to,
-    /// as its intent says.
     pub request: Option<OperatorRequestSubject>,
-    /// The upstream sync a publication with no merge request belongs to.
     pub sync: Option<OperatorRequestSubject>,
-    /// The merge-queue batch a publication with no merge request belongs to.
     pub batch: Option<OperatorRequestSubject>,
     pub job_id: String,
     pub target_ref: String,
@@ -55,9 +38,6 @@ pub struct PendingPublication {
     pub generation: Option<i64>,
 }
 
-/// Whether operator request attempt `attempt_id` has a publication whose
-/// outcome is not yet settled. Landing recovery settles it first; until then
-/// the request's own recovery leaves the attempt claimed.
 pub async fn request_publication_pending(db: &LocalDb, attempt_id: &str) -> Result<bool, String> {
     Ok(pending_publications(db, None).await?.iter().any(|pending| {
         pending.merge_request_id.is_none()
@@ -67,9 +47,6 @@ pub async fn request_publication_pending(db: &LocalDb, attempt_id: &str) -> Resu
     }))
 }
 
-/// Whether upstream sync attempt `attempt_id` has a publication whose outcome
-/// is not yet settled. Until landing recovery settles it, its sync branch is
-/// the recovery's to end, never the driver's.
 pub async fn sync_publication_pending(db: &LocalDb, attempt_id: &str) -> Result<bool, String> {
     Ok(pending_publications(db, None)
         .await?
@@ -77,9 +54,6 @@ pub async fn sync_publication_pending(db: &LocalDb, attempt_id: &str) -> Result<
         .any(|pending| pending.sync.is_some() && pending.job_id == attempt_id))
 }
 
-/// Whether merge-queue batch `batch_id` has a publication whose outcome is not
-/// yet settled. Until landing recovery settles it, the batch's landing is
-/// unknown: the driver neither lands its members nor publishes it again.
 pub async fn batch_publication_pending(db: &LocalDb, batch_id: &str) -> Result<bool, String> {
     let pin = crate::orchestrator::landing::transaction::merge_queue_pin_ref(batch_id);
     Ok(pending_publications(db, None).await?.iter().any(|pending| {
@@ -90,22 +64,14 @@ pub async fn batch_publication_pending(db: &LocalDb, batch_id: &str) -> Result<b
     }))
 }
 
-/// Where publication attempt `attempt_id` stands in the journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptSettlement {
-    /// No publication intent was journaled. A publication journals its
-    /// intent before it pushes, so nothing was pushed.
     NoIntent,
-    /// The intent is journaled and its outcome is not settled: landing
-    /// recovery's to settle.
     Pending,
-    /// Origin accepted it.
     Landed,
-    /// It settled without landing.
     NotLanded,
 }
 
-/// How publication attempt `attempt_id` settled, from its journal.
 pub async fn publication_settlement(
     db: &LocalDb,
     attempt_id: &str,
@@ -226,28 +192,22 @@ pub async fn pending_publications(
         .collect())
 }
 
-/// Whether `mr_id` has a publication whose outcome Cairn does not yet know.
-/// While it does, a closed pull request is not evidence the change did not
-/// land.
 pub async fn has_unsettled_landing(db: &LocalDb, mr_id: &str) -> bool {
     match pending_publications(db, Some(mr_id)).await {
         Ok(pending) => !pending.is_empty(),
         Err(error) => {
-            // Unreadable is treated as unsettled: reading a real landing as a
-            // close is the one error this guard exists to prevent.
+            // WHY: Treat an unreadable journal as unsettled so an accepted landing cannot be
+            // mistaken for a close.
             log::warn!("{error}");
             true
         }
     }
 }
 
-/// The identity every event of one merge attempt repeats.
 #[derive(Debug, Clone, Copy)]
 pub struct MergeAttemptJournal<'a> {
     pub attempt_id: &'a str,
     pub project_id: &'a str,
-    /// `None` for an operator request's landing, which no merge request
-    /// owns; its rows carry `subject.operatorRequest` in their detail instead.
     pub merge_request_id: Option<&'a str>,
     pub job_id: &'a str,
     pub target_ref: &'a str,
@@ -255,8 +215,6 @@ pub struct MergeAttemptJournal<'a> {
     pub policy_json: &'a str,
 }
 
-/// The optional columns of one merge attempt event: what was asked, of
-/// which challenge, and the Human evidence the approval carried.
 #[derive(Debug, Clone, Default)]
 pub struct JournalEntry {
     pub detail: Option<String>,
@@ -268,12 +226,6 @@ pub struct JournalEntry {
     pub verification_json: Option<String>,
 }
 
-/// The `subject` key every row of an ownerless attempt carries, built from the
-/// attempt's own identity: no merge request, and the attempt's id in `job_id`.
-/// An upstream sync's attempt (`cairn_core_base::jj::is_upstream_sync_attempt`) is
-/// `upstreamSync`, a merge-queue batch's ([`is_merge_queue_attempt`])
-/// `mergeQueueBatch`, every other one an operator request's `operatorRequest`.
-/// `None` for a merge request's attempt.
 fn ownerless_subject(attempt: &MergeAttemptJournal<'_>) -> Option<serde_json::Value> {
     attempt.merge_request_id.is_none().then(|| {
         let kind = if cairn_core_base::jj::is_upstream_sync_attempt(attempt.job_id) {
@@ -294,12 +246,6 @@ fn ownerless_subject(attempt: &MergeAttemptJournal<'_>) -> Option<serde_json::Va
     })
 }
 
-/// A row's `detail` as the journal stores it. A merge request's is unchanged.
-/// An ownerless attempt's always carries `subject` ([`ownerless_subject`])
-/// as its last key, so every reader tells a request row by what it says rather
-/// than by a job lookup that comes back empty. An object detail keeps its own
-/// keys first, so a publication intent still begins `{"publication":`; plain
-/// text becomes its `message`.
 fn journal_detail(attempt: &MergeAttemptJournal<'_>, detail: Option<&str>) -> Option<String> {
     let Some(subject) = ownerless_subject(attempt) else {
         return detail.map(str::to_string);
@@ -324,7 +270,6 @@ fn journal_detail(attempt: &MergeAttemptJournal<'_>, detail: Option<&str>) -> Op
     })
 }
 
-/// Append one event to a merge attempt's immutable journal.
 pub async fn journal_merge_attempt_event(
     db: &LocalDb,
     attempt: &MergeAttemptJournal<'_>,
@@ -439,8 +384,6 @@ pub async fn journal_merge_attempt_terminal(
     .await
 }
 
-/// An ungated publication's attempt is exactly two events: its intent, then
-/// its outcome. Recovery appends after whatever is latest.
 pub const INTENT_SEQUENCE: i64 = 1;
 const OUTCOME_SEQUENCE: i64 = 2;
 
@@ -448,15 +391,11 @@ pub fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
-// ─── In-flight attempts ────────────────────────────────────────────────────────────────
-
 fn in_flight() -> &'static Mutex<HashSet<String>> {
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Marks an attempt as running in this process, so reconciliation leaves it
-/// to the call that is still driving it.
 pub struct InFlight(String);
 
 impl InFlight {
@@ -467,8 +406,6 @@ impl InFlight {
         Self(attempt_id.to_string())
     }
 
-    /// Enter only when nothing in this process is driving the attempt, so two
-    /// reconcilers that find the same unsettled attempt settle it once.
     pub fn try_enter(attempt_id: &str) -> Option<Self> {
         let mut set = in_flight().lock().ok()?;
         set.insert(attempt_id.to_string())
@@ -491,33 +428,22 @@ pub fn is_in_flight(attempt_id: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// A landing origin accepted, and the journal attempt that recorded its
-/// intent. Its outcome is journaled once the landing is recorded.
 #[derive(Debug, Clone)]
 pub struct PublishedLanding {
     pub publication: Publication,
     pub attempt_id: String,
-    /// Origin accepted the landing, but local recording or read-back remains unconfirmed.
-    /// Its durable intent must stay executing until existing recovery completes it.
     pub recording_pending: Option<String>,
-    /// Keeps the attempt in flight until the last copy is dropped, which the
-    /// merge command does only after it has journaled the outcome.
     pub _driving: PublicationInFlight,
 }
 
-/// A publication attempt this process is driving, from its intent to its
-/// outcome: landing recovery leaves it alone (`Busy`) for as long as any copy
-/// is held. Without it, recovery reads a live publication's missing outcome as
-/// a lost one and settles it under the command that is still recording it.
+// WHY: Hold the in-flight mark through outcome recording or handoff; otherwise recovery can settle
+// a publication its owner is still recording.
 #[derive(Clone)]
 pub struct PublicationInFlight {
     _held: Arc<InFlight>,
 }
 
 impl PublicationInFlight {
-    /// Refused when something in this process already drives the attempt: a
-    /// publication's attempt id is minted fresh, so that is a defect, and
-    /// nothing has been pushed yet.
     pub fn enter(attempt_id: &str) -> Result<Self, String> {
         InFlight::try_enter(attempt_id)
             .map(|driving| Self {
@@ -535,7 +461,6 @@ impl std::fmt::Debug for PublicationInFlight {
     }
 }
 
-/// A landing the row records.
 pub struct RecordedLanding {
     pub commit: String,
     pub target_branch: String,
@@ -568,10 +493,6 @@ pub async fn recorded_landing(
     }))
 }
 
-/// Journal that `publication` is about to be pushed. A publication whose
-/// intent was not journaled must not be pushed: it would be a landing no
-/// recovery could find. `preview_relevant` is whether this exact
-/// publication's diff is previewable, when that could be judged.
 pub async fn journal_publication_intent(
     db: &LocalDb,
     attempt: &MergeAttemptJournal<'_>,
@@ -588,7 +509,6 @@ async fn journal_publication_intent_at(
     local: bool,
     preview_relevant: Option<bool>,
 ) -> Result<(), String> {
-    // An operator request has no merge request, so no issue generation.
     let generation = match attempt.merge_request_id {
         None => None,
         Some(mr_id) => db
@@ -601,7 +521,7 @@ async fn journal_publication_intent_at(
             .await
             .map_err(|error| format!("landing generation is unreadable: {error}"))?,
     };
-    // Keep publication first: the existing recovery census recognises this prefix.
+    // WHY: Recovery finds intents by their serialized prefix, so publication must be the first key.
     let detail = serde_json::to_string(&PublicationDetail {
         publication: publication.clone(),
         local: Some(local),
@@ -623,9 +543,6 @@ async fn journal_publication_intent_at(
     .await
 }
 
-/// Use the existing publication recovery protocol for a store-only install or
-/// an approval's exact execution. The durable intent, not the reservation,
-/// fences surviving writers if recording the merge later fails.
 pub async fn begin_landing_publication(
     db: &LocalDb,
     attempt: &MergeAttemptJournal<'_>,
@@ -643,7 +560,6 @@ pub async fn begin_landing_publication(
     })
 }
 
-/// Journal how the push of `publication` ended.
 pub async fn journal_publication_outcome(
     db: &LocalDb,
     attempt: &MergeAttemptJournal<'_>,
@@ -687,20 +603,12 @@ pub async fn journal_publication_outcome(
     .await
 }
 
-/// Journal the outcome of a publication origin accepted, as the merge that
-/// drove it records it. Recovery settles a publication only once nothing in
-/// this process drives it, so finding its outcome already written means a
-/// recovery pass got there first (another process, or a mark that lapsed).
-/// The same landed commit is the same fact, recorded once: not an error. Any
-/// other settlement contradicts what this merge landed, and is returned.
 pub async fn journal_accepted_publication(
     db: &LocalDb,
     attempt: &MergeAttemptJournal<'_>,
     publication: &Publication,
     detail: Option<String>,
 ) -> Result<(), String> {
-    // A successful transport is not a successful MR record. Leaving the
-    // executing intent alive is both the publication fence and recovery handle.
     let Some(mr_id) = attempt.merge_request_id else {
         return Err(
             "an operator request's publication has no merge-request record to wait on; \
@@ -755,7 +663,6 @@ pub async fn journal_accepted_publication(
     }
 }
 
-/// A landed commit's shape, as the provider or the store reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandedShape {
     pub parents: Vec<String>,

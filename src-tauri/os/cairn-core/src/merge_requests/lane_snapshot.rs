@@ -1,103 +1,57 @@
-//! The check lanes a pull request's resolution recorded: the value journaled
-//! in `pr_resolution_attributions.lane_snapshot` and handed back on the
-//! [`SettlementReport`](crate::issues::status::SettlementReport), and the
-//! classification of each lane's missing verdict.
-
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// The state of the work a pull request's resolution was made against: each
-/// check lane's verdict, the producing execution's jobs, and the head the pull
-/// request stood at. It is what shows, afterwards, that a merge landed with
-/// lanes still waiting for a verdict.
-///
-/// The execution is named, never copied. Its snapshot (every agent's prompt,
-/// the recipe graph, every skill) runs to hundreds of kilobytes and lives on
-/// the execution's own resource.
-///
-/// Rows journaled before this shape also carry `execution.executionSnapshot`
-/// and each lane's full status (output tails, failure names). [`Self::parse`]
-/// reads both shapes and keeps only these fields. A failed lane's failing
-/// tests are read through its cited observation when the row is rendered.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneSnapshot {
     pub execution: Option<ExecutionAtResolution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// The head the landing consumed, when it is not `head`: the landing
-    /// carried the judged head onto its target before merging it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub landed_head: Option<String>,
     pub systematic_checks: Vec<LaneAtResolution>,
-    /// The branch lanes (`write` and `review`) that applied to the change and
-    /// had no verdict of their own on the head ([`LaneAtResolution::unverified`]).
-    /// Absent when `unread` is set, and on rows journaled before it was
-    /// recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unverified: Option<Vec<String>>,
-    /// Applicable lanes answered by a pass on an earlier head with the same patch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credited: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credit_unread: Option<String>,
-    /// Why the lanes could not be read when the resolution recorded them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
-    /// The change's platform-gated code ([`crate::execution::platform_gaps`]),
-    /// every gap with each file's answering lane if one had a verdict on the
-    /// head. Recorded for an agent's merge only; absent on an operator's, on
-    /// rows journaled before it was, and when no planned or projected range
-    /// matched the merged head.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform_gaps: Option<Vec<crate::execution::platform_gaps::PlatformGap>>,
 }
 
-/// Why a lane that applied to the change had no verdict of its own on the
-/// head the resolution recorded.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "reason", rename_all = "camelCase")]
 pub enum NoVerdict {
-    /// No run of the lane was planned or submitted for the head.
     NeverRan,
-    /// Planned or submitted, not yet started.
     Queued,
     Running,
-    /// The command ended without a verdict.
     Ended {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
-    /// Declared in terms this build cannot run.
     Unsupported {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
 }
 
-/// A lane's red or non-verdict that is main's, not the branch's.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MainOwn {
-    /// Held by a compile break on main at the branch's base (tenet 1230). The
-    /// detail is the hold's own line, which names the repair incident when
-    /// one is open.
     BaseCompileHold {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
-    /// Every failure in the lane is red on main at the branch's base.
     RedAtBase {
         base: String,
-        /// The main row's observation the attribution read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observation: Option<String>,
-        /// The platform that row ran on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         platform: Option<String>,
-        /// The row's own commit, when it answered for the base by having the
-        /// base's tree rather than being the base.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
     },
@@ -150,10 +104,6 @@ pub struct EarlierReading {
     pub state: String,
 }
 
-/// One check lane as it stood at the resolution. `state` is the lane's
-/// [`NodeCheckState`](crate::execution::checks_status::NodeCheckState) word;
-/// `pending` and `running` mean the lane had no verdict yet, and
-/// `notApplicable` that the impact gate excluded it from the judged change.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneAtResolution {
@@ -171,26 +121,14 @@ pub struct LaneAtResolution {
     pub skipped: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_at: Option<i64>,
-    /// The earlier head a verdict or retained pending review lane was judged
-    /// against, when it is not the source head the pull request landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_on: Option<LaneHead>,
-    /// Where the lane's evidence lives. `None` only on rows journaled before
-    /// lanes cited their observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<LaneObservation>,
-    /// What the cited observation records about a failed verdict. Read when
-    /// the resolution is rendered, never stored.
     #[serde(skip)]
     pub failure: Option<ObservedFailure>,
-    /// The review wave attempt this resolution cancelled while the lane was
-    /// still waiting on it. Absent on rows journaled before it was recorded,
-    /// which therefore cannot say whether their resolution cancelled a wave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelled_by: Option<String>,
-    /// Why the lane had no verdict of its own. Absent on a lane with a
-    /// verdict, on one whose non-verdict is `main_own`, and on rows journaled
-    /// before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_verdict: Option<NoVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,11 +139,8 @@ pub struct LaneAtResolution {
     pub main_own: Option<MainOwn>,
 }
 
-/// Why a lane the resolution's own cascade cancelled has no observation.
 pub const CANCELLED_BY_RESOLUTION: &str = "cancelled by this resolution";
 
-/// A failed verdict as its observation holds it: the failure kind and the
-/// first failing test names, with how many failed in all as the lane counted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservedFailure {
     pub kind: Option<String>,
@@ -213,17 +148,11 @@ pub struct ObservedFailure {
     pub total: usize,
 }
 
-/// The evidence behind a lane's state at resolution. A cited observation
-/// holds what the lane record leaves out (output tail, per-test results), so a
-/// reader can recover why a lane was red; an absent one says why there is
-/// nothing to cite rather than leaving the pointer null.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LaneObservation {
     Cited {
         id: String,
-        /// The observation's resolvable address, when it has a public handle;
-        /// observations recorded before handles existed are cited by id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uri: Option<String>,
     },
@@ -250,29 +179,20 @@ pub struct LaneHead {
 
 impl LaneAtResolution {
     pub fn from_status(status: &crate::execution::checks_status::NodeCheckStatus) -> Option<Self> {
-        // The lane's public projection is the one serialization of its state,
-        // so the stored words are the ones every other surface shows.
         serde_json::to_value(status)
             .ok()
             .and_then(|value| serde_json::from_value(value).ok())
     }
 
-    /// Whether the lane held a verdict when the pull request resolved.
     pub fn has_verdict(&self) -> bool {
         !matches!(self.state.as_str(), "pending" | "running")
     }
 
-    /// Whether the lane is one of the branch's own (`write` or `review`) and
-    /// the impact gate kept it for the change.
     pub fn applies_to_branch(&self) -> bool {
-        // A lane with no verdict on the merged head applied there, whatever
-        // an older wave's reading in `state` says.
         matches!(self.when.as_deref(), Some("write" | "review"))
             && (self.no_verdict.is_some() || self.state != "notApplicable")
     }
 
-    /// Whether the lane's verdict on the merged head was red: never an older
-    /// wave's reading shown for a lane the merged head has no verdict for.
     pub fn red_on_head(&self) -> bool {
         self.state == "failed" && self.no_verdict.is_none()
     }
@@ -281,8 +201,6 @@ impl LaneAtResolution {
         self.unverified() && self.earlier_reading.is_none()
     }
 
-    /// Whether the lane applied to the change and had no verdict of its own:
-    /// a non-verdict that is main's own is not the branch's to answer.
     pub fn unverified(&self) -> bool {
         self.applies_to_branch()
             && self.no_verdict.is_some()
@@ -346,7 +264,6 @@ pub fn short_head(head: &str) -> &str {
     head.get(..12).unwrap_or(head)
 }
 
-/// Credit applicable lanes using the nearest recorded readings of the same patch.
 pub async fn credit_from_identical_heads<Fut: std::future::Future<Output = LaneObservation>>(
     orch: &crate::orchestrator::Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -477,7 +394,6 @@ fn json_list<T: serde::de::DeserializeOwned>(value: &serde_json::Value, key: &st
 }
 
 impl LaneSnapshot {
-    /// Lines immediately after the merge summary for gaps without a verdict.
     pub fn platform_gap_merge_lines(&self) -> String {
         self.platform_gaps
             .iter()
@@ -487,8 +403,6 @@ impl LaneSnapshot {
             .collect()
     }
 
-    /// Read a stored `lane_snapshot`, of either shape, field by field: a part
-    /// that does not parse is absent rather than costing the rest.
     pub fn parse(stored: &str) -> Self {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(stored) else {
             return Self::default();
@@ -519,7 +433,6 @@ impl LaneSnapshot {
         }
     }
 
-    /// The names of the lanes [`LaneAtResolution::unverified`] holds of.
     pub fn unverified_lanes(&self) -> Vec<String> {
         self.systematic_checks
             .iter()
@@ -536,7 +449,6 @@ impl LaneSnapshot {
             .collect()
     }
 
-    /// A snapshot whose lanes could not be read, saying why.
     pub fn unread(head: Option<String>, reason: String) -> Self {
         Self {
             head,
@@ -546,9 +458,6 @@ impl LaneSnapshot {
     }
 }
 
-/// Why `status` holds no verdict of the branch's own, and whether its red or
-/// non-verdict is main's. `planned` says the in-flight review wave planned the
-/// lane, which is what tells a queued lane from one that never ran.
 pub fn classify_lane(
     status: &crate::execution::checks_status::NodeCheckStatus,
     planned: bool,
@@ -559,9 +468,6 @@ pub fn classify_lane(
         return (None, Some(MainOwn::BaseCompileHold { detail }));
     }
     if status.state == NodeCheckState::Failed {
-        // A lane with no failure the attribution placed on main is not
-        // accounted for by it, however empty its branch-side buckets are.
-        // Only a row that answers for the base accounts for anything.
         let accounted = status.base_attribution.as_ref().and_then(|attribution| {
             let row = attribution.base_row.found()?;
             (attribution.accounted_by_base()
@@ -603,14 +509,8 @@ pub fn classify_lane(
     (no_verdict, None)
 }
 
-/// How long a resolution waits to read the lanes it records. The landing is
-/// already authoritative, but the claim, the cascade and the merge's reply
-/// wait on this read. Chosen above the slowest read the orchestrator logged
-/// over eight days (16.4 s of 4,152; p99 4.0 s), so a bound that fires is a
-/// stuck projection rather than a slow one.
 pub const LANE_SNAPSHOT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Why a lane whose status names no observation has none to cite.
 fn absent_observation_reason(state: &str) -> &'static str {
     match state {
         "pending" | "running" => "no verdict at resolution",
@@ -636,9 +536,7 @@ pub async fn lane_observation(
     }
 }
 
-/// What one observation row says about itself, for a lane that cites it.
 struct ObservationFacts {
-    /// Its resolvable address, when it has a public handle.
     uri: Option<String>,
     failed: bool,
     failure_kind: Option<String>,
@@ -667,15 +565,6 @@ async fn observation_facts(db: &LocalDb, id: &str) -> Option<ObservationFacts> {
     .flatten()
 }
 
-/// Fill each listed lane's citation from its observation: the address a row
-/// journaled without one lacks and, for a failed verdict, the failure kind and
-/// failing tests. Rows journaled before lanes cited observations, and lanes a
-/// migration relinked, carry nothing else that says why a lane was red.
-///
-/// Bounded like the block it feeds: only the lanes the table lists are read,
-/// a lane that was not red and already has its address is not read at all,
-/// and only as many names are read as the block shows, across all lanes. How
-/// many failed is the lane's own count, which the row kept.
 pub async fn hydrate_lane_failures(
     db: &LocalDb,
     snapshot: &mut LaneSnapshot,
@@ -684,8 +573,6 @@ pub async fn hydrate_lane_failures(
 ) {
     let mut names_left = max_names;
     for lane in snapshot.systematic_checks.iter_mut().take(max_rows) {
-        // Only a lane that was red at resolution shows failures; a pending or
-        // running one shows no result, stale or not.
         let red = lane.state == "failed";
         let counted = lane.failed;
         let Some(LaneObservation::Cited { id, uri }) = &mut lane.observation else {
@@ -727,8 +614,6 @@ pub async fn hydrate_lane_failures(
     }
 }
 
-/// The execution that produced a pull request's owner: a producing job, or a
-/// `pr` action run (CAIRN-1220).
 pub async fn execution_id_for_owner(db: &LocalDb, owner_id: &str) -> Option<String> {
     db.query_opt(
         "SELECT COALESCE((SELECT execution_id FROM jobs WHERE id = ?1),
@@ -802,12 +687,6 @@ pub async fn lane_snapshot_for_job(
         .ok()
         .and_then(|row| row.as_ref())
         .and_then(|(head, _, _)| head.clone());
-    // The head a landing consumed outranks a cached PR head. Never the
-    // recorded `merged_source_commit`: that is the cleanup coordinate, a
-    // squash the landing moved the source onto, which no lane judged.
-    // The head the merger decided on outranks the one the landing consumed:
-    // a landing that carried the source onto its target consumed a commit
-    // created during the merge, which no lane could have run on.
     let head = judged_source
         .or(landed_source)
         .map(str::to_string)
@@ -886,15 +765,8 @@ pub async fn lane_snapshot_for_job(
     snapshot
 }
 
-/// How long an agent's merge waits for its platform gaps. They are usually
-/// remembered from the handoff notice; a cold read walks the touched crates'
-/// module trees, and one that outlasts this records no gaps.
 const PLATFORM_GAP_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Every gap, each file marked with the lane whose verdict on the merged head,
-/// red or green, answered it. All are stored, answered or not, so the share
-/// of gated merges that had a platform verdict can be read from the record;
-/// the reply names only what stayed unanswered.
 fn answered_gaps(
     gaps: Vec<crate::execution::platform_gaps::PlatformGap>,
     lanes: &[LaneAtResolution],
@@ -914,8 +786,6 @@ fn answered_gaps(
         .collect()
 }
 
-// Credit is supplemental: allow about two p99 projection reads without
-// delaying the authoritative resolution behind an arbitrarily long chain.
 const CARRY_CREDIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn bounded_credit_read(
@@ -927,13 +797,11 @@ pub async fn bounded_credit_read(
         .unwrap_or_else(|_| Err(format!("carry credit read exceeded {bound:?}")))
 }
 
-/// `head` as an unread reason names it.
 fn head_label(head: Option<&str>) -> String {
     head.map(|head| format!("`{}`", short_head(head)))
         .unwrap_or_else(|| "the pull request's head".to_string())
 }
 
-/// `read`, or why its lanes are unread when it does not finish within `bound`.
 pub async fn bounded_lane_read(
     bound: std::time::Duration,
     head: Option<&str>,
@@ -947,8 +815,6 @@ pub async fn bounded_lane_read(
     })
 }
 
-/// Each lane as the resolution found it at `head`, or why the check
-/// projection could not be read.
 async fn lanes_at_head(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -956,8 +822,6 @@ async fn lanes_at_head(
     head: Option<&str>,
     wave: Option<&ReviewWaveAtResolution>,
 ) -> Result<Vec<LaneAtResolution>, String> {
-    // The landed head owns its verdicts, including write checks performed
-    // after an older review wave began.
     let statuses = match head {
         Some(head) => {
             crate::execution::checks_status::node_check_statuses_at_head(orch, job_id, head).await
@@ -971,8 +835,6 @@ async fn lanes_at_head(
         )
     })?;
     let head = head.map(str::to_string);
-    // Only review lanes still lacking a verdict may fall back to the retained
-    // wave. Its coordinate remains explicit; it never hides a newer verdict.
     let wave_head = wave
         .and_then(|wave| wave.head.clone())
         .filter(|wave_head| Some(wave_head) != head.as_ref());
@@ -998,12 +860,6 @@ async fn lanes_at_head(
     Ok(systematic_checks)
 }
 
-/// The lane `status` reads on the merged head, and the status its evidence is
-/// cited from. A review lane with no verdict there that the retained wave
-/// planned shows the wave's reading at the wave's own head (`verifiedOn`), for
-/// provenance only: whether the lane had a verdict, and whose a red is, are
-/// always the merged head's, so an older wave's pass or red never answers for
-/// a head it did not judge.
 pub fn lane_on_merged_head<'a>(
     status: &'a crate::execution::checks_status::NodeCheckStatus,
     wave: Option<&ReviewWaveAtResolution>,
@@ -1022,8 +878,6 @@ pub fn lane_on_merged_head<'a>(
                 None => !named_only,
             })
     };
-    // `wave_head` is set only when the retained wave planned an older head;
-    // its plan says nothing about whether this head's lane is queued.
     let (no_verdict, main_own) = classify_lane(status, wave_head.is_none() && in_wave(false));
     let mut observed = status;
     if !lane.has_verdict() && in_wave(true) {
@@ -1032,8 +886,6 @@ pub fn lane_on_merged_head<'a>(
             .find(|earlier| earlier.name == status.name)
         {
             if let Some(mut earlier_lane) = LaneAtResolution::from_status(earlier) {
-                // The lane's cadence and policy are the merged head's; only
-                // its reading and evidence come from the older coordinate.
                 earlier_lane.when = lane.when.take();
                 earlier_lane.policy = lane.policy.take();
                 lane = earlier_lane;
@@ -1051,9 +903,6 @@ pub fn lane_on_merged_head<'a>(
     Some((lane, observed))
 }
 
-/// The review wave in flight for `job_id`, which resolving the issue
-/// will cancel: its attempt id. A wave still planning has published no head,
-/// and its attempt row names it.
 pub struct ReviewWaveAtResolution {
     pub attempt: String,
     pub head: Option<String>,
@@ -1090,8 +939,6 @@ pub(crate) async fn lane_snapshot_for_test(
 mod tests {
     use super::*;
 
-    /// Each missing verdict is told apart by why it is missing, and a red or
-    /// hold that is main's own is never the branch's missing verdict.
     #[test]
     fn a_lane_without_a_verdict_says_why_and_mains_own_is_set_apart() {
         use crate::execution::checks_base::{partition, tests::main_row};
@@ -1150,7 +997,6 @@ mod tests {
         row.platform = "macos".to_string();
         let found = Ok(Some((&row, BaseMatch::Commit)));
         let mut attribution = partition("base0123456789", "macos", "rust-tests", &[], found);
-        // An attribution that placed no failure on main accounts for none.
         red.base_attribution = Some(attribution.clone());
         assert_eq!(classify(&red, false), (None, None));
         attribution.red_at_base.push("a::test".to_string());
@@ -1167,7 +1013,6 @@ mod tests {
                 })
             )
         );
-        // A row of another commit on the base's tree is named by its commit.
         let mut tree = main_row("same0tree0commit", &[]);
         tree.reference = row.reference.clone();
         let mut by_tree = partition(
@@ -1191,7 +1036,6 @@ mod tests {
                 })
             )
         );
-        // With no row at the base nothing is main's, whatever the buckets say.
         let mut absent = partition("base0123456789", "macos", "rust-tests", &[], Ok(None));
         absent.red_at_base.push("a::test".to_string());
         red.base_attribution = Some(absent);

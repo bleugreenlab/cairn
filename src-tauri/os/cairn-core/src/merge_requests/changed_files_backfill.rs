@@ -1,30 +1,13 @@
-//! The one-time fill of `merge_requests.changed_files` for pull requests merged
-//! before refresh recorded GitHub's count. Each row with a merge commit gets
-//! that commit's file count against its first parent, read from the project's
-//! own object store as a tree diff: equal subtrees are skipped and no blob is
-//! read. A move counts as two files, a delete and an add, where GitHub counts
-//! one. A row whose commit the store lacks stays NULL, which reads as unknown,
-//! never as zero.
-//!
-//! `merge_request_changed_files_backfill_state` holds the walk's rowid cursor,
-//! so a restart resumes rather than rescans, and `completed_at`, after which a
-//! boot pays one read. Open pull requests are left to refresh, which records
-//! GitHub's count.
-
 use cairn_codec::objects::{ObjectReadLimits, ObjectStore};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Rows per page: one blocking count and one small write each, with a yield
-/// between pages so the walk never holds the writer long.
 const PAGE_ROWS: i64 = 100;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChangedFilesBackfillReport {
-    /// Rows given a count.
     pub filled: usize,
-    /// Rows whose commit or first parent the project's store could not read.
     pub unreadable: usize,
     pub completed: bool,
 }
@@ -100,8 +83,6 @@ pub async fn run_changed_files_backfill(
     Ok(report)
 }
 
-/// The counts this page can read, by merge-request id; an unreadable row is
-/// left out. Each project's store is opened once per page.
 fn count_page(page: &[Candidate]) -> Vec<(String, i64)> {
     let mut stores: HashMap<&str, Option<ObjectStore>> = HashMap::new();
     page.iter()
@@ -116,8 +97,6 @@ fn count_page(page: &[Candidate]) -> Vec<(String, i64)> {
         .collect()
 }
 
-/// How many paths `commit` changes against its first parent; `None` when the
-/// store lacks either commit, or the commit is a root.
 fn first_parent_file_count(store: &ObjectStore, commit: &str) -> Option<i64> {
     let parent = store.commit_parents(commit).ok()?.into_iter().next()?;
     let changes = store
@@ -135,7 +114,6 @@ async fn write_page(
         let filled = filled.clone();
         Box::pin(async move {
             for (id, count) in &filled {
-                // A count refresh wrote meanwhile is GitHub's and stands.
                 conn.execute(
                     "UPDATE merge_requests SET changed_files = ?1 \
                      WHERE id = ?2 AND changed_files IS NULL",

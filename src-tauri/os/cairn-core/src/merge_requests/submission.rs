@@ -1,55 +1,23 @@
-//! Recording a published head as a PR submission (docs/recipe-execution.md,
-//! "Submission").
-//!
-//! Two paths publish a delivery producer's head and both know what they
-//! pushed: the recipe's PR step on first open, and a later `create-pr` write
-//! that publishes the branch before editing the PR's prose. Each calls
-//! [`submit_published_head_conn`] inside the transaction that settles its
-//! publication, and only for a job stamped with `submission_gate`. A base
-//! carry that republishes a submitted head records the next generation with
-//! `carried_from`.
-//!
-//! The head recorded is the one observed on the forge, and only when it is
-//! the commit the latest `create-pr` version was written at: a branch that
-//! moved past the written commit before the push is reported as
-//! [`SubmitOutcome::Moved`] and recorded as nothing, so a newer head is never
-//! labelled with an older write. A rewrite also names the `create-pr` version
-//! whose prose it sent; when another write stored a newer version before this
-//! one settled, the outcome is [`SubmitOutcome::Superseded`] and the newer
-//! version's own sync submits it, so a submission never cites a version whose
-//! prose the forge did not receive from that sync.
-
 use cairn_db::storage::pr_submissions::{self, NewSubmission, Submission, Submit};
 use cairn_db::storage::{DbResult, RowExt, TrackedConnection};
 
-/// What recording a published head did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitOutcome {
-    /// The job keeps the artifact-triggered contract it was launched under.
     NotGated,
-    /// The job has no `create-pr` version to submit.
     NoArtifact,
-    /// The job has no open merge request to submit against.
     NoMergeRequest,
-    /// The published head is not the commit the latest `create-pr` version was
-    /// written at; nothing was recorded.
     Moved {
         published: String,
         written_at: String,
     },
-    /// A newer `create-pr` version was stored while this sync ran; the version
-    /// this sync published prose for is no longer the one to submit.
     Superseded {
         by_version: i64,
     },
     Submitted(Submit),
-    /// The published head could not be read back or recorded; the reason.
     Unrecorded(String),
 }
 
 impl SubmitOutcome {
-    /// The sentence a `create-pr` write's reply carries, or `None` for a job
-    /// outside the submission contract.
     pub fn reply_line(&self) -> Option<String> {
         match self {
             Self::NotGated => None,
@@ -86,7 +54,6 @@ impl SubmitOutcome {
         }
     }
 
-    /// The submission this outcome recorded as a new generation.
     pub(crate) fn recorded(&self) -> Option<&Submission> {
         match self {
             Self::Submitted(Submit::Recorded(submission)) => Some(submission.as_ref()),
@@ -95,28 +62,17 @@ impl SubmitOutcome {
     }
 }
 
-/// Where a published head came from, beyond the job that produced it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Provenance {
-    /// The PR step's publish attempt, on first open.
     pub(crate) publish_attempt_id: Option<String>,
-    /// The submission Cairn carried onto a new base to produce this head.
     pub(crate) carried_from: Option<String>,
-    /// The base tip observed when the head was published.
     pub(crate) base_oid: Option<String>,
-    /// The `create-pr` version whose prose this publication sent, on a
-    /// rewrite. It must still be the latest version for the head to record.
     pub(crate) synced_artifact_id: Option<String>,
 }
 
-/// The head a `create-pr` rewrite published, as its sync observed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishedHead {
-    /// The head origin held after the push this sync, or the write before it,
-    /// made; `None` when that push could not read it back.
     Origin(Option<String>),
-    /// A merge request with no forge pull request: nothing is pushed, and its
-    /// head is the job's sealed logical commit.
     Local,
 }
 
@@ -166,10 +122,6 @@ async fn context(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Cont
     }))
 }
 
-/// Record `published_head` as the job's current submission when the job is
-/// gated and the head is the one its latest `create-pr` version was written
-/// at. Runs in the caller's transaction; writes nothing for any outcome but a
-/// newly recorded generation.
 pub(crate) async fn submit_published_head_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -196,10 +148,6 @@ pub(crate) async fn submit_published_head_conn(
             });
         }
     }
-    // A carry republishes the submitted head onto a new base, so its head is
-    // never the commit the write named; the carried submission vouches for it.
-    // Otherwise the write must name the published commit: a version with no
-    // recorded commit is no evidence it was written at this head.
     if provenance.carried_from.is_none() {
         match written_at {
             Some(written_at) if written_at == published_head => {}
@@ -238,8 +186,6 @@ pub(crate) async fn submit_published_head_conn(
     )
     .await?;
     if submit.is_recorded() {
-        // A new submission ends the missing-handoff episode: the next
-        // unsubmitted head starts its own steers and its own notice.
         conn.execute(
             "UPDATE jobs SET handoff_followup_turn_id = NULL, handoff_followup_head = NULL,
                              handoff_followup_nudges = 0, handoff_unwritten_at = NULL,
@@ -259,8 +205,6 @@ pub(crate) async fn submit_published_head_conn(
     Ok(SubmitOutcome::Submitted(submit))
 }
 
-/// The latest publish attempt of a PR action run, which the first-open
-/// submission cites.
 pub(crate) async fn latest_publish_attempt_id_conn(
     conn: &TrackedConnection,
     action_run_id: &str,
@@ -278,12 +222,8 @@ pub(crate) async fn latest_publish_attempt_id_conn(
     }
 }
 
-/// Record the head a `create-pr` rewrite just published for `job_id`, then
-/// do what a new submission owes. `synced_artifact_id` is the version whose
-/// prose the sync sent, and `published` the head its push left on origin:
-/// both come from the sync itself, never from a later read that a concurrent
-/// write could have moved. Never fails the sync it follows: the prose is
-/// already edited.
+// WHY: Use the sync's own artifact and head, not a later read that could pair its prose with a
+// concurrent write's head.
 pub async fn submit_after_publish(
     orch: &crate::orchestrator::Orchestrator,
     db: &cairn_db::storage::LocalDb,
@@ -334,15 +274,6 @@ pub async fn submit_after_publish(
     outcome
 }
 
-/// Record the head a base advance carried a submission onto as the next
-/// generation, `carried_from` the submission it carried. Only a carry whose
-/// head before was exactly the current submission's head qualifies: a branch
-/// that held unsubmitted commits carries those too, and labelling them with
-/// the older submission would submit work nobody submitted. `published` is
-/// whether the carry reached origin; a project without a forge PR (a local
-/// merge request) has nothing to publish, so its carry stands as published.
-/// A carry announces no new review: its fingerprint is the carried
-/// submission's (see the review push's `announced_submission`).
 pub(crate) async fn carry(
     orch: &crate::orchestrator::Orchestrator,
     db: &cairn_db::storage::LocalDb,
@@ -414,10 +345,6 @@ pub(crate) async fn carry(
     }
 }
 
-/// What a newly recorded submission owes once its transaction commits: the
-/// handoff lanes at its exact head, and a review readiness evaluation, which
-/// announces it to the filer once the issue rests. Both are idempotent, and
-/// [`recover_on_startup`] refiles the lanes a restart cut off.
 pub async fn after_recorded(orch: &crate::orchestrator::Orchestrator, submission: &Submission) {
     let head = &submission.head;
     log::info!(
@@ -428,9 +355,6 @@ pub async fn after_recorded(orch: &crate::orchestrator::Orchestrator, submission
     );
     file_handoff_lanes(orch, submission).await;
     if !head.issue_id.is_empty() {
-        // A checked-in branch is frozen, so a new head of it came from
-        // outside Cairn (a push to the forge): the queued head is no longer
-        // the PR's.
         use crate::orchestrator::merge_queue::ingress;
         ingress::withdraw_issue_logged(
             orch,
@@ -466,10 +390,6 @@ async fn file_handoff_lanes(orch: &crate::orchestrator::Orchestrator, submission
     }
 }
 
-/// File the handoff lanes each current submission is owed. A restart between
-/// a submission's commit and its filing would otherwise leave the head
-/// without them. Never re-announces a review: the announcement is the review
-/// push's own rearm.
 pub async fn recover_on_startup(orch: &crate::orchestrator::Orchestrator) -> usize {
     let current = match pr_submissions::all_current(&orch.db.local).await {
         Ok(current) => current,
@@ -500,9 +420,6 @@ pub async fn recover_on_startup(orch: &crate::orchestrator::Orchestrator) -> usi
     filed
 }
 
-/// The node read's one submission line for a gated job:
-/// `Submitted: <sha> (generation N)`, and whether the job's logical head is
-/// that head. `None` for a job outside the submission contract.
 pub async fn node_status_line(
     orch: &crate::orchestrator::Orchestrator,
     db: &cairn_db::storage::LocalDb,
@@ -540,7 +457,6 @@ pub async fn node_status_line(
     })
 }
 
-/// A short form of a commit id for prose.
 pub(crate) fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
@@ -550,8 +466,6 @@ mod tests {
     use super::*;
     use cairn_db::storage::LocalDb;
 
-    /// A delivery producer with an open PR #7 and a `create-pr` written at
-    /// `written_at`. `gated` stamps the submission contract.
     async fn producer(name: &str, gated: bool, written_at: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(format!(
@@ -641,7 +555,6 @@ mod tests {
             "a new submission answers the missing-handoff follow-up"
         );
 
-        // A replay of the same publication, or a prose-only rewrite.
         let again = submit(&db, "h1", Provenance::default()).await;
         assert!(matches!(
             again,
@@ -651,9 +564,6 @@ mod tests {
         assert_eq!(count(&db).await, 1);
     }
 
-    /// Write A names H1 but its push publishes H2; write B stores version 2 at
-    /// H2 before A settles. A sent version 1's prose, so A records nothing,
-    /// and B's own settlement submits H2 under version 2.
     #[tokio::test]
     async fn a_rewrite_overtaken_by_a_newer_version_does_not_submit_it() {
         let db = producer("submission-overtaken", true, "h1").await;

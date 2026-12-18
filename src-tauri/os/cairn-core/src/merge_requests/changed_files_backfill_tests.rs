@@ -15,9 +15,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// A repository whose tip modifies one file, adds one in a subdirectory and
-/// deletes one: three changed paths against its parent, with an untouched
-/// subtree beside them.
 fn repository() -> (tempfile::TempDir, String) {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -91,7 +88,6 @@ async fn fills_merged_rows_from_the_first_parent_once_and_leaves_the_unreadable_
     );
     assert_eq!(changed_files(&db, "open").await, None);
 
-    // Done is done: a later boot selects nothing, even a row emptied since.
     db.execute(
         "UPDATE merge_requests SET changed_files = NULL WHERE id = 'merged'",
         (),

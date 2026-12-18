@@ -1,24 +1,15 @@
-//! Fail-closed policy evaluation shared by every base-branch landing.
-
 use cairn_core_base::storage::LocalDb;
 use cairn_db::models::{HumanBaseMergePolicyReadState, HumanBaseMergePolicyState};
 
-/// What the provably-human base-merge policy decides for one merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaseMergeGate {
-    /// The merge does not cross into the base branch.
     NotApplicable,
     Disabled,
-    /// The stored policy cannot be read, so the merge is refused.
     Unavailable(String),
-    /// The merge lands only on the selected phone's approval.
-    RequiresHumanApproval {
-        enrollment_id: String,
-    },
+    RequiresHumanApproval { enrollment_id: String },
 }
 
 impl BaseMergeGate {
-    /// The gate decision's journal state and detail (sequence 0).
     pub fn journal(&self) -> (&'static str, Option<&'static str>) {
         match self {
             Self::NotApplicable => ("not_applicable", None),
@@ -47,7 +38,6 @@ pub fn enforce_human_base_merge_policy(
                 Some(enrollment_id) => BaseMergeGate::RequiresHumanApproval {
                     enrollment_id: enrollment_id.to_string(),
                 },
-                // `parse` refuses this shape; kept total so the gate fails closed.
                 None => BaseMergeGate::Unavailable(
                     "Refusing to merge into the project base branch: provably-human approval is \
                      required, but no approval phone is selected. Choose a phone in project \
@@ -62,8 +52,6 @@ pub fn enforce_human_base_merge_policy(
     }
 }
 
-/// The project's stored provably-human base-merge policy, as landing reads it.
-/// A project row without one refuses the merge.
 pub async fn load_stored_base_merge_policy(
     db: &LocalDb,
     project_id: &str,
@@ -79,8 +67,6 @@ pub async fn load_stored_base_merge_policy(
     })
 }
 
-/// Why an approval-gated merge is refused while an earlier approved merge of
-/// the same pull request (`previous`) is still being reconciled.
 pub fn unsettled_approval_refusal(previous: &str) -> String {
     format!(
         "Refusing to merge: the outcome of the previous approved merge of this pull \

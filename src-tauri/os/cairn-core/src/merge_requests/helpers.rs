@@ -1,8 +1,3 @@
-//! Shared PR helper logic — pure computation and HTTP-composed helpers.
-//!
-//! Used by both the Tauri app and the headless server for PR state computation,
-//! GitHub API fetching, and CI log extraction.
-
 use crate::github::api;
 use crate::models::{Check, CheckState, ChecksStatus, MergeableState, PrState, ReviewDecision};
 use crate::security::broker::github::InstallationAuthority;
@@ -14,9 +9,6 @@ use cairn_vcs::checkout::{
 use std::path::Path;
 use std::time::Duration;
 
-// ── Parsed PR Details ──────────────────────────────────────────
-
-/// Intermediate struct returned by `fetch_pr_via_api`.
 pub struct ParsedPrDetails {
     pub title: Option<String>,
     pub body: Option<String>,
@@ -29,15 +21,10 @@ pub struct ParsedPrDetails {
     pub changed_files: Option<i64>,
     pub head_sha: String,
     pub base_sha: Option<String>,
-    /// The commit the merge wrote to the base, for a merged pull request only.
     pub merge_commit: Option<String>,
-    /// When GitHub says the pull request merged (or, unmerged, closed), in
-    /// Unix seconds. `None` while it is open.
     pub resolved_at: Option<i64>,
 }
 
-/// GitHub's resolution time for a pull request in `state`: `merged_at` for a
-/// merge, `closed_at` for a close.
 fn resolution_time(
     state: &PrState,
     merged_at: Option<&str>,
@@ -53,9 +40,6 @@ fn resolution_time(
         .map(|time| time.timestamp())
 }
 
-// ── Pure Computation ───────────────────────────────────────────
-
-/// Compute PR state from API response fields.
 fn compute_pr_state(merged: bool, state_str: &str) -> PrState {
     if merged {
         PrState::Merged
@@ -66,7 +50,6 @@ fn compute_pr_state(merged: bool, state_str: &str) -> PrState {
     }
 }
 
-/// Compute mergeable state from API response fields.
 fn compute_mergeable_state(
     mergeable: Option<bool>,
     mergeable_state_str: Option<&str>,
@@ -80,13 +63,11 @@ fn compute_mergeable_state(
     }
 }
 
-/// Compute review decision from reviews.
 fn compute_review_decision(reviews: &[api::Review]) -> Option<ReviewDecision> {
     if reviews.is_empty() {
         return None;
     }
 
-    // Get the latest review per user
     let mut latest_reviews: std::collections::HashMap<&str, &str> =
         std::collections::HashMap::new();
     for review in reviews {
@@ -105,7 +86,6 @@ fn compute_review_decision(reviews: &[api::Review]) -> Option<ReviewDecision> {
     }
 }
 
-/// Compute overall checks status from a list of checks.
 pub fn compute_checks_status(checks: &[Check]) -> Option<ChecksStatus> {
     if checks.is_empty() {
         return None;
@@ -128,7 +108,6 @@ pub fn compute_checks_status(checks: &[Check]) -> Option<ChecksStatus> {
     }
 }
 
-/// Extract workflow run ID from a GitHub Actions URL.
 pub fn extract_run_id(url: &str) -> Result<i64, String> {
     let parts: Vec<&str> = url.split('/').collect();
 
@@ -144,25 +123,10 @@ pub fn extract_run_id(url: &str) -> Result<i64, String> {
     Err(format!("Could not extract run ID from URL: {}", url))
 }
 
-// ── HTTP-Composed Helpers ──────────────────────────────────────
-
-/// Number of times to re-poll GitHub for a PR's mergeability after the first
-/// fetch returns a still-computing `null`.
-///
-/// GitHub computes a PR's `mergeable` boolean asynchronously: a freshly opened
-/// or just-pushed PR's first GET returns `mergeable: null` until the background
-/// merge check finishes. Polling past that window keeps a null-window `UNKNOWN`
-/// out of the cache. Bounded so a genuinely indeterminate PR still resolves.
 const MERGEABILITY_POLL_ATTEMPTS: usize = 4;
 
-/// Delay between mergeability re-polls (~2.4s worst case across all attempts).
 const MERGEABILITY_POLL_BACKOFF: Duration = Duration::from_millis(600);
 
-/// Fetch and parse PR details from GitHub, including reviews.
-///
-/// Polls past GitHub's asynchronous mergeability-compute window (see
-/// [`MERGEABILITY_POLL_ATTEMPTS`]) so an open PR never resolves to a
-/// null-window `UNKNOWN` that would otherwise stick in the cache.
 pub async fn fetch_pr_via_api(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -191,9 +155,8 @@ async fn fetch_pr_via_api_with_backoff(
 ) -> Result<ParsedPrDetails, String> {
     let mut pr = api::fetch_pr(http, auth, owner, repo, pr_number).await?;
 
-    // GitHub returns `mergeable: null` for an open PR while it computes the merge
-    // check in the background. Re-poll until it settles or the attempt budget is
-    // exhausted; a still-null result then falls through to `Unknown` gracefully.
+    // WHY: GitHub returns null while computing mergeability; bounded polling avoids caching that
+    // transient answer.
     for _ in 0..MERGEABILITY_POLL_ATTEMPTS {
         if pr.mergeable.is_some() || compute_pr_state(pr.merged, &pr.state) != PrState::Open {
             break;
@@ -205,7 +168,6 @@ async fn fetch_pr_via_api_with_backoff(
     let state = compute_pr_state(pr.merged, &pr.state);
     let mergeable = compute_mergeable_state(pr.mergeable, pr.mergeable_state.as_deref());
 
-    // Fetch reviews to determine review decision
     let reviews = api::fetch_reviews(http, auth, owner, repo, pr_number)
         .await
         .unwrap_or_default();
@@ -230,7 +192,6 @@ async fn fetch_pr_via_api_with_backoff(
     })
 }
 
-/// Fetch check runs for a commit and convert to domain Check model.
 pub async fn fetch_checks_via_api(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -264,7 +225,6 @@ pub async fn fetch_checks_via_api(
         .collect())
 }
 
-/// Fetch the name of the failed step from job details via REST API.
 pub async fn fetch_failed_step_via_api(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -295,8 +255,6 @@ pub async fn fetch_failed_step_via_api(
     Ok(failed_step)
 }
 
-/// Fetch failure logs from a workflow run via REST API.
-/// Returns `(log_excerpt, full_log_available)`.
 pub async fn fetch_failure_logs_via_api(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
@@ -313,7 +271,6 @@ pub async fn fetch_failure_logs_via_api(
 
     let mut job_logs = String::new();
 
-    // Try to find logs matching the job name
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
@@ -331,7 +288,6 @@ pub async fn fetch_failure_logs_via_api(
         }
     }
 
-    // Fallback: if no matching logs, return all logs
     if job_logs.is_empty() {
         for i in 0..archive.len() {
             let mut file = archive
@@ -354,20 +310,6 @@ pub async fn fetch_failure_logs_via_api(
     Ok((job_logs, false))
 }
 
-// ── Main Repo Update ───────────────────────────────────────────
-
-/// The merge gate on the user's project checkout before a landing moves
-/// `default_branch`: its tracked changes must be the policy's regenerable churn
-/// at most, since the landing's repair will reset over them.
-///
-/// The stale index an interrupted export repair leaves (staged changes that are
-/// exactly the reverse of commits Cairn landed) is not the user's work. The gate
-/// finishes that repair and lets the merge proceed, and refuses as "behind after
-/// a Cairn landing", never as "uncommitted changes", when it cannot.
-///
-/// The repair runs `git reset --hard` in the user's checkout, so only the merge
-/// itself calls this. A read of whether a merge would pass uses
-/// [`read_main_checkout_for_default_merge`].
 pub fn assert_main_checkout_clean_for_default_merge(
     git: &dyn GitClient,
     repo_path: &str,
@@ -376,12 +318,8 @@ pub fn assert_main_checkout_clean_for_default_merge(
     main_checkout_merge_gate(git, repo_path, default_branch, LOCK_PATIENCE)
 }
 
-/// The merge gate's verdict on the user's project checkout, read without
-/// changing it: `Err` is the refusal the merge would give, `Ok(Some(note))` is a
-/// stale index the merge will heal before landing, `Ok(None)` is clean.
-///
-/// Merge readiness runs on every pull-request render and poll, while the user
-/// may be mid-git-operation in that checkout, so it must never reset it.
+// WHY: PR renders and polls use this read while the operator may be mid-operation; only landing may
+// reset the checkout.
 pub fn read_main_checkout_for_default_merge(
     git: &dyn GitClient,
     repo_path: &str,
@@ -404,9 +342,6 @@ fn uncommitted_refusal(repo_path: &str, paths: &[String]) -> String {
     )
 }
 
-/// Classify the checkout for the merge gate: `Err` for the user's own edits
-/// (alone or over a stale index), `Ok(Some(paths))` for a stale index with
-/// nothing else, `Ok(None)` when clean.
 fn judge_main_checkout(
     git: &dyn GitClient,
     repo_path: &str,
@@ -474,32 +409,6 @@ fn main_checkout_merge_gate(
     }
 }
 
-/// Restore the user's project checkout after a merge folded the source into the
-/// default branch and exported it to the backing `.git`.
-///
-/// The shared jj store's git backend IS the project's `.git`, so the merge fold's
-/// `jj git export` advances `refs/heads/<default>` to the merged tip but DETACHES
-/// the checkout's git HEAD: jj cannot leave HEAD a symref to a branch it is
-/// moving, so it pins HEAD at the pre-merge tip (which keeps the working tree
-/// clean). The export wrapper repairs that at once; this pass finishes any
-/// repair it could not (another process held a git lock), for both local and
-/// remote merges.
-///
-/// The repair is the canonical [`repair_checkout`]: a detached HEAD, or an
-/// attached one over the stale index an interrupted repair leaves, is brought to
-/// the merged tip and attached. A checkout deliberately on a *different* branch
-/// is never detached by the export, so it is left untouched. `pull` for a remote
-/// landing adds a `git pull origin <default>` to also absorb an external advance;
-/// it never gates the repair, which must restore the invariant regardless of the
-/// pull preference, and it is skipped when the repair declined to protect edits.
-///
-/// This path deliberately does not stash. Merges that advance the default branch
-/// pass through a pre-merge dirty-checkout gate, so any remaining tracked dirt is
-/// the allowlisted, regenerable lockfile churn from the two-lockfile dev-build
-/// workflow and can be discarded by the hard reset.
-///
-/// Returns why the checkout was left behind the branch, or `None` when it is on
-/// the branch (or deliberately on another one), for the caller to report.
 pub(crate) fn reconcile_main_checkout_after_merge(
     git: &dyn GitClient,
     repo_path: &str,
@@ -514,7 +423,6 @@ pub(crate) fn reconcile_main_checkout_after_merge(
         cairn_core_base::jj::CHECKOUT_REPAIR_POLICY,
     )? {
         RepairOutcome::OnOtherBranch => {
-            // A pull would fight the user's branch choice.
             log::info!("Main repo not on default '{default_branch}'; leaving checkout untouched");
             return Ok(None);
         }
@@ -528,8 +436,6 @@ pub(crate) fn reconcile_main_checkout_after_merge(
         RepairOutcome::Current => None,
     };
     if let Some(why) = left {
-        // The repair declined and already said why. Do not claim a reconcile
-        // that did not happen, and do not pull into the checkout it protected.
         log::warn!("Left main repo at {repo_path} as it was: {why:?}");
         return Ok(Some(why));
     }
@@ -539,20 +445,13 @@ pub(crate) fn reconcile_main_checkout_after_merge(
     Ok(None)
 }
 
-/// Why a reconcile left the operator's checkout behind the default branch
-/// instead of moving it on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeftBehind {
-    /// Uncommitted tracked edits the reset would destroy.
     TrackedEdits,
-    /// Files git does not hold, at paths the new commit adds, with other
-    /// contents.
     Untracked(Vec<String>),
-    /// Whether there are such files could not be established (why).
     Unknown(String),
 }
 
-/// Compute local mergeability without touching the working tree.
 pub(crate) fn compute_local_mergeable(
     output: Result<cairn_core_base::services::GitOutput, String>,
 ) -> MergeableState {
@@ -566,9 +465,8 @@ pub(crate) fn compute_local_mergeable(
     }
 }
 
-/// A failed merge-tree is a conflict only when its machine-readable output
-/// contains a result tree and at least one unmerged path. GitClient deliberately
-/// exposes no exit code; fatal errors cannot supply this conflict record.
+// WHY: GitClient omits exit codes, so distinguish conflicts from fatal errors using the complete
+// merge-tree conflict record.
 pub(crate) fn merge_tree_conflict_paths(stdout: &str) -> Option<Vec<String>> {
     let (unmerged, _) = stdout.split_once("\0\0")?;
     let mut fields = unmerged.split('\0');
@@ -641,9 +539,6 @@ pub(crate) mod tests {
             compute_mergeable_state(None, Some("clean")),
             MergeableState::Mergeable
         );
-        // The boolean wins over `mergeable_state`: a settled `Some(true)` is
-        // MERGEABLE even when the state is "unstable" (e.g. checks failing). The
-        // webhook path now shares this fn, so both paths agree on this case.
         assert_eq!(
             compute_mergeable_state(Some(true), Some("unstable")),
             MergeableState::Mergeable
@@ -743,11 +638,8 @@ pub(crate) mod tests {
         assert_eq!(compute_checks_status(&checks), Some(ChecksStatus::Error));
     }
 
-    // ── compute_review_decision: latest review per user wins ────
-
     #[test]
     fn test_compute_review_decision_same_user_changes_then_approves() {
-        // Same user first requests changes, then approves — latest should win
         let reviews = vec![
             api::Review {
                 user: api::User {
@@ -781,8 +673,6 @@ pub(crate) mod tests {
             Some(ReviewDecision::ReviewRequired)
         );
     }
-
-    // ── fetch_checks_via_api: check-run-to-Check mapping ────────
 
     #[tokio::test]
     async fn fetch_checks_via_api_maps_states_correctly() {
@@ -822,11 +712,9 @@ pub(crate) mod tests {
         assert_eq!(checks[1].description, Some("Failed".to_string()));
         assert_eq!(checks[2].state, CheckState::Skipped);
         assert_eq!(checks[3].state, CheckState::Cancelled);
-        assert_eq!(checks[4].state, CheckState::Failure); // unknown conclusion → Failure
-        assert_eq!(checks[5].state, CheckState::Pending); // in_progress → Pending
+        assert_eq!(checks[4].state, CheckState::Failure);
+        assert_eq!(checks[5].state, CheckState::Pending);
     }
-
-    // ── fetch_pr_via_api: mergeability poll ─────────────────────
 
     fn mergeability_poll_authority() -> InstallationAuthority {
         crate::security::broker::github::installation_authority_from_key(
@@ -875,8 +763,6 @@ pub(crate) mod tests {
     async fn fetch_pr_via_api_polls_past_null_mergeable_window() {
         use cairn_core_base::services::testing::MockHttpClient;
 
-        // First GET lands inside GitHub's compute window (`mergeable: null`);
-        // the next resolves to a real value. The poll must surface MERGEABLE.
         let http = MockHttpClient::new()
             .respond_to("access_tokens", token_response())
             .respond_to("reviews", empty_reviews_response())
@@ -901,8 +787,6 @@ pub(crate) mod tests {
     async fn fetch_pr_via_api_returns_unknown_when_mergeable_never_settles() {
         use cairn_core_base::services::testing::MockHttpClient;
 
-        // GitHub never finishes computing within the budget: every GET returns
-        // `mergeable: null`. The poll must give up and return UNKNOWN, not hang.
         let http = MockHttpClient::new()
             .respond_to("access_tokens", token_response())
             .respond_to("reviews", empty_reviews_response())
@@ -920,8 +804,6 @@ pub(crate) mod tests {
         assert_eq!(parsed.mergeable, MergeableState::Unknown);
     }
 
-    // ── reconcile_main_checkout_after_merge ─────────────────────
-
     use cairn_core_base::services::testing::MockGitClient;
     use cairn_core_base::services::GitOutput;
 
@@ -933,7 +815,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// HEAD attached to `branch`, or detached when `None`.
     fn expect_head(git: &mut MockGitClient, branch: Option<&'static str>) {
         git.expect_run()
             .withf(|_, args| *args == ["symbolic-ref", "--quiet", "HEAD"])
@@ -945,7 +826,6 @@ pub(crate) mod tests {
             });
     }
 
-    /// Expect `args` exactly `times` times, succeeding.
     fn expect_git(git: &mut MockGitClient, args: &'static [&'static str], times: usize) {
         git.expect_run()
             .withf(move |_, actual| actual.as_slice() == args)
@@ -956,8 +836,6 @@ pub(crate) mod tests {
     const RESET: &[&str] = &["reset", "--hard", "refs/heads/main"];
     const ATTACH: &[&str] = &["symbolic-ref", "HEAD", "refs/heads/main"];
 
-    /// Before its reset the repair asks which paths the branch adds; none, so
-    /// no untracked file can stand in the way.
     fn expect_nothing_added(git: &mut MockGitClient) {
         git.expect_run()
             .withf(|_, args| args.first().map(String::as_str) == Some("diff"))
@@ -966,8 +844,6 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_skips_if_on_non_default_branch() {
-        // A checkout deliberately on a feature branch is never detached by the
-        // export, so nothing is touched even when a pull was requested.
         let mut git = MockGitClient::new();
         expect_head(&mut git, Some("feature-branch"));
         git.expect_status().never();
@@ -983,7 +859,6 @@ pub(crate) mod tests {
         expect_head(&mut git, Some("main"));
         git.expect_status().returning(|_| Ok(String::new()));
         git.expect_pull().times(1).returning(|_, _, _| Ok(()));
-        // Attached and clean: nothing to reset.
         expect_git(&mut git, RESET, 0);
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", true);
@@ -992,9 +867,6 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_reattaches_detached_head_local_merge() {
-        // After the fold's `jj git export`, HEAD is detached. A LOCAL merge
-        // passes `pull = false`: the tree is brought to the tip, then HEAD is
-        // attached, with NO network pull.
         let mut git = MockGitClient::new();
         expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
@@ -1009,8 +881,6 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_reattaches_detached_head_then_pulls_remote_merge() {
-        // A remote landing re-attaches AND pulls because no local fold advanced
-        // the checkout.
         let mut git = MockGitClient::new();
         expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
@@ -1025,9 +895,6 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_detached_dirty_reset_does_not_stash() {
-        // The dirty-checkout gate runs before default-branch merges, so only the
-        // allowlisted lockfile churn can remain. The canonical repair treats it as
-        // clean and resets away, without touching the stash stack.
         let mut git = MockGitClient::new();
         expect_head(&mut git, None);
         git.expect_status()
@@ -1043,8 +910,6 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_fails_loud_when_the_tree_update_fails() {
-        // A failing `git reset` (non-zero exit, not lock contention) must surface
-        // as an error, and HEAD must not be attached over the stale tree.
         let mut git = MockGitClient::new();
         expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
@@ -1061,9 +926,6 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_detached_dirty_with_pull_skips_pull_and_leaves_detached() {
-        // Reachable when the checkout is dirtied AFTER the pre-merge clean gate but
-        // BEFORE the reconcile. The repair declines, so the reconcile must NOT
-        // pull into the still-detached, dirty checkout even though `pull = true`.
         let mut git = MockGitClient::new();
         expect_head(&mut git, None);
         git.expect_status()
@@ -1075,8 +937,6 @@ pub(crate) mod tests {
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", true);
         assert!(result.is_ok());
     }
-
-    // ── the merge gate over a stale index ───────────────────────────
 
     use crate::merge_requests::testing::StaleCheckout;
 
@@ -1101,7 +961,6 @@ pub(crate) mod tests {
     #[test]
     fn the_merge_gate_says_cairn_is_updating_a_stale_index_it_could_not_reset_yet() {
         let checkout = StaleCheckout::new();
-        // Another process holds the index lock for the whole (empty) patience.
         let lock = std::path::Path::new(checkout.path()).join(".git/index.lock");
         std::fs::write(&lock, "").unwrap();
         let refusal = main_checkout_merge_gate(

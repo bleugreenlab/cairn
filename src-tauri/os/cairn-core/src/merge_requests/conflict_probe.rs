@@ -1,4 +1,3 @@
-//! Exact-head, observation-only conflict evidence. No branch preparation or install.
 use super::conflict::{SourceConflictReport, SourceConflicts, StoreView};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
@@ -122,8 +121,6 @@ impl CachedProbe {
     }
 }
 
-/// Conclusive evidence is permanent for an immutable pair. Inconclusive
-/// attempts reserve their retry deadline durably before any native/Git work.
 pub async fn cached_probe(
     db: &LocalDb,
     project_id: &str,
@@ -192,8 +189,8 @@ pub async fn cached_probe_with(
             return Ok(probe.clone());
         }
     }
-    // Legacy inconclusive rows represent one attempt. Reserve even an initial
-    // attempt before work, so a crash spends the budget and retains backoff.
+    // WHY: Claim the retry before probing so a crash still spends the attempt and preserves
+    // backoff.
     let attempts = prior.as_ref().map_or(0, |p| p.attempts.max(1)) + 1;
     let next_retry_at = (attempts < 5).then(|| now + (60_i64 << (attempts - 1)));
     let mut pending = prior.unwrap_or_else(|| {
@@ -247,7 +244,6 @@ pub async fn cached_probe_with(
     };
     result.attempts = attempts;
     result.next_retry_at = next_retry_at;
-    // Preserve completed native safety while prospective work is in flight.
     let native_json = serde_json::to_string(&result).map_err(|e| e.to_string())?;
     db.execute(
         "UPDATE pr_conflict_probes SET result_json=?5
@@ -340,7 +336,6 @@ fn compute_native(view: &StoreView, source: &str, base: &str) -> CachedProbe {
                     .filter(|c| source.starts_with(&c.commit_id))
                     .flat_map(|c| c.files.clone())
                     .collect();
-                // A short native ID may not identify the exact tip in all jj formats.
                 if result.paths.is_empty() {
                     result.paths = report
                         .commits
@@ -370,8 +365,8 @@ fn compute_native(view: &StoreView, source: &str, base: &str) -> CachedProbe {
 fn compute_probe(view: &StoreView, source: &str, base: &str) -> CachedProbe {
     let result = (|| {
         let (_, store) = view.pinned()?;
-        // An object lease protects immutable inputs from GC, not the project
-        // store writer lock. No operation, bookmark, session or checkout is changed.
+        // WHY: Use an object lease to protect the exact inputs from GC without taking the store
+        // writer lock.
         let _lease = cairn_core_base::jj::StoreObjectLease::for_store(store)?;
         let git_dir = cairn_core_base::jj::store_git_dir(store)
             .ok_or("store has no backing Git repository")?;
@@ -427,8 +422,6 @@ fn compute_probe(view: &StoreView, source: &str, base: &str) -> CachedProbe {
     }
 }
 
-/// A provider conflict is actionable even when an otherwise readable exact pair
-/// has no computable paths. Unknown native state never licenses that inference.
 pub(crate) async fn observe(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
