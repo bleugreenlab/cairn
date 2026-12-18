@@ -1,50 +1,20 @@
-//! Which batch occupies each job's execution home, in this runner process.
-//!
-//! A job's home is one working tree, and its executor runs one command in it
-//! at a time: a resident batch holds the residency's operation lock for its
-//! whole run, and acquiring the residency takes the same lock. So a second
-//! batch that acquired while the first ran used to wait on the executor with no
-//! placement decision, no admission request, and nothing anywhere saying what
-//! it waited for (cairn/6426). This registry is the runner's own view of that
-//! occupancy, so the second batch decides before it acquires:
-//!
-//! - without `commit_msg` it needs nothing from the home that the branch's
-//!   committed tip lacks (the home is restored to HEAD after every batch), so
-//!   it runs on a cell of its own instead of waiting;
-//! - with `commit_msg` it must commit from the job's own tree, which the
-//!   running batch may still move, so it waits here, visibly, for the home.
-//!
-//! A terminal create, which can only live in the home, is refused naming the
-//! occupant rather than left waiting on the same lock.
-//!
-//! The registry knows only batches this process placed. A batch an earlier
-//! process placed that still runs in its home is invisible here, and a batch
-//! behind it waits on the executor as before.
+// WHY: This registry is process-local. A batch placed before restart can still block acquisition on the executor's operation lock.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-/// The batch running in a job's home.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Occupant {
     pub request_id: String,
-    /// The batch's caller-home-relative handle, `cairn:~/batches/{n}`: how a
-    /// reply names it. A checkout reconciliation's reservation is never named.
     pub handle: String,
-    /// The machine holding the home, once the occupant has acquired it.
     pub executor_id: Option<String>,
 }
 
-/// What a batch that wants a job's home gets.
 #[derive(Debug)]
 pub enum HomeClaim {
-    /// The home is this batch's until the tenancy drops.
     Tenant(Tenancy),
-    /// Another batch is in the home and this one has no `commit_msg`: it runs
-    /// on a cell of its own.
     Elsewhere(Occupant),
-    /// Another batch is in the home and this one commits: it waits for it.
     Wait(Occupant),
 }
 
@@ -56,8 +26,6 @@ fn homes() -> std::sync::MutexGuard<'static, HashMap<String, Occupant>> {
     HOMES.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Claim job `job_id`'s home for `request_id` (whose handle is `handle`), or
-/// learn who has it.
 pub fn claim(job_id: &str, request_id: &str, handle: &str, commits: bool) -> HomeClaim {
     let mut homes = homes();
     match homes.get(job_id) {
@@ -83,14 +51,11 @@ pub fn claim(job_id: &str, request_id: &str, handle: &str, commits: bool) -> Hom
     }
 }
 
-/// The batch in job `job_id`'s home, if any.
 pub fn occupant(job_id: &str) -> Option<Occupant> {
     homes().get(job_id).cloned()
 }
 
-/// Mark a refresh as deferred atomically with observing the occupant. The
-/// matching tenancy consumes this mark, so a stale drop cannot refresh a new
-/// occupant's home. The homes lock always precedes the deferred lock.
+// WHY: Take the homes lock before the deferred lock. Recording under both locks binds a refresh to the observed tenancy, not its successor.
 #[cfg(test)]
 pub(crate) fn defer_terminal_refresh(job_id: &str) -> Option<Occupant> {
     let homes = homes();
@@ -102,8 +67,6 @@ pub(crate) fn defer_terminal_refresh(job_id: &str) -> Option<Occupant> {
     Some(occupant)
 }
 
-/// Reserve an idle home for checkout reconciliation, or atomically register
-/// a deferred refresh on the batch that currently owns it.
 pub(crate) fn reserve_terminal_refresh(job_id: &str) -> Result<Tenancy, Occupant> {
     let mut homes = homes();
     if let Some(occupant) = homes.get(job_id) {
@@ -129,9 +92,7 @@ pub(crate) fn reserve_terminal_refresh(job_id: &str) -> Result<Tenancy, Occupant
     })
 }
 
-/// Wait until job `job_id`'s home is no longer held by anyone but
-/// `request_id`, or `bound` passes. The wakeup is registered before the home
-/// is read, so a tenancy that ends in between is never missed.
+// WHY: Register the wake before reading the home so a concurrent tenancy drop cannot be missed.
 pub async fn vacancy(job_id: &str, request_id: &str, bound: Duration) {
     let notified = VACATED.notified();
     tokio::pin!(notified);
@@ -142,9 +103,6 @@ pub async fn vacancy(job_id: &str, request_id: &str, bound: Duration) {
     let _ = tokio::time::timeout(bound, notified).await;
 }
 
-/// Why a terminal for a job whose home `occupant` is running in was not
-/// started. A terminal lives in the home, and acquiring the home waits for the
-/// batch in it, so the create answers now instead of after that batch.
 pub fn terminal_refusal(slug: &str, occupant: &Occupant) -> String {
     if occupant.request_id.starts_with("terminal-refresh:") {
         return format!("Could not start terminal `{slug}`: this job's working tree is reconciling its terminal checkout. Nothing was started. Create the terminal once reconciliation finishes.");
@@ -155,8 +113,6 @@ pub fn terminal_refusal(slug: &str, occupant: &Occupant) -> String {
     )
 }
 
-/// One batch's hold on its job's home. Dropping it vacates the home and wakes
-/// every batch waiting for it.
 pub struct Tenancy {
     job_id: String,
     request_id: String,
@@ -178,8 +134,6 @@ impl Tenancy {
         self
     }
 
-    /// Record the machine the home is on, which a batch sent elsewhere is
-    /// pinned to so it runs beside the home on a cell of its own.
     pub fn located(&self, executor_id: &str) {
         if let Some(occupant) = homes()
             .get_mut(&self.job_id)
@@ -229,9 +183,6 @@ mod tests {
         }
     }
 
-    /// The rule, by `commit_msg`: a vacant home is taken at once; an occupied
-    /// one sends a commitless batch elsewhere and holds a committing one back,
-    /// both naming the occupant; and a vacated home is taken by the waiter.
     #[tokio::test]
     async fn an_occupied_home_sends_a_commitless_batch_elsewhere_and_holds_a_committing_one() {
         let first = tenant(claim("job-rule", "batch-1", "cairn:~/batches/1", true));
@@ -249,7 +200,6 @@ mod tests {
             HomeClaim::Wait(occupant) => assert_eq!(occupant, expected),
             other => panic!("a committing batch waits for the tree: {other:?}"),
         }
-        // Another job's home is its own.
         let other_job = tenant(claim("job-other", "batch-x", "cairn:~/batches/x", true));
 
         let waiter = cairn_common::task::spawn(async {
@@ -305,7 +255,6 @@ mod tests {
         );
     }
 
-    /// A tenancy that outlives a re-claim by someone else never evicts them.
     #[test]
     fn a_stale_tenancy_does_not_vacate_another_batchs_home() {
         let first = tenant(claim("job-stale", "batch-1", "cairn:~/batches/1", false))
@@ -325,8 +274,6 @@ mod tests {
         DEFERRED.lock().unwrap().remove("job-stale");
     }
 
-    /// A terminal refused for a busy tree names the batch by its numbered
-    /// handle, never by its request id.
     #[test]
     fn a_terminal_refusal_names_the_busy_batch_by_its_number() {
         let occupant = Occupant {

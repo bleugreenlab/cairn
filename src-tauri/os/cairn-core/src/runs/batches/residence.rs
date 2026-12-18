@@ -1,5 +1,3 @@
-//! Placement decisions for batches beside a resident execution environment.
-
 use super::records::BatchResidence;
 use crate::fleet::CellOutcome;
 use crate::orchestrator::Orchestrator;
@@ -13,28 +11,11 @@ pub struct HomeConstraints<'a> {
     pub outdated_protocol: Option<OutdatedHome>,
 }
 
-/// What a job's execution environment looks like to a batch that named a
-/// machine of its own.
 pub struct HomeFacts {
-    /// The public name of the machine the environment is on.
     pub(crate) executor_name: String,
-    /// Whether that machine satisfies the batch's selector. `None` when it is away
-    /// and the selector asks for something only its live advertisement can say.
     pub(crate) satisfies_selector: Option<bool>,
-    /// Live processes resident in the environment's working tree, named the way
-    /// an agent addresses them (`terminal \`dev\``). Always empty for a guessed
-    /// home: with no recorded environment there is no tree for a process to hold.
     pub(crate) resident_processes: Vec<String>,
-    /// Set when placement released the batch from this machine, which it was
-    /// pinned to only for warmth, because the machine could not take it while
-    /// another could. Means what a selector the home fails means: the batch
-    /// leaves, unless something now binds it there.
     pub(crate) cannot_place: Option<CannotPlace>,
-    /// Set when this machine's executor speaks a protocol older than the
-    /// batch relies on. The home is kept through the update; the batch leaves
-    /// it for the alternative, unless it would strand a live process, its
-    /// selector names this machine, or there is no alternative, and then it
-    /// waits for the update.
     pub outdated_protocol: Option<OutdatedHome>,
 }
 
@@ -93,33 +74,22 @@ impl HomeFacts {
     }
 }
 
-/// A home whose executor is too old for the batch, as placement judged it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutdatedHome {
-    /// Placement's words: what the machine speaks and what the batch needs.
     pub detail: String,
-    /// The machine the batch would be pinned to instead
-    /// (`Fleet::update_alternative`), or `None` when no other can run it.
     pub alternative_executor_id: Option<String>,
 }
 
-/// What an executor update means for one attempt beside where it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateGap {
-    /// Kept on its home: what it waits for, and why it cannot leave.
     Waits(String),
-    /// Left its home for `executor_id`, which can run it.
     LeavesFor { executor_id: String, detail: String },
 }
 
-/// A machine a batch was pinned to only for warmth that could not take it,
-/// as placement reported it when it released the batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CannotPlace {
-    /// The public name of the machine that could not take it.
     pub(crate) home: String,
     pub(crate) shortfall: HomeShortfall,
-    /// The machine placement ranked best among those that can.
     pub alternative_executor_id: String,
     pub(crate) alternative_executor_name: String,
 }
@@ -146,20 +116,14 @@ impl CannotPlace {
         }
     }
 
-    /// Whether it holds for every later attempt of the batch: a machine's
-    /// size does not change between them, its load does.
     pub fn sticky(&self) -> bool {
         matches!(self.shortfall, HomeShortfall::Ceiling(_))
     }
 
-    /// `ceiling` or `unavailable`, as the batch's record stores it.
     pub fn label(&self) -> &'static str {
         self.shortfall.label()
     }
 
-    /// Why a batch left `home`, its job's environment machine, for this
-    /// reason. The machine it ran on is the result's first line; this says
-    /// why it is not the home.
     pub fn ran_elsewhere_note(&self, home: &str) -> String {
         use cairn_common::executor_protocol::describe_gib;
         let alternative = &self.alternative_executor_name;
@@ -185,21 +149,12 @@ impl CannotPlace {
     }
 }
 
-/// Why a batch ran away from its job's environment on `home` without
-/// acquiring it: the machine could not take a rejoin (`sentence`) and
-/// nothing bound the batch there.
 pub fn unavailable_home_note(home: &str, sentence: &str) -> String {
     format!(
         "It ran away from its job's environment on **{home}**, which could not take it: {sentence}. Your execution environment there is unchanged."
     )
 }
 
-/// What a run batch's pin to its home's machine rests on (tenet 1395). Only
-/// two things bind it there: a selector naming that machine, which the caller
-/// chose, and a live process in the job's working tree beside a batch that
-/// commits, which a commit made elsewhere would leave on a stale tree.
-/// Anything else is warmth: the machine is preferred while it can take the
-/// batch, and placement releases the batch whenever it cannot.
 pub fn pin_basis(
     selector: Option<&ExecutorSelector>,
     home: Option<&HomeFacts>,
@@ -231,42 +186,6 @@ pub fn pin_basis(
 }
 
 impl BatchResidence {
-    /// The one rule for where a selector-bearing batch runs. It is applied twice
-    /// with the same inputs' shape: once before the environment is acquired, from
-    /// where it is believed to be, and again once acquisition has said where it
-    /// actually is. The second answer is the one that executes, so a home that
-    /// moved, reconnected, or was placed somewhere other than predicted can
-    /// never pin a batch to a machine its selector refused.
-    ///
-    /// The only thing that binds a batch to a machine against its own selector is
-    /// a live process sharing write authority over the tree, and only a
-    /// committing batch shares that authority: a commit made from another
-    /// checkout would leave the live process working on a stale tree. A batch
-    /// without `commit_msg` discards its edits wherever it runs, so it is always
-    /// free to go where it asked.
-    ///
-    /// `home` is `None` when no machine is known to hold the environment, which
-    /// means there is nothing to share and nothing to protect.
-    ///
-    /// Uncertainty is never a mismatch. When the home's machine is away and the
-    /// selector asks for something only it can confirm, a batch with nothing to
-    /// protect still goes where it asked, but a committing batch beside a live
-    /// process stays home: acquisition then establishes where the tree actually
-    /// is, and the rule is applied again there rather than refusing on a guess.
-    ///
-    /// A home that placement released the batch from (pinned there only for
-    /// warmth, it could not take the batch while another machine could) is
-    /// left by the same rule. A home that can never hold the batch's measured
-    /// memory is refused it when leaving would strand a live process, and the
-    /// refusal names the process. A home that only could not take it on that
-    /// pass keeps a batch that something now binds there: a process that
-    /// started since, or a selector naming the machine. It waits there,
-    /// since time fixes this one.
-    ///
-    /// A home whose executor is too old for the batch is left the same way,
-    /// with the home kept for after its update. What would bind the batch to
-    /// it, a live process or a selector naming that machine, makes it wait
-    /// for the update instead of refusing: time fixes this one.
     pub fn decide(
         selector: Option<&ExecutorSelector>,
         home: Option<&HomeFacts>,
@@ -315,11 +234,6 @@ impl BatchResidence {
         })
     }
 
-    /// The decision before the environment is acquired, from the machine its
-    /// recorded route names, even while that machine is away. Reading a
-    /// disconnected home as the colocated machine would make a selector for the
-    /// colocated machine look like it matched, and wait on a remote it never
-    /// asked for.
     pub async fn for_job_batch(
         orch: &Orchestrator,
         db: Option<&cairn_core_base::storage::LocalDb>,
@@ -357,15 +271,11 @@ impl BatchResidence {
     }
 }
 
-/// Whether `selector` names the home's machine, the one selector a batch
-/// cannot satisfy by leaving.
 fn names_home(selector: Option<&ExecutorSelector>, home: &HomeFacts) -> bool {
     selector.is_some_and(|selector| selector.name.is_some())
         && home.satisfies_selector == Some(true)
 }
 
-/// What a batch kept on a home too old for it waits for: the machine, the
-/// update, and what binds the batch there. `None` when nothing keeps it.
 pub fn outdated_home_wait(
     selector: Option<&ExecutorSelector>,
     home: &HomeFacts,
@@ -395,10 +305,6 @@ pub fn outdated_home_wait(
     ))
 }
 
-/// What a home too old for the batch means once `residence` is decided: a
-/// batch kept there waits saying why, and one that left for the update (not
-/// for a selector its home fails, nor for memory) is pinned to the
-/// alternative.
 pub fn update_gap(
     selector: Option<&ExecutorSelector>,
     home: &HomeFacts,
@@ -425,21 +331,12 @@ pub fn update_gap(
     }
 }
 
-/// Why a batch that left a home too old for it ran where it did.
 pub fn outdated_home_note(home: &str, alternative: &str, detail: &str) -> String {
     format!(
         "It ran on **{alternative}** because {home}'s executor {detail}. Your execution environment there is unchanged and serves this job's batches again once it updates."
     )
 }
 
-/// The line that opens every result a machine produced: the machine that ran
-/// the batch, its platform, and the job's environment machine when the batch
-/// ran away from it. `None` when no machine can be named truthfully, which is
-/// only an outcome nothing claimed.
-///
-/// Taken from the claim (the machine that actually took the batch), and from
-/// the outcome's own metadata only when no claim was recorded. Never from the
-/// selector: a selector says where the batch was asked to go, not where it ran.
 pub fn ran_on_line(
     orch: &Orchestrator,
     claimed: Option<&cairn_fleet::execution_lifetime::CellPlacement>,
@@ -481,8 +378,6 @@ pub fn ran_on_line(
     ))
 }
 
-/// `node_default` marks a batch the node's placement default sent there, so a
-/// stale default shows on every result it places.
 fn ran_on_text(
     name: &str,
     os: Option<&str>,
@@ -502,12 +397,6 @@ fn ran_on_text(
     }
 }
 
-/// The facts [`BatchResidence::decide`] reads about the machine holding a job's
-/// environment, given as `(executor id, recorded)`: whether a residency route
-/// names it, or it is only the machine guessed for an owner with no environment.
-/// Resident processes are looked up only when they can change the answer: for
-/// a committing batch, whose pin they bind ([`pin_basis`]), and only for a
-/// recorded home.
 pub async fn home_facts(
     orch: &Orchestrator,
     db: Option<&cairn_core_base::storage::LocalDb>,
@@ -541,10 +430,6 @@ pub async fn home_facts(
     })
 }
 
-/// The live processes inside a job's execution environment: its running
-/// terminals and live REPLs. Only an owner on a managed branch keeps them there;
-/// a branchless owner's terminals and REPLs live in the project's own checkout
-/// under a separate holder and share nothing with the job's run batches.
 async fn resident_processes(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
@@ -553,8 +438,6 @@ async fn resident_processes(
     crate::fleet::residency::job_live_processes(orch, db, job_id, true).await
 }
 
-/// Why a committing batch cannot go where it asked: the live process it would
-/// strand, and the two ways out.
 fn split_tree_refusal(selector: &ExecutorSelector, home: &HomeFacts) -> String {
     let destination = selector
         .name
@@ -570,8 +453,6 @@ fn split_tree_refusal(selector: &ExecutorSelector, home: &HomeFacts) -> String {
     )
 }
 
-/// Why a committing batch its home can never hold cannot run elsewhere either:
-/// the live process it would strand, the numbers, and the two ways out.
 fn cannot_hold_refusal(
     ceiling: &cairn_common::executor_protocol::MemoryCeiling,
     cannot_place: &CannotPlace,

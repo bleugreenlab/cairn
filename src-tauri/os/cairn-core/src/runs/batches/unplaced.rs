@@ -1,59 +1,21 @@
-//! A run batch no machine will take, told to whoever can act on it (tenet
-//! 1548 rung 3): first the job that made it, then that job's parent.
-//!
-//! A stall is the fleet's typed reading ([`crate::fleet::PlacementStall`]): no
-//! machine is offering, holding room for, or fitting the request, so nothing
-//! now in motion will place it. Waiting on such a batch waits on the fleet's
-//! composition changing, which may be never, so the people who can change
-//! the batch are told instead. The child hears at [`CHILD_AFTER_MS`], with how
-//! long the batch has waited, whether it can ever fit the machines it may use,
-//! the account in the words every surface quotes, and its levers. If the
-//! batch is still stalled at [`PARENT_AFTER_MS`], the child's parent hears the
-//! same, with when the child was told: a task's parent job by a direct
-//! message, an issue node's watchers by a `child-unplaced` fact that honours
-//! their mutes. A job with neither is not escalated further here.
-//!
-//! Every telling re-reads the live fleet just before it is delivered, so a
-//! batch placed, cancelled or settled since the pass enumerated it is told to
-//! nobody. Each recipient is offered only the levers it can pull: a cancel
-//! address only where the cancel dispatcher supports one and would authorize
-//! that recipient (its owner, a live job on its branch, or a thread), and
-//! otherwise who can cancel it.
-//!
-//! The direct messages are steered, so a child parked on the batch, or a
-//! parent parked on the child's task, is set aside through its park's own
-//! release path and can act. A `child-unplaced` fact cannot release a park by
-//! itself, so a watcher that is self-suspended also gets a short steered
-//! direct pointing at it. The batch keeps its handle either way. Each message
-//! has an id derived from the batch's request id, and its row is both the
-//! dedupe and the record: a later pass, or a restarted runner, writes nothing
-//! twice.
-
 use crate::execution::checks::requests::NOT_PLACED_BOUND_MS;
 use crate::fleet::PlacementStall;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use std::sync::Arc;
 
-/// How long a batch goes unplaced before the job that made it is told: the
-/// one bound a check request's filer and a checks wait are told at.
 pub(crate) const CHILD_AFTER_MS: i64 = NOT_PLACED_BOUND_MS;
 
-/// How long a batch goes unplaced before the child's parent is told, when the
-/// child was told and the batch is still stalled.
 pub(crate) const PARENT_AFTER_MS: i64 = 40 * 60 * 1000;
 
-/// What one pass told.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Escalated {
     pub(crate) children: usize,
     pub(crate) parents: usize,
 }
 
-/// The live fleet's reading of one request at the moment of delivery.
 pub(crate) type StillStalled<'a> = &'a (dyn Fn(&str) -> Option<PlacementStall> + Send + Sync);
 
-/// One pass over the fleet's stalled requests as they stand now.
 pub(crate) async fn tick(orch: &Orchestrator) -> Escalated {
     let stalls = orch.fleet.unplaced_stalls();
     if stalls.is_empty() {
@@ -70,11 +32,6 @@ pub(crate) async fn tick(orch: &Orchestrator) -> Escalated {
     .await
 }
 
-/// Tell each stalled run batch's child, then its parent, as their bounds
-/// pass at `now_ms`. `stalls` is the pass's enumeration; `still_stalled` is
-/// asked again right before each delivery, and its answer is what is told. A
-/// stalled request with no run-batch row is a check lane, which its own
-/// `not_placed` path answers.
 pub(crate) async fn escalate(
     orch: &Orchestrator,
     stalls: &[PlacementStall],
@@ -132,17 +89,13 @@ fn waited(stall: &PlacementStall, now_ms: i64) -> i64 {
     now_ms - stall.since_unix_ms as i64
 }
 
-/// A stalled request's run batch and the job that owns it.
 struct StalledBatch {
     db: Arc<LocalDb>,
     job_id: String,
     parent_job_id: Option<String>,
     issue_id: Option<String>,
-    /// The owner's home, when it has one.
     home: Option<String>,
-    /// The batch's handle as its owner addresses it (`cairn:~/batches/3`).
     own_handle: String,
-    /// The same handle, absolute, for anyone else.
     handle: String,
 }
 
@@ -196,7 +149,6 @@ impl StalledBatch {
         None
     }
 
-    /// The owner as a reader names it.
     fn owner(&self) -> &str {
         self.home.as_deref().unwrap_or(&self.job_id)
     }
@@ -221,7 +173,6 @@ impl StalledBatch {
         )
     }
 
-    /// What a recipient other than the owner may do about the batch.
     async fn others_levers(&self, recipient: &str) -> String {
         let cancel = if !cancel_address(&self.handle) {
             "It has no cancel address: it ends with the call that made it.".to_string()
@@ -243,8 +194,6 @@ impl StalledBatch {
     }
 }
 
-/// Whether `handle` is an address the batch cancel dispatcher takes: a node's
-/// or a task's `batches/<n>`. A project request address is not one.
 fn cancel_address(handle: &str) -> bool {
     matches!(
         cairn_uri::parse_uri(handle),
@@ -254,10 +203,6 @@ fn cancel_address(handle: &str) -> bool {
     )
 }
 
-/// Whether the cancel dispatcher would let `recipient` cancel a batch `owner`
-/// runs: the owner itself, a live job on its branch, or a job acting for a
-/// thread. A read that fails says no, so no recipient is promised a cancel
-/// it would be refused.
 async fn may_cancel(db: &LocalDb, recipient: &str, owner: &str) -> bool {
     if recipient == owner {
         return true;
@@ -280,12 +225,10 @@ async fn may_cancel(db: &LocalDb, recipient: &str, owner: &str) -> bool {
     .is_some()
 }
 
-/// The id of the message telling `whom` about request `request_id`.
 fn message_id(whom: &str, request_id: &str) -> String {
     format!("unplaced-{whom}-{request_id}")
 }
 
-/// When message `message_id` was written, in milliseconds, if it was.
 async fn told_at(db: &LocalDb, message_id: &str) -> Option<i64> {
     db.query_opt(
         "SELECT created_at FROM messages WHERE id = ?1",
@@ -312,7 +255,6 @@ fn clock(ms: i64) -> String {
         .unwrap_or_else(|| "earlier".to_string())
 }
 
-/// Whether the stall can ever clear on the machines the batch may use.
 fn standing(stall: &PlacementStall) -> &'static str {
     if stall.structural {
         "It can never fit on the machines it may use while their standing residents remain, so waiting will not place it."
@@ -321,7 +263,6 @@ fn standing(stall: &PlacementStall) -> &'static str {
     }
 }
 
-/// What is true of the batch, for a reader who holds its handle as `handle`.
 fn facts(stall: &PlacementStall, handle: &str, waited_ms: i64) -> String {
     format!(
         "Run batch {handle} has gone {} without a machine taking it. {} Placement: {}. It is still queued and keeps its handle.",
@@ -331,7 +272,6 @@ fn facts(stall: &PlacementStall, handle: &str, waited_ms: i64) -> String {
     )
 }
 
-/// Write one steered direct to `job_id` under `message_id` and rouse it.
 async fn deliver(orch: &Orchestrator, job_id: &str, text: &str, message_id: &str) -> bool {
     let mut request = cairn_attention::runtime::DeliveryRequest::new(
         job_id,
@@ -353,9 +293,6 @@ async fn deliver(orch: &Orchestrator, job_id: &str, text: &str, message_id: &str
     }
 }
 
-/// Tell the child's parent: a task's parent job directly, an issue node's
-/// watchers through the `child-unplaced` fact. Re-reads the stall last, so a
-/// batch that left the queue since the pass began is told to nobody.
 async fn tell_parent(
     orch: &Orchestrator,
     batch: &StalledBatch,
@@ -440,10 +377,7 @@ async fn tell_parent(
         batch.handle,
         minutes(waited_ms)
     );
-    // The fact reaches a watcher at rest; one parked on its own work is not
-    // roused by a fact, only by a steered message, which its park's own
-    // release path sets aside. It carries no account of its own: the fact it
-    // points at is drained with it.
+    // WHY: A fact cannot release a watcher's park; a steered direct can, and the fact is drained with it.
     for recipient in &recipients {
         let parked = crate::messages::delivery::head_turn_for_job_async(orch, recipient)
             .await
@@ -466,9 +400,6 @@ async fn tell_parent(
     true
 }
 
-/// The body a `child-unplaced:` push renders for `recipient` at delivery,
-/// re-derived from the fleet as it is now, so a batch placed or ended since
-/// says so.
 pub async fn render_unplaced_push_body(
     orch: &Orchestrator,
     recipient: &str,
@@ -526,7 +457,6 @@ mod tests {
         }
     }
 
-    /// The fleet as each delivery reads it: the requests still stalled.
     struct Live(Mutex<HashMap<String, PlacementStall>>);
 
     impl Live {
@@ -569,7 +499,6 @@ mod tests {
             .unwrap()
     }
 
-    /// `job-1` is a task of `parent-1`, both with a run, and owns batch 3.
     async fn task_with_a_batch() -> (Orchestrator, crate::runs::durable_suspend::Record) {
         let (orch, base, _) = durable_env().await;
         for sql in [
@@ -584,9 +513,6 @@ mod tests {
         (orch, base)
     }
 
-    /// The child hears once past its bound, and the steer sets aside its park
-    /// on the batch; the parent hears once past its own bound, offered only
-    /// what it can do. No later pass writes anything again.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_child_then_the_parent_hear_once_each() {
         let (orch, base) = task_with_a_batch().await;
@@ -673,8 +599,6 @@ mod tests {
         );
     }
 
-    /// A batch placed after the pass enumerated it, but before its telling,
-    /// is told to nobody, at either bound.
     #[tokio::test]
     async fn a_batch_that_leaves_the_queue_after_enumeration_is_told_to_nobody() {
         let (orch, _) = task_with_a_batch().await;
@@ -699,9 +623,6 @@ mod tests {
         assert_eq!(told(&orch).await.len(), 1, "only the child was told");
     }
 
-    /// An issue node's batch reaches the parent issue's coordinator as one
-    /// `child-unplaced` fact, and a coordinator parked on its own work also
-    /// gets the steered message that can release that park.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_issue_nodes_watchers_hear_through_the_child_unplaced_fact() {
         use crate::orchestrator::lifecycle::handoff_followup_tests::fixture;
