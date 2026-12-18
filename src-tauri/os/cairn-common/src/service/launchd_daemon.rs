@@ -47,7 +47,9 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 
 use super::windows_task::EXECUTOR_INSTALLED_MARKER;
-use super::{fill_placeholders, parse_launchctl_print, xml_escape, EXECUTOR_LABEL};
+use super::{
+    account_segment, fill_placeholders, parse_launchctl_print, xml_escape, EXECUTOR_LABEL,
+};
 
 /// The daemon, as the setup script registers it. `@NAME@` placeholders are
 /// filled by [`executor_daemon_plist`] here and by the script's own
@@ -83,15 +85,7 @@ const LOG_PREFIX: &str = "exec";
 /// re-enrolment under a new id finds the same registration. Every byte outside
 /// `[A-Za-z0-9._-]` becomes `_`, as the script's `tr` does.
 pub fn daemon_label(account: &str) -> String {
-    let mut label = format!("{EXECUTOR_LABEL}.");
-    label.extend(account.bytes().map(|byte| {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
-            char::from(byte)
-        } else {
-            '_'
-        }
-    }));
-    label
+    format!("{EXECUTOR_LABEL}.{}", account_segment(account))
 }
 
 /// The registration file for `label`.

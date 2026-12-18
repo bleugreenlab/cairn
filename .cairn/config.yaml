@@ -957,6 +957,8 @@ checks:
     - scripts/db-census-clone.c
     - scripts/db-census-window.ts
     - scripts/check-runner-isolation.sh
+    - scripts/check-runner-isolation.ps1
+    - scripts/lib/runner-isolation.ps1
     - scripts/setup-self-hosted-runner-*
     - scripts/lib/*.sudoers-command
     # check-rust.ts and its import closure: the scripts that decide the verdict,
@@ -1030,6 +1032,8 @@ checks:
     - scripts/db-census-clone.c
     - scripts/db-census-window.ts
     - scripts/check-runner-isolation.sh
+    - scripts/check-runner-isolation.ps1
+    - scripts/lib/runner-isolation.ps1
     - scripts/setup-self-hosted-runner-*
     - scripts/lib/*.sudoers-command
     - scripts/check-rust.ts
@@ -1490,6 +1494,8 @@ checks:
     - scripts/stage-workflow-runtime.ts
     - scripts/setup-self-hosted-runner-*
     - scripts/check-runner-isolation.sh
+    - scripts/check-runner-isolation.ps1
+    - scripts/lib/runner-isolation.ps1
     - scripts/lib/*.sudoers-command
     - scripts/lib/*.sh
     - scripts/lib/volume-discard.sudoers-command
@@ -1879,6 +1885,7 @@ extraInputs:
   # sidecars.test.ts holds the app build script's sidecar exclusions to the registry.
   - src-tauri/build.rs
   - src-tauri/os/cairn-common/src/service/executor-task.xml
+  - src-tauri/os/cairn-common/src/service/mod.rs
   - src-tauri/os/cairn-common/src/service/windows_task.rs
   - src-tauri/os/cairn-core/src/execution/checks.rs
   - src-tauri/os/cairn-db/src/storage/migration_files.rs
@@ -2029,6 +2036,8 @@ extraInputs:
   # they source and the sudoers pins the isolation library reads.
   - scripts/setup-self-hosted-runner-*
   - scripts/check-runner-isolation.sh
+  - scripts/check-runner-isolation.ps1
+  - scripts/lib/runner-isolation.ps1
   - scripts/lib/*.sudoers-command
   - scripts/lib/*.sh
   - scripts/lib/volume-discard.sudoers-command

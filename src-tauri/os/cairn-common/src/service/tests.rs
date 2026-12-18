@@ -630,8 +630,31 @@ fn the_executor_task_is_named_apart_from_every_run_value() {
         PRE_RENAME_RUNNER_RUN_VALUE,
         RETIRED_EXECUTOR_RUN_VALUE,
     ] {
-        assert_ne!(EXECUTOR_TASK_NAME, run_value);
+        assert_ne!(EXECUTOR_TASK_PREFIX, run_value);
+        assert!(!executor_task_name("cairn").eq_ignore_ascii_case(run_value));
     }
+}
+
+#[test]
+fn the_executor_task_is_named_for_its_account() {
+    for (account, name) in [
+        ("cairn", "CairnExecutor.cairn"),
+        ("cairnrelease", "CairnExecutor.cairnrelease"),
+        ("Ops Team", "CairnExecutor.Ops_Team"),
+        ("a.b-c_d", "CairnExecutor.a.b-c_d"),
+        (r"HOST\cairn", r"CairnExecutor.HOST_cairn"),
+        ("café", "CairnExecutor.caf__"),
+    ] {
+        assert_eq!(executor_task_name(account), name, "{account}");
+    }
+    assert_ne!(
+        executor_task_name("cairn"),
+        executor_task_name("cairnpublish")
+    );
+    assert_eq!(
+        launchd_daemon::daemon_label("Ops Team"),
+        format!("{EXECUTOR_LABEL}.Ops_Team")
+    );
 }
 
 /// A logind stand-in: whether the user lingers, whether this session may turn

@@ -12179,6 +12179,15 @@ pub struct LearnedResourceEstimate {
 /// what a peer is asked to execute. The runner checks its own queue for a claim
 /// and reports progress locally. An older executor receives the same batch and
 /// execution timeout and responds with the same claim and outcome frames.
+///
+/// cairn/9919 does not move the number. A Windows executor's scheduled task
+/// is now named for its account (`CairnExecutor.<account>`), which only the
+/// executor and the setup script read, and a Windows publisher now runs its
+/// isolation probe instead of reporting it unmeasured. The probe's evidence
+/// keeps its shape: a verdict, a time and report lines. A script that exits 1
+/// without a FAIL verdict line now reads as unmeasured rather than failed,
+/// which placement refuses exactly as it refuses a failure. An older
+/// executor keeps advertising what it did, which a runner reads as before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 #[cfg(test)]

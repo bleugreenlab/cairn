@@ -27,13 +27,13 @@ fn exported() -> String {
         .replace("      <RunLevel>LeastPrivilege</RunLevel>\n", "")
         .replace(
             "  <RegistrationInfo>\n",
-            "  <RegistrationInfo>\n    <URI>\\CairnExecutor</URI>\n",
+            "  <RegistrationInfo>\n    <URI>\\CairnExecutor.cairn</URI>\n",
         )
 }
 
 fn task<'a>(exe: &'a Path, config: &'a Path) -> ExecutorTask<'a> {
     ExecutorTask {
-        name: "CairnExecutor",
+        name: "CairnExecutor.cairn",
         executable: exe,
         config,
     }
@@ -421,7 +421,7 @@ fn install_evicts_the_run_value_marks_the_executor_installed_and_starts_the_task
         [
             "delete run value".to_string(),
             format!("terminate run value {OLD_RUN_VALUE}"),
-            "run CairnExecutor".to_string(),
+            "run CairnExecutor.cairn".to_string(),
         ],
         "the daemon is started through the scheduler and never spawned"
     );
@@ -439,7 +439,10 @@ fn install_replaces_a_running_generation_by_ending_the_task_first() {
         home.ran(TASK_STATE_RUNNING, SCHED_S_TASK_RUNNING),
     ]);
     install(&home.task(), &host, quick()).unwrap();
-    assert_eq!(host.calls(), ["end CairnExecutor", "run CairnExecutor"]);
+    assert_eq!(
+        host.calls(),
+        ["end CairnExecutor.cairn", "run CairnExecutor.cairn"]
+    );
 }
 
 #[test]
@@ -542,7 +545,7 @@ fn uninstall_withdraws_the_marker_ends_reaps_strays_by_config_and_verifies() {
     assert_eq!(
         host.calls(),
         [
-            "end CairnExecutor".to_string(),
+            "end CairnExecutor.cairn".to_string(),
             "delete run value".to_string(),
             format!("terminate run value {OLD_RUN_VALUE}"),
             format!(
@@ -554,6 +557,23 @@ fn uninstall_withdraws_the_marker_ends_reaps_strays_by_config_and_verifies() {
         ],
         "the task is ended and stays registered"
     );
+}
+
+#[test]
+fn uninstall_never_ends_another_accounts_task() {
+    let home = Home::new();
+    std::fs::write(home.marker(), "").unwrap();
+    let mut theirs = home.registered(TASK_STATE_RUNNING).unwrap();
+    theirs.user_sid = Some("S-1-5-21-1475301750-3062682503-2792452579-1005".into());
+    let host = FakeHost::with(vec![Some(theirs)]);
+    let error = uninstall(&home.task(), &host).unwrap_err();
+    assert!(error.contains("not cairn"), "{error}");
+    assert!(
+        !host.calls().iter().any(|call| call.starts_with("end ")),
+        "{:?}",
+        host.calls()
+    );
+    assert!(!executor_installed(&home.config));
 }
 
 #[test]

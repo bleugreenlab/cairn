@@ -119,7 +119,7 @@ impl LeftOnHost {
             ),
             RemotePlatform::WindowsX86_64 => format!(
                 "the {} scheduled task",
-                cairn_common::service::EXECUTOR_TASK_NAME
+                cairn_common::service::executor_task_name(&config.ssh_user)
             ),
         };
         // The executor account can never register the task again, so the

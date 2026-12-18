@@ -313,7 +313,30 @@ impl LegacyIdentity {
 /// still registered on a host.
 pub const EXECUTOR_LABEL: &str = "computer.cairn.exec";
 pub const EXECUTOR_UNIT: &str = "cairn-exec.service";
-pub const EXECUTOR_TASK_NAME: &str = "CairnExecutor";
+pub const EXECUTOR_TASK_PREFIX: &str = "CairnExecutor";
+
+pub fn account_segment(account: &str) -> String {
+    account
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+                char::from(byte)
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn executor_task_name(account: &str) -> String {
+    format!("{EXECUTOR_TASK_PREFIX}.{}", account_segment(account))
+}
+
+pub fn windows_account() -> Option<String> {
+    std::env::var("USERNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+}
 /// The HKCU Run value the executor registered before it was a scheduled task.
 /// Kept only so an install or uninstall can remove it and end what it started.
 #[cfg_attr(not(windows), allow(dead_code))]

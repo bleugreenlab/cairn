@@ -98,9 +98,14 @@ pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
         return Ok(());
     };
     match SystemTaskHost.query(task.name)? {
-        Some(state) if state.running() => SystemTaskHost.end(task.name).map_err(|refusal| {
-            format!("end the scheduled task {}: {}", task.name, refusal.message)
-        }),
+        Some(state) if state.running() => {
+            if !state.runs_as(&SystemTaskHost.user_sid()?) {
+                return Err(state.not_ours(task.name, &SystemTaskHost.account()));
+            }
+            SystemTaskHost.end(task.name).map_err(|refusal| {
+                format!("end the scheduled task {}: {}", task.name, refusal.message)
+            })
+        }
         _ => Ok(()),
     }
 }
@@ -159,7 +164,22 @@ pub fn refresh_if_stale(spec: &ServiceSpec) {
 
 fn query_task(spec: &ServiceSpec) -> Option<Option<ScheduledTaskState>> {
     let task = executor_task(spec)?;
-    match SystemTaskHost.query(task.name) {
+    let owned = SystemTaskHost.query(task.name).and_then(|state| {
+        let Some(state) = state else {
+            return Ok(None);
+        };
+        if state.runs_as(&SystemTaskHost.user_sid()?) {
+            Ok(Some(state))
+        } else {
+            tracing::warn!(
+                task = task.name,
+                "{}",
+                state.not_ours(task.name, &SystemTaskHost.account())
+            );
+            Ok(None)
+        }
+    });
+    match owned {
         Ok(state) => Some(state),
         Err(error) => {
             tracing::warn!(task = task.name, %error, "query the scheduled task");
@@ -513,7 +533,7 @@ impl SystemTaskHost {
 
 impl TaskHost for SystemTaskHost {
     fn account(&self) -> String {
-        std::env::var("USERNAME").unwrap_or_else(|_| "this account".into())
+        super::windows_account().unwrap_or_else(|| "this account".into())
     }
 
     fn profile(&self) -> Option<String> {

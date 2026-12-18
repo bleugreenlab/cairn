@@ -1,6 +1,6 @@
-//! The resident executor's Windows registration: one Task Scheduler task,
-//! `CairnExecutor`, that keeps `cairn-exec supervise` running for the executor's
-//! own account whether or not anyone is logged on.
+//! The resident executor's Windows registration: one Task Scheduler task per
+//! account, `CairnExecutor.<account>`, that keeps `cairn-exec supervise` running
+//! for that account whether or not anyone is logged on.
 //!
 //! The division of labour is fixed by what Windows lets a non-administrator do
 //! (measured on bgsrv-win, cairn/5836):
@@ -178,6 +178,21 @@ pub struct ScheduledTaskState {
 impl ScheduledTaskState {
     pub fn running(&self) -> bool {
         self.state == TASK_STATE_RUNNING
+    }
+
+    pub fn runs_as(&self, sid: &str) -> bool {
+        self.user_sid
+            .as_deref()
+            .is_some_and(|principal| principal.eq_ignore_ascii_case(sid))
+    }
+
+    pub fn not_ours(&self, name: &str, account: &str) -> String {
+        format!(
+            "the scheduled task {name} runs as {}, not {account}, so {account} leaves it alone",
+            self.user_sid
+                .as_deref()
+                .unwrap_or("a principal this account cannot read")
+        )
     }
 }
 
@@ -891,9 +906,15 @@ pub fn uninstall(
             )),
         }
     }
-    if host.query(name)?.is_some_and(|state| state.running()) {
-        if let Err(refusal) = host.end(name) {
-            errors.push(refusal.describe(name, "end", &account, &remedy));
+    if let Some(state) = host.query(name)?.filter(ScheduledTaskState::running) {
+        match host.user_sid() {
+            Ok(sid) if state.runs_as(&sid) => {
+                if let Err(refusal) = host.end(name) {
+                    errors.push(refusal.describe(name, "end", &account, &remedy));
+                }
+            }
+            Ok(_) => errors.push(state.not_ours(name, &account)),
+            Err(error) => errors.push(error),
         }
     }
     let mut ended = match evict_retired_run_value(host) {
