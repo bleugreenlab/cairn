@@ -135,7 +135,7 @@
     linked to the pinned snapshot, so the served name is one folder name
     (the repository's name without its owner), and on a base path of the
     deployment's own, never the account's ~/.omlx, whose settings pin that
-    model. oMLX 0.8.6 expects model settings version 4 and still reads
+    model. oMLX 0.8.7 expects model settings version 4 and still reads
     Cairn's version 3 file with a warning, retaining the pin, default model
     and context limit. The optional TLS listener is not enabled. oMLX loads a pinned model at startup and answers /health 503
     until it has, so a deployment's healthPath is /health: /v1/models
@@ -160,9 +160,11 @@
     turns it off). Passing chat_template itself in chat_template_kwargs
     returns 400. Reasoning arrives as reasoning_content, and usage adds
     timings such as time_to_first_token. It takes 8 concurrent requests
-    unless the profile passes --max-concurrent-requests. oMLX 0.8.6 adds
-    Mistral 5 NemoChonk support, oQh v2 trellis weights, shared prefill for
-    concurrent requests, and faster DeepSeek V4.1 DSpark and DFlash decoding.
+    unless the profile passes --max-concurrent-requests. oMLX 0.8.7 includes
+    oQh v2 trellis weights, shared prefill for concurrent requests, and faster
+    DeepSeek V4.1 DSpark and DFlash decoding. Its NemoChonk hotfix reduces
+    memory use on long prompts in hot-cache-only mode and maps reasoning_effort
+    to the levels NemoChonk supports.
     DFlash drafts load in 4-bit by default when DFlash is enabled; Cairn's
     generated model settings do not enable it. The experimental Transformers
     engine stays off unless enabled in oMLX's own settings. The

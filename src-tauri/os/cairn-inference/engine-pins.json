@@ -43,15 +43,15 @@
       "program": "mlx_lm.server"
     },
     "omlx-metal": {
-      "reason": "Upstream oMLX 0.8.6 CPython 3.12 wheel, pinned to GitHub's asset digest with PyPI dependencies resolved at the pin's cutoff. It adds Mistral 5 NemoChonk support, oQh v2 trellis weights, faster DFlash and DeepSeek V4.1 DSpark decoding, shared prefill for concurrent requests, and chat-template and admin security fixes. It does not carry the tuned branch's V41_* controls or bring the macOS app's Dock shutdown behavior to the headless CLI.",
+      "reason": "Upstream oMLX 0.8.7 CPython 3.12 wheel, pinned to GitHub's asset digest with PyPI dependencies resolved at the pin's cutoff. This 0.8.6 hotfix reduces NemoChonk memory use on long prompts in hot-cache-only mode and maps reasoning_effort to the levels NemoChonk supports. It retains 0.8.6's oQh v2 weights, shared prefill and faster DFlash and DeepSeek V4.1 DSpark decoding, but does not carry the tuned branch's V41_* controls.",
       "artifact": {
-        "url": "https://github.com/jundot/omlx/releases/download/v0.8.6/omlx-0.8.6-cp312-cp312-macosx_15_0_universal2.whl",
-        "version": "0.8.6",
-        "sha256": "e70bf53361d2b99b10bf7507dbde2fa8106b946fddd6ca88e1b367ab3a74637a",
+        "url": "https://github.com/jundot/omlx/releases/download/v0.8.7/omlx-0.8.7-cp312-cp312-macosx_15_0_universal2.whl",
+        "version": "0.8.7",
+        "sha256": "f00d4d61cf995a8061d133d40c0ccc5e19b9ed0ebf36522d0ef053ee1f4be58c",
         "packaging": {
           "kind": "wheel",
           "python": "3.12",
-          "resolvedBefore": "2026-12-18T15:47:32Z"
+          "resolvedBefore": "2026-12-18T17:48:54Z"
         }
       },
       "program": "omlx"
